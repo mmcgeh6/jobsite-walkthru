@@ -1,0 +1,357 @@
+import { Router, Request, Response } from "express";
+import multer from "multer";
+import path from "path";
+import fs from "fs";
+import os from "os";
+import { db } from "@workspace/db";
+import { reportsTable, findingsTable } from "@workspace/db";
+import { eq, desc, count, sql } from "drizzle-orm";
+import { analyzeVideo } from "../lib/gemini";
+import { generatePdf } from "../lib/pdf-generator";
+import { extractFrame, getVideoDuration } from "../lib/frame-extractor";
+import { logger } from "../lib/logger";
+
+const router = Router();
+
+const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+const SCREENSHOTS_DIR = path.join(UPLOADS_DIR, "screenshots");
+const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
+
+[UPLOADS_DIR, SCREENSHOTS_DIR, PDFS_DIR].forEach((dir) => {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+});
+
+const upload = multer({
+  dest: os.tmpdir(),
+  limits: { fileSize: 500 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith("video/")) {
+      cb(null, true);
+    } else {
+      cb(new Error("Only video files are accepted"));
+    }
+  },
+});
+
+// GET /api/reports/stats
+router.get("/stats", async (req: Request, res: Response) => {
+  try {
+    const [totals] = await db
+      .select({ total: count() })
+      .from(reportsTable);
+
+    const statusCounts = await db
+      .select({ status: reportsTable.overallStatus, cnt: count() })
+      .from(reportsTable)
+      .groupBy(reportsTable.overallStatus);
+
+    const findingCount = await db.select({ total: count() }).from(findingsTable);
+
+    const stats: Record<string, number> = {
+      not_ready_count: 0,
+      partially_ready_count: 0,
+      ready_count: 0,
+    };
+    for (const row of statusCounts) {
+      if (row.status === "NOT READY") stats.not_ready_count = Number(row.cnt);
+      else if (row.status === "PARTIALLY READY") stats.partially_ready_count = Number(row.cnt);
+      else if (row.status === "READY") stats.ready_count = Number(row.cnt);
+    }
+
+    res.json({
+      total_reports: Number(totals.total),
+      not_ready_count: stats.not_ready_count,
+      partially_ready_count: stats.partially_ready_count,
+      ready_count: stats.ready_count,
+      total_findings: Number(findingCount[0].total),
+    });
+  } catch (err) {
+    req.log.error({ err }, "Failed to get stats");
+    res.status(500).json({ error: "Failed to get stats" });
+  }
+});
+
+// GET /api/reports
+router.get("/", async (req: Request, res: Response) => {
+  try {
+    const reports = await db
+      .select()
+      .from(reportsTable)
+      .orderBy(desc(reportsTable.createdAt));
+
+    const reportIds = reports.map((r) => r.id);
+    let findingCounts: Record<number, number> = {};
+
+    if (reportIds.length > 0) {
+      const counts = await db
+        .select({ reportId: findingsTable.reportId, cnt: count() })
+        .from(findingsTable)
+        .where(sql`${findingsTable.reportId} = ANY(${sql.raw(`ARRAY[${reportIds.join(",")}]`)})`)
+        .groupBy(findingsTable.reportId);
+      for (const row of counts) {
+        findingCounts[row.reportId] = Number(row.cnt);
+      }
+    }
+
+    const summaries = reports.map((r) => ({
+      id: r.id,
+      project_name: r.projectName,
+      overall_status: r.overallStatus,
+      findings_count: findingCounts[r.id] ?? 0,
+      created_at: r.createdAt.toISOString(),
+      pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
+    }));
+
+    res.json(summaries);
+  } catch (err) {
+    req.log.error({ err }, "Failed to list reports");
+    res.status(500).json({ error: "Failed to list reports" });
+  }
+});
+
+// POST /api/reports/generate
+router.post(
+  "/generate",
+  upload.single("video"),
+  async (req: Request, res: Response) => {
+    const videoFile = req.file;
+    if (!videoFile) {
+      res.status(400).json({ error: "No video file uploaded" });
+      return;
+    }
+
+    const projectName = (req.body.project_name as string | undefined) ?? null;
+    const tempVideoPath = videoFile.path;
+    const reportScreenshotsDir = path.join(SCREENSHOTS_DIR, `report_${Date.now()}`);
+
+    try {
+      req.log.info({ projectName, videoSize: videoFile.size }, "Starting report generation");
+
+      const geminiResult = await analyzeVideo(tempVideoPath);
+      if (projectName) {
+        geminiResult.project_name = projectName;
+      }
+
+      const videoDuration = getVideoDuration(tempVideoPath);
+
+      if (!fs.existsSync(reportScreenshotsDir)) {
+        fs.mkdirSync(reportScreenshotsDir, { recursive: true });
+      }
+
+      const findingsWithScreenshots = geminiResult.findings.map((finding) => {
+        const screenshotFilename = `frame_${finding.id}.jpg`;
+        const screenshotPath = path.join(reportScreenshotsDir, screenshotFilename);
+        const result = extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
+        return {
+          ...finding,
+          screenshotPath: result.success ? screenshotPath : null,
+        };
+      });
+
+      const [insertedReport] = await db
+        .insert(reportsTable)
+        .values({
+          projectName: geminiResult.project_name ?? projectName,
+          walkthroughDate: geminiResult.walkthrough_date,
+          summary: geminiResult.summary,
+          overallStatus: geminiResult.overall_status,
+          actionItemsForGc: geminiResult.action_items_for_gc,
+          pdfPath: null,
+        })
+        .returning();
+
+      await db.insert(findingsTable).values(
+        findingsWithScreenshots.map((f, idx) => ({
+          reportId: insertedReport.id,
+          findingOrder: idx + 1,
+          timestamp: f.timestamp,
+          title: f.title,
+          location: f.location,
+          description: f.description,
+          status: f.status,
+          trade: f.trade ?? null,
+          screenshotPath: f.screenshotPath ?? null,
+        }))
+      );
+
+      const safeName = (insertedReport.projectName ?? `report-${insertedReport.id}`)
+        .replace(/[^a-zA-Z0-9-_ ]/g, "")
+        .replace(/\s+/g, "-")
+        .toLowerCase();
+      const pdfFilename = `${safeName}-site-readiness.pdf`;
+      const pdfPath = path.join(PDFS_DIR, pdfFilename);
+
+      await generatePdf(geminiResult, findingsWithScreenshots, projectName ?? geminiResult.project_name ?? "Unnamed Project", pdfPath);
+
+      await db
+        .update(reportsTable)
+        .set({ pdfPath })
+        .where(eq(reportsTable.id, insertedReport.id));
+
+      const responseFindings = findingsWithScreenshots.map((f) => ({
+        id: f.id,
+        timestamp: f.timestamp,
+        title: f.title,
+        location: f.location,
+        description: f.description,
+        status: f.status,
+        trade: f.trade ?? null,
+        screenshot_url: f.screenshotPath
+          ? `/api/reports/${insertedReport.id}/screenshots/${path.basename(f.screenshotPath)}`
+          : null,
+      }));
+
+      res.json({
+        id: insertedReport.id,
+        project_name: insertedReport.projectName,
+        walkthrough_date: insertedReport.walkthroughDate,
+        summary: geminiResult.summary,
+        overall_status: geminiResult.overall_status,
+        findings: responseFindings,
+        action_items_for_gc: geminiResult.action_items_for_gc,
+        created_at: insertedReport.createdAt.toISOString(),
+        pdf_url: `/api/reports/${insertedReport.id}/pdf`,
+      });
+    } catch (err) {
+      req.log.error({ err }, "Report generation failed");
+      const msg = err instanceof Error ? err.message : "Report generation failed";
+      res.status(500).json({ error: msg });
+    } finally {
+      try {
+        fs.unlinkSync(tempVideoPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+);
+
+// GET /api/reports/:reportId
+router.get("/:reportId", async (req: Request, res: Response) => {
+  const reportId = parseInt(String(req.params.reportId), 10);
+  if (isNaN(reportId)) {
+    res.status(400).json({ error: "Invalid report ID" });
+    return;
+  }
+
+  try {
+    const [report] = await db
+      .select()
+      .from(reportsTable)
+      .where(eq(reportsTable.id, reportId));
+
+    if (!report) {
+      res.status(404).json({ error: "Report not found" });
+      return;
+    }
+
+    const findings = await db
+      .select()
+      .from(findingsTable)
+      .where(eq(findingsTable.reportId, reportId))
+      .orderBy(findingsTable.findingOrder);
+
+    res.json({
+      id: report.id,
+      project_name: report.projectName,
+      walkthrough_date: report.walkthroughDate,
+      summary: report.summary,
+      overall_status: report.overallStatus,
+      findings: findings.map((f) => ({
+        id: f.findingOrder,
+        timestamp: f.timestamp,
+        title: f.title,
+        location: f.location,
+        description: f.description,
+        status: f.status,
+        trade: f.trade,
+        screenshot_url: f.screenshotPath
+          ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
+          : null,
+      })),
+      action_items_for_gc: report.actionItemsForGc as string[],
+      created_at: report.createdAt.toISOString(),
+      pdf_url: report.pdfPath ? `/api/reports/${report.id}/pdf` : null,
+    });
+  } catch (err) {
+    req.log.error({ err }, "Failed to get report");
+    res.status(500).json({ error: "Failed to get report" });
+  }
+});
+
+// GET /api/reports/:reportId/pdf
+router.get("/:reportId/pdf", async (req: Request, res: Response) => {
+  const reportId = parseInt(String(req.params.reportId), 10);
+  if (isNaN(reportId)) {
+    res.status(400).json({ error: "Invalid report ID" });
+    return;
+  }
+
+  try {
+    const [report] = await db
+      .select()
+      .from(reportsTable)
+      .where(eq(reportsTable.id, reportId));
+
+    if (!report || !report.pdfPath) {
+      res.status(404).json({ error: "PDF not found" });
+      return;
+    }
+
+    if (!fs.existsSync(report.pdfPath)) {
+      res.status(404).json({ error: "PDF file not found on disk" });
+      return;
+    }
+
+    const safeName = (report.projectName ?? `report-${report.id}`)
+      .replace(/[^a-zA-Z0-9-_ ]/g, "")
+      .replace(/\s+/g, "-")
+      .toLowerCase();
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeName}-site-readiness.pdf"`
+    );
+    fs.createReadStream(report.pdfPath).pipe(res);
+  } catch (err) {
+    req.log.error({ err }, "Failed to serve PDF");
+    res.status(500).json({ error: "Failed to serve PDF" });
+  }
+});
+
+// GET /api/reports/:reportId/screenshots/:filename
+router.get("/:reportId/screenshots/:filename", async (req: Request, res: Response) => {
+  const reportId = parseInt(String(req.params.reportId), 10);
+  const filename = path.basename(String(req.params.filename));
+
+  if (isNaN(reportId) || !filename.match(/^frame_\d+\.jpg$/)) {
+    res.status(400).json({ error: "Invalid request" });
+    return;
+  }
+
+  const screenshotDirs = fs
+    .readdirSync(SCREENSHOTS_DIR)
+    .filter((d) => fs.statSync(path.join(SCREENSHOTS_DIR, d)).isDirectory());
+
+  for (const dir of screenshotDirs) {
+    const filePath = path.join(SCREENSHOTS_DIR, dir, filename);
+    if (fs.existsSync(filePath)) {
+      const finding = await db
+        .select({ reportId: findingsTable.reportId })
+        .from(findingsTable)
+        .where(eq(findingsTable.reportId, reportId))
+        .limit(1);
+
+      if (finding.length > 0) {
+        res.setHeader("Content-Type", "image/jpeg");
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.status(404).json({ error: "Screenshot not found" });
+});
+
+export default router;

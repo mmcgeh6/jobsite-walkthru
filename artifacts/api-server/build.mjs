@@ -60,6 +60,8 @@ async function buildAll() {
       "@mikro-orm/*",
       "@grpc/*",
       "@swc/*",
+      "pdfkit",
+      "fontkit",
       "@aws-sdk/*",
       "@azure/*",
       "@opentelemetry/*",
