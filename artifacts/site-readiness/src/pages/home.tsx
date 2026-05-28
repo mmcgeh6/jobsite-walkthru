@@ -63,13 +63,12 @@ export function Home() {
   const handleGenerate = () => {
     if (!file) return;
     
-    const formData = new FormData();
-    formData.append("video", file);
-    if (projectName.trim()) {
-      formData.append("project_name", projectName.trim());
-    }
-    
-    generateMutation.mutate({ data: formData as any }, {
+    generateMutation.mutate({
+      data: {
+        video: file,
+        ...(projectName.trim() ? { project_name: projectName.trim() } : {}),
+      }
+    }, {
       onSuccess: (report) => {
         toast({
           title: "Report Generated",
