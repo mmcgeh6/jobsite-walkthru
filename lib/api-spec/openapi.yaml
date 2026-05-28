@@ -3,13 +3,15 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Site Readiness Report API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: reports
+    description: Site readiness report operations
 paths:
   /healthz:
     get:
@@ -24,6 +26,117 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /reports:
+    get:
+      operationId: listReports
+      tags: [reports]
+      summary: List all generated reports
+      responses:
+        "200":
+          description: List of reports
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ReportSummary"
+
+  /reports/generate:
+    post:
+      operationId: generateReport
+      tags: [reports]
+      summary: Upload a walkthrough video and generate a site readiness report
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/ReportGenerateInput"
+      responses:
+        "200":
+          description: Report generated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/{reportId}:
+    get:
+      operationId: getReport
+      tags: [reports]
+      summary: Get a report by ID
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Report details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/{reportId}/pdf:
+    get:
+      operationId: downloadReportPdf
+      tags: [reports]
+      summary: Download the PDF for a report
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: PDF file
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/stats:
+    get:
+      operationId: getReportStats
+      tags: [reports]
+      summary: Get summary statistics across all reports
+      responses:
+        "200":
+          description: Statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportStats"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +147,129 @@ components:
       required:
         - status
 
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+
+    ReportGenerateInput:
+      type: object
+      properties:
+        video:
+          type: string
+          format: binary
+          description: The walkthrough video file (MP4)
+        project_name:
+          type: ["string", "null"]
+          description: Optional project name
+      required:
+        - video
+
+    Finding:
+      type: object
+      properties:
+        id:
+          type: integer
+        timestamp:
+          type: string
+          description: "MM:SS format"
+        title:
+          type: string
+        location:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum: ["NOT READY", "NEEDS ATTENTION", "READY"]
+        trade:
+          type: ["string", "null"]
+        screenshot_url:
+          type: ["string", "null"]
+          description: URL to the extracted frame screenshot
+      required:
+        - id
+        - timestamp
+        - title
+        - location
+        - description
+        - status
+
+    Report:
+      type: object
+      properties:
+        id:
+          type: integer
+        project_name:
+          type: ["string", "null"]
+        walkthrough_date:
+          type: ["string", "null"]
+        summary:
+          type: string
+        overall_status:
+          type: string
+          enum: ["NOT READY", "PARTIALLY READY", "READY"]
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/Finding"
+        action_items_for_gc:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+        pdf_url:
+          type: ["string", "null"]
+      required:
+        - id
+        - summary
+        - overall_status
+        - findings
+        - action_items_for_gc
+        - created_at
+
+    ReportSummary:
+      type: object
+      properties:
+        id:
+          type: integer
+        project_name:
+          type: ["string", "null"]
+        overall_status:
+          type: string
+          enum: ["NOT READY", "PARTIALLY READY", "READY"]
+        findings_count:
+          type: integer
+        created_at:
+          type: string
+        pdf_url:
+          type: ["string", "null"]
+      required:
+        - id
+        - overall_status
+        - findings_count
+        - created_at
+
+    ReportStats:
+      type: object
+      properties:
+        total_reports:
+          type: integer
+        not_ready_count:
+          type: integer
+        partially_ready_count:
+          type: integer
+        ready_count:
+          type: integer
+        total_findings:
+          type: integer
+      required:
+        - total_reports
+        - not_ready_count
+        - partially_ready_count
+        - ready_count
+        - total_findings
