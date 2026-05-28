@@ -25,6 +25,7 @@ export async function generatePdf(
     const doc = new PDFDocument({
       size: "LETTER",
       margins: { top: 60, bottom: 60, left: 60, right: 60 },
+      bufferPages: true,
     });
 
     const stream = fs.createWriteStream(outputPath);
@@ -268,6 +269,7 @@ export async function generatePdf(
         );
     }
 
+    doc.flushPages();
     doc.end();
 
     stream.on("finish", resolve);
