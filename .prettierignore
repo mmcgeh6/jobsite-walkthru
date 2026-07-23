@@ -1,0 +1,9 @@
+node_modules
+dist
+pnpm-lock.yaml
+*.tsbuildinfo
+artifacts/api-server/uploads
+attached_assets
+lib/api-client-react/src/generated
+lib/api-zod/src/generated
+artifacts/mockup-sandbox/src/.generated
