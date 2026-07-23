@@ -1,0 +1,15 @@
+# Code owners for Texas Metal Site Visit.
+#
+# Owners are auto-requested for review on pull requests that touch matching
+# paths. Branch protection currently requires 0 approvals, so this file routes
+# review requests and notifications — it does not block merges.
+#
+# Syntax: https://docs.github.com/articles/about-code-owners
+
+# Default owner for everything.
+*       @brunoTACL
+
+# Generated API clients: change the spec, not the output. The spec owner reviews.
+/lib/api-spec/          @brunoTACL
+/lib/api-client-react/  @brunoTACL
+/lib/api-zod/           @brunoTACL
