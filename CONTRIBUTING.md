@@ -1,0 +1,129 @@
+# Contributing
+
+Thanks for working on the Texas Metal Site Visit application. This document is
+the source of truth for how change lands in this repository. Read it once before
+your first pull request.
+
+## Toolchain
+
+This is a **pnpm workspace**. The root `preinstall` script hard-fails any other
+package manager — `npm install` and `yarn` will not work, by design.
+
+| Tool | Version | Notes |
+|------|---------|-------|
+| Node | 22.18+ | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The Replit runtime pins Node 24 (`.replit`); local dev and the forthcoming CI target the 22.x line. |
+| pnpm | 10.x | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0). |
+
+```bash
+corepack enable          # makes the pnpm shim available on PATH
+pnpm install             # installs all workspace packages
+```
+
+Then create a `.env` at the repo root with the variables the app needs — at
+minimum `DATABASE_URL` (Postgres) and `GEMINI_API_KEY`; the dev launchers also
+read `API_PORT` / `WEB_PORT`. The API and the database layer throw on startup if
+their variables are missing. If a `.env.example` is present in your checkout,
+copy it as a starting point (`cp .env.example .env`). **Never commit `.env`.**
+
+### Packages
+
+```
+artifacts/
+  api-server        Express 5 API (report generation, PDF, Gemini)
+  site-readiness    React + Vite front end
+  mockup-sandbox    scratch UI artifact — not shipped
+lib/
+  api-spec          OpenAPI source of truth (openapi.yaml) + Orval config
+  api-client-react  GENERATED from api-spec — do not hand-edit
+  api-zod           GENERATED from api-spec — do not hand-edit
+  db                Drizzle schema + Postgres pool
+```
+
+`lib/api-client-react` and `lib/api-zod` are produced by Orval from
+`lib/api-spec/openapi.yaml`. **Never hand-edit generated files** — change the
+spec and regenerate. A reviewer will reject a diff that edits generated output
+directly.
+
+## Everyday commands
+
+Run from the repo root:
+
+| Purpose | Command |
+|---------|---------|
+| Typecheck everything | `pnpm run typecheck` |
+| Typecheck the shared libs only | `pnpm run typecheck:libs` |
+| Build (typecheck + per-package build) | `pnpm run build` |
+| Run the API in dev | `pnpm --filter @workspace/api-server run dev` |
+| Run the web app in dev | `pnpm --filter @workspace/site-readiness run dev` |
+| Push the Drizzle schema to a database | `pnpm --filter @workspace/db run push` |
+
+If your checkout has the `scripts/` helper wrappers (`dev-api.sh`, `dev-web.sh`,
+`db-push.sh`), they run the same commands and additionally load variables from
+`.env` and set default ports — a convenience, not a requirement.
+
+There is no automated test runner yet — that arrives with the verification
+baseline (Epic 0, "vitest + CI"). Until then, `pnpm run typecheck` is the gate.
+
+## Branching model
+
+This repository is **trunk-based on `main`**. There is no `develop` branch yet;
+a long-lived integration branch will be introduced only once a staging
+environment exists (the Render migration epic).
+
+```
+feature branch  →  pull request  →  checks green  →  squash merge  →  main
+```
+
+The "checks green" gate is a local `pnpm run typecheck` today. It becomes an
+automated CI status check once the verification baseline (Epic 0, "vitest + CI")
+lands and the check is marked required on `main`. Until that workflow exists,
+run the typecheck yourself before asking for a merge.
+
+1. Branch off the latest `main`. Name the branch `<type>/<short-slug>`, where
+   `<type>` is a Conventional Commit type: `feat/`, `fix/`, `chore/`, `docs/`,
+   `refactor/`, `test/`, `perf/`. Example: `fix/video-mime-type`.
+2. Keep the branch focused — one logical change. Small PRs get reviewed faster.
+3. Open a pull request against `main` and fill in the template.
+4. `main` is protected: no direct pushes, no force-pushes, no deletion. Every
+   change goes through a PR.
+5. **Merges are squash-only.** The pull request *title* becomes the single
+   commit message on `main`, so write the PR title as a Conventional Commit
+   (`fix(api-server): preserve video MIME type sent to Gemini`). This keeps
+   `main`'s history linear and machine-readable for future release automation.
+6. The branch is deleted automatically on merge.
+
+### Do not merge your own work without a human check
+
+Even though the current protection does not *require* a second approver (the
+team is small), **nobody merges unreviewed**. The checks must be green (a local
+`pnpm run typecheck` today, automated CI once Epic 0 lands) and a human must read
+the diff before the merge button is pressed. Automation never merges on its own.
+
+## Commit messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+<type>(<optional scope>): <imperative summary>
+```
+
+Because merges are squashed, the commit that matters is the PR title. Individual
+commits on your branch can be scratch — they get collapsed.
+
+## Security
+
+- **Never commit secrets.** `.env`, tokens, API keys, and credentials stay out
+  of git. Use `.env.example` (values blanked) to document required variables.
+- **Do not weaken the supply-chain guard.** `pnpm-workspace.yaml` sets
+  `minimumReleaseAge: 1440` (a 24-hour quarantine on new npm releases). Do not
+  lower it, disable it, or add packages to the exclude list to route around it.
+  If a security fix is genuinely blocked by the window, raise it in review.
+- The upload and report endpoints have no authentication in front of them yet;
+  treat any change on those paths as security-sensitive and call it out in your
+  PR.
+
+## Definition of done
+
+A change is done when: it builds, `pnpm run typecheck` passes, a human has read
+every line of the diff, the PR checklist is satisfied, and any acceptance
+criteria on the linked ClickUp card are met.
