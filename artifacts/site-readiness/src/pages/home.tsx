@@ -80,7 +80,7 @@ export function Home() {
       onError: (error) => {
         toast({
           title: "Generation Failed",
-          description: error.error || "An error occurred during analysis.",
+          description: error.data?.error || "An error occurred during analysis.",
           variant: "destructive"
         });
       }

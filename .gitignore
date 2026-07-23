@@ -47,3 +47,11 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Secrets — never commit real values; .env.example is the tracked template
+.env
+.env.*
+!.env.example
+
+# Runtime uploads: client jobsite video frames and generated PDFs
+artifacts/api-server/uploads/
