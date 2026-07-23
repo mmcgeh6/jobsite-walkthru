@@ -66,6 +66,22 @@ export default defineConfig({
     fs: {
       strict: true,
     },
+    // The generated API client requests /api relative to the page origin. On
+    // Replit the deployment router forwarded that to the API server; locally
+    // the dev server has to proxy it. Unset in CI/build, where it is unused.
+    ...(process.env.API_PROXY_TARGET
+      ? {
+          proxy: {
+            "/api": {
+              target: process.env.API_PROXY_TARGET,
+              changeOrigin: true,
+              // Video analysis can run for several minutes.
+              timeout: 15 * 60 * 1000,
+              proxyTimeout: 15 * 60 * 1000,
+            },
+          },
+        }
+      : {}),
   },
   preview: {
     port,
