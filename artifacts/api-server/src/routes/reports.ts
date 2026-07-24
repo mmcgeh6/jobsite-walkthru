@@ -175,31 +175,46 @@ router.post(
         };
       });
 
-      const [insertedReport] = await db
-        .insert(reportsTable)
-        .values({
-          projectName: geminiResult.project_name ?? projectName,
-          walkthroughDate: geminiResult.walkthrough_date,
-          summary: geminiResult.summary,
-          overallStatus: geminiResult.overall_status,
-          actionItemsForGc: geminiResult.action_items_for_gc,
-          pdfPath: null,
-        })
-        .returning();
+      // Write the report and its findings atomically. Without this, a failed
+      // findings insert (a malformed finding hitting a notNull column is the
+      // realistic trigger) leaves a committed report row with zero findings and
+      // a null pdfPath that the list endpoint renders as a real report, with no
+      // cleanup path. Every statement here MUST use tx, not db — a db call would
+      // silently run outside the transaction and reintroduce the exact bug.
+      const insertedReport = await db.transaction(async (tx) => {
+        const [report] = await tx
+          .insert(reportsTable)
+          .values({
+            projectName: geminiResult.project_name ?? projectName,
+            walkthroughDate: geminiResult.walkthrough_date,
+            summary: geminiResult.summary,
+            overallStatus: geminiResult.overall_status,
+            actionItemsForGc: geminiResult.action_items_for_gc,
+            pdfPath: null,
+          })
+          .returning();
 
-      await db.insert(findingsTable).values(
-        findingsWithScreenshots.map((f, idx) => ({
-          reportId: insertedReport.id,
-          findingOrder: idx + 1,
-          timestamp: f.timestamp,
-          title: f.title,
-          location: f.location,
-          description: f.description,
-          status: f.status,
-          trade: f.trade ?? null,
-          screenshotPath: f.screenshotPath ?? null,
-        }))
-      );
+        // Drizzle's .values([]) throws on an empty array, and a walkthrough with
+        // zero findings is a legitimate outcome (a fully-ready site). Guard it so
+        // a clean report does not turn into a 500.
+        if (findingsWithScreenshots.length > 0) {
+          await tx.insert(findingsTable).values(
+            findingsWithScreenshots.map((f, idx) => ({
+              reportId: report.id,
+              findingOrder: idx + 1,
+              timestamp: f.timestamp,
+              title: f.title,
+              location: f.location,
+              description: f.description,
+              status: f.status,
+              trade: f.trade ?? null,
+              screenshotPath: f.screenshotPath ?? null,
+            })),
+          );
+        }
+
+        return report;
+      });
 
       const pdfFilename = pdfStorageFilename(
         insertedReport.id,
@@ -209,6 +224,12 @@ router.post(
 
       await generatePdf(geminiResult, findingsWithScreenshots, projectName ?? geminiResult.project_name ?? "Unnamed Project", pdfPath);
 
+      // Deliberately outside the transaction above: generatePdf writes to the
+      // filesystem and takes seconds, and holding a database transaction open
+      // across it would pin a pool connection for the duration. The report and
+      // its findings are already durable here; a failure updating pdfPath leaves
+      // it null, which the list and detail endpoints already handle by omitting
+      // the download link.
       await db
         .update(reportsTable)
         .set({ pdfPath })
