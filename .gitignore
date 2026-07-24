@@ -55,3 +55,4 @@ Thumbs.db
 
 # Runtime uploads: client jobsite video frames and generated PDFs
 artifacts/api-server/uploads/
+.gstack/
