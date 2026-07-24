@@ -1,6 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
-import path from "path";
 import { logger } from "./logger";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -64,17 +63,90 @@ export interface GeminiReportResult {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function analyzeVideo(videoPath: string): Promise<GeminiReportResult> {
-  logger.info({ videoPath }, "Uploading video to Gemini Files API");
+// The exact video MIME strings the Gemini API documents as supported, verbatim.
+// Source: https://ai.google.dev/gemini-api/docs/video-understanding (checked
+// 2026-07-24). Note Gemini uses "video/mov", not "video/quicktime", and does not
+// list MKV. This will still drift — correct it from real upload logs when field
+// testing (86bb0vkrm) runs.
+const SUPPORTED_VIDEO_MIME_TYPES = new Set([
+  "video/mp4",
+  "video/mpeg",
+  "video/mov",
+  "video/avi",
+  "video/x-flv",
+  "video/mpg",
+  "video/webm",
+  "video/wmv",
+  "video/3gpp",
+]);
 
-  const videoBuffer = fs.readFileSync(videoPath);
-  const videoBlob = new Blob([videoBuffer], { type: "video/mp4" });
+// Browsers report container types with strings Gemini does not use: an iPhone
+// .mov arrives as "video/quicktime", an .avi as "video/x-msvideo". Map those to
+// Gemini's documented spelling before the supported-set check. The iPhone case
+// (quicktime -> mov) is the whole point of this fix — PMs film on phones.
+const MIME_ALIASES: Record<string, string> = {
+  "video/quicktime": "video/mov",
+  "video/x-quicktime": "video/mov",
+  "video/x-msvideo": "video/avi",
+  "video/x-ms-wmv": "video/wmv",
+};
+
+const FALLBACK_VIDEO_MIME_TYPE = "video/mp4";
+
+/**
+ * Resolve a browser-supplied video MIME type to one the Gemini API documents as
+ * supported. Normalizes known browser aliases to Gemini's spelling; anything
+ * unrecognized falls back to video/mp4 rather than failing an upload that works
+ * today. The browser value is a hint about intent, not content, so this never
+ * throws — if it ever gates a security decision it must be replaced with content
+ * sniffing (see plans/004).
+ */
+export function resolveVideoMimeType(received: string): string {
+  // Drop any parameter suffix (e.g. "video/webm; codecs=vp9") — browsers may
+  // send one, and it would otherwise miss the supported-set match and fall back.
+  const normalized = received.split(";")[0].trim().toLowerCase();
+  const resolved = MIME_ALIASES[normalized] ?? normalized;
+  if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
+    return resolved;
+  }
+  logger.warn({ receivedMimeType: received }, "Unrecognized video MIME type, falling back to video/mp4");
+  return FALLBACK_VIDEO_MIME_TYPE;
+}
+
+// Gemini's file displayName is capacity-limited and the uploader's original
+// filename is browser-controlled and unbounded, so clamp it (and cover an empty
+// name) before it reaches the API.
+const MAX_DISPLAY_NAME_LENGTH = 255;
+
+export function toDisplayName(originalName: string): string {
+  const trimmed = originalName.trim();
+  if (!trimmed) {
+    return "walkthrough-video";
+  }
+  return trimmed.slice(0, MAX_DISPLAY_NAME_LENGTH);
+}
+
+export interface AnalyzeVideoInput {
+  /** Absolute path to the uploaded video on local disk. */
+  videoPath: string;
+  /** MIME type as reported by the upload, e.g. "video/quicktime". */
+  mimeType: string;
+  /** The uploader's original filename, used only as a Gemini display name. */
+  displayName: string;
+}
+
+export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiReportResult> {
+  const resolvedMimeType = resolveVideoMimeType(input.mimeType);
+  logger.info({ videoPath: input.videoPath, mimeType: resolvedMimeType }, "Uploading video to Gemini Files API");
+
+  const videoBuffer = fs.readFileSync(input.videoPath);
+  const videoBlob = new Blob([videoBuffer], { type: resolvedMimeType });
 
   const uploadedFile = await ai.files.upload({
     file: videoBlob,
     config: {
-      mimeType: "video/mp4",
-      displayName: path.basename(videoPath),
+      mimeType: resolvedMimeType,
+      displayName: toDisplayName(input.displayName),
     },
   });
 
@@ -108,7 +180,7 @@ export async function analyzeVideo(videoPath: string): Promise<GeminiReportResul
           {
             fileData: {
               fileUri: fileInfo.uri!,
-              mimeType: "video/mp4",
+              mimeType: resolvedMimeType,
             },
           },
           { text: SYSTEM_PROMPT },
