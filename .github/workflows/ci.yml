@@ -16,7 +16,13 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
+      # persist-credentials: false so the GITHUB_TOKEN is not left in the
+      # checkout's git config where a lifecycle script from an untrusted PR
+      # could read it. This job installs with scripts (typecheck/test need the
+      # built deps), so removing the token is the hardening that applies here.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
