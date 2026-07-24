@@ -1,0 +1,13 @@
+# Keep the Docker build context lean and reproducible.
+**/node_modules
+**/dist
+.git
+.github
+plans
+docs
+attached_assets
+**/*.log
+.env
+.env.*
+!.env.example
+**/.replit-artifact
