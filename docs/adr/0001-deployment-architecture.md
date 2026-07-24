@@ -71,27 +71,38 @@ Constraints and decisions already documented (07/17 call + repo review):
 
 ## Firm monthly cost (for Julie)
 
+Re-validated 2026-07-23 against live vendor pricing plus an independent cross-check.
 Two invoices: the TACL-managed platform, plus Google's Gemini usage. Dropbox is on
-TME's existing account (no new bill).
+TME's existing account (no new bill to this budget — but see risk R9).
 
-| | Pilot (Supabase Free, low volume) | Production (~100 visits/mo) |
-|---|---|---|
-| Render web service | Starter $7 | Standard $25 |
-| Render worker | Standard $25 | Standard $25 |
-| Render static site | $0 | $0 |
-| Render workspace | Hobby $0 | Hobby $0 (Pro $25 if scaling/zero-downtime needed) |
-| Supabase | Free $0 | Pro $25 (Postgres + Auth + 100GB storage) |
-| **Platform subtotal** | **~$32/mo** | **~$75/mo** |
-| Gemini (Google, variable) | ~$5–10/mo | ~$10–25/mo (halved by `media_resolution:low`) |
-| Dropbox | TME's account | TME's account |
-| **All-in** | **~$37–42/mo** | **~$85–100/mo** |
+| Line | Pilot (~10/mo) | Production (~100/mo) | Source / confidence |
+|---|---|---|---|
+| Render web service | Starter 512MB $7 | Starter 512MB $7 | render.com — high spec / med price |
+| Render worker | Standard 2GB $25 | Standard 2GB $25 | same |
+| Render static site | $0 | $0 | render.com/docs/free — high |
+| Render workspace | Hobby $0 | Hobby $0 | new-workspace-plans — high (25 svc, 5GB bw) |
+| Render bandwidth | $0 (~2GB < 5GB incl.) | ~$3 (~20GB, $0.15/GB over) | high |
+| Supabase | Free $0 | Pro $25 | supabase.com/pricing — high |
+| Gemini (Google, variable) | ~$0.30–1.20 | ~$3–12 | ai.google.dev — high |
+| Dropbox | TME's account | TME's account | — |
+| **All-in** | **~$33/mo** | **~$63–72/mo (budget $70)** | |
 
-**This is materially higher than the doc's original "$20–30/mo" rough guess**, for two
-honest reasons that predate this analysis: (1) async requires a second compute service
-(worker), and (2) Supabase Pro + the Gemini bill were not counted. Surfacing this now
-is the point — a firm number Julie can budget against, not a surprise later. The only
-variable-cost line is Gemini, capped by `media_resolution:low` and bounded by the
-6-month Dropbox video purge.
+Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to Pro
+4GB): **~$95–110/mo** — every escalation path below is individually controllable.
+
+**Firm findings, verified:**
+- Gemini bills only on video **duration + resolution, not file size**: default ~300
+  tok/sec (258/frame @1fps + 32 audio), low ~100 tok/sec. A 20-min video = ~$0.05
+  (low) to ~$0.12 (default) per report; 2.5 Flash has **no >200k-token tier**. The
+  earlier "$10–25/mo" guess was wrong; the real Gemini line is ~$3–12/mo at 100/mo.
+- The web tier can be **Starter $7** (async: it stream-receives the upload to disk and
+  enqueues; only the worker holds video in RAM). Both Render figures come from a
+  JS-rendered pricing page no tool could read directly — corroborated across Render's
+  own docs + its "$13/mo Starter+Postgres example," but confirm the two compute prices
+  live on render.com/pricing before quoting a contractual number.
+- This is still above the doc's original "$20–30/mo" guess (which predated the async
+  worker and Supabase Pro), but the production number is **~$70, not ~$85–100** as an
+  earlier draft of this ADR stated.
 
 ## Consequences / risks (from the gstack adversarial review)
 
@@ -115,9 +126,23 @@ variable-cost line is Gemini, capped by `media_resolution:low` and bounded by th
 - **R8 — runtime `external[]` deps:** the Docker/runtime image must ship
   `node_modules` with the pnpm store intact so pdfkit can read its `.afm` fonts and
   `@google/genai` resolves at runtime.
+- **R9 — the client's Dropbox plan is a real dependency (not free at volume):** at
+  100 visits/mo × ~100MB, ~10GB/mo of new video accrues; with 6-month retention that
+  is ~60GB standing. Dropbox Basic (2GB) breaks in weeks — TME needs Plus/Business.
+  Cost is theirs, but the plan must be confirmed or the auto-save fails. Watch Dropbox
+  API rate limits under bursts.
+- **R10 — Supabase Free pauses after 1 week idle:** fine only for a regularly-used
+  pilot; a production or intermittently-used app must be on Pro ($25) or run a
+  keep-alive. Do not ship a client pilot on Free without this understood.
+- **R11 — worker is always-on ($25 fixed, no scale-to-zero):** for a low-volume pilot
+  a mostly-idle 2GB worker dominates cost; collapsing web+worker into one Standard 2GB
+  service with an in-process queue is $25 total instead of $32, at the cost of the
+  concurrency isolation the split buys.
 
 ## Open business inputs (ask Marcus/Julie — not architecture)
 
-1. Confirm the ~$40 pilot / ~$85–100 production number against Julie's budget.
+1. Confirm the **~$33 pilot / ~$70 production** number (worst case ~$95–110) against
+   Julie's budget. Note the two Render compute prices want a 60-second live confirm.
 2. Final video-retention period (Epic 6 default 6 months, "TBC with Julie/Ryan").
 3. Confirm nothing in the undocumented 7/20 call contradicts "Supabase in."
+4. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
