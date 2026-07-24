@@ -10,7 +10,7 @@
     "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck",
     "test": "pnpm -r --if-present run test",
     "format:check": "prettier --check .",
-    "prepare": "husky || true"
+    "prepare": "if command -v husky >/dev/null 2>&1; then husky; fi"
   },
   "private": true,
   "devDependencies": {
