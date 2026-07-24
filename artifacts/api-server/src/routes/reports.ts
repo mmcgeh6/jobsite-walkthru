@@ -3,6 +3,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import os from "os";
+import { randomUUID } from "crypto";
 import { db } from "@workspace/db";
 import { reportsTable, findingsTable } from "@workspace/db";
 import { eq, desc, count, sql } from "drizzle-orm";
@@ -13,6 +14,7 @@ import {
   pdfStorageFilename,
   pdfDownloadFilename,
 } from "../lib/report-filenames";
+import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -131,7 +133,15 @@ router.post(
 
     const projectName = (req.body.project_name as string | undefined) ?? null;
     const tempVideoPath = videoFile.path;
-    const reportScreenshotsDir = path.join(SCREENSHOTS_DIR, `report_${Date.now()}`);
+    // A per-report directory with a collision-proof name. The report id is not
+    // known yet (the row is inserted after frame extraction), and Date.now()
+    // alone can collide for two reports generated in the same millisecond —
+    // which would point both reports' findings at the same file and defeat the
+    // ownership check on the read path. A UUID cannot collide.
+    const reportScreenshotsDir = path.join(
+      SCREENSHOTS_DIR,
+      `report_${randomUUID()}`,
+    );
 
     try {
       req.log.info({ projectName, videoSize: videoFile.size, mimeType: videoFile.mimetype }, "Starting report generation");
@@ -339,28 +349,25 @@ router.get("/:reportId/screenshots/:filename", async (req: Request, res: Respons
     return;
   }
 
-  const screenshotDirs = fs
-    .readdirSync(SCREENSHOTS_DIR)
-    .filter((d) => fs.statSync(path.join(SCREENSHOTS_DIR, d)).isDirectory());
+  // Authorization: only serve a screenshot that belongs to THIS report. Look up
+  // the report's own findings and match the requested file against their stored
+  // paths. The previous version scanned every report's directory and served the
+  // first filename match, checking only that the report had some finding — so a
+  // request for one report's URL could return another report's frame, now that
+  // screenshots share positional names across reports.
+  const findings = await db
+    .select({ screenshotPath: findingsTable.screenshotPath })
+    .from(findingsTable)
+    .where(eq(findingsTable.reportId, reportId));
 
-  for (const dir of screenshotDirs) {
-    const filePath = path.join(SCREENSHOTS_DIR, dir, filename);
-    if (fs.existsSync(filePath)) {
-      const finding = await db
-        .select({ reportId: findingsTable.reportId })
-        .from(findingsTable)
-        .where(eq(findingsTable.reportId, reportId))
-        .limit(1);
-
-      if (finding.length > 0) {
-        res.setHeader("Content-Type", "image/jpeg");
-        fs.createReadStream(filePath).pipe(res);
-        return;
-      }
-    }
+  const ownedPath = resolveOwnedScreenshotPath(findings, filename);
+  if (!ownedPath || !fs.existsSync(ownedPath)) {
+    res.status(404).json({ error: "Screenshot not found" });
+    return;
   }
 
-  res.status(404).json({ error: "Screenshot not found" });
+  res.setHeader("Content-Type", "image/jpeg");
+  fs.createReadStream(ownedPath).pipe(res);
 });
 
 export default router;
