@@ -67,7 +67,7 @@ export function ReportDetail() {
             <div className="flex items-center gap-3">
               {report.pdf_url && (
                 <Button asChild className="bg-primary-foreground text-primary hover:bg-primary-foreground/90 rounded-none font-bold uppercase tracking-widest" size="lg">
-                  <a href={report.pdf_url} target="_blank" rel="norenoopener noreferrer">
+                  <a href={report.pdf_url} target="_blank" rel="noopener noreferrer">
                     <Download className="w-4 h-4 mr-2" />
                     Download PDF
                   </a>
