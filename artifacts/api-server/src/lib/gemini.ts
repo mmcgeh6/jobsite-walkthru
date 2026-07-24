@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
+import { z } from "zod/v4";
 import { logger } from "./logger";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -42,24 +43,39 @@ const RESPONSE_SCHEMA = {
   required: ["summary", "overall_status", "findings", "action_items_for_gc"],
 };
 
-export interface GeminiFinding {
-  id: number;
-  timestamp: string;
-  title: string;
-  location: string;
-  description: string;
-  status: "NOT READY" | "NEEDS ATTENTION" | "READY";
-  trade: string | null;
-}
+// Runtime validation for what Gemini actually returns. RESPONSE_SCHEMA above
+// tells the model what to produce; this checks that the response really matches
+// before it flows into notNull database columns. The two describe the same
+// contract from opposite sides and MUST be edited together.
+//
+// project_name, walkthrough_date, and trade are not in RESPONSE_SCHEMA's
+// `required` lists, so the model may omit them entirely. `.default(null)` accepts
+// both an explicit null and an absent key, normalizing both to null — without it
+// a legitimately-shaped response would be rejected.
+const GeminiFindingSchema = z.object({
+  id: z.number().int(),
+  timestamp: z.string(),
+  title: z.string(),
+  location: z.string(),
+  description: z.string(),
+  status: z.enum(["NOT READY", "NEEDS ATTENTION", "READY"]),
+  trade: z.string().nullable().default(null),
+});
 
-export interface GeminiReportResult {
-  project_name: string | null;
-  walkthrough_date: string | null;
-  summary: string;
-  overall_status: "NOT READY" | "PARTIALLY READY" | "READY";
-  findings: GeminiFinding[];
-  action_items_for_gc: string[];
-}
+export const GeminiReportResultSchema = z.object({
+  project_name: z.string().nullable().default(null),
+  walkthrough_date: z.string().nullable().default(null),
+  summary: z.string(),
+  overall_status: z.enum(["NOT READY", "PARTIALLY READY", "READY"]),
+  findings: z.array(GeminiFindingSchema),
+  action_items_for_gc: z.array(z.string()),
+});
+
+// Types are derived from the schemas so the validator and the type can never
+// drift apart. The exported names are unchanged, so downstream imports (e.g.
+// pdf-generator.ts) are untouched.
+export type GeminiFinding = z.infer<typeof GeminiFindingSchema>;
+export type GeminiReportResult = z.infer<typeof GeminiReportResultSchema>;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -196,17 +212,45 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
   const text = response.text;
   logger.info({ textLength: text?.length }, "Received response from Gemini");
 
-  if (!text) {
-    throw new Error("Empty response from Gemini");
-  }
-
-  const result = JSON.parse(text) as GeminiReportResult;
-
+  // Analysis is done with the uploaded file, so delete it now — before any
+  // throw below — so a malformed response does not leave it orphaned on the
+  // Gemini side. Cleanup failure is non-fatal.
   try {
     await ai.files.delete({ name: uploadedFile.name! });
   } catch (err) {
     logger.warn({ err }, "Failed to delete uploaded Gemini file");
   }
 
-  return result;
+  if (!text) {
+    throw new Error("Empty response from Gemini");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    // Do NOT log `err` directly: a JSON.parse SyntaxError message embeds a
+    // snippet of the invalid input, which here is raw model output. Log only
+    // the error name and the length — enough to diagnose, nothing leaked.
+    logger.error(
+      { errorName: err instanceof Error ? err.name : typeof err, textLength: text.length },
+      "Gemini returned non-JSON output",
+    );
+    throw new Error("Gemini returned a malformed response");
+  }
+
+  // safeParse (not parse) so the specific failing paths are logged before we
+  // throw. The thrown messages are deliberately generic and free of raw model
+  // output: reports.ts catches this error and puts err.message in the 500 body,
+  // so it reaches the client.
+  const validation = GeminiReportResultSchema.safeParse(parsed);
+  if (!validation.success) {
+    logger.error(
+      { issues: validation.error.issues },
+      "Gemini response failed schema validation",
+    );
+    throw new Error("Gemini returned a response in an unexpected shape");
+  }
+
+  return validation.data;
 }

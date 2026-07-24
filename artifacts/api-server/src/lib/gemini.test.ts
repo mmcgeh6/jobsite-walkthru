@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { resolveVideoMimeType, toDisplayName } from "./gemini";
+import {
+  resolveVideoMimeType,
+  toDisplayName,
+  GeminiReportResultSchema,
+} from "./gemini";
 
 // resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts. The
 // rest of the module (analyzeVideo) uploads to the Gemini Files API and polls
@@ -50,5 +54,83 @@ describe("toDisplayName", () => {
   it("clamps an overlong browser-supplied name to 255 chars", () => {
     const long = "a".repeat(400) + ".mov";
     expect(toDisplayName(long)).toHaveLength(255);
+  });
+});
+
+// The whole point of validating Gemini output: a malformed response must fail
+// here, at the boundary, with a legible issue — not two layers away as a notNull
+// database error. A complete, valid response is the baseline the invalid cases
+// mutate.
+const validResponse = {
+  project_name: "136 30th",
+  walkthrough_date: "2026-07-24",
+  summary: "Site is partially ready.",
+  overall_status: "PARTIALLY READY",
+  findings: [
+    {
+      id: 1,
+      timestamp: "00:12",
+      title: "Sheetrock needs tape and float",
+      location: "North wall",
+      description: "Drywall is hung but untaped.",
+      status: "NEEDS ATTENTION",
+      trade: "Drywall",
+    },
+  ],
+  action_items_for_gc: ["Schedule drywall finishing"],
+};
+
+describe("GeminiReportResultSchema", () => {
+  it("accepts a complete, well-formed response", () => {
+    const result = GeminiReportResultSchema.safeParse(validResponse);
+    expect(result.success).toBe(true);
+  });
+
+  it("defaults the optional fields to null when the model omits them", () => {
+    const { project_name, walkthrough_date, findings, ...rest } = validResponse;
+    const withoutOptionals = {
+      ...rest,
+      findings: findings.map(({ trade, ...f }) => f),
+    };
+    const result = GeminiReportResultSchema.safeParse(withoutOptionals);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.project_name).toBeNull();
+      expect(result.data.walkthrough_date).toBeNull();
+      expect(result.data.findings[0].trade).toBeNull();
+    }
+  });
+
+  it("rejects a finding missing location (the exact notNull case)", () => {
+    const bad = {
+      ...validResponse,
+      findings: [{ ...validResponse.findings[0], location: undefined }],
+    };
+    const result = GeminiReportResultSchema.safeParse(bad);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0].path).toContain("location");
+    }
+  });
+
+  it("rejects an invented overall_status enum value", () => {
+    const result = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      overall_status: "MOSTLY READY",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects a wrong type where an array is required", () => {
+    const result = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      findings: "none",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an empty object", () => {
+    const result = GeminiReportResultSchema.safeParse({});
+    expect(result.success).toBe(false);
   });
 });

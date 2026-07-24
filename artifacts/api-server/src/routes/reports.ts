@@ -161,8 +161,12 @@ router.post(
         fs.mkdirSync(reportScreenshotsDir, { recursive: true });
       }
 
-      const findingsWithScreenshots = geminiResult.findings.map((finding) => {
-        const screenshotFilename = `frame_${finding.id}.jpg`;
+      const findingsWithScreenshots = geminiResult.findings.map((finding, idx) => {
+        // Use the array index, not the model-supplied finding.id: the model can
+        // repeat an id and silently overwrite another finding's frame. idx + 1
+        // keeps the existing 1-based names (validated as /^frame_\d+\.jpg$/) and
+        // matches findingOrder, which is also idx + 1.
+        const screenshotFilename = `frame_${idx + 1}.jpg`;
         const screenshotPath = path.join(reportScreenshotsDir, screenshotFilename);
         const result = extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
         return {
