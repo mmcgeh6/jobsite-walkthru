@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { timestampToSeconds } from "./frame-extractor";
+import {
+  timestampToSeconds,
+  checkFfmpegAvailability,
+} from "./frame-extractor";
 
 // Only timestampToSeconds is exercised here. The module's other exports
 // (getVideoDuration, extractFrame) shell out to ffmpeg/ffprobe, which do not
@@ -31,5 +34,21 @@ describe("timestampToSeconds", () => {
   // today, not what it arguably should do.
   it("returns NaN for non-numeric parts (current behavior)", () => {
     expect(timestampToSeconds("aa:bb")).toBeNaN();
+  });
+});
+
+describe("checkFfmpegAvailability", () => {
+  // Assert on the CONTRACT (shape + never-throws), not on whether ffmpeg happens
+  // to be installed: CI runners and this dev box may or may not have it, and
+  // ffmpeg-static may not publish a binary for every platform. Do NOT strengthen
+  // this into `expect(result.ffmpeg).toBe(true)` — that would be flaky by
+  // construction, and this function runs at startup where a throw takes the
+  // whole server down.
+  it("reports a boolean for each binary and never throws", () => {
+    const result = checkFfmpegAvailability();
+    expect(typeof result.ffmpeg).toBe("boolean");
+    expect(typeof result.ffprobe).toBe("boolean");
+    expect(typeof result.ffmpegPath).toBe("string");
+    expect(result.ffmpegPath.length).toBeGreaterThan(0);
   });
 });

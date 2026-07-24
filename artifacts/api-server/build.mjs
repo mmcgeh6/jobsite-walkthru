@@ -62,6 +62,9 @@ async function buildAll() {
       "@swc/*",
       "pdfkit",
       "fontkit",
+      // ffmpeg-static resolves its binary path relative to its own __dirname;
+      // bundling it would rebase that to dist/ and point at a missing file.
+      "ffmpeg-static",
       "@aws-sdk/*",
       "@azure/*",
       "@opentelemetry/*",
