@@ -49,11 +49,18 @@ services:
       - key: PORT
         value: "3000" # vite.config.ts requires PORT even for `vite build`
     routes:
-      # The generated client calls /api same-origin; proxy it to the api service
-      # (ADR 0001 R6). Update the host after the api service's first deploy.
+      # Order matters — most specific first. Render rewrites use `*` wildcards
+      # (not regex); `*` in destination replays the captured path.
+      # 1) The generated client calls /api same-origin; proxy it to the api
+      #    service (ADR 0001 R6). Update the host after the api's first deploy.
       - type: rewrite
-        source: /api/(.*)
-        destination: https://tme-site-visit-api.onrender.com/api/$1
+        source: /api/*
+        destination: https://tme-site-visit-api.onrender.com/api/*
+      # 2) SPA fallback: the front-end routes client-side (wouter, /reports/:id),
+      #    so a hard refresh on a deep link must serve index.html, not 404.
+      - type: rewrite
+        source: /*
+        destination: /index.html
 
 databases:
   - name: tme-site-visit-db
