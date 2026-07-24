@@ -1,7 +1,9 @@
 # ADR 0001 — Deployment architecture: Render + Dropbox
 
 - **Status:** Accepted (TACL, 2026-07-23; **revised 2026-07-24 — Postgres moved to
-  Render, Supabase dropped**). Decision owner: Bruno (technical lead).
+  Render, Supabase dropped**). **Deployed live 2026-07-24** on the TME Render workspace
+  (API https://tme-site-visit-api.onrender.com, site https://tme-site-visit-web.onrender.com;
+  pending only the real Gemini key). Decision owner: Bruno (technical lead).
 - **2026-07-24 correction:** an earlier revision of this ADR put Postgres, Auth and
   Storage on Supabase, reasoning from the 07/17 project doc that no later reversal was
   documented. That was wrong. A subsequent Bruno/Marcus call **dropped Supabase and put
@@ -51,7 +53,8 @@ reliability hardening are different amounts of work:
   service (the generated client calls `/api` relative to origin — see risk R6).
 
 ### Data / auth / durable storage — Render (no Supabase)
-- **Postgres**: Render managed Postgres, **Basic-256mb ($6/mo)** — the relational data
+- **Postgres**: Render managed Postgres, Basic-256mb — **$10.5/mo as actually provisioned**
+  ($6 compute + Render's default 15GB disk at $0.30/GB = $4.5) — the relational data
   (reports + findings) is small; media never lives here. Drizzle points `DATABASE_URL` at
   it. (Render Postgres **Free is $0 but self-deletes after 30 days** — unusable for a real
   deployment; the smallest paid tier is the floor.)
@@ -93,42 +96,48 @@ reliability hardening are different amounts of work:
 
 ## Firm monthly cost (for Julie)
 
-Re-validated 2026-07-24 against live vendor pricing (Render Postgres tiers pulled
-directly from render.com/pricing). Two invoices: the TACL-managed Render platform, plus
-Google's Gemini usage. Dropbox is on TME's existing account (no new bill to this budget —
-but see risk R9).
+Numbers below are the **actual** figures from Render's Blueprint provisioning on 2026-07-24
+(the pilot line is what Render quoted and billed), not just list pricing. Two invoices: the
+TACL-managed Render platform, plus Google's Gemini usage. Dropbox is on TME's existing
+account (no new bill to this budget — but see risk R9).
 
 | Line | Pilot (~10/mo) | Production (~100/mo) | Source / confidence |
 |---|---|---|---|
 | Render compute | Combined Standard 2GB $25 | Web Starter $7 + Worker Standard $25 = $32 | render.com/pricing — **confirmed** |
-| Render Postgres | Basic-256mb $6 | Basic-256mb $6 | render.com/pricing — **confirmed** |
-| Working-file storage | Render Disk ~$2 | R2 ~$1–3 | render.com / cloudflare — high |
+| Render Postgres | Basic-256mb + 15GB **$10.5** | Basic-256mb + 15GB **$10.5** | Render Blueprint — **actual** |
+| Working-file storage | Render Disk 10GB $2.5 | R2 ~$1–3 | Render Blueprint — actual (pilot) |
 | Render static site | $0 | $0 | render.com/docs/free — high |
-| Render workspace | Hobby $0 | Hobby $0 | new-workspace-plans — high (25 svc, 5GB bw) |
+| Render workspace | see note | see note | TME workspace is on **Pro** |
 | Render bandwidth | $0 (~2GB < 5GB incl.) | ~$3 (~20GB, $0.15/GB over) | high |
 | Gemini (Google, variable) | ~$0.30–1.20 | ~$3–12 | ai.google.dev — high |
 | Dropbox | TME's account | TME's account | — |
-| **All-in** | **~$34/mo** | **~$50–58/mo (budget $70)** | |
+| **All-in** | **~$38/mo** | **~$54–62/mo (budget $70)** | |
 
+The pilot **$38/mo** is the number Render itself showed at deploy (compute $25 + Postgres
+$10.5 + disk $2.5). The Postgres came in at **$10.5, not the $6** an earlier draft quoted —
+the $6 is the compute tier; Render provisions a **default 15GB DB disk** ($4.5) on top.
+Workspace note: the **TME workspace is on Render's Pro plan**, which may carry a workspace
+fee beyond these per-service costs (a pre-existing account setting, shared with FEP/LCA).
 Keeping production on the **combined** Standard 2GB service (no split) holds compute at
-$25 → all-in ~$40–49; split only when concurrency demands it. Realistic worst case
+$25 → all-in ~$44–53; split only when concurrency demands it. Realistic worst case
 (500MB videos, default-resolution Gemini, worker bumped to Pro-4gb $85, Postgres
 Basic-1gb $19): **~$95–130/mo** — every escalation path below is individually
 controllable.
 
 **Firm findings, verified:**
-- **Render Postgres pricing confirmed** from render.com/pricing (2026-07-24): Free $0 but
-  **self-deletes after 30 days** (unusable), Basic-256mb **$6**, Basic-1gb $19, Basic-4gb
-  $75, Pro-4gb $55; Postgres storage $0.30/GB/mo, Persistent Disk $0.25/GB/mo. Our tier is
-  Basic-256mb ($6) — the data is tiny.
+- **Render Postgres, actual:** the Basic-256mb **compute** tier is $6, but Render provisions a
+  default **15GB DB disk** ($0.30/GB = $4.5) on top, so the real line is **$10.5/mo** (seen at
+  provisioning). Tiers for reference (render.com/pricing): Free $0 but **self-deletes after 30
+  days**, Basic-256mb $6, Basic-1gb $19, Basic-4gb $75, Pro-4gb $55. The data is tiny; the
+  15GB is Render's floor, not our need (can't shrink a DB disk after creation).
 - Gemini bills only on video **duration + resolution, not file size**: default ~300
   tok/sec (258/frame @1fps + 32 audio), low ~100 tok/sec. A 20-min video = ~$0.05 (low) to
   ~$0.12 (default) per report; 2.5 Flash has **no >200k-token tier**. Real Gemini line is
   ~$3–12/mo at 100/mo. Lever: set `media_resolution:"low"` in `gemini.ts`.
 - Render compute confirmed: Starter $7, Standard 2GB $25, Pro-4gb $85 (worst-case worker).
-- **Cheaper than the withdrawn Supabase design** (~$63–72 production): dropping Supabase
-  Pro ($25) for Render Postgres ($6) + a few dollars of storage nets ~$15/mo, removes the
-  Supabase-Free-pause failure mode, and collapses the stack to a single vendor and bill.
+- **Still cheaper than the withdrawn Supabase design** (~$63–72 production): dropping Supabase
+  Pro ($25) for Render Postgres ($10.5 all-in) nets ~$14/mo, removes the Supabase-Free-pause
+  failure mode, and collapses the stack to a single vendor and bill.
 
 ## Consequences / risks (from the gstack adversarial review)
 
@@ -173,8 +182,9 @@ controllable.
 
 ## Open business inputs (ask Marcus/Julie — not architecture)
 
-1. Confirm the **~$34 pilot / ~$50–58 production** number (worst case ~$95–130) against
-   Julie's budget. All line items are verified (Render compute and Postgres prices
-   confirmed from render.com/pricing); this is a quotable number.
+1. Confirm the **~$38 pilot / ~$54–62 production** number (worst case ~$95–130) against
+   Julie's budget. The pilot figure is what Render actually provisioned on 2026-07-24 (the
+   Postgres line is $10.5, not the $6 first quoted); this is a real, billed number. Check
+   whether the TME workspace's Pro plan adds a separate workspace fee.
 2. Final video-retention period (Epic 6 default 6 months, "TBC with Julie/Ryan").
 3. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
