@@ -3,6 +3,7 @@ import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
+import { errorHandler } from "./middlewares/error-handler";
 
 const app: Express = express();
 
@@ -36,5 +37,10 @@ app.use((_req, res, next) => {
 });
 
 app.use("/api", router);
+
+// Last: turns errors that escape a route's try/catch into the documented JSON
+// ErrorResponse shape instead of Express's default HTML page. Must stay after
+// the routes — Express only routes errors to middleware registered below them.
+app.use(errorHandler);
 
 export default app;
