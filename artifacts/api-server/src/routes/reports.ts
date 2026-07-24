@@ -6,7 +6,7 @@ import os from "os";
 import { randomUUID } from "crypto";
 import { db } from "@workspace/db";
 import { reportsTable, findingsTable } from "@workspace/db";
-import { eq, desc, count, sql } from "drizzle-orm";
+import { eq, desc, count, inArray } from "drizzle-orm";
 import { analyzeVideo } from "../lib/gemini";
 import { generatePdf } from "../lib/pdf-generator";
 import { extractFrame, getVideoDuration } from "../lib/frame-extractor";
@@ -97,7 +97,7 @@ router.get("/", async (req: Request, res: Response) => {
       const counts = await db
         .select({ reportId: findingsTable.reportId, cnt: count() })
         .from(findingsTable)
-        .where(sql`${findingsTable.reportId} = ANY(${sql.raw(`ARRAY[${reportIds.join(",")}]`)})`)
+        .where(inArray(findingsTable.reportId, reportIds))
         .groupBy(findingsTable.reportId);
       for (const row of counts) {
         findingCounts[row.reportId] = Number(row.cnt);
