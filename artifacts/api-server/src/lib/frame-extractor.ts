@@ -1,4 +1,4 @@
-import { execSync } from "child_process";
+import { execSync, execFileSync } from "child_process";
 import path from "path";
 import fs from "fs";
 import ffmpegStatic from "ffmpeg-static";
@@ -6,7 +6,11 @@ import { logger } from "./logger";
 
 function isRunnable(bin: string): boolean {
   try {
-    execSync(`"${bin}" -version`, { stdio: "pipe" });
+    // execFileSync (no shell) + a finite timeout: this runs at module load and
+    // at startup, so a hanging or wedged binary must not block server boot
+    // indefinitely — the outage the preflight exists to prevent. The timeout
+    // error is caught like any other and reported as "not runnable".
+    execFileSync(bin, ["-version"], { stdio: "pipe", timeout: 5000 });
     return true;
   } catch {
     return false;
