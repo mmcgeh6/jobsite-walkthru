@@ -175,6 +175,20 @@ router.post(
         };
       });
 
+      // One aggregate line per report, not one per finding: a 30-finding report
+      // with no ffmpeg would otherwise bury the logs. A non-zero count here with
+      // a healthy startup preflight points at bad timestamps; with a failed
+      // preflight it points at the missing binary.
+      const failedExtractions = findingsWithScreenshots.filter(
+        (f) => f.screenshotPath === null,
+      ).length;
+      if (failedExtractions > 0) {
+        req.log.warn(
+          { failedExtractions, totalFindings: findingsWithScreenshots.length },
+          "Some findings have no screenshot",
+        );
+      }
+
       // Write the report and its findings atomically. Without this, a failed
       // findings insert (a malformed finding hitting a notNull column is the
       // realistic trigger) leaves a committed report row with zero findings and
