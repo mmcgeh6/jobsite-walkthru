@@ -35,7 +35,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 - `artifacts/api-server/src/lib/pdf-generator.ts` — PDF report generation (pdfkit)
 - `artifacts/api-server/src/lib/frame-extractor.ts` — ffmpeg frame extraction
 - `artifacts/site-readiness/src/` — React frontend (upload, report history, report detail)
-- `artifacts/api-server/uploads/` — runtime storage for screenshots and PDFs (not committed)
+- `artifacts/api-server/uploads/` — runtime storage for screenshots and PDFs (gitignored; ephemeral)
 
 ## Architecture decisions
 
@@ -43,7 +43,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 - **api-zod lib gets `"dom"` in tsconfig**: The multipart form schema generates `File` and `Blob` types; adding `"dom"` to lib makes them available without removing the binary type from the spec.
 - **Gemini Files API used directly**: The Replit AI Integrations proxy does not support the Files API (required for video upload), so the app uses the user's own `GEMINI_API_KEY` with the `@google/genai` SDK.
 - **Express timeout extended to 15 min**: Video analysis via Gemini can take several minutes; the default Express timeout would kill long-running requests.
-- **ffmpeg from system PATH**: ffmpeg is available in the Replit NixOS environment; no need for ffmpeg-static.
+- **ffmpeg from the bundled `ffmpeg-static` binary**: the server resolves ffmpeg via the `ffmpeg-static` package (only if it actually runs), falling back to PATH, so it works off Replit. `ffprobe` is still taken from PATH and is optional — without it the timestamp bounds check is skipped. Supersedes the earlier Replit-only decision to rely on the NixOS environment.
 
 ## Product
 
@@ -61,7 +61,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 - pdfkit must remain in `external[]` in `build.mjs` — bundling it breaks @swc/helpers resolution
 - After any `lib/api-spec/openapi.yaml` change, run codegen before touching frontend code
-- Video processing takes 2–10 minutes depending on length; the frontend handles this with a visible loading state
+- Video processing time scales with video length and has not been measured systematically; replit.md previously claimed 2–10 min while the upload screen tells users 1–3 min (`artifacts/site-readiness/src/pages/home.tsx`). Reconcile from real measurements during ClickUp card 86bb0vkrm (field testing). The frontend shows a visible loading state throughout.
 - Screenshots and PDFs are stored in `artifacts/api-server/uploads/` — this is ephemeral in development; use object storage for production persistence
 
 ## Pointers
