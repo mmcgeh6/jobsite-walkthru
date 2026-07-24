@@ -1,0 +1,61 @@
+# Render Blueprint — Texas Metal Site Visit (ADR 0001: Render-only, no Supabase).
+#
+# Scaffold MVP: ONE combined web service (Standard 2GB) runs the whole pipeline
+# in-process, mounting a disk for the servable PDFs. Split into web + worker only
+# when volume demands it — at which point working files move to object storage
+# (R2), because a Render disk mounts to a single service (ADR 0001 R11/R12).
+#
+# Nothing here is provisioned yet. Before the first `render blueprint launch`,
+# confirm in the dashboard (can't be verified from code): the Postgres `plan`
+# string, corepack/pnpm availability in the static build image, and the real
+# api-service `.onrender.com` host in the rewrite destination below.
+services:
+  # --- API + pipeline (Docker) ---------------------------------------------
+  - name: tme-site-visit-api
+    type: web
+    runtime: docker
+    dockerfilePath: ./artifacts/api-server/Dockerfile
+    dockerContext: .
+    plan: standard # Standard 2GB — combined web+worker MVP
+    region: oregon
+    healthCheckPath: /api/healthz
+    autoDeploy: false # deploy on an explicit trigger, not on every push
+    preDeployCommand: pnpm --filter @workspace/db run migrate
+    disk:
+      name: tme-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data # screenshots + servable PDFs land here (reports.ts)
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tme-site-visit-db
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false # set in the dashboard — never commit the key
+
+  # --- Static front-end -----------------------------------------------------
+  - name: tme-site-visit-web
+    type: web
+    runtime: static
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @workspace/site-readiness run build
+    staticPublishPath: ./artifacts/site-readiness/dist/public
+    envVars:
+      - key: BASE_PATH
+        value: / # vite.config.ts requires it
+      - key: PORT
+        value: "3000" # vite.config.ts requires PORT even for `vite build`
+    routes:
+      # The generated client calls /api same-origin; proxy it to the api service
+      # (ADR 0001 R6). Update the host after the api service's first deploy.
+      - type: rewrite
+        source: /api/(.*)
+        destination: https://tme-site-visit-api.onrender.com/api/$1
+
+databases:
+  - name: tme-site-visit-db
+    plan: basic-256mb # $6/mo — relational data is tiny (reports + findings)
+    region: oregon

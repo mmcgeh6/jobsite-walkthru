@@ -13,7 +13,12 @@ import { logger } from "../lib/logger";
 
 const router = Router();
 
-const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+// Durable working files (screenshots + servable PDFs) live under DATA_DIR so a
+// mounted Render disk survives redeploys; falls back to CWD for local dev. This
+// path is deliberately swappable to object storage (R2) once the async worker is
+// split into its own service — see ADR 0001 R5/R12 and card 86bb0vjr4.
+const DATA_DIR = process.env.DATA_DIR ?? process.cwd();
+const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 const SCREENSHOTS_DIR = path.join(UPLOADS_DIR, "screenshots");
 const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
 
