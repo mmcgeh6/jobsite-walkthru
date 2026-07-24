@@ -9,6 +9,10 @@ import { eq, desc, count, sql } from "drizzle-orm";
 import { analyzeVideo } from "../lib/gemini";
 import { generatePdf } from "../lib/pdf-generator";
 import { extractFrame, getVideoDuration } from "../lib/frame-extractor";
+import {
+  pdfStorageFilename,
+  pdfDownloadFilename,
+} from "../lib/report-filenames";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -183,11 +187,10 @@ router.post(
         }))
       );
 
-      const safeName = (insertedReport.projectName ?? `report-${insertedReport.id}`)
-        .replace(/[^a-zA-Z0-9-_ ]/g, "")
-        .replace(/\s+/g, "-")
-        .toLowerCase();
-      const pdfFilename = `${safeName}-site-readiness.pdf`;
+      const pdfFilename = pdfStorageFilename(
+        insertedReport.id,
+        insertedReport.projectName,
+      );
       const pdfPath = path.join(PDFS_DIR, pdfFilename);
 
       await generatePdf(geminiResult, findingsWithScreenshots, projectName ?? geminiResult.project_name ?? "Unnamed Project", pdfPath);
@@ -312,15 +315,12 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       return;
     }
 
-    const safeName = (report.projectName ?? `report-${report.id}`)
-      .replace(/[^a-zA-Z0-9-_ ]/g, "")
-      .replace(/\s+/g, "-")
-      .toLowerCase();
+    const downloadName = pdfDownloadFilename(report.id, report.projectName);
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="${safeName}-site-readiness.pdf"`
+      `attachment; filename="${downloadName}"`
     );
     fs.createReadStream(report.pdfPath).pipe(res);
   } catch (err) {
