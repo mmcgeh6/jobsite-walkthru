@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { MulterError } from "multer";
+import type { Request, Response, NextFunction } from "express";
 import { errorHandler } from "./error-handler";
 
 // A hermetic app: one route that throws the error under test, with the real
@@ -50,5 +51,20 @@ describe("errorHandler", () => {
     expect(res.body).toEqual({ error: "Internal server error" });
     // The whole point of the generic 500: the original message must not leak.
     expect(JSON.stringify(res.body)).not.toContain("connection terminated");
+  });
+
+  it("still logs, then delegates to Express, when headers were already sent", () => {
+    // A stream (e.g. a PDF) failed mid-flight: we can't own the response, but the
+    // error must not vanish. Drive the handler directly to observe both effects.
+    const error = vi.fn();
+    const next = vi.fn();
+    const res = { headersSent: true } as unknown as Response;
+    const req = { log: { error } } as unknown as Request;
+    const err = new Error("stream broke mid-flight");
+
+    errorHandler(err, req, res, next as NextFunction);
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(next).toHaveBeenCalledWith(err);
   });
 });

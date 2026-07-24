@@ -19,6 +19,11 @@ const NON_VIDEO_REJECTION_MESSAGE = "Only video files are accepted";
  * the network. The real detail stays in the log.
  */
 export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
+  // Log first so a failure is recorded even on the streaming path below, where
+  // we can't own the response. Runs at most once per request — the branches
+  // below are terminal.
+  req.log.error({ err }, "Unhandled error");
+
   // A streaming response (e.g. a PDF or image piped into res) may already have
   // sent headers; writing a JSON body now would throw. Hand back to Express's
   // default handler, which aborts the connection.
@@ -26,8 +31,6 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     next(err);
     return;
   }
-
-  req.log.error({ err }, "Unhandled error");
 
   if (err instanceof MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
