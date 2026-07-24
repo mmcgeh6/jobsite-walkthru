@@ -4,8 +4,8 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm --filter @workspace/site-readiness run dev` — run the frontend
+- `./scripts/dev-api.sh` — run the API server locally (API_PORT, default 5000; sources `.env`). The raw `pnpm --filter @workspace/api-server run dev` throws without `PORT`.
+- `./scripts/dev-web.sh` — run the Vite frontend (WEB_PORT, default 5173; sources `.env`). The raw package `dev` script throws without `PORT` and `BASE_PATH`.
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
@@ -15,16 +15,16 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 ## Stack
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
+- pnpm workspaces, Node.js 22, TypeScript 5.9
 - Frontend: React + Vite + Tailwind (shadcn/ui)
 - API: Express 5
 - DB: PostgreSQL + Drizzle ORM
 - AI: Google Gemini 2.5 Flash via `@google/genai` SDK (Files API for video upload)
-- Video frame extraction: ffmpeg (system binary via child_process)
+- Video frame extraction: ffmpeg via `child_process`, resolved from the bundled `ffmpeg-static` binary when runnable, falling back to system PATH; `ffprobe` is PATH-only (see the ffmpeg decision below)
 - PDF generation: pdfkit (externalized from esbuild bundle)
 - Validation: Zod (`zod/v4`), `drizzle-zod`
 - API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- Build: esbuild (ESM bundle, `.mjs`) for the API; Vite for the frontend
 
 ## Where things live
 
@@ -35,7 +35,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 - `artifacts/api-server/src/lib/pdf-generator.ts` — PDF report generation (pdfkit)
 - `artifacts/api-server/src/lib/frame-extractor.ts` — ffmpeg frame extraction
 - `artifacts/site-readiness/src/` — React frontend (upload, report history, report detail)
-- `artifacts/api-server/uploads/` — runtime storage for screenshots and PDFs (not committed)
+- `artifacts/api-server/uploads/` — runtime storage for screenshots and PDFs (gitignored; ephemeral)
 
 ## Architecture decisions
 
@@ -43,7 +43,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 - **api-zod lib gets `"dom"` in tsconfig**: The multipart form schema generates `File` and `Blob` types; adding `"dom"` to lib makes them available without removing the binary type from the spec.
 - **Gemini Files API used directly**: The Replit AI Integrations proxy does not support the Files API (required for video upload), so the app uses the user's own `GEMINI_API_KEY` with the `@google/genai` SDK.
 - **Express timeout extended to 15 min**: Video analysis via Gemini can take several minutes; the default Express timeout would kill long-running requests.
-- **ffmpeg from system PATH**: ffmpeg is available in the Replit NixOS environment; no need for ffmpeg-static.
+- **ffmpeg from the bundled `ffmpeg-static` binary**: the server resolves ffmpeg via the `ffmpeg-static` package (only if it actually runs), falling back to PATH, so it works off Replit. `ffprobe` is still taken from PATH and is optional — without it the timestamp bounds check is skipped. Supersedes the earlier Replit-only decision to rely on the NixOS environment.
 
 ## Product
 
@@ -61,7 +61,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 - pdfkit must remain in `external[]` in `build.mjs` — bundling it breaks @swc/helpers resolution
 - After any `lib/api-spec/openapi.yaml` change, run codegen before touching frontend code
-- Video processing takes 2–10 minutes depending on length; the frontend handles this with a visible loading state
+- Video processing time scales with video length and has not been measured systematically; replit.md previously claimed 2–10 min while the upload screen tells users 1–3 min (`artifacts/site-readiness/src/pages/home.tsx`). Reconcile from real measurements during ClickUp card 86bb0vkrm (field testing). The frontend shows a visible loading state throughout.
 - Screenshots and PDFs are stored in `artifacts/api-server/uploads/` — this is ephemeral in development; use object storage for production persistence
 
 ## Pointers
