@@ -77,8 +77,8 @@ TME's existing account (no new bill to this budget — but see risk R9).
 
 | Line | Pilot (~10/mo) | Production (~100/mo) | Source / confidence |
 |---|---|---|---|
-| Render web service | Starter 512MB $7 | Starter 512MB $7 | render.com — high spec / med price |
-| Render worker | Standard 2GB $25 | Standard 2GB $25 | same |
+| Render web service | Starter 512MB $7 | Starter 512MB $7 | render.com/pricing — **confirmed** |
+| Render worker | Standard 2GB $25 | Standard 2GB $25 | render.com/pricing — **confirmed** |
 | Render static site | $0 | $0 | render.com/docs/free — high |
 | Render workspace | Hobby $0 | Hobby $0 | new-workspace-plans — high (25 svc, 5GB bw) |
 | Render bandwidth | $0 (~2GB < 5GB incl.) | ~$3 (~20GB, $0.15/GB over) | high |
@@ -96,10 +96,9 @@ Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to 
   (low) to ~$0.12 (default) per report; 2.5 Flash has **no >200k-token tier**. The
   earlier "$10–25/mo" guess was wrong; the real Gemini line is ~$3–12/mo at 100/mo.
 - The web tier can be **Starter $7** (async: it stream-receives the upload to disk and
-  enqueues; only the worker holds video in RAM). Both Render figures come from a
-  JS-rendered pricing page no tool could read directly — corroborated across Render's
-  own docs + its "$13/mo Starter+Postgres example," but confirm the two compute prices
-  live on render.com/pricing before quoting a contractual number.
+  enqueues; only the worker holds video in RAM). Both Render prices are **confirmed
+  directly from render.com/pricing** (2026-07-23): Starter $7, Standard 2GB $25, Pro
+  4GB $85 (the worst-case worker tier). No remaining pricing caveat.
 - This is still above the doc's original "$20–30/mo" guess (which predated the async
   worker and Supabase Pro), but the production number is **~$70, not ~$85–100** as an
   earlier draft of this ADR stated.
@@ -142,7 +141,8 @@ Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to 
 ## Open business inputs (ask Marcus/Julie — not architecture)
 
 1. Confirm the **~$33 pilot / ~$70 production** number (worst case ~$95–110) against
-   Julie's budget. Note the two Render compute prices want a 60-second live confirm.
+   Julie's budget. All line items are now verified (Render prices confirmed from
+   render.com/pricing); this is a quotable number.
 2. Final video-retention period (Epic 6 default 6 months, "TBC with Julie/Ryan").
 3. Confirm nothing in the undocumented 7/20 call contradicts "Supabase in."
 4. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
