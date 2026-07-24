@@ -16,7 +16,7 @@ so mobile behavior is not optional.
 
 pnpm workspace, Node 22. Packages (import name → what it is):
 
-```
+```text
 artifacts/api-server       @workspace/api-server        Express 5 API (report generation, PDF, screenshots)
 artifacts/site-readiness   @workspace/site-readiness    React + Vite frontend
 artifacts/mockup-sandbox   @workspace/mockup-sandbox     scratch UI sandbox — NOT part of the product
