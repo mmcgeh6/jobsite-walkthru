@@ -102,7 +102,9 @@ const FALLBACK_VIDEO_MIME_TYPE = "video/mp4";
  * sniffing (see plans/004).
  */
 export function resolveVideoMimeType(received: string): string {
-  const normalized = received.trim().toLowerCase();
+  // Drop any parameter suffix (e.g. "video/webm; codecs=vp9") — browsers may
+  // send one, and it would otherwise miss the supported-set match and fall back.
+  const normalized = received.split(";")[0].trim().toLowerCase();
   const resolved = MIME_ALIASES[normalized] ?? normalized;
   if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
     return resolved;

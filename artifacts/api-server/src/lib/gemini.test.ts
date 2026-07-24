@@ -21,6 +21,14 @@ describe("resolveVideoMimeType", () => {
     expect(resolveVideoMimeType("video/webm")).toBe("video/webm");
   });
 
+  it("strips a codec parameter suffix before matching (video/webm; codecs=vp9)", () => {
+    expect(resolveVideoMimeType("video/webm; codecs=vp9")).toBe("video/webm");
+  });
+
+  it("strips a parameter suffix and still resolves the alias (video/quicktime; ...)", () => {
+    expect(resolveVideoMimeType("video/quicktime; charset=binary")).toBe("video/mov");
+  });
+
   it("falls back to video/mp4 for an unrecognized type without throwing", () => {
     expect(resolveVideoMimeType("application/octet-stream")).toBe("video/mp4");
   });
