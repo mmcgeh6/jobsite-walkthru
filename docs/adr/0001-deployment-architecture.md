@@ -1,11 +1,15 @@
-# ADR 0001 — Deployment architecture: Render + Supabase + Dropbox
+# ADR 0001 — Deployment architecture: Render + Dropbox
 
-- **Status:** Accepted (TACL, 2026-07-23). Decision owner: Bruno (technical lead).
-- **Supersedes / reconciles:** the Epic 1 spike card `86bb0vjmr`, which said "No
-  Supabase — auth will be app-managed." That note is **withdrawn**: Supabase stays
-  in, matching the 07/17 call decisions in the ClickUp project doc (deliverable #1
-  "Render + Supabase", Supabase Auth, Supabase Storage). No documented 7/20 reversal
-  exists; we proceed with Supabase in.
+- **Status:** Accepted (TACL, 2026-07-23; **revised 2026-07-24 — Postgres moved to
+  Render, Supabase dropped**). Decision owner: Bruno (technical lead).
+- **2026-07-24 correction:** an earlier revision of this ADR put Postgres, Auth and
+  Storage on Supabase, reasoning from the 07/17 project doc that no later reversal was
+  documented. That was wrong. A subsequent Bruno/Marcus call **dropped Supabase and put
+  Postgres on Render** — which is what the Epic 1 spike card `86bb0vjmr` ("No Supabase —
+  auth will be app-managed") and the scaffold card `86bb0vjq2` ("managed Postgres and a
+  storage bucket") already said. This ADR now matches them: **Render for compute +
+  Postgres, app-managed auth, object storage for working files, Dropbox for the archive.
+  No Supabase.**
 - **Client:** Texas Metal Equipment. Cost owner: Julie Travioli (Accounting),
   sensitive to recurring/creeping bills. Timeline: kickoff 2026-07-22, target
   2026-08-19 (~4 weeks).
@@ -29,32 +33,50 @@ Constraints and decisions already documented (07/17 call + repo review):
 ## Decision
 
 ### Compute — Render
-- **Web service** (`api-server`): accepts the upload, writes it to durable storage,
-  enqueues a job, returns `202` immediately. Standard 2GB ($25) — the 500MB upload
-  buffer needs the headroom. (A Starter $7 web + heavier worker split is viable; see
-  cost.)
-- **Background worker**: runs the Gemini → ffmpeg → PDF pipeline off the request
-  path, updating job status. Standard 2GB ($25). This is the load-bearing fix for
-  the reliability failures below.
-- **Static site** (`site-readiness`): free. Configure an `/api` rewrite to the web
+Two stages, because the scaffold card ("off Replit, pipeline runs E2E") and the
+reliability hardening are different amounts of work:
+- **Scaffold MVP — one combined service, Standard 2GB ($25).** Runs the whole app
+  (upload + Gemini → ffmpeg → PDF) in a single Render web service with an in-process job
+  queue, mounting a Persistent Disk for the servable PDF. Gets it off Replit and running
+  end to end with the fewest moving parts. It must still not block the event loop on a
+  request (see R1).
+- **Hardening — split into web + worker.** Once volume/reliability demand it:
+  - **Web service** (`api-server`): stream-receives the upload, enqueues a job, returns
+    `202`. **Starter 512MB ($7)** suffices — it never holds the video in RAM.
+  - **Background worker**: runs Gemini → ffmpeg → PDF off the request path. **Standard
+    2GB ($25).** The load-bearing fix for the reliability failures below.
+  - Splitting means the two services can no longer share a Render disk → working files
+    move to external object storage (see storage below).
+- **Static site** (`site-readiness`): free. Configure an `/api` rewrite to the app
   service (the generated client calls `/api` relative to origin — see risk R6).
 
-### Data / auth / durable storage — Supabase
-- **Postgres**: the app DB moves to Supabase's Postgres (replaces a separate Render
-  managed Postgres). Drizzle points `DATABASE_URL` at Supabase.
-- **Auth**: Supabase Auth for individual PM logins. Chosen over hand-rolled
-  app-managed auth to fit the 4-week timeline and shrink the security surface.
-- **Storage**: Supabase Storage (S3-compatible object storage) for screenshots and
-  the servable copy of each PDF. Chosen over a Render Persistent Disk, which
-  **blocks zero-downtime deploys, pins the service to a single instance, and is
-  unavailable at build/pre-deploy** (verified on render.com) — all bad fits for a
-  service that also needs an async worker.
+### Data / auth / durable storage — Render (no Supabase)
+- **Postgres**: Render managed Postgres, **Basic-256mb ($6/mo)** — the relational data
+  (reports + findings) is small; media never lives here. Drizzle points `DATABASE_URL` at
+  it. (Render Postgres **Free is $0 but self-deletes after 30 days** — unusable for a real
+  deployment; the smallest paid tier is the floor.)
+- **Auth**: **app-managed** individual PM logins (a later epic), per spike card
+  `86bb0vjmr`. Trade-off accepted: a session store, password hashing and reset flow we own
+  and must secure, rather than a managed Auth. Out of scope for the scaffold card; does not
+  block it — but `/generate` must not be public until auth lands (R4).
+- **Working-file storage**: screenshots are intermediate (embedded into the PDF, then
+  disposable) and can live in the worker's tmp. The one durable working artifact is the
+  **servable copy of each finished PDF**:
+  - **Scaffold MVP — combined service + Render Persistent Disk ($0.25/GB/mo).** Simplest
+    lift off Replit. A Render disk mounts to exactly **one** service, so this holds only
+    while web + worker are the *same* service. Accepts the disk trade-offs (no
+    zero-downtime deploy, single instance, absent at build/pre-deploy — verified on
+    render.com); fine for one low-traffic client.
+  - **After the worker split — external object storage** (Cloudflare R2, ~$0.015/GB, no
+    egress) shared by both services, since a Render disk cannot span the two. This is the
+    job of card `86bb0vjr4` and the storage answer the day this needs to scale. The big
+    files (videos, finished PDFs) go to **Dropbox** regardless (Epic 6), so this bucket
+    only ever holds small, bounded working copies.
 
 ### Archive — Dropbox (TME account)
 - Compressed videos and finalized PDFs auto-save to TME's Dropbox (Epic 6). The
-  large, growing files live on the client's own storage; Render/Supabase hold only
-  bounded working artifacts. This is the structural answer to Julie's storage-cost
-  concern.
+  large, growing files live on the client's own storage; Render holds only bounded
+  working artifacts. This is the structural answer to Julie's storage-cost concern.
 
 ### Processing model
 - **ffmpeg**: ship the worker as a Docker image that `apt-get install ffmpeg`
@@ -71,37 +93,42 @@ Constraints and decisions already documented (07/17 call + repo review):
 
 ## Firm monthly cost (for Julie)
 
-Re-validated 2026-07-23 against live vendor pricing plus an independent cross-check.
-Two invoices: the TACL-managed platform, plus Google's Gemini usage. Dropbox is on
-TME's existing account (no new bill to this budget — but see risk R9).
+Re-validated 2026-07-24 against live vendor pricing (Render Postgres tiers pulled
+directly from render.com/pricing). Two invoices: the TACL-managed Render platform, plus
+Google's Gemini usage. Dropbox is on TME's existing account (no new bill to this budget —
+but see risk R9).
 
 | Line | Pilot (~10/mo) | Production (~100/mo) | Source / confidence |
 |---|---|---|---|
-| Render web service | Starter 512MB $7 | Starter 512MB $7 | render.com/pricing — **confirmed** |
-| Render worker | Standard 2GB $25 | Standard 2GB $25 | render.com/pricing — **confirmed** |
+| Render compute | Combined Standard 2GB $25 | Web Starter $7 + Worker Standard $25 = $32 | render.com/pricing — **confirmed** |
+| Render Postgres | Basic-256mb $6 | Basic-256mb $6 | render.com/pricing — **confirmed** |
+| Working-file storage | Render Disk ~$2 | R2 ~$1–3 | render.com / cloudflare — high |
 | Render static site | $0 | $0 | render.com/docs/free — high |
 | Render workspace | Hobby $0 | Hobby $0 | new-workspace-plans — high (25 svc, 5GB bw) |
 | Render bandwidth | $0 (~2GB < 5GB incl.) | ~$3 (~20GB, $0.15/GB over) | high |
-| Supabase | Free $0 | Pro $25 | supabase.com/pricing — high |
 | Gemini (Google, variable) | ~$0.30–1.20 | ~$3–12 | ai.google.dev — high |
 | Dropbox | TME's account | TME's account | — |
-| **All-in** | **~$33/mo** | **~$63–72/mo (budget $70)** | |
+| **All-in** | **~$34/mo** | **~$50–58/mo (budget $70)** | |
 
-Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to Pro
-4GB): **~$95–110/mo** — every escalation path below is individually controllable.
+Keeping production on the **combined** Standard 2GB service (no split) holds compute at
+$25 → all-in ~$40–49; split only when concurrency demands it. Realistic worst case
+(500MB videos, default-resolution Gemini, worker bumped to Pro-4gb $85, Postgres
+Basic-1gb $19): **~$95–130/mo** — every escalation path below is individually
+controllable.
 
 **Firm findings, verified:**
+- **Render Postgres pricing confirmed** from render.com/pricing (2026-07-24): Free $0 but
+  **self-deletes after 30 days** (unusable), Basic-256mb **$6**, Basic-1gb $19, Basic-4gb
+  $75, Pro-4gb $55; Postgres storage $0.30/GB/mo, Persistent Disk $0.25/GB/mo. Our tier is
+  Basic-256mb ($6) — the data is tiny.
 - Gemini bills only on video **duration + resolution, not file size**: default ~300
-  tok/sec (258/frame @1fps + 32 audio), low ~100 tok/sec. A 20-min video = ~$0.05
-  (low) to ~$0.12 (default) per report; 2.5 Flash has **no >200k-token tier**. The
-  earlier "$10–25/mo" guess was wrong; the real Gemini line is ~$3–12/mo at 100/mo.
-- The web tier can be **Starter $7** (async: it stream-receives the upload to disk and
-  enqueues; only the worker holds video in RAM). Both Render prices are **confirmed
-  directly from render.com/pricing** (2026-07-23): Starter $7, Standard 2GB $25, Pro
-  4GB $85 (the worst-case worker tier). No remaining pricing caveat.
-- This is still above the doc's original "$20–30/mo" guess (which predated the async
-  worker and Supabase Pro), but the production number is **~$70, not ~$85–100** as an
-  earlier draft of this ADR stated.
+  tok/sec (258/frame @1fps + 32 audio), low ~100 tok/sec. A 20-min video = ~$0.05 (low) to
+  ~$0.12 (default) per report; 2.5 Flash has **no >200k-token tier**. Real Gemini line is
+  ~$3–12/mo at 100/mo. Lever: set `media_resolution:"low"` in `gemini.ts`.
+- Render compute confirmed: Starter $7, Standard 2GB $25, Pro-4gb $85 (worst-case worker).
+- **Cheaper than the withdrawn Supabase design** (~$63–72 production): dropping Supabase
+  Pro ($25) for Render Postgres ($6) + a few dollars of storage nets ~$15/mo, removes the
+  Supabase-Free-pause failure mode, and collapses the stack to a single vendor and bill.
 
 ## Consequences / risks (from the gstack adversarial review)
 
@@ -115,8 +142,9 @@ Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to 
   compression/streaming fix.
 - **R4 — public unauthenticated `/generate`** on a public URL = DoS + Gemini
   cost-amplification. Auth + rate limit before it goes public.
-- **R5 — storage path coupling:** code hardcodes `process.cwd()/uploads`; moving to
-  Supabase Storage removes the disk-mount-path failure mode entirely.
+- **R5 — storage path coupling:** code hardcodes `process.cwd()/uploads`. Fine behind a
+  Render disk while the app is one service; the moment the worker splits, move working
+  files to object storage (R2) so no code depends on a shared mount path.
 - **R6 — static/API split:** the generated client fetches `/api` relative to origin
   and never applies a base URL, so the static site needs an `/api` rewrite to the web
   service, or it hits the static origin. (`lib/api-client-react/src/custom-fetch.ts`)
@@ -130,19 +158,23 @@ Realistic worst case (500MB videos, default-resolution Gemini, worker bumped to 
   is ~60GB standing. Dropbox Basic (2GB) breaks in weeks — TME needs Plus/Business.
   Cost is theirs, but the plan must be confirmed or the auto-save fails. Watch Dropbox
   API rate limits under bursts.
-- **R10 — Supabase Free pauses after 1 week idle:** fine only for a regularly-used
-  pilot; a production or intermittently-used app must be on Pro ($25) or run a
-  keep-alive. Do not ship a client pilot on Free without this understood.
-- **R11 — worker is always-on ($25 fixed, no scale-to-zero):** for a low-volume pilot
-  a mostly-idle 2GB worker dominates cost; collapsing web+worker into one Standard 2GB
-  service with an in-process queue is $25 total instead of $32, at the cost of the
-  concurrency isolation the split buys.
+- **R10 — app-managed auth is a real build cost & security surface:** dropping Supabase
+  Auth means individual PM logins are ours to build and secure — session store, password
+  hashing, reset flow, rate-limiting. Real work in a later epic. The scaffold ships without
+  auth, so `/generate` must not be publicly reachable until it lands (compounds R4).
+- **R11 — worker is always-on ($25 fixed, no scale-to-zero):** for a low-volume pilot a
+  mostly-idle 2GB worker dominates cost; the scaffold MVP therefore *starts* as one
+  combined Standard 2GB service ($25) with an in-process queue, splitting into web+worker
+  only when concurrency demands it.
+- **R12 — a Render Persistent Disk mounts to one service only:** the day the async worker
+  becomes its own service, web and worker cannot share a disk. Do not build the scaffold's
+  storage layer assuming a shared mount survives the split — the servable-PDF path must be
+  swappable to object storage (R2) without a rewrite (card `86bb0vjr4`).
 
 ## Open business inputs (ask Marcus/Julie — not architecture)
 
-1. Confirm the **~$33 pilot / ~$70 production** number (worst case ~$95–110) against
-   Julie's budget. All line items are now verified (Render prices confirmed from
-   render.com/pricing); this is a quotable number.
+1. Confirm the **~$34 pilot / ~$50–58 production** number (worst case ~$95–130) against
+   Julie's budget. All line items are verified (Render compute and Postgres prices
+   confirmed from render.com/pricing); this is a quotable number.
 2. Final video-retention period (Epic 6 default 6 months, "TBC with Julie/Ryan").
-3. Confirm nothing in the undocumented 7/20 call contradicts "Supabase in."
-4. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
+3. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
