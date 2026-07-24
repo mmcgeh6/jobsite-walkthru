@@ -130,9 +130,13 @@ router.post(
     const reportScreenshotsDir = path.join(SCREENSHOTS_DIR, `report_${Date.now()}`);
 
     try {
-      req.log.info({ projectName, videoSize: videoFile.size }, "Starting report generation");
+      req.log.info({ projectName, videoSize: videoFile.size, mimeType: videoFile.mimetype }, "Starting report generation");
 
-      const geminiResult = await analyzeVideo(tempVideoPath);
+      const geminiResult = await analyzeVideo({
+        videoPath: tempVideoPath,
+        mimeType: videoFile.mimetype,
+        displayName: videoFile.originalname,
+      });
       if (projectName) {
         geminiResult.project_name = projectName;
       }
