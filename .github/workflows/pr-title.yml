@@ -1,0 +1,36 @@
+name: PR Title
+
+# With squash-merge (the repo's merge strategy), GitHub uses the PR title as the
+# squashed commit message on main. That title is what a release tool
+# (conventional-changelog / release-please) later parses, so the PR title — not
+# the individual commits — is the load-bearing thing to lint. The local
+# commit-msg hook (.husky/commit-msg) is a convenience; this check is the gate.
+on:
+  pull_request:
+    # 'edited' so fixing a bad title re-runs the check without a new push.
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint-pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Lint PR title against Conventional Commits
+        # The title goes through the env, never interpolated into the shell, so a
+        # title containing shell metacharacters cannot inject a command.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s' "$PR_TITLE" | pnpm exec commitlint
