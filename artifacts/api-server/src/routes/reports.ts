@@ -274,9 +274,12 @@ router.post(
         pdf_url: `/api/reports/${insertedReport.id}/pdf`,
       });
     } catch (err) {
+      // Log the real error server-side, but return a fixed generic message.
+      // err.message here can carry a DB string, a file path, or an upstream
+      // Gemini detail; every sibling route already returns a fixed 500, and the
+      // JSON error-contract middleware (plans/003) exists for the same reason.
       req.log.error({ err }, "Report generation failed");
-      const msg = err instanceof Error ? err.message : "Report generation failed";
-      res.status(500).json({ error: msg });
+      res.status(500).json({ error: "Failed to generate report" });
     } finally {
       try {
         fs.unlinkSync(tempVideoPath);
