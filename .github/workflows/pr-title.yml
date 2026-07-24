@@ -21,13 +21,22 @@ jobs:
   lint-pr-title:
     runs-on: ubuntu-latest
     steps:
+      # persist-credentials: false — do not leave the GITHUB_TOKEN in the
+      # checkout's git config. --ignore-scripts below means no PR lifecycle
+      # script runs, but this is defence in depth: even if one did, there is no
+      # token in .git/config to exfiltrate.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      # --ignore-scripts: this job only lints the PR title with commitlint (a
+      # pure-JS CLI that needs no build step), so skip every lifecycle script.
+      # That keeps an untrusted PR's postinstall from ever executing here.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Lint PR title against Conventional Commits
         # The title goes through the env, never interpolated into the shell, so a
         # title containing shell metacharacters cannot inject a command.
