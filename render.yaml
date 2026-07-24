@@ -41,7 +41,9 @@ services:
   - name: tme-site-visit-web
     type: web
     runtime: static
-    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @workspace/site-readiness run build
+    # Render auto-installs the pnpm workspace before this runs; don't `corepack
+    # enable` (it fails re-linking pnpm on Render's read-only FS — EROFS).
+    buildCommand: pnpm --filter @workspace/site-readiness run build
     staticPublishPath: ./artifacts/site-readiness/dist/public
     envVars:
       - key: BASE_PATH
