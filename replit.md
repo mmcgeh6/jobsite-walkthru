@@ -4,8 +4,8 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm --filter @workspace/site-readiness run dev` — run the frontend
+- `./scripts/dev-api.sh` — run the API server locally (API_PORT, default 5000; sources `.env`). The raw `pnpm --filter @workspace/api-server run dev` throws without `PORT`.
+- `./scripts/dev-web.sh` — run the Vite frontend (WEB_PORT, default 5173; sources `.env`). The raw package `dev` script throws without `PORT` and `BASE_PATH`.
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
@@ -15,16 +15,16 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 ## Stack
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
+- pnpm workspaces, Node.js 22, TypeScript 5.9
 - Frontend: React + Vite + Tailwind (shadcn/ui)
 - API: Express 5
 - DB: PostgreSQL + Drizzle ORM
 - AI: Google Gemini 2.5 Flash via `@google/genai` SDK (Files API for video upload)
-- Video frame extraction: ffmpeg (system binary via child_process)
+- Video frame extraction: ffmpeg via `child_process`, resolved from the bundled `ffmpeg-static` binary when runnable, falling back to system PATH; `ffprobe` is PATH-only (see the ffmpeg decision below)
 - PDF generation: pdfkit (externalized from esbuild bundle)
 - Validation: Zod (`zod/v4`), `drizzle-zod`
 - API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- Build: esbuild (ESM bundle, `.mjs`) for the API; Vite for the frontend
 
 ## Where things live
 
