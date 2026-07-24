@@ -1,5 +1,5 @@
 {
-  "id": "c94d5d58-ad0c-4df9-a3eb-34d5c9701f8a",
+  "id": "07973693-23d3-442c-89a7-c5ff2a94c01d",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -69,7 +69,23 @@
           "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "findings_report_id_idx": {
+          "name": "findings_report_id_idx",
+          "columns": [
+            {
+              "expression": "report_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "findings_report_id_reports_id_fk": {
           "name": "findings_report_id_reports_id_fk",
