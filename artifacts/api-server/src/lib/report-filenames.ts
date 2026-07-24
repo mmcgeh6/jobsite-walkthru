@@ -1,0 +1,64 @@
+/**
+ * Filename helpers for generated report PDFs.
+ *
+ * There are two distinct names in play and they are deliberately different:
+ *
+ *  - the STORAGE key (what the file is called on disk / in a bucket) must be
+ *    unique per report, because two reports for the same project would otherwise
+ *    resolve to the same path and the second would silently overwrite the first.
+ *  - the DOWNLOAD name (what the browser saves the file as) stays pretty and
+ *    project-based, because that is what the person downloading the report sees.
+ *
+ * The database's `pdfPath` remains the source of truth for where a file lives;
+ * these helpers only decide what to name it. Keeping them pure and free of any
+ * database or filesystem access is what makes them unit-testable.
+ */
+
+/**
+ * Slugify a project name for use in a filename. Returns an empty string when the
+ * input has no characters that survive sanitization — callers must handle that
+ * case rather than interpolating the result directly.
+ *
+ * The sanitization rules match the original inline logic exactly (strip anything
+ * outside `[a-zA-Z0-9-_ ]`, collapse whitespace runs to `-`, lowercase) so that
+ * existing names slugify identically. The only addition is trimming leading and
+ * trailing `-`, so a name like `"— 136 30th"` yields `136-30th`, not `-136-30th`.
+ */
+export function slugifyProjectName(projectName: string | null): string {
+  return (projectName ?? "")
+    .replace(/[^a-zA-Z0-9-_ ]/g, "")
+    .replace(/\s+/g, "-")
+    .toLowerCase()
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Storage filename for a report's PDF. Always unique per report id, even when
+ * two reports share a project name or the name sanitizes to nothing. Leading
+ * with the id guarantees uniqueness regardless of what the name does, and keeps
+ * the file greppable by report.
+ */
+export function pdfStorageFilename(
+  reportId: number,
+  projectName: string | null,
+): string {
+  const slug = slugifyProjectName(projectName);
+  return slug
+    ? `report-${reportId}-${slug}-site-readiness.pdf`
+    : `report-${reportId}-site-readiness.pdf`;
+}
+
+/**
+ * Human-facing filename offered to the browser on download. Falls back to the
+ * report id when the project name has no usable characters. This preserves
+ * today's pretty download name for the normal case.
+ */
+export function pdfDownloadFilename(
+  reportId: number,
+  projectName: string | null,
+): string {
+  const slug = slugifyProjectName(projectName);
+  return slug
+    ? `${slug}-site-readiness.pdf`
+    : `report-${reportId}-site-readiness.pdf`;
+}
