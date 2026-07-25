@@ -13,6 +13,21 @@ export interface ErrorResponse {
   error: string;
 }
 
+export interface LoginInput {
+  email: string;
+  password: string;
+}
+
+export interface AuthUser {
+  id: number;
+  email: string;
+  name: string;
+}
+
+export interface AuthUserResponse {
+  user: AuthUser;
+}
+
 export interface ReportGenerateInput {
   /** The walkthrough video file (MP4) */
   video: Blob;
@@ -100,4 +115,9 @@ export interface ReportStats {
   ready_count: number;
   total_findings: number;
 }
+
+/**
+ * Authentication required
+ */
+export type UnauthorizedResponse = ErrorResponse;
 

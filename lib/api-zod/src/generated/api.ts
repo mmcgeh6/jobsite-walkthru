@@ -18,6 +18,36 @@ export const HealthCheckResponse = zod.object({
 
 
 /**
+ * Verifies credentials and, on success, sets an httpOnly session cookie. The same generic error is returned for an unknown email and a wrong password so accounts cannot be enumerated.
+ * @summary Log in with email and password
+ */
+export const LoginBody = zod.object({
+  "email": zod.string().email(),
+  "password": zod.string()
+})
+
+export const LoginResponse = zod.object({
+  "user": zod.object({
+  "id": zod.number(),
+  "email": zod.string(),
+  "name": zod.string()
+})
+})
+
+
+/**
+ * @summary Get the currently authenticated user
+ */
+export const GetCurrentUserResponse = zod.object({
+  "user": zod.object({
+  "id": zod.number(),
+  "email": zod.string(),
+  "name": zod.string()
+})
+})
+
+
+/**
  * @summary List all generated reports
  */
 export const ListReportsResponseItem = zod.object({

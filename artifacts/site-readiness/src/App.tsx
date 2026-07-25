@@ -1,18 +1,65 @@
 import { Switch, Route, Router as WouterRouter } from "wouter";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryCache,
+  MutationCache,
+} from "@tanstack/react-query";
+import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
+import { Login } from "@/pages/login";
+import { RequireAuth, isUnauthorized } from "@/lib/auth";
 
-const queryClient = new QueryClient();
+// Login/logout own their 401s (a 401 from login is "wrong password", not an
+// expired session), so a global handler must ignore them.
+const AUTH_MUTATION_KEYS = new Set(["login", "logout"]);
+const ME_QUERY_KEY = getGetCurrentUserQueryKey()[0];
+
+// A 401 from any report query/mutation means the session lapsed while the app
+// was open. Re-fetch /auth/me; it will 401 too, flip the guard, and bounce the
+// user to /login. Skip the /auth/me query itself to avoid a refetch loop.
+const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (error, query) => {
+      if (isUnauthorized(error) && query.queryKey[0] !== ME_QUERY_KEY) {
+        queryClient.invalidateQueries({
+          queryKey: getGetCurrentUserQueryKey(),
+        });
+      }
+    },
+  }),
+  mutationCache: new MutationCache({
+    onError: (error, _vars, _ctx, mutation) => {
+      const key = mutation.options.mutationKey?.[0];
+      const isAuthMutation =
+        typeof key === "string" && AUTH_MUTATION_KEYS.has(key);
+      if (isUnauthorized(error) && !isAuthMutation) {
+        queryClient.invalidateQueries({
+          queryKey: getGetCurrentUserQueryKey(),
+        });
+      }
+    },
+  }),
+});
 
 function Router() {
   return (
     <Switch>
-      <Route path="/" component={Home} />
-      <Route path="/reports/:id" component={ReportDetail} />
+      <Route path="/login" component={Login} />
+      <Route path="/">
+        <RequireAuth>
+          <Home />
+        </RequireAuth>
+      </Route>
+      <Route path="/reports/:id">
+        <RequireAuth>
+          <ReportDetail />
+        </RequireAuth>
+      </Route>
       <Route component={NotFound} />
     </Switch>
   );

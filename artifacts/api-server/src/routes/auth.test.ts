@@ -1,0 +1,214 @@
+import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import express from "express";
+import request from "supertest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { hashPassword } from "../lib/auth";
+
+// Drizzle query results are steered per-test through this variable. The mock
+// builder below is a thenable that resolves to it for every awaited query, which
+// is enough for the auth flows under test (single-row lookups + insert/delete
+// whose return value the routes ignore).
+let selectResult: unknown[] = [];
+
+// reports.ts (pulled in by routes/index) imports gemini at module load; stub it
+// so importing the router never reaches the real SDK.
+vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
+
+vi.mock("@workspace/db", () => {
+  const chain: Record<string, unknown> = {};
+  const c = chain as {
+    [k: string]: (...args: unknown[]) => unknown;
+    then: (resolve: (v: unknown) => void) => void;
+  };
+  for (const m of [
+    "select",
+    "from",
+    "where",
+    "innerJoin",
+    "limit",
+    "values",
+    "groupBy",
+    "orderBy",
+    "set",
+    "returning",
+  ]) {
+    c[m] = () => c;
+  }
+  c.then = (resolve) => resolve(selectResult);
+  return {
+    db: {
+      select: () => c,
+      insert: () => c,
+      delete: () => c,
+      update: () => c,
+      transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+    },
+    usersTable: {},
+    sessionsTable: {},
+    reportsTable: {},
+    findingsTable: {},
+  };
+});
+
+let app: express.Express;
+let tempDataDir: string;
+let passwordHash: string;
+const priorDataDir = process.env.DATA_DIR;
+
+beforeAll(async () => {
+  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth-test-"));
+  process.env.DATA_DIR = tempDataDir;
+  passwordHash = await hashPassword("correct-horse-battery");
+
+  const router = (await import("./index")).default;
+  app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    (req as unknown as { log: Record<string, () => void> }).log = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    next();
+  });
+  app.use("/api", router);
+});
+
+afterAll(() => {
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+  if (priorDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = priorDataDir;
+});
+
+describe("auth gate", () => {
+  it("blocks unauthenticated access to report data", async () => {
+    const res = await request(app).get("/api/reports");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
+  it("blocks unauthenticated access to the PDF and screenshot routes", async () => {
+    const pdf = await request(app).get("/api/reports/1/pdf");
+    expect(pdf.status).toBe(401);
+    const shot = await request(app).get(
+      "/api/reports/1/screenshots/frame_1.jpg",
+    );
+    expect(shot.status).toBe(401);
+  });
+
+  it("blocks unauthenticated access to stats, a single report, and generate", async () => {
+    // Every report route sits behind the same parent-router gate; assert each so
+    // a future route-wiring change cannot silently expose one of them.
+    expect((await request(app).get("/api/reports/stats")).status).toBe(401);
+    expect((await request(app).get("/api/reports/1")).status).toBe(401);
+    const gen = await request(app).post("/api/reports/generate");
+    expect(gen.status).toBe(401);
+  });
+
+  it("returns 401 for /auth/me without a session", async () => {
+    const res = await request(app).get("/api/auth/me");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+});
+
+describe("POST /auth/login", () => {
+  it("rejects a request with missing credentials (400)", async () => {
+    const res = await request(app).post("/api/auth/login").send({});
+    expect(res.status).toBe(400);
+  });
+
+  it("returns a generic 401 for an unknown email", async () => {
+    selectResult = [];
+    const res = await request(app)
+      .post("/api/auth/login")
+      .send({ email: "nobody@tmeco.com", password: "whatever" });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Invalid email or password" });
+  });
+
+  it("returns a generic 401 for a wrong password", async () => {
+    selectResult = [
+      { id: 1, email: "ryan@tmeco.com", name: "Ryan", passwordHash },
+    ];
+    const res = await request(app)
+      .post("/api/auth/login")
+      .send({ email: "ryan@tmeco.com", password: "wrong-password" });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Invalid email or password" });
+  });
+
+  it("logs in with the correct password, sets an httpOnly cookie, and never returns the hash", async () => {
+    selectResult = [
+      { id: 1, email: "ryan@tmeco.com", name: "Ryan", passwordHash },
+    ];
+    const res = await request(app)
+      .post("/api/auth/login")
+      // Mixed-case email proves the lookup is case-insensitive.
+      .send({ email: "Ryan@TMECO.com", password: "correct-horse-battery" });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      user: { id: 1, email: "ryan@tmeco.com", name: "Ryan" },
+    });
+    expect(JSON.stringify(res.body)).not.toContain(passwordHash);
+
+    const setCookie = res.headers["set-cookie"]?.[0] ?? "";
+    expect(setCookie).toContain("sid=");
+    expect(setCookie).toContain("HttpOnly");
+  });
+
+  it("throttles (429) after too many failed attempts for one email", async () => {
+    selectResult = []; // unknown email → every attempt fails
+    const email = "throttle-me@tmeco.com";
+    for (let i = 0; i < 10; i++) {
+      await request(app)
+        .post("/api/auth/login")
+        .send({ email, password: "wrong" });
+    }
+    const res = await request(app)
+      .post("/api/auth/login")
+      .send({ email, password: "wrong" });
+    expect(res.status).toBe(429);
+  });
+});
+
+describe("authenticated access", () => {
+  it("reaches /auth/me with a valid, unexpired session cookie", async () => {
+    selectResult = [
+      {
+        id: 1,
+        email: "ryan@tmeco.com",
+        name: "Ryan",
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    ];
+    const res = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "sid=any-token-the-mock-ignores");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      user: { id: 1, email: "ryan@tmeco.com", name: "Ryan" },
+    });
+  });
+
+  it("rejects an expired session with 401", async () => {
+    selectResult = [
+      {
+        id: 1,
+        email: "ryan@tmeco.com",
+        name: "Ryan",
+        expiresAt: new Date(Date.now() - 1000), // already expired
+      },
+    ];
+    const res = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "sid=any-token-the-mock-ignores");
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+});
