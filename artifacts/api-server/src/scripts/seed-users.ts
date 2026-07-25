@@ -8,10 +8,11 @@
  * passwords are written to an owner-only (0600) file, NOT to stdout — stdout is
  * commonly captured by a host's log aggregation (e.g. Render), which would
  * persist plaintext credentials well beyond their intended one-time use. Each
- * password is written the instant its account is created, so a failure partway
- * through the run cannot lose the credentials of accounts already inserted
- * (which the idempotent skip would then make unrecoverable). No password is ever
- * hard-coded in this file.
+ * password is appended to the file BEFORE its account is inserted, and the file
+ * is never truncated, so a failure partway through can never leave a created
+ * account without its password on disk (which the idempotent skip would make
+ * unrecoverable) and a re-run never erases an earlier run's credentials. No
+ * password is ever hard-coded in this file.
  *
  * After running: read the credentials file, hand each PM their password out of
  * band, then delete the file.
@@ -46,10 +47,23 @@ function generateTempPassword(): string {
   return randomBytes(9).toString("base64url");
 }
 
+// Ensure the 0600 credentials file exists WITHOUT truncating it: a previous
+// (possibly partial) run may hold passwords we must never erase. Only writes the
+// header when the file is new; always re-asserts owner-only permissions.
+function ensureCredentialsFile(): void {
+  if (!fs.existsSync(CREDENTIALS_FILE)) {
+    fs.writeFileSync(
+      CREDENTIALS_FILE,
+      "# Temporary passwords — distribute out of band, then delete this file.\n",
+      { mode: 0o600 },
+    );
+  }
+  fs.chmodSync(CREDENTIALS_FILE, 0o600);
+}
+
 async function main(): Promise<void> {
   let created = 0;
   let skipped = 0;
-  let fileStarted = false;
 
   for (const pm of PM_USERS) {
     const email = pm.email.toLowerCase();
@@ -65,24 +79,20 @@ async function main(): Promise<void> {
     }
 
     const password = generateTempPassword();
+
+    // Record the credential (append-only) BEFORE creating the account, so the
+    // account can never exist without its password on disk — if the insert
+    // fails, the worst case is a harmless orphan line for an account that was
+    // never created, not a created account whose password was lost.
+    ensureCredentialsFile();
+    fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+
     await db.insert(usersTable).values({
       email,
       name: pm.name,
       passwordHash: await hashPassword(password),
     });
 
-    // Persist this credential to the 0600 file immediately — before the next
-    // iteration can fail — so no already-created account's password is lost.
-    if (!fileStarted) {
-      fs.writeFileSync(
-        CREDENTIALS_FILE,
-        "# Temporary passwords — distribute out of band, then delete this file.\n",
-        { mode: 0o600 },
-      );
-      fs.chmodSync(CREDENTIALS_FILE, 0o600); // enforce perms even if it pre-existed
-      fileStarted = true;
-    }
-    fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
     created += 1;
     // Email only — never the password — reaches stdout.
     console.log(`created ${email}`);
