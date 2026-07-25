@@ -10,6 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { AUTH_QUERY_OPTIONS } from "@/lib/auth";
 
 export function Login() {
   const [, navigate] = useLocation();
@@ -26,13 +27,8 @@ export function Login() {
   const login = useLogin();
 
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
-  const { data: me } = useGetCurrentUser({
-    query: {
-      queryKey: getGetCurrentUserQueryKey(),
-      retry: false,
-      staleTime: 60 * 1000,
-    },
-  });
+  // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
+  const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
   if (me?.user) return <Redirect to="/" />;
 
   const serverError = login.isError

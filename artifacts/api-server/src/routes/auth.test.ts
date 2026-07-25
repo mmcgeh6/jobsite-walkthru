@@ -159,6 +159,20 @@ describe("POST /auth/login", () => {
     expect(setCookie).toContain("sid=");
     expect(setCookie).toContain("HttpOnly");
   });
+
+  it("throttles (429) after too many failed attempts for one email", async () => {
+    selectResult = []; // unknown email → every attempt fails
+    const email = "throttle-me@tmeco.com";
+    for (let i = 0; i < 10; i++) {
+      await request(app)
+        .post("/api/auth/login")
+        .send({ email, password: "wrong" });
+    }
+    const res = await request(app)
+      .post("/api/auth/login")
+      .send({ email, password: "wrong" });
+    expect(res.status).toBe(429);
+  });
 });
 
 describe("authenticated access", () => {
@@ -179,5 +193,22 @@ describe("authenticated access", () => {
     expect(res.body).toEqual({
       user: { id: 1, email: "ryan@tmeco.com", name: "Ryan" },
     });
+  });
+
+  it("rejects an expired session with 401", async () => {
+    selectResult = [
+      {
+        id: 1,
+        email: "ryan@tmeco.com",
+        name: "Ryan",
+        expiresAt: new Date(Date.now() - 1000), // already expired
+      },
+    ];
+    const res = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "sid=any-token-the-mock-ignores");
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
   });
 });

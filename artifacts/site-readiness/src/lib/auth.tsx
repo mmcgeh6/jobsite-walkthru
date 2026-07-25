@@ -12,7 +12,7 @@ import { Spinner } from "@/components/ui/spinner";
 // "not logged in" answer, not a transient failure) and a short stale window so
 // navigating between pages does not refetch on every mount. queryKey is passed
 // explicitly because the generated options type requires it.
-const AUTH_QUERY_OPTIONS = {
+export const AUTH_QUERY_OPTIONS = {
   query: {
     queryKey: getGetCurrentUserQueryKey(),
     retry: false,

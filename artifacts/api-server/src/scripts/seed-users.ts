@@ -4,18 +4,30 @@
  * is left untouched (its password is NOT reset), so re-running is safe and does
  * not churn credentials.
  *
- * Each newly created user gets a freshly generated temporary password, printed
- * ONCE to stdout. Capture that output, hand each PM their credentials out of
- * band, and do not persist the log. No password is ever hard-coded in this file.
+ * Each newly created user gets a freshly generated temporary password. Those
+ * passwords are written to an owner-only (0600) file, NOT to stdout — stdout is
+ * commonly captured by a host's log aggregation (e.g. Render), which would
+ * persist plaintext credentials well beyond their intended one-time use. Each
+ * password is written the instant its account is created, so a failure partway
+ * through the run cannot lose the credentials of accounts already inserted
+ * (which the idempotent skip would then make unrecoverable). No password is ever
+ * hard-coded in this file.
+ *
+ * After running: read the credentials file, hand each PM their password out of
+ * band, then delete the file.
  *
  * Run (needs DATABASE_URL in the environment):
  *   ./scripts/seed-users.sh                              # local, loads .env
  *   pnpm --filter @workspace/api-server run seed:users   # Render shell (env set)
  */
 import { randomBytes } from "crypto";
+import fs from "fs";
+import path from "path";
 import { db, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
+
+const CREDENTIALS_FILE = path.join(process.cwd(), "seed-credentials.txt");
 
 const PM_USERS: ReadonlyArray<{ name: string; email: string }> = [
   { name: "Ryan Williamson", email: "rwilliamson@tmeco.com" },
@@ -35,8 +47,9 @@ function generateTempPassword(): string {
 }
 
 async function main(): Promise<void> {
-  const created: Array<{ email: string; password: string }> = [];
+  let created = 0;
   let skipped = 0;
+  let fileStarted = false;
 
   for (const pm of PM_USERS) {
     const email = pm.email.toLowerCase();
@@ -57,18 +70,32 @@ async function main(): Promise<void> {
       name: pm.name,
       passwordHash: await hashPassword(password),
     });
-    created.push({ email, password });
+
+    // Persist this credential to the 0600 file immediately — before the next
+    // iteration can fail — so no already-created account's password is lost.
+    if (!fileStarted) {
+      fs.writeFileSync(
+        CREDENTIALS_FILE,
+        "# Temporary passwords — distribute out of band, then delete this file.\n",
+        { mode: 0o600 },
+      );
+      fs.chmodSync(CREDENTIALS_FILE, 0o600); // enforce perms even if it pre-existed
+      fileStarted = true;
+    }
+    fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+    created += 1;
+    // Email only — never the password — reaches stdout.
+    console.log(`created ${email}`);
   }
 
-  console.log(
-    `\nSeed complete: ${created.length} created, ${skipped} skipped.`,
-  );
-  if (created.length > 0) {
-    console.log("\nTemporary passwords (share out of band, then discard):");
-    for (const c of created) {
-      console.log(`  ${c.email}  ${c.password}`);
-    }
-    console.log("");
+  console.log(`\nSeed complete: ${created} created, ${skipped} skipped.`);
+  if (created > 0) {
+    console.log(
+      `Temporary passwords written to ${CREDENTIALS_FILE} (mode 0600).`,
+    );
+    console.log(
+      "Read it, hand each PM their password out of band, then delete the file.",
+    );
   }
 }
 

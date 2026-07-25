@@ -56,3 +56,6 @@ Thumbs.db
 # Runtime uploads: client jobsite video frames and generated PDFs
 artifacts/api-server/uploads/
 .gstack/
+
+# Temp credentials from scripts/seed-users.sh — never commit
+seed-credentials.txt

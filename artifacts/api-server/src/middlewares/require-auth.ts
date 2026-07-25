@@ -42,6 +42,8 @@ export async function requireAuth(
       return;
     }
 
+    const tokenHashValue = hashToken(token);
+
     const [row] = await db
       .select({
         id: usersTable.id,
@@ -51,7 +53,7 @@ export async function requireAuth(
       })
       .from(sessionsTable)
       .innerJoin(usersTable, eq(sessionsTable.userId, usersTable.id))
-      .where(eq(sessionsTable.tokenHash, hashToken(token)))
+      .where(eq(sessionsTable.tokenHash, tokenHashValue))
       .limit(1);
 
     if (!row) {
@@ -63,7 +65,7 @@ export async function requireAuth(
       // Expired: drop the stale row so it does not accumulate, then reject.
       await db
         .delete(sessionsTable)
-        .where(eq(sessionsTable.tokenHash, hashToken(token)));
+        .where(eq(sessionsTable.tokenHash, tokenHashValue));
       res.status(401).json({ error: "Authentication required" });
       return;
     }
