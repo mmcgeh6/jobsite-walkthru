@@ -7,12 +7,12 @@
  * Each newly created user gets a freshly generated temporary password. Those
  * passwords are written to an owner-only (0600) file, NOT to stdout — stdout is
  * commonly captured by a host's log aggregation (e.g. Render), which would
- * persist plaintext credentials well beyond their intended one-time use. Each
- * password is appended to the file BEFORE its account is inserted, and the file
- * is never truncated, so a failure partway through can never leave a created
- * account without its password on disk (which the idempotent skip would make
- * unrecoverable) and a re-run never erases an earlier run's credentials. No
- * password is ever hard-coded in this file.
+ * persist plaintext credentials well beyond their intended one-time use. A
+ * password is appended (never truncating the file) only AFTER its account is
+ * inserted, so the file never lists a password for an account that does not
+ * exist, and a re-run never erases an earlier run's credentials. If that append
+ * ever fails the plaintext is surfaced loudly instead of being silently lost.
+ * No password is ever hard-coded in this file.
  *
  * After running: read the credentials file, hand each PM their password out of
  * band, then delete the file.
@@ -24,7 +24,7 @@
 import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
-import { db, usersTable } from "@workspace/db";
+import { db, usersTable, pool } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
 
@@ -79,19 +79,26 @@ async function main(): Promise<void> {
     }
 
     const password = generateTempPassword();
+    // Hash before the insert so a hashing failure never creates an account.
+    const passwordHash = await hashPassword(password);
 
-    // Record the credential (append-only) BEFORE creating the account, so the
-    // account can never exist without its password on disk — if the insert
-    // fails, the worst case is a harmless orphan line for an account that was
-    // never created, not a created account whose password was lost.
-    ensureCredentialsFile();
-    fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+    await db.insert(usersTable).values({ email, name: pm.name, passwordHash });
 
-    await db.insert(usersTable).values({
-      email,
-      name: pm.name,
-      passwordHash: await hashPassword(password),
-    });
+    // Persist the credential only AFTER the account exists, so the file never
+    // holds a password for an account that was never created (no orphan lines to
+    // mistakenly distribute). If this append fails, the account already exists,
+    // so surface the plaintext loudly — with a reset instruction — rather than
+    // silently losing the only copy of its password.
+    try {
+      ensureCredentialsFile();
+      fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+    } catch (err) {
+      console.error(
+        `Created ${email} but could not write its password to ${CREDENTIALS_FILE}. ` +
+          `Record this temporary password now, or reset the account: ${password}`,
+      );
+      throw err;
+    }
 
     created += 1;
     // Email only — never the password — reaches stdout.
@@ -109,9 +116,11 @@ async function main(): Promise<void> {
   }
 }
 
+// Set exitCode (don't call process.exit) so stdout/stderr can drain, and close
+// the pg pool so the event loop can end on its own.
 main()
-  .then(() => process.exit(0))
   .catch((err) => {
     console.error("Seed failed:", err);
-    process.exit(1);
-  });
+    process.exitCode = 1;
+  })
+  .finally(() => pool.end());
