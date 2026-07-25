@@ -6,13 +6,17 @@
  * OpenAPI spec version: 0.1.0
  */
 
+export * from './authUser';
+export * from './authUserResponse';
 export * from './errorResponse';
 export * from './finding';
 export * from './findingStatus';
 export * from './healthStatus';
+export * from './loginInput';
 export * from './report';
 export * from './reportGenerateInput';
 export * from './reportOverallStatus';
 export * from './reportStats';
 export * from './reportSummary';
 export * from './reportSummaryOverallStatus';
+export * from './unauthorizedResponse';
