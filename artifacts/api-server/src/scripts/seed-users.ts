@@ -10,9 +10,10 @@
  * persist plaintext credentials well beyond their intended one-time use. A
  * password is appended (never truncating the file) only AFTER its account is
  * inserted, so the file never lists a password for an account that does not
- * exist, and a re-run never erases an earlier run's credentials. If that append
- * ever fails the plaintext is surfaced loudly instead of being silently lost.
- * No password is ever hard-coded in this file.
+ * exist, and a re-run never erases an earlier run's credentials. If the append
+ * fails, the just-created account is rolled back so a re-run recreates it
+ * cleanly — the plaintext is never written to a log. No password is ever
+ * hard-coded in this file.
  *
  * After running: read the credentials file, hand each PM their password out of
  * band, then delete the file.
@@ -86,16 +87,18 @@ async function main(): Promise<void> {
 
     // Persist the credential only AFTER the account exists, so the file never
     // holds a password for an account that was never created (no orphan lines to
-    // mistakenly distribute). If this append fails, the account already exists,
-    // so surface the plaintext loudly — with a reset instruction — rather than
-    // silently losing the only copy of its password.
+    // mistakenly distribute). If the append fails (a rare disk/permission error),
+    // roll the account back so the state stays consistent — no account without a
+    // recorded password, and a re-run recreates it cleanly. The plaintext is
+    // never written to a log, only to the 0600 file.
     try {
       ensureCredentialsFile();
       fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
     } catch (err) {
+      await db.delete(usersTable).where(eq(usersTable.email, email));
       console.error(
-        `Created ${email} but could not write its password to ${CREDENTIALS_FILE}. ` +
-          `Record this temporary password now, or reset the account: ${password}`,
+        `Could not write credentials for ${email} to ${CREDENTIALS_FILE}; ` +
+          `rolled the account back — fix the file, then re-run the seed.`,
       );
       throw err;
     }
