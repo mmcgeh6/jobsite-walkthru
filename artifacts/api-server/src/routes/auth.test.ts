@@ -195,6 +195,76 @@ describe("authenticated access", () => {
     });
   });
 
+  // The gate lives on the parent router (routes/index.ts), so the only thing
+  // proving a logged-in user still *reaches* a /reports handler is a request
+  // that goes all the way through it. Without this, a wiring change that made
+  // requireAuth reject or swallow valid sessions would leave every 401 test
+  // green while the app was unusable for real users.
+  it("lets a logged-in user fetch a screenshot the report owns", async () => {
+    // Two reports hold a frame with the SAME positional filename — the exact
+    // collision that made the old readdir-scan serve another report's image.
+    // Distinct trailing bytes make it provable which file was streamed.
+    const ownFrame = path.join(tempDataDir, "report_1", "frame_1.jpg");
+    const otherFrame = path.join(tempDataDir, "report_2", "frame_1.jpg");
+    fs.mkdirSync(path.dirname(ownFrame), { recursive: true });
+    fs.mkdirSync(path.dirname(otherFrame), { recursive: true });
+    // SOI + EOI JPEG markers, with a distinguishing byte in the middle.
+    fs.writeFileSync(ownFrame, Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]));
+    fs.writeFileSync(otherFrame, Buffer.from([0xff, 0xd8, 0x02, 0xff, 0xd9]));
+
+    // One row serves both awaited queries: requireAuth's session lookup reads
+    // the user/expiry fields, the route's findings lookup reads screenshotPath.
+    selectResult = [
+      {
+        id: 1,
+        email: "ryan@tmeco.com",
+        name: "Ryan",
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        screenshotPath: ownFrame,
+      },
+    ];
+
+    const res = await request(app)
+      .get("/api/reports/1/screenshots/frame_1.jpg")
+      .set("Cookie", "sid=any-token-the-mock-ignores")
+      // Without this superagent discards the binary body instead of buffering.
+      .responseType("blob");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toContain("image/jpeg");
+    // The bytes, not just the status: proves report 1's frame was served and
+    // not report 2's same-named file.
+    expect(Buffer.from(res.body)).toEqual(fs.readFileSync(ownFrame));
+  });
+
+  it("404s a logged-in request for a frame the report does not own", async () => {
+    // Authenticated, but this report's findings do not include the requested
+    // filename. A 404 (not a 401) is what proves the gate let the request
+    // through and the ownership lookup — not the session check — refused it.
+    //
+    // The fixture deliberately does NOT plant a same-named file in another
+    // report's directory. resolveOwnedScreenshotPath matches by basename
+    // against THIS report's own findings and returns the stored path, so a
+    // finding pointing anywhere on disk is served by design — the DB row is the
+    // source of truth. Cross-report protection comes from the reportId-scoped
+    // query, and is unit-tested in lib/screenshots.test.ts.
+    selectResult = [
+      {
+        id: 1,
+        email: "ryan@tmeco.com",
+        name: "Ryan",
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        screenshotPath: path.join(tempDataDir, "report_2", "frame_9.jpg"),
+      },
+    ];
+
+    const res = await request(app)
+      .get("/api/reports/1/screenshots/frame_1.jpg")
+      .set("Cookie", "sid=any-token-the-mock-ignores");
+
+    expect(res.status).toBe(404);
+  });
+
   it("rejects an expired session with 401", async () => {
     selectResult = [
       {
