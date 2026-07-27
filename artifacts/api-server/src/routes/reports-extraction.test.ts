@@ -1,0 +1,143 @@
+import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import express from "express";
+import request from "supertest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+
+// The point of this file: prove /generate extracts frames ONE AT A TIME.
+//
+// Production measurement on the Standard plan says a single ffmpeg already
+// saturates the CPU quota — four frames took 5866ms sequentially and 6973ms in
+// parallel, so concurrency makes it 19% slower. The route therefore awaits each
+// extraction in a for-of loop rather than mapping to promises. That is easy to
+// undo by accident: turning the loop back into `.map()` + `Promise.all` looks
+// like a speedup and still produces a correct report, so nothing else in the
+// suite would notice. This test does.
+//
+// It lives in its own file because reports.test.ts mocks analyzeVideo to throw,
+// and vi.mock is hoisted per-file — the two success/failure setups cannot share
+// one module registry.
+
+const FINDING_COUNT = 4;
+
+// Records how many extractions are in flight at once. If the route ever awaits
+// them together, peak climbs above 1 and the assertion below fails.
+let inFlight = 0;
+let peakInFlight = 0;
+const extractionOrder: string[] = [];
+
+vi.mock("../lib/gemini", () => ({
+  analyzeVideo: vi.fn(async () => ({
+    project_name: "Test Site",
+    walkthrough_date: null,
+    summary: "summary",
+    overall_status: "NOT READY",
+    findings: Array.from({ length: FINDING_COUNT }, (_, i) => ({
+      id: i + 1,
+      timestamp: `00:0${i}:10`,
+      title: `finding ${i + 1}`,
+      location: "kitchen",
+      description: "description",
+      status: "NOT READY",
+      trade: null,
+    })),
+    action_items_for_gc: ["do the thing"],
+  })),
+}));
+
+vi.mock("../lib/frame-extractor", () => ({
+  getVideoDuration: vi.fn(async () => 600),
+  extractFrame: vi.fn(async (_video: string, timestamp: string) => {
+    inFlight += 1;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    extractionOrder.push(timestamp);
+    // Yield to the event loop so a parallel caller would overlap here. Without
+    // a real await the mock would resolve synchronously and even Promise.all
+    // would show a peak of 1, making the test pass for the wrong reason.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    inFlight -= 1;
+    return { success: true };
+  }),
+}));
+
+vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
+
+vi.mock("@workspace/db", () => {
+  const chain: Record<string, unknown> = {};
+  const c = chain as { [k: string]: (...args: unknown[]) => unknown };
+  for (const m of ["insert", "values", "set", "where", "update"]) {
+    c[m] = () => c;
+  }
+  // createdAt is real: the response mapper calls .toISOString() on it.
+  c.returning = () => [
+    {
+      id: 1,
+      projectName: "Test Site",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    },
+  ];
+  return {
+    db: {
+      insert: () => c,
+      update: () => c,
+      transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+    },
+    reportsTable: {},
+    findingsTable: {},
+  };
+});
+
+let app: express.Express;
+let tempDataDir: string;
+const priorDataDir = process.env.DATA_DIR;
+
+beforeAll(async () => {
+  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "extraction-test-"));
+  process.env.DATA_DIR = tempDataDir;
+  const router = (await import("./reports")).default;
+  app = express();
+  app.use((req, _res, next) => {
+    (req as unknown as { log: Record<string, () => void> }).log = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    next();
+  });
+  app.use(router);
+});
+
+afterAll(() => {
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+  if (priorDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = priorDataDir;
+});
+
+describe("POST /generate — frame extraction concurrency", () => {
+  it("extracts frames one at a time, in finding order", async () => {
+    const res = await request(app)
+      .post("/generate")
+      .field("project_name", "Test Site")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walk.mov",
+        contentType: "video/quicktime",
+      });
+
+    expect(res.status).toBe(200);
+    expect(extractionOrder).toHaveLength(FINDING_COUNT);
+
+    // The assertion this file exists for.
+    expect(peakInFlight).toBe(1);
+
+    // Order matters too: findingOrder is idx + 1 and the screenshot filename is
+    // frame_${idx + 1}.jpg, so extracting out of order would pair a finding
+    // with another finding's frame.
+    expect(extractionOrder).toEqual([
+      "00:00:10",
+      "00:01:10",
+      "00:02:10",
+      "00:03:10",
+    ]);
+  });
+});

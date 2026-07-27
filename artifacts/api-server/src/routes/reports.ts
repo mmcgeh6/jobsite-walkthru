@@ -155,25 +155,38 @@ router.post(
         geminiResult.project_name = projectName;
       }
 
-      const videoDuration = getVideoDuration(tempVideoPath);
+      const videoDuration = await getVideoDuration(tempVideoPath);
 
       if (!fs.existsSync(reportScreenshotsDir)) {
         fs.mkdirSync(reportScreenshotsDir, { recursive: true });
       }
 
-      const findingsWithScreenshots = geminiResult.findings.map((finding, idx) => {
+      // Sequential, not Promise.all. Measured in production on the Standard
+      // plan: one frame costs ~1467ms, and running four at once took 6973ms
+      // against 5866ms one after another — parallel is 19% SLOWER, because a
+      // single ffmpeg already saturates the CPU quota and the rest is context
+      // switching. (os.cpus() reports 16 here, but that is the host, not the
+      // container's cgroup limit; sizing concurrency from it would pick 16 and
+      // make this worse.) The win from going async is giving the event loop
+      // back between frames so health checks and other requests are served —
+      // not parallelism. A for-of with await is the whole mechanism; no
+      // concurrency limiter is needed to express a limit of one.
+      const findingsWithScreenshots: Array<
+        (typeof geminiResult.findings)[number] & { screenshotPath: string | null }
+      > = [];
+      for (const [idx, finding] of geminiResult.findings.entries()) {
         // Use the array index, not the model-supplied finding.id: the model can
         // repeat an id and silently overwrite another finding's frame. idx + 1
         // keeps the existing 1-based names (validated as /^frame_\d+\.jpg$/) and
         // matches findingOrder, which is also idx + 1.
         const screenshotFilename = `frame_${idx + 1}.jpg`;
         const screenshotPath = path.join(reportScreenshotsDir, screenshotFilename);
-        const result = extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
-        return {
+        const result = await extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
+        findingsWithScreenshots.push({
           ...finding,
           screenshotPath: result.success ? screenshotPath : null,
-        };
-      });
+        });
+      }
 
       // One aggregate line per report, not one per finding: a 30-finding report
       // with no ffmpeg would otherwise bury the logs. A non-zero count here with

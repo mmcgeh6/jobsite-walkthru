@@ -160,6 +160,14 @@ describe("POST /auth/login", () => {
     expect(setCookie).toContain("HttpOnly");
   });
 
+  // Explicit timeout, not the 5s default. Every attempt here runs a real bcrypt
+  // compare at cost 12 (~300ms): an unknown email is deliberately compared
+  // against DUMMY_PASSWORD_HASH so the response time cannot be used to
+  // enumerate accounts. Eleven attempts is therefore ~3.3s of honest CPU work
+  // before the assertion, which leaves almost no headroom under the 5s default
+  // once other test files are competing for the same cores — it failed exactly
+  // that way when a tenth test file was added. Raising the budget is the fix;
+  // lowering the bcrypt cost for tests would weaken what the test covers.
   it("throttles (429) after too many failed attempts for one email", async () => {
     selectResult = []; // unknown email → every attempt fails
     const email = "throttle-me@tmeco.com";
@@ -172,7 +180,7 @@ describe("POST /auth/login", () => {
       .post("/api/auth/login")
       .send({ email, password: "wrong" });
     expect(res.status).toBe(429);
-  });
+  }, 30_000);
 });
 
 describe("authenticated access", () => {

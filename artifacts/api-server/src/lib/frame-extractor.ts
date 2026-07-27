@@ -1,8 +1,24 @@
-import { execSync, execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
+import { promisify } from "util";
 import path from "path";
 import fs from "fs";
 import ffmpegStatic from "ffmpeg-static";
 import { logger } from "./logger";
+
+// execFile, not spawn: neither call here streams anything. ffprobe prints one
+// short number and ffmpeg writes its frame to a file, so there is no output to
+// consume incrementally — and execFile gives us timeout and maxBuffer for free,
+// which spawn would make us wire up by hand. It also runs the binary directly
+// with an argument array instead of through a shell, which is what removes the
+// quoting these calls used to depend on. The synchronous probe below already
+// used execFileSync for the same reason; this is its async counterpart.
+const execFileAsync = promisify(execFile);
+
+// A wedged binary must not hold a request open until Express gives up at 15
+// minutes. Extraction measures ~1.5s per frame in production, so 30s is far
+// past normal while still failing fast enough to be reported.
+const FFMPEG_TIMEOUT_MS = 30_000;
+const FFPROBE_TIMEOUT_MS = 15_000;
 
 function isRunnable(bin: string): boolean {
   try {
@@ -77,12 +93,22 @@ export function timestampToSeconds(ts: string): number {
   return 0;
 }
 
-export function getVideoDuration(videoPath: string): number {
+export async function getVideoDuration(videoPath: string): Promise<number> {
   try {
-    const output = execSync(
-      `${FFPROBE_BIN} -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${videoPath}"`,
-      { encoding: "utf8" }
-    ).trim();
+    const { stdout } = await execFileAsync(
+      FFPROBE_BIN,
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        videoPath,
+      ],
+      { encoding: "utf8", timeout: FFPROBE_TIMEOUT_MS },
+    );
+    const output = stdout.trim();
     const duration = parseFloat(output);
     // ffprobe can print non-numeric output ("N/A") for some containers; treat
     // that as unknown rather than letting NaN flow into the bounds check.
@@ -98,12 +124,12 @@ export function getVideoDuration(videoPath: string): number {
   }
 }
 
-export function extractFrame(
+export async function extractFrame(
   videoPath: string,
   timestamp: string,
   outputPath: string,
   videoDuration: number
-): { success: boolean; note?: string } {
+): Promise<{ success: boolean; note?: string }> {
   const seconds = timestampToSeconds(timestamp);
 
   if (videoDuration > 0 && seconds > videoDuration) {
@@ -118,9 +144,26 @@ export function extractFrame(
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    execSync(
-      `"${FFMPEG_BIN}" -ss ${seconds} -i "${videoPath}" -frames:v 1 -q:v 2 "${outputPath}" -y`,
-      { stdio: "pipe" }
+    // -loglevel error keeps ffmpeg's banner and progress chatter out of stderr,
+    // so the buffer execFile allocates stays small and the debug log below
+    // carries the actual failure rather than pages of build flags.
+    await execFileAsync(
+      FFMPEG_BIN,
+      [
+        "-loglevel",
+        "error",
+        "-ss",
+        String(seconds),
+        "-i",
+        videoPath,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "2",
+        outputPath,
+        "-y",
+      ],
+      { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
     );
 
     return { success: fs.existsSync(outputPath) };
@@ -130,6 +173,24 @@ export function extractFrame(
     // failure count; this keeps the per-timestamp detail for deep debugging
     // without burying the logs.
     logger.debug({ err, timestamp }, "ffmpeg frame extraction failed");
+
+    // ffmpeg writes straight to the final filename, so a timeout or a mid-write
+    // crash can leave a truncated JPEG behind. The report records
+    // screenshotPath: null for this finding, which means nothing ever serves
+    // that file — it just sits on the mounted disk forever, one orphan per
+    // failure. Removing it here keeps the failure path from accumulating
+    // garbage on a 10GB volume. rmSync with force ignores the common case where
+    // ffmpeg never created the file at all.
+    try {
+      fs.rmSync(outputPath, { force: true });
+    } catch (cleanupErr) {
+      // Never let cleanup mask the extraction failure the caller needs to hear.
+      logger.debug(
+        { cleanupErr, outputPath },
+        "could not remove partial frame",
+      );
+    }
+
     return { success: false, note: `Frame extraction failed for timestamp ${timestamp}` };
   }
 }
