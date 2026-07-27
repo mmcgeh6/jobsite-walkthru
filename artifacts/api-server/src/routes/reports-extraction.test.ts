@@ -48,20 +48,31 @@ vi.mock("../lib/gemini", () => ({
 
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(async () => 600),
-  extractFrame: vi.fn(async (_video: string, timestamp: string) => {
-    inFlight += 1;
-    peakInFlight = Math.max(peakInFlight, inFlight);
-    extractionOrder.push(timestamp);
-    // Yield to the event loop so a parallel caller would overlap here. Without
-    // a real await the mock would resolve synchronously and even Promise.all
-    // would show a peak of 1, making the test pass for the wrong reason.
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    inFlight -= 1;
-    return { success: true };
-  }),
+  extractFrame: vi.fn(
+    async (_video: string, timestamp: string, outputPath: string) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      extractionOrder.push(timestamp);
+      // Write a real byte so the report's screenshot directory is genuinely
+      // populated. The orphan-cleanup test below asserts on that directory
+      // disappearing, which would pass vacuously if nothing was ever written.
+      fs.writeFileSync(outputPath, "x");
+      // Yield to the event loop so a parallel caller would overlap here. Without
+      // a real await the mock would resolve synchronously and even Promise.all
+      // would show a peak of 1, making the test pass for the wrong reason.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return { success: true };
+    },
+  ),
 }));
 
 vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
+
+// Flipped by the orphan-directory test to make the transaction blow up after
+// the frames are already on disk. Module-level because vi.mock is hoisted and
+// the factory runs once.
+let failTransaction = false;
 
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
@@ -81,7 +92,10 @@ vi.mock("@workspace/db", () => {
     db: {
       insert: () => c,
       update: () => c,
-      transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+      transaction: async (fn: (tx: unknown) => unknown) => {
+        if (failTransaction) throw new Error("database is unreachable");
+        return fn(c);
+      },
     },
     reportsTable: {},
     findingsTable: {},
@@ -139,5 +153,44 @@ describe("POST /generate — frame extraction concurrency", () => {
       "00:02:10",
       "00:03:10",
     ]);
+  });
+});
+
+// Each report gets its own report_<uuid> directory, created before extraction
+// runs. If the database write then fails there is no report row and no findings
+// pointing at those files, so nothing will ever serve them and nothing will ever
+// clean them up — one abandoned directory per failed request, accumulating on a
+// 10GB mounted disk until it fills. Raised by review on PR #27.
+describe("POST /generate — screenshot directory on failure", () => {
+  const screenshotsRoot = () =>
+    path.join(tempDataDir, "uploads", "screenshots");
+  const reportDirs = () =>
+    fs
+      .readdirSync(screenshotsRoot())
+      .filter((entry) => entry.startsWith("report_"));
+
+  it("removes the report's screenshot directory when the transaction fails", async () => {
+    // The successful test above left its own directory behind, which is correct
+    // — a committed report's findings reference those files. Count from here.
+    const before = reportDirs().length;
+
+    failTransaction = true;
+    try {
+      const res = await request(app)
+        .post("/generate")
+        .field("project_name", "Doomed Site")
+        .attach("video", Buffer.from("not a real video"), {
+          filename: "walk.mov",
+          contentType: "video/quicktime",
+        });
+
+      expect(res.status).toBe(500);
+      // Frames were written before the failure, so this is not vacuous.
+      expect(extractionOrder.length).toBeGreaterThan(FINDING_COUNT);
+      // ...and yet no new directory survives.
+      expect(reportDirs()).toHaveLength(before);
+    } finally {
+      failTransaction = false;
+    }
   });
 });

@@ -143,6 +143,12 @@ router.post(
       `report_${randomUUID()}`,
     );
 
+    // Gates the screenshot-directory cleanup in the catch below. Once the
+    // transaction commits, the findings rows point at files in that directory
+    // and deleting it would break a live report; before it commits, nothing
+    // references them and leaving them behind orphans the whole directory.
+    let reportPersisted = false;
+
     try {
       req.log.info({ projectName, videoSize: videoFile.size, mimeType: videoFile.mimetype }, "Starting report generation");
 
@@ -242,6 +248,7 @@ router.post(
 
         return report;
       });
+      reportPersisted = true;
 
       const pdfFilename = pdfStorageFilename(
         insertedReport.id,
@@ -292,6 +299,26 @@ router.post(
       // Gemini detail; every sibling route already returns a fixed 500, and the
       // JSON error-contract middleware (plans/003) exists for the same reason.
       req.log.error({ err }, "Report generation failed");
+
+      // The extraction loop above may already have written frames into this
+      // report's directory. If the transaction never committed there is no
+      // report and no findings pointing at those files, so nothing will ever
+      // serve them or clean them up — every failed request would leave another
+      // directory behind on the 10GB mounted disk. Only safe while
+      // reportPersisted is false: once the rows are committed the findings
+      // reference these exact paths, and a later failure (generatePdf, the
+      // pdfPath update) must leave them alone.
+      if (!reportPersisted) {
+        try {
+          fs.rmSync(reportScreenshotsDir, { recursive: true, force: true });
+        } catch (cleanupErr) {
+          req.log.warn(
+            { cleanupErr, reportScreenshotsDir },
+            "could not remove screenshot directory for a failed report",
+          );
+        }
+      }
+
       res.status(500).json({ error: "Failed to generate report" });
     } finally {
       try {
