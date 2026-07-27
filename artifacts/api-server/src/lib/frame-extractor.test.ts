@@ -2,11 +2,13 @@ import { describe, it, expect } from "vitest";
 import {
   timestampToSeconds,
   checkFfmpegAvailability,
+  extractFrame,
 } from "./frame-extractor";
 
-// Only timestampToSeconds is exercised here. The module's other exports
-// (getVideoDuration, extractFrame) shell out to ffmpeg/ffprobe, which do not
-// exist in CI — importing the module is fine, calling those is not.
+// getVideoDuration and most of extractFrame shell out to ffmpeg/ffprobe, which
+// do not exist in CI or on the dev WSL box — importing the module is fine,
+// calling those paths is not. The one branch of extractFrame that never reaches
+// a binary is covered below.
 describe("timestampToSeconds", () => {
   it("parses MM:SS", () => {
     expect(timestampToSeconds("00:30")).toBe(30);
@@ -50,5 +52,41 @@ describe("checkFfmpegAvailability", () => {
     expect(typeof result.ffprobe).toBe("boolean");
     expect(typeof result.ffmpegPath).toBe("string");
     expect(result.ffmpegPath.length).toBeGreaterThan(0);
+  });
+});
+
+// This guard returns before extractFrame ever invokes ffmpeg, which is what
+// makes it testable on a machine without the binary — and it is the branch that
+// stops a hallucinated timestamp past the end of the video from spawning a
+// process that can only fail. The output path is deliberately one that does not
+// exist: if the guard ever stopped short-circuiting, the call would reach
+// ffmpeg and the missing binary would surface as a different failure.
+describe("extractFrame — beyond-duration guard", () => {
+  it("refuses a timestamp past the end of the video without calling ffmpeg", async () => {
+    const result = await extractFrame(
+      "/nonexistent/video.mov",
+      "00:10:00", // 600s
+      "/nonexistent/out.jpg",
+      120, // video is only 120s long
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.note).toContain("beyond video duration");
+  });
+
+  it("does not apply the guard when the duration is unknown (0)", async () => {
+    // getVideoDuration returns 0 when ffprobe is missing or prints "N/A". That
+    // means "unknown", not "zero-length", so extraction must still be attempted
+    // rather than silently skipping every finding. Here it then fails on the
+    // missing file/binary, which is the point: it got past the guard.
+    const result = await extractFrame(
+      "/nonexistent/video.mov",
+      "00:10:00",
+      "/nonexistent/out.jpg",
+      0,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.note).not.toContain("beyond video duration");
   });
 });

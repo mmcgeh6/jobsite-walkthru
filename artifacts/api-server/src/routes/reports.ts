@@ -143,6 +143,12 @@ router.post(
       `report_${randomUUID()}`,
     );
 
+    // Gates the screenshot-directory cleanup in the catch below. Once the
+    // transaction commits, the findings rows point at files in that directory
+    // and deleting it would break a live report; before it commits, nothing
+    // references them and leaving them behind orphans the whole directory.
+    let reportPersisted = false;
+
     try {
       req.log.info({ projectName, videoSize: videoFile.size, mimeType: videoFile.mimetype }, "Starting report generation");
 
@@ -155,25 +161,38 @@ router.post(
         geminiResult.project_name = projectName;
       }
 
-      const videoDuration = getVideoDuration(tempVideoPath);
+      const videoDuration = await getVideoDuration(tempVideoPath);
 
       if (!fs.existsSync(reportScreenshotsDir)) {
         fs.mkdirSync(reportScreenshotsDir, { recursive: true });
       }
 
-      const findingsWithScreenshots = geminiResult.findings.map((finding, idx) => {
+      // Sequential, not Promise.all. Measured in production on the Standard
+      // plan: one frame costs ~1467ms, and running four at once took 6973ms
+      // against 5866ms one after another — parallel is 19% SLOWER, because a
+      // single ffmpeg already saturates the CPU quota and the rest is context
+      // switching. (os.cpus() reports 16 here, but that is the host, not the
+      // container's cgroup limit; sizing concurrency from it would pick 16 and
+      // make this worse.) The win from going async is giving the event loop
+      // back between frames so health checks and other requests are served —
+      // not parallelism. A for-of with await is the whole mechanism; no
+      // concurrency limiter is needed to express a limit of one.
+      const findingsWithScreenshots: Array<
+        (typeof geminiResult.findings)[number] & { screenshotPath: string | null }
+      > = [];
+      for (const [idx, finding] of geminiResult.findings.entries()) {
         // Use the array index, not the model-supplied finding.id: the model can
         // repeat an id and silently overwrite another finding's frame. idx + 1
         // keeps the existing 1-based names (validated as /^frame_\d+\.jpg$/) and
         // matches findingOrder, which is also idx + 1.
         const screenshotFilename = `frame_${idx + 1}.jpg`;
         const screenshotPath = path.join(reportScreenshotsDir, screenshotFilename);
-        const result = extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
-        return {
+        const result = await extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
+        findingsWithScreenshots.push({
           ...finding,
           screenshotPath: result.success ? screenshotPath : null,
-        };
-      });
+        });
+      }
 
       // One aggregate line per report, not one per finding: a 30-finding report
       // with no ffmpeg would otherwise bury the logs. A non-zero count here with
@@ -229,6 +248,7 @@ router.post(
 
         return report;
       });
+      reportPersisted = true;
 
       const pdfFilename = pdfStorageFilename(
         insertedReport.id,
@@ -279,6 +299,26 @@ router.post(
       // Gemini detail; every sibling route already returns a fixed 500, and the
       // JSON error-contract middleware (plans/003) exists for the same reason.
       req.log.error({ err }, "Report generation failed");
+
+      // The extraction loop above may already have written frames into this
+      // report's directory. If the transaction never committed there is no
+      // report and no findings pointing at those files, so nothing will ever
+      // serve them or clean them up — every failed request would leave another
+      // directory behind on the 10GB mounted disk. Only safe while
+      // reportPersisted is false: once the rows are committed the findings
+      // reference these exact paths, and a later failure (generatePdf, the
+      // pdfPath update) must leave them alone.
+      if (!reportPersisted) {
+        try {
+          fs.rmSync(reportScreenshotsDir, { recursive: true, force: true });
+        } catch (cleanupErr) {
+          req.log.warn(
+            { cleanupErr, reportScreenshotsDir },
+            "could not remove screenshot directory for a failed report",
+          );
+        }
+      }
+
       res.status(500).json({ error: "Failed to generate report" });
     } finally {
       try {
