@@ -238,9 +238,16 @@ describe("authenticated access", () => {
   });
 
   it("404s a logged-in request for a frame the report does not own", async () => {
-    // Authenticated, but the report's only finding points at another report's
-    // frame. A 404 (not a 401) is what proves the gate passed and the ownership
-    // check — not the session check — is what refused the file.
+    // Authenticated, but this report's findings do not include the requested
+    // filename. A 404 (not a 401) is what proves the gate let the request
+    // through and the ownership lookup — not the session check — refused it.
+    //
+    // The fixture deliberately does NOT plant a same-named file in another
+    // report's directory. resolveOwnedScreenshotPath matches by basename
+    // against THIS report's own findings and returns the stored path, so a
+    // finding pointing anywhere on disk is served by design — the DB row is the
+    // source of truth. Cross-report protection comes from the reportId-scoped
+    // query, and is unit-tested in lib/screenshots.test.ts.
     selectResult = [
       {
         id: 1,
