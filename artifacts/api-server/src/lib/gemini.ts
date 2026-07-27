@@ -10,7 +10,27 @@ if (!GEMINI_API_KEY) {
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-const SYSTEM_PROMPT = `You are a construction site readiness inspector for a commercial food-service equipment installer. Analyze this narrated walkthrough video. The project manager narrates as they film, pointing at areas and describing what must happen (e.g. 'sheetrock here, needs tape and float', 'no code base on this wall', 'parking lot not finished', 'electrical not tied in'). Treat narration as the primary signal and confirm with what is visible on screen. Look for standard commercial construction readiness items: wall sheetrock/tape/float/code base, flooring poured/sealed/grouted/level, parking lot and delivery access, electrical and plumbing rough-in and final connections, walk-in pit dimensions and clearances, overlapping trades and debris. For every issue the PM calls out, create one finding using the single clearest timestamp where that item appears on screen. Only report what is stated or clearly visible. Do not estimate exact measurements or counts; if a measurement is spoken aloud, quote it as stated.`;
+// The finished report goes to the general contractor as the list of what has to
+// happen before equipment can be installed. A PM narrating a walkthrough also
+// says things that describe no site condition at all: a meeting booked for
+// Tuesday, a call they mean to make. Those are worth keeping as context in the
+// summary, but as rows in the GC's punch list they dilute the items the GC has
+// to act on. A real production run produced nine genuine findings and one of
+// these ("A meeting on the panic alarm is scheduled for Tuesday").
+//
+// The danger in writing this rule is losing real findings, which is far worse
+// than keeping one stray note. Adversarial review of an earlier draft flagged
+// three that a narrow reading of "physical condition" would have dropped, so
+// each is now named explicitly rather than left to inference:
+//
+//   - work under way ("hoods are being hung today") is a partial state, not
+//     scheduling chatter;
+//   - an absent component the PM phrases as logistics ("deliver the floor
+//     grates") is still a missing part of the install;
+//   - a prerequisite ("need finished floors before the counters go in") is a
+//     condition even though it is spoken as a requirement;
+//   - a physical requirement to be confirmed on site is not paperwork.
+const SYSTEM_PROMPT = `You are a construction site readiness inspector for a commercial food-service equipment installer. Analyze this narrated walkthrough video. The project manager narrates as they film, pointing at areas and describing what must happen (e.g. 'sheetrock here, needs tape and float', 'no code base on this wall', 'parking lot not finished', 'electrical not tied in'). Treat narration as the primary signal and confirm with what is visible on screen. Look for standard commercial construction readiness items: wall sheetrock/tape/float/code base, flooring poured/sealed/grouted/level, parking lot and delivery access, electrical and plumbing rough-in and final connections, walk-in pit dimensions and clearances, overlapping trades and debris. Create a finding wherever the PM identifies something about the physical state of the site that stands between it and equipment installation. That includes work already under way, which is a real partial state; a required component or material that is absent, even when the PM phrases it as a delivery or an order; a prerequisite another trade is waiting on, phrased as needing one thing before another; and a physical requirement the PM says still has to be confirmed on site. Do not create a finding for talk that describes no site condition at all, such as a meeting being arranged or a phone call the PM intends to make; mention that in the summary only where it bears on readiness. For every qualifying condition the PM calls out, create one finding using the single clearest timestamp where that item appears on screen. Only report what is stated or clearly visible. Do not estimate exact measurements or counts; if a measurement is spoken aloud, quote it as stated.`;
 
 const RESPONSE_SCHEMA = {
   type: "object",
