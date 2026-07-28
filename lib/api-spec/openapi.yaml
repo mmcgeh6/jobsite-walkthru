@@ -2,7 +2,12 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
-  version: 0.1.0
+  # 0.2.0, not a patch bump: ReportGenerateInput drops project_name and requires
+  # exactly one of project_id / new_project_name, so an old frontend bundle 400s
+  # on every upload. The API and the static site are separate Render services with
+  # autoDeploy off, which means they have to be deployed together for this
+  # release, not one after the other.
+  version: 0.2.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -14,6 +19,8 @@ tags:
     description: Authentication operations
   - name: reports
     description: Site readiness report operations
+  - name: projects
+    description: Jobsite operations
 # Every operation requires a valid session cookie by default. Public operations
 # (health check, login, logout) opt out with an empty `security: []`.
 security:
@@ -99,6 +106,23 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthUserResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /projects:
+    get:
+      operationId: listProjects
+      tags: [projects]
+      summary: List every jobsite, for the upload form's project picker
+      responses:
+        "200":
+          description: List of projects, ordered by name
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Project"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -286,6 +310,24 @@ components:
       required:
         - user
 
+    Project:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+          description: >-
+            Not unique. Several distinct jobsites share a name (there are
+            multiple locations called "Perry's"), so PMs disambiguate manually,
+            e.g. "Perry's - Cypress Wood". Clients must key on id, never name.
+        created_at:
+          type: string
+      required:
+        - id
+        - name
+        - created_at
+
     ReportGenerateInput:
       type: object
       properties:
@@ -293,9 +335,19 @@ components:
           type: string
           format: binary
           description: The walkthrough video file (MP4)
-        project_name:
-          type: ["string", "null"]
-          description: Optional project name
+        project_id:
+          type: integer
+          description: >-
+            Id of an existing project. Mutually exclusive with new_project_name;
+            exactly one of the two is required.
+        new_project_name:
+          type: string
+          description: >-
+            Name of a project to create and attach in the same transaction as the
+            report. Mutually exclusive with project_id; exactly one of the two is
+            required. This exists so "New project" is one user action rather than
+            a create call followed by a generate call, which would leave an orphan
+            project behind whenever generation fails.
       required:
         - video
 
@@ -334,8 +386,14 @@ components:
       properties:
         id:
           type: integer
+        project_id:
+          type: integer
         project_name:
-          type: ["string", "null"]
+          type: string
+          description: >-
+            Name of the report's project, read through the join. Non-null since
+            project_id became mandatory; it is the project's current name, not a
+            snapshot, so renaming a jobsite renames it on every past report.
         walkthrough_date:
           type: ["string", "null"]
         summary:
@@ -366,6 +424,8 @@ components:
           description: Display name of the owner, or null when created_by is null
       required:
         - id
+        - project_id
+        - project_name
         - summary
         - overall_status
         - findings
@@ -383,8 +443,11 @@ components:
       properties:
         id:
           type: integer
+        project_id:
+          type: integer
         project_name:
-          type: ["string", "null"]
+          type: string
+          description: Name of the report's project, read through the join
         overall_status:
           type: string
           enum: ["NOT READY", "PARTIALLY READY", "READY"]
@@ -402,6 +465,8 @@ components:
           description: Display name of the owner, or null when created_by is null
       required:
         - id
+        - project_id
+        - project_name
         - overall_status
         - findings_count
         - created_at

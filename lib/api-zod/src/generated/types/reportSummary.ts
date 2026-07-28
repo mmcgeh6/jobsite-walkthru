@@ -3,14 +3,15 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.1.0
+ * OpenAPI spec version: 0.2.0
  */
 import type { ReportSummaryOverallStatus } from './reportSummaryOverallStatus';
 
 export interface ReportSummary {
   id: number;
-  /** @nullable */
-  project_name?: string | null;
+  project_id: number;
+  /** Name of the report's project, read through the join */
+  project_name: string;
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;

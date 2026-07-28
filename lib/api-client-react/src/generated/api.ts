@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.1.0
+ * OpenAPI spec version: 0.2.0
  */
 import {
   useMutation,
@@ -24,6 +24,7 @@ import type {
   ErrorResponse,
   HealthStatus,
   LoginInput,
+  Project,
   Report,
   ReportGenerateInput,
   ReportStats,
@@ -341,6 +342,83 @@ export function useGetCurrentUser<TData = Awaited<ReturnType<typeof getCurrentUs
 
 
 
+export const getListProjectsUrl = () => {
+
+
+
+
+  return `/api/projects`
+}
+
+/**
+ * @summary List every jobsite, for the upload form's project picker
+ */
+export const listProjects = async ( options?: RequestInit): Promise<Project[]> => {
+
+  return customFetch<Project[]>(getListProjectsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListProjectsQueryKey = () => {
+    return [
+    `/api/projects`
+    ] as const;
+    }
+
+
+export const getListProjectsQueryOptions = <TData = Awaited<ReturnType<typeof listProjects>>, TError = ErrorType<UnauthorizedResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listProjects>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListProjectsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listProjects>>> = ({ signal }) => listProjects({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listProjects>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type ListProjectsQueryResult = NonNullable<Awaited<ReturnType<typeof listProjects>>>
+export type ListProjectsQueryError = ErrorType<UnauthorizedResponse>
+
+
+/**
+ * @summary List every jobsite, for the upload form's project picker
+ */
+
+export function useListProjects<TData = Awaited<ReturnType<typeof listProjects>>, TError = ErrorType<UnauthorizedResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listProjects>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getListProjectsQueryOptions(options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
 export const getListReportsUrl = () => {
 
 
@@ -432,8 +510,11 @@ export const getGenerateReportUrl = () => {
 export const generateReport = async (reportGenerateInput: ReportGenerateInput, options?: RequestInit): Promise<Report> => {
     const formData = new FormData();
 formData.append(`video`, reportGenerateInput.video);
-if(reportGenerateInput.project_name !== undefined && reportGenerateInput.project_name !== null) {
- formData.append(`project_name`, reportGenerateInput.project_name);
+if(reportGenerateInput.project_id !== undefined) {
+ formData.append(`project_id`, reportGenerateInput.project_id.toString())
+ }
+if(reportGenerateInput.new_project_name !== undefined) {
+ formData.append(`new_project_name`, reportGenerateInput.new_project_name);
  }
 
   return customFetch<Report>(getGenerateReportUrl(),

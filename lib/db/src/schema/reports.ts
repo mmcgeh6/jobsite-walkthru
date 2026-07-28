@@ -2,12 +2,28 @@ import { pgTable, serial, text, integer, timestamp, jsonb, index } from "drizzle
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { usersTable } from "./users";
+import { projectsTable } from "./projects";
 
 export const reportsTable = pgTable(
   "reports",
   {
     id: serial("id").primaryKey(),
-    projectName: text("project_name"),
+    // The jobsite this report belongs to. NOT NULL: a readiness report that
+    // belongs to no site cannot be filed, filtered or handed to a general
+    // contractor, so the database refuses it rather than leaving the rule to
+    // whichever route happens to insert. The name lives on the project row, not
+    // here, so renaming a site does not leave old reports lying about it.
+    //
+    // `onDelete: "restrict"`, not cascade and not set null. Cascade would delete
+    // a general contractor's readiness reports along with the project, which is
+    // a client deliverable. Set null is impossible under NOT NULL. Restrict makes
+    // deleting a project that still has reports fail loudly. There is no
+    // project-deletion path today, so the only caller is manual DBA SQL, and
+    // restrict is what stops that from being silently destructive the day
+    // someone adds one.
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projectsTable.id, { onDelete: "restrict" }),
     walkthroughDate: text("walkthrough_date"),
     summary: text("summary").notNull(),
     overallStatus: text("overall_status").notNull(),
@@ -32,10 +48,15 @@ export const reportsTable = pgTable(
     }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  // "My reports" (card 86bb0vk3r) filters the list on this column, and the list
-  // endpoint already sorts the whole table by created_at, so index it now while
-  // the table is small, rather than during the card that adds the filter.
-  (table) => [index("reports_created_by_idx").on(table.createdBy)],
+  // "My reports" (card 86bb0vk3r) filters the list on created_by, and both
+  // "move reports between projects" (86bb0vkvw) and the project filter in
+  // 86bb0vk3r filter on project_id. The list endpoint already sorts the whole
+  // table by created_at, so index both now while the table is small, rather than
+  // during the cards that add the filters.
+  (table) => [
+    index("reports_created_by_idx").on(table.createdBy),
+    index("reports_project_id_idx").on(table.projectId),
+  ],
 );
 
 export const findingsTable = pgTable(

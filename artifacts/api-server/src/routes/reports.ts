@@ -5,7 +5,12 @@ import fs from "fs";
 import os from "os";
 import { randomUUID } from "crypto";
 import { db } from "@workspace/db";
-import { reportsTable, findingsTable, usersTable } from "@workspace/db";
+import {
+  reportsTable,
+  findingsTable,
+  usersTable,
+  projectsTable,
+} from "@workspace/db";
 import { eq, desc, count, inArray } from "drizzle-orm";
 import { analyzeVideo } from "../lib/gemini";
 import { generatePdf } from "../lib/pdf-generator";
@@ -32,9 +37,21 @@ const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
+// A jobsite name has to fit in a filename. report-filenames.ts slugifies it into
+// `report-<id>-<slug>-site-readiness.pdf`, and most filesystems cap a single name
+// at 255 bytes. 120 leaves room for the id and the suffix while being far longer
+// than any real name ("Perry's - Cypress Wood - Bldg 2" is 31).
+const MAX_PROJECT_NAME_LENGTH = 120;
+
 const upload = multer({
   dest: os.tmpdir(),
-  limits: { fileSize: 500 * 1024 * 1024 },
+  limits: {
+    fileSize: 500 * 1024 * 1024,
+    // busboy defaults fieldSize to 1MB, which would let a text field carry a
+    // megabyte of jobsite name. The route rejects anything over
+    // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.
+    fieldSize: 4096,
+  },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith("video/")) {
       cb(null, true);
@@ -89,10 +106,20 @@ router.get("/", async (req: Request, res: Response) => {
     // before ownership existed, and an inner join would silently drop them from
     // the list. The owner's name is joined rather than denormalised so renaming a
     // user does not leave stale names on old reports.
+    // innerJoin on projects, and this is deliberately the OPPOSITE of the users
+    // join above it. project_id is NOT NULL behind a foreign key, so a matching
+    // project always exists and the inner join states that invariant. created_by
+    // is nullable, so its join must stay left or every unowned report silently
+    // vanishes from the list.
     const rows = await db
-      .select({ report: reportsTable, ownerName: usersTable.name })
+      .select({
+        report: reportsTable,
+        ownerName: usersTable.name,
+        projectName: projectsTable.name,
+      })
       .from(reportsTable)
       .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+      .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
       .orderBy(desc(reportsTable.createdAt));
 
     const reportIds = rows.map((r) => r.report.id);
@@ -109,9 +136,10 @@ router.get("/", async (req: Request, res: Response) => {
       }
     }
 
-    const summaries = rows.map(({ report: r, ownerName }) => ({
+    const summaries = rows.map(({ report: r, ownerName, projectName }) => ({
       id: r.id,
-      project_name: r.projectName,
+      project_id: r.projectId,
+      project_name: projectName,
       overall_status: r.overallStatus,
       findings_count: findingCounts[r.id] ?? 0,
       created_at: r.createdAt.toISOString(),
@@ -138,7 +166,108 @@ router.post(
       return;
     }
 
-    const projectName = (req.body.project_name as string | undefined) ?? null;
+    const tempVideoPath = videoFile.path;
+    // multer has ALREADY written the upload to disk by the time this handler
+    // runs, up to the 500MB limit. Every exit from here on must delete it, and
+    // the try/finally further down only covers what is inside it. Rejecting a
+    // request before that try, which is exactly what the project validation
+    // below does, would leave the file behind: an authenticated PM retrying a
+    // rejected 500MB upload a few times fills the disk. Reported by three
+    // independent reviewers on this diff.
+    const discardUpload = () => {
+      try {
+        fs.unlinkSync(tempVideoPath);
+      } catch {
+        // ignore
+      }
+    };
+    const reject = (status: number, error: string) => {
+      discardUpload();
+      res.status(status).json({ error });
+    };
+
+    // Exactly one of project_id / new_project_name. Validated here, before
+    // anything expensive happens: rejecting after analyzeVideo would burn Gemini
+    // quota and several minutes of a PM's time on a request that was never going
+    // to be storable. project_id is NOT NULL in the database, so getting this
+    // wrong is a constraint violation, which surfaces to the client as the
+    // contract's generic 500 and tells them nothing.
+    //
+    // Read as unknown, not as string. multer turns a REPEATED multipart field
+    // into an array, so `req.body.new_project_name` is only a string when the
+    // client sends the field once. Trusting the type annotation here made
+    // `.trim()` throw on a duplicated field, which failed the request before the
+    // cleanup path existed and leaked the upload with it.
+    const readField = (value: unknown): string | undefined =>
+      typeof value === "string" ? value : undefined;
+    const rawProjectId = readField(req.body.project_id);
+    const rawNewProjectName = readField(req.body.new_project_name);
+
+    if (
+      (req.body.project_id !== undefined && rawProjectId === undefined) ||
+      (req.body.new_project_name !== undefined &&
+        rawNewProjectName === undefined)
+    ) {
+      reject(400, "project_id and new_project_name must each be sent at most once");
+      return;
+    }
+
+    const newProjectName = (rawNewProjectName ?? "").trim();
+    const hasProjectId = rawProjectId !== undefined && rawProjectId !== "";
+
+    if (hasProjectId === (newProjectName.length > 0)) {
+      reject(
+        400,
+        "Provide exactly one of project_id or new_project_name to attach this report to a project",
+      );
+      return;
+    }
+
+    // Bounded because the name becomes a filename. report-filenames.ts slugifies
+    // it into `report-<id>-<slug>-site-readiness.pdf`, and a slug past ~225
+    // characters blows the 255-byte filename limit. That failure lands AFTER the
+    // report row is committed, so the report exists with no PDF and every future
+    // report against the same project fails identically, with no way to rename or
+    // delete the project through the app.
+    if (newProjectName.length > MAX_PROJECT_NAME_LENGTH) {
+      reject(
+        400,
+        `Project name must be ${MAX_PROJECT_NAME_LENGTH} characters or fewer`,
+      );
+      return;
+    }
+
+    let existingProjectId: number | null = null;
+    if (hasProjectId) {
+      const parsed = Number(rawProjectId);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        reject(400, "project_id must be a positive integer");
+        return;
+      }
+      // Checked up front for the same reason as above. Without this, an id for a
+      // deleted or mistyped project only fails at INSERT time, minutes later,
+      // after the video has been analysed and the frames extracted.
+      //
+      // Wrapped because it is the one await before the try below; an unhandled
+      // rejection here would skip the cleanup and leak the upload.
+      let existing: { id: number } | undefined;
+      try {
+        [existing] = await db
+          .select({ id: projectsTable.id })
+          .from(projectsTable)
+          .where(eq(projectsTable.id, parsed));
+      } catch (err) {
+        req.log.error({ err }, "Failed to look up the report's project");
+        reject(500, "Failed to generate report");
+        return;
+      }
+      if (!existing) {
+        reject(400, "Project not found");
+        return;
+      }
+      existingProjectId = existing.id;
+    }
+
     // requireAuth guards this router (routes/index.ts), so in production this is
     // always set. It stays optional because the type says so and because the
     // extraction test mounts the router bare; falling back to null records an
@@ -154,7 +283,6 @@ router.post(
         "report generation reached without a session; recording an unowned report",
       );
     }
-    const tempVideoPath = videoFile.path;
     // A per-report directory with a collision-proof name. The report id is not
     // known yet (the row is inserted after frame extraction), and Date.now()
     // alone can collide for two reports generated in the same millisecond —
@@ -172,16 +300,21 @@ router.post(
     let reportPersisted = false;
 
     try {
-      req.log.info({ projectName, videoSize: videoFile.size, mimeType: videoFile.mimetype }, "Starting report generation");
+      req.log.info(
+        {
+          projectId: existingProjectId,
+          newProjectName: newProjectName || undefined,
+          videoSize: videoFile.size,
+          mimeType: videoFile.mimetype,
+        },
+        "Starting report generation",
+      );
 
       const geminiResult = await analyzeVideo({
         videoPath: tempVideoPath,
         mimeType: videoFile.mimetype,
         displayName: videoFile.originalname,
       });
-      if (projectName) {
-        geminiResult.project_name = projectName;
-      }
 
       const videoDuration = await getVideoDuration(tempVideoPath);
 
@@ -236,50 +369,89 @@ router.post(
       // a null pdfPath that the list endpoint renders as a real report, with no
       // cleanup path. Every statement here MUST use tx, not db — a db call would
       // silently run outside the transaction and reintroduce the exact bug.
-      const insertedReport = await db.transaction(async (tx) => {
-        const [report] = await tx
-          .insert(reportsTable)
-          .values({
-            projectName: geminiResult.project_name ?? projectName,
-            walkthroughDate: geminiResult.walkthrough_date,
-            summary: geminiResult.summary,
-            overallStatus: geminiResult.overall_status,
-            actionItemsForGc: geminiResult.action_items_for_gc,
-            pdfPath: null,
-            createdBy: owner?.id ?? null,
-          })
-          .returning();
+      //
+      // Creating the project in here is what makes "New project" one user action
+      // rather than two. The alternative, a separate POST /projects from the
+      // client before generating, leaves a project behind whenever generation
+      // fails, and the PM cannot tell that leftover apart from one that worked.
+      // This transaction opens only after Gemini and ffmpeg have finished, so it
+      // lasts milliseconds; that is the entire orphan window.
+      const { report: insertedReport, projectName } = await db.transaction(
+        async (tx) => {
+          let projectId = existingProjectId;
+          let resolvedProjectName = newProjectName;
 
-        // Drizzle's .values([]) throws on an empty array, and a walkthrough with
-        // zero findings is a legitimate outcome (a fully-ready site). Guard it so
-        // a clean report does not turn into a 500.
-        if (findingsWithScreenshots.length > 0) {
-          await tx.insert(findingsTable).values(
-            findingsWithScreenshots.map((f, idx) => ({
-              reportId: report.id,
-              findingOrder: idx + 1,
-              timestamp: f.timestamp,
-              title: f.title,
-              location: f.location,
-              description: f.description,
-              status: f.status,
-              trade: f.trade ?? null,
-              screenshotPath: f.screenshotPath ?? null,
-            })),
-          );
-        }
+          if (projectId === null) {
+            const [created] = await tx
+              .insert(projectsTable)
+              .values({ name: newProjectName })
+              .returning();
+            projectId = created.id;
+            resolvedProjectName = created.name;
+          } else {
+            const [existing] = await tx
+              .select({ name: projectsTable.name })
+              .from(projectsTable)
+              .where(eq(projectsTable.id, projectId));
+            // Guarded, because the existence check ran before Gemini and ffmpeg,
+            // minutes ago. Nothing deletes a project today, so this is the
+            // "impossible" branch; without the guard it is an undefined property
+            // access that reads as a database failure in the logs instead of the
+            // race it actually is.
+            if (!existing) {
+              throw new Error(
+                `project ${projectId} disappeared between validation and insert`,
+              );
+            }
+            resolvedProjectName = existing.name;
+          }
 
-        return report;
-      });
+          const [report] = await tx
+            .insert(reportsTable)
+            .values({
+              projectId,
+              walkthroughDate: geminiResult.walkthrough_date,
+              summary: geminiResult.summary,
+              overallStatus: geminiResult.overall_status,
+              actionItemsForGc: geminiResult.action_items_for_gc,
+              pdfPath: null,
+              createdBy: owner?.id ?? null,
+            })
+            .returning();
+
+          // Drizzle's .values([]) throws on an empty array, and a walkthrough
+          // with zero findings is a legitimate outcome (a fully-ready site).
+          // Guard it so a clean report does not turn into a 500.
+          if (findingsWithScreenshots.length > 0) {
+            await tx.insert(findingsTable).values(
+              findingsWithScreenshots.map((f, idx) => ({
+                reportId: report.id,
+                findingOrder: idx + 1,
+                timestamp: f.timestamp,
+                title: f.title,
+                location: f.location,
+                description: f.description,
+                status: f.status,
+                trade: f.trade ?? null,
+                screenshotPath: f.screenshotPath ?? null,
+              })),
+            );
+          }
+
+          return { report, projectName: resolvedProjectName };
+        },
+      );
       reportPersisted = true;
 
-      const pdfFilename = pdfStorageFilename(
-        insertedReport.id,
-        insertedReport.projectName,
-      );
+      const pdfFilename = pdfStorageFilename(insertedReport.id, projectName);
       const pdfPath = path.join(PDFS_DIR, pdfFilename);
 
-      await generatePdf(geminiResult, findingsWithScreenshots, projectName ?? geminiResult.project_name ?? "Unnamed Project", pdfPath);
+      await generatePdf(
+        geminiResult,
+        findingsWithScreenshots,
+        projectName,
+        pdfPath,
+      );
 
       // Deliberately outside the transaction above: generatePdf writes to the
       // filesystem and takes seconds, and holding a database transaction open
@@ -307,7 +479,8 @@ router.post(
 
       res.json({
         id: insertedReport.id,
-        project_name: insertedReport.projectName,
+        project_id: insertedReport.projectId,
+        project_name: projectName,
         walkthrough_date: insertedReport.walkthroughDate,
         summary: geminiResult.summary,
         overall_status: geminiResult.overall_status,
@@ -367,19 +540,25 @@ router.get("/:reportId", async (req: Request, res: Response) => {
   }
 
   try {
-    // leftJoin for the same reason as the list route: an unowned report must
-    // still be readable.
+    // Mixed join kinds, same as the list route: leftJoin on users so an unowned
+    // report is still readable, innerJoin on projects because project_id is NOT
+    // NULL behind a foreign key so a match is guaranteed.
     const [row] = await db
-      .select({ report: reportsTable, ownerName: usersTable.name })
+      .select({
+        report: reportsTable,
+        ownerName: usersTable.name,
+        projectName: projectsTable.name,
+      })
       .from(reportsTable)
       .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+      .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
       .where(eq(reportsTable.id, reportId));
 
     if (!row) {
       res.status(404).json({ error: "Report not found" });
       return;
     }
-    const { report, ownerName } = row;
+    const { report, ownerName, projectName } = row;
 
     const findings = await db
       .select()
@@ -389,7 +568,8 @@ router.get("/:reportId", async (req: Request, res: Response) => {
 
     res.json({
       id: report.id,
-      project_name: report.projectName,
+      project_id: report.projectId,
+      project_name: projectName,
       walkthrough_date: report.walkthroughDate,
       summary: report.summary,
       overall_status: report.overallStatus,
@@ -426,29 +606,43 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
   }
 
   try {
-    const [report] = await db
-      .select()
+    // Joined for the download filename only. The stored file on disk keeps the
+    // name it was written with; this is the name the browser saves it as, so it
+    // follows the project's CURRENT name rather than whatever it was called the
+    // day the report was generated.
+    const [row] = await db
+      .select({ report: reportsTable, projectName: projectsTable.name })
       .from(reportsTable)
+      .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
       .where(eq(reportsTable.id, reportId));
 
-    if (!report || !report.pdfPath) {
+    if (!row) {
+      res.status(404).json({ error: "PDF not found" });
+      return;
+    }
+    const { report, projectName } = row;
+    // Narrowed here rather than on row.report above: TypeScript does not carry a
+    // narrowing through the destructure, and pdfPath is nullable until the PDF
+    // write completes.
+    const { pdfPath } = report;
+    if (!pdfPath) {
       res.status(404).json({ error: "PDF not found" });
       return;
     }
 
-    if (!fs.existsSync(report.pdfPath)) {
+    if (!fs.existsSync(pdfPath)) {
       res.status(404).json({ error: "PDF file not found on disk" });
       return;
     }
 
-    const downloadName = pdfDownloadFilename(report.id, report.projectName);
+    const downloadName = pdfDownloadFilename(report.id, projectName);
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
       `attachment; filename="${downloadName}"`
     );
-    fs.createReadStream(report.pdfPath).pipe(res);
+    fs.createReadStream(pdfPath).pipe(res);
   } catch (err) {
     req.log.error({ err }, "Failed to serve PDF");
     res.status(500).json({ error: "Failed to serve PDF" });

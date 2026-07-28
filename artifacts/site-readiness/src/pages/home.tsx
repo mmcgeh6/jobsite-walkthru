@@ -2,11 +2,10 @@ import { useState, useRef, useCallback } from "react";
 import { useLocation, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
+import { ProjectPicker, type ProjectSelection } from "@/components/project-picker";
 import { UploadCloud, FileVideo, Loader2, ArrowRight, Video, X, Activity, User } from "lucide-react";
-import { useListReports, useGenerateReport, getListReportsQueryKey } from "@workspace/api-client-react";
+import { useListReports, useGenerateReport, getListReportsQueryKey, getListProjectsQueryKey } from "@workspace/api-client-react";
 import { format } from "date-fns";
 import { StatusBadge } from "@/components/status-badge";
 import { useToast } from "@/hooks/use-toast";
@@ -18,7 +17,7 @@ export function Home() {
   const queryClient = useQueryClient();
   
   const [file, setFile] = useState<File | null>(null);
-  const [projectName, setProjectName] = useState("");
+  const [project, setProject] = useState<ProjectSelection | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -60,13 +59,27 @@ export function Home() {
     }
   };
 
+  // The single reason the generate button is disabled, or null when it is
+  // enabled. Rendered next to the button rather than left implicit: a greyed-out
+  // button with no explanation is the most common way a PM gets stuck on a
+  // jobsite with no idea what the app wants from them.
+  const blockedReason = !file
+    ? "Add a video to continue."
+    : !project
+      ? "Pick a project, or create one, to continue."
+      : null;
+
   const handleGenerate = () => {
-    if (!file) return;
-    
+    if (!file || !project) return;
+
     generateMutation.mutate({
       data: {
         video: file,
-        ...(projectName.trim() ? { project_name: projectName.trim() } : {}),
+        // Exactly one of the two, matching the API contract. Sending both, or
+        // neither, is a 400.
+        ...(project.kind === "existing"
+          ? { project_id: project.id }
+          : { new_project_name: project.name }),
       }
     }, {
       onSuccess: (report) => {
@@ -75,6 +88,11 @@ export function Home() {
           description: "Analysis complete. View findings now.",
         });
         queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        // The projects list too: a "New project" upload creates a second
+        // collection, and this mutation owns that invalidation. Navigation
+        // currently unmounts the picker and hides the staleness, so leaving it
+        // out is a duplicate-project bug waiting for the first staleTime.
+        queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
         setLocation(`/reports/${report.id}`);
       },
       onError: (error) => {
@@ -156,18 +174,12 @@ export function Home() {
                 {/* Right: Form */}
                 <div className="flex flex-col justify-between">
                   <div className="space-y-6">
-                    <div className="space-y-2">
-                      <Label htmlFor="project_name" className="font-bold uppercase text-xs tracking-wider">Project Name (Optional)</Label>
-                      <Input 
-                        id="project_name" 
-                        placeholder="e.g. Austin Downtown Cafe" 
-                        value={projectName}
-                        onChange={(e) => setProjectName(e.target.value)}
-                        className="font-mono bg-background border-2 focus-visible:ring-0 focus-visible:border-primary rounded-none"
-                        disabled={generateMutation.isPending}
-                      />
-                    </div>
-                    
+                    <ProjectPicker
+                      value={project}
+                      onChange={setProject}
+                      disabled={generateMutation.isPending}
+                    />
+
                     <div className="bg-secondary/50 p-4 border border-border">
                       <h4 className="font-bold uppercase text-xs tracking-wider mb-2 flex items-center gap-2">
                         <Activity className="w-3 h-3" /> Analysis Protocol
@@ -185,7 +197,8 @@ export function Home() {
                     <Button 
                       className="w-full h-14 text-base font-bold tracking-widest uppercase rounded-none" 
                       onClick={handleGenerate}
-                      disabled={!file || generateMutation.isPending}
+                      disabled={blockedReason !== null || generateMutation.isPending}
+                      aria-describedby={blockedReason ? "generate-blocked-reason" : undefined}
                     >
                       {generateMutation.isPending ? (
                         <>
@@ -198,6 +211,14 @@ export function Home() {
                         </>
                       )}
                     </Button>
+                    {blockedReason && !generateMutation.isPending && (
+                      <p
+                        id="generate-blocked-reason"
+                        className="text-center text-xs font-mono text-muted-foreground mt-3"
+                      >
+                        {blockedReason}
+                      </p>
+                    )}
                     {generateMutation.isPending && (
                       <p className="text-center text-xs font-mono text-muted-foreground mt-3 animate-pulse">
                         This process may take 1-3 minutes. Do not close this window.
@@ -242,8 +263,14 @@ export function Home() {
                         </span>
                         <StatusBadge status={report.overall_status} />
                       </div>
-                      <CardTitle className="text-lg font-bold group-hover:text-primary transition-colors truncate">
-                        {report.project_name || "Unnamed Project"}
+                      {/* No "Unnamed Project" fallback any more: every report has
+                          a project, enforced by a NOT NULL foreign key, so a
+                          fallback here would only ever hide a bug. */}
+                      <CardTitle
+                        className="text-lg font-bold group-hover:text-primary transition-colors truncate"
+                        title={report.project_name}
+                      >
+                        {report.project_name}
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="p-4 pt-0">

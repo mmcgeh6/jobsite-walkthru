@@ -3,15 +3,16 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.1.0
+ * OpenAPI spec version: 0.2.0
  */
 import type { Finding } from './finding';
 import type { ReportOverallStatus } from './reportOverallStatus';
 
 export interface Report {
   id: number;
-  /** @nullable */
-  project_name?: string | null;
+  project_id: number;
+  /** Name of the report's project, read through the join. Non-null since project_id became mandatory; it is the project's current name, not a snapshot, so renaming a jobsite renames it on every past report. */
+  project_name: string;
   /** @nullable */
   walkthrough_date?: string | null;
   summary: string;

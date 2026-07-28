@@ -59,8 +59,11 @@ export function ReportDetail() {
                 <span className="font-mono text-xs bg-primary-foreground/20 px-2 py-1">ID: {String(report.id).padStart(5, '0')}</span>
                 <StatusBadge status={report.overall_status} className="border-transparent" />
               </div>
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight uppercase">
-                {report.project_name || "Unnamed Project"}
+              {/* min-w-0 + break-words because a jobsite name is PM-typed and
+                  unbounded ("Perry's - Cypress Wood - Bldg 2"), and this is the
+                  page heading on a 390px phone. */}
+              <h1 className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words">
+                {report.project_name}
               </h1>
             </div>
             

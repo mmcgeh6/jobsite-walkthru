@@ -3,15 +3,14 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.1.0
+ * OpenAPI spec version: 0.2.0
  */
 
 export interface ReportGenerateInput {
   /** The walkthrough video file (MP4) */
   video: Blob;
-  /**
-     * Optional project name
-     * @nullable
-     */
-  project_name?: string | null;
+  /** Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required. */
+  project_id?: number;
+  /** Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so "New project" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails. */
+  new_project_name?: string;
 }

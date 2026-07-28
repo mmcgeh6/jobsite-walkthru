@@ -80,7 +80,11 @@ export async function generatePdf(
 
     // Project name & date
     doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
-    const displayName = projectName || report.project_name || "Unnamed Project";
+    // The project is mandatory, its name is NOT NULL, and the generate route
+    // trims and rejects a blank one, so nothing reachable through the API lands
+    // here empty. The fallback is for a name written straight into the database,
+    // which is the only remaining way to get one.
+    const displayName = projectName.trim() || "Unnamed Project";
     doc.text(displayName, 60, 80);
 
     if (report.walkthrough_date) {

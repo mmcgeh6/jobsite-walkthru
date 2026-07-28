@@ -32,10 +32,18 @@ const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 //   - a physical requirement to be confirmed on site is not paperwork.
 const SYSTEM_PROMPT = `You are a construction site readiness inspector for a commercial food-service equipment installer. Analyze this narrated walkthrough video. The project manager narrates as they film, pointing at areas and describing what must happen (e.g. 'sheetrock here, needs tape and float', 'no code base on this wall', 'parking lot not finished', 'electrical not tied in'). Treat narration as the primary signal and confirm with what is visible on screen. Look for standard commercial construction readiness items: wall sheetrock/tape/float/code base, flooring poured/sealed/grouted/level, parking lot and delivery access, electrical and plumbing rough-in and final connections, walk-in pit dimensions and clearances, overlapping trades and debris. Create a finding wherever the PM identifies something about the physical state of the site that stands between it and equipment installation. That includes work already under way, which is a real partial state; a required component or material that is absent, even when the PM phrases it as a delivery or an order; a prerequisite another trade is waiting on, phrased as needing one thing before another; and a physical requirement the PM says still has to be confirmed on site. Do not create a finding for talk that describes no site condition at all, such as a meeting being arranged or a phone call the PM intends to make; mention that in the summary only where it bears on readiness. For every qualifying condition the PM calls out, create one finding using the single clearest timestamp where that item appears on screen. Only report what is stated or clearly visible. Do not estimate exact measurements or counts; if a measurement is spoken aloud, quote it as stated.`;
 
-const RESPONSE_SCHEMA = {
+// Exported for the test that pins project_name out of it. The Zod validator
+// stripping a volunteered project_name is not the same guarantee as never asking
+// for one, and only this object controls what is asked.
+export const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
-    project_name: { type: "string", nullable: true },
+    // No project_name. The model used to guess the site name from the narration
+    // and the PM's typed value overwrote it. The client rejected that outright:
+    // several distinct jobsites are called "Perry's", and only the person
+    // standing in one knows which. The project is now chosen from a list before
+    // upload, so asking the model for a name it cannot know produces a field
+    // nobody reads and a trap for whoever edits this schema next.
     walkthrough_date: { type: "string", nullable: true },
     summary: { type: "string" },
     overall_status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "READY"] },
@@ -68,10 +76,14 @@ const RESPONSE_SCHEMA = {
 // before it flows into notNull database columns. The two describe the same
 // contract from opposite sides and MUST be edited together.
 //
-// project_name, walkthrough_date, and trade are not in RESPONSE_SCHEMA's
-// `required` lists, so the model may omit them entirely. `.default(null)` accepts
-// both an explicit null and an absent key, normalizing both to null — without it
-// a legitimately-shaped response would be rejected.
+// walkthrough_date and trade are not in RESPONSE_SCHEMA's `required` lists, so
+// the model may omit them entirely. `.default(null)` accepts both an explicit
+// null and an absent key, normalizing both to null — without it a
+// legitimately-shaped response would be rejected.
+//
+// There is no project_name here either. A model that has not been asked for the
+// field can still volunteer it, and Zod strips unknown keys by default, so an
+// extra key is dropped rather than flowing into the report.
 const GeminiFindingSchema = z.object({
   id: z.number().int(),
   timestamp: z.string(),
@@ -83,7 +95,6 @@ const GeminiFindingSchema = z.object({
 });
 
 export const GeminiReportResultSchema = z.object({
-  project_name: z.string().nullable().default(null),
   walkthrough_date: z.string().nullable().default(null),
   summary: z.string(),
   overall_status: z.enum(["NOT READY", "PARTIALLY READY", "READY"]),
