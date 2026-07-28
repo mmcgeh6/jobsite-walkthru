@@ -1,6 +1,10 @@
 import app from "./app";
 import { logger } from "./lib/logger";
 import { checkFfmpegAvailability } from "./lib/frame-extractor";
+import {
+  reconcileInterruptedJobs,
+  kickJobRunner,
+} from "./lib/job-runner";
 
 const rawPort = process.env["PORT"];
 
@@ -44,4 +48,31 @@ app.listen(port, (err) => {
       "ffmpeg and ffprobe available",
     );
   }
+
+  // Every deploy kills whatever was mid-pipeline, and deploys now happen on
+  // merge to main, so this is a routine event rather than an exotic one. Without
+  // this sweep those jobs stay `running` for ever and the PM watches a progress
+  // bar that will never move again.
+  //
+  // Deliberately not awaited and deliberately after listen(): the health check
+  // has to start answering immediately or Render fails the deploy, and a
+  // database that is slow to come back must not turn into a failed deploy.
+  void reconcileInterruptedJobs()
+    .then(({ recovered, requeued, failed }) => {
+      if (recovered || requeued || failed) {
+        logger.warn(
+          { recovered, requeued, failed },
+          "recovered report jobs interrupted by a restart",
+        );
+      }
+      // Requeued jobs need someone to pick them up; nothing else will until the
+      // next upload happens to wake the runner.
+      kickJobRunner();
+    })
+    .catch((err) => {
+      logger.error(
+        { err },
+        "could not reconcile interrupted report jobs; any job left running will stay stuck",
+      );
+    });
 });

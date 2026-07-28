@@ -2,40 +2,21 @@ import { Router, Request, Response } from "express";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
-import os from "os";
-import { randomUUID } from "crypto";
 import { db } from "@workspace/db";
 import {
   reportsTable,
   findingsTable,
   usersTable,
   projectsTable,
+  reportJobsTable,
 } from "@workspace/db";
 import { eq, desc, count, inArray } from "drizzle-orm";
-import { analyzeVideo } from "../lib/gemini";
-import { generatePdf } from "../lib/pdf-generator";
-import { extractFrame, getVideoDuration } from "../lib/frame-extractor";
-import {
-  pdfStorageFilename,
-  pdfDownloadFilename,
-} from "../lib/report-filenames";
+import { pdfDownloadFilename } from "../lib/report-filenames";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
-import { logger } from "../lib/logger";
+import { kickJobRunner } from "../lib/job-runner";
+import { VIDEOS_DIR } from "../lib/storage-paths";
 
 const router = Router();
-
-// Durable working files (screenshots + servable PDFs) live under DATA_DIR so a
-// mounted Render disk survives redeploys; falls back to CWD for local dev. This
-// path is deliberately swappable to object storage (R2) once the async worker is
-// split into its own service — see ADR 0001 R5/R12 and card 86bb0vjr4.
-const DATA_DIR = process.env.DATA_DIR ?? process.cwd();
-const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
-const SCREENSHOTS_DIR = path.join(UPLOADS_DIR, "screenshots");
-const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
-
-[UPLOADS_DIR, SCREENSHOTS_DIR, PDFS_DIR].forEach((dir) => {
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-});
 
 // A jobsite name has to fit in a filename. report-filenames.ts slugifies it into
 // `report-<id>-<slug>-site-readiness.pdf`, and most filesystems cap a single name
@@ -44,7 +25,12 @@ const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
 const MAX_PROJECT_NAME_LENGTH = 120;
 
 const upload = multer({
-  dest: os.tmpdir(),
+  // The mounted disk, not os.tmpdir(). The job that consumes this file now
+  // outlives the request that uploaded it, so the video has to survive a restart
+  // to be retried. Writing it here to begin with also avoids moving it
+  // afterwards, which would fail with EXDEV: on Render the OS temp directory and
+  // the mounted disk are different filesystems.
+  dest: VIDEOS_DIR,
   limits: {
     fileSize: 500 * 1024 * 1024,
     // busboy defaults fieldSize to 1MB, which would let a text field carry a
@@ -167,13 +153,14 @@ router.post(
     }
 
     const tempVideoPath = videoFile.path;
-    // multer has ALREADY written the upload to disk by the time this handler
-    // runs, up to the 500MB limit. Every exit from here on must delete it, and
-    // the try/finally further down only covers what is inside it. Rejecting a
-    // request before that try, which is exactly what the project validation
-    // below does, would leave the file behind: an authenticated PM retrying a
-    // rejected 500MB upload a few times fills the disk. Reported by three
-    // independent reviewers on this diff.
+    // multer has ALREADY written the upload to the mounted disk by the time this
+    // handler runs, up to the 500MB limit. Every REJECTION from here on must
+    // delete it: an authenticated PM retrying a rejected 500MB upload a few times
+    // fills the disk. Reported by three independent reviewers on the projects PR.
+    //
+    // The success path deliberately does NOT delete it. Once the job row is
+    // committed the file belongs to that job, which may still need it after a
+    // restart, and the runner removes it when the job reaches a terminal state.
     const discardUpload = () => {
       try {
         fs.unlinkSync(tempVideoPath);
@@ -283,252 +270,57 @@ router.post(
         "report generation reached without a session; recording an unowned report",
       );
     }
-    // A per-report directory with a collision-proof name. The report id is not
-    // known yet (the row is inserted after frame extraction), and Date.now()
-    // alone can collide for two reports generated in the same millisecond —
-    // which would point both reports' findings at the same file and defeat the
-    // ownership check on the read path. A UUID cannot collide.
-    const reportScreenshotsDir = path.join(
-      SCREENSHOTS_DIR,
-      `report_${randomUUID()}`,
+    // Everything above still runs inside the request, because every one of those
+    // rejections has to reach the PM as a 400 they can act on. Everything below
+    // used to run here too, holding the connection open for 2 to 10 minutes; it
+    // now belongs to a job.
+    let job;
+    try {
+      [job] = await db
+        .insert(reportJobsTable)
+        .values({
+          status: "queued",
+          // The project is deliberately NOT created here. Resolution stays inside
+          // the report transaction, so a job that never succeeds cannot leave a
+          // project behind that the PM would be unable to tell from a real one.
+          projectId: existingProjectId,
+          newProjectName: existingProjectId === null ? newProjectName : null,
+          videoPath: tempVideoPath,
+          originalFilename: videoFile.originalname,
+          mimeType: videoFile.mimetype,
+          createdBy: owner?.id ?? null,
+        })
+        .returning();
+    } catch (err) {
+      req.log.error({ err }, "Failed to enqueue report generation");
+      reject(500, "Failed to generate report");
+      return;
+    }
+
+    req.log.info(
+      {
+        jobId: job.id,
+        projectId: existingProjectId,
+        newProjectName: newProjectName || undefined,
+        videoSize: videoFile.size,
+        mimeType: videoFile.mimetype,
+      },
+      "Report generation queued",
     );
 
-    // Gates the screenshot-directory cleanup in the catch below. Once the
-    // transaction commits, the findings rows point at files in that directory
-    // and deleting it would break a live report; before it commits, nothing
-    // references them and leaving them behind orphans the whole directory.
-    let reportPersisted = false;
+    // After the row is committed, never before: a kick that beat the insert would
+    // find nothing and the job would sit queued until the next upload happened to
+    // wake the runner. Fire and forget on purpose, since the whole point is not
+    // to make this response wait for the work.
+    kickJobRunner();
 
-    try {
-      req.log.info(
-        {
-          projectId: existingProjectId,
-          newProjectName: newProjectName || undefined,
-          videoSize: videoFile.size,
-          mimeType: videoFile.mimetype,
-        },
-        "Starting report generation",
-      );
-
-      const geminiResult = await analyzeVideo({
-        videoPath: tempVideoPath,
-        mimeType: videoFile.mimetype,
-        displayName: videoFile.originalname,
-      });
-
-      const videoDuration = await getVideoDuration(tempVideoPath);
-
-      if (!fs.existsSync(reportScreenshotsDir)) {
-        fs.mkdirSync(reportScreenshotsDir, { recursive: true });
-      }
-
-      // Sequential, not Promise.all. Measured in production on the Standard
-      // plan: one frame costs ~1467ms, and running four at once took 6973ms
-      // against 5866ms one after another — parallel is 19% SLOWER, because a
-      // single ffmpeg already saturates the CPU quota and the rest is context
-      // switching. (os.cpus() reports 16 here, but that is the host, not the
-      // container's cgroup limit; sizing concurrency from it would pick 16 and
-      // make this worse.) The win from going async is giving the event loop
-      // back between frames so health checks and other requests are served —
-      // not parallelism. A for-of with await is the whole mechanism; no
-      // concurrency limiter is needed to express a limit of one.
-      const findingsWithScreenshots: Array<
-        (typeof geminiResult.findings)[number] & { screenshotPath: string | null }
-      > = [];
-      for (const [idx, finding] of geminiResult.findings.entries()) {
-        // Use the array index, not the model-supplied finding.id: the model can
-        // repeat an id and silently overwrite another finding's frame. idx + 1
-        // keeps the existing 1-based names (validated as /^frame_\d+\.jpg$/) and
-        // matches findingOrder, which is also idx + 1.
-        const screenshotFilename = `frame_${idx + 1}.jpg`;
-        const screenshotPath = path.join(reportScreenshotsDir, screenshotFilename);
-        const result = await extractFrame(tempVideoPath, finding.timestamp, screenshotPath, videoDuration);
-        findingsWithScreenshots.push({
-          ...finding,
-          screenshotPath: result.success ? screenshotPath : null,
-        });
-      }
-
-      // One aggregate line per report, not one per finding: a 30-finding report
-      // with no ffmpeg would otherwise bury the logs. A non-zero count here with
-      // a healthy startup preflight points at bad timestamps; with a failed
-      // preflight it points at the missing binary.
-      const failedExtractions = findingsWithScreenshots.filter(
-        (f) => f.screenshotPath === null,
-      ).length;
-      if (failedExtractions > 0) {
-        req.log.warn(
-          { failedExtractions, totalFindings: findingsWithScreenshots.length },
-          "Some findings have no screenshot",
-        );
-      }
-
-      // Write the report and its findings atomically. Without this, a failed
-      // findings insert (a malformed finding hitting a notNull column is the
-      // realistic trigger) leaves a committed report row with zero findings and
-      // a null pdfPath that the list endpoint renders as a real report, with no
-      // cleanup path. Every statement here MUST use tx, not db — a db call would
-      // silently run outside the transaction and reintroduce the exact bug.
-      //
-      // Creating the project in here is what makes "New project" one user action
-      // rather than two. The alternative, a separate POST /projects from the
-      // client before generating, leaves a project behind whenever generation
-      // fails, and the PM cannot tell that leftover apart from one that worked.
-      // This transaction opens only after Gemini and ffmpeg have finished, so it
-      // lasts milliseconds; that is the entire orphan window.
-      const { report: insertedReport, projectName } = await db.transaction(
-        async (tx) => {
-          let projectId = existingProjectId;
-          let resolvedProjectName = newProjectName;
-
-          if (projectId === null) {
-            const [created] = await tx
-              .insert(projectsTable)
-              .values({ name: newProjectName })
-              .returning();
-            projectId = created.id;
-            resolvedProjectName = created.name;
-          } else {
-            const [existing] = await tx
-              .select({ name: projectsTable.name })
-              .from(projectsTable)
-              .where(eq(projectsTable.id, projectId));
-            // Guarded, because the existence check ran before Gemini and ffmpeg,
-            // minutes ago. Nothing deletes a project today, so this is the
-            // "impossible" branch; without the guard it is an undefined property
-            // access that reads as a database failure in the logs instead of the
-            // race it actually is.
-            if (!existing) {
-              throw new Error(
-                `project ${projectId} disappeared between validation and insert`,
-              );
-            }
-            resolvedProjectName = existing.name;
-          }
-
-          const [report] = await tx
-            .insert(reportsTable)
-            .values({
-              projectId,
-              walkthroughDate: geminiResult.walkthrough_date,
-              summary: geminiResult.summary,
-              overallStatus: geminiResult.overall_status,
-              actionItemsForGc: geminiResult.action_items_for_gc,
-              pdfPath: null,
-              createdBy: owner?.id ?? null,
-            })
-            .returning();
-
-          // Drizzle's .values([]) throws on an empty array, and a walkthrough
-          // with zero findings is a legitimate outcome (a fully-ready site).
-          // Guard it so a clean report does not turn into a 500.
-          if (findingsWithScreenshots.length > 0) {
-            await tx.insert(findingsTable).values(
-              findingsWithScreenshots.map((f, idx) => ({
-                reportId: report.id,
-                findingOrder: idx + 1,
-                timestamp: f.timestamp,
-                title: f.title,
-                location: f.location,
-                description: f.description,
-                status: f.status,
-                trade: f.trade ?? null,
-                screenshotPath: f.screenshotPath ?? null,
-              })),
-            );
-          }
-
-          return { report, projectName: resolvedProjectName };
-        },
-      );
-      reportPersisted = true;
-
-      const pdfFilename = pdfStorageFilename(insertedReport.id, projectName);
-      const pdfPath = path.join(PDFS_DIR, pdfFilename);
-
-      await generatePdf(
-        geminiResult,
-        findingsWithScreenshots,
-        projectName,
-        pdfPath,
-      );
-
-      // Deliberately outside the transaction above: generatePdf writes to the
-      // filesystem and takes seconds, and holding a database transaction open
-      // across it would pin a pool connection for the duration. The report and
-      // its findings are already durable here; a failure updating pdfPath leaves
-      // it null, which the list and detail endpoints already handle by omitting
-      // the download link.
-      await db
-        .update(reportsTable)
-        .set({ pdfPath })
-        .where(eq(reportsTable.id, insertedReport.id));
-
-      const responseFindings = findingsWithScreenshots.map((f) => ({
-        id: f.id,
-        timestamp: f.timestamp,
-        title: f.title,
-        location: f.location,
-        description: f.description,
-        status: f.status,
-        trade: f.trade ?? null,
-        screenshot_url: f.screenshotPath
-          ? `/api/reports/${insertedReport.id}/screenshots/${path.basename(f.screenshotPath)}`
-          : null,
-      }));
-
-      res.json({
-        id: insertedReport.id,
-        project_id: insertedReport.projectId,
-        project_name: projectName,
-        walkthrough_date: insertedReport.walkthroughDate,
-        summary: geminiResult.summary,
-        overall_status: geminiResult.overall_status,
-        findings: responseFindings,
-        action_items_for_gc: geminiResult.action_items_for_gc,
-        created_at: insertedReport.createdAt.toISOString(),
-        pdf_url: `/api/reports/${insertedReport.id}/pdf`,
-        // Straight from the session. The row was just written with this id, so
-        // re-reading it through a join would only cost a query to learn what we
-        // already know.
-        created_by: insertedReport.createdBy,
-        created_by_name: owner?.name ?? null,
-      });
-    } catch (err) {
-      // Log the real error server-side, but return a fixed generic message.
-      // err.message here can carry a DB string, a file path, or an upstream
-      // Gemini detail; every sibling route already returns a fixed 500, and the
-      // JSON error-contract middleware (plans/003) exists for the same reason.
-      req.log.error({ err }, "Report generation failed");
-
-      // The extraction loop above may already have written frames into this
-      // report's directory. If the transaction never committed there is no
-      // report and no findings pointing at those files, so nothing will ever
-      // serve them or clean them up — every failed request would leave another
-      // directory behind on the 10GB mounted disk. Only safe while
-      // reportPersisted is false: once the rows are committed the findings
-      // reference these exact paths, and a later failure (generatePdf, the
-      // pdfPath update) must leave them alone.
-      if (!reportPersisted) {
-        try {
-          fs.rmSync(reportScreenshotsDir, { recursive: true, force: true });
-        } catch (cleanupErr) {
-          req.log.warn(
-            { cleanupErr, reportScreenshotsDir },
-            "could not remove screenshot directory for a failed report",
-          );
-        }
-      }
-
-      res.status(500).json({ error: "Failed to generate report" });
-    } finally {
-      try {
-        fs.unlinkSync(tempVideoPath);
-      } catch {
-        // ignore
-      }
-    }
-  }
+    // 202, not 200. The report does not exist yet and this is the one response
+    // the client cannot treat as a finished report.
+    res.status(202).json({
+      job_id: job.id,
+      status: job.status,
+    });
+  },
 );
 
 // GET /api/reports/:reportId

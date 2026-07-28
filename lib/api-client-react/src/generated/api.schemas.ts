@@ -3,10 +3,70 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 export interface HealthStatus {
   status: string;
+}
+
+export type ReportJobAcceptedStatus = typeof ReportJobAcceptedStatus[keyof typeof ReportJobAcceptedStatus];
+
+
+export const ReportJobAcceptedStatus = {
+  queued: 'queued',
+} as const;
+
+/**
+ * What generateReport answers with. Deliberately not a Report: the report does not exist yet and there is nothing truthful to put in one.
+
+ */
+export interface ReportJobAccepted {
+  job_id: number;
+  status: ReportJobAcceptedStatus;
+}
+
+export type ReportJobStatus = typeof ReportJobStatus[keyof typeof ReportJobStatus];
+
+
+export const ReportJobStatus = {
+  queued: 'queued',
+  running: 'running',
+  succeeded: 'succeeded',
+  failed: 'failed',
+} as const;
+
+/**
+ * Progress only, and only while running. Nothing branches on it, so a client must treat an unrecognised value as "still working" rather than as an error.
+
+ */
+export type ReportJobStage = typeof ReportJobStage[keyof typeof ReportJobStage] | null;
+
+
+export const ReportJobStage = {
+  analyzing: 'analyzing',
+  extracting: 'extracting',
+  rendering: 'rendering',
+} as const;
+
+/**
+ * One upload on its way to becoming a report.
+ */
+export interface ReportJob {
+  id: number;
+  status: ReportJobStatus;
+  /** Progress only, and only while running. Nothing branches on it, so a client must treat an unrecognised value as "still working" rather than as an error.
+   */
+  stage: ReportJobStage;
+  /** The existing project, or the name the job will create when it succeeds. Present either way so the PM can tell two uploads apart while both are processing.
+   */
+  project_name: string;
+  /** Set once the job succeeds. Null in every other state. */
+  report_id: number | null;
+  /** A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.
+   */
+  error: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ErrorResponse {

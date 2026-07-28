@@ -1,0 +1,243 @@
+import { useEffect, useRef, useState } from "react";
+import { Loader2, AlertCircle, X } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useListReportJobs,
+  useDismissReportJob,
+  getListReportJobsQueryKey,
+  getListReportsQueryKey,
+  getListProjectsQueryKey,
+  type ReportJob,
+} from "@workspace/api-client-react";
+import { Button } from "@/components/ui/button";
+import { useToast } from "@/hooks/use-toast";
+
+const ACTIVE_POLL_MS = 3000;
+
+function isActive(job: ReportJob): boolean {
+  return job.status === "queued" || job.status === "running";
+}
+
+// The stage is progress text and nothing branches on it, so an unrecognised
+// value has to read as "still working" rather than as a fault. A new stage added
+// server-side must not make an old bundle render an empty line.
+function stageLabel(job: ReportJob): string {
+  switch (job.stage) {
+    case "analyzing":
+      return "Analyzing the walkthrough";
+    case "extracting":
+      return "Capturing screenshots";
+    case "rendering":
+      return "Building the PDF";
+    default:
+      return job.status === "queued" ? "Waiting to start" : "Working";
+  }
+}
+
+/**
+ * In-flight and recently failed uploads, above the reports list.
+ *
+ * This exists because the whole point of the async pipeline is that the PM walks
+ * away. Without somewhere to look when they come back, a job that failed while
+ * they were gone is indistinguishable from one that was never started: the
+ * report simply never appears and they conclude the tool is broken.
+ */
+export function JobStatusPanel() {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  // Poll only while something is actually running. Starting at false still
+  // fetches once on mount, which is what makes a job survive a page reload:
+  // the first response turns polling on.
+  const [polling, setPolling] = useState(false);
+
+  const {
+    data: jobs = [],
+    isLoading,
+    isError,
+    refetch,
+  } = useListReportJobs({
+    query: {
+      // The generated options type requires the key even though the hook would
+      // derive the same one; passing the helper keeps it in step with the
+      // invalidations elsewhere rather than hardcoding a literal here.
+      queryKey: getListReportJobsQueryKey(),
+      refetchInterval: polling ? ACTIVE_POLL_MS : false,
+    },
+  });
+
+  const dismissMutation = useDismissReportJob();
+
+  // Which jobs were in flight last time we looked. A job leaving this set is the
+  // only signal we get that it finished, because a succeeded job drops out of
+  // the list entirely (the report is the result, so there is nothing left to
+  // show here).
+  const previouslyActive = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const active = new Set(jobs.filter(isActive).map((j) => j.id));
+    setPolling(active.size > 0);
+
+    const finished = [...previouslyActive.current].filter(
+      (id) => !active.has(id),
+    );
+    previouslyActive.current = active;
+    if (finished.length === 0) return;
+
+    const failedNow = new Map(
+      jobs.filter((j) => j.status === "failed").map((j) => [j.id, j]),
+    );
+    const succeeded = finished.filter((id) => !failedNow.has(id));
+
+    if (succeeded.length > 0) {
+      // The report now exists and the projects list may have gained the one this
+      // upload created. Both lists are stale until told otherwise.
+      queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+      queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
+      toast({
+        title:
+          succeeded.length === 1
+            ? "Report ready"
+            : `${succeeded.length} reports ready`,
+        description: "It is at the top of the reports list below.",
+      });
+    }
+
+    for (const id of finished) {
+      const failed = failedNow.get(id);
+      // Toasted as well as listed: the PM may have scrolled past the panel, and
+      // a failure that only exists off-screen is the silence this card exists to
+      // remove.
+      if (failed) {
+        toast({
+          title: "Report failed",
+          description: failed.error ?? "The upload could not be processed.",
+          variant: "destructive",
+        });
+      }
+    }
+    // jobs is the only real input; the rest are stable references.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs]);
+
+  const handleDismiss = (job: ReportJob) => {
+    dismissMutation.mutate(
+      { jobId: job.id },
+      {
+        onSuccess: () => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
+          });
+        },
+        onError: () => {
+          toast({
+            title: "Could not dismiss",
+            description: "Check your signal and try again.",
+            variant: "destructive",
+          });
+        },
+      },
+    );
+  };
+
+  if (isError) {
+    return (
+      <section
+        aria-labelledby="jobs-heading"
+        className="border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2"
+      >
+        <h2 id="jobs-heading" className="sr-only">
+          Uploads in progress
+        </h2>
+        <p className="text-xs font-mono text-destructive flex items-start gap-1.5">
+          <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="min-w-0">
+            Could not check on your uploads. Check your signal and try again.
+          </span>
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => refetch()}
+          className="font-mono text-xs uppercase rounded-none touch-manipulation"
+        >
+          Retry
+        </Button>
+      </section>
+    );
+  }
+
+  // Nothing in flight and nothing recently failed is the normal state, and an
+  // empty box saying "no uploads" would be permanent noise on the screen this
+  // tool is used on most. Silence is correct here, unlike the failure case above.
+  if (isLoading || jobs.length === 0) return null;
+
+  const active = jobs.filter(isActive);
+  const failed = jobs.filter((j) => j.status === "failed");
+
+  return (
+    <section aria-labelledby="jobs-heading" className="border-2 border-border">
+      <h2
+        id="jobs-heading"
+        className="font-bold uppercase text-xs tracking-wider px-3 py-2 border-b-2 border-border bg-muted"
+      >
+        Uploads
+      </h2>
+
+      {/* polite, not assertive: stage changes every couple of minutes should be
+          announced without interrupting whatever the PM is reading. */}
+      <ul aria-live="polite" className="divide-y divide-border">
+        {active.map((job) => (
+          <li
+            key={job.id}
+            className="flex items-start gap-3 px-3 py-3 font-mono text-sm"
+          >
+            <Loader2
+              className="w-4 h-4 shrink-0 mt-0.5 animate-spin motion-reduce:animate-none text-muted-foreground"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-bold">{job.project_name}</p>
+              <p className="text-xs text-muted-foreground">
+                {stageLabel(job)}
+                <span aria-hidden="true">…</span>
+              </p>
+            </div>
+          </li>
+        ))}
+
+        {failed.map((job) => (
+          <li
+            key={job.id}
+            className="flex items-start gap-3 px-3 py-3 font-mono text-sm bg-destructive/5"
+          >
+            <AlertCircle
+              className="w-4 h-4 shrink-0 mt-0.5 text-destructive"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-bold">{job.project_name}</p>
+              <p className="text-xs text-destructive">
+                {job.error ?? "The upload could not be processed."}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => handleDismiss(job)}
+              disabled={dismissMutation.isPending}
+              className="shrink-0 h-8 w-8 p-0 rounded-none touch-manipulation"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+              <span className="sr-only">
+                Dismiss the failed upload for {job.project_name}
+              </span>
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}

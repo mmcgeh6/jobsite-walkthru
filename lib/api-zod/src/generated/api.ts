@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 import * as zod from 'zod';
 
@@ -59,6 +59,55 @@ export const ListProjectsResponse = zod.array(ListProjectsResponseItem)
 
 
 /**
+ * Scoped to the calling PM, unlike the reports list. A finished report is a team artefact; an upload that is still processing or that failed is not, and nobody else can act on it. Succeeded jobs are omitted because the report itself is the result. Failed jobs age out after 24 hours.
+
+ * @summary List the caller's in-flight and recently failed report jobs
+ */
+export const ListReportJobsResponseItem = zod.object({
+  "id": zod.number(),
+  "status": zod.enum(['queued', 'running', 'succeeded', 'failed']),
+  "stage": zod.enum(['analyzing', 'extracting', 'rendering']).nullable().describe('Progress only, and only while running. Nothing branches on it, so a client must treat an unrecognised value as \"still working\" rather than as an error.\n'),
+  "project_name": zod.string().describe('The existing project, or the name the job will create when it succeeds. Present either way so the PM can tell two uploads apart while both are processing.\n'),
+  "report_id": zod.number().nullable().describe('Set once the job succeeds. Null in every other state.'),
+  "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
+  "created_at": zod.coerce.date(),
+  "updated_at": zod.coerce.date()
+}).describe('One upload on its way to becoming a report.')
+export const ListReportJobsResponse = zod.array(ListReportJobsResponseItem)
+
+
+/**
+ * Polled by the tab that started the upload. Unlike listReportJobs this answers for succeeded jobs too, because the client watching needs to be told its job finished and which report to open.
+
+ * @summary Get one report job, whatever its status
+ */
+export const GetReportJobParams = zod.object({
+  "jobId": zod.coerce.number()
+})
+
+export const GetReportJobResponse = zod.object({
+  "id": zod.number(),
+  "status": zod.enum(['queued', 'running', 'succeeded', 'failed']),
+  "stage": zod.enum(['analyzing', 'extracting', 'rendering']).nullable().describe('Progress only, and only while running. Nothing branches on it, so a client must treat an unrecognised value as \"still working\" rather than as an error.\n'),
+  "project_name": zod.string().describe('The existing project, or the name the job will create when it succeeds. Present either way so the PM can tell two uploads apart while both are processing.\n'),
+  "report_id": zod.number().nullable().describe('Set once the job succeeds. Null in every other state.'),
+  "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
+  "created_at": zod.coerce.date(),
+  "updated_at": zod.coerce.date()
+}).describe('One upload on its way to becoming a report.')
+
+
+/**
+ * Only a failed job, and only the caller's own. Deleting a queued or running job would leave the runner writing to a row that no longer exists and orphan the video file it is reading.
+
+ * @summary Clear a failed job off the caller's home page
+ */
+export const DismissReportJobParams = zod.object({
+  "jobId": zod.coerce.number()
+})
+
+
+/**
  * @summary List all generated reports
  */
 export const ListReportsResponseItem = zod.object({
@@ -76,36 +125,14 @@ export const ListReportsResponse = zod.array(ListReportsResponseItem)
 
 
 /**
- * @summary Upload a walkthrough video and generate a site readiness report
+ * Returns as soon as the upload is stored, before any analysis has run. The report is built in the background and the response carries a job id to poll. Generation takes two to ten minutes, which is far longer than a jobsite cellular connection can be relied on to stay open.
+
+ * @summary Upload a walkthrough video and queue a site readiness report
  */
 export const GenerateReportBody = zod.object({
   "video": zod.instanceof(File).describe('The walkthrough video file (MP4)'),
   "project_id": zod.number().optional().describe('Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required.'),
   "new_project_name": zod.string().optional().describe('Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so \"New project\" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails.')
-})
-
-export const GenerateReportResponse = zod.object({
-  "id": zod.number(),
-  "project_id": zod.number(),
-  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
-  "walkthrough_date": zod.string().nullish(),
-  "summary": zod.string(),
-  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),
-  "findings": zod.array(zod.object({
-  "id": zod.number(),
-  "timestamp": zod.string().describe('MM:SS format'),
-  "title": zod.string(),
-  "location": zod.string(),
-  "description": zod.string(),
-  "status": zod.enum(['NOT READY', 'NEEDS ATTENTION', 'READY']),
-  "trade": zod.string().nullish(),
-  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
-})),
-  "action_items_for_gc": zod.array(zod.string()),
-  "created_at": zod.string(),
-  "pdf_url": zod.string().nullish(),
-  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
-  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
 })
 
 
