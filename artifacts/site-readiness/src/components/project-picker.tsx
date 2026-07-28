@@ -90,7 +90,12 @@ export function ProjectPicker({
         >
           New Project Name
         </Label>
-        <div className="flex gap-2">
+        {/* Stacked on a phone, side by side from sm up. Sharing one row at 390px
+            left the input showing about ten characters, so a PM typing
+            "Perry's - Cypress Wood - Bldg 2" could not see what they had typed.
+            Caught in browser QA at 390x844, which is the viewport this tool
+            actually runs in. */}
+        <div className="flex flex-col sm:flex-row gap-2">
           {/* No autoFocus. This is a phone tool: focusing on mount throws up the
               keyboard and covers the half of the screen holding the video the PM
               just picked. They tap the field when they are ready. */}
@@ -118,7 +123,7 @@ export function ProjectPicker({
             variant="outline"
             onClick={leaveCreateMode}
             disabled={disabled}
-            className="font-mono text-xs uppercase rounded-none shrink-0 touch-manipulation"
+            className="font-mono text-xs uppercase rounded-none shrink-0 touch-manipulation self-start sm:self-auto"
           >
             <ArrowLeft className="w-3 h-3 mr-2" aria-hidden="true" />
             Pick Existing
