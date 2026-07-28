@@ -24,6 +24,12 @@ on:
       - "plans/**"
       - "docs/**"
       - ".gitignore"
+      # Repository tooling, not the running product. Changing how code is
+      # reviewed or how CI runs is no reason to migrate the database and swap
+      # the live image. A workflow change that does need exercising can be run
+      # from the Actions tab with workflow_dispatch.
+      - ".coderabbit.yaml"
+      - ".github/**"
   workflow_dispatch:
 
 permissions:
