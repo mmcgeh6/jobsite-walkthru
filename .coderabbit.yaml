@@ -1,0 +1,84 @@
+# CodeRabbit configuration — https://docs.coderabbit.ai/reference/yaml-template
+#
+# This repo ran on defaults until now, which is the measured reason it generated
+# noticeably more GitHub email than the other TACL projects: both
+# fep-building-intelligence-prod and lca-platform have had a config for a while
+# and this one did not.
+#
+# Only the settings whose DEFAULT is wrong for this repo are overridden. Two
+# values below (profile: chill, poem: false) are already the defaults and are
+# pinned only so a future default change cannot quietly alter review behaviour.
+#
+# CodeRabbit is a THIRD opinion here, not a gate. Every PR already gets an
+# adversarial cross-model review plus the in-house review skill, and only
+# `verify` is a required status check.
+language: en-US
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+
+  # Default is `true`. A commit status from a non-deterministic reviewer reads as
+  # a gate when it is not one, and it is a third check to scan past on every PR.
+  commit_status: false
+
+  # Default is `[]`, meaning everything gets reviewed. That is the single worst
+  # fit for this repo: `pnpm --filter @workspace/api-spec run codegen` rewrites
+  # every file under the two generated directories, so a PR that changes one line
+  # of openapi.yaml arrives carrying ~24 regenerated files. Reviewing code that is
+  # hand-edited by nobody produces comments nobody can act on.
+  path_filters:
+    - "!pnpm-lock.yaml"
+    - "!lib/api-zod/src/generated/**"
+    - "!lib/api-client-react/src/generated/**"
+    # drizzle snapshots are generated alongside each migration. The .sql files
+    # are NOT excluded: those are hand-edited (backfills) and run against the
+    # production database, so they are the most important thing here to review.
+    - "!lib/db/drizzle/meta/**"
+    # Explicitly not part of the product (see CLAUDE.md).
+    - "!artifacts/mockup-sandbox/**"
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # Default is `true`: a full review on EVERY push to an open PR. Our review
+    # loop pushes fix commits one at a time, so a PR that took four rounds of
+    # review fixes cost four reviews and four rounds of email. PR #24 shows it
+    # exactly: 4 reviews across 5 commits, against 1 review for PRs pushed once.
+    #
+    # Re-review after pushing fixes is now manual: comment `@coderabbitai review`.
+    auto_incremental_review: false
+    # Regex, not exact strings, so it must be anchored: an unanchored "main"
+    # would also match a "maintenance" branch.
+    base_branches:
+      - "^main$"
+
+  path_instructions:
+    - path: "lib/db/drizzle/**/*.sql"
+      instructions: >-
+        Render applies these as a preDeploy step, BEFORE the new image goes
+        live, so for a few minutes the OLD code runs against this schema. Flag
+        any DROP COLUMN or SET NOT NULL that the currently deployed code would
+        break on, and say so explicitly: prefer expand/contract across two
+        deploys. Migrations are append-only, never edit an applied one. Anything
+        that drops a column must carry its restore SQL in a comment, because
+        Render's rollback does not revert schema.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Secrets must be scoped to the steps that use them, never to the job,
+        because a job-level secret is also in the environment for dependency
+        install scripts and the test run. Never interpolate untrusted event data
+        into a run block. A workflow that can deploy must refuse to run on any
+        ref other than main.
+    - path: "artifacts/site-readiness/**/*.tsx"
+      instructions: >-
+        This is a phone tool used on a jobsite. Every interactive surface needs
+        its loading, empty, error and success states, a visible reason for any
+        disabled control, touch targets of at least 44px, and text that wraps or
+        truncates rather than overflowing at 390px wide.
+
+chat:
+  auto_reply: true
