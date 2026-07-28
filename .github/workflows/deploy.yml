@@ -12,6 +12,24 @@ name: Deploy
 on:
   push:
     branches: [main]
+    # Do not deploy production to change a markdown file. Every deploy runs a
+    # migration and swaps the running image, so a docs-only merge would take all
+    # of that risk for no change in behaviour.
+    #
+    # Deliberately NOT applied to ci.yml: `verify` is a required status check,
+    # and a required check that is skipped by a path filter never reports at all,
+    # which leaves the PR permanently unmergeable rather than green.
+    paths-ignore:
+      - "**/*.md"
+      - "plans/**"
+      - "docs/**"
+      - ".gitignore"
+      # Repository tooling, not the running product. Changing how code is
+      # reviewed or how CI runs is no reason to migrate the database and swap
+      # the live image. A workflow change that does need exercising can be run
+      # from the Actions tab with workflow_dispatch.
+      - ".coderabbit.yaml"
+      - ".github/**"
   workflow_dispatch:
 
 permissions:

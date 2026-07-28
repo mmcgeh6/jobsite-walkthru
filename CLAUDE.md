@@ -47,6 +47,12 @@ Run from the repo root. `.env` column marks commands that need a database or env
 CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR; the `verify`
 check is required to merge to `main`.
 
+**Review bots:** `.coderabbit.yaml` turns off per-push incremental review, so a PR
+gets one review when it opens. After pushing review fixes, ask for another with a
+`@coderabbitai review` comment. It also skips generated code (`lib/api-zod`,
+`lib/api-client-react`, drizzle snapshots) and the lockfile, which codegen rewrites
+wholesale on every spec change.
+
 ## Rules (an agent will otherwise break these)
 
 - **pnpm only.** `npm install` / `yarn` are blocked by the root `preinstall` hook.
@@ -107,6 +113,10 @@ picks its own branch and would otherwise ship a feature branch to production.
 - The workflow needs the `RENDER_API_KEY` repository secret. It re-runs
   `typecheck` and `test` before deploying, because a direct push to `main`
   bypasses the required PR check.
+- **Docs-only merges do not deploy** (`paths-ignore` on the deploy workflow).
+  That filter is deliberately absent from `ci.yml`: `verify` is a required
+  status check, and a required check skipped by a path filter never reports,
+  which leaves the PR unmergeable rather than green.
 
 **Migrations run before the new image goes live**, so every deploy has a window
 of a few minutes where the old code runs against the new schema. Prefer
