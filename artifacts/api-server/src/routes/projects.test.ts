@@ -21,7 +21,27 @@ const builderCalls: string[] = [];
 let failNextQuery = false;
 
 vi.mock("@workspace/db", () => {
-  const projectsTable = { __table: "projects", id: {}, name: {} };
+  // Columns carry their own name so the ordering can be asserted on the COLUMN,
+  // not merely on "an orderBy happened". drizzle's asc() returns an SQL object
+  // whose queryChunks hold the operand verbatim, so the tag is readable without
+  // executing anything.
+  const projectsTable = {
+    __table: "projects",
+    id: { __col: "projects.id" },
+    name: { __col: "projects.name" },
+  };
+  const columnOf = (arg: unknown): string => {
+    const direct = (arg as { __col?: string } | undefined)?.__col;
+    if (direct) return direct;
+    const chunks = (arg as { queryChunks?: unknown[] } | undefined)
+      ?.queryChunks;
+    if (!Array.isArray(chunks)) return "";
+    return (
+      chunks
+        .map((chunk) => (chunk as { __col?: string } | undefined)?.__col)
+        .find((name): name is string => typeof name === "string") ?? ""
+    );
+  };
   const chain: Record<string, unknown> = {};
   const c = chain as {
     [k: string]: (...args: unknown[]) => unknown;
@@ -30,18 +50,30 @@ vi.mock("@workspace/db", () => {
   for (const m of ["select", "from", "where", "orderBy"]) {
     c[m] = (...args: unknown[]) => {
       const target = (args[0] as { __table?: string } | undefined)?.__table;
-      builderCalls.push(target ? `${m}:${target}` : m);
+      const col = columnOf(args[0]);
+      let tag = m;
+      if (target) tag += `:${target}`;
+      else if (col) tag += `:${col}`;
+      builderCalls.push(tag);
       return c;
     };
   }
   c.then = (resolve, reject) => {
     if (failNextQuery) {
-      reject(new Error("connection to db-internal-99 refused: password=hunter2"));
+      reject(
+        new Error("connection to db-internal-99 refused: password=hunter2"),
+      );
       return;
     }
     resolve(queryResults[queryIndex++] ?? []);
   };
-  return { db: c, projectsTable, reportsTable: {}, findingsTable: {}, usersTable: {} };
+  return {
+    db: c,
+    projectsTable,
+    reportsTable: {},
+    findingsTable: {},
+    usersTable: {},
+  };
 });
 
 let app: express.Express;
@@ -93,8 +125,11 @@ describe("GET /api/projects", () => {
     await request(app).get("/");
 
     // The mock cannot sort, so the ordering is asserted on the query, not the
-    // response. Dropping the orderBy leaves the response identical.
-    expect(builderCalls).toContain("orderBy");
+    // response: dropping the orderBy leaves the response identical. Asserting the
+    // COLUMN and not just "an orderBy happened" is the point, because ordering by
+    // id would also pass the weaker check while scattering the near-identical
+    // names this exists to keep together.
+    expect(builderCalls).toContain("orderBy:projects.name");
   });
 
   it("returns an empty array rather than an error on a fresh database", async () => {
