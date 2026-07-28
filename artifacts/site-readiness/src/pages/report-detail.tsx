@@ -133,7 +133,11 @@ export function ReportDetail() {
                   {/* Always rendered, even when unowned: silently dropping the
                       row would leave the reader unsure whether the report has no
                       owner or the field simply failed to load. */}
-                  <span className="break-words">
+                  {/* min-w-0 for the same reason as the report list: this is a
+                      flex item, and break-words alone will not let it shrink
+                      below its min-content width, so a long name pushes the
+                      metadata panel wide instead of wrapping inside it. */}
+                  <span className="min-w-0 break-words">
                     {report.created_by_name ?? "No owner recorded"}
                   </span>
                 </div>

@@ -74,16 +74,26 @@ vi.mock("@workspace/db", () => {
     insertedValues.push(args[0] as Record<string, unknown>);
     return c;
   };
+  // createdBy is echoed back from what the route actually inserted, not
+  // hardcoded. Postgres returns the row it wrote, so a fixed value here would
+  // let the unowned case answer created_by: 3 with created_by_name: null and no
+  // test would notice the response contradicting itself. (CodeRabbit, PR #28.)
+  //
   // createdAt is real: the response mapper calls .toISOString() on it.
-  c.returning = () => [
-    {
-      id: 7,
-      projectName: "Owned Site",
-      walkthroughDate: null,
-      createdBy: 3,
-      createdAt: new Date("2026-01-01T00:00:00Z"),
-    },
-  ];
+  c.returning = () => {
+    const reportInsert = [...insertedValues]
+      .reverse()
+      .find((value) => "summary" in value);
+    return [
+      {
+        id: 7,
+        projectName: "Owned Site",
+        walkthroughDate: null,
+        createdBy: (reportInsert?.createdBy as number | null | undefined) ?? null,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+      },
+    ];
+  };
   c.then = (resolve) => resolve(queryResults[queryIndex++] ?? []);
   return {
     db: {
@@ -166,6 +176,9 @@ describe("POST /generate, recording the owner", () => {
     expect(res.status).toBe(200);
     const reportInsert = insertedValues.find((v) => "summary" in v);
     expect(reportInsert?.createdBy).toBeNull();
+    // Both halves of the response, not just the name. They come from different
+    // places (the returned row vs the session) and could disagree.
+    expect(res.body.created_by).toBeNull();
     expect(res.body.created_by_name).toBeNull();
   });
 });
