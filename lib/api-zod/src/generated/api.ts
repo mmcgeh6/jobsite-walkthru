@@ -57,8 +57,8 @@ export const ListReportsResponseItem = zod.object({
   "findings_count": zod.number(),
   "created_at": zod.string(),
   "pdf_url": zod.string().nullish(),
-  "created_by": zod.number().nullish().describe('Id of the PM who generated this report; null when unowned'),
-  "created_by_name": zod.string().nullish().describe('Display name of the owner, or null when created_by is null')
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report; null when unowned'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
 })
 export const ListReportsResponse = zod.array(ListReportsResponseItem)
 
@@ -90,8 +90,8 @@ export const GenerateReportResponse = zod.object({
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
   "pdf_url": zod.string().nullish(),
-  "created_by": zod.number().nullish().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
-  "created_by_name": zod.string().nullish().describe('Display name of the owner, or null when created_by is null')
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
 })
 
 
@@ -121,8 +121,8 @@ export const GetReportResponse = zod.object({
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
   "pdf_url": zod.string().nullish(),
-  "created_by": zod.number().nullish().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
-  "created_by_name": zod.string().nullish().describe('Display name of the owner, or null when created_by is null')
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
 })
 
 

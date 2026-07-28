@@ -90,12 +90,12 @@ export interface Report {
      * Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.
      * @nullable
      */
-  created_by?: number | null;
+  created_by: number | null;
   /**
      * Display name of the owner, or null when created_by is null
      * @nullable
      */
-  created_by_name?: string | null;
+  created_by_name: string | null;
 }
 
 export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof typeof ReportSummaryOverallStatus];
@@ -120,12 +120,12 @@ export interface ReportSummary {
      * Id of the PM who generated this report; null when unowned
      * @nullable
      */
-  created_by?: number | null;
+  created_by: number | null;
   /**
      * Display name of the owner, or null when created_by is null
      * @nullable
      */
-  created_by_name?: string | null;
+  created_by_name: string | null;
 }
 
 export interface ReportStats {

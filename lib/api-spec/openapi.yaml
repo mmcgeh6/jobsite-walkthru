@@ -371,6 +371,12 @@ components:
         - findings
         - action_items_for_gc
         - created_at
+        # Required but nullable. The server always emits both, so a client that
+        # cannot see them is talking to a stale API, which is a different problem
+        # from a report that genuinely has no owner. Keeping them optional made
+        # those two cases render identically.
+        - created_by
+        - created_by_name
 
     ReportSummary:
       type: object
@@ -399,6 +405,8 @@ components:
         - overall_status
         - findings_count
         - created_at
+        - created_by
+        - created_by_name
 
     ReportStats:
       type: object

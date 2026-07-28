@@ -143,7 +143,17 @@ router.post(
     // always set. It stays optional because the type says so and because the
     // extraction test mounts the router bare; falling back to null records an
     // unowned report rather than throwing on a request that otherwise succeeded.
+    //
+    // The error log is the point. Without it, remounting this router outside the
+    // gate would keep returning 200 and quietly write unowned rows, and the only
+    // trace would be in the data months later when "my reports" comes up empty.
+    // This makes it show up in Render's logs the first time it happens.
     const owner = req.user ?? null;
+    if (!owner) {
+      req.log.error(
+        "report generation reached without a session; recording an unowned report",
+      );
+    }
     const tempVideoPath = videoFile.path;
     // A per-report directory with a collision-proof name. The report id is not
     // known yet (the row is inserted after frame extraction), and Date.now()

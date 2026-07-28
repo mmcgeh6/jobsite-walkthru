@@ -20,10 +20,10 @@ export interface ReportSummary {
      * Id of the PM who generated this report; null when unowned
      * @nullable
      */
-  created_by?: number | null;
+  created_by: number | null;
   /**
      * Display name of the owner, or null when created_by is null
      * @nullable
      */
-  created_by_name?: string | null;
+  created_by_name: string | null;
 }
