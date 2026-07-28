@@ -16,4 +16,14 @@ export interface ReportSummary {
   created_at: string;
   /** @nullable */
   pdf_url?: string | null;
+  /**
+     * Id of the PM who generated this report; null when unowned
+     * @nullable
+     */
+  created_by: number | null;
+  /**
+     * Display name of the owner, or null when created_by is null
+     * @nullable
+     */
+  created_by_name: string | null;
 }

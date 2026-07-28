@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
-import { UploadCloud, FileVideo, Loader2, ArrowRight, Video, X, Activity } from "lucide-react";
+import { UploadCloud, FileVideo, Loader2, ArrowRight, Video, X, Activity, User } from "lucide-react";
 import { useListReports, useGenerateReport, getListReportsQueryKey } from "@workspace/api-client-react";
 import { format } from "date-fns";
 import { StatusBadge } from "@/components/status-badge";
@@ -247,9 +247,27 @@ export function Home() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="p-4 pt-0">
-                      <div className="text-xs font-mono text-muted-foreground mt-2 flex items-center justify-between">
+                      <div className="text-xs font-mono text-muted-foreground mt-2 flex items-center justify-between gap-2">
                         <span>{format(new Date(report.created_at), "MMM d, yyyy")}</span>
-                        <span className="font-bold text-foreground">{report.findings_count} FINDINGS</span>
+                        <span className="font-bold text-foreground whitespace-nowrap">{report.findings_count} FINDINGS</span>
+                      </div>
+                      {/* Owner. Null is a permanent state, not a loading one:
+                          reports generated before ownership existed have no
+                          creator, so it gets its own wording rather than a
+                          skeleton or a blank space that reads as "still fetching". */}
+                      <div className="text-xs font-mono text-muted-foreground mt-1.5 flex items-center gap-1.5">
+                        <User className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        {/* min-w-0 is what makes truncate work here. A flex child
+                            defaults to min-width:auto, so it refuses to shrink
+                            below its text and the name pushes the card wide
+                            instead of ellipsing. Real names hit this: the seeded
+                            PM list includes "Ryan Williamson". */}
+                        <span
+                          className="truncate min-w-0"
+                          title={report.created_by_name ?? "No owner recorded"}
+                        >
+                          {report.created_by_name ?? "No owner recorded"}
+                        </span>
                       </div>
                     </CardContent>
                   </Card>

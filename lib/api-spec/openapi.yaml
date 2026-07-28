@@ -355,6 +355,15 @@ components:
           type: string
         pdf_url:
           type: ["string", "null"]
+        created_by:
+          type: ["integer", "null"]
+          description: >-
+            Id of the PM who generated this report. Null for reports created
+            before ownership was recorded, and for reports whose user has since
+            been deleted. Clients must handle null, it is not transitional.
+        created_by_name:
+          type: ["string", "null"]
+          description: Display name of the owner, or null when created_by is null
       required:
         - id
         - summary
@@ -362,6 +371,12 @@ components:
         - findings
         - action_items_for_gc
         - created_at
+        # Required but nullable. The server always emits both, so a client that
+        # cannot see them is talking to a stale API, which is a different problem
+        # from a report that genuinely has no owner. Keeping them optional made
+        # those two cases render identically.
+        - created_by
+        - created_by_name
 
     ReportSummary:
       type: object
@@ -379,11 +394,19 @@ components:
           type: string
         pdf_url:
           type: ["string", "null"]
+        created_by:
+          type: ["integer", "null"]
+          description: Id of the PM who generated this report; null when unowned
+        created_by_name:
+          type: ["string", "null"]
+          description: Display name of the owner, or null when created_by is null
       required:
         - id
         - overall_status
         - findings_count
         - created_at
+        - created_by
+        - created_by_name
 
     ReportStats:
       type: object
