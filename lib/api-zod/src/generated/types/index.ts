@@ -13,6 +13,7 @@ export * from './finding';
 export * from './findingStatus';
 export * from './healthStatus';
 export * from './loginInput';
+export * from './project';
 export * from './report';
 export * from './reportGenerateInput';
 export * from './reportOverallStatus';

@@ -28,14 +28,20 @@ export interface AuthUserResponse {
   user: AuthUser;
 }
 
+export interface Project {
+  id: number;
+  /** Not unique. Several distinct jobsites share a name (there are multiple locations called "Perry's"), so PMs disambiguate manually, e.g. "Perry's - Cypress Wood". Clients must key on id, never name. */
+  name: string;
+  created_at: string;
+}
+
 export interface ReportGenerateInput {
   /** The walkthrough video file (MP4) */
   video: Blob;
-  /**
-     * Optional project name
-     * @nullable
-     */
-  project_name?: string | null;
+  /** Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required. */
+  project_id?: number;
+  /** Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so "New project" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails. */
+  new_project_name?: string;
 }
 
 export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];
@@ -75,8 +81,9 @@ export const ReportOverallStatus = {
 
 export interface Report {
   id: number;
-  /** @nullable */
-  project_name?: string | null;
+  project_id: number;
+  /** Name of the report's project, read through the join. Non-null since project_id became mandatory; it is the project's current name, not a snapshot, so renaming a jobsite renames it on every past report. */
+  project_name: string;
   /** @nullable */
   walkthrough_date?: string | null;
   summary: string;
@@ -109,8 +116,9 @@ export const ReportSummaryOverallStatus = {
 
 export interface ReportSummary {
   id: number;
-  /** @nullable */
-  project_name?: string | null;
+  project_id: number;
+  /** Name of the report's project, read through the join */
+  project_name: string;
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;

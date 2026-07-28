@@ -23,6 +23,8 @@ vi.mock("@workspace/db", () => ({
   db: {},
   reportsTable: {},
   findingsTable: {},
+  usersTable: {},
+  projectsTable: {},
 }));
 
 let app: express.Express;
@@ -59,9 +61,13 @@ afterAll(() => {
 
 describe("POST /generate — 500 error contract", () => {
   it("returns a generic 500 and never leaks the underlying error message", async () => {
+    // new_project_name rather than project_id: the project-id branch queries the
+    // database up front to check the project exists, and the bare `db: {}` stub
+    // above cannot serve that. This path reaches analyzeVideo, which is the
+    // throw under test.
     const res = await request(app)
       .post("/generate")
-      .field("project_name", "Austin Cafe")
+      .field("new_project_name", "Austin Cafe")
       .attach("video", Buffer.from("not a real video"), {
         filename: "walk.mp4",
         contentType: "video/mp4",

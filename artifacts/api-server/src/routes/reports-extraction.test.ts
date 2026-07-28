@@ -29,7 +29,6 @@ const extractionOrder: string[] = [];
 
 vi.mock("../lib/gemini", () => ({
   analyzeVideo: vi.fn(async () => ({
-    project_name: "Test Site",
     walkthrough_date: null,
     summary: "summary",
     overall_status: "NOT READY",
@@ -77,28 +76,39 @@ let failTransaction = false;
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
   const c = chain as { [k: string]: (...args: unknown[]) => unknown };
-  for (const m of ["insert", "values", "set", "where", "update"]) {
+  for (const m of ["insert", "values", "set", "where", "update", "select", "from"]) {
     c[m] = () => c;
   }
-  // createdAt is real: the response mapper calls .toISOString() on it.
-  c.returning = () => [
-    {
-      id: 1,
-      projectName: "Test Site",
-      createdAt: new Date("2026-01-01T00:00:00Z"),
-    },
-  ];
+  // Two insert shapes reach .returning(): the project created for the request's
+  // new_project_name, then the report. createdAt is real, because the response
+  // mapper calls .toISOString() on it.
+  let returningCall = 0;
+  c.returning = () =>
+    returningCall++ === 0
+      ? [{ id: 3, name: "Test Site" }]
+      : [
+          {
+            id: 1,
+            projectId: 3,
+            createdAt: new Date("2026-01-01T00:00:00Z"),
+          },
+        ];
   return {
     db: {
       insert: () => c,
       update: () => c,
       transaction: async (fn: (tx: unknown) => unknown) => {
+        // Reset per transaction so the project insert is always the first
+        // .returning() of a request, however many requests this file makes.
+        returningCall = 0;
         if (failTransaction) throw new Error("database is unreachable");
         return fn(c);
       },
     },
     reportsTable: {},
     findingsTable: {},
+    usersTable: {},
+    projectsTable: {},
   };
 });
 
@@ -132,7 +142,7 @@ describe("POST /generate — frame extraction concurrency", () => {
   it("extracts frames one at a time, in finding order", async () => {
     const res = await request(app)
       .post("/generate")
-      .field("project_name", "Test Site")
+      .field("new_project_name", "Test Site")
       .attach("video", Buffer.from("not a real video"), {
         filename: "walk.mov",
         contentType: "video/quicktime",
@@ -178,7 +188,7 @@ describe("POST /generate — screenshot directory on failure", () => {
     try {
       const res = await request(app)
         .post("/generate")
-        .field("project_name", "Doomed Site")
+        .field("new_project_name", "Doomed Site")
         .attach("video", Buffer.from("not a real video"), {
           filename: "walk.mov",
           contentType: "video/quicktime",

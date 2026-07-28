@@ -48,11 +48,23 @@ export const GetCurrentUserResponse = zod.object({
 
 
 /**
+ * @summary List every jobsite, for the upload form's project picker
+ */
+export const ListProjectsResponseItem = zod.object({
+  "id": zod.number(),
+  "name": zod.string().describe('Not unique. Several distinct jobsites share a name (there are multiple locations called \"Perry\'s\"), so PMs disambiguate manually, e.g. \"Perry\'s - Cypress Wood\". Clients must key on id, never name.'),
+  "created_at": zod.string()
+})
+export const ListProjectsResponse = zod.array(ListProjectsResponseItem)
+
+
+/**
  * @summary List all generated reports
  */
 export const ListReportsResponseItem = zod.object({
   "id": zod.number(),
-  "project_name": zod.string().nullish(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join'),
   "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),
   "findings_count": zod.number(),
   "created_at": zod.string(),
@@ -68,12 +80,14 @@ export const ListReportsResponse = zod.array(ListReportsResponseItem)
  */
 export const GenerateReportBody = zod.object({
   "video": zod.instanceof(File).describe('The walkthrough video file (MP4)'),
-  "project_name": zod.string().nullish().describe('Optional project name')
+  "project_id": zod.number().optional().describe('Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required.'),
+  "new_project_name": zod.string().optional().describe('Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so \"New project\" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails.')
 })
 
 export const GenerateReportResponse = zod.object({
   "id": zod.number(),
-  "project_name": zod.string().nullish(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
   "summary": zod.string(),
   "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),
@@ -104,7 +118,8 @@ export const GetReportParams = zod.object({
 
 export const GetReportResponse = zod.object({
   "id": zod.number(),
-  "project_name": zod.string().nullish(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
   "summary": zod.string(),
   "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),

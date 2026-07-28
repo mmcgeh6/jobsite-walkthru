@@ -35,7 +35,12 @@ const SYSTEM_PROMPT = `You are a construction site readiness inspector for a com
 const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
-    project_name: { type: "string", nullable: true },
+    // No project_name. The model used to guess the site name from the narration
+    // and the PM's typed value overwrote it. The client rejected that outright:
+    // several distinct jobsites are called "Perry's", and only the person
+    // standing in one knows which. The project is now chosen from a list before
+    // upload, so asking the model for a name it cannot know produces a field
+    // nobody reads and a trap for whoever edits this schema next.
     walkthrough_date: { type: "string", nullable: true },
     summary: { type: "string" },
     overall_status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "READY"] },
@@ -68,10 +73,14 @@ const RESPONSE_SCHEMA = {
 // before it flows into notNull database columns. The two describe the same
 // contract from opposite sides and MUST be edited together.
 //
-// project_name, walkthrough_date, and trade are not in RESPONSE_SCHEMA's
-// `required` lists, so the model may omit them entirely. `.default(null)` accepts
-// both an explicit null and an absent key, normalizing both to null — without it
-// a legitimately-shaped response would be rejected.
+// walkthrough_date and trade are not in RESPONSE_SCHEMA's `required` lists, so
+// the model may omit them entirely. `.default(null)` accepts both an explicit
+// null and an absent key, normalizing both to null — without it a
+// legitimately-shaped response would be rejected.
+//
+// There is no project_name here either. A model that has not been asked for the
+// field can still volunteer it, and Zod strips unknown keys by default, so an
+// extra key is dropped rather than flowing into the report.
 const GeminiFindingSchema = z.object({
   id: z.number().int(),
   timestamp: z.string(),
@@ -83,7 +92,6 @@ const GeminiFindingSchema = z.object({
 });
 
 export const GeminiReportResultSchema = z.object({
-  project_name: z.string().nullable().default(null),
   walkthrough_date: z.string().nullable().default(null),
   summary: z.string(),
   overall_status: z.enum(["NOT READY", "PARTIALLY READY", "READY"]),

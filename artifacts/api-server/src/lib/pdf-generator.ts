@@ -80,7 +80,10 @@ export async function generatePdf(
 
     // Project name & date
     doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
-    const displayName = projectName || report.project_name || "Unnamed Project";
+    // The project is mandatory and its name is NOT NULL, so the caller always
+    // has a real one. The fallback stays for the degenerate case of a project
+    // named with only whitespace, which nothing currently prevents.
+    const displayName = projectName.trim() || "Unnamed Project";
     doc.text(displayName, 60, 80);
 
     if (report.walkthrough_date) {

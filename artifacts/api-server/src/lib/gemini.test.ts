@@ -62,7 +62,6 @@ describe("toDisplayName", () => {
 // database error. A complete, valid response is the baseline the invalid cases
 // mutate.
 const validResponse = {
-  project_name: "136 30th",
   walkthrough_date: "2026-07-24",
   summary: "Site is partially ready.",
   overall_status: "PARTIALLY READY",
@@ -87,7 +86,7 @@ describe("GeminiReportResultSchema", () => {
   });
 
   it("defaults the optional fields to null when the model omits them", () => {
-    const { project_name, walkthrough_date, findings, ...rest } = validResponse;
+    const { walkthrough_date, findings, ...rest } = validResponse;
     const withoutOptionals = {
       ...rest,
       findings: findings.map(({ trade, ...f }) => f),
@@ -95,9 +94,23 @@ describe("GeminiReportResultSchema", () => {
     const result = GeminiReportResultSchema.safeParse(withoutOptionals);
     expect(result.success).toBe(true);
     if (result.success) {
-      expect(result.data.project_name).toBeNull();
       expect(result.data.walkthrough_date).toBeNull();
       expect(result.data.findings[0].trade).toBeNull();
+    }
+  });
+
+  // The model is no longer asked for project_name (it cannot know which of the
+  // several jobsites called "Perry's" the PM is standing in), but a model that
+  // was not asked can still volunteer the key. This proves the response is
+  // accepted and the stray field is dropped rather than flowing into the report.
+  it("drops a project_name the model volunteers anyway", () => {
+    const result = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      project_name: "Perry's",
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data).not.toHaveProperty("project_name");
     }
   });
 
