@@ -80,9 +80,10 @@ export async function generatePdf(
 
     // Project name & date
     doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
-    // The project is mandatory and its name is NOT NULL, so the caller always
-    // has a real one. The fallback stays for the degenerate case of a project
-    // named with only whitespace, which nothing currently prevents.
+    // The project is mandatory, its name is NOT NULL, and the generate route
+    // trims and rejects a blank one, so nothing reachable through the API lands
+    // here empty. The fallback is for a name written straight into the database,
+    // which is the only remaining way to get one.
     const displayName = projectName.trim() || "Unnamed Project";
     doc.text(displayName, 60, 80);
 

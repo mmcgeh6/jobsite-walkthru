@@ -37,9 +37,21 @@ const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
+// A jobsite name has to fit in a filename. report-filenames.ts slugifies it into
+// `report-<id>-<slug>-site-readiness.pdf`, and most filesystems cap a single name
+// at 255 bytes. 120 leaves room for the id and the suffix while being far longer
+// than any real name ("Perry's - Cypress Wood - Bldg 2" is 31).
+const MAX_PROJECT_NAME_LENGTH = 120;
+
 const upload = multer({
   dest: os.tmpdir(),
-  limits: { fileSize: 500 * 1024 * 1024 },
+  limits: {
+    fileSize: 500 * 1024 * 1024,
+    // busboy defaults fieldSize to 1MB, which would let a text field carry a
+    // megabyte of jobsite name. The route rejects anything over
+    // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.
+    fieldSize: 4096,
+  },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith("video/")) {
       cb(null, true);
@@ -154,23 +166,74 @@ router.post(
       return;
     }
 
+    const tempVideoPath = videoFile.path;
+    // multer has ALREADY written the upload to disk by the time this handler
+    // runs, up to the 500MB limit. Every exit from here on must delete it, and
+    // the try/finally further down only covers what is inside it. Rejecting a
+    // request before that try, which is exactly what the project validation
+    // below does, would leave the file behind: an authenticated PM retrying a
+    // rejected 500MB upload a few times fills the disk. Reported by three
+    // independent reviewers on this diff.
+    const discardUpload = () => {
+      try {
+        fs.unlinkSync(tempVideoPath);
+      } catch {
+        // ignore
+      }
+    };
+    const reject = (status: number, error: string) => {
+      discardUpload();
+      res.status(status).json({ error });
+    };
+
     // Exactly one of project_id / new_project_name. Validated here, before
     // anything expensive happens: rejecting after analyzeVideo would burn Gemini
     // quota and several minutes of a PM's time on a request that was never going
     // to be storable. project_id is NOT NULL in the database, so getting this
     // wrong is a constraint violation, which surfaces to the client as the
     // contract's generic 500 and tells them nothing.
-    const rawProjectId = req.body.project_id as string | undefined;
-    const newProjectName = (
-      (req.body.new_project_name as string | undefined) ?? ""
-    ).trim();
+    //
+    // Read as unknown, not as string. multer turns a REPEATED multipart field
+    // into an array, so `req.body.new_project_name` is only a string when the
+    // client sends the field once. Trusting the type annotation here made
+    // `.trim()` throw on a duplicated field, which failed the request before the
+    // cleanup path existed and leaked the upload with it.
+    const readField = (value: unknown): string | undefined =>
+      typeof value === "string" ? value : undefined;
+    const rawProjectId = readField(req.body.project_id);
+    const rawNewProjectName = readField(req.body.new_project_name);
+
+    if (
+      (req.body.project_id !== undefined && rawProjectId === undefined) ||
+      (req.body.new_project_name !== undefined &&
+        rawNewProjectName === undefined)
+    ) {
+      reject(400, "project_id and new_project_name must each be sent at most once");
+      return;
+    }
+
+    const newProjectName = (rawNewProjectName ?? "").trim();
     const hasProjectId = rawProjectId !== undefined && rawProjectId !== "";
 
     if (hasProjectId === (newProjectName.length > 0)) {
-      res.status(400).json({
-        error:
-          "Provide exactly one of project_id or new_project_name to attach this report to a project",
-      });
+      reject(
+        400,
+        "Provide exactly one of project_id or new_project_name to attach this report to a project",
+      );
+      return;
+    }
+
+    // Bounded because the name becomes a filename. report-filenames.ts slugifies
+    // it into `report-<id>-<slug>-site-readiness.pdf`, and a slug past ~225
+    // characters blows the 255-byte filename limit. That failure lands AFTER the
+    // report row is committed, so the report exists with no PDF and every future
+    // report against the same project fails identically, with no way to rename or
+    // delete the project through the app.
+    if (newProjectName.length > MAX_PROJECT_NAME_LENGTH) {
+      reject(
+        400,
+        `Project name must be ${MAX_PROJECT_NAME_LENGTH} characters or fewer`,
+      );
       return;
     }
 
@@ -178,18 +241,28 @@ router.post(
     if (hasProjectId) {
       const parsed = Number(rawProjectId);
       if (!Number.isInteger(parsed) || parsed <= 0) {
-        res.status(400).json({ error: "project_id must be a positive integer" });
+        reject(400, "project_id must be a positive integer");
         return;
       }
       // Checked up front for the same reason as above. Without this, an id for a
       // deleted or mistyped project only fails at INSERT time, minutes later,
       // after the video has been analysed and the frames extracted.
-      const [existing] = await db
-        .select({ id: projectsTable.id })
-        .from(projectsTable)
-        .where(eq(projectsTable.id, parsed));
+      //
+      // Wrapped because it is the one await before the try below; an unhandled
+      // rejection here would skip the cleanup and leak the upload.
+      let existing: { id: number } | undefined;
+      try {
+        [existing] = await db
+          .select({ id: projectsTable.id })
+          .from(projectsTable)
+          .where(eq(projectsTable.id, parsed));
+      } catch (err) {
+        req.log.error({ err }, "Failed to look up the report's project");
+        reject(500, "Failed to generate report");
+        return;
+      }
       if (!existing) {
-        res.status(400).json({ error: "Project not found" });
+        reject(400, "Project not found");
         return;
       }
       existingProjectId = existing.id;
@@ -210,7 +283,6 @@ router.post(
         "report generation reached without a session; recording an unowned report",
       );
     }
-    const tempVideoPath = videoFile.path;
     // A per-report directory with a collision-proof name. The report id is not
     // known yet (the row is inserted after frame extraction), and Date.now()
     // alone can collide for two reports generated in the same millisecond —
@@ -321,6 +393,16 @@ router.post(
               .select({ name: projectsTable.name })
               .from(projectsTable)
               .where(eq(projectsTable.id, projectId));
+            // Guarded, because the existence check ran before Gemini and ffmpeg,
+            // minutes ago. Nothing deletes a project today, so this is the
+            // "impossible" branch; without the guard it is an undefined property
+            // access that reads as a database failure in the logs instead of the
+            // race it actually is.
+            if (!existing) {
+              throw new Error(
+                `project ${projectId} disappeared between validation and insert`,
+              );
+            }
             resolvedProjectName = existing.name;
           }
 

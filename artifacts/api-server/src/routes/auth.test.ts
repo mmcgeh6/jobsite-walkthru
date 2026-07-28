@@ -49,6 +49,7 @@ vi.mock("@workspace/db", () => {
     sessionsTable: {},
     reportsTable: {},
     findingsTable: {},
+    projectsTable: {},
   };
 });
 
@@ -105,6 +106,16 @@ describe("auth gate", () => {
     expect((await request(app).get("/api/reports/1")).status).toBe(401);
     const gen = await request(app).post("/api/reports/generate");
     expect(gen.status).toBe(401);
+  });
+
+  // The promise in the comment above only holds if this list grows with the
+  // router. It did not: /projects shipped behind requireAuth but unasserted, and
+  // deleting the middleware from routes/index.ts left the whole suite green.
+  // The jobsite list names client sites that have not been announced publicly.
+  it("blocks unauthenticated access to the project list", async () => {
+    const res = await request(app).get("/api/projects");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
   });
 
   it("returns 401 for /auth/me without a session", async () => {

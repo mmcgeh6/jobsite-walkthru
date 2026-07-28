@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import express from "express";
 import request from "supertest";
+import fs from "fs";
+import os from "os";
 import { analyzeVideo } from "../lib/gemini";
 
 // What this file protects: the two foreign keys on `reports`, and the fact that
@@ -31,11 +33,35 @@ import { analyzeVideo } from "../lib/gemini";
 let queryResults: unknown[][] = [];
 let queryIndex = 0;
 // Every query-builder method the route called, tagged with the table it targeted
-// where there is one, e.g. "leftJoin:users". A mock cannot execute SQL, so it
-// cannot tell a left join from an inner one by its results; the kind has to be
-// asserted directly. Verified: swapping the users leftJoin for an innerJoin
-// leaves every other assertion in this file green.
+// AND, for joins, the columns being compared. A mock cannot execute SQL, so it
+// cannot tell a left join from an inner one, or a right join condition from a
+// wrong one, by its results. Both have to be asserted directly.
+//
+// The column half was added after a review: with only the table recorded,
+// rewriting the projects join to eq(reportsTable.id, projectsTable.id), the wrong
+// foreign key entirely, left all 86 tests green. Drizzle's eq() returns an SQL
+// object whose queryChunks carry the Column instances, which is where the names
+// below come from.
 const builderCalls: string[] = [];
+
+// Pulls "reports.project_id=projects.id" out of a drizzle eq() without executing
+// it. drizzle's eq() returns an SQL object whose queryChunks hold the operands it
+// was handed verbatim, so tagging the mock's columns with __col (see fakeTable
+// below) is enough to read the condition back out. Returns "" for anything
+// unrecognised, so a new query shape degrades to the table-only tag rather than
+// throwing inside the mock.
+const describeCondition = (condition: unknown): string => {
+  const chunks = (condition as { queryChunks?: unknown[] } | undefined)
+    ?.queryChunks;
+  if (!Array.isArray(chunks)) return "";
+  return chunks
+    .filter(
+      (chunk): chunk is { __col: string } =>
+        typeof (chunk as { __col?: unknown })?.__col === "string",
+    )
+    .map((chunk) => chunk.__col)
+    .join("=");
+};
 // Every object passed to .values() during a request, so the test can assert on
 // what was actually written rather than on the response echoing it back.
 const insertedValues: Record<string, unknown>[] = [];
@@ -63,19 +89,33 @@ vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
 const CREATED_PROJECT_ID = 42;
 
 vi.mock("@workspace/db", () => {
-  // Tagged so a join can be attributed to a table. Without these every table is
-  // `{}` and the two joins are indistinguishable in builderCalls.
-  const reportsTable = { __table: "reports" };
-  const findingsTable = { __table: "findings" };
-  const usersTable = { __table: "users" };
-  const projectsTable = { __table: "projects" };
+  // Tagged so a join can be attributed to a table AND to the columns it compares.
+  // Without the table tag every table is `{}` and the two joins are
+  // indistinguishable; without the column tags `eq(reportsTable.projectId, ...)`
+  // is `eq(undefined, undefined)` and the wrong foreign key is undetectable.
+  const fakeTable = (table: string, columns: string[]) =>
+    Object.fromEntries([
+      ["__table", table],
+      ...columns.map((c) => [c, { __col: `${table}.${c}` }]),
+    ]) as Record<string, never>;
 
-  const chain: Record<string, unknown> = {};
-  const c = chain as {
-    [k: string]: (...args: unknown[]) => unknown;
-    then: (resolve: (v: unknown) => void) => void;
-  };
-  for (const m of [
+  const reportsTable = fakeTable("reports", [
+    "id",
+    "createdBy",
+    "projectId",
+    "createdAt",
+    "overallStatus",
+    "pdfPath",
+  ]);
+  const findingsTable = fakeTable("findings", [
+    "id",
+    "reportId",
+    "findingOrder",
+  ]);
+  const usersTable = fakeTable("users", ["id", "name"]);
+  const projectsTable = fakeTable("projects", ["id", "name"]);
+
+  const BUILDER_METHODS = [
     "select",
     "from",
     "where",
@@ -87,17 +127,45 @@ vi.mock("@workspace/db", () => {
     "set",
     "update",
     "insert",
-  ]) {
-    c[m] = (...args: unknown[]) => {
-      const target = (args[0] as { __table?: string } | undefined)?.__table;
-      builderCalls.push(target ? `${m}:${target}` : m);
+  ];
+
+  // Two chains, not one. `prefix` is what distinguishes them on the tape: the
+  // transaction handle tags every call "tx:...". Sharing a single chain (the
+  // original mock did) made db and tx literally the same object, so moving a
+  // write out of the transaction changed nothing any test could see, while the
+  // test's own name claimed to prove the opposite.
+  const makeChain = (prefix: string) => {
+    const chain: Record<string, unknown> = {};
+    const c = chain as {
+      [k: string]: (...args: unknown[]) => unknown;
+      then: (resolve: (v: unknown) => void) => void;
+    };
+    for (const m of BUILDER_METHODS) {
+      c[m] = (...args: unknown[]) => {
+        const target = (args[0] as { __table?: string } | undefined)?.__table;
+        // A join puts its condition second (`.leftJoin(table, cond)`); a where
+        // puts it first (`.where(cond)`). Reading both is what makes dropping the
+        // detail route's `.where(eq(reports.id, reportId))` visible, which the
+        // mock otherwise cannot see at all: it ignores filtering and hands back
+        // the queued row either way, so every report id would return the same
+        // report and no test would notice.
+        const cond = describeCondition(args[1]) || describeCondition(args[0]);
+        let tag = `${prefix}${m}`;
+        if (target) tag += `:${target}`;
+        if (cond) tag += `:${cond}`;
+        builderCalls.push(tag);
+        return c;
+      };
+    }
+    c.values = (...args: unknown[]) => {
+      insertedValues.push(args[0] as Record<string, unknown>);
       return c;
     };
-  }
-  c.values = (...args: unknown[]) => {
-    insertedValues.push(args[0] as Record<string, unknown>);
     return c;
   };
+
+  const c = makeChain("");
+  const tx = makeChain("tx:");
   // Echoed back from what the route actually inserted, never hardcoded. Postgres
   // returns the row it wrote, so a fixed value here would let the unowned case
   // answer created_by: 3 with created_by_name: null and no test would notice the
@@ -106,7 +174,7 @@ vi.mock("@workspace/db", () => {
   // Two insert shapes reach this: a project (name only) and a report (has
   // summary). createdAt is real, because the response mapper calls
   // .toISOString() on it.
-  c.returning = () => {
+  const returning = () => {
     const last = insertedValues[insertedValues.length - 1];
     if (last && "name" in last && !("summary" in last)) {
       return [{ id: CREATED_PROJECT_ID, name: last.name }];
@@ -124,13 +192,21 @@ vi.mock("@workspace/db", () => {
       },
     ];
   };
-  c.then = (resolve) => resolve(queryResults[queryIndex++] ?? []);
+  const then = (resolve: (v: unknown) => void) =>
+    resolve(queryResults[queryIndex++] ?? []);
+  c.returning = returning;
+  tx.returning = returning;
+  c.then = then;
+  tx.then = then;
   return {
     db: {
       select: (...args: unknown[]) => c.select(...args),
       insert: (...args: unknown[]) => c.insert(...args),
       update: (...args: unknown[]) => c.update(...args),
-      transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+      transaction: async (fn: (tx: unknown) => unknown) => {
+        builderCalls.push("transaction");
+        return fn(tx);
+      },
     },
     reportsTable,
     findingsTable,
@@ -178,6 +254,52 @@ beforeEach(() => {
   vi.mocked(analyzeVideo).mockClear();
 });
 
+// multer writes the upload to os.tmpdir() BEFORE the handler runs, with a 32-char
+// hex name and no extension. Anything the handler leaves behind stays there
+// forever: nothing else knows the path, so it is never cleaned up.
+const multerLeftovers = () =>
+  fs.readdirSync(os.tmpdir()).filter((f) => /^[0-9a-f]{32}$/.test(f));
+
+describe("POST /generate, rejecting without leaking the upload", () => {
+  // The reason this deserves its own block: every rejection below happens BEFORE
+  // the route's try/finally, so none of them were covered by the existing cleanup.
+  // An authenticated PM retrying a rejected 500MB upload a handful of times fills
+  // the disk, and the only symptom is the service dying later for an unrelated
+  // reason. Found independently by three reviewers on this diff.
+  const cases: Array<[string, (r: request.Test) => request.Test]> = [
+    ["no project at all", (r) => r],
+    ["both project fields", (r) => r.field("project_id", "4").field("new_project_name", "X")],
+    ["a non-numeric project_id", (r) => r.field("project_id", "abc")],
+    ["an over-long project name", (r) => r.field("new_project_name", "a".repeat(121))],
+    [
+      "a repeated project field",
+      (r) => r.field("new_project_name", "A").field("new_project_name", "B"),
+    ],
+  ];
+
+  for (const [label, build] of cases) {
+    it(`deletes the uploaded video when rejecting ${label}`, async () => {
+      const before = new Set(multerLeftovers());
+      const res = await build(postGenerate());
+
+      expect(res.status).toBe(400);
+      expect(multerLeftovers().filter((f) => !before.has(f))).toEqual([]);
+    });
+  }
+
+  it("deletes the uploaded video when the project lookup fails", async () => {
+    // The one await before the try. An unhandled rejection here used to skip the
+    // cleanup as well.
+    queryResults = [[]];
+    const before = new Set(multerLeftovers());
+
+    const res = await postGenerate().field("project_id", "999");
+
+    expect(res.status).toBe(400);
+    expect(multerLeftovers().filter((f) => !before.has(f))).toEqual([]);
+  });
+});
+
 describe("POST /generate, the project is mandatory", () => {
   // Each of these asserts analyzeVideo was never called, not just the status.
   // A 400 that arrives after the upload has been analysed still costs Gemini
@@ -191,11 +313,44 @@ describe("POST /generate, the project is mandatory", () => {
   });
 
   it("rejects a request that names both an existing and a new project", async () => {
+    // The project genuinely exists, and the message is asserted. Without both,
+    // this test was vacuous: the empty result queue made the id lookup answer
+    // "Project not found" instead, so it stayed green with the both-fields branch
+    // deleted outright. A request carrying both would then have silently attached
+    // to the existing project and thrown away the name the PM typed.
+    queryResults = [[{ id: 4 }]];
+
     const res = await postGenerate()
       .field("project_id", "4")
       .field("new_project_name", "Perry's - Katy");
 
     expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(
+      /exactly one of project_id or new_project_name/,
+    );
+    expect(analyzeVideo).not.toHaveBeenCalled();
+    expect(insertedValues).toHaveLength(0);
+  });
+
+  it("rejects a project name longer than the filename limit", async () => {
+    const res = await postGenerate().field("new_project_name", "a".repeat(121));
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/120 characters or fewer/);
+    expect(analyzeVideo).not.toHaveBeenCalled();
+  });
+
+  it("rejects a repeated project field instead of crashing on it", async () => {
+    // multer turns a repeated multipart field into an ARRAY, so the handler's
+    // `as string` annotation is a lie a client can trigger at will. Before this,
+    // .trim() threw on the array and the request died as a 500 with the uploaded
+    // video still on disk.
+    const res = await postGenerate()
+      .field("new_project_name", "Perry's - Katy")
+      .field("new_project_name", "Perry's - Cypress Wood");
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/at most once/);
     expect(analyzeVideo).not.toHaveBeenCalled();
   });
 
@@ -242,6 +397,22 @@ describe("POST /generate, attaching the project", () => {
 
     expect(res.body.project_id).toBe(CREATED_PROJECT_ID);
     expect(res.body.project_name).toBe("Perry's - Cypress Wood");
+  });
+
+  it("writes the project and the report through the transaction handle, not the pool", async () => {
+    // The test above proves both rows are written. It does NOT prove they are
+    // written together, which is the whole reason the project insert lives inside
+    // db.transaction: the mock used to hand the same object back as `tx`, so
+    // moving the project insert outside the transaction changed nothing any
+    // assertion could see. The tape now tags the transaction handle separately.
+    await postGenerate().field("new_project_name", "Perry's - Cypress Wood");
+
+    expect(builderCalls).toContain("transaction");
+    expect(builderCalls).toContain("tx:insert:projects");
+    expect(builderCalls).toContain("tx:insert:reports");
+    // ...and never on the bare pool, which would commit the project on its own.
+    expect(builderCalls).not.toContain("insert:projects");
+    expect(builderCalls).not.toContain("insert:reports");
   });
 
   it("attaches to an existing project without creating a second one", async () => {
@@ -380,9 +551,16 @@ describe("GET /, the list", () => {
     // Asserted per table because the mock's rows are identical either way, and
     // because the route now emits both kinds. An inner join on users would delete
     // every pre-ownership report from every PM's list with no error anywhere.
-    expect(builderCalls).toContain("leftJoin:users");
-    expect(builderCalls).not.toContain("innerJoin:users");
-    expect(builderCalls).toContain("innerJoin:projects");
+    // Kind AND condition. Recording only the table left the wrong foreign key
+    // undetectable: joining reports.id to projects.id passed every test in this
+    // file while pairing each report with an unrelated jobsite.
+    expect(builderCalls).toContain("leftJoin:users:reports.createdBy=users.id");
+    expect(builderCalls).not.toContain(
+      "innerJoin:users:reports.createdBy=users.id",
+    );
+    expect(builderCalls).toContain(
+      "innerJoin:projects:reports.projectId=projects.id",
+    );
   });
 
   it("reads project_name from the join, not from the report row", async () => {
@@ -439,6 +617,10 @@ describe("GET /:reportId, the detail", () => {
     expect(res.body.created_by_name).toBe("Garrett Harman");
     expect(res.body.project_id).toBe(4);
     expect(res.body.project_name).toBe("Perry's - Katy");
+    // The row is actually filtered by id. The mock returns the queued row
+    // regardless of the where clause, so without this the route could drop its
+    // filter entirely and serve report 5 for every id ever requested.
+    expect(builderCalls).toContain("where:reports.id");
   });
 
   it("still serves a report created before ownership existed", async () => {
@@ -452,9 +634,16 @@ describe("GET /:reportId, the detail", () => {
     expect(res.status).toBe(200);
     expect(res.body.created_by).toBeNull();
     expect(res.body.created_by_name).toBeNull();
-    expect(builderCalls).toContain("leftJoin:users");
-    expect(builderCalls).not.toContain("innerJoin:users");
-    expect(builderCalls).toContain("innerJoin:projects");
+    // Kind AND condition. Recording only the table left the wrong foreign key
+    // undetectable: joining reports.id to projects.id passed every test in this
+    // file while pairing each report with an unrelated jobsite.
+    expect(builderCalls).toContain("leftJoin:users:reports.createdBy=users.id");
+    expect(builderCalls).not.toContain(
+      "innerJoin:users:reports.createdBy=users.id",
+    );
+    expect(builderCalls).toContain(
+      "innerJoin:projects:reports.projectId=projects.id",
+    );
   });
 
   it("404s an unknown report", async () => {

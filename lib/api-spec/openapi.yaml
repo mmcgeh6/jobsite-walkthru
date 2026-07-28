@@ -2,7 +2,12 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
-  version: 0.1.0
+  # 0.2.0, not a patch bump: ReportGenerateInput drops project_name and requires
+  # exactly one of project_id / new_project_name, so an old frontend bundle 400s
+  # on every upload. The API and the static site are separate Render services with
+  # autoDeploy off, which means they have to be deployed together for this
+  # release, not one after the other.
+  version: 0.2.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -14,6 +19,8 @@ tags:
     description: Authentication operations
   - name: reports
     description: Site readiness report operations
+  - name: projects
+    description: Jobsite operations
 # Every operation requires a valid session cookie by default. Public operations
 # (health check, login, logout) opt out with an empty `security: []`.
 security:

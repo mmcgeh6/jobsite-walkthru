@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { ProjectPicker, type ProjectSelection } from "@/components/project-picker";
 import { UploadCloud, FileVideo, Loader2, ArrowRight, Video, X, Activity, User } from "lucide-react";
-import { useListReports, useGenerateReport, getListReportsQueryKey } from "@workspace/api-client-react";
+import { useListReports, useGenerateReport, getListReportsQueryKey, getListProjectsQueryKey } from "@workspace/api-client-react";
 import { format } from "date-fns";
 import { StatusBadge } from "@/components/status-badge";
 import { useToast } from "@/hooks/use-toast";
@@ -88,6 +88,11 @@ export function Home() {
           description: "Analysis complete. View findings now.",
         });
         queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        // The projects list too: a "New project" upload creates a second
+        // collection, and this mutation owns that invalidation. Navigation
+        // currently unmounts the picker and hides the staleness, so leaving it
+        // out is a duplicate-project bug waiting for the first staleTime.
+        queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
         setLocation(`/reports/${report.id}`);
       },
       onError: (error) => {

@@ -3,6 +3,7 @@ import {
   resolveVideoMimeType,
   toDisplayName,
   GeminiReportResultSchema,
+  RESPONSE_SCHEMA,
 } from "./gemini";
 
 // resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts. The
@@ -99,10 +100,19 @@ describe("GeminiReportResultSchema", () => {
     }
   });
 
-  // The model is no longer asked for project_name (it cannot know which of the
-  // several jobsites called "Perry's" the PM is standing in), but a model that
-  // was not asked can still volunteer the key. This proves the response is
-  // accepted and the stray field is dropped rather than flowing into the report.
+  // Two different guarantees, and only the second one is what the client asked
+  // for. This is the first: the schema sent to Gemini does not ask for a project
+  // name at all. Without it, re-adding the field to RESPONSE_SCHEMA would go
+  // unnoticed, and the model would be back to guessing which of the several
+  // jobsites called "Perry's" the PM is standing in.
+  it("never asks the model for a project name", () => {
+    expect(RESPONSE_SCHEMA.properties).not.toHaveProperty("project_name");
+    expect(RESPONSE_SCHEMA.required).not.toContain("project_name");
+  });
+
+  // And the second: a model that was not asked can still volunteer the key. This
+  // proves the response is accepted and the stray field is dropped rather than
+  // flowing into the report.
   it("drops a project_name the model volunteers anyway", () => {
     const result = GeminiReportResultSchema.safeParse({
       ...validResponse,
