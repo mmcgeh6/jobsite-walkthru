@@ -1,0 +1,82 @@
+name: Deploy
+
+# Deploys are ordered here rather than left to Render's per-service autoDeploy
+# toggles, because those toggles cannot express "after". The API must go first:
+# it carries the schema (Render runs the preDeploy migration as part of its
+# deploy) and it is the side that ANSWERS requests, so shipping the front end
+# first points a new client at an old server.
+#
+# Both services therefore have Render's own autoDeploy turned off. If someone
+# turns it back on, that service starts racing this workflow.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialise deploys. cancel-in-progress is deliberately false: cancelling a run
+# mid-deploy does not cancel the Render deploy it started, it just removes the
+# only thing watching it. Queueing instead means two quick merges deploy in
+# commit order and the last one wins, which is what you want.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+      # Not secrets, just identifiers. Keeping them in the open makes the
+      # workflow readable and greppable against the Render dashboard.
+      API_SERVICE_ID: srv-d9hdt0upbkes739srtog
+      WEB_SERVICE_ID: srv-d9hdqgupbkes739soa20
+    steps:
+      # Fail on the missing secret immediately, with an actionable message,
+      # rather than 4 minutes later inside a curl that 401s.
+      - name: Check the deploy credential is present
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      # persist-credentials: false for the same reason as ci.yml — do not leave
+      # the GITHUB_TOKEN in the checkout's git config.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # Re-run the checks here rather than trusting that CI already passed.
+      # Merges to main are gated on `verify`, but a direct push to main is not,
+      # and this is the workflow that ships to production. Two minutes is cheap
+      # next to deploying a broken build.
+      - run: pnpm run typecheck
+      - run: pnpm run test
+
+      - name: Deploy the API (this also runs the preDeploy migration)
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+
+      - name: Deploy the static site
+        run: ./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"
+
+      # `live` means Render finished, not that the thing works. The health check
+      # is the cheapest evidence that the new image actually serves traffic.
+      - name: Smoke check
+        run: |
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+            https://tme-site-visit-api.onrender.com/api/healthz
+          echo
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null \
+            https://tme-site-visit-web.onrender.com/
+          echo "Both services answered."

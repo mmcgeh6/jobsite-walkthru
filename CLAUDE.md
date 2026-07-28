@@ -80,6 +80,37 @@ check is required to merge to `main`.
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.
 
+## Deploys
+
+Merging to `main` deploys production automatically, through
+`.github/workflows/deploy.yml`. Nothing else should deploy.
+
+- **Order is load-bearing: API first, static site second.** The API deploy also
+  runs the schema migration (Render's `preDeployCommand`), and the API is the
+  side that answers requests. Shipping the front end first points a new client
+  at an old server. The workflow waits for the API to reach `live` before it
+  starts the static site.
+- **Both services have Render's own `autoDeploy` turned OFF.** Render's per-service
+  toggle cannot express "after", so ordering lives in the workflow instead. If
+  someone re-enables the toggle, that service starts racing the workflow. Render
+  defaults it to ON, so it is stated explicitly in `render.yaml` for both.
+- **A red deploy run does not mean nothing shipped.** `scripts/render-deploy.sh`
+  watches a deploy, it does not own one. Render carries on regardless of whether
+  anyone is polling. Check the dashboard before assuming production is untouched.
+- **`render.yaml` is currently documentation, not configuration.** Its blueprint
+  has never synced successfully, so edits to it do not reach Render. Change live
+  settings in the dashboard or via the API, and verify against the running
+  service rather than the file.
+- The workflow needs the `RENDER_API_KEY` repository secret. It re-runs
+  `typecheck` and `test` before deploying, because a direct push to `main`
+  bypasses the required PR check.
+
+**Migrations run before the new image goes live**, so every deploy has a window
+of a few minutes where the old code runs against the new schema. Prefer
+expand/contract (add nullable + backfill in one deploy, tighten in the next).
+Render's rollback button does **not** revert schema, so a migration that drops a
+column must carry its restore SQL in a comment.
+
 ## Pointers
 
 - [replit.md](./replit.md) — architecture decisions and their reasons.

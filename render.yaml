@@ -5,10 +5,20 @@
 # when volume demands it — at which point working files move to object storage
 # (R2), because a Render disk mounts to a single service (ADR 0001 R11/R12).
 #
-# Nothing here is provisioned yet. Before the first `render blueprint launch`,
-# confirm in the dashboard (can't be verified from code): the Postgres `plan`
-# string, corepack/pnpm availability in the static build image, and the real
-# api-service `.onrender.com` host in the rewrite destination below.
+# WARNING: this file is currently DOCUMENTATION, not configuration.
+#
+# The blueprint (exs-d9hdotmq1p3s739o8050) is linked with autoSync enabled, but
+# it has never synced successfully: both attempts, on 2026-07-24, ended in
+# `error`, and none have run since. Editing this file therefore changes nothing
+# on Render today. Verify against the live service before believing anything
+# here, and make config changes in the dashboard or via the API until the sync
+# is fixed. Tracked separately.
+#
+# Deploys are NOT driven from here. `autoDeploy: false` on both services is
+# deliberate: ordering is owned by .github/workflows/deploy.yml, which deploys
+# the API (and its preDeploy migration) first and the static site only once the
+# API is live. Turning either toggle back on makes that service race the
+# workflow.
 services:
   # --- API + pipeline (Docker) ---------------------------------------------
   - name: tme-site-visit-api
@@ -19,7 +29,7 @@ services:
     plan: standard # Standard 2GB — combined web+worker MVP
     region: oregon
     healthCheckPath: /api/healthz
-    autoDeploy: false # deploy on an explicit trigger, not on every push
+    autoDeploy: false # ordered by .github/workflows/deploy.yml; see header
     preDeployCommand: pnpm --filter @workspace/db run migrate
     disk:
       name: tme-data
@@ -45,6 +55,10 @@ services:
     # enable` (it fails re-linking pnpm on Render's read-only FS — EROFS).
     buildCommand: pnpm --filter @workspace/site-readiness run build
     staticPublishPath: ./artifacts/site-readiness/dist/public
+    # Stated explicitly because Render defaults this to ON. Leaving it unset is
+    # how this service ended up auto-deploying alone on every merge while the
+    # API sat still, shipping a new front end against an old server.
+    autoDeploy: false # ordered by .github/workflows/deploy.yml; see header
     envVars:
       - key: BASE_PATH
         value: / # vite.config.ts requires it
