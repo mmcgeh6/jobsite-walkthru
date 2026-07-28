@@ -1,5 +1,6 @@
 import fs from "fs";
-import { and, asc, eq, isNull, isNotNull } from "drizzle-orm";
+import path from "path";
+import { and, asc, eq, inArray, isNull, isNotNull } from "drizzle-orm";
 import {
   db,
   reportJobsTable,
@@ -8,6 +9,7 @@ import {
   type ReportJobStage,
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
+import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 
 /**
@@ -42,6 +44,19 @@ let draining = false;
  */
 let wakeRequested = false;
 
+/** How long to wait before trying again after the drain loop itself crashed. */
+const DRAIN_RETRY_MS = 30_000;
+
+/**
+ * A video younger than this is left alone by the startup sweep.
+ *
+ * The sweep runs after the server is already listening, so an upload could in
+ * principle be mid-write when it runs. Deleting a PM's in-flight 500MB upload is
+ * far worse than leaving an orphan until the next restart, and a 500MB upload
+ * over jobsite cellular can legitimately take a long time.
+ */
+const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
+
 /**
  * Shown to the PM in the browser, so it must never carry an exception message,
  * a file path, a database string or anything from Gemini. Every sibling route
@@ -66,8 +81,14 @@ export function kickJobRunner(): void {
   }
   void drain().catch((err) => {
     // drain() already handles per-job failures. Reaching here means the loop
-    // itself broke, which would otherwise stall every future job silently.
+    // itself broke, a database blip on the claim query being the realistic
+    // cause.
     logger.error({ err }, "job runner drain loop crashed");
+    // Nothing else retries. Without this, a job that was enqueued successfully
+    // sits queued until an unrelated upload happens to wake the runner, or the
+    // service restarts, and the PM watches a bar that never moves. unref'd so a
+    // pending retry can never hold the process open during a shutdown.
+    setTimeout(kickJobRunner, DRAIN_RETRY_MS).unref();
   });
 }
 
@@ -161,6 +182,9 @@ async function runJob(job: ReportJob): Promise<void> {
       projectId: job.projectId,
       newProjectName: job.newProjectName,
       createdBy: job.createdBy,
+      // Stamped onto the job inside the report's own transaction, so a restart
+      // can never see a committed report next to a job that looks unstarted.
+      jobId: job.id,
       onStage: (stage) => setStage(job.id, stage),
     });
     outcome = { reportId };
@@ -177,10 +201,16 @@ async function runJob(job: ReportJob): Promise<void> {
     // is the safe failure: the boot reconcile promotes a running job that has a
     // report to succeeded rather than re-running it, so this cannot produce a
     // second report for one upload.
+    //
+    // KEEP the video. The row still says `running`, so the reconcile will either
+    // promote it (and delete the video there) or requeue it, and a requeued job
+    // with no video fails immediately on ENOENT. Deleting here would turn a
+    // recoverable database blip into a lost upload. Raised by cross-model review.
     logger.error(
-      { err, jobId: job.id },
-      "could not record the final state of a finished job",
+      { err, jobId: job.id, videoPath: job.videoPath },
+      "could not record the final state of a finished job; keeping its video for the boot reconcile",
     );
+    return;
   }
 
   discardVideo(job);
@@ -292,7 +322,13 @@ export async function reconcileInterruptedJobs(): Promise<{
         isNotNull(reportJobsTable.reportId),
       ),
     )
-    .returning({ id: reportJobsTable.id });
+    // The whole row, not just the id: these jobs are finished, so their videos
+    // are now dead weight and this is the only place that will ever free them.
+    .returning();
+
+  for (const recovered of recoveredRows) {
+    discardVideo(recovered);
+  }
 
   const interrupted = await db
     .select()
@@ -332,6 +368,53 @@ export async function reconcileInterruptedJobs(): Promise<{
   }
 
   return { recovered: recoveredRows.length, requeued, failed };
+}
+
+/**
+ * Delete uploaded videos that no unfinished job refers to.
+ *
+ * multer writes the upload to disk BEFORE the handler runs. If the process dies
+ * between that write and the job insert, or during a deploy that interrupts a
+ * 500MB upload, the file is left with nothing in the database pointing at it and
+ * nothing that would ever clean it up. On a 10GB disk holding files of up to
+ * 500MB that is a handful of crashes away from a full disk, and a full disk
+ * takes the whole service down.
+ *
+ * It also covers a smaller case: a failed job whose video could not be unlinked,
+ * and which was then dismissed from the UI, taking the last pointer with it.
+ *
+ * Must run AFTER reconcileInterruptedJobs, so that requeued jobs are back in
+ * `queued` and their videos are protected. Raised by cross-model review.
+ */
+export async function sweepOrphanedVideos(): Promise<number> {
+  const unfinished = await db
+    .select({ videoPath: reportJobsTable.videoPath })
+    .from(reportJobsTable)
+    .where(inArray(reportJobsTable.status, ["queued", "running"]));
+  const keep = new Set(unfinished.map((row) => row.videoPath));
+
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(VIDEOS_DIR);
+  } catch (err) {
+    logger.warn({ err }, "could not read the video directory to sweep it");
+    return 0;
+  }
+
+  const cutoff = Date.now() - VIDEO_SWEEP_GRACE_MS;
+  let removed = 0;
+  for (const entry of entries) {
+    const full = path.join(VIDEOS_DIR, entry);
+    if (keep.has(full)) continue;
+    try {
+      if (fs.statSync(full).mtimeMs > cutoff) continue;
+      fs.unlinkSync(full);
+      removed++;
+    } catch (err) {
+      logger.warn({ err, path: full }, "could not remove an orphaned video");
+    }
+  }
+  return removed;
 }
 
 function sleep(ms: number): Promise<void> {

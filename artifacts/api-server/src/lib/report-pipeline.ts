@@ -7,6 +7,7 @@ import {
   reportsTable,
   findingsTable,
   projectsTable,
+  reportJobsTable,
   type ReportJobStage,
 } from "@workspace/db";
 import { analyzeVideo } from "./gemini";
@@ -26,6 +27,20 @@ export interface PipelineInput {
   newProjectName: string | null;
   /** The PM whose session enqueued this. Null is a permanent legal state. */
   createdBy: number | null;
+  /**
+   * The job this is running for, stamped with the new report id INSIDE the same
+   * transaction that creates the report.
+   *
+   * This is what makes "did this job already produce a report" a question the
+   * database can answer. Recording it afterwards leaves a window where the
+   * report is committed but the job still looks unstarted, and a restart landing
+   * in that window makes the boot reconcile run the whole pipeline again: a
+   * second report, a second Gemini bill, and for a new jobsite a second project
+   * the PM cannot tell from the first. Raised by cross-model review.
+   *
+   * Optional so the pipeline can still be driven directly by a test.
+   */
+  jobId?: number;
   /** Reports progress so the PM sees something other than a spinner. */
   onStage?: (stage: ReportJobStage) => Promise<void> | void;
 }
@@ -201,6 +216,16 @@ export async function runReportPipeline(
               screenshotPath: f.screenshotPath ?? null,
             })),
           );
+        }
+
+        // Same transaction as the report itself, deliberately. Either the report
+        // exists AND the job points at it, or neither happened. Anything looser
+        // reopens the duplicate-report window this exists to close.
+        if (input.jobId !== undefined) {
+          await tx
+            .update(reportJobsTable)
+            .set({ reportId: report.id, updatedAt: new Date() })
+            .where(eq(reportJobsTable.id, input.jobId));
         }
 
         return { report, projectName: resolvedProjectName };

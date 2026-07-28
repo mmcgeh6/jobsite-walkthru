@@ -117,7 +117,11 @@ vi.mock("@workspace/db", () => {
   ]);
   const usersTable = fakeTable("users", ["id", "name"]);
   const projectsTable = fakeTable("projects", ["id", "name"]);
-  const reportJobsTable = fakeTable("report_jobs", ["id", "status", "createdBy"]);
+  const reportJobsTable = fakeTable("report_jobs", [
+    "id",
+    "status",
+    "createdBy",
+  ]);
 
   const BUILDER_METHODS = [
     "select",
@@ -196,7 +200,8 @@ vi.mock("@workspace/db", () => {
         id: 7,
         projectId: (reportInsert?.projectId as number | undefined) ?? null,
         walkthroughDate: null,
-        createdBy: (reportInsert?.createdBy as number | null | undefined) ?? null,
+        createdBy:
+          (reportInsert?.createdBy as number | null | undefined) ?? null,
         createdAt: new Date("2026-01-01T00:00:00Z"),
       },
     ];
@@ -247,7 +252,8 @@ beforeAll(async () => {
   // scope, so importing first would make the suite write into the real one.
   tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ownership-test-"));
   process.env.DATA_DIR = tempDataDir;
-  runReportPipeline = (await import("../lib/report-pipeline")).runReportPipeline;
+  runReportPipeline = (await import("../lib/report-pipeline"))
+    .runReportPipeline;
   const router = (await import("./reports")).default;
   app = express();
   app.use((req, _res, next) => {
@@ -293,9 +299,15 @@ describe("POST /generate, rejecting without leaking the upload", () => {
   // reason. Found independently by three reviewers on this diff.
   const cases: Array<[string, (r: request.Test) => request.Test]> = [
     ["no project at all", (r) => r],
-    ["both project fields", (r) => r.field("project_id", "4").field("new_project_name", "X")],
+    [
+      "both project fields",
+      (r) => r.field("project_id", "4").field("new_project_name", "X"),
+    ],
     ["a non-numeric project_id", (r) => r.field("project_id", "abc")],
-    ["an over-long project name", (r) => r.field("new_project_name", "a".repeat(121))],
+    [
+      "an over-long project name",
+      (r) => r.field("new_project_name", "a".repeat(121)),
+    ],
     [
       "a repeated project field",
       (r) => r.field("new_project_name", "A").field("new_project_name", "B"),
@@ -333,7 +345,9 @@ describe("POST /generate, the project is mandatory", () => {
     const res = await postGenerate();
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/exactly one of project_id or new_project_name/);
+    expect(res.body.error).toMatch(
+      /exactly one of project_id or new_project_name/,
+    );
     expect(analyzeVideo).not.toHaveBeenCalled();
   });
 
@@ -435,6 +449,21 @@ describe("the report pipeline, attaching the project", () => {
     expect(result.projectName).toBe("Perry's - Cypress Wood");
   });
 
+  it("stamps the job with the report id inside the same transaction", async () => {
+    // The duplicate-report fix. Recording report_id after the transaction leaves
+    // a window where the report is committed but the job still looks unstarted,
+    // and a restart landing in it makes the boot reconcile run the whole
+    // pipeline again: a second report, a second Gemini bill, and for a new
+    // jobsite a second project the PM cannot tell from the first. Raised by
+    // cross-model review.
+    await runPipeline({ newProjectName: "Perry's - Katy", jobId: 91 });
+
+    expect(builderCalls).toContain("tx:update:report_jobs");
+    // Never on the bare pool, which would commit independently of the report and
+    // reopen the exact window this closes.
+    expect(builderCalls).not.toContain("update:report_jobs");
+  });
+
   it("writes the project and the report through the transaction handle, not the pool", async () => {
     // The test above proves both rows are written. It does NOT prove they are
     // written together, which is the whole reason the project insert lives inside
@@ -498,7 +527,10 @@ describe("POST /generate, queueing instead of generating", () => {
   it("answers 202 with a job id and does not analyse anything", async () => {
     currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
 
-    const res = await postGenerate().field("new_project_name", "Perry's - Katy");
+    const res = await postGenerate().field(
+      "new_project_name",
+      "Perry's - Katy",
+    );
 
     expect(res.status).toBe(202);
     expect(res.body.job_id).toBe(CREATED_JOB_ID);

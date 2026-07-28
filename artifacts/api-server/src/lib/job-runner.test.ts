@@ -48,6 +48,9 @@ let claimReturns: unknown[] = [];
 // Fired as each SELECT resolves, so a test can make something happen while the
 // runner is mid-query. That is the only way to reproduce a lost wakeup.
 let onSelect: (() => void) | null = null;
+// Lets a test make the Nth awaited query reject, which is how a database blip
+// mid-job is reproduced. Indexed by the same counter as selectResults.
+let thenErrors: (Error | null)[] = [];
 
 vi.mock("@workspace/db", async () => {
   const actual =
@@ -84,9 +87,13 @@ vi.mock("@workspace/db", async () => {
     return c;
   };
   c.returning = () => Promise.resolve(claimReturns);
-  c.then = (resolve: (v: unknown) => void) => {
+  c.then = (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => {
     onSelect?.();
-    resolve(selectResults[selectIndex++] ?? []);
+    const failure = thenErrors[selectIndex];
+    const results = selectResults[selectIndex] ?? [];
+    selectIndex++;
+    if (failure && reject) reject(failure);
+    else resolve(results);
   };
   return {
     ...actual,
@@ -105,7 +112,7 @@ const priorDataDir = process.env.DATA_DIR;
 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "job-runner-test-"));
 process.env.DATA_DIR = tempDir;
 
-const { kickJobRunner, reconcileInterruptedJobs } =
+const { kickJobRunner, reconcileInterruptedJobs, sweepOrphanedVideos } =
   await import("./job-runner");
 const { MAX_REPORT_JOB_ATTEMPTS } = await import("@workspace/db");
 
@@ -151,6 +158,7 @@ beforeEach(() => {
   updates.length = 0;
   claimReturns = [];
   onSelect = null;
+  thenErrors = [];
   runReportPipeline.mockReset();
   runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "Perry's" });
 });
@@ -288,17 +296,47 @@ describe("the runner, waking up", () => {
   });
 });
 
+describe("the runner, when the database will not take the result", () => {
+  it("keeps the video so the boot reconcile can still act on the job", async () => {
+    const queued = job({ id: 13 });
+    selectResults = [[queued]];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    // Every attempt of writeTerminalState fails. The claim SELECT is index 0, so
+    // the three retries are 1, 2 and 3.
+    thenErrors = [
+      null,
+      new Error("blip"),
+      new Error("blip"),
+      new Error("blip"),
+    ];
+
+    kickJobRunner();
+    // writeTerminalState backs off between attempts, so this waits longer.
+    await new Promise((r) => setTimeout(r, 1200));
+
+    // The row is still `running`, so the reconcile will either promote it or
+    // requeue it. A requeued job whose video was deleted fails instantly on
+    // ENOENT, which turns a recoverable database blip into a lost upload.
+    expect(fs.existsSync(queued.videoPath)).toBe(true);
+  });
+});
+
 describe("the boot reconcile", () => {
   it("promotes a running job that already has a report instead of re-running it", async () => {
     // Its work finished and only the status write failed. Re-running would bill
     // Gemini twice and produce a second report for one upload.
-    claimReturns = [{ id: 9 }];
-    selectResults = [[]]; // nothing left running without a report
+    const promoted = job({ id: 14, status: "running", reportId: 7 });
+    claimReturns = [promoted];
+    selectResults = [[]];
 
     const result = await reconcileInterruptedJobs();
 
     expect(result.recovered).toBe(1);
     expect(updates[0].values.status).toBe("succeeded");
+
+    // Its work is finished, so the video is dead weight and this is the only
+    // place that will ever free it.
+    expect(fs.existsSync(promoted.videoPath)).toBe(false);
 
     // The condition itself, not just the payload. Without this the test passes
     // whether the sweep targets jobs that HAVE a report or jobs that do not, and
@@ -345,5 +383,57 @@ describe("the boot reconcile", () => {
     // Without the cap, a video that kills the process is restarted on every
     // boot for ever: one bad upload becomes a production crash loop.
     expect(fs.existsSync(doomed.videoPath)).toBe(false);
+  });
+});
+
+// multer writes the upload to disk BEFORE the handler runs. A process that dies
+// between that write and the job insert, or a deploy that interrupts a 500MB
+// upload, leaves a file nothing in the database points at and nothing would ever
+// clean up. On a 10GB disk holding files of up to 500MB, a handful of those
+// fills the disk and a full disk takes the whole service down.
+describe("the orphaned video sweep", () => {
+  const videosDir = path.join(tempDir, "uploads", "videos");
+
+  /** A file old enough that it cannot be an upload still in progress. */
+  const aged = (name: string) => {
+    const file = path.join(videosDir, name);
+    fs.writeFileSync(file, "x");
+    const twoHoursAgo = Date.now() / 1000 - 2 * 60 * 60;
+    fs.utimesSync(file, twoHoursAgo, twoHoursAgo);
+    return file;
+  };
+
+  beforeEach(() => {
+    fs.rmSync(videosDir, { recursive: true, force: true });
+    fs.mkdirSync(videosDir, { recursive: true });
+  });
+
+  it("removes a video that no unfinished job refers to", async () => {
+    const orphan = aged("orphan.mov");
+    const referenced = aged("referenced.mov");
+    selectResults = [[{ videoPath: referenced }]];
+
+    const removed = await sweepOrphanedVideos();
+
+    expect(removed).toBe(1);
+    expect(fs.existsSync(orphan)).toBe(false);
+    // The other half of the assertion, and the more important one: sweeping a
+    // video a queued job still needs would destroy an upload the PM cannot
+    // recreate without walking the site again.
+    expect(fs.existsSync(referenced)).toBe(true);
+  });
+
+  it("leaves a recent file alone, because it may still be uploading", async () => {
+    const fresh = path.join(videosDir, "fresh.mov");
+    fs.writeFileSync(fresh, "x");
+    selectResults = [[]];
+
+    const removed = await sweepOrphanedVideos();
+
+    // The sweep runs once the server is already listening, so an upload can be
+    // mid-write. Losing an orphan until the next restart is cheap; deleting a
+    // PM's in-flight 500MB upload is not.
+    expect(removed).toBe(0);
+    expect(fs.existsSync(fresh)).toBe(true);
   });
 });

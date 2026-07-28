@@ -3,6 +3,7 @@ import { logger } from "./lib/logger";
 import { checkFfmpegAvailability } from "./lib/frame-extractor";
 import {
   reconcileInterruptedJobs,
+  sweepOrphanedVideos,
   kickJobRunner,
 } from "./lib/job-runner";
 
@@ -68,6 +69,14 @@ app.listen(port, (err) => {
       // Requeued jobs need someone to pick them up; nothing else will until the
       // next upload happens to wake the runner.
       kickJobRunner();
+
+      // Strictly after the reconcile: requeued jobs are back in `queued` by now,
+      // so the sweep will not delete a video one of them still needs.
+      return sweepOrphanedVideos().then((removed) => {
+        if (removed > 0) {
+          logger.warn({ removed }, "removed orphaned uploaded videos");
+        }
+      });
     })
     .catch((err) => {
       logger.error(
