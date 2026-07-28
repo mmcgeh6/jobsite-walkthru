@@ -12,5 +12,5 @@ export type ReportOverallStatus = typeof ReportOverallStatus[keyof typeof Report
 export const ReportOverallStatus = {
   NOT_READY: 'NOT READY',
   PARTIALLY_READY: 'PARTIALLY READY',
-  READY: 'READY',
+  COMPLETE: 'COMPLETE',
 } as const;

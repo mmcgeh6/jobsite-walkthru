@@ -290,7 +290,11 @@ export function Home() {
                         <span className="text-xs font-mono text-muted-foreground">
                           ID: {String(report.id).padStart(5, '0')}
                         </span>
-                        <StatusBadge status={report.overall_status} />
+                        {/* flex-shrink-0 to match the finding badges on the
+                            detail page: the badge sets whitespace-nowrap, so in
+                            a squeezed row it has to keep its width rather than
+                            overflow the card. */}
+                        <StatusBadge status={report.overall_status} className="flex-shrink-0" />
                       </div>
                       {/* No "Unnamed Project" fallback any more: every report has
                           a project, enforced by a NOT NULL foreign key, so a

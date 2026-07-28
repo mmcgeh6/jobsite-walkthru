@@ -556,7 +556,12 @@ components:
           type: string
         status:
           type: string
-          enum: ["NOT READY", "NEEDS ATTENTION", "READY"]
+          # One vocabulary for findings and for the report as a whole. Findings
+          # used to grade NOT READY / NEEDS ATTENTION / READY while the report
+          # graded NOT READY / PARTIALLY READY / READY, so the same amber state
+          # had two names depending on where you read it. The client agreed on
+          # exactly these three, everywhere, and declined any further flags.
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
         trade:
           type: ["string", "null"]
         screenshot_url:
@@ -589,7 +594,7 @@ components:
           type: string
         overall_status:
           type: string
-          enum: ["NOT READY", "PARTIALLY READY", "READY"]
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
         findings:
           type: array
           items:
@@ -639,7 +644,7 @@ components:
           description: Name of the report's project, read through the join
         overall_status:
           type: string
-          enum: ["NOT READY", "PARTIALLY READY", "READY"]
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
         findings_count:
           type: integer
         created_at:
@@ -671,7 +676,9 @@ components:
           type: integer
         partially_ready_count:
           type: integer
-        ready_count:
+        # Renamed from ready_count when READY became COMPLETE. A counter whose
+        # name does not match the value it counts is a trap for the next reader.
+        complete_count:
           type: integer
         total_findings:
           type: integer
@@ -679,5 +686,5 @@ components:
         - total_reports
         - not_ready_count
         - partially_ready_count
-        - ready_count
+        - complete_count
         - total_findings

@@ -73,7 +73,7 @@ const validResponse = {
       title: "Sheetrock needs tape and float",
       location: "North wall",
       description: "Drywall is hung but untaped.",
-      status: "NEEDS ATTENTION",
+      status: "PARTIALLY READY",
       trade: "Drywall",
     },
   ],
@@ -142,6 +142,55 @@ describe("GeminiReportResultSchema", () => {
       overall_status: "MOSTLY READY",
     });
     expect(result.success).toBe(false);
+  });
+
+  // Findings and reports grade against one vocabulary now. Before this, a
+  // finding could be NEEDS ATTENTION while the report containing it was
+  // PARTIALLY READY: the same amber state under two names, depending on where
+  // you read it. These four cases are what stops either half drifting back.
+  const AGREED_STATUSES = ["NOT READY", "PARTIALLY READY", "COMPLETE"] as const;
+
+  it.each(AGREED_STATUSES)("accepts %s for both a finding and the report", (status) => {
+    const result = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      overall_status: status,
+      findings: [{ ...validResponse.findings[0], status }],
+    });
+    expect(result.success).toBe(true);
+  });
+
+  // The retired vocabulary specifically, not just "some invalid string". A
+  // regression here would most likely reintroduce one of these two exact values,
+  // and both would otherwise sail through as plausible-looking data.
+  it.each(["NEEDS ATTENTION", "READY"])("rejects the retired status %s", (retired) => {
+    const asFinding = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      findings: [{ ...validResponse.findings[0], status: retired }],
+    });
+    expect(asFinding.success).toBe(false);
+
+    const asReport = GeminiReportResultSchema.safeParse({
+      ...validResponse,
+      overall_status: retired,
+    });
+    expect(asReport.success).toBe(false);
+  });
+
+  // The Zod validator above and the schema sent to Gemini describe the same
+  // contract from opposite sides, and nothing but this test makes them agree.
+  // Editing one and forgetting the other is the failure mode: the model would be
+  // asked for a value the validator then rejects, turning every report into a
+  // failed job.
+  it("asks Gemini for exactly the statuses the validator accepts", () => {
+    const properties = RESPONSE_SCHEMA.properties as Record<string, { enum?: string[] }>;
+    const findingProperties = (
+      RESPONSE_SCHEMA.properties.findings as {
+        items: { properties: Record<string, { enum?: string[] }> };
+      }
+    ).items.properties;
+
+    expect(properties.overall_status.enum).toEqual([...AGREED_STATUSES]);
+    expect(findingProperties.status.enum).toEqual([...AGREED_STATUSES]);
   });
 
   it("rejects a wrong type where an array is required", () => {

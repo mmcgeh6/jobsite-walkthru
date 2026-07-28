@@ -109,8 +109,8 @@ export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];
 
 export const FindingStatus = {
   NOT_READY: 'NOT READY',
-  NEEDS_ATTENTION: 'NEEDS ATTENTION',
-  READY: 'READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
 } as const;
 
 export interface Finding {
@@ -136,7 +136,7 @@ export type ReportOverallStatus = typeof ReportOverallStatus[keyof typeof Report
 export const ReportOverallStatus = {
   NOT_READY: 'NOT READY',
   PARTIALLY_READY: 'PARTIALLY READY',
-  READY: 'READY',
+  COMPLETE: 'COMPLETE',
 } as const;
 
 export interface Report {
@@ -171,7 +171,7 @@ export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof
 export const ReportSummaryOverallStatus = {
   NOT_READY: 'NOT READY',
   PARTIALLY_READY: 'PARTIALLY READY',
-  READY: 'READY',
+  COMPLETE: 'COMPLETE',
 } as const;
 
 export interface ReportSummary {
@@ -200,7 +200,7 @@ export interface ReportStats {
   total_reports: number;
   not_ready_count: number;
   partially_ready_count: number;
-  ready_count: number;
+  complete_count: number;
   total_findings: number;
 }
 

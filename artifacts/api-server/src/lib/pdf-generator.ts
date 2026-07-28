@@ -4,11 +4,14 @@ import path from "path";
 import { logger } from "./logger";
 import type { GeminiReportResult, GeminiFinding } from "./gemini";
 
+// The GC reads this page, so red has to jump off it. Keyed by the three agreed
+// statuses and nothing else; drawStatusBadge falls back to grey for anything
+// unrecognised, which is what the old vocabulary renders as during the few
+// minutes between the migration and the new image going live.
 const STATUS_COLORS: Record<string, [number, number, number]> = {
   "NOT READY": [220, 38, 38],
-  "NEEDS ATTENTION": [217, 119, 6],
-  "READY": [22, 163, 74],
   "PARTIALLY READY": [217, 119, 6],
+  COMPLETE: [22, 163, 74],
 };
 
 interface FindingWithScreenshot extends GeminiFinding {

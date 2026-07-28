@@ -46,7 +46,12 @@ export const RESPONSE_SCHEMA = {
     // nobody reads and a trap for whoever edits this schema next.
     walkthrough_date: { type: "string", nullable: true },
     summary: { type: "string" },
-    overall_status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "READY"] },
+    // One vocabulary for the report and for every finding. These used to
+    // differ: a finding could be NEEDS ATTENTION while the report it belonged
+    // to was PARTIALLY READY, which is the same amber state under two names.
+    // The client agreed on exactly these three and declined any further flags,
+    // so the model is now asked for the same set in both places.
+    overall_status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"] },
     findings: {
       type: "array",
       items: {
@@ -57,7 +62,7 @@ export const RESPONSE_SCHEMA = {
           title: { type: "string" },
           location: { type: "string" },
           description: { type: "string" },
-          status: { type: "string", enum: ["NOT READY", "NEEDS ATTENTION", "READY"] },
+          status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"] },
           trade: { type: "string", nullable: true },
         },
         required: ["id", "timestamp", "title", "location", "description", "status"],
@@ -90,14 +95,14 @@ const GeminiFindingSchema = z.object({
   title: z.string(),
   location: z.string(),
   description: z.string(),
-  status: z.enum(["NOT READY", "NEEDS ATTENTION", "READY"]),
+  status: z.enum(["NOT READY", "PARTIALLY READY", "COMPLETE"]),
   trade: z.string().nullable().default(null),
 });
 
 export const GeminiReportResultSchema = z.object({
   walkthrough_date: z.string().nullable().default(null),
   summary: z.string(),
-  overall_status: z.enum(["NOT READY", "PARTIALLY READY", "READY"]),
+  overall_status: z.enum(["NOT READY", "PARTIALLY READY", "COMPLETE"]),
   findings: z.array(GeminiFindingSchema),
   action_items_for_gc: z.array(z.string()),
 });
