@@ -29,16 +29,21 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # workflow_dispatch lets the caller pick ANY branch or tag, and the deploy
+    # pins Render to that ref's SHA. Without this guard, "Run workflow" on a
+    # feature branch would ship it straight to production.
+    if: github.ref == 'refs/heads/main'
     env:
-      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
       # Not secrets, just identifiers. Keeping them in the open makes the
       # workflow readable and greppable against the Render dashboard.
       API_SERVICE_ID: srv-d9hdt0upbkes739srtog
       WEB_SERVICE_ID: srv-d9hdqgupbkes739soa20
     steps:
       # Fail on the missing secret immediately, with an actionable message,
-      # rather than 4 minutes later inside a curl that 401s.
+      # rather than several minutes later inside a curl that 401s.
       - name: Check the deploy credential is present
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         run: |
           if [ -z "$RENDER_API_KEY" ]; then
             echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
@@ -59,19 +64,42 @@ jobs:
 
       # Re-run the checks here rather than trusting that CI already passed.
       # Merges to main are gated on `verify`, but a direct push to main is not,
-      # and this is the workflow that ships to production. Two minutes is cheap
-      # next to deploying a broken build.
+      # and this is the workflow that ships to production.
       - run: pnpm run typecheck
       - run: pnpm run test
 
+      # Build BOTH packages before touching production. Render builds the static
+      # site itself, on its own machine, after the API has already deployed and
+      # migrated. A Vite-only failure that typecheck and tests do not catch would
+      # otherwise be discovered halfway through, leaving production with the new
+      # API and schema behind the old front end. Failing here costs a red run and
+      # changes nothing.
+      #
+      # These two values are what render.yaml sets on the static site; the Vite
+      # config requires both. No database credentials are needed to build.
+      - name: Build both packages
+        env:
+          PORT: "3000"
+          BASE_PATH: /
+        run: pnpm run build
+
+      # The Render credential is scoped to the steps that actually deploy. At job
+      # level it would also be in the environment for `pnpm install` (which runs
+      # dependency lifecycle scripts), the test run and the Vite build, any of
+      # which is a place a compromised dependency could read it from. It is a key
+      # with full access to the Render account, so it goes no further than it has
+      # to. Raised by cross-model review.
       - name: Deploy the API (this also runs the preDeploy migration)
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
 
       - name: Deploy the static site
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         run: ./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"
 
-      # `live` means Render finished, not that the thing works. The health check
-      # is the cheapest evidence that the new image actually serves traffic.
+      # `live` means Render finished, not that the thing works.
       - name: Smoke check
         run: |
           set -eu

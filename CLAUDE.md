@@ -83,7 +83,10 @@ check is required to merge to `main`.
 ## Deploys
 
 Merging to `main` deploys production automatically, through
-`.github/workflows/deploy.yml`. Nothing else should deploy.
+`.github/workflows/deploy.yml`. That workflow is the only thing that should
+deploy. It can also be run by hand from the Actions tab to redeploy `main`
+without a new commit; it refuses to run on any other ref, because a manual run
+picks its own branch and would otherwise ship a feature branch to production.
 
 - **Order is load-bearing: API first, static site second.** The API deploy also
   runs the schema migration (Render's `preDeployCommand`), and the API is the

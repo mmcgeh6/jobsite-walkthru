@@ -91,8 +91,15 @@ fi
 # the body attached, rather than set -e killing the script on a bare jq error.
 deploy_id=$(jq -r '.id // empty' "$BODY_FILE" 2>/dev/null) || deploy_id=""
 if [ -z "$deploy_id" ]; then
-  echo "Render accepted the $LABEL deploy but returned no deploy id:" >&2
+  # Render answers 202 rather than 201 when it queues a request behind another
+  # deploy, and a queued response may carry no deploy object. Failing here is
+  # right, because we cannot watch what we cannot name, but it is NOT the same
+  # as nothing happening: Render may well run this deploy anyway. Say so.
+  echo "Render accepted the $LABEL deploy (HTTP $code) but returned no deploy id:" >&2
   cat "$BODY_FILE" >&2
+  echo >&2
+  echo "It may still deploy. Check the dashboard before re-running:" >&2
+  echo "https://dashboard.render.com/web/$SERVICE_ID/deploys" >&2
   exit 1
 fi
 
