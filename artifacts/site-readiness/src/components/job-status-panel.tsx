@@ -218,7 +218,9 @@ export function JobStatusPanel() {
             />
             <div className="min-w-0 flex-1">
               <p className="truncate font-bold">{job.project_name}</p>
-              <p className="text-xs text-destructive">
+              {/* break-words, not truncate: a failure reason is the whole point
+                  of this row, so it wraps rather than being cut off. */}
+              <p className="text-xs text-destructive break-words">
                 {job.error ?? "The upload could not be processed."}
               </p>
             </div>
@@ -228,7 +230,11 @@ export function JobStatusPanel() {
               size="sm"
               onClick={() => handleDismiss(job)}
               disabled={dismissMutation.isPending}
-              className="shrink-0 h-8 w-8 p-0 rounded-none touch-manipulation"
+              // 44px, not the 32px an h-8 icon button would give. This is tapped
+              // with a thumb, in a glove, on a jobsite, and it sits directly
+              // beside nothing else, so an undersized target is a mis-tap that
+              // permanently clears the only record of why the upload failed.
+              className="shrink-0 h-11 w-11 p-0 rounded-none touch-manipulation"
             >
               <X className="w-4 h-4" aria-hidden="true" />
               <span className="sr-only">

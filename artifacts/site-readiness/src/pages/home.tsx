@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback } from "react";
-import { useLocation, Link } from "wouter";
+import { Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -13,7 +13,6 @@ import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 
 export function Home() {
-  const [, setLocation] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   
@@ -60,6 +59,17 @@ export function Home() {
     }
   };
 
+  // Clearing the React state is not enough: the <input type="file"> keeps its
+  // own value, and picking the SAME file again then fires no change event at
+  // all, so the PM taps the picker, chooses their video and nothing happens.
+  // This used to be reachable only by tapping the clear button; queueing now
+  // clears the form on every successful upload, which puts it on the main path
+  // (re-uploading the same walkthrough after picking the wrong project).
+  const clearSelectedFile = () => {
+    setFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
@@ -94,7 +104,7 @@ export function Home() {
         });
         // Clear the form so the same video cannot be queued twice by a second
         // tap on a button that is no longer busy.
-        setFile(null);
+        clearSelectedFile();
         setProject(null);
         // Wake the panel immediately instead of waiting for its next poll: it
         // only polls while something is active, and this is what makes
@@ -160,7 +170,7 @@ export function Home() {
                       <Button 
                         variant="outline" 
                         size="sm" 
-                        onClick={(e) => { e.stopPropagation(); setFile(null); }}
+                        onClick={(e) => { e.stopPropagation(); clearSelectedFile(); }}
                         className="font-mono text-xs uppercase"
                         disabled={generateMutation.isPending}
                       >
