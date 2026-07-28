@@ -5,7 +5,7 @@ import fs from "fs";
 import os from "os";
 import { randomUUID } from "crypto";
 import { db } from "@workspace/db";
-import { reportsTable, findingsTable } from "@workspace/db";
+import { reportsTable, findingsTable, usersTable } from "@workspace/db";
 import { eq, desc, count, inArray } from "drizzle-orm";
 import { analyzeVideo } from "../lib/gemini";
 import { generatePdf } from "../lib/pdf-generator";
@@ -85,12 +85,17 @@ router.get("/stats", async (req: Request, res: Response) => {
 // GET /api/reports
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const reports = await db
-      .select()
+    // leftJoin, not innerJoin: created_by is null for every report generated
+    // before ownership existed, and an inner join would silently drop them from
+    // the list. The owner's name is joined rather than denormalised so renaming a
+    // user does not leave stale names on old reports.
+    const rows = await db
+      .select({ report: reportsTable, ownerName: usersTable.name })
       .from(reportsTable)
+      .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
       .orderBy(desc(reportsTable.createdAt));
 
-    const reportIds = reports.map((r) => r.id);
+    const reportIds = rows.map((r) => r.report.id);
     let findingCounts: Record<number, number> = {};
 
     if (reportIds.length > 0) {
@@ -104,13 +109,15 @@ router.get("/", async (req: Request, res: Response) => {
       }
     }
 
-    const summaries = reports.map((r) => ({
+    const summaries = rows.map(({ report: r, ownerName }) => ({
       id: r.id,
       project_name: r.projectName,
       overall_status: r.overallStatus,
       findings_count: findingCounts[r.id] ?? 0,
       created_at: r.createdAt.toISOString(),
       pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
+      created_by: r.createdBy,
+      created_by_name: ownerName,
     }));
 
     res.json(summaries);
@@ -132,6 +139,11 @@ router.post(
     }
 
     const projectName = (req.body.project_name as string | undefined) ?? null;
+    // requireAuth guards this router (routes/index.ts), so in production this is
+    // always set. It stays optional because the type says so and because the
+    // extraction test mounts the router bare; falling back to null records an
+    // unowned report rather than throwing on a request that otherwise succeeded.
+    const owner = req.user ?? null;
     const tempVideoPath = videoFile.path;
     // A per-report directory with a collision-proof name. The report id is not
     // known yet (the row is inserted after frame extraction), and Date.now()
@@ -224,6 +236,7 @@ router.post(
             overallStatus: geminiResult.overall_status,
             actionItemsForGc: geminiResult.action_items_for_gc,
             pdfPath: null,
+            createdBy: owner?.id ?? null,
           })
           .returning();
 
@@ -292,6 +305,11 @@ router.post(
         action_items_for_gc: geminiResult.action_items_for_gc,
         created_at: insertedReport.createdAt.toISOString(),
         pdf_url: `/api/reports/${insertedReport.id}/pdf`,
+        // Straight from the session. The row was just written with this id, so
+        // re-reading it through a join would only cost a query to learn what we
+        // already know.
+        created_by: insertedReport.createdBy,
+        created_by_name: owner?.name ?? null,
       });
     } catch (err) {
       // Log the real error server-side, but return a fixed generic message.
@@ -339,15 +357,19 @@ router.get("/:reportId", async (req: Request, res: Response) => {
   }
 
   try {
-    const [report] = await db
-      .select()
+    // leftJoin for the same reason as the list route: an unowned report must
+    // still be readable.
+    const [row] = await db
+      .select({ report: reportsTable, ownerName: usersTable.name })
       .from(reportsTable)
+      .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
       .where(eq(reportsTable.id, reportId));
 
-    if (!report) {
+    if (!row) {
       res.status(404).json({ error: "Report not found" });
       return;
     }
+    const { report, ownerName } = row;
 
     const findings = await db
       .select()
@@ -376,6 +398,8 @@ router.get("/:reportId", async (req: Request, res: Response) => {
       action_items_for_gc: report.actionItemsForGc as string[],
       created_at: report.createdAt.toISOString(),
       pdf_url: report.pdfPath ? `/api/reports/${report.id}/pdf` : null,
+      created_by: report.createdBy,
+      created_by_name: ownerName,
     });
   } catch (err) {
     req.log.error({ err }, "Failed to get report");

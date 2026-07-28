@@ -355,6 +355,15 @@ components:
           type: string
         pdf_url:
           type: ["string", "null"]
+        created_by:
+          type: ["integer", "null"]
+          description: >-
+            Id of the PM who generated this report. Null for reports created
+            before ownership was recorded, and for reports whose user has since
+            been deleted. Clients must handle null, it is not transitional.
+        created_by_name:
+          type: ["string", "null"]
+          description: Display name of the owner, or null when created_by is null
       required:
         - id
         - summary
@@ -379,6 +388,12 @@ components:
           type: string
         pdf_url:
           type: ["string", "null"]
+        created_by:
+          type: ["integer", "null"]
+          description: Id of the PM who generated this report; null when unowned
+        created_by_name:
+          type: ["string", "null"]
+          description: Display name of the owner, or null when created_by is null
       required:
         - id
         - overall_status
