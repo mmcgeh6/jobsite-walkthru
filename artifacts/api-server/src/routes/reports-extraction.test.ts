@@ -1,17 +1,16 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
-import express from "express";
-import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import type { runReportPipeline as RunReportPipeline } from "../lib/report-pipeline";
 
-// The point of this file: prove /generate extracts frames ONE AT A TIME.
+// The point of this file: prove the pipeline extracts frames ONE AT A TIME.
 //
 // Production measurement on the Standard plan says a single ffmpeg already
 // saturates the CPU quota — four frames took 5866ms sequentially and 6973ms in
-// parallel, so concurrency makes it 19% slower. The route therefore awaits each
-// extraction in a for-of loop rather than mapping to promises. That is easy to
-// undo by accident: turning the loop back into `.map()` + `Promise.all` looks
+// parallel, so concurrency makes it 19% slower. The pipeline therefore awaits
+// each extraction in a for-of loop rather than mapping to promises. That is easy
+// to undo by accident: turning the loop back into `.map()` + `Promise.all` looks
 // like a speedup and still produces a correct report, so nothing else in the
 // suite would notice. This test does.
 //
@@ -21,7 +20,7 @@ import path from "path";
 
 const FINDING_COUNT = 4;
 
-// Records how many extractions are in flight at once. If the route ever awaits
+// Records how many extractions are in flight at once. If the pipeline ever awaits
 // them together, peak climbs above 1 and the assertion below fails.
 let inFlight = 0;
 let peakInFlight = 0;
@@ -112,24 +111,17 @@ vi.mock("@workspace/db", () => {
   };
 });
 
-let app: express.Express;
+let runReportPipeline: typeof RunReportPipeline;
 let tempDataDir: string;
 const priorDataDir = process.env.DATA_DIR;
 
 beforeAll(async () => {
   tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "extraction-test-"));
+  // Set BEFORE the import: storage-paths.ts reads DATA_DIR at module scope and
+  // creates the directories there, so importing first would point the pipeline
+  // at the real data directory.
   process.env.DATA_DIR = tempDataDir;
-  const router = (await import("./reports")).default;
-  app = express();
-  app.use((req, _res, next) => {
-    (req as unknown as { log: Record<string, () => void> }).log = {
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-    };
-    next();
-  });
-  app.use(router);
+  runReportPipeline = (await import("../lib/report-pipeline")).runReportPipeline;
 });
 
 afterAll(() => {
@@ -138,17 +130,24 @@ afterAll(() => {
   else process.env.DATA_DIR = priorDataDir;
 });
 
-describe("POST /generate — frame extraction concurrency", () => {
-  it("extracts frames one at a time, in finding order", async () => {
-    const res = await request(app)
-      .post("/generate")
-      .field("new_project_name", "Test Site")
-      .attach("video", Buffer.from("not a real video"), {
-        filename: "walk.mov",
-        contentType: "video/quicktime",
-      });
+// These assertions used to drive POST /generate. The pipeline moved out of the
+// route when generation went async (86bb0vkhw), so they now call it directly.
+// What they assert is unchanged: the route never did this work itself, it just
+// happened to be where the work was reached from.
+const runPipeline = (projectName: string) =>
+  runReportPipeline({
+    videoPath: path.join(tempDataDir, "walk.mov"),
+    mimeType: "video/quicktime",
+    originalFilename: "walk.mov",
+    projectId: null,
+    newProjectName: projectName,
+    createdBy: null,
+  });
 
-    expect(res.status).toBe(200);
+describe("the report pipeline — frame extraction concurrency", () => {
+  it("extracts frames one at a time, in finding order", async () => {
+    await runPipeline("Test Site");
+
     expect(extractionOrder).toHaveLength(FINDING_COUNT);
 
     // The assertion this file exists for.
@@ -169,9 +168,9 @@ describe("POST /generate — frame extraction concurrency", () => {
 // Each report gets its own report_<uuid> directory, created before extraction
 // runs. If the database write then fails there is no report row and no findings
 // pointing at those files, so nothing will ever serve them and nothing will ever
-// clean them up — one abandoned directory per failed request, accumulating on a
+// clean them up — one abandoned directory per failed run, accumulating on a
 // 10GB mounted disk until it fills. Raised by review on PR #27.
-describe("POST /generate — screenshot directory on failure", () => {
+describe("the report pipeline — screenshot directory on failure", () => {
   const screenshotsRoot = () =>
     path.join(tempDataDir, "uploads", "screenshots");
   const reportDirs = () =>
@@ -186,15 +185,7 @@ describe("POST /generate — screenshot directory on failure", () => {
 
     failTransaction = true;
     try {
-      const res = await request(app)
-        .post("/generate")
-        .field("new_project_name", "Doomed Site")
-        .attach("video", Buffer.from("not a real video"), {
-          filename: "walk.mov",
-          contentType: "video/quicktime",
-        });
-
-      expect(res.status).toBe(500);
+      await expect(runPipeline("Doomed Site")).rejects.toThrow();
       // Frames were written before the failure, so this is not vacuous.
       expect(extractionOrder.length).toBeGreaterThan(FINDING_COUNT);
       // ...and yet no new directory survives.

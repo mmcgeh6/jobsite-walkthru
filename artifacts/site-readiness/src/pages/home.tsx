@@ -1,18 +1,18 @@
 import { useState, useRef, useCallback } from "react";
-import { useLocation, Link } from "wouter";
+import { Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { ProjectPicker, type ProjectSelection } from "@/components/project-picker";
 import { UploadCloud, FileVideo, Loader2, ArrowRight, Video, X, Activity, User } from "lucide-react";
-import { useListReports, useGenerateReport, getListReportsQueryKey, getListProjectsQueryKey } from "@workspace/api-client-react";
+import { useListReports, useGenerateReport, getListReportsQueryKey, getListProjectsQueryKey, getListReportJobsQueryKey } from "@workspace/api-client-react";
+import { JobStatusPanel } from "@/components/job-status-panel";
 import { format } from "date-fns";
 import { StatusBadge } from "@/components/status-badge";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 
 export function Home() {
-  const [, setLocation] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   
@@ -59,6 +59,17 @@ export function Home() {
     }
   };
 
+  // Clearing the React state is not enough: the <input type="file"> keeps its
+  // own value, and picking the SAME file again then fires no change event at
+  // all, so the PM taps the picker, chooses their video and nothing happens.
+  // This used to be reachable only by tapping the clear button; queueing now
+  // clears the form on every successful upload, which puts it on the main path
+  // (re-uploading the same walkthrough after picking the wrong project).
+  const clearSelectedFile = () => {
+    setFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
   // The single reason the generate button is disabled, or null when it is
   // enabled. Rendered next to the button rather than left implicit: a greyed-out
   // button with no explanation is the most common way a PM gets stuck on a
@@ -82,23 +93,31 @@ export function Home() {
           : { new_project_name: project.name }),
       }
     }, {
-      onSuccess: (report) => {
+      onSuccess: () => {
+        // The upload is stored and queued; the report does not exist yet. Say
+        // that, rather than "analysis complete", and say the part that is the
+        // whole point of this change: they can leave.
         toast({
-          title: "Report Generated",
-          description: "Analysis complete. View findings now.",
+          title: "Upload received",
+          description:
+            "Building the report now. You can close this page and come back to it.",
         });
-        queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
-        // The projects list too: a "New project" upload creates a second
-        // collection, and this mutation owns that invalidation. Navigation
-        // currently unmounts the picker and hides the staleness, so leaving it
-        // out is a duplicate-project bug waiting for the first staleTime.
-        queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
-        setLocation(`/reports/${report.id}`);
+        // Clear the form so the same video cannot be queued twice by a second
+        // tap on a button that is no longer busy.
+        clearSelectedFile();
+        setProject(null);
+        // Wake the panel immediately instead of waiting for its next poll: it
+        // only polls while something is active, and this is what makes
+        // something active.
+        queryClient.invalidateQueries({ queryKey: getListReportJobsQueryKey() });
+        // Deliberately no navigation. The PM may already have scrolled away or
+        // walked off, and there is no report to navigate to yet. The panel below
+        // tracks it and the report lands at the top of the list when it is done.
       },
       onError: (error) => {
         toast({
-          title: "Generation Failed",
-          description: error.data?.error || "An error occurred during analysis.",
+          title: "Upload Failed",
+          description: error.data?.error || "The upload could not be queued.",
           variant: "destructive"
         });
       }
@@ -151,7 +170,7 @@ export function Home() {
                       <Button 
                         variant="outline" 
                         size="sm" 
-                        onClick={(e) => { e.stopPropagation(); setFile(null); }}
+                        onClick={(e) => { e.stopPropagation(); clearSelectedFile(); }}
                         className="font-mono text-xs uppercase"
                         disabled={generateMutation.isPending}
                       >
@@ -219,9 +238,14 @@ export function Home() {
                         {blockedReason}
                       </p>
                     )}
+                    {/* Now describes the upload, not the analysis. The request
+                        ends when the video is stored, and the report is built
+                        afterwards, so "do not close this window" was not just
+                        stale, it told the PM to stand still for the one part of
+                        the flow they no longer have to wait for. */}
                     {generateMutation.isPending && (
-                      <p className="text-center text-xs font-mono text-muted-foreground mt-3 animate-pulse">
-                        This process may take 1-3 minutes. Do not close this window.
+                      <p className="text-center text-xs font-mono text-muted-foreground mt-3 animate-pulse motion-reduce:animate-none">
+                        Uploading the video. Keep this page open until it finishes.
                       </p>
                     )}
                   </div>
@@ -231,6 +255,11 @@ export function Home() {
             </CardContent>
           </Card>
         </section>
+
+        {/* Between the upload form and the history, because that is the reading
+            order of the question a returning PM has: what happened to the one I
+            sent? It renders nothing at all when there is nothing in flight. */}
+        <JobStatusPanel />
 
         {/* History Section */}
         <section>

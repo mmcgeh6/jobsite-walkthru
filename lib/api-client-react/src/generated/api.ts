@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.2.0
+ * OpenAPI spec version: 0.3.0
  */
 import {
   useMutation,
@@ -27,6 +27,8 @@ import type {
   Project,
   Report,
   ReportGenerateInput,
+  ReportJob,
+  ReportJobAccepted,
   ReportStats,
   ReportSummary,
   UnauthorizedResponse
@@ -419,6 +421,236 @@ export function useListProjects<TData = Awaited<ReturnType<typeof listProjects>>
 
 
 
+export const getListReportJobsUrl = () => {
+
+
+
+
+  return `/api/jobs`
+}
+
+/**
+ * Scoped to the calling PM, unlike the reports list. A finished report is a team artefact; an upload that is still processing or that failed is not, and nobody else can act on it. Succeeded jobs are omitted because the report itself is the result. Failed jobs age out after 24 hours.
+
+ * @summary List the caller's in-flight and recently failed report jobs
+ */
+export const listReportJobs = async ( options?: RequestInit): Promise<ReportJob[]> => {
+
+  return customFetch<ReportJob[]>(getListReportJobsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListReportJobsQueryKey = () => {
+    return [
+    `/api/jobs`
+    ] as const;
+    }
+
+
+export const getListReportJobsQueryOptions = <TData = Awaited<ReturnType<typeof listReportJobs>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReportJobs>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListReportJobsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listReportJobs>>> = ({ signal }) => listReportJobs({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listReportJobs>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type ListReportJobsQueryResult = NonNullable<Awaited<ReturnType<typeof listReportJobs>>>
+export type ListReportJobsQueryError = ErrorType<UnauthorizedResponse | ErrorResponse>
+
+
+/**
+ * @summary List the caller's in-flight and recently failed report jobs
+ */
+
+export function useListReportJobs<TData = Awaited<ReturnType<typeof listReportJobs>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReportJobs>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getListReportJobsQueryOptions(options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getGetReportJobUrl = (jobId: number,) => {
+
+
+
+
+  return `/api/jobs/${jobId}`
+}
+
+/**
+ * Polled by the tab that started the upload. Unlike listReportJobs this answers for succeeded jobs too, because the client watching needs to be told its job finished and which report to open.
+
+ * @summary Get one report job, whatever its status
+ */
+export const getReportJob = async (jobId: number, options?: RequestInit): Promise<ReportJob> => {
+
+  return customFetch<ReportJob>(getGetReportJobUrl(jobId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetReportJobQueryKey = (jobId: number,) => {
+    return [
+    `/api/jobs/${jobId}`
+    ] as const;
+    }
+
+
+export const getGetReportJobQueryOptions = <TData = Awaited<ReturnType<typeof getReportJob>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(jobId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReportJob>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetReportJobQueryKey(jobId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getReportJob>>> = ({ signal }) => getReportJob(jobId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: !!(jobId), ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getReportJob>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetReportJobQueryResult = NonNullable<Awaited<ReturnType<typeof getReportJob>>>
+export type GetReportJobQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+
+/**
+ * @summary Get one report job, whatever its status
+ */
+
+export function useGetReportJob<TData = Awaited<ReturnType<typeof getReportJob>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
+ jobId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReportJob>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetReportJobQueryOptions(jobId,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getDismissReportJobUrl = (jobId: number,) => {
+
+
+
+
+  return `/api/jobs/${jobId}`
+}
+
+/**
+ * Only a failed job, and only the caller's own. Deleting a queued or running job would leave the runner writing to a row that no longer exists and orphan the video file it is reading.
+
+ * @summary Clear a failed job off the caller's home page
+ */
+export const dismissReportJob = async (jobId: number, options?: RequestInit): Promise<void> => {
+
+  return customFetch<void>(getDismissReportJobUrl(jobId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+);}
+
+
+
+
+export const getDismissReportJobMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof dismissReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof dismissReportJob>>, TError,{jobId: number}, TContext> => {
+
+const mutationKey = ['dismissReportJob'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof dismissReportJob>>, {jobId: number}> = (props) => {
+          const {jobId} = props ?? {};
+
+          return  dismissReportJob(jobId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DismissReportJobMutationResult = NonNullable<Awaited<ReturnType<typeof dismissReportJob>>>
+
+    export type DismissReportJobMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Clear a failed job off the caller's home page
+ */
+export const useDismissReportJob = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof dismissReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof dismissReportJob>>,
+        TError,
+        {jobId: number},
+        TContext
+      > => {
+      return useMutation(getDismissReportJobMutationOptions(options));
+    }
+
 export const getListReportsUrl = () => {
 
 
@@ -505,9 +737,11 @@ export const getGenerateReportUrl = () => {
 }
 
 /**
- * @summary Upload a walkthrough video and generate a site readiness report
+ * Returns as soon as the upload is stored, before any analysis has run. The report is built in the background and the response carries a job id to poll. Generation takes two to ten minutes, which is far longer than a jobsite cellular connection can be relied on to stay open.
+
+ * @summary Upload a walkthrough video and queue a site readiness report
  */
-export const generateReport = async (reportGenerateInput: ReportGenerateInput, options?: RequestInit): Promise<Report> => {
+export const generateReport = async (reportGenerateInput: ReportGenerateInput, options?: RequestInit): Promise<ReportJobAccepted> => {
     const formData = new FormData();
 formData.append(`video`, reportGenerateInput.video);
 if(reportGenerateInput.project_id !== undefined) {
@@ -517,7 +751,7 @@ if(reportGenerateInput.new_project_name !== undefined) {
  formData.append(`new_project_name`, reportGenerateInput.new_project_name);
  }
 
-  return customFetch<Report>(getGenerateReportUrl(),
+  return customFetch<ReportJobAccepted>(getGenerateReportUrl(),
   {
     ...options,
     method: 'POST'
@@ -562,7 +796,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type GenerateReportMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
     /**
- * @summary Upload a walkthrough video and generate a site readiness report
+ * @summary Upload a walkthrough video and queue a site readiness report
  */
 export const useGenerateReport = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof generateReport>>, TError,{data: BodyType<ReportGenerateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}

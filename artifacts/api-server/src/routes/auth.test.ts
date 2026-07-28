@@ -118,6 +118,16 @@ describe("auth gate", () => {
     expect(res.body).toEqual({ error: "Authentication required" });
   });
 
+  it("blocks unauthenticated access to the job list", async () => {
+    // The router scopes every query to req.user, so without this gate an
+    // unauthenticated request would reach a handler whose scoping key is
+    // undefined. It answers 401 itself as a second line of defence, but the
+    // mount is what has to hold.
+    const res = await request(app).get("/api/jobs");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
   it("returns 401 for /auth/me without a session", async () => {
     const res = await request(app).get("/api/auth/me");
     expect(res.status).toBe(401);

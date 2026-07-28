@@ -3,7 +3,9 @@ import express from "express";
 import request from "supertest";
 import fs from "fs";
 import os from "os";
+import path from "path";
 import { analyzeVideo } from "../lib/gemini";
+import type { runReportPipeline as RunReportPipeline } from "../lib/report-pipeline";
 
 // What this file protects: the two foreign keys on `reports`, and the fact that
 // they must be joined differently.
@@ -87,6 +89,7 @@ vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
 // works; it just has to be distinguishable from the ids the tests queue up for
 // projects that already existed.
 const CREATED_PROJECT_ID = 42;
+const CREATED_JOB_ID = 91;
 
 vi.mock("@workspace/db", () => {
   // Tagged so a join can be attributed to a table AND to the columns it compares.
@@ -114,6 +117,11 @@ vi.mock("@workspace/db", () => {
   ]);
   const usersTable = fakeTable("users", ["id", "name"]);
   const projectsTable = fakeTable("projects", ["id", "name"]);
+  const reportJobsTable = fakeTable("report_jobs", [
+    "id",
+    "status",
+    "createdBy",
+  ]);
 
   const BUILDER_METHODS = [
     "select",
@@ -176,6 +184,11 @@ vi.mock("@workspace/db", () => {
   // .toISOString() on it.
   const returning = () => {
     const last = insertedValues[insertedValues.length - 1];
+    // A queued job: the only insert carrying a video path. Checked before the
+    // project shape, because a job also carries newProjectName.
+    if (last && "videoPath" in last) {
+      return [{ id: CREATED_JOB_ID, status: "queued" }];
+    }
     if (last && "name" in last && !("summary" in last)) {
       return [{ id: CREATED_PROJECT_ID, name: last.name }];
     }
@@ -187,7 +200,8 @@ vi.mock("@workspace/db", () => {
         id: 7,
         projectId: (reportInsert?.projectId as number | undefined) ?? null,
         walkthroughDate: null,
-        createdBy: (reportInsert?.createdBy as number | null | undefined) ?? null,
+        createdBy:
+          (reportInsert?.createdBy as number | null | undefined) ?? null,
         createdAt: new Date("2026-01-01T00:00:00Z"),
       },
     ];
@@ -212,6 +226,7 @@ vi.mock("@workspace/db", () => {
     findingsTable,
     usersTable,
     projectsTable,
+    reportJobsTable,
   };
 });
 
@@ -219,6 +234,8 @@ vi.mock("@workspace/db", () => {
 // reached without a session, which requireAuth prevents in production.
 let currentUser: { id: number; email: string; name: string } | null = null;
 let app: express.Express;
+let tempDataDir: string;
+let runReportPipeline: typeof RunReportPipeline;
 
 // A request that will succeed, so each test only has to say what it changes.
 const postGenerate = () =>
@@ -230,6 +247,13 @@ const postGenerate = () =>
     });
 
 beforeAll(async () => {
+  // multer now writes to DATA_DIR/uploads/videos, not os.tmpdir(). Point it at a
+  // scratch directory BEFORE importing: storage-paths.ts reads DATA_DIR at module
+  // scope, so importing first would make the suite write into the real one.
+  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ownership-test-"));
+  process.env.DATA_DIR = tempDataDir;
+  runReportPipeline = (await import("../lib/report-pipeline"))
+    .runReportPipeline;
   const router = (await import("./reports")).default;
   app = express();
   app.use((req, _res, next) => {
@@ -254,11 +278,18 @@ beforeEach(() => {
   vi.mocked(analyzeVideo).mockClear();
 });
 
-// multer writes the upload to os.tmpdir() BEFORE the handler runs, with a 32-char
-// hex name and no extension. Anything the handler leaves behind stays there
-// forever: nothing else knows the path, so it is never cleaned up.
+// multer writes the upload to DATA_DIR/uploads/videos BEFORE the handler runs,
+// with a 32-char hex name and no extension. Anything a REJECTED request leaves
+// behind stays there forever: nothing else knows the path, so it is never
+// cleaned up, and these are up to 500MB each.
+//
+// This used to read os.tmpdir(), which is where multer wrote before generation
+// went async. Left pointing there it would have counted zero leftovers before and
+// zero after and passed no matter what the route did.
 const multerLeftovers = () =>
-  fs.readdirSync(os.tmpdir()).filter((f) => /^[0-9a-f]{32}$/.test(f));
+  fs
+    .readdirSync(path.join(tempDataDir, "uploads", "videos"))
+    .filter((f) => /^[0-9a-f]{32}$/.test(f));
 
 describe("POST /generate, rejecting without leaking the upload", () => {
   // The reason this deserves its own block: every rejection below happens BEFORE
@@ -268,9 +299,15 @@ describe("POST /generate, rejecting without leaking the upload", () => {
   // reason. Found independently by three reviewers on this diff.
   const cases: Array<[string, (r: request.Test) => request.Test]> = [
     ["no project at all", (r) => r],
-    ["both project fields", (r) => r.field("project_id", "4").field("new_project_name", "X")],
+    [
+      "both project fields",
+      (r) => r.field("project_id", "4").field("new_project_name", "X"),
+    ],
     ["a non-numeric project_id", (r) => r.field("project_id", "abc")],
-    ["an over-long project name", (r) => r.field("new_project_name", "a".repeat(121))],
+    [
+      "an over-long project name",
+      (r) => r.field("new_project_name", "a".repeat(121)),
+    ],
     [
       "a repeated project field",
       (r) => r.field("new_project_name", "A").field("new_project_name", "B"),
@@ -308,7 +345,9 @@ describe("POST /generate, the project is mandatory", () => {
     const res = await postGenerate();
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/exactly one of project_id or new_project_name/);
+    expect(res.body.error).toMatch(
+      /exactly one of project_id or new_project_name/,
+    );
     expect(analyzeVideo).not.toHaveBeenCalled();
   });
 
@@ -372,19 +411,31 @@ describe("POST /generate, the project is mandatory", () => {
   });
 });
 
-describe("POST /generate, attaching the project", () => {
+// These moved from the route to the pipeline when generation went async
+// (86bb0vkhw). The assertions are unchanged: the route never did this work
+// itself, it was only where the work was reached from. What IS new is the
+// enqueue block further down, which pins that the route no longer does it.
+const runPipeline = (
+  overrides: Partial<Parameters<typeof RunReportPipeline>[0]> = {},
+) =>
+  runReportPipeline({
+    videoPath: path.join(tempDataDir, "walk.mov"),
+    mimeType: "video/quicktime",
+    originalFilename: "walk.mov",
+    projectId: null,
+    newProjectName: null,
+    createdBy: null,
+    ...overrides,
+  });
+
+describe("the report pipeline, attaching the project", () => {
   it("creates the project and the report in the same transaction for a new name", async () => {
-    currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
+    const result = await runPipeline({
+      newProjectName: "Perry's - Cypress Wood",
+      createdBy: 3,
+    });
 
-    const res = await postGenerate().field(
-      "new_project_name",
-      "Perry's - Cypress Wood",
-    );
-
-    expect(res.status).toBe(200);
-
-    // The project row was written, and the report points at it. Asserting on
-    // insertedValues rather than the response is the point: the response could
+    // The rows that were written, not the return value: the return value could
     // echo the submitted name back while the report was written with a null or
     // stale project.
     const projectInsert = insertedValues.find(
@@ -395,8 +446,22 @@ describe("POST /generate, attaching the project", () => {
     const reportInsert = insertedValues.find((v) => "summary" in v);
     expect(reportInsert?.projectId).toBe(CREATED_PROJECT_ID);
 
-    expect(res.body.project_id).toBe(CREATED_PROJECT_ID);
-    expect(res.body.project_name).toBe("Perry's - Cypress Wood");
+    expect(result.projectName).toBe("Perry's - Cypress Wood");
+  });
+
+  it("stamps the job with the report id inside the same transaction", async () => {
+    // The duplicate-report fix. Recording report_id after the transaction leaves
+    // a window where the report is committed but the job still looks unstarted,
+    // and a restart landing in it makes the boot reconcile run the whole
+    // pipeline again: a second report, a second Gemini bill, and for a new
+    // jobsite a second project the PM cannot tell from the first. Raised by
+    // cross-model review.
+    await runPipeline({ newProjectName: "Perry's - Katy", jobId: 91 });
+
+    expect(builderCalls).toContain("tx:update:report_jobs");
+    // Never on the bare pool, which would commit independently of the report and
+    // reopen the exact window this closes.
+    expect(builderCalls).not.toContain("update:report_jobs");
   });
 
   it("writes the project and the report through the transaction handle, not the pool", async () => {
@@ -404,8 +469,8 @@ describe("POST /generate, attaching the project", () => {
     // written together, which is the whole reason the project insert lives inside
     // db.transaction: the mock used to hand the same object back as `tx`, so
     // moving the project insert outside the transaction changed nothing any
-    // assertion could see. The tape now tags the transaction handle separately.
-    await postGenerate().field("new_project_name", "Perry's - Cypress Wood");
+    // assertion could see. The tape tags the transaction handle separately.
+    await runPipeline({ newProjectName: "Perry's - Cypress Wood" });
 
     expect(builderCalls).toContain("transaction");
     expect(builderCalls).toContain("tx:insert:projects");
@@ -417,19 +482,16 @@ describe("POST /generate, attaching the project", () => {
 
   it("attaches to an existing project without creating a second one", async () => {
     queryResults = [
-      [{ id: 4 }], // up-front existence check
       [{ name: "Perry's - Katy" }], // name read inside the transaction
     ];
 
-    const res = await postGenerate().field("project_id", "4");
+    const result = await runPipeline({ projectId: 4 });
 
-    expect(res.status).toBe(200);
-    expect(res.body.project_id).toBe(4);
-    expect(res.body.project_name).toBe("Perry's - Katy");
+    expect(result.projectName).toBe("Perry's - Katy");
 
     // Nothing was inserted into projects. Without this a regression that always
-    // creates a project would still return 200 and still look right in the
-    // response, while quietly filling the picker with duplicates on every upload.
+    // creates a project would still produce a report and still look right, while
+    // quietly filling the picker with duplicates on every upload.
     const projectInsert = insertedValues.find(
       (v) => "name" in v && !("summary" in v),
     );
@@ -438,15 +500,88 @@ describe("POST /generate, attaching the project", () => {
     const reportInsert = insertedValues.find((v) => "summary" in v);
     expect(reportInsert?.projectId).toBe(4);
   });
+});
 
-  it("trims a new project name rather than storing the padding", async () => {
-    const res = await postGenerate().field("new_project_name", "   Bay Area   ");
+describe("the report pipeline, recording the owner", () => {
+  it("writes the given user id into the report row", async () => {
+    await runPipeline({ newProjectName: "Owned Site", createdBy: 3 });
 
-    expect(res.status).toBe(200);
-    const projectInsert = insertedValues.find(
-      (v) => "name" in v && !("summary" in v),
+    const reportInsert = insertedValues.find((v) => "summary" in v);
+    expect(reportInsert?.createdBy).toBe(3);
+  });
+
+  it("records an unowned report rather than failing when there is no owner", async () => {
+    // requireAuth makes this unreachable in production. It is asserted anyway so
+    // the fallback is a deliberate null and not an unhandled crash if the route
+    // is ever mounted outside the gate.
+    await runPipeline({ newProjectName: "Owned Site", createdBy: null });
+
+    const reportInsert = insertedValues.find((v) => "summary" in v);
+    expect(reportInsert?.createdBy).toBeNull();
+  });
+});
+
+// The other half of the split: what the ROUTE does now. Its job is to validate,
+// store the upload and queue it, and then get out of the way.
+describe("POST /generate, queueing instead of generating", () => {
+  it("answers 202 with a job id and does not analyse anything", async () => {
+    currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
+
+    const res = await postGenerate().field(
+      "new_project_name",
+      "Perry's - Katy",
     );
-    expect(projectInsert?.name).toBe("Bay Area");
+
+    expect(res.status).toBe(202);
+    expect(res.body.job_id).toBe(CREATED_JOB_ID);
+    expect(res.body.status).toBe("queued");
+
+    // The assertion that this endpoint is genuinely asynchronous. Holding the
+    // request open through Gemini is the bug this card exists to fix, and it
+    // would still return a plausible response if it came back.
+    expect(analyzeVideo).not.toHaveBeenCalled();
+
+    // No report either: the row must not exist until the job succeeds.
+    expect(insertedValues.find((v) => "summary" in v)).toBeUndefined();
+  });
+
+  it("puts the session user on the job, not on a report", async () => {
+    currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
+
+    await postGenerate().field("new_project_name", "Perry's - Katy");
+
+    const jobInsert = insertedValues.find((v) => "videoPath" in v);
+    expect(jobInsert?.createdBy).toBe(3);
+    expect(builderCalls).toContain("insert:report_jobs");
+  });
+
+  it("trims a new project name before it reaches the job", async () => {
+    await postGenerate().field("new_project_name", "   Bay Area   ");
+
+    const jobInsert = insertedValues.find((v) => "videoPath" in v);
+    expect(jobInsert?.newProjectName).toBe("Bay Area");
+  });
+
+  it("records an existing project id and no name", async () => {
+    queryResults = [[{ id: 4 }]]; // the up-front existence check
+
+    await postGenerate().field("project_id", "4");
+
+    const jobInsert = insertedValues.find((v) => "videoPath" in v);
+    expect(jobInsert?.projectId).toBe(4);
+    // Not both. The pipeline decides which branch to take on exactly this.
+    expect(jobInsert?.newProjectName).toBeNull();
+  });
+
+  it("keeps the uploaded video instead of deleting it", async () => {
+    // The mirror image of the rejection tests above. On the success path the
+    // file now belongs to the job and deleting it here would leave the runner
+    // with nothing to process, which no other assertion in this file would catch.
+    const before = multerLeftovers().length;
+
+    await postGenerate().field("new_project_name", "Kept Site");
+
+    expect(multerLeftovers().length).toBe(before + 1);
   });
 
   it("treats a whitespace-only new project name as no project at all", async () => {
@@ -454,41 +589,6 @@ describe("POST /generate, attaching the project", () => {
 
     expect(res.status).toBe(400);
     expect(analyzeVideo).not.toHaveBeenCalled();
-  });
-});
-
-describe("POST /generate, recording the owner", () => {
-  it("writes the session user's id into the report row", async () => {
-    currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
-
-    const res = await postGenerate().field("new_project_name", "Owned Site");
-
-    expect(res.status).toBe(200);
-
-    // The row that was written, not the response. The response could echo the
-    // session back while the insert dropped the column entirely.
-    const reportInsert = insertedValues.find((v) => "summary" in v);
-    expect(reportInsert?.createdBy).toBe(3);
-
-    expect(res.body.created_by).toBe(3);
-    expect(res.body.created_by_name).toBe("Garrett Harman");
-  });
-
-  it("records an unowned report rather than failing when there is no session", async () => {
-    // requireAuth makes this unreachable in production. It is asserted anyway so
-    // the fallback is a deliberate null and not an unhandled crash if the route
-    // is ever mounted outside the gate.
-    currentUser = null;
-
-    const res = await postGenerate().field("new_project_name", "Owned Site");
-
-    expect(res.status).toBe(200);
-    const reportInsert = insertedValues.find((v) => "summary" in v);
-    expect(reportInsert?.createdBy).toBeNull();
-    // Both halves of the response, not just the name. They come from different
-    // places (the returned row vs the session) and could disagree.
-    expect(res.body.created_by).toBeNull();
-    expect(res.body.created_by_name).toBeNull();
   });
 });
 

@@ -2,12 +2,17 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
-  # 0.2.0, not a patch bump: ReportGenerateInput drops project_name and requires
-  # exactly one of project_id / new_project_name, so an old frontend bundle 400s
-  # on every upload. The API and the static site are separate Render services with
-  # autoDeploy off, which means they have to be deployed together for this
-  # release, not one after the other.
-  version: 0.2.0
+  # 0.3.0, again a breaking change: generateReport now answers 202 with a job id
+  # instead of 200 with a finished Report. An old frontend bundle would read that
+  # response as a report and render an empty one.
+  #
+  # 0.2.0 was the previous break: ReportGenerateInput dropped project_name and
+  # required exactly one of project_id / new_project_name.
+  #
+  # The API and the static site are separate Render services, so both have to go
+  # out together. The deploy workflow now enforces that ordering (API first);
+  # before it existed, the static site shipped on its own.
+  version: 0.3.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -21,6 +26,8 @@ tags:
     description: Site readiness report operations
   - name: projects
     description: Jobsite operations
+  - name: jobs
+    description: Background report generation operations
 # Every operation requires a valid session cookie by default. Public operations
 # (health check, login, logout) opt out with an empty `security: []`.
 security:
@@ -126,6 +133,117 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /jobs:
+    get:
+      operationId: listReportJobs
+      tags: [jobs]
+      summary: List the caller's in-flight and recently failed report jobs
+      description: >
+        Scoped to the calling PM, unlike the reports list. A finished report is a
+        team artefact; an upload that is still processing or that failed is not,
+        and nobody else can act on it. Succeeded jobs are omitted because the
+        report itself is the result. Failed jobs age out after 24 hours.
+      responses:
+        "200":
+          description: The caller's active and recently failed jobs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ReportJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /jobs/{jobId}:
+    get:
+      operationId: getReportJob
+      tags: [jobs]
+      summary: Get one report job, whatever its status
+      description: >
+        Polled by the tab that started the upload. Unlike listReportJobs this
+        answers for succeeded jobs too, because the client watching needs to be
+        told its job finished and which report to open.
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportJob"
+        "400":
+          description: Invalid job ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            No such job, or it belongs to another PM. The two are deliberately
+            indistinguishable, so a 404 cannot be used to confirm a job id is
+            real.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: dismissReportJob
+      tags: [jobs]
+      summary: Clear a failed job off the caller's home page
+      description: >
+        Only a failed job, and only the caller's own. Deleting a queued or
+        running job would leave the runner writing to a row that no longer
+        exists and orphan the video file it is reading.
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Dismissed
+        "400":
+          description: Invalid job ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No such failed job for this caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports:
     get:
       operationId: listReports
@@ -147,7 +265,12 @@ paths:
     post:
       operationId: generateReport
       tags: [reports]
-      summary: Upload a walkthrough video and generate a site readiness report
+      summary: Upload a walkthrough video and queue a site readiness report
+      description: >
+        Returns as soon as the upload is stored, before any analysis has run.
+        The report is built in the background and the response carries a job id
+        to poll. Generation takes two to ten minutes, which is far longer than a
+        jobsite cellular connection can be relied on to stay open.
       requestBody:
         required: true
         content:
@@ -155,12 +278,14 @@ paths:
             schema:
               $ref: "#/components/schemas/ReportGenerateInput"
       responses:
-        "200":
-          description: Report generated successfully
+        "202":
+          description: >
+            Upload accepted and queued. The report does not exist yet; poll
+            getReportJob with the returned job_id.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Report"
+                $ref: "#/components/schemas/ReportJobAccepted"
         "400":
           description: Bad request
           content:
@@ -267,6 +392,70 @@ components:
           type: string
       required:
         - status
+
+    ReportJobAccepted:
+      type: object
+      description: >
+        What generateReport answers with. Deliberately not a Report: the report
+        does not exist yet and there is nothing truthful to put in one.
+      properties:
+        job_id:
+          type: integer
+        status:
+          type: string
+          enum: [queued]
+      required:
+        - job_id
+        - status
+
+    ReportJob:
+      type: object
+      description: One upload on its way to becoming a report.
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        stage:
+          type: string
+          nullable: true
+          enum: [analyzing, extracting, rendering]
+          description: >
+            Progress only, and only while running. Nothing branches on it, so a
+            client must treat an unrecognised value as "still working" rather
+            than as an error.
+        project_name:
+          type: string
+          description: >
+            The existing project, or the name the job will create when it
+            succeeds. Present either way so the PM can tell two uploads apart
+            while both are processing.
+        report_id:
+          type: integer
+          nullable: true
+          description: Set once the job succeeds. Null in every other state.
+        error:
+          type: string
+          nullable: true
+          description: >
+            A sentence to show the PM. Never carries internals; the server keeps
+            the real error in its own logs.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - status
+        - stage
+        - project_name
+        - report_id
+        - error
+        - created_at
+        - updated_at
 
     ErrorResponse:
       type: object
