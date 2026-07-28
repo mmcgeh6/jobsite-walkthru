@@ -86,7 +86,10 @@ if [ "$code" != "201" ] && [ "$code" != "202" ]; then
   exit 1
 fi
 
-deploy_id=$(jq -r '.id // empty' "$BODY_FILE")
+# jq exits non-zero on a body that is not JSON at all, for instance an HTML
+# error page from a proxy. Swallow that here so the check below reports it with
+# the body attached, rather than set -e killing the script on a bare jq error.
+deploy_id=$(jq -r '.id // empty' "$BODY_FILE" 2>/dev/null) || deploy_id=""
 if [ -z "$deploy_id" ]; then
   echo "Render accepted the $LABEL deploy but returned no deploy id:" >&2
   cat "$BODY_FILE" >&2
@@ -105,7 +108,10 @@ while :; do
   code=$(render_api GET "/services/$SERVICE_ID/deploys/$deploy_id") || code="000"
   if [ "$code" = "200" ]; then
     errors=0
-    status=$(jq -r '.status // empty' "$BODY_FILE")
+    # An unparseable 200 is treated as an unknown status, not as a crash: the
+    # deploy is still running and one bad response should not stop us watching.
+    # A body that never becomes parseable is caught by the timeout.
+    status=$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null) || status=""
   else
     errors=$((errors + 1))
     echo "    poll failed (HTTP $code), attempt $errors of $MAX_CONSECUTIVE_ERRORS"

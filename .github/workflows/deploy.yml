@@ -74,9 +74,19 @@ jobs:
       # is the cheapest evidence that the new image actually serves traffic.
       - name: Smoke check
         run: |
+          set -eu
+          echo "API, directly:"
           curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
             https://tme-site-visit-api.onrender.com/api/healthz
           echo
+          echo "Front end:"
           curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null \
             https://tme-site-visit-web.onrender.com/
-          echo "Both services answered."
+          # The browser never talks to the API host directly: the static site
+          # rewrites /api/* to it. That rewrite is part of what a deploy can
+          # break, and it is invisible to the two checks above.
+          echo "API, through the front end's /api rewrite:"
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+            https://tme-site-visit-web.onrender.com/api/healthz
+          echo
+          echo "All three answered."
