@@ -45,6 +45,9 @@ const updates: RecordedUpdate[] = [];
 // What the next claim UPDATE ... RETURNING hands back. Empty models losing the
 // compare-and-swap to another claimer.
 let claimReturns: unknown[] = [];
+// Fired as each SELECT resolves, so a test can make something happen while the
+// runner is mid-query. That is the only way to reproduce a lost wakeup.
+let onSelect: (() => void) | null = null;
 
 vi.mock("@workspace/db", async () => {
   const actual =
@@ -81,8 +84,10 @@ vi.mock("@workspace/db", async () => {
     return c;
   };
   c.returning = () => Promise.resolve(claimReturns);
-  c.then = (resolve: (v: unknown) => void) =>
+  c.then = (resolve: (v: unknown) => void) => {
+    onSelect?.();
     resolve(selectResults[selectIndex++] ?? []);
+  };
   return {
     ...actual,
     db: {
@@ -145,6 +150,7 @@ beforeEach(() => {
   selectIndex = 0;
   updates.length = 0;
   claimReturns = [];
+  onSelect = null;
   runReportPipeline.mockReset();
   runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "Perry's" });
 });
@@ -252,6 +258,33 @@ describe("the runner, finishing a job", () => {
     // extraction 19% slower), so two jobs at once would make both slower and
     // starve the health check.
     expect(peak).toBe(1);
+  });
+});
+
+describe("the runner, waking up", () => {
+  it("does not lose a job enqueued while it was deciding the queue was empty", async () => {
+    // The window is the round trip of the drain loop's final "anything queued?"
+    // check. A job committed during it is too late for that query to see, and
+    // its kick is swallowed because a drain is still nominally running. Without
+    // the wake flag the job then sits queued until an unrelated upload happens
+    // to wake the runner, or the service restarts. Two PMs uploading together
+    // is enough to hit it.
+    const late = job({ id: 12 });
+    selectResults = [[], [late], []];
+    claimReturns = [{ ...late, status: "running", attempts: 1 }];
+
+    let kicked = false;
+    onSelect = () => {
+      if (kicked) return;
+      kicked = true;
+      // The enqueue lands mid-query, exactly as a concurrent upload would.
+      kickJobRunner();
+    };
+
+    kickJobRunner();
+    await settle();
+
+    expect(runReportPipeline).toHaveBeenCalledTimes(1);
   });
 });
 

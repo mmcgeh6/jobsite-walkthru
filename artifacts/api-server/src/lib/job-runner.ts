@@ -29,6 +29,20 @@ import { logger } from "./logger";
 let draining = false;
 
 /**
+ * Set when a kick arrives while a drain is already running.
+ *
+ * Without it there is a lost-wakeup race, and it is not theoretical: the window
+ * is the database round trip of the drain loop's final "is anything queued?"
+ * check. A job inserted during that round trip is committed too late for the
+ * query to see it, and its kick is swallowed because `draining` is still true.
+ * The drain then finds nothing, exits, and that job sits queued until some
+ * unrelated upload happens to wake the runner again, or the service restarts.
+ *
+ * Two PMs uploading at the same time is enough to hit it.
+ */
+let wakeRequested = false;
+
+/**
  * Shown to the PM in the browser, so it must never carry an exception message,
  * a file path, a database string or anything from Gemini. Every sibling route
  * already returns a fixed 500 for the same reason.
@@ -44,7 +58,12 @@ const INTERRUPTED_FAILURE =
  * throws and never blocks, it just makes sure a drain is in flight.
  */
 export function kickJobRunner(): void {
-  if (draining) return;
+  if (draining) {
+    // Do not drop it on the floor: the running drain may already have decided
+    // the queue is empty. See wakeRequested.
+    wakeRequested = true;
+    return;
+  }
   void drain().catch((err) => {
     // drain() already handles per-job failures. Reaching here means the loop
     // itself broke, which would otherwise stall every future job silently.
@@ -57,10 +76,18 @@ async function drain(): Promise<void> {
   draining = true;
   try {
     for (;;) {
+      wakeRequested = false;
       const claim = await claimNextJob();
-      if (claim.kind === "empty") return;
       if (claim.kind === "raced") continue;
-      await runJob(claim.job);
+      if (claim.kind === "claimed") {
+        await runJob(claim.job);
+        continue;
+      }
+      // Nothing queued. Before giving up, honour any kick that arrived while
+      // the query above was in flight; that job was committed too late for the
+      // query to see and its kick was swallowed by the `draining` guard.
+      if (wakeRequested) continue;
+      return;
     }
   } finally {
     draining = false;
