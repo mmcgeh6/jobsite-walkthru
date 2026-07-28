@@ -9,13 +9,34 @@
 -- state therefore had two names depending on where you read it. The client
 -- agreed on exactly three, everywhere: NOT READY / PARTIALLY READY / COMPLETE.
 --
--- DEPLOY WINDOW. Render applies this before the new image goes live, so for a
--- few minutes the old code reads these new values. Checked, and it degrades
--- rather than breaking: the web badge falls through to a neutral badge for an
--- unrecognised value, the PDF badge defaults to grey, and the Zod enums in
--- gemini.ts validate model OUTPUT, never database reads, so no read path throws.
--- The one visible effect is GET /api/reports/stats reporting 0 in a bucket for
--- those minutes, on fields no client reads today.
+-- DEPLOY WINDOW, READS. Render applies this before the new image goes live, so
+-- for a few minutes the old code reads these new values. Checked, and it
+-- degrades rather than breaking: the web badge falls through to a neutral badge
+-- for an unrecognised value, the PDF badge defaults to grey, and the Zod enums
+-- in gemini.ts validate model OUTPUT, never database reads, so no read path
+-- throws. The one visible effect is GET /api/reports/stats reporting 0 in a
+-- bucket for those minutes, on fields no client reads today.
+--
+-- DEPLOY WINDOW, WRITES. This is the part a migration cannot fix, and it is a
+-- known accepted risk rather than an oversight. In those same minutes the old
+-- image is still asking Gemini for the old vocabulary and still writing what it
+-- gets back, so a report finishing inside the window can land NEEDS ATTENTION or
+-- READY rows AFTER these statements have run. Migrations are append-only, so
+-- this file will not run again and those rows stay stale permanently.
+--
+-- It was accepted rather than engineered around because the blast radius is one
+-- report rendering a grey badge and sitting outside every stats bucket, the
+-- window is a few minutes on a tool with a handful of users, and a report takes
+-- minutes of Gemini processing to complete, so it has to both start and finish
+-- inside the window. Deploy when nobody is mid-upload and it cannot happen.
+--
+-- Verify after any deploy that carries this file, and re-run the three
+-- statements below by hand if it returns rows:
+--   SELECT 'finding' AS kind, status FROM findings
+--    WHERE status NOT IN ('NOT READY','PARTIALLY READY','COMPLETE')
+--   UNION ALL
+--   SELECT 'report', overall_status FROM reports
+--    WHERE overall_status NOT IN ('NOT READY','PARTIALLY READY','COMPLETE');
 --
 -- Row counts in production when this was written: reports had 4 NOT READY and
 -- 2 PARTIALLY READY; findings had 42 NOT READY and 12 NEEDS ATTENTION. No row

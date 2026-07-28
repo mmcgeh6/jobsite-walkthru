@@ -28,9 +28,13 @@ import path from "path";
 // Results handed out in order, one per awaited query.
 let queryResults: unknown[][] = [];
 let queryIndex = 0;
-// Tagged so a query can be attributed to the table it targeted. Without it the
-// two `count()` queries are indistinguishable and swapping reports for findings
-// would leave the tests green.
+// Tagged so a query can be attributed to the table it targeted AND, for
+// groupBy, to the column it grouped on. Without the table tag the two `count()`
+// queries are indistinguishable and swapping reports for findings leaves the
+// tests green. The column half was added after cross-model review: groupBy
+// receives a COLUMN, not a table, so recording only __table tagged it as a bare
+// "groupBy", and regrouping the status counts on findings.status would have
+// stayed invisible while reporting 42/12 finding counts as report counts.
 const builderCalls: string[] = [];
 
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
@@ -55,7 +59,8 @@ vi.mock("@workspace/db", () => {
   };
   for (const m of ["select", "from", "where", "groupBy", "orderBy", "limit"]) {
     c[m] = (...args: unknown[]) => {
-      const target = (args[0] as { __table?: string } | undefined)?.__table;
+      const arg = args[0] as { __table?: string; __col?: string } | undefined;
+      const target = arg?.__table ?? arg?.__col;
       builderCalls.push(target ? `${m}:${target}` : m);
       return c;
     };
@@ -179,13 +184,20 @@ describe("GET /api/reports/stats", () => {
   // The mock cannot execute SQL, so it cannot tell which table a COUNT(*) ran
   // against by its result. Swapping the two would return findings as the report
   // total and go entirely unnoticed otherwise.
-  it("groups reports, and counts reports and findings separately", async () => {
+  //
+  // The groupBy assertion names the column, not just the method. Grouping on
+  // findings.status instead of reports.overall_status returns the same SHAPE of
+  // rows, so the counters fill happily with the wrong numbers: against today's
+  // production data that means answering not_ready_count 42 for a database
+  // holding 4 such reports.
+  it("groups reports on overall_status, and counts reports and findings separately", async () => {
     queue([{ status: "NOT READY", cnt: 6 }]);
 
     await request(app).get("/stats");
 
     expect(builderCalls).toContain("from:reports");
     expect(builderCalls).toContain("from:findings");
+    expect(builderCalls).toContain("groupBy:reports.overallStatus");
     expect(
       builderCalls.filter((call) => call.startsWith("groupBy")),
     ).toHaveLength(1);
