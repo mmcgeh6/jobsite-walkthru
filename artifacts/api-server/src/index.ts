@@ -6,6 +6,7 @@ import {
   sweepOrphanedVideos,
   kickJobRunner,
 } from "./lib/job-runner";
+import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 
 const rawPort = process.env["PORT"];
 
@@ -49,6 +50,32 @@ app.listen(port, (err) => {
       "ffmpeg and ffprobe available",
     );
   }
+
+  // Migration 0006 unified the status vocabulary, but it cannot close its own
+  // gap: Render applies migrations before this image goes live, so the previous
+  // image spends a few minutes still writing the retired vocabulary after the
+  // rewrite has already run, and migrations are append-only. Nothing downstream
+  // would ever complain, because both columns are plain text and every reader
+  // degrades gracefully. Checking here means a stale row costs one log line on
+  // the next deploy instead of one confusing page months later.
+  //
+  // Not awaited, and after listen(), for the same reason as the reconcile below.
+  // A slow database must not turn into a failed deploy.
+  void findRetiredStatusValues()
+    .then(({ reports, findings }) => {
+      if (reports.length > 0 || findings.length > 0) {
+        logger.error(
+          { reports, findings },
+          "found stored statuses outside the agreed vocabulary — re-run the UPDATE statements in lib/db/drizzle/0006_unify_status_taxonomy.sql for the values listed here",
+        );
+      }
+    })
+    .catch((err) => {
+      logger.error(
+        { err },
+        "could not check the stored status vocabulary; a stale value would go unreported",
+      );
+    });
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without

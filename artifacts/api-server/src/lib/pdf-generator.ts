@@ -3,12 +3,17 @@ import fs from "fs";
 import path from "path";
 import { logger } from "./logger";
 import type { GeminiReportResult, GeminiFinding } from "./gemini";
+import type { SiteStatus } from "./status-vocabulary";
 
-// The GC reads this page, so red has to jump off it. Keyed by the three agreed
-// statuses and nothing else; drawStatusBadge falls back to grey for anything
-// unrecognised, which is what the old vocabulary renders as during the few
-// minutes between the migration and the new image going live.
-const STATUS_COLORS: Record<string, [number, number, number]> = {
+// The GC reads this page, so red has to jump off it.
+//
+// Record<SiteStatus, ...> and not Record<string, ...>: the lookup below is a
+// string index with a grey fallback, so a mistyped key is neither a type error
+// nor a crash, it is a client-facing PDF that silently renders every COMPLETE
+// finding grey. Binding the key set to the vocabulary makes the compiler own it,
+// the same way status-badge.tsx binds to the generated client. Exported so the
+// test can assert the key set without a PDF rendering harness.
+export const STATUS_COLORS: Record<SiteStatus, [number, number, number]> = {
   "NOT READY": [220, 38, 38],
   "PARTIALLY READY": [217, 119, 6],
   COMPLETE: [22, 163, 74],
@@ -43,10 +48,16 @@ export async function generatePdf(
     const drawStatusBadge = (
       x: number,
       y: number,
-      status: string,
+      status: SiteStatus,
       width = 120,
       height = 20
     ) => {
+      // The `??` looks unreachable to the compiler now that both the parameter
+      // and the map are keyed by SiteStatus, and for anything this image writes
+      // it is: Gemini output passes a Zod enum before it ever gets here. It stays
+      // because the value ultimately comes from a plain `text` column, and a
+      // grey badge is a far better failure than a crash inside PDF generation,
+      // which would lose the whole report rather than one colour.
       const color = STATUS_COLORS[status] ?? [100, 100, 100];
       doc.roundedRect(x, y, width, height, 4).fill(color);
       doc

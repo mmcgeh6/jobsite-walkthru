@@ -3,6 +3,7 @@ import {
   resolveVideoMimeType,
   toDisplayName,
   GeminiReportResultSchema,
+  GeminiFindingSchema,
   RESPONSE_SCHEMA,
 } from "./gemini";
 
@@ -177,10 +178,18 @@ describe("GeminiReportResultSchema", () => {
   });
 
   // The Zod validator above and the schema sent to Gemini describe the same
-  // contract from opposite sides, and nothing but this test makes them agree.
-  // Editing one and forgetting the other is the failure mode: the model would be
-  // asked for a value the validator then rejects, turning every report into a
-  // failed job.
+  // contract from opposite sides. Editing one and forgetting the other is the
+  // failure mode: the model gets asked for a value the validator then rejects,
+  // turning every report into a failed job.
+  //
+  // Both now derive from SITE_STATUSES, so this reads the VALIDATOR rather than
+  // restating the values. An earlier version compared both sides against the
+  // local AGREED_STATUSES constant, which meant widening only the Zod enum (say
+  // to add "BLOCKED") left all of these green, because nothing here ever looked
+  // at the validator. Caught by adversarial review, which reproduced it.
+  //
+  // AGREED_STATUSES survives as the third anchor: without it, re-hardcoding both
+  // sides to the same wrong set would agree with itself and pass.
   it("asks Gemini for exactly the statuses the validator accepts", () => {
     const properties = RESPONSE_SCHEMA.properties as Record<string, { enum?: string[] }>;
     const findingProperties = (
@@ -189,8 +198,14 @@ describe("GeminiReportResultSchema", () => {
       }
     ).items.properties;
 
-    expect(properties.overall_status.enum).toEqual([...AGREED_STATUSES]);
-    expect(findingProperties.status.enum).toEqual([...AGREED_STATUSES]);
+    const reportStatuses = GeminiReportResultSchema.shape.overall_status.options;
+    const findingStatuses = GeminiFindingSchema.shape.status.options;
+
+    expect(properties.overall_status.enum).toEqual([...reportStatuses]);
+    expect(findingProperties.status.enum).toEqual([...findingStatuses]);
+
+    expect([...reportStatuses]).toEqual([...AGREED_STATUSES]);
+    expect([...findingStatuses]).toEqual([...AGREED_STATUSES]);
   });
 
   it("rejects a wrong type where an array is required", () => {

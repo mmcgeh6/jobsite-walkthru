@@ -182,25 +182,36 @@ describe("GET /api/reports/stats", () => {
   });
 
   // The mock cannot execute SQL, so it cannot tell which table a COUNT(*) ran
-  // against by its result. Swapping the two would return findings as the report
-  // total and go entirely unnoticed otherwise.
+  // against by its result, and the positional queue() hands out rows by call
+  // order regardless of what was queried. The only thing that can catch a query
+  // pointed at the wrong table is the tape of builder calls.
   //
-  // The groupBy assertion names the column, not just the method. Grouping on
-  // findings.status instead of reports.overall_status returns the same SHAPE of
-  // rows, so the counters fill happily with the wrong numbers: against today's
-  // production data that means answering not_ready_count 42 for a database
-  // holding 4 such reports.
-  it("groups reports on overall_status, and counts reports and findings separately", async () => {
+  // ORDERED, not toContain, and that distinction is the whole test. An earlier
+  // version asserted `toContain("from:reports")` and `toContain("from:findings")`
+  // and proved nothing: the middle groupBy query targets reports too, so the
+  // "from:reports" token is present whichever table the first COUNT(*) hit.
+  // Swapping the two COUNT(*) queries left every test green while the endpoint
+  // answered total_reports with the findings count. Against today's production
+  // data that is 54 reports and 6 findings, reported confidently. Caught by
+  // adversarial review, which reproduced it by mutation.
+  //
+  // The groupBy entry names the column for the same reason: grouping on
+  // findings.status returns the same SHAPE of rows, so the buckets would fill
+  // with the wrong numbers rather than fail.
+  it("runs its three queries against the right tables, in order, grouping on overall_status", async () => {
     queue([{ status: "NOT READY", cnt: 6 }]);
 
     await request(app).get("/stats");
 
-    expect(builderCalls).toContain("from:reports");
-    expect(builderCalls).toContain("from:findings");
-    expect(builderCalls).toContain("groupBy:reports.overallStatus");
-    expect(
-      builderCalls.filter((call) => call.startsWith("groupBy")),
-    ).toHaveLength(1);
+    expect(builderCalls).toEqual([
+      "select",
+      "from:reports",
+      "select",
+      "from:reports",
+      "groupBy:reports.overallStatus",
+      "select",
+      "from:findings",
+    ]);
   });
 
   // The repo's error contract: routes answer a fixed message and never let an
