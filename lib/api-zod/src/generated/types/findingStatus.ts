@@ -11,6 +11,6 @@ export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];
 
 export const FindingStatus = {
   NOT_READY: 'NOT READY',
-  NEEDS_ATTENTION: 'NEEDS ATTENTION',
-  READY: 'READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
 } as const;

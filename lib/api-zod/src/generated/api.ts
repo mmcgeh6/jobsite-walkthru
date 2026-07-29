@@ -114,7 +114,7 @@ export const ListReportsResponseItem = zod.object({
   "id": zod.number(),
   "project_id": zod.number(),
   "project_name": zod.string().describe('Name of the report\'s project, read through the join'),
-  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "findings_count": zod.number(),
   "created_at": zod.string(),
   "pdf_url": zod.string().nullish(),
@@ -149,14 +149,14 @@ export const GetReportResponse = zod.object({
   "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
   "summary": zod.string(),
-  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'READY']),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "findings": zod.array(zod.object({
   "id": zod.number(),
   "timestamp": zod.string().describe('MM:SS format'),
   "title": zod.string(),
   "location": zod.string(),
   "description": zod.string(),
-  "status": zod.enum(['NOT READY', 'NEEDS ATTENTION', 'READY']),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
 })),
@@ -183,7 +183,7 @@ export const GetReportStatsResponse = zod.object({
   "total_reports": zod.number(),
   "not_ready_count": zod.number(),
   "partially_ready_count": zod.number(),
-  "ready_count": zod.number(),
+  "complete_count": zod.number(),
   "total_findings": zod.number()
 })
 

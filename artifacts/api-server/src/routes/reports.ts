@@ -61,22 +61,27 @@ router.get("/stats", async (req: Request, res: Response) => {
 
     const findingCount = await db.select({ total: count() }).from(findingsTable);
 
+    // Counters start at zero so a status with no rows reports 0 rather than
+    // being absent from the response. Rows carrying a status outside the three
+    // agreed values are counted in none of them, which is deliberate: the totals
+    // above stay authoritative, and a stale value shows up as a gap rather than
+    // being silently folded into a bucket it does not belong to.
     const stats: Record<string, number> = {
       not_ready_count: 0,
       partially_ready_count: 0,
-      ready_count: 0,
+      complete_count: 0,
     };
     for (const row of statusCounts) {
       if (row.status === "NOT READY") stats.not_ready_count = Number(row.cnt);
       else if (row.status === "PARTIALLY READY") stats.partially_ready_count = Number(row.cnt);
-      else if (row.status === "READY") stats.ready_count = Number(row.cnt);
+      else if (row.status === "COMPLETE") stats.complete_count = Number(row.cnt);
     }
 
     res.json({
       total_reports: Number(totals.total),
       not_ready_count: stats.not_ready_count,
       partially_ready_count: stats.partially_ready_count,
-      ready_count: stats.ready_count,
+      complete_count: stats.complete_count,
       total_findings: Number(findingCount[0].total),
     });
   } catch (err) {

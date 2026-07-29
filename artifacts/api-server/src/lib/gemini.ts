@@ -2,6 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
 import { z } from "zod/v4";
 import { logger } from "./logger";
+import { SITE_STATUSES } from "./status-vocabulary";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 if (!GEMINI_API_KEY) {
@@ -46,7 +47,16 @@ export const RESPONSE_SCHEMA = {
     // nobody reads and a trap for whoever edits this schema next.
     walkthrough_date: { type: "string", nullable: true },
     summary: { type: "string" },
-    overall_status: { type: "string", enum: ["NOT READY", "PARTIALLY READY", "READY"] },
+    // One vocabulary for the report and for every finding. These used to
+    // differ: a finding could be NEEDS ATTENTION while the report it belonged
+    // to was PARTIALLY READY, which is the same amber state under two names.
+    // The client agreed on exactly these three and declined any further flags,
+    // so the model is now asked for the same set in both places.
+    //
+    // Spread from SITE_STATUSES rather than written out, here and in the
+    // validator below, so the schema sent to the model and the schema that
+    // checks its answer cannot drift apart by editing one of them.
+    overall_status: { type: "string", enum: [...SITE_STATUSES] },
     findings: {
       type: "array",
       items: {
@@ -57,7 +67,7 @@ export const RESPONSE_SCHEMA = {
           title: { type: "string" },
           location: { type: "string" },
           description: { type: "string" },
-          status: { type: "string", enum: ["NOT READY", "NEEDS ATTENTION", "READY"] },
+          status: { type: "string", enum: [...SITE_STATUSES] },
           trade: { type: "string", nullable: true },
         },
         required: ["id", "timestamp", "title", "location", "description", "status"],
@@ -84,20 +94,22 @@ export const RESPONSE_SCHEMA = {
 // There is no project_name here either. A model that has not been asked for the
 // field can still volunteer it, and Zod strips unknown keys by default, so an
 // extra key is dropped rather than flowing into the report.
-const GeminiFindingSchema = z.object({
+// Exported so pdf-generator's colour map can be asserted against the exact set a
+// finding can carry, rather than against a second hand-written list.
+export const GeminiFindingSchema = z.object({
   id: z.number().int(),
   timestamp: z.string(),
   title: z.string(),
   location: z.string(),
   description: z.string(),
-  status: z.enum(["NOT READY", "NEEDS ATTENTION", "READY"]),
+  status: z.enum(SITE_STATUSES),
   trade: z.string().nullable().default(null),
 });
 
 export const GeminiReportResultSchema = z.object({
   walkthrough_date: z.string().nullable().default(null),
   summary: z.string(),
-  overall_status: z.enum(["NOT READY", "PARTIALLY READY", "READY"]),
+  overall_status: z.enum(SITE_STATUSES),
   findings: z.array(GeminiFindingSchema),
   action_items_for_gc: z.array(z.string()),
 });

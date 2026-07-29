@@ -1,0 +1,80 @@
+-- Data-only migration. No column, table, index or constraint changes: both
+-- reports.overall_status and findings.status are plain `text`, never a Postgres
+-- enum, so unifying the vocabulary is a rewrite of stored values rather than a
+-- type change. Hand-written with `drizzle-kit generate --custom` for exactly
+-- that reason: the schema is unchanged, so an ordinary generate produces nothing.
+--
+-- Findings used to grade NOT READY / NEEDS ATTENTION / READY while the report
+-- they belong to graded NOT READY / PARTIALLY READY / READY. The same amber
+-- state therefore had two names depending on where you read it. The client
+-- agreed on exactly three, everywhere: NOT READY / PARTIALLY READY / COMPLETE.
+--
+-- DEPLOY WINDOW, READS. Render applies this before the new image goes live, so
+-- for a few minutes the old code reads these new values. Checked, and it
+-- degrades rather than breaking: the web badge falls through to a neutral badge
+-- for an unrecognised value, the PDF badge defaults to grey, and the Zod enums
+-- in gemini.ts validate model OUTPUT, never database reads, so no read path
+-- throws. The one visible effect is GET /api/reports/stats reporting 0 in a
+-- bucket for those minutes, on fields no client reads today.
+--
+-- DEPLOY WINDOW, WRITES. This is the part a migration cannot fix, and it is a
+-- known accepted risk rather than an oversight. In those same minutes the old
+-- image is still asking Gemini for the old vocabulary and still writing what it
+-- gets back, so a report finishing inside the window can land NEEDS ATTENTION or
+-- READY rows AFTER these statements have run. Migrations are append-only, so
+-- this file will not run again and those rows stay stale permanently.
+--
+-- It was accepted rather than engineered around because the blast radius is one
+-- report rendering a grey badge and sitting outside every stats bucket, the
+-- window is a few minutes on a tool with a handful of users, and a report takes
+-- minutes of Gemini processing to complete, so it has to both start and finish
+-- inside the window. Deploy when nobody is mid-upload and it cannot happen.
+--
+-- ALREADY-RENDERED PDFs DO NOT CHANGE. generatePdf draws the status as literal
+-- text into the document and is called exactly once, from report-pipeline.ts at
+-- creation time; the download route streams that frozen file from disk. There is
+-- no regeneration path anywhere in the codebase. So every PDF written before this
+-- migration keeps the old wording while the web UI shows the new one.
+--
+-- Checked what that actually costs before accepting it: all 6 reports in
+-- production are internal test artifacts (five "ALPHA - Field test" runs and one
+-- "QA ownership - post-deploy verification"), none delivered to a general
+-- contractor, and each holds 1 to 3 findings this migration moves. The exposure
+-- today is zero. The structural gap is real and outlives this migration, so it is
+-- carded separately rather than solved here: it also raises a product question,
+-- namely whether a delivered PDF is a frozen record or a live view of the report.
+--
+-- Verify after any deploy that carries this file, and re-run the three
+-- statements below by hand if it returns rows:
+--   SELECT 'finding' AS kind, status FROM findings
+--    WHERE status NOT IN ('NOT READY','PARTIALLY READY','COMPLETE')
+--   UNION ALL
+--   SELECT 'report', overall_status FROM reports
+--    WHERE overall_status NOT IN ('NOT READY','PARTIALLY READY','COMPLETE');
+--
+-- Row counts in production when this was written: reports had 4 NOT READY and
+-- 2 PARTIALLY READY; findings had 42 NOT READY and 12 NEEDS ATTENTION. No row
+-- has ever carried READY, so the second and third statements are expected to
+-- match nothing today. They are here because they must run on any environment
+-- that does have such rows, and because a migration that is only correct against
+-- one snapshot of the data is not correct.
+--
+-- Rollback (Render's rollback button does NOT revert schema or data):
+--   UPDATE "findings" SET "status" = 'NEEDS ATTENTION' WHERE "status" = 'PARTIALLY READY';
+--   UPDATE "findings" SET "status" = 'READY'           WHERE "status" = 'COMPLETE';
+--   UPDATE "reports"  SET "overall_status" = 'READY'   WHERE "overall_status" = 'COMPLETE';
+-- STOP before pasting that first line. The finding rollback is lossy in one
+-- direction: it cannot tell a row that was always PARTIALLY READY from one
+-- migrated out of NEEDS ATTENTION, because findings had no PARTIALLY READY rows
+-- before this ran. That is only true until the first new report is generated,
+-- after which running it blind relabels genuine new findings with a retired
+-- status and nothing in the SQL stops you. Safe only if
+--   SELECT count(*) FROM findings WHERE status = 'PARTIALLY READY';
+-- still returns 12, the exact number this migration moved. If it returns more,
+-- the extra rows are real and the rollback must be scoped by id instead.
+
+UPDATE "findings" SET "status" = 'PARTIALLY READY' WHERE "status" = 'NEEDS ATTENTION';
+--> statement-breakpoint
+UPDATE "findings" SET "status" = 'COMPLETE' WHERE "status" = 'READY';
+--> statement-breakpoint
+UPDATE "reports" SET "overall_status" = 'COMPLETE' WHERE "overall_status" = 'READY';
