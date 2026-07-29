@@ -12,13 +12,16 @@
  * next deploy. Neither produces an error, a ledger row, or a warning. The
  * column just never exists and the app fails at runtime instead of at deploy.
  *
- * Three checks, in the order they catch things:
+ * Five checks:
  *
- *   1. ORDER      the journal is strictly increasing by `when`
- *   2. REGRESSION no newly added entry sits at or below the newest `when`
- *                 already on the base branch
- *   3. IMMUTABLE  no `.sql` file that exists on the base branch is modified,
- *                 deleted, or renamed
+ *   1. ORDER        the journal is strictly increasing by `when`
+ *   2. REGRESSION   no newly added entry sits at or below the newest `when`
+ *                   already on the base branch
+ *   3. MUTATED      no entry already on the base branch has had its `when`
+ *                   changed
+ *   4. MISSING-FILE every journal entry has the `.sql` file it names
+ *   5. IMMUTABLE    no `.sql` file that exists on the base branch is modified,
+ *                   deleted, or renamed
  *
  * Check 2 is the one that matters most and is the least obvious. Check 1 alone
  * does not catch the scenario this guard exists for. Two branches each generate
@@ -28,7 +31,7 @@
  * lower one for ever. Comparing against the base branch is what sees it.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +57,7 @@ export interface GitAccess {
 }
 
 export interface Violation {
-  check: "order" | "regression" | "immutable";
+  check: "order" | "regression" | "immutable" | "mutated" | "missing-file";
   message: string;
 }
 
@@ -133,11 +136,98 @@ export function checkImmutable(changedSqlPaths: string[]): Violation[] {
   }));
 }
 
+/**
+ * An entry already on the base branch has been applied in production. Changing
+ * its `when` after the fact re-dates history: raise it above the newest applied
+ * timestamp and drizzle offers the same `.sql` up for execution a second time.
+ *
+ * Neither of the other journal checks sees this. `checkRegression` skips the
+ * entry because its tag is already on base, and `checkImmutable` deliberately
+ * ignores the journal, which is supposed to change on every migration.
+ */
+export function checkMutated(
+  baseEntries: JournalEntry[],
+  headEntries: JournalEntry[],
+): Violation[] {
+  const baseByTag = new Map(baseEntries.map((e) => [e.tag, e]));
+
+  return headEntries
+    .filter((e) => {
+      const base = baseByTag.get(e.tag);
+      return base !== undefined && base.when !== e.when;
+    })
+    .map((e) => ({
+      check: "mutated" as const,
+      message:
+        `${e.tag} already exists on the base branch, but its timestamp was changed from ` +
+        `${baseByTag.get(e.tag)!.when} to ${e.when}.\n` +
+        `  A journal timestamp is the record of when a migration was applied, not a value to edit.\n` +
+        `  Raising it above the newest applied timestamp makes drizzle offer the same .sql for\n` +
+        `  execution a second time, which fails the deploy on anything not idempotent.\n` +
+        `  Fix: restore the original 'when' for ${e.tag}. To change what it does, add a NEW migration.`,
+    }));
+}
+
+/**
+ * Every journal entry names a `.sql` file by tag. If the file is not there,
+ * `drizzle-kit migrate` dies at Render's preDeploy step, which is the one place
+ * a failure costs a deploy window rather than a CI re-run.
+ */
+export function checkFilesPresent(
+  headEntries: JournalEntry[],
+  sqlTags: Set<string>,
+): Violation[] {
+  return headEntries
+    .filter((e) => !sqlTags.has(e.tag))
+    .map((e) => ({
+      check: "missing-file" as const,
+      message:
+        `the journal lists ${e.tag} but lib/db/drizzle/${e.tag}.sql does not exist.\n` +
+        `  'drizzle-kit migrate' resolves migrations by tag, so this fails at Render's preDeploy\n` +
+        `  step rather than here, costing a deploy window.\n` +
+        `  Fix: restore the file, or remove the journal entry if the migration was never meant to land.`,
+    }));
+}
+
+/** `0006_unify_status_taxonomy.sql` -> `0006_unify_status_taxonomy`. */
+export function sqlTagsFromFilenames(filenames: string[]): Set<string> {
+  return new Set(
+    filenames
+      .filter((n) => n.endsWith(".sql"))
+      .map((n) => n.slice(0, -".sql".length)),
+  );
+}
+
+/**
+ * Validates as it parses. A `when` that is not a finite number makes every
+ * comparison in this file evaluate to false, so an entry with a missing or
+ * malformed timestamp would sail through all of the checks rather than trip
+ * them. Duplicate tags do the same to the tag-keyed lookups.
+ */
 export function parseJournal(text: string): JournalEntry[] {
   const parsed = JSON.parse(text) as Journal;
   if (!Array.isArray(parsed.entries)) {
     throw new Error("journal has no 'entries' array");
   }
+
+  const seen = new Set<string>();
+  for (const e of parsed.entries) {
+    if (typeof e?.tag !== "string" || e.tag.length === 0) {
+      throw new Error(
+        `journal entry has no usable 'tag': ${JSON.stringify(e)}`,
+      );
+    }
+    if (typeof e.when !== "number" || !Number.isFinite(e.when)) {
+      throw new Error(
+        `journal entry '${e.tag}' has a 'when' that is not a finite number: ${JSON.stringify(e.when)}`,
+      );
+    }
+    if (seen.has(e.tag)) {
+      throw new Error(`journal lists '${e.tag}' more than once`);
+    }
+    seen.add(e.tag);
+  }
+
   return parsed.entries;
 }
 
@@ -156,26 +246,33 @@ export const JOURNAL_PATH = "lib/db/drizzle/meta/_journal.json";
  * runs git at the repository root, which fixes it on its own; the magic prefix
  * stays so that a future caller with a different cwd cannot reintroduce it.
  */
+export const MIGRATIONS_DIR = "lib/db/drizzle";
 export const MIGRATIONS_GLOB = ":(top)lib/db/drizzle/*.sql";
 
 /**
- * Runs all three checks. Returns every violation rather than the first, so one
- * CI run tells you everything that is wrong.
+ * Runs every check. Returns all violations rather than the first, so one CI run
+ * tells you everything that is wrong instead of one thing per push.
  */
 export function checkMigrations(
   headJournalText: string,
   baseRef: string | null,
   git: GitAccess,
+  sqlTags: Set<string>,
 ): Violation[] {
   const headEntries = parseJournal(headJournalText);
-  const violations = checkOrder(headEntries);
+  const violations = [
+    ...checkOrder(headEntries),
+    ...checkFilesPresent(headEntries, sqlTags),
+  ];
 
   if (baseRef === null) return violations;
 
   const baseJournalText = git.showFile(baseRef, JOURNAL_PATH);
   if (baseJournalText !== null) {
+    const baseEntries = parseJournal(baseJournalText);
     violations.push(
-      ...checkRegression(parseJournal(baseJournalText), headEntries),
+      ...checkRegression(baseEntries, headEntries),
+      ...checkMutated(baseEntries, headEntries),
     );
   }
 
@@ -240,7 +337,13 @@ function main(): void {
     path.dirname(fileURLToPath(import.meta.url)),
     "../..",
   );
-  const baseRefInput = process.env.MIGRATION_BASE_REF ?? "origin/main";
+  // GitHub sends an all-zero SHA for the first push to a branch, and an unset
+  // or empty variable is the local case. Both mean "no prior state", so fall
+  // back rather than fail: an all-zero ref has no merge base and would exit 1,
+  // which is a false red on a required check.
+  const configured = process.env.MIGRATION_BASE_REF?.trim();
+  const baseRefInput =
+    configured && !/^0{40}$/.test(configured) ? configured : "origin/main";
 
   // Every git call runs at the repository root. pnpm runs a package script with
   // the cwd set to that package's directory, so leaving this to inherit
@@ -263,12 +366,15 @@ function main(): void {
   }
 
   const journalText = readFileSync(path.join(repoRoot, JOURNAL_PATH), "utf8");
-  const violations = checkMigrations(journalText, baseRef, git);
+  const sqlTags = sqlTagsFromFilenames(
+    readdirSync(path.join(repoRoot, MIGRATIONS_DIR)),
+  );
+  const violations = checkMigrations(journalText, baseRef, git, sqlTags);
 
   if (violations.length === 0) {
     console.log(
-      `check-migrations: journal order, timestamp regression, and applied-file immutability all OK ` +
-        `(base ${baseRefInput}).`,
+      `check-migrations: order, regression, mutation, missing files and applied-file immutability ` +
+        `all OK (base ${baseRefInput}).`,
     );
     return;
   }
@@ -285,6 +391,12 @@ function main(): void {
 }
 
 // Only run when invoked directly, so the test file can import the checks.
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
+// Compares resolved filesystem paths rather than string-building a file:// URL:
+// argv[1] can be relative or contain characters that need URL escaping, and a
+// mismatch there would silently skip main() and exit 0 having checked nothing.
+if (
+  process.argv[1] &&
+  fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
+) {
   main();
 }

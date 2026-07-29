@@ -102,12 +102,23 @@ wholesale on every spec change.
   - Editing an already-applied `.sql` does nothing on the next deploy. The edit
     reaches only databases that have never run it.
 
+  A third way, loud rather than silent: raising an already-applied entry's `when`
+  makes drizzle offer that `.sql` for execution a second time, which fails the
+  deploy on anything not idempotent. A journal timestamp is a record, not a
+  value to edit.
+
   **A rebase that reorders migrations needs the `when` values regenerated** —
   delete the migration and re-run `db generate` after rebasing. Renumbering the
   files or hand-merging the journal into ascending order looks correct and is
   not: if the other branch's higher timestamp already merged, yours is now below
   the high-water mark and will never run. `pnpm --filter @workspace/scripts run
 check:migrations` catches all of this and runs in CI.
+
+  **The CI gate only compares against the base branch as it was when the check
+  ran.** Two PRs that each add a migration can both pass and still land out of
+  order, because `main`'s required checks do not force a branch to be up to date
+  before merging. Rebase onto `main` before merging anything that adds a
+  migration, or run `check:migrations` again after the rebase.
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).

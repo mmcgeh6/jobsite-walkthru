@@ -60,7 +60,20 @@ jobs:
       # Drizzle applies migrations by timestamp and never compares the hash, so
       # an out-of-order journal entry or an edited applied .sql file deploys
       # green and does nothing. See the header of the script for the details.
+      #
+      # The base ref differs by event, and getting it wrong is a silent pass
+      # rather than an error:
+      #   pull_request  the branch being merged into. Not hardcoded to main, so
+      #                 a PR targeting something else is compared against that.
+      #   push          the commit main was on BEFORE this push. Using
+      #                 origin/main here would compare the pushed commit to
+      #                 itself, find no new entries and no diff, and pass on
+      #                 anything. Direct pushes to main are possible on this
+      #                 repo (enforce_admins is off), so that path has to work.
+      # github.event.before is all-zeros for a branch's first push, which has no
+      # prior state to compare against; the script falls back to origin/main and
+      # the order check still runs.
       - name: Migrations are ordered and applied files are immutable
         env:
-          MIGRATION_BASE_REF: origin/${{ github.base_ref || 'main' }}
+          MIGRATION_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: pnpm --filter @workspace/scripts run check:migrations

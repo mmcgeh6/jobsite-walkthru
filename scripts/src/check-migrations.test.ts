@@ -8,10 +8,14 @@ import {
   checkOrder,
   checkRegression,
   checkImmutable,
+  checkMutated,
+  checkFilesPresent,
   checkMigrations,
   parseJournal,
+  sqlTagsFromFilenames,
   createGit,
   JOURNAL_PATH,
+  MIGRATIONS_DIR,
   MIGRATIONS_GLOB,
   type GitAccess,
   type JournalEntry,
@@ -187,14 +191,150 @@ describe("checkRegression", () => {
     expect(checkRegression([], [entry(0, 1, "0000_a")])).toEqual([]);
   });
 
-  // The high-water mark is the MAXIMUM, not the last element. If base itself is
-  // out of order (already merged that way), taking the last entry would let a
-  // regression through.
-  it("uses the highest base timestamp, not the last one in the array", () => {
-    const base = [entry(0, 5000, "0000_high"), entry(1, 2000, "0001_low")];
-    const head = [...base, entry(2, 3000, "0002_new")];
+  // The high-water mark is the MAXIMUM, not the last element and not the first.
+  // If base itself is out of order (already merged that way), reading either end
+  // of the array lets a regression through. 5000 sits in the MIDDLE here, so
+  // baseEntries[0].when (1000) and baseEntries.at(-1).when (2000) both let the
+  // new 3000 entry pass, and only Math.max flags it.
+  it("uses the highest base timestamp, not the first or last in the array", () => {
+    const base = [
+      entry(0, 1000, "0000_low"),
+      entry(1, 5000, "0001_high"),
+      entry(2, 2000, "0002_mid"),
+    ];
+    const head = [...base, entry(3, 3000, "0003_new")];
 
     expect(checkRegression(base, head)).toHaveLength(1);
+  });
+});
+
+describe("checkMutated", () => {
+  // The hole the other journal checks leave open. checkRegression skips this
+  // entry because its tag is already on base, and checkImmutable ignores the
+  // journal on purpose, so without this check a PR can re-date an applied
+  // migration and everything stays green.
+  it("fails when an entry already on base has had its timestamp changed", () => {
+    const base = [entry(0, 1000, "0000_a"), entry(1, 2000, "0001_b")];
+    const head = [entry(0, 1000, "0000_a"), entry(1, 9000, "0001_b")];
+
+    // Neither of the other two sees it.
+    expect(checkOrder(head)).toEqual([]);
+    expect(checkRegression(base, head)).toEqual([]);
+
+    const violations = checkMutated(base, head);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.check).toBe("mutated");
+    expect(violations[0]!.message).toContain("0001_b");
+    // Names both the original and the new value, so the fix is copy-pasteable.
+    expect(violations[0]!.message).toContain("2000");
+    expect(violations[0]!.message).toContain("9000");
+  });
+
+  it("passes when every shared entry keeps its timestamp", () => {
+    const base = [entry(0, 1000, "0000_a")];
+    const head = [entry(0, 1000, "0000_a"), entry(1, 2000, "0001_new")];
+
+    expect(checkMutated(base, head)).toEqual([]);
+  });
+
+  it("reports each mutated entry, not just the first", () => {
+    const base = [entry(0, 1000, "0000_a"), entry(1, 2000, "0001_b")];
+    const head = [entry(0, 1100, "0000_a"), entry(1, 2200, "0001_b")];
+
+    const violations = checkMutated(base, head);
+    expect(violations).toHaveLength(2);
+    expect(violations[1]!.message).toContain("0001_b");
+  });
+});
+
+describe("checkFilesPresent", () => {
+  it("fails when the journal names a tag with no .sql file", () => {
+    const violations = checkFilesPresent(
+      [entry(0, 1000, "0000_a"), entry(1, 2000, "0001_gone")],
+      new Set(["0000_a"]),
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.check).toBe("missing-file");
+    expect(violations[0]!.message).toContain("0001_gone.sql");
+  });
+
+  it("passes when every entry has its file", () => {
+    expect(
+      checkFilesPresent([entry(0, 1000, "0000_a")], new Set(["0000_a"])),
+    ).toEqual([]);
+  });
+
+  // An extra .sql with no journal entry is not an error: drizzle resolves by
+  // tag from the journal and simply never looks at the orphan.
+  it("ignores a .sql file the journal does not name", () => {
+    expect(
+      checkFilesPresent(
+        [entry(0, 1000, "0000_a")],
+        new Set(["0000_a", "0001_orphan"]),
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("sqlTagsFromFilenames", () => {
+  it("strips the .sql suffix and drops everything else", () => {
+    expect(
+      sqlTagsFromFilenames([
+        "0000_a.sql",
+        "0001_b.sql",
+        "meta",
+        "README.md",
+        "0002_c.sql.bak",
+      ]),
+    ).toEqual(new Set(["0000_a", "0001_b"]));
+  });
+
+  it("derives tags that match the real migration directory", () => {
+    const tags = sqlTagsFromFilenames(
+      fs.readdirSync(path.join(repoRoot, MIGRATIONS_DIR)),
+    );
+    const journal = parseJournal(
+      fs.readFileSync(path.join(repoRoot, JOURNAL_PATH), "utf8"),
+    );
+
+    // The real repo must satisfy the check it is about to enforce on everyone.
+    expect(checkFilesPresent(journal, tags)).toEqual([]);
+  });
+});
+
+describe("parseJournal validation", () => {
+  // A non-finite `when` makes every comparison in this file evaluate to false,
+  // so an entry like this would pass ALL the checks instead of tripping them.
+  // Failing to parse is the only safe answer.
+  it("throws when an entry's when is not a finite number", () => {
+    const bad = JSON.stringify({
+      entries: [{ idx: 0, tag: "0000_a", when: "1000" }],
+    });
+    expect(() => parseJournal(bad)).toThrow(/finite number/);
+  });
+
+  it("throws when an entry has no tag", () => {
+    const bad = JSON.stringify({ entries: [{ idx: 0, when: 1000 }] });
+    expect(() => parseJournal(bad)).toThrow(/tag/);
+  });
+
+  // Duplicate tags break the tag-keyed lookups in checkRegression and
+  // checkMutated, so one of the two entries would be invisible to both.
+  it("throws when a tag appears twice", () => {
+    const bad = JSON.stringify({
+      entries: [
+        { idx: 0, tag: "0000_a", when: 1000 },
+        { idx: 1, tag: "0000_a", when: 2000 },
+      ],
+    });
+    expect(() => parseJournal(bad)).toThrow(/more than once/);
+  });
+
+  it("accepts the journal committed to this repo", () => {
+    expect(() =>
+      parseJournal(fs.readFileSync(path.join(repoRoot, JOURNAL_PATH), "utf8")),
+    ).not.toThrow();
   });
 });
 
@@ -207,7 +347,12 @@ describe("checkImmutable", () => {
 
     expect(violations).toHaveLength(2);
     expect(violations.map((v) => v.check)).toEqual(["immutable", "immutable"]);
+    // Each violation must name ITS OWN file. Asserting only violations[0]
+    // leaves a version that puts changedSqlPaths[0] in every message passing,
+    // and the second file would never be named in the CI output.
     expect(violations[0]!.message).toContain("0002_lazy_tigra.sql");
+    expect(violations[1]!.message).toContain("0003_petite_jetstream.sql");
+    expect(violations[1]!.message).not.toContain("0002_lazy_tigra.sql");
     expect(violations[0]!.message).toContain("NEW migration");
   });
 
@@ -217,9 +362,24 @@ describe("checkImmutable", () => {
 });
 
 describe("checkMigrations", () => {
+  // Tags for the fixtures below, so checkFilesPresent never fires by accident
+  // and mask what a test is actually about.
+  const allTags = new Set([
+    "0000_a",
+    "0001_b",
+    "0002_c",
+    "0001_theirs",
+    "0003_new",
+  ]);
+
   it("asks git for the journal and the sql files at the base ref, filtering M, D and R", () => {
     const git = fakeGit({});
-    checkMigrations(journalOf([entry(0, 1000, "0000_a")]), "BASE", git);
+    checkMigrations(
+      journalOf([entry(0, 1000, "0000_a")]),
+      "BASE",
+      git,
+      allTags,
+    );
 
     // Asserted as an exact ordered tape rather than with toContain: the
     // pathspec and the filter set are the whole behaviour here. A guard that
@@ -231,46 +391,63 @@ describe("checkMigrations", () => {
     ]);
   });
 
-  it("runs only the order check when there is no base ref", () => {
+  it("runs only the base-independent checks when there is no base ref", () => {
     const git = fakeGit({ changed: ["lib/db/drizzle/0000_a.sql"] });
     const violations = checkMigrations(
       journalOf([entry(0, 3000, "0000_a"), entry(1, 1000, "0001_b")]),
       null,
       git,
+      allTags,
     );
 
     expect(violations.map((v) => v.check)).toEqual(["order"]);
     expect(git.calls).toEqual([]);
   });
 
-  it("collects violations from all three checks in one run", () => {
-    const base = journalOf([entry(0, 5000, "0000_a")]);
-    const head = journalOf([
+  // Every check must be reachable through checkMigrations, which is the only
+  // entry point main() uses. An earlier version of this test expected two
+  // violations under a name promising all of them, so deleting an entire check
+  // from the wiring would have left it green.
+  it("collects a violation from every check in one run", () => {
+    const base = journalOf([
       entry(0, 5000, "0000_a"),
-      entry(1, 9000, "0001_b"),
-      entry(2, 8000, "0002_c"),
+      entry(1, 6000, "0001_b"),
+    ]);
+    const head = journalOf([
+      entry(0, 5000, "0000_a"), // unchanged
+      entry(1, 7000, "0001_b"), // mutated: was 6000 on base
+      entry(2, 4000, "0002_c"), // regression: new, below the 6000 high-water
+      entry(3, 3000, "0003_new"), // order: below its predecessor 0002_c
     ]);
     const git = fakeGit({
       files: { [JOURNAL_PATH]: base },
-      changed: ["lib/db/drizzle/0000_a.sql"],
+      changed: ["lib/db/drizzle/0000_a.sql"], // immutable
     });
 
-    const violations = checkMigrations(head, "BASE", git);
+    // 0003_new has no .sql file in this set, so missing-file fires too.
+    const violations = checkMigrations(
+      head,
+      "BASE",
+      git,
+      new Set(["0000_a", "0001_b", "0002_c"]),
+    );
 
-    // order: 0002_c(8000) after 0001_b(9000). immutable: 0000_a.sql edited.
-    // regression: none, both new entries clear the 5000 high-water mark.
-    expect(violations.map((v) => v.check).sort()).toEqual([
+    expect([...new Set(violations.map((v) => v.check))].sort()).toEqual([
       "immutable",
+      "missing-file",
+      "mutated",
       "order",
+      "regression",
     ]);
   });
 
-  it("skips the regression check when the base branch has no journal yet", () => {
+  it("skips the base-dependent journal checks when the base branch has no journal yet", () => {
     const git = fakeGit({ files: {} });
     const violations = checkMigrations(
       journalOf([entry(0, 1000, "0000_a")]),
       "BASE",
       git,
+      allTags,
     );
 
     expect(violations).toEqual([]);
@@ -278,7 +455,7 @@ describe("checkMigrations", () => {
 
   it("throws rather than passing when the journal is not the expected shape", () => {
     const git = fakeGit({});
-    expect(() => checkMigrations("{}", null, git)).toThrow(/entries/);
+    expect(() => checkMigrations("{}", null, git, allTags)).toThrow(/entries/);
   });
 });
 
