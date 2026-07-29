@@ -331,7 +331,14 @@ export function ProjectPicker({
                   setCreating(true);
                   onChange(null);
                 }}
-                className="w-full justify-start gap-2 px-2 font-mono text-sm rounded-none font-bold touch-manipulation"
+                // min-h-11 = 44px. The Button default is min-h-9 (36px) and even
+                // size="lg" only reaches 40px here, all below the 44px minimum
+                // touch target. This is the one control on this card that is new
+                // code, and it is the escape hatch on a one-handed jobsite tool,
+                // so it gets the full target. The trigger (40px) and the cmdk
+                // rows are also under 44 but come from shared ui/ primitives;
+                // that belongs to card 86bb52q98, not here.
+                className="w-full justify-start gap-2 px-2 min-h-11 font-mono text-sm rounded-none font-bold touch-manipulation"
               >
                 <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
                 New Project

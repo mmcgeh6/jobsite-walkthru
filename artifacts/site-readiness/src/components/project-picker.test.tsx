@@ -508,6 +508,18 @@ describe("ProjectPicker", () => {
       ).toHaveClass("touch-manipulation");
     });
 
+    it("gives New Project a full 44px touch target", async () => {
+      stubFetch(() => jsonResponse(PROJECTS));
+      const { user } = setup();
+
+      await user.click(await findLoadedTrigger());
+
+      // min-h-11 is 44px. The Button default is min-h-9 (36px), so this has to
+      // be set explicitly and a future refactor that drops the class would put
+      // the escape hatch back under the minimum target.
+      expect(await findNewProjectAction()).toHaveClass("min-h-11");
+    });
+
     it("puts touch-manipulation on the error-state Retry too", async () => {
       stubFetch(() => errorResponse(503));
       setup();
