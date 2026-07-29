@@ -66,6 +66,9 @@ catalogs:
     vite:
       specifier: ^7.3.2
       version: 7.3.3
+    vitest:
+      specifier: ^3.2.4
+      version: 3.2.7
     zod:
       specifier: ^3.25.76
       version: 3.25.76
@@ -255,7 +258,7 @@ importers:
         specifier: 'catalog:'
         version: 4.21.0
       vitest:
-        specifier: ^3.2.4
+        specifier: 'catalog:'
         version: 3.2.7(@types/node@25.6.2)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.8.4)
 
   artifacts/mockup-sandbox:
@@ -685,7 +688,7 @@ importers:
         specifier: 'catalog:'
         version: 4.21.0
       vitest:
-        specifier: ^3.2.4
+        specifier: 'catalog:'
         version: 3.2.7(@types/node@25.6.2)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.8.4)
 
 packages:
