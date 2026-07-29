@@ -20,9 +20,13 @@ jobs:
       # checkout's git config where a lifecycle script from an untrusted PR
       # could read it. This job installs with scripts (typecheck/test need the
       # built deps), so removing the token is the hardening that applies here.
+      # fetch-depth: 0 because the migration guard below diffs against the base
+      # branch, which a depth-1 clone cannot see. Nothing else in this job reads
+      # git history, so the only cost is a slower clone on a small repo.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -52,3 +56,11 @@ jobs:
             echo "::error::openapi.yaml and the committed generated clients disagree. Run 'pnpm --filter @workspace/api-spec run codegen' and commit the result in the same commit as the spec change."
             exit 1
           fi
+
+      # Drizzle applies migrations by timestamp and never compares the hash, so
+      # an out-of-order journal entry or an edited applied .sql file deploys
+      # green and does nothing. See the header of the script for the details.
+      - name: Migrations are ordered and applied files are immutable
+        env:
+          MIGRATION_BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: pnpm --filter @workspace/scripts run check:migrations

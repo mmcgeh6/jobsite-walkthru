@@ -31,23 +31,25 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command                                         | What it does                                                                                | Needs .env                                     |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `pnpm run typecheck`                            | Typecheck libs (`tsc --build`) + all artifacts/scripts                                      | no                                             |
-| `pnpm run test`                                 | Run vitest across every package that defines a test                                         | no                                             |
-| `pnpm run build`                                | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend) | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                         | Prettier check                                                                              | no                                             |
-| `./scripts/dev-api.sh`                          | Build + run the API locally                                                                 | yes                                            |
-| `./scripts/dev-web.sh`                          | Run the Vite dev server                                                                     | yes                                            |
-| `./scripts/db-push.sh`                          | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                      | yes                                            |
-| `./scripts/db-migrate.sh`                       | `drizzle-kit migrate` — apply versioned SQL migrations                                      | yes                                            |
-| `pnpm --filter @workspace/db run generate`      | Generate a new SQL migration from schema changes                                            | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen` | Regenerate api-zod + api-client-react from openapi.yaml                                     | no                                             |
+| Command                                                 | What it does                                                                                  | Needs .env                                     |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                                    | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
+| `pnpm run test`                                         | Run vitest across every package that defines a test                                           | no                                             |
+| `pnpm run build`                                        | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                                 | Prettier check                                                                                | no                                             |
+| `./scripts/dev-api.sh`                                  | Build + run the API locally                                                                   | yes                                            |
+| `./scripts/dev-web.sh`                                  | Run the Vite dev server                                                                       | yes                                            |
+| `./scripts/db-push.sh`                                  | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
+| `./scripts/db-migrate.sh`                               | `drizzle-kit migrate` — apply versioned SQL migrations                                        | yes                                            |
+| `pnpm --filter @workspace/db run generate`              | Generate a new SQL migration from schema changes                                              | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen`         | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
+| `pnpm --filter @workspace/scripts run check:migrations` | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
 
-CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR, then a gate
-for an artifact a compiler cannot check: the committed API clients must match
-`openapi.yaml`. All of it is the `verify` check, which is required to merge to
-`main`.
+CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR, then two
+gates for artifacts a compiler cannot check: the committed API clients must match
+`openapi.yaml`, and migrations must be ordered and immutable. All of it is the
+`verify` check, which is required to merge to `main`. `verify` checks out at
+`fetch-depth: 0` because the migration gate diffs against the base branch.
 
 **Review bots:** `.coderabbit.yaml` turns off per-push incremental review, so a PR
 gets one review when it opens. After pushing review fixes, ask for another with a
@@ -66,6 +68,9 @@ wholesale on every spec change.
   a stale client is a type error: the spec and every consumer generated from it
   can disagree while `typecheck` and `test` stay green, which is exactly how it
   got through review before the gate existed.
+- **Never edit a migration that already exists on `main`, and never hand-merge a
+  reordered journal.** Both are silent in a way CI now catches; see the
+  migrations gotcha below for why.
 - **Never lower or bypass `minimumReleaseAge`** (`pnpm-workspace.yaml:28`, set to
   1440 = 24h). The reasoning is at the top of that file.
 - **Never commit `.env`** or any secret (tokens, keys, DB URLs). Reference variable
@@ -88,6 +93,22 @@ wholesale on every spec change.
   `db generate` to produce a `.sql` file under `lib/db/drizzle/`, and `db migrate`
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast
   local iteration only, not the versioned path.
+- **Drizzle picks migrations by timestamp, never by hash.** It applies a file only
+  when that file's `when` is above the newest `when` already applied, and the
+  `hash` column in `__drizzle_migrations` is written but never compared. Two
+  consequences, both silent — no error, no ledger row, no warning:
+  - A migration landing with a `when` _below_ one already applied is skipped for
+    ever. The column simply never exists and the app fails at runtime.
+  - Editing an already-applied `.sql` does nothing on the next deploy. The edit
+    reaches only databases that have never run it.
+
+  **A rebase that reorders migrations needs the `when` values regenerated** —
+  delete the migration and re-run `db generate` after rebasing. Renumbering the
+  files or hand-merging the journal into ascending order looks correct and is
+  not: if the other branch's higher timestamp already merged, yours is now below
+  the high-water mark and will never run. `pnpm --filter @workspace/scripts run
+check:migrations` catches all of this and runs in CI.
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
