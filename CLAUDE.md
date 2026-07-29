@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Entry point for coding agents. Operational facts only — how to run things and
-what not to break. For *why* decisions were made, read [replit.md](./replit.md).
+what not to break. For _why_ decisions were made, read [replit.md](./replit.md).
 For queued improvement work, read [plans/README.md](./plans/README.md).
 
 ## Project
@@ -31,21 +31,25 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command | What it does | Needs .env |
-|---|---|---|
-| `pnpm run typecheck` | Typecheck libs (`tsc --build`) + all artifacts/scripts | no |
-| `pnpm run test` | Run vitest across every package that defines a test | no |
-| `pnpm run build` | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend) | yes (frontend build reads `PORT`+`BASE_PATH`) |
-| `pnpm run format:check` | Prettier check | no |
-| `./scripts/dev-api.sh` | Build + run the API locally | yes |
-| `./scripts/dev-web.sh` | Run the Vite dev server | yes |
-| `./scripts/db-push.sh` | `drizzle-kit push` — diff schema into a live DB (fast local iteration) | yes |
-| `./scripts/db-migrate.sh` | `drizzle-kit migrate` — apply versioned SQL migrations | yes |
-| `pnpm --filter @workspace/db run generate` | Generate a new SQL migration from schema changes | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen` | Regenerate api-zod + api-client-react from openapi.yaml | no |
+| Command                                                 | What it does                                                                                  | Needs .env                                     |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                                    | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
+| `pnpm run test`                                         | Run vitest across every package that defines a test                                           | no                                             |
+| `pnpm run build`                                        | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                                 | Prettier check                                                                                | no                                             |
+| `./scripts/dev-api.sh`                                  | Build + run the API locally                                                                   | yes                                            |
+| `./scripts/dev-web.sh`                                  | Run the Vite dev server                                                                       | yes                                            |
+| `./scripts/db-push.sh`                                  | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
+| `./scripts/db-migrate.sh`                               | `drizzle-kit migrate` — apply versioned SQL migrations                                        | yes                                            |
+| `pnpm --filter @workspace/db run generate`              | Generate a new SQL migration from schema changes                                              | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen`         | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
+| `pnpm --filter @workspace/scripts run check:migrations` | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
 
-CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR; the `verify`
-check is required to merge to `main`.
+CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR, then two
+gates for artifacts a compiler cannot check: the committed API clients must match
+`openapi.yaml`, and migrations must be ordered and immutable. All of it is the
+`verify` check, which is required to merge to `main`. `verify` checks out at
+`fetch-depth: 0` because the migration gate diffs against the base branch.
 
 **Review bots:** `.coderabbit.yaml` turns off per-push incremental review, so a PR
 gets one review when it opens. After pushing review fixes, ask for another with a
@@ -59,10 +63,18 @@ wholesale on every spec change.
 - **Never hand-edit generated code:** `lib/api-zod/src/generated/**` or
   `lib/api-client-react/src/generated/**`. Change `lib/api-spec/openapi.yaml` and
   run the codegen command instead.
+- **A spec change and its regenerated output go in the same commit.** CI runs
+  codegen and fails if the result differs from what is committed. Nothing about
+  a stale client is a type error: the spec and every consumer generated from it
+  can disagree while `typecheck` and `test` stay green, which is exactly how it
+  got through review before the gate existed.
+- **Never edit a migration that already exists on `main`, and never hand-merge a
+  reordered journal.** Both are silent in a way CI now catches; see the
+  migrations gotcha below for why.
 - **Never lower or bypass `minimumReleaseAge`** (`pnpm-workspace.yaml:28`, set to
   1440 = 24h). The reasoning is at the top of that file.
 - **Never commit `.env`** or any secret (tokens, keys, DB URLs). Reference variable
-  *names* and `.env.example`, never values.
+  _names_ and `.env.example`, never values.
 - **Runtime uploads under `artifacts/api-server/uploads/` are gitignored** and must
   stay that way — they are client jobsite media.
 - **Keep `pdfkit`, `fontkit`, and `ffmpeg-static` in `external[]`** in
@@ -74,13 +86,41 @@ wholesale on every spec change.
 ## Gotchas
 
 - **`ffmpeg` / `ffprobe` may be missing locally.** Without `ffmpeg`, reports still
-  generate but every finding comes out with no screenshot. Missing *only* `ffprobe`
+  generate but every finding comes out with no screenshot. Missing _only_ `ffprobe`
   still extracts frames — it just skips the timestamp bounds check. A startup
   preflight logs loudly (`frame-extractor.ts`). The Render image installs both.
 - **Schema changes go through migrations now.** Edit `lib/db/src/schema`, run
   `db generate` to produce a `.sql` file under `lib/db/drizzle/`, and `db migrate`
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast
   local iteration only, not the versioned path.
+- **Drizzle picks migrations by timestamp, never by hash.** It applies a file only
+  when that file's `when` is above the newest `when` already applied, and the
+  `hash` column in `__drizzle_migrations` is written but never compared. Two
+  consequences, both silent — no error, no ledger row, no warning:
+  - A migration landing with a `when` _below_ one already applied is skipped for
+    ever. The column simply never exists and the app fails at runtime.
+  - Editing an already-applied `.sql` does nothing on the next deploy. The edit
+    reaches only databases that have never run it.
+
+  A third way, loud rather than silent: raising an already-applied entry's `when`
+  makes drizzle offer that `.sql` for execution a second time, which fails the
+  deploy on anything not idempotent. A journal timestamp is a record, not a
+  value to edit.
+
+  **A rebase that reorders migrations needs the `when` values regenerated** —
+  delete the migration and re-run `db generate` after rebasing. Renumbering the
+  files or hand-merging the journal into ascending order looks correct and is
+  not: if the other branch's higher timestamp already merged, yours is now below
+  the high-water mark and will never run. `pnpm --filter @workspace/scripts run
+check:migrations` catches all of this and runs in CI.
+
+  **The CI gate compares against the base branch as it was when the check ran**,
+  so a stale green would let two PRs that each add a migration land out of order.
+  What stops that is a branch protection setting rather than anything in this
+  repo: `main` requires branches to be up to date before merging (`strict`), so
+  the second PR has to rebase and CI re-runs against the new `main`. If someone
+  turns that off, this gate quietly goes back to being advisory.
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
