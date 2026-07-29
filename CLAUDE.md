@@ -114,11 +114,12 @@ wholesale on every spec change.
   the high-water mark and will never run. `pnpm --filter @workspace/scripts run
 check:migrations` catches all of this and runs in CI.
 
-  **The CI gate only compares against the base branch as it was when the check
-  ran.** Two PRs that each add a migration can both pass and still land out of
-  order, because `main`'s required checks do not force a branch to be up to date
-  before merging. Rebase onto `main` before merging anything that adds a
-  migration, or run `check:migrations` again after the rebase.
+  **The CI gate compares against the base branch as it was when the check ran**,
+  so a stale green would let two PRs that each add a migration land out of order.
+  What stops that is a branch protection setting rather than anything in this
+  repo: `main` requires branches to be up to date before merging (`strict`), so
+  the second PR has to rebase and CI re-runs against the new `main`. If someone
+  turns that off, this gate quietly goes back to being advisory.
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
