@@ -1,0 +1,153 @@
+import type { ReactElement } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, type RenderResult } from "@testing-library/react";
+import { vi } from "vitest";
+
+/**
+ * Test harness for components that call the generated API client.
+ *
+ * The pattern here is: stub the one thing at the very bottom of the stack
+ * (`fetch`) and run everything above it for real. `useListProjects` and every
+ * other hook in @workspace/api-client-react is a thin generated wrapper over
+ * `useQuery` plus `customFetch`, which calls global `fetch`.
+ *
+ * Do NOT vi.mock("@workspace/api-client-react") instead. It looks easier and it
+ * quietly guts the tests: loading, error and success stop being real states the
+ * component transitions through, and `refetch` stops being React Query's
+ * refetch. A test that asserts "Retry refetches" against a mocked hook only
+ * asserts that a stub was called, which is true no matter what the component
+ * does. Stubbing fetch keeps that assertion honest, because a real second
+ * request has to reach the stub for it to pass.
+ *
+ * Typical use:
+ *
+ *   const fetchStub = stubFetch(() => jsonResponse([{ id: 1, name: "A" }]));
+ *   renderWithClient(<Thing />);
+ *   expect(await screen.findByText("A")).toBeInTheDocument();
+ *   expect(fetchStub.callsTo("/api/projects")).toHaveLength(1);
+ */
+
+/**
+ * A QueryClient configured for tests rather than for a jobsite on bad LTE.
+ *
+ * `retry: false` is the important one. The app retries failed queries, so with
+ * the default policy an error-state test would sit through several backed-off
+ * attempts before the component ever rendered the error, and the test would
+ * either time out or pass for the wrong reason.
+ */
+export function createTestQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        // Nothing is shared between tests, so a cache that outlives the render
+        // is only a way for one test to see another's data.
+        gcTime: 0,
+        staleTime: 0,
+      },
+      mutations: { retry: false },
+    },
+  });
+}
+
+/**
+ * Render `ui` inside a real QueryClientProvider. Returns testing-library's
+ * usual result plus the client, for tests that need to inspect or invalidate
+ * the cache directly.
+ *
+ * `rerenderWithClient` re-wraps in the SAME provider, which is what you want
+ * for a prop change: testing-library's bare `rerender` would replace the whole
+ * tree including the provider, remounting every hook and refetching.
+ */
+export function renderWithClient(
+  ui: ReactElement,
+  queryClient: QueryClient = createTestQueryClient(),
+): RenderResult & {
+  queryClient: QueryClient;
+  rerenderWithClient: (next: ReactElement) => void;
+} {
+  const wrap = (node: ReactElement) => (
+    <QueryClientProvider client={queryClient}>{node}</QueryClientProvider>
+  );
+  const result = render(wrap(ui));
+  return {
+    ...result,
+    queryClient,
+    rerenderWithClient: (next: ReactElement) => result.rerender(wrap(next)),
+  };
+}
+
+export interface RecordedCall {
+  url: string;
+  method: string;
+}
+
+export interface FetchStub {
+  /** Every request that reached the stub, oldest first. */
+  readonly calls: readonly RecordedCall[];
+  /** The subset of `calls` whose URL is exactly `path`. */
+  callsTo(path: string): readonly RecordedCall[];
+}
+
+export type FetchHandler = (
+  url: string,
+  init: RequestInit | undefined,
+) => Response | Promise<Response>;
+
+/**
+ * Replace global `fetch` for the duration of one test and record what the
+ * component asked for.
+ *
+ * `unstubGlobals: true` in vitest.config.ts restores the real fetch afterwards,
+ * so no teardown is needed here. A component that requests something the
+ * handler does not expect gets whatever the handler returns for it; make the
+ * handler throw or 404 if you want that to be loud.
+ */
+export function stubFetch(handler: FetchHandler): FetchStub {
+  const calls: RecordedCall[] = [];
+
+  vi.stubGlobal("fetch", (input: unknown, init?: RequestInit) => {
+    // customFetch passes the URL through as a plain string, but accept the
+    // other two RequestInfo shapes so this helper survives a client change.
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as Request).url;
+
+    calls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
+    return Promise.resolve(handler(url, init));
+  });
+
+  return {
+    calls,
+    callsTo(path: string) {
+      return calls.filter((call) => call.url === path);
+    },
+  };
+}
+
+/** A 200 JSON response, shaped the way customFetch expects to parse one. */
+export function jsonResponse(
+  body: unknown,
+  { status = 200, headers }: { status?: number; headers?: HeadersInit } = {},
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+/**
+ * A response that makes `customFetch` throw an ApiError, which is how a query
+ * reaches its error state.
+ */
+export function errorResponse(status = 500, detail = "boom"): Response {
+  return jsonResponse({ detail }, { status });
+}
+
+/** A fetch that never settles, so the component stays in its loading state. */
+export function pendingForever(): Promise<Response> {
+  return new Promise<Response>(() => {});
+}
