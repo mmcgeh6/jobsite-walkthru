@@ -31,3 +31,24 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
       - run: pnpm run test
+
+      # openapi.yaml is the source of truth and its generated output is
+      # committed, so the two can disagree with nothing to notice. Editing an
+      # enum in the spec without re-running codegen leaves typecheck and every
+      # test green, which is how it got past review before.
+      #
+      # This runs the same command CLAUDE.md tells a developer to run, rather
+      # than invoking orval directly, so what CI enforces and what the docs say
+      # cannot drift apart either.
+      - name: Generated API clients match openapi.yaml
+        run: |
+          pnpm --filter @workspace/api-spec run codegen
+          # --porcelain rather than 'git diff --exit-code': orval can add a file
+          # for a new schema, and a brand new file is untracked, which git diff
+          # does not report.
+          if [ -n "$(git status --porcelain -- lib/api-zod lib/api-client-react)" ]; then
+            git --no-pager diff -- lib/api-zod lib/api-client-react
+            git status --short -- lib/api-zod lib/api-client-react
+            echo "::error::openapi.yaml and the committed generated clients disagree. Run 'pnpm --filter @workspace/api-spec run codegen' and commit the result in the same commit as the spec change."
+            exit 1
+          fi

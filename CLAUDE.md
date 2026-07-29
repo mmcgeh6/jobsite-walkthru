@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Entry point for coding agents. Operational facts only — how to run things and
-what not to break. For *why* decisions were made, read [replit.md](./replit.md).
+what not to break. For _why_ decisions were made, read [replit.md](./replit.md).
 For queued improvement work, read [plans/README.md](./plans/README.md).
 
 ## Project
@@ -31,21 +31,23 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command | What it does | Needs .env |
-|---|---|---|
-| `pnpm run typecheck` | Typecheck libs (`tsc --build`) + all artifacts/scripts | no |
-| `pnpm run test` | Run vitest across every package that defines a test | no |
-| `pnpm run build` | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend) | yes (frontend build reads `PORT`+`BASE_PATH`) |
-| `pnpm run format:check` | Prettier check | no |
-| `./scripts/dev-api.sh` | Build + run the API locally | yes |
-| `./scripts/dev-web.sh` | Run the Vite dev server | yes |
-| `./scripts/db-push.sh` | `drizzle-kit push` — diff schema into a live DB (fast local iteration) | yes |
-| `./scripts/db-migrate.sh` | `drizzle-kit migrate` — apply versioned SQL migrations | yes |
-| `pnpm --filter @workspace/db run generate` | Generate a new SQL migration from schema changes | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen` | Regenerate api-zod + api-client-react from openapi.yaml | no |
+| Command                                         | What it does                                                                                | Needs .env                                     |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                            | Typecheck libs (`tsc --build`) + all artifacts/scripts                                      | no                                             |
+| `pnpm run test`                                 | Run vitest across every package that defines a test                                         | no                                             |
+| `pnpm run build`                                | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend) | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                         | Prettier check                                                                              | no                                             |
+| `./scripts/dev-api.sh`                          | Build + run the API locally                                                                 | yes                                            |
+| `./scripts/dev-web.sh`                          | Run the Vite dev server                                                                     | yes                                            |
+| `./scripts/db-push.sh`                          | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                      | yes                                            |
+| `./scripts/db-migrate.sh`                       | `drizzle-kit migrate` — apply versioned SQL migrations                                      | yes                                            |
+| `pnpm --filter @workspace/db run generate`      | Generate a new SQL migration from schema changes                                            | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen` | Regenerate api-zod + api-client-react from openapi.yaml                                     | no                                             |
 
-CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR; the `verify`
-check is required to merge to `main`.
+CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR, then a gate
+for an artifact a compiler cannot check: the committed API clients must match
+`openapi.yaml`. All of it is the `verify` check, which is required to merge to
+`main`.
 
 **Review bots:** `.coderabbit.yaml` turns off per-push incremental review, so a PR
 gets one review when it opens. After pushing review fixes, ask for another with a
@@ -59,10 +61,15 @@ wholesale on every spec change.
 - **Never hand-edit generated code:** `lib/api-zod/src/generated/**` or
   `lib/api-client-react/src/generated/**`. Change `lib/api-spec/openapi.yaml` and
   run the codegen command instead.
+- **A spec change and its regenerated output go in the same commit.** CI runs
+  codegen and fails if the result differs from what is committed. Nothing about
+  a stale client is a type error: the spec and every consumer generated from it
+  can disagree while `typecheck` and `test` stay green, which is exactly how it
+  got through review before the gate existed.
 - **Never lower or bypass `minimumReleaseAge`** (`pnpm-workspace.yaml:28`, set to
   1440 = 24h). The reasoning is at the top of that file.
 - **Never commit `.env`** or any secret (tokens, keys, DB URLs). Reference variable
-  *names* and `.env.example`, never values.
+  _names_ and `.env.example`, never values.
 - **Runtime uploads under `artifacts/api-server/uploads/` are gitignored** and must
   stay that way — they are client jobsite media.
 - **Keep `pdfkit`, `fontkit`, and `ffmpeg-static` in `external[]`** in
@@ -74,7 +81,7 @@ wholesale on every spec change.
 ## Gotchas
 
 - **`ffmpeg` / `ffprobe` may be missing locally.** Without `ffmpeg`, reports still
-  generate but every finding comes out with no screenshot. Missing *only* `ffprobe`
+  generate but every finding comes out with no screenshot. Missing _only_ `ffprobe`
   still extracts frames — it just skips the timestamp bounds check. A startup
   preflight logs loudly (`frame-extractor.ts`). The Render image installs both.
 - **Schema changes go through migrations now.** Edit `lib/db/src/schema`, run
