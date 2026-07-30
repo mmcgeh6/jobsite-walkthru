@@ -235,17 +235,32 @@ export function ProjectPicker({
             <Command>
               <CommandInput
                 placeholder="Search projects…"
-                className="font-mono"
+                className="font-mono touch-manipulation"
               />
               <CommandList>
-                {/* Empty covers two different situations and says so: a fresh
-                    database with no projects at all, and a search that matched
-                    nothing. Both leave "New project" below as the way forward. */}
-                <CommandEmpty className="py-4 px-3 text-xs font-mono text-muted-foreground">
-                  {projects.length === 0
-                    ? "No projects yet. Create the first one below."
-                    : "No project matches that search."}
-                </CommandEmpty>
+                {/* One message element, two wordings, and it works now only
+                    because "New Project" moved out of this list (see below).
+                    cmdk mounts CommandEmpty when the filtered item count is
+                    zero. While the action lived in here it always matched an
+                    empty search, the count was never zero on a fresh database,
+                    and the first wording was unreachable code.
+
+                    Wrapped in a live region because CommandEmpty mounts and
+                    unmounts with the condition, and an aria-live attribute on
+                    an element that appears together with its content announces
+                    unreliably. The wrapper mounts with the popover and stays.
+                    No role on it: it is a bare div inside CommandList's
+                    role="listbox", which is not strictly legal, but aria-live
+                    is a global attribute so role="presentation" would be
+                    dropped by ARIA conflict resolution rather than fix it, and
+                    cmdk's own list-sizer div sits there unroled too. */}
+                <div aria-live="polite">
+                  <CommandEmpty className="py-4 px-3 text-xs font-mono text-muted-foreground">
+                    {projects.length === 0
+                      ? "No projects yet. Create the first one below."
+                      : "No project matches that search."}
+                  </CommandEmpty>
+                </div>
                 {projects.length > 0 && (
                   <CommandGroup>
                     {projects.map((project) => (
@@ -263,7 +278,11 @@ export function ProjectPicker({
                           });
                           setOpen(false);
                         }}
-                        className="font-mono text-sm rounded-none"
+                        // touch-manipulation like every other tap target in
+                        // this control: these rows are the most-tapped thing in
+                        // the picker and were the only ones without it, so they
+                        // alone carried the ~300ms double-tap-zoom delay.
+                        className="font-mono text-sm rounded-none touch-manipulation"
                       >
                         <Check
                           className={cn(
@@ -280,25 +299,51 @@ export function ProjectPicker({
                     ))}
                   </CommandGroup>
                 )}
-                <CommandGroup className="border-t border-border">
-                  <CommandItem
-                    value="__new_project__"
-                    onSelect={() => {
-                      setOpen(false);
-                      setCreating(true);
-                      onChange(null);
-                    }}
-                    className="font-mono text-sm rounded-none font-bold touch-manipulation"
-                  >
-                    <Plus
-                      className="mr-2 h-4 w-4 shrink-0"
-                      aria-hidden="true"
-                    />
-                    New Project
-                  </CommandItem>
-                </CommandGroup>
               </CommandList>
             </Command>
+            {/* Deliberately OUTSIDE the Command list, and this is the fix for
+                three separate defects rather than a style preference.
+
+                Creating a project is an action, not one of the jobsites you can
+                search, and modelling it as a cmdk item made it behave like one:
+
+                  1. Any search that matched no jobsite filtered it out too, so
+                     the only way forward vanished at exactly the moment the PM
+                     needed it (searched for their site, it is not there).
+                  2. Because it always matched an EMPTY search, cmdk's filtered
+                     count was never zero, so CommandEmpty never mounted and the
+                     empty-database wording above was dead code.
+                  3. cmdk's forceMount fixes 1 but causes worse: an item with
+                     forceMount skips `store.item()` registration entirely
+                     (cmdk 1.1.1), so on a fresh database there were no
+                     registered items, nothing was highlighted, and Enter
+                     dispatches on the highlighted item, so Enter did nothing.
+
+                A plain button in a footer has none of these. It is never
+                filtered, never counted, and reachable with Tab from the search
+                field. Keep it out of CommandList. */}
+            <div className="border-t border-border p-1">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => {
+                  setOpen(false);
+                  setCreating(true);
+                  onChange(null);
+                }}
+                // min-h-11 = 44px. The Button default is min-h-9 (36px) and even
+                // size="lg" only reaches 40px here, all below the 44px minimum
+                // touch target. This is the one control on this card that is new
+                // code, and it is the escape hatch on a one-handed jobsite tool,
+                // so it gets the full target. The trigger (40px) and the cmdk
+                // rows are also under 44 but come from shared ui/ primitives;
+                // that belongs to card 86bb52q98, not here.
+                className="w-full justify-start gap-2 px-2 min-h-11 font-mono text-sm rounded-none font-bold touch-manipulation"
+              >
+                <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
+                New Project
+              </Button>
+            </div>
           </PopoverContent>
         </Popover>
       )}

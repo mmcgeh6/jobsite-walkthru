@@ -73,6 +73,14 @@ wholesale on every spec change.
   migrations gotcha below for why.
 - **Never lower or bypass `minimumReleaseAge`** (`pnpm-workspace.yaml:28`, set to
   1440 = 24h). The reasoning is at the top of that file.
+- **Check `git diff pnpm-workspace.yaml` after any `pnpm add`.** pnpm rewrites
+  that file wholesale rather than editing it in place: it strips every comment,
+  including the block that documents `minimumReleaseAge` and says not to remove
+  it, and it rewrites catalog ranges as exact pins (`vitest: ^3.2.4` became
+  `vitest: 3.2.7`) for every package that uses `catalog:`. Nothing fails, and
+  `pnpm add` is the documented way to add a dependency, so the damage is easy to
+  commit by accident. If you did not mean to change the catalog, revert the file
+  and re-run `pnpm install`.
 - **Never commit `.env`** or any secret (tokens, keys, DB URLs). Reference variable
   _names_ and `.env.example`, never values.
 - **Runtime uploads under `artifacts/api-server/uploads/` are gitignored** and must
@@ -121,6 +129,34 @@ check:migrations` catches all of this and runs in CI.
   the second PR has to rebase and CI re-runs against the new `main`. If someone
   turns that off, this gate quietly goes back to being advisory.
 
+- **The frontend has its own `vitest.config.ts`, and that split is load-bearing.**
+  `artifacts/site-readiness/vite.config.ts` throws at module load without `PORT`
+  and `BASE_PATH`. Tests need neither, and vitest resolves `vitest.config.*`
+  ahead of `vite.config.*` and ignores the latter once it exists, so the throw
+  never runs. Moving the `test` block into `vite.config.ts` would make
+  `pnpm run test` require a populated `.env` for everyone and fail in CI, where
+  neither variable is set. The cost is that the `@` alias and the React plugin
+  are declared twice; add to both.
+- **Frontend components are tested against a stubbed `fetch`, not a mocked
+  client.** `artifacts/site-readiness/src/test/utils.tsx` is the harness to copy:
+  `renderWithClient` plus `stubFetch`. Do not `vi.mock` the generated
+  `@workspace/api-client-react` instead. The generated hooks are thin wrappers
+  over `useQuery` and `customFetch`, so mocking the module turns loading, error
+  and success into props you set rather than states the component reaches, and a
+  "Retry refetches" assertion against a mocked hook only proves a stub was
+  called. Stubbing fetch keeps it honest: a real second request has to arrive.
+- **Unlike the api-server's, the frontend's test files ARE typechecked.**
+  `artifacts/api-server/tsconfig.json` excludes `**/*.test.ts`; site-readiness's
+  exclude does not match `.test.tsx`, so `pnpm run typecheck` covers them. One
+  consequence worth knowing: jest-dom must be imported as
+  `@testing-library/jest-dom/vitest`, not `/matchers` plus a manual
+  `expect.extend`, because only the former ships the type augmentation. With the
+  wrong one the suite passes and typecheck fails on every matcher.
+- **jsdom shims live in `src/test/setup.ts`, and only proven ones belong there.**
+  Currently two: `ResizeObserver` (Radix Popover throws without it) and
+  `Element.prototype.scrollIntoView` (cmdk calls it). Each carries the error it
+  fixes. A speculative shim papers over the next real incompatibility instead of
+  surfacing it.
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
