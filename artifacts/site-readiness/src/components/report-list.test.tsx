@@ -93,6 +93,22 @@ describe("the states the list can be in", () => {
     expect(props.onClearFilters).toHaveBeenCalledTimes(1);
   });
 
+  it("says in words that the rows on screen are being replaced, not only by dimming them", () => {
+    // opacity-60 is not a signal. It is invisible on a phone held in direct
+    // sun, which is where this tool is actually used, and it reaches a screen
+    // reader not at all. The words are the accessible half of that state.
+    renderList({ isRefetching: true });
+
+    expect(screen.getByText(/updating results/i)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeInTheDocument();
+  });
+
+  it("says nothing about updating when the rows are current", () => {
+    renderList({ isRefetching: false });
+
+    expect(screen.queryByText(/updating results/i)).toBeNull();
+  });
+
   it("marks the grid busy while showing the PREVIOUS filter's rows", () => {
     // keepPreviousData holds stale rows on screen so the list never blanks
     // mid-typing. Without a visible signal those stale rows are

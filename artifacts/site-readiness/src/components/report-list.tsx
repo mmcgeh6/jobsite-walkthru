@@ -44,7 +44,10 @@ export function ReportList({
         className="flex justify-center p-12 text-muted-foreground"
         role="status"
       >
-        <Loader2 className="w-8 h-8 animate-spin" aria-hidden="true" />
+        <Loader2
+          className="w-8 h-8 animate-spin motion-reduce:animate-none"
+          aria-hidden="true"
+        />
         <span className="sr-only">Loading reports…</span>
       </div>
     );
@@ -127,6 +130,22 @@ export function ReportList({
       }
       aria-busy={isRefetching}
     >
+      {/* Opacity alone is not a signal. It is invisible to anyone reading this
+          on a phone in direct sun, which is the actual usage, and it is not
+          perceivable at all through a screen reader. The row below says the
+          same thing in words, and aria-live announces it. */}
+      {isRefetching && (
+        <p
+          className="mb-3 flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-muted-foreground"
+          role="status"
+        >
+          <Loader2
+            className="h-3 w-3 animate-spin motion-reduce:animate-none"
+            aria-hidden="true"
+          />
+          Updating results…
+        </p>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {reports.map((report) => (
           <Link key={report.id} href={`/reports/${report.id}`}>

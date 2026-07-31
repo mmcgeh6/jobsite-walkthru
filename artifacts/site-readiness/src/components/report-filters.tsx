@@ -94,8 +94,14 @@ export function ReportFiltersBar({
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-        <div className="flex-1 min-w-0">
+      {/* Search on its own row, the three dropdowns in a grid beneath it.
+          Stacking all four vertically is what the first version did, and at
+          390x844 the bar then ran ~700px: a PM opening the app to find a
+          report had to scroll past the entire filter set before seeing a
+          single result, which is the main thing they came to do. Two columns
+          costs one row instead of three. */}
+      <div>
+        <div className="min-w-0">
           <Label
             htmlFor="report-search"
             className="text-xs font-mono uppercase tracking-wider text-muted-foreground"
@@ -109,10 +115,21 @@ export function ReportFiltersBar({
             />
             <Input
               id="report-search"
+              name="report-search"
               type="search"
               value={searchDraft}
               onChange={(event) => setSearchDraft(event.target.value)}
-              placeholder="Jobsite name"
+              // Shows the shape of a real jobsite name rather than naming the
+              // field twice. The label already says what this is.
+              placeholder="Perry's, 136 30th…"
+              // Off, and deliberately: a browser offering saved form values
+              // here would suggest whatever else the PM has typed into a field
+              // called search anywhere else, and password managers latch onto
+              // unlabelled text inputs.
+              autoComplete="off"
+              // Jobsite names are proper nouns and abbreviations. A red squiggle
+              // under every one of them is noise.
+              spellCheck={false}
               // maxLength matches the API's own limit, so the field cannot
               // build a request the server is going to reject.
               maxLength={120}
@@ -120,8 +137,10 @@ export function ReportFiltersBar({
             />
           </div>
         </div>
+      </div>
 
-        <div className="flex-1 min-w-0">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <div className="min-w-0">
           <Label
             htmlFor="report-project"
             className="text-xs font-mono uppercase tracking-wider text-muted-foreground"
@@ -153,7 +172,7 @@ export function ReportFiltersBar({
           </Select>
         </div>
 
-        <div className="flex-1 min-w-0">
+        <div className="min-w-0">
           <Label
             htmlFor="report-owner"
             className="text-xs font-mono uppercase tracking-wider text-muted-foreground"
@@ -198,7 +217,7 @@ export function ReportFiltersBar({
           )}
         </div>
 
-        <div className="sm:w-40 min-w-0">
+        <div className="min-w-0">
           <Label
             htmlFor="report-sort"
             className="text-xs font-mono uppercase tracking-wider text-muted-foreground"
