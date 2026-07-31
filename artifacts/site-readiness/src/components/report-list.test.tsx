@@ -63,6 +63,29 @@ describe("the states the list can be in", () => {
     expect(props.onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it("asserts NEITHER empty state while the empty result is still being replaced", () => {
+    // keepPreviousData holds the previous query's rows, and when those rows were
+    // an empty set this branch is reached with the NEW filters already in the
+    // URL. Clearing filters from a zero-match screen therefore rendered "No
+    // Reports Yet / Upload a video above" to a PM with a full database for the
+    // whole round trip, which is exactly the data-loss impression the two-state
+    // split exists to prevent. The mirror case is just as wrong: typing a
+    // search on an empty database briefly claimed every report was still there.
+    renderList({ reports: [], isRefetching: true, filtersActive: false });
+
+    expect(screen.queryByText(/no reports yet/i)).toBeNull();
+    expect(screen.queryByText(/no reports match these filters/i)).toBeNull();
+    expect(screen.getByRole("status")).toBeInTheDocument();
+  });
+
+  it("says neither empty state while a filtered empty result is being replaced", () => {
+    renderList({ reports: [], isRefetching: true, filtersActive: true });
+
+    expect(screen.queryByText(/no reports match these filters/i)).toBeNull();
+    expect(screen.queryByText(/every report is still here/i)).toBeNull();
+    expect(screen.getByRole("status")).toBeInTheDocument();
+  });
+
   it("distinguishes an empty database from an empty filter result", () => {
     renderList({ reports: [], filtersActive: false });
 

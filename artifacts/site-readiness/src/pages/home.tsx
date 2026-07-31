@@ -65,7 +65,7 @@ export function Home() {
     data: reports = [],
     isLoading: isLoadingReports,
     isError: isReportsError,
-    isPlaceholderData,
+    isFetching: isFetchingReports,
     refetch: refetchReports,
   } = useListReports(reportParams, {
     query: {
@@ -81,6 +81,12 @@ export function Home() {
       placeholderData: keepPreviousData,
     },
   });
+  // Rows on screen no longer match the selected filters. isFetching rather than
+  // isPlaceholderData: the latter is only true when the new key has no cache
+  // entry, so re-selecting a combination already cached showed no progress
+  // signal at all for the identical gesture (pick project A, then B, then A).
+  const isRowsStale = isFetchingReports && !isLoadingReports;
+
   const generateMutation = useGenerateReport();
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -365,6 +371,9 @@ export function Home() {
               onChange={setFilters}
               matchCount={reports.length}
               totalCount={stats?.total_reports}
+              isLoading={isLoadingReports}
+              isError={isReportsError}
+              isStale={isRowsStale}
             />
           </div>
 
@@ -372,7 +381,7 @@ export function Home() {
             reports={reports}
             isLoading={isLoadingReports}
             isError={isReportsError}
-            isRefetching={isPlaceholderData}
+            isRefetching={isRowsStale}
             filtersActive={hasActiveFilters(filters)}
             onRetry={() => refetchReports()}
             onClearFilters={() => setFilters(EMPTY_FILTERS)}

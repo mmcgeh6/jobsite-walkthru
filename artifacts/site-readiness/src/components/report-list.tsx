@@ -79,6 +79,31 @@ export function ReportList({
   }
 
   if (reports.length === 0) {
+    // An empty result that is still being replaced is not a result yet.
+    //
+    // keepPreviousData holds the PREVIOUS query's rows while the next request
+    // is in flight, and when those rows were an empty set this branch is
+    // reached with `filtersActive` already reading the NEW url. Clearing
+    // filters from a zero-match screen therefore rendered "No Reports Yet /
+    // Upload a video above" to a PM with a full database, for the whole round
+    // trip. That is exactly the data-loss impression the two-state split below
+    // exists to prevent, so neither state may be asserted until the answer is
+    // current.
+    if (isRefetching) {
+      return (
+        <div
+          className="flex justify-center p-12 text-muted-foreground"
+          role="status"
+        >
+          <Loader2
+            className="w-8 h-8 animate-spin motion-reduce:animate-none"
+            aria-hidden="true"
+          />
+          <span className="sr-only">Updating results…</span>
+        </div>
+      );
+    }
+
     // Two empty states, not one. "Nothing matched" and "nothing exists" look
     // identical in the data and mean opposite things to the PM: one is a filter
     // to clear, the other is a video to upload. Showing the upload prompt to

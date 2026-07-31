@@ -112,16 +112,18 @@ export const DismissReportJobParams = zod.object({
 
  * @summary List all generated reports, optionally filtered and sorted
  */
+export const listReportsQueryProjectIdMax = 2147483647;
 
 export const listReportsQuerySearchMax = 120;
 
+export const listReportsQueryOwnerOneMax = 2147483647;
 
 export const listReportsQuerySortDefault = `newest`;
 
 export const ListReportsQueryParams = zod.object({
-  "project_id": zod.coerce.number().min(1).optional().describe('Only reports belonging to this jobsite.'),
+  "project_id": zod.coerce.number().min(1).max(listReportsQueryProjectIdMax).optional().describe('Only reports belonging to this jobsite.'),
   "search": zod.coerce.string().max(listReportsQuerySearchMax).optional().describe('Case-insensitive substring match on the project\'s name. Reports have no title of their own, so the project name is what a PM is searching for when they search this list.\n'),
-  "owner": zod.union([zod.coerce.number().min(1),zod.enum(['none'])]).optional().describe('The whole owner dimension in one parameter, so no two parameters can contradict each other. A user id selects that PM\'s reports; the literal \"none\" selects reports with no recorded owner, which is most of the historical ones; omitting it selects every report whether owned or not. There is deliberately no \"me\" literal: the client knows its own id and resolves it, so the server needs no branch.\n'),
+  "owner": zod.union([zod.coerce.number().min(1).max(listReportsQueryOwnerOneMax),zod.enum(['none'])]).optional().describe('The whole owner dimension in one parameter, so no two parameters can contradict each other. A user id selects that PM\'s reports; the literal \"none\" selects reports with no recorded owner, which is most of the historical ones; omitting it selects every report whether owned or not. There is deliberately no \"me\" literal: the client knows its own id and resolves it, so the server needs no branch.\n'),
   "sort": zod.enum(['newest', 'oldest']).default(listReportsQuerySortDefault).describe('Order by creation date. Ties break on id so the order is total.')
 })
 

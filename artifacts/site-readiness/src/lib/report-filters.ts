@@ -15,6 +15,14 @@ export const OWNER_ANY = "all";
 export const OWNER_MINE = "mine";
 export const OWNER_UNOWNED = "none";
 
+/**
+ * Longest search the API accepts, mirroring `maxLength: 120` on the `search`
+ * parameter in openapi.yaml. Lives here so the input's maxLength and the URL
+ * clamp below read the same number; the generated constant is in
+ * @workspace/api-zod, which the frontend does not depend on.
+ */
+export const SEARCH_MAX_LENGTH = 120;
+
 export const SORT_NEWEST = "newest";
 export const SORT_OLDEST = "oldest";
 
@@ -71,14 +79,19 @@ export function filtersFromSearchParams(
   const rawSort = params.get("sort");
 
   return {
-    search: params.get("q") ?? "",
-    // Number("") is 0 and Number(null) is 0, so the emptiness has to be checked
-    // before the number is, or a cleared parameter becomes project 0.
+    // Clamped, because a URL is not typed into the input and so is not bound
+    // by its maxLength. The API rejects anything longer with a 400, and this
+    // function's whole promise is that a malformed URL shows the unfiltered
+    // list rather than an error page blamed on the network.
+    search: (params.get("q") ?? "").slice(0, SEARCH_MAX_LENGTH),
+    // /^\d+$/ and not Number.isInteger alone. Number("0x10") is 16 and
+    // Number("1e2") is 100, both integers greater than zero, so a hand-edited
+    // URL would otherwise resolve to a different real project. This is the
+    // same check sanitiseOwner makes, and leaving it off here was an
+    // inconsistency rather than a decision. It also covers the empty string,
+    // which Number() turns into 0.
     projectId:
-      rawProject !== null &&
-      rawProject !== "" &&
-      Number.isInteger(projectId) &&
-      projectId > 0
+      rawProject !== null && /^\d+$/.test(rawProject) && projectId > 0
         ? projectId
         : null,
     owner: sanitiseOwner(params.get("owner")),
@@ -139,12 +152,31 @@ export function paramsFromFilters(
   return params;
 }
 
-/** Whether anything is narrowing the list right now. */
+/**
+ * Whether anything is NARROWING the list right now.
+ *
+ * Sort is deliberately not counted. It reorders, it never removes a row, and
+ * folding it in here made three separate pieces of UI state something false:
+ * an empty database under "Oldest first" claimed "Every report is still here,
+ * the filters above are hiding them", the counter printed "6 OF 6 RECORDS",
+ * and a zero-result screen offered to clear filters that were not applied.
+ * Use this for anything that explains WHY rows are missing.
+ */
 export function hasActiveFilters(filters: ReportFilters): boolean {
   return (
     filters.search !== "" ||
     filters.projectId !== null ||
-    filters.owner !== OWNER_ANY ||
-    filters.sort !== SORT_NEWEST
+    filters.owner !== OWNER_ANY
   );
+}
+
+/**
+ * Whether the view differs from the default in any way, sort included.
+ *
+ * This is the one the Clear control uses: a PM who switched to "Oldest first"
+ * and wants the default back still needs a way to get there, even though that
+ * choice hides nothing.
+ */
+export function hasNonDefaultView(filters: ReportFilters): boolean {
+  return hasActiveFilters(filters) || filters.sort !== SORT_NEWEST;
 }

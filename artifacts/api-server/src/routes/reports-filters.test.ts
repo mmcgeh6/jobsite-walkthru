@@ -312,6 +312,16 @@ describe("GET /api/reports, filtering", () => {
     expect(listOrder()).toBe("reports.createdAt asc,reports.id asc");
   });
 
+  it("accepts a search of exactly the documented limit", async () => {
+    // The other half of the 121-character rejection below. Pinned on one side
+    // only, a lowered maxLength would silently reject names the search box's
+    // own maxLength invites a PM to type.
+    const res = await request(app).get("/?search=" + "a".repeat(120));
+
+    expect(res.status).toBe(200);
+    expect(listWhere()).toBe(`projects.name ilike '%${"a".repeat(120)}%'`);
+  });
+
   it("combines every filter with AND, which is the card's whole point", async () => {
     const res = await request(app).get(
       "/?project_id=3&search=cypress&owner=5&sort=oldest",
@@ -370,6 +380,15 @@ describe("GET /api/reports, rejecting input instead of guessing at it", () => {
     ["an empty project id", "/?project_id="],
     ["an empty owner", "/?owner="],
     ["a hexadecimal project id", "/?project_id=0x10"],
+    // Number("Infinity") is a number, just not a finite one. The first version
+    // of the guard tested Number.isFinite and so skipped these entirely: they
+    // reached zod (which rejects only NaN), then Postgres, which cannot put
+    // "Infinity" in an int4, turning a bad parameter into a 500.
+    ["an infinite project id", "/?project_id=Infinity"],
+    ["a signed infinite owner", "/?owner=%2BInfinity"],
+    ["an overflowing exponent", "/?project_id=1e400"],
+    // Spec-conformant only until it reaches an int4 column, hence maximum.
+    ["a project id past the int4 ceiling", "/?project_id=3000000000"],
     ["an exponent-notation owner", "/?owner=1e2"],
     ["a fractional project id", "/?project_id=3.5"],
   ];

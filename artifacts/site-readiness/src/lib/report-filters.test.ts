@@ -3,6 +3,7 @@ import {
   EMPTY_FILTERS,
   filtersFromSearchParams,
   hasActiveFilters,
+  hasNonDefaultView,
   paramsFromFilters,
   searchParamsFromFilters,
   OWNER_ANY,
@@ -41,11 +42,16 @@ describe("reading filters out of a URL", () => {
     );
   });
 
-  it("ignores a project id that is not a positive integer", () => {
+  it("ignores a project id that is not a plain decimal integer", () => {
     // A URL is user-editable and arrives from bookmarks and shared links.
     // Throwing, or passing "abc" through to become project NaN, would turn a
     // mistyped link into a broken page instead of an unfiltered list.
-    for (const raw of ["abc", "0", "-3", "2.5", ""]) {
+    //
+    // 0x10, 1e2 and " 4 " are the load-bearing entries. Number() turns them
+    // into 16, 100 and 4, all integers greater than zero, so the earlier
+    // fixture (which held only values Number() rejects outright) passed
+    // identically against the unguarded implementation this test now pins.
+    for (const raw of ["abc", "0", "-3", "2.5", "", "0x10", "1e2", " 4 "]) {
       expect(
         filtersFromSearchParams(new URLSearchParams(`project=${raw}`))
           .projectId,
@@ -80,6 +86,17 @@ describe("reading filters out of a URL", () => {
     expect(
       filtersFromSearchParams(new URLSearchParams("sort=sideways")).sort,
     ).toBe("newest");
+  });
+
+  it("clamps an over-long search rather than letting the API reject it", () => {
+    // maxLength on the input constrains typing, not a value seeded from a
+    // shared link. Unclamped, a 121-character q is a 400 and the list renders
+    // "Could not load reports. Check your signal" for a URL problem.
+    const filters = filtersFromSearchParams(
+      new URLSearchParams(`q=${"a".repeat(200)}`),
+    );
+
+    expect(filters.search).toHaveLength(120);
   });
 });
 
@@ -197,14 +214,38 @@ describe("knowing whether anything is filtered", () => {
     ["a project", { projectId: 1 }],
     ["an owner", { owner: OWNER_MINE }],
     ["the unowned bucket", { owner: OWNER_UNOWNED }],
-    // Sort counts. It changes which report is at the top, so an empty result
-    // under a non-default sort is still the filters' doing.
-    ["a non-default sort", { sort: "oldest" as const }],
   ])("is true for %s", (_label, over) => {
     expect(hasActiveFilters(withFilters(over))).toBe(true);
   });
 
+  it("is FALSE for a non-default sort, because sorting hides nothing", () => {
+    // This drives the copy that explains why rows are missing. Counting sort
+    // here made an empty database under "Oldest first" claim "Every report is
+    // still here, the filters above are hiding them", and made the counter
+    // print "6 OF 6 RECORDS" that a comment in the bar says must never appear.
+    expect(hasActiveFilters(withFilters({ sort: "oldest" }))).toBe(false);
+  });
+
   it("is false when the owner is explicitly set back to everyone", () => {
     expect(hasActiveFilters(withFilters({ owner: OWNER_ANY }))).toBe(false);
+  });
+});
+
+describe("knowing whether the view differs from the default", () => {
+  it("counts sort, unlike hasActiveFilters", () => {
+    // The Clear control uses this one: a PM who picked "Oldest first" still
+    // needs a way back to the default even though that choice hid nothing.
+    const sorted = withFilters({ sort: "oldest" });
+
+    expect(hasNonDefaultView(sorted)).toBe(true);
+    expect(hasActiveFilters(sorted)).toBe(false);
+  });
+
+  it("is false for the empty filter set", () => {
+    expect(hasNonDefaultView(EMPTY_FILTERS)).toBe(false);
+  });
+
+  it("is true for anything that narrows", () => {
+    expect(hasNonDefaultView(withFilters({ search: "a" }))).toBe(true);
   });
 });

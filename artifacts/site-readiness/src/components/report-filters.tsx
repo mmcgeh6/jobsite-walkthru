@@ -3,6 +3,8 @@ import { Search, X } from "lucide-react";
 import {
   useListProjects,
   useListReportOwners,
+  getListProjectsQueryKey,
+  getListReportOwnersQueryKey,
 } from "@workspace/api-client-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,9 +20,13 @@ import { useCurrentUser } from "@/lib/auth";
 import {
   EMPTY_FILTERS,
   hasActiveFilters,
+  hasNonDefaultView,
   OWNER_ANY,
   OWNER_MINE,
   OWNER_UNOWNED,
+  SEARCH_MAX_LENGTH,
+  SORT_NEWEST,
+  SORT_OLDEST,
   type ReportFilters,
 } from "@/lib/report-filters";
 
@@ -33,6 +39,22 @@ import {
 const SEARCH_DEBOUNCE_MS = 300;
 
 /**
+ * The project control's "no filter" value. Written down rather than inlined as
+ * "all" in three places: it happens to equal OWNER_ANY today, which is a
+ * coincidence of spelling and not a shared meaning.
+ */
+const PROJECT_ANY = "all";
+
+/**
+ * How long the project and owner option lists stay fresh.
+ *
+ * Both change only when a report or a project is created, and job-status-panel
+ * invalidates both keys at exactly that moment. Without this they are stale on
+ * arrival, so every window focus on a phone re-issues them alongside the list.
+ */
+const OPTIONS_STALE_TIME_MS = 5 * 60 * 1000;
+
+/**
  * Every control is at least 44px tall. That is the minimum comfortable touch
  * target, and this is a tool used one-handed on a construction site, not a
  * desktop form. The rest of the product does not meet this yet (card 86bb52q98
@@ -43,10 +65,16 @@ const CONTROL = "min-h-11 font-mono text-sm rounded-none touch-manipulation";
 export interface ReportFiltersProps {
   filters: ReportFilters;
   onChange: (next: ReportFilters) => void;
-  /** Total rows the current filters matched, for the counter. */
+  /** Rows currently on screen. May lag the filters while `isStale` is true. */
   matchCount: number;
   /** Total rows that exist, filtered or not. Undefined while stats load. */
   totalCount: number | undefined;
+  /** No answer yet. The counter must not assert a number. */
+  isLoading: boolean;
+  /** The request failed. "0 RECORDS" here would contradict the error panel. */
+  isError: boolean;
+  /** Rows on screen belong to the previous filters. */
+  isStale: boolean;
 }
 
 export function ReportFiltersBar({
@@ -54,10 +82,23 @@ export function ReportFiltersBar({
   onChange,
   matchCount,
   totalCount,
+  isLoading,
+  isError,
+  isStale,
 }: ReportFiltersProps) {
   const currentUser = useCurrentUser();
-  const projectsQuery = useListProjects();
-  const ownersQuery = useListReportOwners();
+  const projectsQuery = useListProjects({
+    query: {
+      queryKey: getListProjectsQueryKey(),
+      staleTime: OPTIONS_STALE_TIME_MS,
+    },
+  });
+  const ownersQuery = useListReportOwners({
+    query: {
+      queryKey: getListReportOwnersQueryKey(),
+      staleTime: OPTIONS_STALE_TIME_MS,
+    },
+  });
 
   // The input is uncontrolled by the URL between keystrokes: typing updates
   // local state immediately (so the field never lags a finger) and the URL only
@@ -98,7 +139,12 @@ export function ReportFiltersBar({
     // searchDraft is genuinely the only input that should (re)start the timer.
   }, [searchDraft]);
 
+  // Two predicates, deliberately. hasActiveFilter answers "is something hidden"
+  // and drives the counter's phrasing; hasNonDefault answers "is this the
+  // default view" and drives the Clear control, which must also be able to undo
+  // a sort even though sorting hides nothing.
   const hasActiveFilter = hasActiveFilters(filters);
+  const hasNonDefault = hasNonDefaultView(filters);
 
   // Owners the dropdown offers, with the current user folded into "Mine" rather
   // than listed twice. "Mine" is offered even when they have created nothing,
@@ -109,6 +155,20 @@ export function ReportFiltersBar({
     (owner) => owner.id !== currentUser?.id,
   );
   const ownersFailed = ownersQuery.isError;
+  const projectsFailed = projectsQuery.isError;
+
+  // "N OF M" only while something is actually hidden: with nothing filtered the
+  // two numbers are equal, and "6 OF 6" reads as though something were being
+  // held back.
+  const countLabel = isLoading
+    ? "COUNTING…"
+    : isError
+      ? "COUNT UNAVAILABLE"
+      : isStale
+        ? "UPDATING…"
+        : hasActiveFilter && totalCount !== undefined
+          ? `${matchCount} OF ${totalCount} RECORDS`
+          : `${matchCount} RECORDS FOUND`;
 
   return (
     <div className="space-y-3">
@@ -150,7 +210,7 @@ export function ReportFiltersBar({
               spellCheck={false}
               // maxLength matches the API's own limit, so the field cannot
               // build a request the server is going to reject.
-              maxLength={120}
+              maxLength={SEARCH_MAX_LENGTH}
               className={`${CONTROL} pl-9`}
             />
           </div>
@@ -167,20 +227,29 @@ export function ReportFiltersBar({
           </Label>
           <Select
             value={
-              filters.projectId === null ? "all" : String(filters.projectId)
+              filters.projectId === null
+                ? PROJECT_ANY
+                : String(filters.projectId)
             }
             onValueChange={(value) =>
               onChange({
                 ...filters,
-                projectId: value === "all" ? null : Number(value),
+                projectId: value === PROJECT_ANY ? null : Number(value),
               })
             }
+            disabled={projectsFailed}
           >
-            <SelectTrigger id="report-project" className={`${CONTROL} mt-1.5`}>
+            <SelectTrigger
+              id="report-project"
+              className={`${CONTROL} mt-1.5`}
+              aria-describedby={
+                projectsFailed ? "report-project-error" : undefined
+              }
+            >
               <SelectValue placeholder="All projects" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All projects</SelectItem>
+              <SelectItem value={PROJECT_ANY}>All projects</SelectItem>
               {(projectsQuery.data ?? []).map((project) => (
                 <SelectItem key={project.id} value={String(project.id)}>
                   {project.name}
@@ -188,6 +257,17 @@ export function ReportFiltersBar({
               ))}
             </SelectContent>
           </Select>
+          {/* The same treatment the Owner control gets. Without it a failed
+              projects request renders a dropdown holding only "All projects",
+              which is indistinguishable from an account that has none. */}
+          {projectsFailed && (
+            <p
+              id="report-project-error"
+              className="mt-1.5 text-xs font-mono text-muted-foreground"
+            >
+              Project list unavailable. Check your signal.
+            </p>
+          )}
         </div>
 
         <div className="min-w-0">
@@ -244,34 +324,44 @@ export function ReportFiltersBar({
           </Label>
           <Select
             value={filters.sort}
+            // Narrowed, not cast. `value as ReportFilters["sort"]` type-checks
+            // for any string, so a mistyped SelectItem would round-trip through
+            // the URL and snap back to the default with no error anywhere.
             onValueChange={(value) =>
-              onChange({ ...filters, sort: value as ReportFilters["sort"] })
+              onChange({
+                ...filters,
+                sort: value === SORT_OLDEST ? SORT_OLDEST : SORT_NEWEST,
+              })
             }
           >
             <SelectTrigger id="report-sort" className={`${CONTROL} mt-1.5`}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="newest">Newest first</SelectItem>
-              <SelectItem value="oldest">Oldest first</SelectItem>
+              <SelectItem value={SORT_NEWEST}>Newest first</SelectItem>
+              <SelectItem value={SORT_OLDEST}>Oldest first</SelectItem>
             </SelectContent>
           </Select>
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3 flex-wrap">
+      {/* min-h-11 on the ROW, not just the button. The Clear control appears
+          300ms after the first keystroke, and without a reserved height the
+          whole grid below jumped ~28px down at exactly the moment the PM is
+          reaching for a card. */}
+      <div className="flex min-h-11 items-center justify-between gap-3 flex-wrap">
         <p
           className="text-xs font-mono text-muted-foreground"
           aria-live="polite"
         >
-          {/* "N OF M" only while something is filtered: with no filter active
-              the two numbers are the same, and showing "6 OF 6" reads as though
-              something were being hidden. */}
-          {hasActiveFilter && totalCount !== undefined
-            ? `${matchCount} OF ${totalCount} RECORDS`
-            : `${matchCount} RECORDS FOUND`}
+          {/* The counter must not assert a number it does not have. It used to
+              read "0 RECORDS FOUND" over the first-load spinner and, worse,
+              over the error panel that says nothing has been lost. All of this
+              is announced by aria-live, so a wrong number is read out and then
+              corrected. */}
+          {countLabel}
         </p>
-        {hasActiveFilter && (
+        {hasNonDefault && (
           <Button
             type="button"
             variant="outline"
@@ -279,6 +369,8 @@ export function ReportFiltersBar({
             className="min-h-11 font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
           >
             <X className="h-3 w-3 mr-2" aria-hidden="true" />
+            {/* Says "filters" but also resets sort, which is the honest label
+                for a control that returns the view to its default. */}
             Clear filters
           </Button>
         )}

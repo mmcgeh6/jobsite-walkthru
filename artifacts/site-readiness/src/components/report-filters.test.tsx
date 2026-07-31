@@ -56,14 +56,28 @@ function stubEndpoints({
   });
 }
 
-function renderBar(over: Partial<ReportFilters> = {}, onChange = vi.fn()) {
+interface BarState {
+  isLoading?: boolean;
+  isError?: boolean;
+  isStale?: boolean;
+  matchCount?: number;
+}
+
+function renderBar(
+  over: Partial<ReportFilters> = {},
+  onChange = vi.fn(),
+  state: BarState = {},
+) {
   const filters = { ...EMPTY_FILTERS, ...over };
   const result = renderWithClient(
     <ReportFiltersBar
       filters={filters}
       onChange={onChange}
-      matchCount={2}
+      matchCount={state.matchCount ?? 2}
       totalCount={6}
+      isLoading={state.isLoading ?? false}
+      isError={state.isError ?? false}
+      isStale={state.isStale ?? false}
     />,
   );
   return { ...result, onChange, filters };
@@ -265,6 +279,9 @@ describe("the search box", () => {
         onChange={onChange}
         matchCount={2}
         totalCount={6}
+        isLoading={false}
+        isError={false}
+        isStale={false}
       />,
     );
 
@@ -278,6 +295,9 @@ describe("the search box", () => {
         onChange={onChange}
         matchCount={2}
         totalCount={6}
+        isLoading={false}
+        isError={false}
+        isStale={false}
       />,
     );
 
@@ -315,6 +335,60 @@ describe("the counter and the clear control", () => {
     renderBar({ search: "cypress" });
 
     expect(await screen.findByText("2 OF 6 RECORDS")).toBeInTheDocument();
+  });
+
+  it("does not assert a count before there is an answer", async () => {
+    // "0 RECORDS FOUND" over the first-load spinner is a claim the bar cannot
+    // make yet, and aria-live reads it out and then corrects it.
+    stubEndpoints();
+
+    renderBar({}, vi.fn(), { isLoading: true, matchCount: 0 });
+
+    expect(await screen.findByText(/counting/i)).toBeInTheDocument();
+    expect(screen.queryByText(/0 RECORDS FOUND/)).toBeNull();
+  });
+
+  it("does not claim zero records when the request failed", async () => {
+    // The list's error panel promises "Nothing has been lost". A counter
+    // reading "0 RECORDS FOUND" directly above it says the opposite.
+    stubEndpoints();
+
+    renderBar({}, vi.fn(), { isError: true, matchCount: 0 });
+
+    expect(await screen.findByText(/count unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByText(/0 RECORDS FOUND/)).toBeNull();
+  });
+
+  it("does not present the previous filters' count as the current one", async () => {
+    stubEndpoints();
+
+    renderBar({ search: "cypress" }, vi.fn(), {
+      isStale: true,
+      matchCount: 12,
+    });
+
+    expect(await screen.findByText(/updating/i)).toBeInTheDocument();
+    expect(screen.queryByText(/12 OF 6 RECORDS/)).toBeNull();
+  });
+
+  it("offers to clear a non-default SORT, which hides nothing but is still not the default", async () => {
+    stubEndpoints();
+
+    renderBar({ sort: "oldest" });
+
+    expect(
+      await screen.findByRole("button", { name: /clear filters/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not switch the counter to N OF M for a sort alone", async () => {
+    // Sorting hides nothing, so "6 OF 6 RECORDS" would tell a PM something is
+    // being held back when nothing is.
+    stubEndpoints();
+
+    renderBar({ sort: "oldest" });
+
+    expect(await screen.findByText("2 RECORDS FOUND")).toBeInTheDocument();
   });
 
   it("resets every filter at once, not just the one most recently changed", async () => {
@@ -355,6 +429,25 @@ describe("the project control", () => {
     expect(
       screen.getByRole("option", { name: /136 30th street/i }),
     ).toBeInTheDocument();
+  });
+
+  it("reports WHY it is disabled when the project list fails to load", async () => {
+    // The Owner control beside it already does this. A failed projects request
+    // used to render a dropdown holding only "All projects", which a PM cannot
+    // tell apart from an account that has none.
+    stubFetch((url) => {
+      if (url.startsWith("/api/auth/me"))
+        return jsonResponse({ user: CURRENT_USER });
+      if (url.startsWith("/api/reports/owners")) return jsonResponse(OWNERS);
+      if (url.startsWith("/api/projects")) return errorResponse(500);
+      return jsonResponse([]);
+    });
+
+    renderBar();
+
+    const trigger = await screen.findByRole("combobox", { name: /project/i });
+    await waitFor(() => expect(trigger).toBeDisabled());
+    expect(screen.getByText(/project list unavailable/i)).toBeInTheDocument();
   });
 
   it("emits a numeric project id, not the string the select carries", async () => {

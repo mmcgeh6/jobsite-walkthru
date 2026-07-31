@@ -45,6 +45,15 @@ export interface ValidateQueryOptions {
    * Listed by name rather than inferred, and applied only to these keys, so a
    * genuine text search for something like "1e2" is not rejected as a
    * malformed number.
+   *
+   * **This list is hand-maintained and nothing ties it to the schema.** Adding
+   * a fifth numeric parameter to openapi.yaml and forgetting it here silently
+   * reopens the hole. `validate-query.test.ts` asserts the inverse against the
+   * live schema, so the drift fails a test rather than shipping.
+   *
+   * The check is `/^\d+$/`, so it is non-negative only. Both parameters using
+   * it declare `minimum: 1`, but a future signed parameter would be rejected
+   * here before its schema ever ran.
    */
   integerParams?: readonly string[];
 }
@@ -90,7 +99,14 @@ export function validateQuery(
       // string | string[] | ParsedQs and TypeScript cannot carry that across.
       // Do not "simplify" it away.
       if (typeof value !== "string" || value === "") continue;
-      if (Number.isFinite(Number(value)) && !/^\d+$/.test(value)) {
+      // NaN, not Infinity, is the right escape hatch. Number("none") is NaN, so
+      // the union's enum branch still gets its literal through. Number(
+      // "Infinity") is a number, just not a finite one, and the first version
+      // of this guard used Number.isFinite and so skipped it entirely:
+      // ?project_id=Infinity reached zod (which only rejects NaN), then
+      // Postgres, which cannot put "Infinity" in an int4, turning a malformed
+      // request into a 500. Same for +Infinity and 1e400.
+      if (!Number.isNaN(Number(value)) && !/^\d+$/.test(value)) {
         res.status(400).json({ error: "Invalid query parameters" });
         return;
       }

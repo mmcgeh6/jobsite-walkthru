@@ -226,6 +226,7 @@ export type ListReportsParams = {
 /**
  * Only reports belonging to this jobsite.
  * @minimum 1
+ * @maximum 2147483647
  */
 project_id?: number;
 /**

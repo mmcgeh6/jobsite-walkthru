@@ -8,6 +8,14 @@ info:
   # does change shape (params becomes the first argument, options the second),
   # so call sites move even though the wire contract does not.
   #
+  # Additive FORWARD only. Rolling back the API alone leaves a new bundle
+  # talking to 0.3.0, where listReports ignores query parameters entirely and
+  # answers 200 with EVERY report while the filter bar still shows the filters
+  # as applied. That is a wrong answer with no error anywhere, so a rollback
+  # has to roll back both services. (The other new call degrades honestly: an
+  # old API matches /reports/owners against /:reportId, parses "owners" as NaN
+  # and 400s, which the owner control already renders as unavailable.)
+  #
   # 0.3.0, again a breaking change: generateReport now answers 202 with a job id
   # instead of 200 with a finished Report. An old frontend bundle would read that
   # response as a report and render an empty one.
@@ -270,6 +278,10 @@ paths:
           schema:
             type: integer
             minimum: 1
+            # The column is int4. Without this ceiling, ?project_id=3000000000
+            # is a spec-conformant request that Postgres rejects, so a bad
+            # parameter becomes a 500 instead of the 400 below.
+            maximum: 2147483647
         - name: search
           in: query
           required: false
@@ -292,8 +304,10 @@ paths:
             knows its own id and resolves it, so the server needs no branch.
           schema:
             oneOf:
+              # Same int4 ceiling as project_id, for the same reason.
               - type: integer
                 minimum: 1
+                maximum: 2147483647
               - type: string
                 enum: [none]
         - name: sort
