@@ -153,10 +153,41 @@ check:migrations` catches all of this and runs in CI.
   `expect.extend`, because only the former ships the type augmentation. With the
   wrong one the suite passes and typecheck fails on every matcher.
 - **jsdom shims live in `src/test/setup.ts`, and only proven ones belong there.**
-  Currently two: `ResizeObserver` (Radix Popover throws without it) and
-  `Element.prototype.scrollIntoView` (cmdk calls it). Each carries the error it
-  fixes. A speculative shim papers over the next real incompatibility instead of
-  surfacing it.
+  Currently four: `ResizeObserver` (Radix Popover throws without it),
+  `Element.prototype.scrollIntoView` (cmdk calls it), and
+  `hasPointerCapture`/`releasePointerCapture` (Radix Select throws the moment
+  its trigger is clicked). Each carries the error it fixes. A speculative shim
+  papers over the next real incompatibility instead of surfacing it.
+- **Do not use fake timers to test a debounce here.** They freeze the promise
+  resolution the generated hooks' `fetch` depends on, so the component never
+  re-renders and the test times out. Use real timers plus `waitFor`, and assert
+  `toHaveBeenCalledTimes(1)` so a per-keystroke implementation that lands on the
+  right final value still fails.
+- **Query parameters are validated against the generated zod, and three traps
+  come with it** (`artifacts/api-server/src/middlewares/validate-query.ts`).
+  One: you cannot write the parsed result back to `req.query`. Express 5
+  installs it as a getter with no setter and this package bundles as ESM, so
+  the assignment throws and the route 500s (in sloppy CommonJS it is a silent
+  no-op, which is worse). It goes on `req.validatedQuery` instead, the same way
+  `require-auth.ts` attaches `req.user`. Two: `coerce.query` in
+  `orval.config.ts` includes `'string'`, so a REPEATED parameter does not fail;
+  `?search=a&search=b` parses happily as `"a,b"`. The middleware rejects any
+  non-string query value before the schema sees it. Three: `z.coerce.number()`
+  is `Number()`, which accepts `0x10`, `1e2`, `3.5` and `Infinity`; the
+  `integerParams` option requires those keys to be plain decimals, and
+  `validate-query.test.ts` asserts the list has not drifted from the schema.
+
+- **`artifacts/site-readiness/scripts/mobile-gate.mjs` is the real-browser
+  check, and it is manual on purpose.** jsdom implements no layout, so the
+  vitest suite can prove a class is present but never that a control is 44px or
+  fits on screen. Build first, then `node
+artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
+  the same assertions at the deployed bundle. It is not in `pnpm test` and not
+  in CI because playwright is not a repo dependency; it resolves one already on
+  the machine and skips loudly when there is none. Let playwright choose its own
+  browser via `chromium.executablePath()` rather than globbing the cache: this
+  machine holds several builds and launching a mismatched one segfaults.
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware

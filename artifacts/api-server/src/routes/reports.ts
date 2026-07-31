@@ -10,7 +10,12 @@ import {
   projectsTable,
   reportJobsTable,
 } from "@workspace/db";
-import { eq, desc, count, inArray } from "drizzle-orm";
+import { eq, desc, asc, count, inArray, and, ilike, isNull } from "drizzle-orm";
+import { ListReportsQueryParams } from "@workspace/api-zod";
+import {
+  validateQuery,
+  readValidatedQuery,
+} from "../middlewares/validate-query";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { kickJobRunner } from "../lib/job-runner";
@@ -23,6 +28,22 @@ const router = Router();
 // at 255 bytes. 120 leaves room for the id and the suffix while being far longer
 // than any real name ("Perry's - Cypress Wood - Bldg 2" is 31).
 const MAX_PROJECT_NAME_LENGTH = 120;
+
+/**
+ * Make a user's search text safe to drop inside a LIKE/ILIKE pattern.
+ *
+ * Order is load-bearing. Postgres treats backslash as the default LIKE escape
+ * character, so the backslash has to be doubled FIRST. Escaping the wildcards
+ * first would then escape the backslashes this function just added, and a name
+ * containing one would match the wrong rows.
+ *
+ * Without this, a PM searching for a name containing "%" matches every report,
+ * which reads as the filter being broken rather than as the search being
+ * interpreted.
+ */
+function escapeLikePattern(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
 
 const upload = multer({
   // The mounted disk, not os.tmpdir(). The job that consumes this file now
@@ -50,16 +71,16 @@ const upload = multer({
 // GET /api/reports/stats
 router.get("/stats", async (req: Request, res: Response) => {
   try {
-    const [totals] = await db
-      .select({ total: count() })
-      .from(reportsTable);
+    const [totals] = await db.select({ total: count() }).from(reportsTable);
 
     const statusCounts = await db
       .select({ status: reportsTable.overallStatus, cnt: count() })
       .from(reportsTable)
       .groupBy(reportsTable.overallStatus);
 
-    const findingCount = await db.select({ total: count() }).from(findingsTable);
+    const findingCount = await db
+      .select({ total: count() })
+      .from(findingsTable);
 
     // Counters start at zero so a status with no rows reports 0 rather than
     // being absent from the response. Rows carrying a status outside the three
@@ -73,8 +94,10 @@ router.get("/stats", async (req: Request, res: Response) => {
     };
     for (const row of statusCounts) {
       if (row.status === "NOT READY") stats.not_ready_count = Number(row.cnt);
-      else if (row.status === "PARTIALLY READY") stats.partially_ready_count = Number(row.cnt);
-      else if (row.status === "COMPLETE") stats.complete_count = Number(row.cnt);
+      else if (row.status === "PARTIALLY READY")
+        stats.partially_ready_count = Number(row.cnt);
+      else if (row.status === "COMPLETE")
+        stats.complete_count = Number(row.cnt);
     }
 
     res.json({
@@ -90,61 +113,150 @@ router.get("/stats", async (req: Request, res: Response) => {
   }
 });
 
-// GET /api/reports
-router.get("/", async (req: Request, res: Response) => {
+// GET /api/reports/owners
+//
+// Registered here, above "/:reportId", for the same reason "/stats" is: Express
+// matches in registration order, and a route added below the parameterised one
+// would be read as a report whose id is the word "owners".
+//
+// This exists because the option list for the owner filter cannot be derived on
+// the client. The reports list is itself filtered, so deriving from it would
+// shrink the options to whatever is currently selected and leave no way back.
+router.get("/owners", async (req: Request, res: Response) => {
   try {
-    // leftJoin, not innerJoin: created_by is null for every report generated
-    // before ownership existed, and an inner join would silently drop them from
-    // the list. The owner's name is joined rather than denormalised so renaming a
-    // user does not leave stale names on old reports.
-    // innerJoin on projects, and this is deliberately the OPPOSITE of the users
-    // join above it. project_id is NOT NULL behind a foreign key, so a matching
-    // project always exists and the inner join states that invariant. created_by
-    // is nullable, so its join must stay left or every unowned report silently
-    // vanishes from the list.
-    const rows = await db
-      .select({
-        report: reportsTable,
-        ownerName: usersTable.name,
-        projectName: projectsTable.name,
-      })
+    // innerJoin here, and that is deliberately the OPPOSITE of the list route
+    // above. This builds a list of people, and a report with no owner has no
+    // person to contribute; its existence is carried by has_unowned instead.
+    // Copying the list route's leftJoin reasoning into this query would produce
+    // a phantom entry with a null id.
+    const owners = await db
+      .selectDistinct({ id: usersTable.id, name: usersTable.name })
       .from(reportsTable)
-      .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
-      .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
-      .orderBy(desc(reportsTable.createdAt));
+      .innerJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+      // Ties break on id, for the same reason the list route's ordering does.
+      // Name is explicitly not unique (the spec says so on ReportOwner), so two
+      // PMs sharing a display name would otherwise swap places between
+      // identical requests and the dropdown would reshuffle under the finger.
+      .orderBy(asc(usersTable.name), asc(usersTable.id));
 
-    const reportIds = rows.map((r) => r.report.id);
-    let findingCounts: Record<number, number> = {};
+    // A separate statement rather than a clever single one. has_unowned is a
+    // property of the reports table, not of the owner list, and folding it into
+    // the join above would mean reasoning about what DISTINCT does to it.
+    const [unowned] = await db
+      .select({ id: reportsTable.id })
+      .from(reportsTable)
+      .where(isNull(reportsTable.createdBy))
+      .limit(1);
 
-    if (reportIds.length > 0) {
-      const counts = await db
-        .select({ reportId: findingsTable.reportId, cnt: count() })
-        .from(findingsTable)
-        .where(inArray(findingsTable.reportId, reportIds))
-        .groupBy(findingsTable.reportId);
-      for (const row of counts) {
-        findingCounts[row.reportId] = Number(row.cnt);
-      }
-    }
-
-    const summaries = rows.map(({ report: r, ownerName, projectName }) => ({
-      id: r.id,
-      project_id: r.projectId,
-      project_name: projectName,
-      overall_status: r.overallStatus,
-      findings_count: findingCounts[r.id] ?? 0,
-      created_at: r.createdAt.toISOString(),
-      pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
-      created_by: r.createdBy,
-      created_by_name: ownerName,
-    }));
-
-    res.json(summaries);
+    res.json({ owners, has_unowned: unowned !== undefined });
   } catch (err) {
-    req.log.error({ err }, "Failed to list reports");
-    res.status(500).json({ error: "Failed to list reports" });
+    req.log.error({ err }, "Failed to list report owners");
+    res.status(500).json({ error: "Failed to list report owners" });
   }
 });
+
+// GET /api/reports
+router.get(
+  "/",
+  validateQuery(ListReportsQueryParams, {
+    // Both coerce to numbers, so both need the canonical-spelling check. See
+    // ValidateQueryOptions: without it ?project_id=0x10 quietly becomes 16.
+    integerParams: ["project_id", "owner"],
+  }),
+  async (req: Request, res: Response) => {
+    try {
+      const { project_id, search, owner, sort } = readValidatedQuery(
+        req,
+        ListReportsQueryParams,
+      );
+
+      // Collected then spread. `and` is variadic, so passing the array itself is
+      // a live trap, and drizzle drops `undefined` entries (only undefined, never
+      // null or false), which is what lets an absent filter cost nothing here.
+      const filters = [
+        project_id === undefined
+          ? undefined
+          : eq(reportsTable.projectId, project_id),
+        search === undefined || search === ""
+          ? undefined
+          : ilike(projectsTable.name, `%${escapeLikePattern(search)}%`),
+        // Three cases, one parameter, and the null case is a real selection
+        // rather than an absence: most reports in production have no owner.
+        owner === undefined
+          ? undefined
+          : owner === "none"
+            ? isNull(reportsTable.createdBy)
+            : eq(reportsTable.createdBy, owner),
+      ];
+
+      // Ties break on id. Without it two reports written in the same second have
+      // no defined order, which makes the list shuffle between identical requests
+      // and makes any test asserting order flaky for reasons that look like a bug
+      // somewhere else.
+      const direction = sort === "oldest" ? asc : desc;
+      const ordering = [
+        direction(reportsTable.createdAt),
+        direction(reportsTable.id),
+      ];
+
+      // leftJoin, not innerJoin: created_by is null for every report generated
+      // before ownership existed, and an inner join would silently drop them from
+      // the list. The owner's name is joined rather than denormalised so renaming a
+      // user does not leave stale names on old reports.
+      // innerJoin on projects, and this is deliberately the OPPOSITE of the users
+      // join above it. project_id is NOT NULL behind a foreign key, so a matching
+      // project always exists and the inner join states that invariant. created_by
+      // is nullable, so its join must stay left or every unowned report silently
+      // vanishes from the list.
+      //
+      // Filtering must not change either join. Narrowing by owner uses a WHERE on
+      // reports.created_by, never a switch to innerJoin on users, which would drop
+      // the unowned rows from every unfiltered request as a side effect.
+      const rows = await db
+        .select({
+          report: reportsTable,
+          ownerName: usersTable.name,
+          projectName: projectsTable.name,
+        })
+        .from(reportsTable)
+        .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+        .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
+        .where(and(...filters))
+        .orderBy(...ordering);
+
+      const reportIds = rows.map((r) => r.report.id);
+      let findingCounts: Record<number, number> = {};
+
+      if (reportIds.length > 0) {
+        const counts = await db
+          .select({ reportId: findingsTable.reportId, cnt: count() })
+          .from(findingsTable)
+          .where(inArray(findingsTable.reportId, reportIds))
+          .groupBy(findingsTable.reportId);
+        for (const row of counts) {
+          findingCounts[row.reportId] = Number(row.cnt);
+        }
+      }
+
+      const summaries = rows.map(({ report: r, ownerName, projectName }) => ({
+        id: r.id,
+        project_id: r.projectId,
+        project_name: projectName,
+        overall_status: r.overallStatus,
+        findings_count: findingCounts[r.id] ?? 0,
+        created_at: r.createdAt.toISOString(),
+        pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
+        created_by: r.createdBy,
+        created_by_name: ownerName,
+      }));
+
+      res.json(summaries);
+    } catch (err) {
+      req.log.error({ err }, "Failed to list reports");
+      res.status(500).json({ error: "Failed to list reports" });
+    }
+  },
+);
 
 // POST /api/reports/generate
 router.post(
@@ -200,14 +312,17 @@ router.post(
       (req.body.new_project_name !== undefined &&
         rawNewProjectName === undefined)
     ) {
-      reject(400, "project_id and new_project_name must each be sent at most once");
+      reject(
+        400,
+        "project_id and new_project_name must each be sent at most once",
+      );
       return;
     }
 
     const newProjectName = (rawNewProjectName ?? "").trim();
     const hasProjectId = rawProjectId !== undefined && rawProjectId !== "";
 
-    if (hasProjectId === (newProjectName.length > 0)) {
+    if (hasProjectId === newProjectName.length > 0) {
       reject(
         400,
         "Provide exactly one of project_id or new_project_name to attach this report to a project",
@@ -437,7 +552,7 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="${downloadName}"`
+      `attachment; filename="${downloadName}"`,
     );
     fs.createReadStream(pdfPath).pipe(res);
   } catch (err) {
@@ -447,34 +562,37 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
 });
 
 // GET /api/reports/:reportId/screenshots/:filename
-router.get("/:reportId/screenshots/:filename", async (req: Request, res: Response) => {
-  const reportId = parseInt(String(req.params.reportId), 10);
-  const filename = path.basename(String(req.params.filename));
+router.get(
+  "/:reportId/screenshots/:filename",
+  async (req: Request, res: Response) => {
+    const reportId = parseInt(String(req.params.reportId), 10);
+    const filename = path.basename(String(req.params.filename));
 
-  if (isNaN(reportId) || !filename.match(/^frame_\d+\.jpg$/)) {
-    res.status(400).json({ error: "Invalid request" });
-    return;
-  }
+    if (isNaN(reportId) || !filename.match(/^frame_\d+\.jpg$/)) {
+      res.status(400).json({ error: "Invalid request" });
+      return;
+    }
 
-  // Authorization: only serve a screenshot that belongs to THIS report. Look up
-  // the report's own findings and match the requested file against their stored
-  // paths. The previous version scanned every report's directory and served the
-  // first filename match, checking only that the report had some finding — so a
-  // request for one report's URL could return another report's frame, now that
-  // screenshots share positional names across reports.
-  const findings = await db
-    .select({ screenshotPath: findingsTable.screenshotPath })
-    .from(findingsTable)
-    .where(eq(findingsTable.reportId, reportId));
+    // Authorization: only serve a screenshot that belongs to THIS report. Look up
+    // the report's own findings and match the requested file against their stored
+    // paths. The previous version scanned every report's directory and served the
+    // first filename match, checking only that the report had some finding — so a
+    // request for one report's URL could return another report's frame, now that
+    // screenshots share positional names across reports.
+    const findings = await db
+      .select({ screenshotPath: findingsTable.screenshotPath })
+      .from(findingsTable)
+      .where(eq(findingsTable.reportId, reportId));
 
-  const ownedPath = resolveOwnedScreenshotPath(findings, filename);
-  if (!ownedPath || !fs.existsSync(ownedPath)) {
-    res.status(404).json({ error: "Screenshot not found" });
-    return;
-  }
+    const ownedPath = resolveOwnedScreenshotPath(findings, filename);
+    if (!ownedPath || !fs.existsSync(ownedPath)) {
+      res.status(404).json({ error: "Screenshot not found" });
+      return;
+    }
 
-  res.setHeader("Content-Type", "image/jpeg");
-  fs.createReadStream(ownedPath).pipe(res);
-});
+    res.setHeader("Content-Type", "image/jpeg");
+    fs.createReadStream(ownedPath).pipe(res);
+  },
+);
 
 export default router;

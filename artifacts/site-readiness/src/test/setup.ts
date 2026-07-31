@@ -49,3 +49,23 @@ if (!("ResizeObserver" in globalThis)) {
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = function scrollIntoViewStub(): void {};
 }
+
+// "target.hasPointerCapture is not a function", thrown from Radix Select's
+// trigger the moment it is clicked (react-select/src/select.tsx). Radix asks
+// whether the pointer that started the gesture is already captured so it can
+// avoid re-capturing it; jsdom implements no Pointer Events capture at all.
+//
+// Answering "no" is the truthful answer here rather than a convenient one:
+// nothing in jsdom ever captures a pointer, so the branch Radix takes is the
+// same one a real browser takes on a fresh press. releasePointerCapture is
+// paired with it and is reached on the way back up.
+if (!Element.prototype.hasPointerCapture) {
+  Element.prototype.hasPointerCapture =
+    function hasPointerCaptureStub(): boolean {
+      return false;
+    };
+}
+if (!Element.prototype.releasePointerCapture) {
+  Element.prototype.releasePointerCapture =
+    function releasePointerCaptureStub(): void {};
+}
