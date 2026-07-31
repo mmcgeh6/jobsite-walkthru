@@ -77,8 +77,14 @@ export function ReportFiltersBar({
   // OLD project alongside the new search, silently undoing the choice the PM
   // just made and fetching the wrong set. A ref is read at fire time, so the
   // timer sees the change instead of overwriting it.
+  // Written in an effect rather than during render. React can render a
+  // component and throw the result away; a render-phase write would leak that
+  // discarded render's filters into a debounce callback that is about to fire
+  // against the committed tree. No dependency array, so it tracks every commit.
   const latest = useRef({ filters, onChange });
-  latest.current = { filters, onChange };
+  useEffect(() => {
+    latest.current = { filters, onChange };
+  });
 
   useEffect(() => {
     if (searchDraft === latest.current.filters.search) return;

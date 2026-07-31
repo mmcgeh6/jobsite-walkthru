@@ -188,6 +188,20 @@ const listOrder = () =>
     .find((call) => call.startsWith("orderBy:"))
     ?.slice("orderBy:".length);
 
+describe("the harness's grip on drizzle internals", () => {
+  it("can still read a condition's column and bound value out of drizzle", async () => {
+    // describeCondition reads `queryChunks` and `StringChunk.value`, which are
+    // drizzle internals and not public API. The catalog allows ^0.45.2, so an
+    // upgrade can change that shape. Without this, the first symptom would be
+    // every filter assertion in this file failing with "expected
+    // reports.projectId = 3, received <none>", which reads like the route broke
+    // rather than like the harness went blind.
+    await request(app).get("/?project_id=3");
+
+    expect(listWhere()).toBe("reports.projectId = 3");
+  });
+});
+
 describe("GET /api/reports, filtering", () => {
   it("applies no WHERE at all when no parameter is sent", async () => {
     const res = await request(app).get("/");
@@ -234,6 +248,18 @@ describe("GET /api/reports, filtering", () => {
     expect(res.status).toBe(200);
     // The % the PM typed is escaped; the two framing % stay wildcards.
     expect(listWhere()).toBe(String.raw`projects.name ilike '%50\%%'`);
+  });
+
+  it("escapes the single-character wildcard too, not only the multi-character one", async () => {
+    // _ matches exactly one character in LIKE. A jobsite written "Bldg_3" would
+    // otherwise also match "Bldg 3" and "Bldg-3", which reads as the search
+    // being fuzzy rather than as the underscore being interpreted.
+    const res = await request(app).get(
+      "/?search=" + encodeURIComponent("Bldg_3"),
+    );
+
+    expect(res.status).toBe(200);
+    expect(listWhere()).toBe(String.raw`projects.name ilike '%Bldg\_3%'`);
   });
 
   it("escapes the backslash BEFORE the wildcards, not after", async () => {
@@ -339,6 +365,10 @@ describe("GET /api/reports, rejecting input instead of guessing at it", () => {
     // Number() accepts all three, so without the canonical-spelling guard each
     // would silently become a different, entirely valid id: 0x10 is 16, 1e2 is
     // 100, and the spec says integer while the generated schema says number.
+    // The integer guard deliberately skips empty values, so these have to be
+    // rejected by the schema behind it. Number("") is 0, which fails minimum 1.
+    ["an empty project id", "/?project_id="],
+    ["an empty owner", "/?owner="],
     ["a hexadecimal project id", "/?project_id=0x10"],
     ["an exponent-notation owner", "/?owner=1e2"],
     ["a fractional project id", "/?project_id=3.5"],
@@ -447,7 +477,11 @@ describe("GET /api/reports/owners", () => {
       "leftJoin:users:reports.createdBy = users.id",
     );
     expect(builderCalls).toContain("selectDistinct");
-    expect(builderCalls).toContain("orderBy:users.name asc");
+    // Both keys. Name is not unique, so without the id two PMs sharing a
+    // display name swap places between identical requests and the dropdown
+    // reshuffles under the finger. Asserted as the whole ordering rather than
+    // toContain, or dropping the tiebreak would still pass.
+    expect(builderCalls).toContain("orderBy:users.name asc,users.id asc");
   });
 
   it("is not shadowed by the /:reportId route", async () => {

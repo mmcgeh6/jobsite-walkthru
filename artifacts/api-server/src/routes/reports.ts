@@ -133,7 +133,11 @@ router.get("/owners", async (req: Request, res: Response) => {
       .selectDistinct({ id: usersTable.id, name: usersTable.name })
       .from(reportsTable)
       .innerJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
-      .orderBy(asc(usersTable.name));
+      // Ties break on id, for the same reason the list route's ordering does.
+      // Name is explicitly not unique (the spec says so on ReportOwner), so two
+      // PMs sharing a display name would otherwise swap places between
+      // identical requests and the dropdown would reshuffle under the finger.
+      .orderBy(asc(usersTable.name), asc(usersTable.id));
 
     // A separate statement rather than a clever single one. has_unowned is a
     // property of the reports table, not of the owner list, and folding it into
