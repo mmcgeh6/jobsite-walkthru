@@ -67,12 +67,15 @@ function renderBar(
   over: Partial<ReportFilters> = {},
   onChange = vi.fn(),
   state: BarState = {},
+  onClear = vi.fn(),
 ) {
   const filters = { ...EMPTY_FILTERS, ...over };
   const result = renderWithClient(
     <ReportFiltersBar
       filters={filters}
       onChange={onChange}
+      onClear={onClear}
+      resetSignal={0}
       matchCount={state.matchCount ?? 2}
       totalCount={6}
       isLoading={state.isLoading ?? false}
@@ -80,7 +83,7 @@ function renderBar(
       isStale={state.isStale ?? false}
     />,
   );
-  return { ...result, onChange, filters };
+  return { ...result, onChange, onClear, filters };
 }
 
 /** Open a shadcn Select by its label and return the listbox options. */
@@ -208,6 +211,18 @@ describe("the owner control", () => {
     expect(screen.getByText(/owner list unavailable/i)).toBeInTheDocument();
   });
 
+  it("shows a link shared as the current user's own id as Mine, not as a blank", async () => {
+    // The current user is stripped from the owners list so they are not offered
+    // twice, which means their own id is a selected-but-unlisted value: the
+    // trigger rendered permanently empty while the list stayed narrowed.
+    stubEndpoints();
+
+    renderBar({ owner: String(CURRENT_USER.id) });
+
+    const trigger = await screen.findByRole("combobox", { name: /owner/i });
+    await waitFor(() => expect(trigger).toHaveTextContent(/Mine/));
+  });
+
   it("emits the sentinel, not a user id, when Mine is chosen", async () => {
     const user = userEvent.setup();
     stubEndpoints();
@@ -277,6 +292,8 @@ describe("the search box", () => {
       <ReportFiltersBar
         filters={current}
         onChange={onChange}
+        onClear={vi.fn()}
+        resetSignal={0}
         matchCount={2}
         totalCount={6}
         isLoading={false}
@@ -293,6 +310,8 @@ describe("the search box", () => {
       <ReportFiltersBar
         filters={current}
         onChange={onChange}
+        onClear={vi.fn()}
+        resetSignal={0}
         matchCount={2}
         totalCount={6}
         isLoading={false}
@@ -391,23 +410,29 @@ describe("the counter and the clear control", () => {
     expect(await screen.findByText("2 RECORDS FOUND")).toBeInTheDocument();
   });
 
-  it("resets every filter at once, not just the one most recently changed", async () => {
+  it("routes Clear through the reset path rather than emitting a plain change", async () => {
+    // A reset has to abandon a search the PM typed but never committed, which
+    // onChange alone cannot do: clearing when filters.search is still "" changes
+    // nothing either search effect watches, so the pending debounce survives and
+    // restores the abandoned term 300ms later.
     const user = userEvent.setup();
     stubEndpoints();
     const onChange = vi.fn();
+    const onClear = vi.fn();
 
     renderBar(
       { search: "cypress", projectId: 2, owner: OWNER_UNOWNED, sort: "oldest" },
       onChange,
+      {},
+      onClear,
     );
 
     await user.click(
       await screen.findByRole("button", { name: /clear filters/i }),
     );
 
-    // Compared whole: a reset that cleared only the search would still satisfy
-    // any assertion checking one field.
-    expect(onChange).toHaveBeenCalledWith(EMPTY_FILTERS);
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 
@@ -448,6 +473,25 @@ describe("the project control", () => {
     const trigger = await screen.findByRole("combobox", { name: /project/i });
     await waitFor(() => expect(trigger).toBeDisabled());
     expect(screen.getByText(/project list unavailable/i)).toBeInTheDocument();
+  });
+
+  it("never renders a blank trigger for a project the option list has not got", async () => {
+    // Radix shows the placeholder only when NOTHING is selected. A selected but
+    // unlisted value renders an empty trigger, so a bookmarked ?project=4 whose
+    // projects request is slow (or failed, leaving the control disabled too)
+    // hides rows behind a control that says nothing at all.
+    stubFetch((url) => {
+      if (url.startsWith("/api/auth/me"))
+        return jsonResponse({ user: CURRENT_USER });
+      if (url.startsWith("/api/reports/owners")) return jsonResponse(OWNERS);
+      if (url.startsWith("/api/projects")) return errorResponse(500);
+      return jsonResponse([]);
+    });
+
+    renderBar({ projectId: 4 });
+
+    const trigger = await screen.findByRole("combobox", { name: /project/i });
+    await waitFor(() => expect(trigger).toHaveTextContent(/Project #4/));
   });
 
   it("emits a numeric project id, not the string the select carries", async () => {

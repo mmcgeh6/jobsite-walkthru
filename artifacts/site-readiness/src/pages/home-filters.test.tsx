@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Home } from "./home";
 import {
@@ -155,6 +155,30 @@ describe("changing a filter writes back to the URL", () => {
     // The URL is the state, so this is what makes the cleared filters survive
     // tapping into a report and coming back.
     await waitFor(() => expect(window.location.search).toBe(""));
+  });
+
+  it("is not undone by a debounce that was still pending when Clear was pressed", async () => {
+    // Found by the red team pass. The ref that makes the debounce read CURRENT
+    // filters at fire time is also what lets it outlive a reset: clearing while
+    // the typed search has not landed changes neither `filters.search` (still
+    // "") nor `searchDraft`, so without an explicit reset signal neither effect
+    // re-runs, the timer survives, and ~300ms later the abandoned search is back
+    // in the URL. fireEvent rather than userEvent because the two actions have
+    // to land inside the 300ms window; with userEvent's own delays the debounce
+    // fires first and the bug hides.
+    setUrl("/?owner=8");
+    stubAll();
+
+    renderWithClient(<Home />);
+
+    const box = await screen.findByLabelText(/search/i);
+    const clear = await screen.findByRole("button", { name: /clear filters/i });
+    fireEvent.change(box, { target: { value: "cy" } });
+    fireEvent.click(clear);
+
+    await waitFor(() => expect(window.location.search).toBe(""));
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(window.location.search).toBe("");
   });
 
   it("issues a NEW request when the filter changes, rather than reusing the cached one", async () => {

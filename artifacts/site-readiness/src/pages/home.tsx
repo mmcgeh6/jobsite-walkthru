@@ -21,6 +21,8 @@ import {
   useGetReportStats,
   getListReportsQueryKey,
   getListReportJobsQueryKey,
+  getListProjectsQueryKey,
+  getListReportOwnersQueryKey,
 } from "@workspace/api-client-react";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
@@ -56,6 +58,28 @@ export function Home() {
   const filters = filtersFromSearchParams(searchParams);
   const setFilters = (next: ReportFilters) =>
     setSearchParams(searchParamsFromFilters(next), { replace: true });
+
+  // Both Clear controls (the bar's own, and the one the empty state renders)
+  // route through here. The counter is what lets the bar abandon a search the
+  // PM typed but never committed: clearing filters does not change
+  // `filters.search` when it was still "" , so nothing else would tell the
+  // debounce to stand down and it would restore the search 300ms later.
+  const [filterResetSignal, setFilterResetSignal] = useState(0);
+  // The list's Try again is the page's only recovery control, so it has to
+  // revive the whole bar. Refetching only the reports left both dropdowns
+  // disabled with "Check your signal" still on screen and no way to retry them,
+  // which with an active project filter is a dead end whose only exit is
+  // clearing every filter.
+  const retryEverything = () => {
+    refetchReports();
+    queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
+    queryClient.refetchQueries({ queryKey: getListReportOwnersQueryKey() });
+  };
+
+  const clearFilters = () => {
+    setFilterResetSignal((n) => n + 1);
+    setFilters(EMPTY_FILTERS);
+  };
 
   const currentUser = useCurrentUser();
   const { data: stats } = useGetReportStats();
@@ -369,6 +393,8 @@ export function Home() {
             <ReportFiltersBar
               filters={filters}
               onChange={setFilters}
+              onClear={clearFilters}
+              resetSignal={filterResetSignal}
               matchCount={reports.length}
               totalCount={stats?.total_reports}
               isLoading={isLoadingReports}
@@ -383,8 +409,8 @@ export function Home() {
             isError={isReportsError}
             isRefetching={isRowsStale}
             filtersActive={hasActiveFilters(filters)}
-            onRetry={() => refetchReports()}
-            onClearFilters={() => setFilters(EMPTY_FILTERS)}
+            onRetry={retryEverything}
+            onClearFilters={clearFilters}
           />
         </section>
       </div>

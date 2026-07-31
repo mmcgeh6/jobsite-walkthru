@@ -65,6 +65,22 @@ const CONTROL = "min-h-11 font-mono text-sm rounded-none touch-manipulation";
 export interface ReportFiltersProps {
   filters: ReportFilters;
   onChange: (next: ReportFilters) => void;
+  /**
+   * Reset every filter to its default. Separate from `onChange(EMPTY_FILTERS)`
+   * because a reset also has to abandon a search the PM typed but never
+   * committed, and only the parent can coordinate that with the list's own
+   * Clear button.
+   */
+  onClear: () => void;
+  /**
+   * Bumped by the parent on every reset. It is in the dependency array of both
+   * search effects, and that is the entire point: clearing filters when the
+   * draft has not landed yet changes NEITHER `filters.search` (already "") nor
+   * `searchDraft`, so without this neither effect re-runs, the pending timer is
+   * never cleared, and it fires ~300ms later and puts the abandoned search back
+   * in the URL. Reproduced before it was fixed.
+   */
+  resetSignal: number;
   /** Rows currently on screen. May lag the filters while `isStale` is true. */
   matchCount: number;
   /** Total rows that exist, filtered or not. Undefined while stats load. */
@@ -80,6 +96,8 @@ export interface ReportFiltersProps {
 export function ReportFiltersBar({
   filters,
   onChange,
+  onClear,
+  resetSignal,
   matchCount,
   totalCount,
   isLoading,
@@ -107,7 +125,7 @@ export function ReportFiltersBar({
   const [searchDraft, setSearchDraft] = useState(filters.search);
   useEffect(() => {
     setSearchDraft(filters.search);
-  }, [filters.search]);
+  }, [filters.search, resetSignal]);
 
   // The debounce timer must act on the filters as they are WHEN IT FIRES, not
   // as they were when it was scheduled. Both are recreated by the parent on
@@ -136,8 +154,9 @@ export function ReportFiltersBar({
       });
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-    // searchDraft is genuinely the only input that should (re)start the timer.
-  }, [searchDraft]);
+    // searchDraft is the only input that should START the timer; resetSignal is
+    // here to STOP it (see the prop's doc comment).
+  }, [searchDraft, resetSignal]);
 
   // Two predicates, deliberately. hasActiveFilter answers "is something hidden"
   // and drives the counter's phrasing; hasNonDefault answers "is this the
@@ -154,6 +173,33 @@ export function ReportFiltersBar({
   const owners = (ownersQuery.data?.owners ?? []).filter(
     (owner) => owner.id !== currentUser?.id,
   );
+
+  // The current user's own id is stripped from `owners` above, so a link shared
+  // as ?owner=3 and opened BY user 3 selects a value the control does not list.
+  // Radix renders the placeholder only when nothing is selected; a set but
+  // unlisted value renders a completely blank trigger, permanently, while the
+  // list is genuinely narrowed. Fold it back into the option that represents it.
+  const ownerValue =
+    currentUser !== undefined && filters.owner === String(currentUser.id)
+      ? OWNER_MINE
+      : filters.owner;
+
+  // Same failure, different cause: a bookmarked ?project=4 or ?owner=9 selects
+  // a value that is not in the options while the list is still loading, and
+  // FOREVER if that request failed. A blank disabled control hiding rows the PM
+  // cannot see the reason for is a dead end, so name the id until the real
+  // label arrives.
+  const projects = projectsQuery.data ?? [];
+  const unlistedProjectId =
+    filters.projectId !== null &&
+    !projects.some((project) => project.id === filters.projectId)
+      ? filters.projectId
+      : null;
+  const unlistedOwnerId =
+    /^\d+$/.test(ownerValue) &&
+    !owners.some((owner) => String(owner.id) === ownerValue)
+      ? ownerValue
+      : null;
   const ownersFailed = ownersQuery.isError;
   const projectsFailed = projectsQuery.isError;
 
@@ -250,7 +296,12 @@ export function ReportFiltersBar({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={PROJECT_ANY}>All projects</SelectItem>
-              {(projectsQuery.data ?? []).map((project) => (
+              {unlistedProjectId !== null && (
+                <SelectItem value={String(unlistedProjectId)}>
+                  {`Project #${unlistedProjectId}`}
+                </SelectItem>
+              )}
+              {projects.map((project) => (
                 <SelectItem key={project.id} value={String(project.id)}>
                   {project.name}
                 </SelectItem>
@@ -278,7 +329,7 @@ export function ReportFiltersBar({
             Owner
           </Label>
           <Select
-            value={filters.owner}
+            value={ownerValue}
             onValueChange={(value) => onChange({ ...filters, owner: value })}
             disabled={ownersFailed}
           >
@@ -295,6 +346,11 @@ export function ReportFiltersBar({
               {ownersQuery.data?.has_unowned ? (
                 <SelectItem value={OWNER_UNOWNED}>No owner recorded</SelectItem>
               ) : null}
+              {unlistedOwnerId !== null && (
+                <SelectItem value={unlistedOwnerId}>
+                  {`Owner #${unlistedOwnerId}`}
+                </SelectItem>
+              )}
               {owners.map((owner) => (
                 <SelectItem key={owner.id} value={String(owner.id)}>
                   {owner.name}
@@ -365,7 +421,7 @@ export function ReportFiltersBar({
           <Button
             type="button"
             variant="outline"
-            onClick={() => onChange(EMPTY_FILTERS)}
+            onClick={onClear}
             className="min-h-11 font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
           >
             <X className="h-3 w-3 mr-2" aria-hidden="true" />
