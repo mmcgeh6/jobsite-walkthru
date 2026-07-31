@@ -1,0 +1,321 @@
+import { describe, it, expect, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { ReportFiltersBar } from "./report-filters";
+import {
+  EMPTY_FILTERS,
+  OWNER_MINE,
+  OWNER_UNOWNED,
+  type ReportFilters,
+} from "@/lib/report-filters";
+import {
+  renderWithClient,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+} from "@/test/utils";
+
+// The harness stubs fetch and runs the generated hooks for real; see
+// src/test/utils.tsx for why the module is never vi.mock'd.
+
+const CURRENT_USER = { id: 3, email: "pm@texasmetal.test", name: "Dana Cruz" };
+const PROJECTS = [
+  { id: 1, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+  { id: 2, name: "136 30th Street", created_at: "2026-07-02" },
+];
+const OWNERS = {
+  owners: [
+    { id: 3, name: "Dana Cruz" },
+    { id: 8, name: "Ryan Williamson" },
+  ],
+  has_unowned: true,
+};
+
+interface StubOptions {
+  owners?: unknown;
+  ownersFail?: boolean;
+}
+
+function stubEndpoints({
+  owners = OWNERS,
+  ownersFail = false,
+}: StubOptions = {}) {
+  return stubFetch((url) => {
+    if (url.startsWith("/api/auth/me"))
+      return jsonResponse({ user: CURRENT_USER });
+    if (url.startsWith("/api/projects")) return jsonResponse(PROJECTS);
+    if (url.startsWith("/api/reports/owners")) {
+      return ownersFail ? errorResponse(500) : jsonResponse(owners);
+    }
+    return jsonResponse([]);
+  });
+}
+
+function renderBar(over: Partial<ReportFilters> = {}, onChange = vi.fn()) {
+  const filters = { ...EMPTY_FILTERS, ...over };
+  const result = renderWithClient(
+    <ReportFiltersBar
+      filters={filters}
+      onChange={onChange}
+      matchCount={2}
+      totalCount={6}
+    />,
+  );
+  return { ...result, onChange, filters };
+}
+
+/** Open a shadcn Select by its label and return the listbox options. */
+async function openSelect(
+  user: ReturnType<typeof userEvent.setup>,
+  name: RegExp,
+) {
+  const trigger = await screen.findByRole("combobox", { name });
+  await user.click(trigger);
+  return screen.findByRole("listbox");
+}
+
+describe("the owner control", () => {
+  it("still offers EVERY owner while a single owner is selected", async () => {
+    // The bug this encodes: with filtering on the server, deriving the owner
+    // options from the reports response means deriving them from the FILTERED
+    // set. Selecting one owner would shrink the dropdown to that owner and
+    // leave no way back to any other. The reports stub below deliberately
+    // returns a single owner's reports, exactly as the server would while this
+    // filter is applied, and the dropdown must be unmoved by it.
+    const user = userEvent.setup();
+    stubFetch((url) => {
+      if (url.startsWith("/api/auth/me"))
+        return jsonResponse({ user: CURRENT_USER });
+      if (url.startsWith("/api/projects")) return jsonResponse(PROJECTS);
+      if (url.startsWith("/api/reports/owners")) return jsonResponse(OWNERS);
+      // A filtered list: only Ryan's reports came back.
+      return jsonResponse([
+        {
+          id: 1,
+          project_id: 1,
+          project_name: "Perry's - Cypress Wood",
+          overall_status: "COMPLETE",
+          findings_count: 0,
+          created_at: "2026-07-01T00:00:00Z",
+          pdf_url: null,
+          created_by: 8,
+          created_by_name: "Ryan Williamson",
+        },
+      ]);
+    });
+
+    renderBar({ owner: "8" });
+
+    await openSelect(user, /owner/i);
+
+    expect(
+      screen.getByRole("option", { name: /ryan williamson/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /^mine$/i })).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /all owners/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /no owner recorded/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("offers Mine even when the current user has never created a report", async () => {
+    // 10 of the 11 users in production are in this position. Hiding the option
+    // for them would make the control silently different per user.
+    const user = userEvent.setup();
+    stubEndpoints({
+      owners: {
+        owners: [{ id: 8, name: "Ryan Williamson" }],
+        has_unowned: false,
+      },
+    });
+
+    renderBar();
+
+    await openSelect(user, /owner/i);
+
+    expect(screen.getByRole("option", { name: /^mine$/i })).toBeInTheDocument();
+  });
+
+  it("does not list the current user twice, once as Mine and once by name", async () => {
+    const user = userEvent.setup();
+    stubEndpoints();
+
+    renderBar();
+
+    await openSelect(user, /owner/i);
+
+    // Dana Cruz is the current user AND is in the owners payload.
+    expect(screen.queryByRole("option", { name: /dana cruz/i })).toBeNull();
+    expect(screen.getByRole("option", { name: /^mine$/i })).toBeInTheDocument();
+  });
+
+  it("hides the unowned bucket when the server says nothing is unowned", async () => {
+    // has_unowned is a separate field precisely because it cannot be inferred
+    // from the owners array, which never contains an entry for unowned reports.
+    const user = userEvent.setup();
+    stubEndpoints({
+      owners: {
+        owners: [{ id: 8, name: "Ryan Williamson" }],
+        has_unowned: false,
+      },
+    });
+
+    renderBar();
+
+    await openSelect(user, /owner/i);
+
+    expect(
+      screen.queryByRole("option", { name: /no owner recorded/i }),
+    ).toBeNull();
+  });
+
+  it("reports WHY it is disabled when the owner list fails to load", async () => {
+    // A greyed-out control with no stated reason is how a PM gets stuck on a
+    // jobsite. Same rule the generate button on this page already follows.
+    stubEndpoints({ ownersFail: true });
+
+    renderBar();
+
+    const trigger = await screen.findByRole("combobox", { name: /owner/i });
+    await waitFor(() => expect(trigger).toBeDisabled());
+    expect(screen.getByText(/owner list unavailable/i)).toBeInTheDocument();
+  });
+
+  it("emits the sentinel, not a user id, when Mine is chosen", async () => {
+    const user = userEvent.setup();
+    stubEndpoints();
+    const onChange = vi.fn();
+
+    renderBar({}, onChange);
+
+    await openSelect(user, /owner/i);
+    await user.click(screen.getByRole("option", { name: /^mine$/i }));
+
+    // The bar stores the sentinel; resolving it to an id is paramsFromFilters'
+    // job. Storing the id here would put "Ana's reports" in a URL labelled
+    // "mine" for whoever opened it next.
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith(
+        expect.objectContaining({ owner: OWNER_MINE }),
+      ),
+    );
+  });
+});
+
+describe("the search box", () => {
+  it("waits for a pause before reporting a change, instead of firing per keystroke", async () => {
+    // Real timers on purpose. Faking them here freezes the promise resolution
+    // that the generated hooks' fetch depends on, and the test times out
+    // waiting for a render that can never happen. The debounce is only 300ms,
+    // so the honest version costs a third of a second.
+    const user = userEvent.setup();
+    stubEndpoints();
+    const onChange = vi.fn();
+
+    renderBar({}, onChange);
+
+    const box = await screen.findByLabelText(/search/i);
+    await user.type(box, "cyp");
+
+    // Filtering runs on the server, so an un-debounced box is one request per
+    // character from a phone on jobsite cellular.
+    expect(onChange).not.toHaveBeenCalled();
+
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith(
+        expect.objectContaining({ search: "cyp" }),
+      ),
+    );
+    // Exactly once for three characters. The assertion above would pass just as
+    // well against a box that fired on every keystroke and happened to end on
+    // the right value, which is the failure mode a debounce exists to prevent.
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a search restored from the URL rather than an empty box", async () => {
+    stubEndpoints();
+
+    renderBar({ search: "cypress" });
+
+    expect(await screen.findByLabelText(/search/i)).toHaveValue("cypress");
+  });
+});
+
+describe("the counter and the clear control", () => {
+  it("shows a plain total when nothing is filtered", async () => {
+    stubEndpoints();
+
+    renderBar();
+
+    expect(await screen.findByText("2 RECORDS FOUND")).toBeInTheDocument();
+    // Nothing to clear, so offering it would be noise on a 390px screen.
+    expect(screen.queryByRole("button", { name: /clear filters/i })).toBeNull();
+  });
+
+  it("shows matched-of-total once something is filtered", async () => {
+    stubEndpoints();
+
+    renderBar({ search: "cypress" });
+
+    expect(await screen.findByText("2 OF 6 RECORDS")).toBeInTheDocument();
+  });
+
+  it("resets every filter at once, not just the one most recently changed", async () => {
+    const user = userEvent.setup();
+    stubEndpoints();
+    const onChange = vi.fn();
+
+    renderBar(
+      { search: "cypress", projectId: 2, owner: OWNER_UNOWNED, sort: "oldest" },
+      onChange,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: /clear filters/i }),
+    );
+
+    // Compared whole: a reset that cleared only the search would still satisfy
+    // any assertion checking one field.
+    expect(onChange).toHaveBeenCalledWith(EMPTY_FILTERS);
+  });
+});
+
+describe("the project control", () => {
+  it("lists every project from the projects endpoint, plus an all option", async () => {
+    const user = userEvent.setup();
+    stubEndpoints();
+
+    renderBar();
+
+    await openSelect(user, /project/i);
+
+    expect(
+      screen.getByRole("option", { name: /all projects/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /cypress wood/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /136 30th street/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("emits a numeric project id, not the string the select carries", async () => {
+    const user = userEvent.setup();
+    stubEndpoints();
+    const onChange = vi.fn();
+
+    renderBar({}, onChange);
+
+    await openSelect(user, /project/i);
+    await user.click(screen.getByRole("option", { name: /136 30th street/i }));
+
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 2 }),
+      ),
+    );
+  });
+});

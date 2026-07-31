@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.3.0
+ * OpenAPI spec version: 0.4.0
  */
 export interface HealthStatus {
   status: string;
@@ -196,6 +196,19 @@ export interface ReportSummary {
   created_by_name: string | null;
 }
 
+export interface ReportOwner {
+  id: number;
+  /** Not unique. Two PMs can share a display name, so the two entries read identically; clients must key on id, never name, exactly as they must for Project. */
+  name: string;
+}
+
+export interface ReportOwners {
+  /** PMs who have created at least one report, ordered by name. */
+  owners: ReportOwner[];
+  /** Whether any report has no recorded owner. This is what decides whether the filter offers a "no owner" option at all, and it cannot be inferred from `owners`, which by construction never contains an entry for them. Most reports in production are currently unowned, because they predate ownership being recorded. */
+  has_unowned: boolean;
+}
+
 export interface ReportStats {
   total_reports: number;
   not_ready_count: number;
@@ -208,4 +221,35 @@ export interface ReportStats {
  * Authentication required
  */
 export type UnauthorizedResponse = ErrorResponse;
+
+export type ListReportsParams = {
+/**
+ * Only reports belonging to this jobsite.
+ * @minimum 1
+ */
+project_id?: number;
+/**
+ * Case-insensitive substring match on the project's name. Reports have no title of their own, so the project name is what a PM is searching for when they search this list.
+
+ * @maxLength 120
+ */
+search?: string;
+/**
+ * The whole owner dimension in one parameter, so no two parameters can contradict each other. A user id selects that PM's reports; the literal "none" selects reports with no recorded owner, which is most of the historical ones; omitting it selects every report whether owned or not. There is deliberately no "me" literal: the client knows its own id and resolves it, so the server needs no branch.
+
+ */
+owner?: number | 'none';
+/**
+ * Order by creation date. Ties break on id so the order is total.
+ */
+sort?: ListReportsSort;
+};
+
+export type ListReportsSort = typeof ListReportsSort[keyof typeof ListReportsSort];
+
+
+export const ListReportsSort = {
+  newest: 'newest',
+  oldest: 'oldest',
+} as const;
 

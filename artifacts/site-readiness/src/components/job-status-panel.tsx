@@ -7,6 +7,8 @@ import {
   getListReportJobsQueryKey,
   getListReportsQueryKey,
   getListProjectsQueryKey,
+  getListReportOwnersQueryKey,
+  getGetReportStatsQueryKey,
   type ReportJob,
 } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
@@ -92,8 +94,26 @@ export function JobStatusPanel() {
     if (succeeded.length > 0) {
       // The report now exists and the projects list may have gained the one this
       // upload created. Both lists are stale until told otherwise.
+      //
+      // getListReportsQueryKey() with no arguments is the PREFIX of every
+      // filtered variant, so this still reaches a list currently narrowed by a
+      // filter. That is a property of the generated key and of react-query's
+      // prefix matching, not an accident, and there is a test for it.
       queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
       queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
+      // The two lists above are not enough any more. Neither of these keys is
+      // under the reports prefix, so neither is reached by the call above.
+      //
+      //  - owners: a report by a PM who had never generated one before adds a
+      //    name to the filter's dropdown. Without this they stay unselectable
+      //    until a reload.
+      //  - stats: total_reports is the M in the list's "N OF M" counter. N comes
+      //    from the freshly invalidated list, so leaving M stale is how the
+      //    counter ends up reading "7 OF 6" right after an upload lands.
+      queryClient.invalidateQueries({
+        queryKey: getListReportOwnersQueryKey(),
+      });
+      queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
       toast({
         title:
           succeeded.length === 1

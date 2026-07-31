@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.3.0
+ * OpenAPI spec version: 0.4.0
  */
 import * as zod from 'zod';
 
@@ -108,8 +108,23 @@ export const DismissReportJobParams = zod.object({
 
 
 /**
- * @summary List all generated reports
+ * Every parameter is optional and every one of them only narrows the result. None of them widens it: this endpoint returns every report to any authenticated caller, and the filters are a convenience, never a permission. Omit a parameter to drop its filter; the client never sends an empty value, because "" means different things to each of these (an empty sort is a 400, an empty search matches everything).
+
+ * @summary List all generated reports, optionally filtered and sorted
  */
+
+export const listReportsQuerySearchMax = 120;
+
+
+export const listReportsQuerySortDefault = `newest`;
+
+export const ListReportsQueryParams = zod.object({
+  "project_id": zod.coerce.number().min(1).optional().describe('Only reports belonging to this jobsite.'),
+  "search": zod.coerce.string().max(listReportsQuerySearchMax).optional().describe('Case-insensitive substring match on the project\'s name. Reports have no title of their own, so the project name is what a PM is searching for when they search this list.\n'),
+  "owner": zod.union([zod.coerce.number().min(1),zod.enum(['none'])]).optional().describe('The whole owner dimension in one parameter, so no two parameters can contradict each other. A user id selects that PM\'s reports; the literal \"none\" selects reports with no recorded owner, which is most of the historical ones; omitting it selects every report whether owned or not. There is deliberately no \"me\" literal: the client knows its own id and resolves it, so the server needs no branch.\n'),
+  "sort": zod.enum(['newest', 'oldest']).default(listReportsQuerySortDefault).describe('Order by creation date. Ties break on id so the order is total.')
+})
+
 export const ListReportsResponseItem = zod.object({
   "id": zod.number(),
   "project_id": zod.number(),
@@ -122,6 +137,20 @@ export const ListReportsResponseItem = zod.object({
   "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
 })
 export const ListReportsResponse = zod.array(ListReportsResponseItem)
+
+
+/**
+ * The option list for the owner filter. It cannot be derived on the client from the reports list, because that list is itself filtered: picking one owner would shrink the options to that owner with no way back. Only PMs who have actually created a report appear here, so this is not a user directory and must not be used as one.
+
+ * @summary The distinct owners of existing reports, for the owner filter
+ */
+export const ListReportOwnersResponse = zod.object({
+  "owners": zod.array(zod.object({
+  "id": zod.number(),
+  "name": zod.string().describe('Not unique. Two PMs can share a display name, so the two entries read identically; clients must key on id, never name, exactly as they must for Project.')
+})).describe('PMs who have created at least one report, ordered by name.'),
+  "has_unowned": zod.boolean().describe('Whether any report has no recorded owner. This is what decides whether the filter offers a \"no owner\" option at all, and it cannot be inferred from `owners`, which by construction never contains an entry for them. Most reports in production are currently unowned, because they predate ownership being recorded.')
+})
 
 
 /**

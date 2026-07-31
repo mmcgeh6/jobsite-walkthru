@@ -1,0 +1,189 @@
+import { describe, it, expect } from "vitest";
+import {
+  EMPTY_FILTERS,
+  filtersFromSearchParams,
+  hasActiveFilters,
+  paramsFromFilters,
+  searchParamsFromFilters,
+  OWNER_ANY,
+  OWNER_MINE,
+  OWNER_UNOWNED,
+  type ReportFilters,
+} from "./report-filters";
+
+// Why this module is tested on its own: every rule in it is silent when it
+// breaks. A wrong translation between the URL, the filter state and the API
+// parameters still renders a healthy-looking list, just of the wrong reports,
+// and no error reaches a log or a screen.
+
+const withFilters = (over: Partial<ReportFilters>): ReportFilters => ({
+  ...EMPTY_FILTERS,
+  ...over,
+});
+
+describe("reading filters out of a URL", () => {
+  it("reads every filter from the query string", () => {
+    const filters = filtersFromSearchParams(
+      new URLSearchParams("q=cypress&project=4&owner=7&sort=oldest"),
+    );
+
+    expect(filters).toEqual({
+      search: "cypress",
+      projectId: 4,
+      owner: "7",
+      sort: "oldest",
+    });
+  });
+
+  it("falls back to no filters for an empty query string", () => {
+    expect(filtersFromSearchParams(new URLSearchParams(""))).toEqual(
+      EMPTY_FILTERS,
+    );
+  });
+
+  it("ignores a project id that is not a positive integer", () => {
+    // A URL is user-editable and arrives from bookmarks and shared links.
+    // Throwing, or passing "abc" through to become project NaN, would turn a
+    // mistyped link into a broken page instead of an unfiltered list.
+    for (const raw of ["abc", "0", "-3", "2.5", ""]) {
+      expect(
+        filtersFromSearchParams(new URLSearchParams(`project=${raw}`))
+          .projectId,
+      ).toBeNull();
+    }
+  });
+
+  it("falls back to newest for an unrecognised sort rather than passing it on", () => {
+    // The API rejects an unknown sort with a 400. Passing it through would turn
+    // a stale bookmark into an error page.
+    expect(
+      filtersFromSearchParams(new URLSearchParams("sort=sideways")).sort,
+    ).toBe("newest");
+  });
+});
+
+describe("writing filters into a URL", () => {
+  it("omits every filter that is at its default", () => {
+    expect(searchParamsFromFilters(EMPTY_FILTERS).toString()).toBe("");
+  });
+
+  it("round-trips a fully populated filter set", () => {
+    const original = withFilters({
+      search: "perry's",
+      projectId: 9,
+      owner: OWNER_UNOWNED,
+      sort: "oldest",
+    });
+
+    expect(filtersFromSearchParams(searchParamsFromFilters(original))).toEqual(
+      original,
+    );
+  });
+
+  it("round-trips a search containing characters that need URL encoding", () => {
+    // Real jobsite names carry apostrophes, ampersands and percent signs.
+    const original = withFilters({ search: "Perry's & 50% #2" });
+
+    expect(
+      filtersFromSearchParams(searchParamsFromFilters(original)).search,
+    ).toBe("Perry's & 50% #2");
+  });
+});
+
+describe("translating filters into API parameters", () => {
+  it("sends nothing at all when nothing is filtered", () => {
+    // Not "sends empty values": the API reads an empty search as a
+    // match-everything pattern and rejects an empty sort outright, so absent
+    // and "" are not interchangeable on the wire.
+    expect(paramsFromFilters(EMPTY_FILTERS, 3)).toEqual({});
+  });
+
+  it("resolves Mine to the current user's id", () => {
+    expect(paramsFromFilters(withFilters({ owner: OWNER_MINE }), 3)).toEqual({
+      owner: 3,
+    });
+  });
+
+  it("DROPS the owner filter when Mine is selected but the user is not loaded yet", () => {
+    // The session probe can still be in flight on first paint. Guessing an id
+    // here would show someone else's reports under the label "Mine", which is
+    // worse than briefly showing everything.
+    expect(
+      paramsFromFilters(withFilters({ owner: OWNER_MINE }), undefined),
+    ).toEqual({});
+  });
+
+  it("passes the 'none' literal through for unowned reports", () => {
+    expect(paramsFromFilters(withFilters({ owner: OWNER_UNOWNED }), 3)).toEqual(
+      {
+        owner: "none",
+      },
+    );
+  });
+
+  it("sends a specific owner as a NUMBER, not the string the URL carried", () => {
+    // The generated client stringifies whatever it is given, so a string would
+    // still produce a working URL. It would stop matching the declared type,
+    // which is the only thing keeping this contract honest.
+    const params = paramsFromFilters(withFilters({ owner: "7" }), 3);
+
+    expect(params.owner).toBe(7);
+    expect(typeof params.owner).toBe("number");
+  });
+
+  it("omits a specific owner that is not a usable id", () => {
+    for (const owner of ["abc", "0", "-1"]) {
+      expect(paramsFromFilters(withFilters({ owner }), 3)).toEqual({});
+    }
+  });
+
+  it("omits sort when it is newest, because that is the server's default", () => {
+    expect(paramsFromFilters(withFilters({ sort: "newest" }), 3)).toEqual({});
+    expect(paramsFromFilters(withFilters({ sort: "oldest" }), 3)).toEqual({
+      sort: "oldest",
+    });
+  });
+
+  it("sends every filter at once when every filter is set", () => {
+    const params = paramsFromFilters(
+      withFilters({
+        search: "cypress",
+        projectId: 4,
+        owner: OWNER_MINE,
+        sort: "oldest",
+      }),
+      3,
+    );
+
+    // Compared whole rather than key by key: a mapping that dropped one filter
+    // would still satisfy any per-key assertion for the others.
+    expect(params).toEqual({
+      search: "cypress",
+      project_id: 4,
+      owner: 3,
+      sort: "oldest",
+    });
+  });
+});
+
+describe("knowing whether anything is filtered", () => {
+  it("is false only for the empty filter set", () => {
+    expect(hasActiveFilters(EMPTY_FILTERS)).toBe(false);
+  });
+
+  it.each([
+    ["a search", { search: "a" }],
+    ["a project", { projectId: 1 }],
+    ["an owner", { owner: OWNER_MINE }],
+    ["the unowned bucket", { owner: OWNER_UNOWNED }],
+    // Sort counts. It changes which report is at the top, so an empty result
+    // under a non-default sort is still the filters' doing.
+    ["a non-default sort", { sort: "oldest" as const }],
+  ])("is true for %s", (_label, over) => {
+    expect(hasActiveFilters(withFilters(over))).toBe(true);
+  });
+
+  it("is false when the owner is explicitly set back to everyone", () => {
+    expect(hasActiveFilters(withFilters({ owner: OWNER_ANY }))).toBe(false);
+  });
+});

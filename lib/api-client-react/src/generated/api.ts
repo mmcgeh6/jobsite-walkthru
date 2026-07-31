@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.3.0
+ * OpenAPI spec version: 0.4.0
  */
 import {
   useMutation,
@@ -23,12 +23,14 @@ import type {
   AuthUserResponse,
   ErrorResponse,
   HealthStatus,
+  ListReportsParams,
   LoginInput,
   Project,
   Report,
   ReportGenerateInput,
   ReportJob,
   ReportJobAccepted,
+  ReportOwners,
   ReportStats,
   ReportSummary,
   UnauthorizedResponse
@@ -651,20 +653,29 @@ export const useDismissReportJob = <TError = ErrorType<ErrorResponse | Unauthori
       return useMutation(getDismissReportJobMutationOptions(options));
     }
 
-export const getListReportsUrl = () => {
+export const getListReportsUrl = (params?: ListReportsParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : value.toString())
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/reports`
+  return stringifiedParams.length > 0 ? `/api/reports?${stringifiedParams}` : `/api/reports`
 }
 
 /**
- * @summary List all generated reports
- */
-export const listReports = async ( options?: RequestInit): Promise<ReportSummary[]> => {
+ * Every parameter is optional and every one of them only narrows the result. None of them widens it: this endpoint returns every report to any authenticated caller, and the filters are a convenience, never a permission. Omit a parameter to drop its filter; the client never sends an empty value, because "" means different things to each of these (an empty sort is a 400, an empty search matches everything).
 
-  return customFetch<ReportSummary[]>(getListReportsUrl(),
+ * @summary List all generated reports, optionally filtered and sorted
+ */
+export const listReports = async (params?: ListReportsParams, options?: RequestInit): Promise<ReportSummary[]> => {
+
+  return customFetch<ReportSummary[]>(getListReportsUrl(params),
   {
     ...options,
     method: 'GET'
@@ -677,23 +688,23 @@ export const listReports = async ( options?: RequestInit): Promise<ReportSummary
 
 
 
-export const getListReportsQueryKey = () => {
+export const getListReportsQueryKey = (params?: ListReportsParams,) => {
     return [
-    `/api/reports`
+    `/api/reports`, ...(params ? [params] : [])
     ] as const;
     }
 
 
-export const getListReportsQueryOptions = <TData = Awaited<ReturnType<typeof listReports>>, TError = ErrorType<UnauthorizedResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReports>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getListReportsQueryOptions = <TData = Awaited<ReturnType<typeof listReports>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(params?: ListReportsParams, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReports>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
 
-  const queryKey =  queryOptions?.queryKey ?? getListReportsQueryKey();
+  const queryKey =  queryOptions?.queryKey ?? getListReportsQueryKey(params);
 
 
 
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof listReports>>> = ({ signal }) => listReports({ signal, ...requestOptions });
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listReports>>> = ({ signal }) => listReports(params, { signal, ...requestOptions });
 
 
 
@@ -703,19 +714,98 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type ListReportsQueryResult = NonNullable<Awaited<ReturnType<typeof listReports>>>
-export type ListReportsQueryError = ErrorType<UnauthorizedResponse>
+export type ListReportsQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
 
 /**
- * @summary List all generated reports
+ * @summary List all generated reports, optionally filtered and sorted
  */
 
-export function useListReports<TData = Awaited<ReturnType<typeof listReports>>, TError = ErrorType<UnauthorizedResponse>>(
-  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReports>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export function useListReports<TData = Awaited<ReturnType<typeof listReports>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
+ params?: ListReportsParams, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReports>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
 
-  const queryOptions = getListReportsQueryOptions(options)
+  const queryOptions = getListReportsQueryOptions(params,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getListReportOwnersUrl = () => {
+
+
+
+
+  return `/api/reports/owners`
+}
+
+/**
+ * The option list for the owner filter. It cannot be derived on the client from the reports list, because that list is itself filtered: picking one owner would shrink the options to that owner with no way back. Only PMs who have actually created a report appear here, so this is not a user directory and must not be used as one.
+
+ * @summary The distinct owners of existing reports, for the owner filter
+ */
+export const listReportOwners = async ( options?: RequestInit): Promise<ReportOwners> => {
+
+  return customFetch<ReportOwners>(getListReportOwnersUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListReportOwnersQueryKey = () => {
+    return [
+    `/api/reports/owners`
+    ] as const;
+    }
+
+
+export const getListReportOwnersQueryOptions = <TData = Awaited<ReturnType<typeof listReportOwners>>, TError = ErrorType<UnauthorizedResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReportOwners>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListReportOwnersQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listReportOwners>>> = ({ signal }) => listReportOwners({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listReportOwners>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type ListReportOwnersQueryResult = NonNullable<Awaited<ReturnType<typeof listReportOwners>>>
+export type ListReportOwnersQueryError = ErrorType<UnauthorizedResponse>
+
+
+/**
+ * @summary The distinct owners of existing reports, for the owner filter
+ */
+
+export function useListReportOwners<TData = Awaited<ReturnType<typeof listReportOwners>>, TError = ErrorType<UnauthorizedResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listReportOwners>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getListReportOwnersQueryOptions(options)
 
   const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
 
