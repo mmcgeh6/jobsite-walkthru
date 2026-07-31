@@ -85,6 +85,10 @@ export function validateQuery(
     // reject.
     for (const key of integerParams) {
       const value = req.query[key];
+      // The typeof check is for the compiler, not for the logic: the loop above
+      // has already rejected every non-string, but req.query is typed as
+      // string | string[] | ParsedQs and TypeScript cannot carry that across.
+      // Do not "simplify" it away.
       if (typeof value !== "string" || value === "") continue;
       if (Number.isFinite(Number(value)) && !/^\d+$/.test(value)) {
         res.status(400).json({ error: "Invalid query parameters" });
