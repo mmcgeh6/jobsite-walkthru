@@ -336,6 +336,12 @@ describe("GET /api/reports, rejecting input instead of guessing at it", () => {
     ["an owner of zero", "/?owner=0"],
     ["an empty sort", "/?sort="],
     ["a search over the 120 character limit", "/?search=" + "a".repeat(121)],
+    // Number() accepts all three, so without the canonical-spelling guard each
+    // would silently become a different, entirely valid id: 0x10 is 16, 1e2 is
+    // 100, and the spec says integer while the generated schema says number.
+    ["a hexadecimal project id", "/?project_id=0x10"],
+    ["an exponent-notation owner", "/?owner=1e2"],
+    ["a fractional project id", "/?project_id=3.5"],
   ];
 
   it.each(badRequests)("answers 400 for %s", async (_label, url) => {
@@ -345,14 +351,19 @@ describe("GET /api/reports, rejecting input instead of guessing at it", () => {
     expect(res.body).toEqual({ error: "Invalid query parameters" });
   });
 
-  it("never runs a query when it rejects", async () => {
-    await request(app).get("/?sort=sideways");
+  it.each(badRequests)(
+    "never runs a query when it rejects %s",
+    async (_label, url) => {
+      await request(app).get(url);
 
-    // A 400 that still hit the database would mean the validation ran after the
-    // work, which is the difference between rejecting a request and merely
-    // discarding its answer.
-    expect(builderCalls).toEqual([]);
-  });
+      // A 400 that still hit the database would mean the validation ran after the
+      // work, which is the difference between rejecting a request and merely
+      // discarding its answer. Run over EVERY rejection rather than one of them:
+      // covering only `sort` left a route free to query first and reject later
+      // for any of the other seven.
+      expect(builderCalls).toEqual([]);
+    },
+  );
 
   it("answers 400 for a REPEATED search rather than silently joining it", async () => {
     // The one case the generated schema does not catch on its own, and the
@@ -415,6 +426,11 @@ describe("GET /api/reports/owners", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.has_unowned).toBe(false);
+    // The mock hands back the queued empty result whatever the query asked, so
+    // the assertion above alone would survive the route dropping its WHERE
+    // entirely and reporting has_unowned false for a database full of unowned
+    // reports. The probe has to be asserted, not just its answer.
+    expect(builderCalls).toContain("where:reports.createdBy is null");
   });
 
   it("INNER joins users, the opposite of the list route, and orders by name", async () => {

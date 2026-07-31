@@ -30,7 +30,29 @@ declare global {
  *
  *   const { project_id } = readValidatedQuery(req, ListReportsQueryParams);
  */
-export function validateQuery(schema: ZodType) {
+export interface ValidateQueryOptions {
+  /**
+   * Parameters the schema coerces to a number. They are additionally required
+   * to be written as plain decimal integers.
+   *
+   * This closes a gap the generated schema leaves open. `z.coerce.number()` is
+   * `Number()`, which happily accepts spellings the wire contract never
+   * promised: `?project_id=0x10` becomes 16 and `?owner=1e2` becomes 100, so a
+   * caller asking for one id silently gets a different, entirely valid one.
+   * `?project_id=3.5` is the same class, declared as an integer in the spec and
+   * accepted as a float by the generated schema.
+   *
+   * Listed by name rather than inferred, and applied only to these keys, so a
+   * genuine text search for something like "1e2" is not rejected as a
+   * malformed number.
+   */
+  integerParams?: readonly string[];
+}
+
+export function validateQuery(
+  schema: ZodType,
+  { integerParams = [] }: ValidateQueryOptions = {},
+) {
   return function validateQueryMiddleware(
     req: Request,
     res: Response,
@@ -52,6 +74,19 @@ export function validateQuery(schema: ZodType) {
     // which is the same silent join wearing a different hat.
     for (const value of Object.values(req.query)) {
       if (typeof value !== "string") {
+        res.status(400).json({ error: "Invalid query parameters" });
+        return;
+      }
+    }
+
+    // Only for the declared numeric parameters, and only when the value would
+    // survive as a number: a non-numeric string here is legitimate (owner
+    // accepts the literal "none") and is left to the schema to accept or
+    // reject.
+    for (const key of integerParams) {
+      const value = req.query[key];
+      if (typeof value !== "string" || value === "") continue;
+      if (Number.isFinite(Number(value)) && !/^\d+$/.test(value)) {
         res.status(400).json({ error: "Invalid query parameters" });
         return;
       }

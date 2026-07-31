@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import {
   useListProjects,
@@ -68,16 +68,28 @@ export function ReportFiltersBar({
     setSearchDraft(filters.search);
   }, [filters.search]);
 
+  // The debounce timer must act on the filters as they are WHEN IT FIRES, not
+  // as they were when it was scheduled. Both are recreated by the parent on
+  // every render, so they cannot go in the dependency array (the timer would
+  // restart on each render and never fire), and closing over them directly is
+  // a real bug rather than a lint technicality: type a search, change the
+  // project dropdown inside the 300ms window, and the pending timer emits the
+  // OLD project alongside the new search, silently undoing the choice the PM
+  // just made and fetching the wrong set. A ref is read at fire time, so the
+  // timer sees the change instead of overwriting it.
+  const latest = useRef({ filters, onChange });
+  latest.current = { filters, onChange };
+
   useEffect(() => {
-    if (searchDraft === filters.search) return;
+    if (searchDraft === latest.current.filters.search) return;
     const timer = setTimeout(() => {
-      onChange({ ...filters, search: searchDraft });
+      latest.current.onChange({
+        ...latest.current.filters,
+        search: searchDraft,
+      });
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-    // onChange and filters are recreated per render by the parent; depending on
-    // them would restart the timer on every render and the debounce would never
-    // fire. searchDraft is the only real input.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // searchDraft is genuinely the only input that should (re)start the timer.
   }, [searchDraft]);
 
   const hasActiveFilter = hasActiveFilters(filters);

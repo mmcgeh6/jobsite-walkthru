@@ -106,10 +106,12 @@ describe("the URL drives the request", () => {
 
     renderWithClient(<Home />);
 
+    // Asserted on the LAST request, as a whole URL. "some request eventually
+    // carried owner=3" was the first version of this and it was hollow: it
+    // passed just as well if an unfiltered request also went out and won,
+    // leaving the PM looking at every report under a "mine" filter.
     await waitFor(() =>
-      expect(listRequests(stub).some((url) => url.includes("owner=3"))).toBe(
-        true,
-      ),
+      expect(listRequests(stub).at(-1)).toBe("/api/reports?owner=3"),
     );
     expect(listRequests(stub).some((url) => url.includes("owner=mine"))).toBe(
       false,

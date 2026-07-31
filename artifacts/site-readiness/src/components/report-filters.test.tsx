@@ -27,6 +27,11 @@ const OWNERS = {
   owners: [
     { id: 3, name: "Dana Cruz" },
     { id: 8, name: "Ryan Williamson" },
+    // Deliberately owns NONE of the reports any test stubs. An implementation
+    // that derived the options from the (filtered) reports list would never
+    // offer this name, which is the whole point: without a third owner the
+    // collapse test passed against the broken implementation too.
+    { id: 9, name: "Marta Ibarra" },
   ],
   has_unowned: true,
 };
@@ -117,6 +122,12 @@ describe("the owner control", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("option", { name: /no owner recorded/i }),
+    ).toBeInTheDocument();
+    // The load-bearing one. Marta owns none of the reports the stub returned,
+    // so she can only be here if the options came from the owners endpoint
+    // rather than from the filtered list.
+    expect(
+      screen.getByRole("option", { name: /marta ibarra/i }),
     ).toBeInTheDocument();
   });
 
@@ -232,6 +243,50 @@ describe("the search box", () => {
     // well against a box that fired on every keystroke and happened to end on
     // the right value, which is the failure mode a debounce exists to prevent.
     expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not revert a dropdown change made while the search was still settling", async () => {
+    // The pending debounce timer must read the CURRENT filters when it fires,
+    // not the ones captured when it was scheduled. Type, change a dropdown
+    // inside the 300ms window, and a timer holding a stale copy will emit the
+    // old project alongside the new search, silently undoing a choice the PM
+    // just made and requesting the wrong set.
+    const user = userEvent.setup();
+    stubEndpoints();
+    const onChange = vi.fn();
+
+    // The parent owns filter state, so the test has to behave like one: apply
+    // what the bar emits and re-render with it, exactly as home.tsx does
+    // through the URL.
+    let current = { ...EMPTY_FILTERS };
+    const { rerenderWithClient } = renderWithClient(
+      <ReportFiltersBar
+        filters={current}
+        onChange={onChange}
+        matchCount={2}
+        totalCount={6}
+      />,
+    );
+
+    await user.type(await screen.findByLabelText(/search/i), "cy");
+
+    // A dropdown change lands before the debounce fires.
+    current = { ...current, projectId: 2 };
+    rerenderWithClient(
+      <ReportFiltersBar
+        filters={current}
+        onChange={onChange}
+        matchCount={2}
+        totalCount={6}
+      />,
+    );
+
+    await waitFor(() => expect(onChange).toHaveBeenCalled());
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...EMPTY_FILTERS,
+      projectId: 2,
+      search: "cy",
+    });
   });
 
   it("shows a search restored from the URL rather than an empty box", async () => {

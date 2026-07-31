@@ -53,6 +53,27 @@ describe("reading filters out of a URL", () => {
     }
   });
 
+  it("falls back to every owner for an owner value it cannot act on", () => {
+    // Without this an owner the API layer refuses to send still counts as an
+    // active filter: the bar shows Clear and the counter switches to "N OF M"
+    // while the request goes out unfiltered, so the PM reads every report as a
+    // filtered result. "0x10" is in the list because Number() makes it 16, so
+    // a hand-edited URL would otherwise resolve to a different real owner.
+    for (const raw of ["everyone", "0", "-1", "2.5", "0x10", ""]) {
+      expect(
+        filtersFromSearchParams(new URLSearchParams(`owner=${raw}`)).owner,
+      ).toBe(OWNER_ANY);
+    }
+  });
+
+  it("keeps the owner values it can act on", () => {
+    for (const raw of [OWNER_MINE, OWNER_UNOWNED, "7"]) {
+      expect(
+        filtersFromSearchParams(new URLSearchParams(`owner=${raw}`)).owner,
+      ).toBe(raw);
+    }
+  });
+
   it("falls back to newest for an unrecognised sort rather than passing it on", () => {
     // The API rejects an unknown sort with a 400. Passing it through would turn
     // a stale bookmark into an error page.

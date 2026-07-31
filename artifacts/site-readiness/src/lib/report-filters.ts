@@ -36,6 +36,27 @@ export const EMPTY_FILTERS: ReportFilters = {
 };
 
 /**
+ * Reduce a raw `owner` URL value to one this module can actually act on.
+ *
+ * Anything else becomes "every owner". Without this an owner the API layer
+ * refuses to send, say `?owner=everyone`, still counts as an active filter:
+ * the bar shows a Clear button and the counter switches to "N OF M", while the
+ * request goes out unfiltered. The PM is then looking at every report under a
+ * banner saying the list is filtered, which is worse than either honest
+ * outcome.
+ */
+function sanitiseOwner(raw: string | null): string {
+  if (raw === null || raw === "") return OWNER_ANY;
+  if (raw === OWNER_ANY || raw === OWNER_MINE || raw === OWNER_UNOWNED) {
+    return raw;
+  }
+  const id = Number(raw);
+  // /^\d+$/ rather than Number.isInteger alone: Number("0x10") is 16, so a
+  // hand-edited URL would otherwise resolve to a different real owner.
+  return /^\d+$/.test(raw) && id > 0 ? raw : OWNER_ANY;
+}
+
+/**
  * Read filters out of a URL query string.
  *
  * Anything unrecognised falls back to the default rather than throwing. A URL
@@ -60,7 +81,7 @@ export function filtersFromSearchParams(
       projectId > 0
         ? projectId
         : null,
-    owner: params.get("owner") ?? OWNER_ANY,
+    owner: sanitiseOwner(params.get("owner")),
     sort: rawSort === SORT_OLDEST ? SORT_OLDEST : SORT_NEWEST,
   };
 }

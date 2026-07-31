@@ -154,7 +154,11 @@ router.get("/owners", async (req: Request, res: Response) => {
 // GET /api/reports
 router.get(
   "/",
-  validateQuery(ListReportsQueryParams),
+  validateQuery(ListReportsQueryParams, {
+    // Both coerce to numbers, so both need the canonical-spelling check. See
+    // ValidateQueryOptions: without it ?project_id=0x10 quietly becomes 16.
+    integerParams: ["project_id", "owner"],
+  }),
   async (req: Request, res: Response) => {
     try {
       const { project_id, search, owner, sort } = readValidatedQuery(
