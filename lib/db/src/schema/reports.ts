@@ -60,6 +60,23 @@ export const reportsTable = pgTable(
     // move: it is what the list sorts on and what the PM recognises a report
     // by.
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    // Who last changed what this report SAYS, as opposed to createdBy, which is
+    // who filmed the walkthrough. Both are needed and neither substitutes for
+    // the other: a report is a client deliverable that any signed-in PM can now
+    // edit, so a statement that turns out to be wrong has to be traceable to
+    // the person who wrote it, not to the person whose video it came from.
+    //
+    // Nullable permanently, for the same two reasons createdBy is: every report
+    // that existed before this column, and any editor whose account is later
+    // deleted. Anything reading it must handle null.
+    //
+    // `onDelete: "set null"` matches createdBy deliberately. CASCADE here would
+    // delete the general contractor's report because a PM left, which is
+    // absurd; the cost of SET NULL is losing the attribution, so deactivate
+    // users rather than deleting them if that attribution ever has to survive.
+    updatedBy: integer("updated_by").references(() => usersTable.id, {
+      onDelete: "set null",
+    }),
     // The revision the file at pdfPath was rendered from. The PDF is stale iff
     // this differs from `revision`, and the download route rebuilds it then.
     //

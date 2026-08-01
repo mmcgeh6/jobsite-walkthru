@@ -229,7 +229,7 @@ describe("PATCH /:reportId", () => {
 
     const res = await request(app)
       .patch("/5")
-      .send({ summary: "The east bay slab is cured." });
+      .send({ expected_revision: 2, summary: "The east bay slab is cured." });
 
     expect(res.status).toBe(200);
 
@@ -247,7 +247,9 @@ describe("PATCH /:reportId", () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
-    await request(app).patch("/5").send({ summary: "corrected" });
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
 
     const written = setOn("");
     // A plain number here would mean the route read the revision first and
@@ -262,7 +264,9 @@ describe("PATCH /:reportId", () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
-    await request(app).patch("/5").send({ summary: "corrected" });
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
 
     // now(), not `new Date()`. The column default and the migration backfill
     // both come from Postgres, and this value is printed on the PDF beside the
@@ -278,7 +282,9 @@ describe("PATCH /:reportId", () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
-    await request(app).patch("/5").send({ summary: "corrected" });
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
 
     // Scoped to the UPDATE chain, not asserted against the whole tape.
     //
@@ -296,14 +302,21 @@ describe("PATCH /:reportId", () => {
     const whereAfterUpdate = builderCalls
       .slice(updateAt)
       .find((call) => call.startsWith("where:"));
-    expect(whereAfterUpdate).toBe("where:reports.id = 5");
+    // Both terms: the row being written AND the revision it is allowed to be
+    // written from. Dropping either is a different bug (rewriting every report,
+    // or overwriting somebody else's edit) and both are silent.
+    expect(whereAfterUpdate).toBe(
+      "where:(reports.id = 5 and reports.revision = 2)",
+    );
   });
 
   it("clears walkthrough_date when sent an explicit null", async () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
-    const res = await request(app).patch("/5").send({ walkthrough_date: null });
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, walkthrough_date: null });
 
     expect(res.status).toBe(200);
     // null, not undefined and not absent. drizzle drops undefined from a .set(),
@@ -316,7 +329,9 @@ describe("PATCH /:reportId", () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
-    const res = await request(app).patch("/5").send({ summary: "corrected" });
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
 
     expect(res.body.id).toBe(5);
     expect(res.body.revision).toBe(2);
@@ -327,7 +342,9 @@ describe("PATCH /:reportId", () => {
   it("404s an unknown report without writing a response body from nothing", async () => {
     returningResults = [[]]; // the UPDATE matched no row
 
-    const res = await request(app).patch("/9999").send({ summary: "x" });
+    const res = await request(app)
+      .patch("/9999")
+      .send({ expected_revision: 2, summary: "x" });
 
     expect(res.status).toBe(404);
     // The second half of this test's name. A route that fell through into
@@ -340,7 +357,7 @@ describe("PATCH /:reportId", () => {
   });
 
   it("rejects a body with no usable fields", async () => {
-    const res = await request(app).patch("/5").send({});
+    const res = await request(app).patch("/5").send({ expected_revision: 2 });
 
     expect(res.status).toBe(400);
     // Nothing reached the database. A 400 that still ran the UPDATE would have
@@ -351,7 +368,7 @@ describe("PATCH /:reportId", () => {
   it("rejects a status outside the agreed vocabulary", async () => {
     const res = await request(app)
       .patch("/5")
-      .send({ overall_status: "NEEDS ATTENTION" });
+      .send({ expected_revision: 2, overall_status: "NEEDS ATTENTION" });
 
     expect(res.status).toBe(400);
     expect(builderCalls).toHaveLength(0);
@@ -360,7 +377,9 @@ describe("PATCH /:reportId", () => {
   it("rejects a report id that only starts with digits", async () => {
     // parseInt("5abc") is 5. On a read route that meant serving report 5 for a
     // URL that does not exist; on this one it would mean EDITING report 5.
-    const res = await request(app).patch("/5abc").send({ summary: "x" });
+    const res = await request(app)
+      .patch("/5abc")
+      .send({ expected_revision: 2, summary: "x" });
 
     expect(res.status).toBe(400);
     expect(builderCalls).toHaveLength(0);
@@ -369,27 +388,38 @@ describe("PATCH /:reportId", () => {
 
 describe("PATCH /:reportId/findings/:findingId", () => {
   it("matches the finding on its own id AND its report", async () => {
-    returningResults = [[{ id: 91 }]];
-    queryResults = [[], ...responseRows()];
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
 
     const res = await request(app)
       .patch("/3/findings/91")
-      .send({ title: "Slab edge undercut" });
+      .send({ expected_revision: 2, title: "Slab edge undercut" });
 
     expect(res.status).toBe(200);
     // Both terms, both values. Without the report_id term any report's URL
     // reaches any finding, so /reports/3/findings/91 would rewrite a finding
     // that belongs to report 5 and answer 200.
-    const where = builderCalls.find((call) => call.startsWith("tx:where:"));
+    // The findings WHERE specifically. The parent's guarded bump now runs first
+    // inside the same transaction, so the first tx:where: on the tape is the
+    // report's, not this one.
+    const where = builderCalls.find((call) =>
+      call.startsWith("tx:where:(findings."),
+    );
     expect(where).toContain("findings.id = 91");
     expect(where).toContain("findings.reportId = 3");
   });
 
   it("bumps the parent report's revision through the SAME transaction handle", async () => {
-    returningResults = [[{ id: 91 }]];
-    queryResults = [[], ...responseRows()];
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
 
-    await request(app).patch("/3/findings/91").send({ title: "Corrected" });
+    await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Corrected" });
 
     expect(builderCalls).toContain("transaction");
     expect(builderCalls).toContain("tx:update:findings");
@@ -402,10 +432,14 @@ describe("PATCH /:reportId/findings/:findingId", () => {
   });
 
   it("increments the parent revision in SQL here too", async () => {
-    returningResults = [[{ id: 91 }]];
-    queryResults = [[], ...responseRows()];
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
 
-    await request(app).patch("/3/findings/91").send({ title: "Corrected" });
+    await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Corrected" });
 
     const reportSet = setValues.find(
       (entry) => entry.chain === "tx:" && "revision" in entry.values,
@@ -413,16 +447,20 @@ describe("PATCH /:reportId/findings/:findingId", () => {
     expect(describeCondition(reportSet?.values.revision)).toBe(
       "reports.revision + 1",
     );
-    expect(reportSet?.values.updatedAt).toBeInstanceOf(Date);
+    // now(), for the same reason the report route uses it: one clock writes
+    // this column, and it is printed on the PDF.
+    expect(describeCondition(reportSet?.values.updatedAt)).toBe("now()");
   });
 
   it("writes only the finding fields the caller sent", async () => {
-    returningResults = [[{ id: 91 }]];
-    queryResults = [[], ...responseRows()];
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
 
     await request(app)
       .patch("/3/findings/91")
-      .send({ status: "COMPLETE", trade: null });
+      .send({ expected_revision: 2, status: "COMPLETE", trade: null });
 
     const written = setValues.find(
       (entry) => entry.chain === "tx:" && !("revision" in entry.values),
@@ -433,31 +471,97 @@ describe("PATCH /:reportId/findings/:findingId", () => {
     expect(written).not.toHaveProperty("description");
   });
 
-  it("404s and bumps nothing when the finding belongs to another report", async () => {
-    returningResults = [[]]; // the UPDATE matched no row
+  it("404s and rolls the parent bump back when the finding belongs to another report", async () => {
+    // The parent bump succeeds (the report exists and the revision matches);
+    // the finding update matches nothing.
+    returningResults = [[{ id: 5 }], []];
 
     const res = await request(app)
       .patch("/3/findings/91")
-      .send({ title: "Corrected" });
+      .send({ expected_revision: 2, title: "Corrected" });
 
     expect(res.status).toBe(404);
-    // The revision must NOT move. Bumping it here would mark every PDF of an
-    // untouched report stale on a request that changed nothing, and would do it
-    // on exactly the requests that are probing for findings they cannot reach.
-    expect(builderCalls).not.toContain("tx:update:reports");
+    expect(res.body).toEqual({ error: "Finding not found" });
+    // The parent bump DID run, because it goes first so the concurrency guard
+    // is checked before anything is written, and it is undone by the throw that
+    // rolls the transaction back. What this pins is that the bump and the
+    // finding write share ONE transaction handle, which is what makes that
+    // rollback possible; committing the bump alone would mark every PDF of an
+    // untouched report stale on a request that changed nothing.
+    expect(builderCalls).toContain("tx:update:reports");
+    expect(builderCalls).not.toContain("update:reports");
+    // And the route stopped there rather than building a response.
+    expect(builderCalls.filter((call) => call.startsWith("select"))).toEqual(
+      [],
+    );
+  });
+
+  it("409s a finding edit made against a stale revision", async () => {
+    // The guarded parent bump matches no row.
+    returningResults = [[]];
+
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 1, title: "Corrected" });
+
+    expect(res.status).toBe(409);
+    // The finding is never touched: the guard runs before any write.
+    expect(builderCalls).not.toContain("tx:update:findings");
+  });
+
+  it("409s a report edit made against a stale revision, and says so", async () => {
+    // The UPDATE matched nothing because of the revision term...
+    returningResults = [[]];
+    // ...and the report itself does exist.
+    queryResults = [[{ id: 5 }]];
+
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 1, summary: "corrected" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/changed while you were editing/i);
+  });
+
+  it("still 404s when the report genuinely does not exist", async () => {
+    // Zero rows for the same reason shape, but nothing behind it. Answering 409
+    // here would send a PM hunting a conflict on a report that is not there;
+    // answering 404 for a stale revision would send them hunting a report
+    // sitting right in front of them.
+    returningResults = [[]];
+    queryResults = [[]];
+
+    const res = await request(app)
+      .patch("/9999")
+      .send({ expected_revision: 1, summary: "corrected" });
+
+    expect(res.status).toBe(404);
+  });
+
+  it("rejects a body carrying only the concurrency token", async () => {
+    // expected_revision is REQUIRED, so without the controlKeys exclusion every
+    // body would satisfy the emptiness guard by carrying it alone: a request
+    // asking for nothing to change would burn a revision and mark the PDF
+    // stale.
+    const res = await request(app).patch("/5").send({ expected_revision: 2 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
   });
 
   it("rejects a non-numeric finding id", async () => {
     const res = await request(app)
       .patch("/3/findings/91x")
-      .send({ title: "x" });
+      .send({ expected_revision: 2, title: "x" });
 
     expect(res.status).toBe(400);
     expect(builderCalls).toHaveLength(0);
   });
 
   it("rejects an empty finding patch", async () => {
-    const res = await request(app).patch("/3/findings/91").send({});
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2 });
 
     expect(res.status).toBe(400);
     expect(builderCalls).toHaveLength(0);

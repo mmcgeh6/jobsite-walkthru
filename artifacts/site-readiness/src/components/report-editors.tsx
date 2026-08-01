@@ -38,6 +38,13 @@ import {
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
+import {
+  clearDraft,
+  draftKey,
+  hasDraft,
+  readDraft,
+  writeDraft,
+} from "@/lib/draft-stash";
 
 // The edit surface for a report, one section at a time.
 //
@@ -108,6 +115,58 @@ function useUnsavedChangesWarning(dirty: boolean) {
 }
 
 /**
+ * Keep an in-progress draft somewhere that survives the component unmounting.
+ *
+ * The beforeunload guard above only fires on a real page unload. It cannot see
+ * "Back to Dashboard" (wouter routes in-process) or the session expiring (the
+ * auth redirect unmounts this page), and those are the two ways a PM's typing
+ * actually disappears. Recorded on the card as a gap; this closes it.
+ *
+ * Persisted only while the editor is OPEN and the draft is DIRTY, and cleared
+ * the moment it stops being either, so a stale stash cannot outlive the edit and
+ * resurrect old text weeks later.
+ */
+function useDraftStash(
+  reportId: number,
+  section: string,
+  editing: boolean,
+  dirty: boolean,
+  draft: unknown,
+) {
+  const key = draftKey(reportId, section);
+  const [stashed, setStashed] = useState(() => hasDraft(key));
+  // Serialised once, and used as the effect's dependency. Depending on the
+  // draft object itself would re-run this on every render, because it gets a
+  // new identity each time.
+  const serialized = JSON.stringify(draft);
+
+  useEffect(() => {
+    if (!editing) return;
+    if (dirty) {
+      writeDraft(key, serialized);
+      setStashed(true);
+    } else {
+      clearDraft(key);
+      setStashed(false);
+    }
+  }, [key, editing, dirty, serialized]);
+
+  return {
+    /** True when this section has work waiting that was never saved. */
+    stashed,
+    /** What to open the editor with: the stashed draft, or the stored value. */
+    restore<T>(fallback: T): T {
+      return readDraft<T>(key) ?? fallback;
+    },
+    /** Called on a successful save and on an explicit discard. */
+    forget() {
+      clearDraft(key);
+      setStashed(false);
+    },
+  };
+}
+
+/**
  * The button row every editor ends with, plus the two things that are easy to
  * leave out and expensive to leave out.
  *
@@ -116,22 +175,41 @@ function useUnsavedChangesWarning(dirty: boolean) {
  * PM who loses connectivity on a jobsite does not also lose the paragraph they
  * just typed.
  */
+/**
+ * Did this save fail because somebody else got there first?
+ *
+ * Read structurally rather than by importing the client's ApiError, which the
+ * package does not re-export. A 409 needs different words from a 500: the
+ * request was fine, the report simply moved.
+ */
+function isConflict(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { status?: unknown }).status === 409
+  );
+}
+
 function EditorActions({
   save,
   isPending,
   isError,
+  error,
   isDirty,
   onSave,
   onCancel,
+  onReload,
   label,
 }: {
   save: SaveState<unknown>;
   isPending: boolean;
   isError: boolean;
+  error: unknown;
   /** Whether the draft differs from what is stored, valid or not. */
   isDirty: boolean;
   onSave: () => void;
   onCancel: () => void;
+  onReload: () => void;
   label: string;
 }) {
   const reasonId = useId();
@@ -162,7 +240,26 @@ function EditorActions({
 
   return (
     <div className="mt-4 space-y-2">
-      {isError && (
+      {isError && isConflict(error) && (
+        <div
+          role="alert"
+          className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2"
+        >
+          <p>
+            Somebody else edited this report while you had it open, so nothing
+            was saved. Your changes are still here.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={onReload}
+            className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+          >
+            Load their version
+          </Button>
+        </div>
+      )}
+      {isError && !isConflict(error) && (
         <p
           role="alert"
           className="text-sm font-medium text-destructive border-2 border-destructive bg-destructive/10 p-3"
@@ -219,12 +316,15 @@ function EditButton({
   label,
   buttonRef,
   saved,
+  stashed,
 }: {
   onClick: () => void;
   label: string;
   buttonRef?: React.Ref<HTMLButtonElement>;
   /** True from a successful save until this editor is opened again. */
   saved?: boolean;
+  /** True when a draft from an earlier visit is waiting to be reopened. */
+  stashed?: boolean;
 }) {
   return (
     <span className="inline-flex items-center gap-2">
@@ -272,6 +372,17 @@ function EditButton({
           Saved
         </span>
       )}
+      {/* Otherwise a restored draft is a surprise: the PM returns to a page that
+          looks unchanged, opens the editor and finds different text. This says
+          the work is still there before they open anything. */}
+      {stashed && !saved && (
+        <span
+          role="status"
+          className="font-mono text-xs uppercase text-amber-700 dark:text-amber-500"
+        >
+          Unsaved changes
+        </span>
+      )}
     </span>
   );
 }
@@ -304,7 +415,7 @@ function applyReportUpdate(
 
 function useReportEdit(reportId: number, onSaved: () => void) {
   const queryClient = useQueryClient();
-  return usePatchReport({
+  const mutation = usePatchReport({
     mutation: {
       onSuccess: (updated: Report) => {
         applyReportUpdate(queryClient, reportId, updated);
@@ -312,6 +423,22 @@ function useReportEdit(reportId: number, onSaved: () => void) {
       },
     },
   });
+  return { ...mutation, reload: () => reloadReport(queryClient, reportId) };
+}
+
+/**
+ * Pull the current report down, leaving the open draft alone.
+ *
+ * Offered after a 409 so the PM can see what the other person wrote before
+ * deciding what to keep. It deliberately does NOT touch the draft: replacing
+ * their text with somebody else's is the outcome the conflict check exists to
+ * prevent, and doing it automatically would just move the loss one step later.
+ */
+function reloadReport(
+  queryClient: ReturnType<typeof useQueryClient>,
+  reportId: number,
+) {
+  queryClient.invalidateQueries({ queryKey: getGetReportQueryKey(reportId) });
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
@@ -319,19 +446,18 @@ export function SummaryEditor({ report }: { report: Report }) {
   const [draft, setDraft] = useState(report.summary);
   const fieldId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
-    report.id,
-    () => setEditing(false),
-  );
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
 
   const open = () => {
-    setDraft(report.summary);
+    setDraft(stash.restore(report.summary));
     reset();
     setEditing(true);
   };
 
   const save = summarySaveState(report, draft);
   const dirty = summaryIsDirty(report, draft);
+  const stash = useDraftStash(report.id, "summary", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -348,6 +474,7 @@ export function SummaryEditor({ report }: { report: Report }) {
           label="the executive summary"
           buttonRef={editButtonRef}
           saved={isSuccess}
+          stashed={stash.stashed}
         />
       </div>
     );
@@ -372,7 +499,12 @@ export function SummaryEditor({ report }: { report: Report }) {
         isPending={isPending}
         isError={isError}
         isDirty={dirty}
-        onCancel={() => setEditing(false)}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
           mutate({ reportId: report.id, data: save.patch });
@@ -391,10 +523,8 @@ export function ActionItemsEditor({ report }: { report: Report }) {
   // association. Every other editor here already derives from useId.
   const itemsId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
-    report.id,
-    () => setEditing(false),
-  );
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
 
   const open = () => {
     // A report the model gave no action items opened an editor with no fields
@@ -405,7 +535,11 @@ export function ActionItemsEditor({ report }: { report: Report }) {
     // if left empty, and an all-blank draft is not dirty, so this costs nothing
     // when the PM changes their mind. Found by the frontend review.
     setDraft(
-      report.action_items_for_gc.length > 0 ? report.action_items_for_gc : [""],
+      stash.restore(
+        report.action_items_for_gc.length > 0
+          ? report.action_items_for_gc
+          : [""],
+      ),
     );
     reset();
     setEditing(true);
@@ -413,6 +547,7 @@ export function ActionItemsEditor({ report }: { report: Report }) {
 
   const save = actionItemsSaveState(report, draft);
   const dirty = actionItemsAreDirty(report, draft);
+  const stash = useDraftStash(report.id, "action-items", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -440,6 +575,7 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           label="the action items"
           buttonRef={editButtonRef}
           saved={isSuccess}
+          stashed={stash.stashed}
         />
       </div>
     );
@@ -510,7 +646,12 @@ export function ActionItemsEditor({ report }: { report: Report }) {
         isPending={isPending}
         isError={isError}
         isDirty={dirty}
-        onCancel={() => setEditing(false)}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
           mutate({ reportId: report.id, data: save.patch });
@@ -530,22 +671,23 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   const dateId = useId();
   const statusId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
-    report.id,
-    () => setEditing(false),
-  );
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
 
   const open = () => {
-    setDraft({
-      overallStatus: report.overall_status,
-      walkthroughDate: report.walkthrough_date ?? "",
-    });
+    setDraft(
+      stash.restore({
+        overallStatus: report.overall_status,
+        walkthroughDate: report.walkthrough_date ?? "",
+      }),
+    );
     reset();
     setEditing(true);
   };
 
   const save = reportDetailsSaveState(report, draft);
   const dirty = reportDetailsIsDirty(report, draft);
+  const stash = useDraftStash(report.id, "details", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -555,6 +697,7 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
         label="the overall status and date"
         buttonRef={editButtonRef}
         saved={isSuccess}
+        stashed={stash.stashed}
       />
     );
   }
@@ -617,7 +760,12 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
         isPending={isPending}
         isError={isError}
         isDirty={dirty}
-        onCancel={() => setEditing(false)}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
           mutate({ reportId: report.id, data: save.patch });
@@ -650,14 +798,16 @@ export function FindingEditor({
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const queryClient = useQueryClient();
-  const { mutate, isPending, isError, isSuccess, reset } = usePatchFinding({
-    mutation: {
-      onSuccess: (updated: Report) => {
-        queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
-        setEditing(false);
+  const reload = () => reloadReport(queryClient, report.id);
+  const { mutate, isPending, isError, isSuccess, error, reset } =
+    usePatchFinding({
+      mutation: {
+        onSuccess: (updated: Report) => {
+          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+          setEditing(false);
+        },
       },
-    },
-  });
+    });
 
   // Keeps the draft honest when the finding changes underneath a closed
   // editor, which happens on every successful save of any other section: the
@@ -668,8 +818,15 @@ export function FindingEditor({
     if (!editing) setDraft(findingDraftFrom(finding));
   }, [finding, editing]);
 
-  const save = findingSaveState(finding, draft);
+  const save = findingSaveState(report, finding, draft);
   const dirty = findingIsDirty(finding, draft);
+  const stash = useDraftStash(
+    report.id,
+    `finding-${finding.id}`,
+    editing,
+    dirty,
+    draft,
+  );
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -680,8 +837,9 @@ export function FindingEditor({
           <EditButton
             buttonRef={editButtonRef}
             saved={isSuccess}
+            stashed={stash.stashed}
             onClick={() => {
-              setDraft(findingDraftFrom(finding));
+              setDraft(stash.restore(findingDraftFrom(finding)));
               reset();
               setEditing(true);
             }}
@@ -785,7 +943,12 @@ export function FindingEditor({
         isPending={isPending}
         isError={isError}
         isDirty={dirty}
-        onCancel={() => setEditing(false)}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
           mutate({

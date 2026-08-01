@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -61,6 +61,8 @@ const baseReport: Report = {
   created_by_name: "Garrett Harman",
   revision: 2,
   updated_at: "2026-02-01T00:00:00.000Z",
+  updated_by: 3,
+  updated_by_name: "Garrett Harman",
 };
 
 /**
@@ -90,8 +92,20 @@ function Harness({
   return <>{render(data ?? initial)}</>;
 }
 
+// Drafts now survive the component unmounting, on purpose, which means they
+// also survive one test into the next: jsdom keeps sessionStorage for the whole
+// file and every test here edits report 5. Without this, a draft left behind by
+// an earlier test reopens inside a later one and its assertions quietly describe
+// somebody else's setup.
+beforeEach(() => {
+  window.sessionStorage.clear();
+});
+
 const body = (call: { body?: string }) =>
   JSON.parse(call.body ?? "null") as unknown;
+
+/** The concurrency token every patch carries; baseReport is at revision 2. */
+const REV = { expected_revision: 2 };
 
 describe("SummaryEditor", () => {
   it("sends only the summary, trimmed, and shows the saved value", async () => {
@@ -127,7 +141,7 @@ describe("SummaryEditor", () => {
     expect(patches[0].url).toBe("/api/reports/5");
     // Trimmed, and alone. A component sending { summary, overall_status,
     // action_items_for_gc, walkthrough_date } would pass a URL-only assertion.
-    expect(body(patches[0])).toEqual({ summary: "The slab is cured." });
+    expect(body(patches[0])).toEqual({ ...REV, summary: "The slab is cured." });
   });
 
   it("disables Save and says why when nothing changed", async () => {
@@ -350,6 +364,172 @@ describe("SummaryEditor", () => {
   });
 });
 
+describe("a draft outliving the page it was typed on", () => {
+  // The beforeunload guard only fires on a real page unload, which "Back to
+  // Dashboard" is not (wouter routes in-process) and neither is the session
+  // expiring (the auth redirect unmounts this page). Those are the two ways a
+  // PM's typing actually disappeared, and this is what closes them.
+
+  it("restores a draft after the page unmounts and comes back", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+
+    const first = renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "Typed on a jobsite.");
+
+    // Navigating away. Nothing was saved: no PATCH went out.
+    first.unmount();
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    // Announced BEFORE anything is opened, so a restored draft is not a
+    // surprise the PM discovers by accident.
+    expect(await screen.findByText(/unsaved changes/i)).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    expect(screen.getByRole("textbox")).toHaveValue("Typed on a jobsite.");
+  });
+
+  it("keeps nothing once the draft matches what is stored again", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+
+    const first = renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.type(screen.getByRole("textbox"), " extra");
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), baseReport.summary);
+    first.unmount();
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    // A stash that outlives the edit would resurrect old text weeks later.
+    expect(screen.queryByText(/unsaved changes/i)).not.toBeInTheDocument();
+  });
+
+  it("forgets the draft when the PM discards it", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+
+    const first = renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.type(screen.getByRole("textbox"), " and gone");
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+    await user.click(screen.getByRole("button", { name: /discard changes/i }));
+    first.unmount();
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    // Discarding has to mean it, or the text the PM deliberately threw away
+    // comes back the next time they open the section.
+    expect(screen.queryByText(/unsaved changes/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("when somebody else edited first", () => {
+  it("says what happened and offers their version, keeping the draft", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse({ error: "conflict" }, { status: 409 }));
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    // Different words from a 500: the request was fine, the report moved.
+    // Telling a PM to "try again" here would just overwrite the other person.
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/somebody else edited this report/i);
+    expect(alert).not.toHaveTextContent(/try again/i);
+    expect(
+      screen.getByRole("button", { name: /load their version/i }),
+    ).toBeInTheDocument();
+    // And their own work is untouched.
+    expect(screen.getByRole("textbox")).toHaveValue("My version.");
+  });
+
+  it("sends the revision the draft was opened against", async () => {
+    const user = userEvent.setup();
+    const fetchStub = stubFetch(() => jsonResponse(baseReport));
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "Corrected.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    await waitFor(() =>
+      expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(
+        1,
+      ),
+    );
+    const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
+    // 2, the fixture's revision. Sending anything else, or nothing, would make
+    // the server's guard either useless or permanently wrong.
+    expect(body(patch)).toMatchObject({ expected_revision: 2 });
+  });
+});
+
 describe("where focus goes when a section flips mode", () => {
   // Clicking Edit destroys the button that was clicked. Without explicit
   // handling the browser drops focus to <body>, so a keyboard or screen reader
@@ -485,7 +665,10 @@ describe("FindingEditor", () => {
     // against a component that sent the position and edited whichever finding
     // happened to sit in that slot.
     expect(patch.url).toBe("/api/reports/5/findings/91");
-    expect(body(patch)).toEqual({ title: "Slab edge undercut at grid C4" });
+    expect(body(patch)).toEqual({
+      ...REV,
+      title: "Slab edge undercut at grid C4",
+    });
   });
 
   it("sends only the field that changed", async () => {
@@ -506,7 +689,7 @@ describe("FindingEditor", () => {
       ),
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
-    expect(body(patch)).toEqual({ location: "West bay" });
+    expect(body(patch)).toEqual({ ...REV, location: "West bay" });
   });
 
   it("clears the trade with an explicit null", async () => {
@@ -527,7 +710,7 @@ describe("FindingEditor", () => {
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
     // null, not "". The server stores exactly what it is sent, and "" would
     // render as an empty TRADE row in the PDF instead of no row at all.
-    expect(body(patch)).toEqual({ trade: null });
+    expect(body(patch)).toEqual({ ...REV, trade: null });
   });
 
   it("refuses to save a finding with an empty required field, and says which", async () => {
@@ -579,6 +762,7 @@ describe("ActionItemsEditor", () => {
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
     expect(body(patch)).toEqual({
+      ...REV,
       action_items_for_gc: ["Cure the slab", "Clear the approach"],
     });
   });
@@ -610,7 +794,7 @@ describe("ActionItemsEditor", () => {
       ),
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
-    expect(body(patch)).toEqual({ action_items_for_gc: [] });
+    expect(body(patch)).toEqual({ ...REV, action_items_for_gc: [] });
   });
 
   it("offers the editor on a report the model gave no action items", async () => {
@@ -662,7 +846,7 @@ describe("ReportDetailsEditor", () => {
       ),
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
-    expect(body(patch)).toEqual({ overall_status: "COMPLETE" });
+    expect(body(patch)).toEqual({ ...REV, overall_status: "COMPLETE" });
   });
 
   it("clears the walkthrough date with an explicit null", async () => {
@@ -688,6 +872,6 @@ describe("ReportDetailsEditor", () => {
       ),
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
-    expect(body(patch)).toEqual({ walkthrough_date: null });
+    expect(body(patch)).toEqual({ ...REV, walkthrough_date: null });
   });
 });

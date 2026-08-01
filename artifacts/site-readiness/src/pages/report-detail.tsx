@@ -254,7 +254,14 @@ export function ReportDetail() {
                   />
                   {report.revision === 1
                     ? "1 (original)"
-                    : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}`}
+                    : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}${
+                        // Named when we know who, silent when we do not. "edited
+                        // by unknown" would be noise on every report edited
+                        // before attribution existed.
+                        report.updated_by_name
+                          ? ` by ${report.updated_by_name}`
+                          : ""
+                      }`}
                 </div>
               </div>
               <ReportDetailsEditor report={report} />

@@ -12,6 +12,12 @@ import type { FindingUpdateInputStatus } from './findingUpdateInputStatus';
  */
 export interface FindingUpdateInput {
   /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the PARENT REPORT has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
+  /**
      * @minLength 1
      * @maxLength 200
      */

@@ -32,8 +32,19 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
-  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current. */
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.
+  Also the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between. */
   revision: number;
+  /**
+     * Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.
+     * @nullable
+     */
+  updated_by: number | null;
+  /**
+     * Display name of the last editor, or null when updated_by is null
+     * @nullable
+     */
+  updated_by_name: string | null;
   /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
   updated_at: string;
 }

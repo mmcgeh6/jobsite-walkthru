@@ -506,6 +506,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            Somebody else edited this report after the caller loaded it, so
+            expected_revision no longer matches. Nothing was written. The client
+            should refetch and let the person decide what to keep.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /reports/{reportId}/findings/{findingId}:
     patch:
@@ -557,6 +566,15 @@ paths:
             The two are deliberately the same answer, because telling them
             apart would confirm the existence of a finding under a report the
             caller guessed at.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            Somebody else edited this report after the caller loaded it, so
+            expected_revision no longer matches. Nothing was written. The client
+            should refetch and let the person decide what to keep.
           content:
             application/json:
               schema:
@@ -797,12 +815,23 @@ components:
     # document a general contractor is meant to read.
     ReportUpdateInput:
       type: object
-      minProperties: 1
+      minProperties: 2
       description: >-
-        Report-level fields a PM may correct. Every property is optional and
-        only the ones present are written, so a client can send one field
-        without having to round-trip the rest.
+        Report-level fields a PM may correct. Every field except
+        expected_revision is optional and only the ones present are written, so
+        a client can send one field without having to round-trip the rest.
       properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The revision the caller was looking at when they made this edit.
+            REQUIRED. The write is refused with 409 if the report has moved on
+            since, so a save cannot silently overwrite somebody else's.
+
+            It does not count as an edit: a body carrying only this is still a
+            400, because it asks for nothing to change. validate-body.ts
+            enforces that (see `controlKeys`), since the generated zod cannot.
         summary:
           type: string
           minLength: 1
@@ -828,17 +857,30 @@ components:
           description: >-
             Free text as the model transcribed it, not a date type. Null clears
             it, which is the honest value when the PM never said a date.
+      required:
+        - expected_revision
       additionalProperties: false
 
     FindingUpdateInput:
       type: object
-      minProperties: 1
+      minProperties: 2
       description: >-
         Fields of a single finding a PM may correct. timestamp and
         screenshot_url are absent on purpose: both point at a specific moment of
         video, and letting text drift from the frame it was extracted from is
         how a report starts describing a picture it is not showing.
       properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The revision the caller was looking at when they made this edit.
+            REQUIRED. The write is refused with 409 if the PARENT REPORT has moved on
+            since, so a save cannot silently overwrite somebody else's.
+
+            It does not count as an edit: a body carrying only this is still a
+            400, because it asks for nothing to change. validate-body.ts
+            enforces that (see `controlKeys`), since the generated zod cannot.
         title:
           type: string
           minLength: 1
@@ -857,6 +899,8 @@ components:
         trade:
           type: ["string", "null"]
           maxLength: 100
+      required:
+        - expected_revision
       additionalProperties: false
 
     Finding:
@@ -961,6 +1005,19 @@ components:
             Starts at 1 and increments on every edit that changes what the
             report says. It is printed on the PDF, which is what lets a reader
             holding two copies of the same report tell which one is current.
+
+            Also the concurrency token: send it back as expected_revision on a
+            PATCH and the write is refused with 409 if anyone edited in between.
+        updated_by:
+          type: ["integer", "null"]
+          description: >-
+            Id of the PM who last changed what this report says. Distinct from
+            created_by, which is who filmed the walkthrough; both matter and
+            neither substitutes for the other. Null for a report nobody has
+            edited, and for one whose editor has since been deleted.
+        updated_by_name:
+          type: ["string", "null"]
+          description: Display name of the last editor, or null when updated_by is null
         updated_at:
           type: string
           description: >-
@@ -978,6 +1035,11 @@ components:
         - created_at
         - revision
         - updated_at
+        # Required but nullable, for the same reason created_by is: a client
+        # that cannot see them is talking to a stale API, which is a different
+        # problem from a report nobody has edited.
+        - updated_by
+        - updated_by_name
         # Required but nullable. The server always emits both, so a client that
         # cannot see them is talking to a stale API, which is a different problem
         # from a report that genuinely has no owner. Keeping them optional made

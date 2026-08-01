@@ -37,6 +37,8 @@ const report: Report = {
   created_by_name: "Garrett Harman",
   revision: 2,
   updated_at: "2026-02-01T00:00:00.000Z",
+  updated_by: 3,
+  updated_by_name: "Garrett Harman",
 };
 
 const finding: Finding = {
@@ -156,7 +158,12 @@ describe("summarySaveState", () => {
     const state = summarySaveState(report, "  The slab is cured now.  ");
     expect(state).toEqual({
       kind: "ready",
-      patch: { summary: "The slab is cured now." },
+      // The concurrency token rides along on every patch: the server refuses
+      // the write if the report moved on since this draft was opened.
+      patch: {
+        expected_revision: report.revision,
+        summary: "The slab is cured now.",
+      },
     });
   });
 
@@ -212,7 +219,7 @@ describe("reportDetailsSaveState", () => {
     });
     expect(state).toEqual({
       kind: "ready",
-      patch: { overall_status: "COMPLETE" },
+      patch: { expected_revision: 2, overall_status: "COMPLETE" },
     });
   });
 
@@ -225,7 +232,7 @@ describe("reportDetailsSaveState", () => {
     // a blank labelled row in the PDF rather than as an absent one.
     expect(state).toEqual({
       kind: "ready",
-      patch: { walkthrough_date: null },
+      patch: { expected_revision: 2, walkthrough_date: null },
     });
   });
 
@@ -269,6 +276,8 @@ describe("actionItemsSaveState", () => {
     expect(state).toEqual({
       kind: "ready",
       patch: {
+        expected_revision: 2,
+        expected_revision: 2,
         action_items_for_gc: [
           ...report.action_items_for_gc,
           "Re-stake the north line",
@@ -297,6 +306,7 @@ describe("actionItemsSaveState", () => {
     expect(state).toEqual({
       kind: "ready",
       patch: {
+        expected_revision: 2,
         action_items_for_gc: [
           "Cure the slab",
           "Clear the east approach",
@@ -310,7 +320,7 @@ describe("actionItemsSaveState", () => {
     const state = actionItemsSaveState(report, []);
     expect(state).toEqual({
       kind: "ready",
-      patch: { action_items_for_gc: [] },
+      patch: { expected_revision: 2, action_items_for_gc: [] },
     });
   });
 
@@ -363,40 +373,53 @@ describe("findingSaveState", () => {
   });
 
   it("blocks when nothing changed", () => {
-    expect(findingSaveState(finding, draft).kind).toBe("blocked");
+    expect(findingSaveState(report, finding, draft).kind).toBe("blocked");
   });
 
   it("sends ONLY the changed field", () => {
-    const state = findingSaveState(finding, { ...draft, status: "COMPLETE" });
+    const state = findingSaveState(report, finding, {
+      ...draft,
+      status: "COMPLETE",
+    });
     // The whole point. Sending all five would rewrite four columns that did not
     // change, and would make a "save" with nothing edited still bump the
     // revision and mark the PDF stale.
-    expect(state).toEqual({ kind: "ready", patch: { status: "COMPLETE" } });
+    expect(state).toEqual({
+      kind: "ready",
+      patch: { expected_revision: 2, status: "COMPLETE" },
+    });
   });
 
   it("clears the trade with an explicit null", () => {
-    const state = findingSaveState(finding, { ...draft, trade: "  " });
-    expect(state).toEqual({ kind: "ready", patch: { trade: null } });
+    const state = findingSaveState(report, finding, { ...draft, trade: "  " });
+    expect(state).toEqual({
+      kind: "ready",
+      patch: { expected_revision: 2, trade: null },
+    });
   });
 
   it("does not resend an already-absent trade", () => {
     const untraded: Finding = { ...finding, trade: null };
     expect(
-      findingSaveState(untraded, { ...findingDraftFrom(untraded) }).kind,
+      findingSaveState(report, untraded, { ...findingDraftFrom(untraded) })
+        .kind,
     ).toBe("blocked");
   });
 
   it.each(["title", "location", "description"] as const)(
     "blocks an empty %s and names it",
     (field) => {
-      const state = findingSaveState(finding, { ...draft, [field]: "  " });
+      const state = findingSaveState(report, finding, {
+        ...draft,
+        [field]: "  ",
+      });
       expect(state.kind).toBe("blocked");
       expect(state.kind === "blocked" && state.reason).toContain(field);
     },
   );
 
   it("blocks a title past the limit", () => {
-    const state = findingSaveState(finding, {
+    const state = findingSaveState(report, finding, {
       ...draft,
       title: "x".repeat(FIELD_LIMITS.title + 1),
     });
@@ -404,7 +427,7 @@ describe("findingSaveState", () => {
   });
 
   it("sends several fields when several changed", () => {
-    const state = findingSaveState(finding, {
+    const state = findingSaveState(report, finding, {
       ...draft,
       title: "  Slab edge undercut at grid C4  ",
       status: "PARTIALLY READY",
@@ -412,6 +435,7 @@ describe("findingSaveState", () => {
     expect(state).toEqual({
       kind: "ready",
       patch: {
+        expected_revision: 2,
         title: "Slab edge undercut at grid C4",
         status: "PARTIALLY READY",
       },

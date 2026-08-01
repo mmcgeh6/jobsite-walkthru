@@ -9,6 +9,15 @@ import type { Request } from "express";
 // part that has no route: the reader's contract, and the two guarantees
 // openapi.yaml declares that orval silently drops on its way to zod.
 
+/**
+ * Mirrors the routes. expected_revision is REQUIRED on both schemas, so every
+ * body below carries it: without it a test expecting 400 would pass for the
+ * wrong reason (a missing required field) rather than for the constraint it
+ * names.
+ */
+const CONTROL_KEYS = ["expected_revision"] as const;
+const REV = { expected_revision: 1 };
+
 const fakeRequest = (validatedBody?: unknown) =>
   ({ validatedBody }) as unknown as Request;
 
@@ -26,7 +35,7 @@ const runMiddleware = (schema: z.ZodType, body: unknown) => {
     },
   } as unknown as Parameters<ReturnType<typeof validateBody>>[1];
 
-  validateBody(schema)(req, res, next);
+  validateBody(schema, { controlKeys: CONTROL_KEYS })(req, res, next);
   return { status, calledNext: next.mock.calls.length > 0, req };
 };
 
@@ -43,7 +52,7 @@ describe("readValidatedBody", () => {
 
   it("returns what the middleware stored", () => {
     const parsed = readValidatedBody(
-      fakeRequest({ summary: "corrected" }),
+      fakeRequest({ ...REV, summary: "corrected" }),
       PatchReportBody,
     );
 
@@ -56,8 +65,28 @@ describe("the empty-patch guard", () => {
   // it, so this middleware is the only place it is real. These tests are what
   // stop someone deleting the check on the strength of the spec declaring it.
 
-  it("rejects a body with no fields at all", () => {
-    expect(runMiddleware(PatchReportBody, {}).status).toBe(400);
+  it("rejects a body carrying only the concurrency token", () => {
+    // expected_revision is REQUIRED, so `{}` cannot even be sent. What replaces
+    // it is a body that parses perfectly and asks for nothing to change: without
+    // the controlKeys exclusion this would answer 200, burn a revision and mark
+    // every stored PDF of the report stale for an edit nobody made.
+    expect(runMiddleware(PatchReportBody, { ...REV }).status).toBe(400);
+  });
+
+  it("names every control key the live schemas actually declare", () => {
+    // CONTROL_KEYS is hand-maintained in reports.ts and nothing ties it to the
+    // spec. Adding a second protocol field to openapi.yaml and forgetting it
+    // there would silently let a body carrying only control fields count as an
+    // edit. This asserts the inverse against the generated schemas: every
+    // REQUIRED key on either patch input must be listed as a control key,
+    // because a required field cannot be the thing that makes a patch an edit.
+    for (const schema of [PatchReportBody, PatchFindingBody]) {
+      const shape = (schema as unknown as z.ZodObject<z.ZodRawShape>).shape;
+      const required = Object.keys(shape).filter(
+        (key) => !shape[key].safeParse(undefined).success,
+      );
+      expect(required.sort()).toEqual([...CONTROL_KEYS].sort());
+    }
   });
 
   it("rejects a body whose only keys are not in the schema", () => {
@@ -70,6 +99,7 @@ describe("the empty-patch guard", () => {
     // would see one key here, conclude the request was not empty, and let a
     // silent no-op through with a 200 and an unchanged report.
     const { status, calledNext } = runMiddleware(PatchReportBody, {
+      ...REV,
       sumary: "typo in the field name",
     });
 
@@ -85,6 +115,7 @@ describe("the empty-patch guard", () => {
     // typo'd field: the caller was told their whole edit landed. Found by
     // cross-model review.
     const { status, calledNext } = runMiddleware(PatchReportBody, {
+      ...REV,
       summary: "corrected",
       walkthough_date: "January 15, 2026",
     });
@@ -95,18 +126,20 @@ describe("the empty-patch guard", () => {
 
   it("rejects a mixed body on the finding schema too", () => {
     expect(
-      runMiddleware(PatchFindingBody, { title: "New", titel: "typo" }).status,
+      runMiddleware(PatchFindingBody, { ...REV, title: "New", titel: "typo" })
+        .status,
     ).toBe(400);
   });
 
   it("accepts a body with exactly one real field", () => {
     const { status, calledNext, req } = runMiddleware(PatchReportBody, {
+      ...REV,
       summary: "corrected",
     });
 
     expect(status).toBe(200);
     expect(calledNext).toBe(true);
-    expect(req.validatedBody).toEqual({ summary: "corrected" });
+    expect(req.validatedBody).toEqual({ ...REV, summary: "corrected" });
   });
 
   it("counts an explicit null as a field, because clearing one is an edit", () => {
@@ -114,11 +147,12 @@ describe("the empty-patch guard", () => {
     // never said a date, remove the one the model invented". A guard that
     // treated null as absent would reject the only way to do that.
     const { status, req } = runMiddleware(PatchReportBody, {
+      ...REV,
       walkthrough_date: null,
     });
 
     expect(status).toBe(200);
-    expect(req.validatedBody).toEqual({ walkthrough_date: null });
+    expect(req.validatedBody).toEqual({ ...REV, walkthrough_date: null });
   });
 
   it("rejects a body that is not an object", () => {
@@ -135,31 +169,40 @@ describe("the generated schema still enforces what the spec promises", () => {
 
   it("bounds the long fields", () => {
     expect(
-      runMiddleware(PatchReportBody, { summary: "x".repeat(5001) }).status,
+      runMiddleware(PatchReportBody, { ...REV, summary: "x".repeat(5001) })
+        .status,
     ).toBe(400);
     expect(
-      runMiddleware(PatchReportBody, { summary: "x".repeat(5000) }).status,
+      runMiddleware(PatchReportBody, { ...REV, summary: "x".repeat(5000) })
+        .status,
     ).toBe(200);
     expect(
-      runMiddleware(PatchFindingBody, { title: "x".repeat(201) }).status,
+      runMiddleware(PatchFindingBody, { ...REV, title: "x".repeat(201) })
+        .status,
     ).toBe(400);
   });
 
   it("rejects an empty string where the spec says minLength 1", () => {
     // A blank title in a document a general contractor reads is a mistake every
     // time, and the column would happily store it.
-    expect(runMiddleware(PatchFindingBody, { title: "" }).status).toBe(400);
-    expect(runMiddleware(PatchReportBody, { summary: "" }).status).toBe(400);
+    expect(runMiddleware(PatchFindingBody, { ...REV, title: "" }).status).toBe(
+      400,
+    );
+    expect(runMiddleware(PatchReportBody, { ...REV, summary: "" }).status).toBe(
+      400,
+    );
   });
 
   it("caps the action item list and each item in it", () => {
     expect(
       runMiddleware(PatchReportBody, {
+        ...REV,
         action_items_for_gc: Array.from({ length: 51 }, () => "item"),
       }).status,
     ).toBe(400);
     expect(
       runMiddleware(PatchReportBody, {
+        ...REV,
         action_items_for_gc: ["x".repeat(1001)],
       }).status,
     ).toBe(400);
@@ -169,11 +212,12 @@ describe("the generated schema still enforces what the spec promises", () => {
     // Distinct from the case above: an empty ARRAY is a real instruction, and
     // it is still one property, so the empty-patch guard must not eat it.
     const { status, req } = runMiddleware(PatchReportBody, {
+      ...REV,
       action_items_for_gc: [],
     });
 
     expect(status).toBe(200);
-    expect(req.validatedBody).toEqual({ action_items_for_gc: [] });
+    expect(req.validatedBody).toEqual({ ...REV, action_items_for_gc: [] });
   });
 
   it("holds both patch schemas to the agreed status vocabulary", () => {
@@ -181,11 +225,15 @@ describe("the generated schema still enforces what the spec promises", () => {
       const key = schema === PatchReportBody ? "overall_status" : "status";
       // The retired names. A report graded against a vocabulary the rest of the
       // app no longer uses renders grey in the PDF and unstyled in the UI.
-      expect(runMiddleware(schema, { [key]: "NEEDS ATTENTION" }).status).toBe(
+      expect(
+        runMiddleware(schema, { ...REV, [key]: "NEEDS ATTENTION" }).status,
+      ).toBe(400);
+      expect(runMiddleware(schema, { ...REV, [key]: "READY" }).status).toBe(
         400,
       );
-      expect(runMiddleware(schema, { [key]: "READY" }).status).toBe(400);
-      expect(runMiddleware(schema, { [key]: "COMPLETE" }).status).toBe(200);
+      expect(runMiddleware(schema, { ...REV, [key]: "COMPLETE" }).status).toBe(
+        200,
+      );
     }
   });
 });

@@ -143,7 +143,7 @@ const REPORTS = [
     overall_status: "PARTIALLY READY",
     findings_count: 4,
     created_at: "2026-07-14T09:30:00Z",
-    pdf_url: null,
+    pdf_url: "/api/reports/12/pdf",
     created_by: 8,
     created_by_name: "Ryan Williamson",
   },
@@ -155,7 +155,7 @@ const REPORTS = [
     overall_status: "NOT READY",
     findings_count: 11,
     created_at: "2026-07-16T14:05:00Z",
-    pdf_url: null,
+    pdf_url: "/api/reports/12/pdf",
     created_by: null,
     created_by_name: null,
   },
@@ -166,7 +166,7 @@ const REPORTS = [
     overall_status: "COMPLETE",
     findings_count: 0,
     created_at: "2026-07-19T08:00:00Z",
-    pdf_url: null,
+    pdf_url: "/api/reports/12/pdf",
     created_by: 3,
     created_by_name: "Dana Cruz",
   },
@@ -202,6 +202,8 @@ let REPORT_DETAIL = {
   created_by_name: "Ryan Williamson",
   revision: 1,
   updated_at: "2026-07-14T09:30:00Z",
+  updated_by: null,
+  updated_by_name: null,
 };
 const patchRequests = [];
 
@@ -232,6 +234,13 @@ await page.route("**/api/**", (route) => {
     const body = JSON.parse(route.request().postData() ?? "{}");
     patchRequests.push({ path: url.pathname, body });
     if (url.pathname === "/api/reports/12") {
+      if (body.expected_revision !== REPORT_DETAIL.revision) {
+        return route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "stale" }),
+        });
+      }
       REPORT_DETAIL = {
         ...REPORT_DETAIL,
         ...(body.summary !== undefined ? { summary: body.summary } : {}),
@@ -246,15 +255,26 @@ await page.route("**/api/**", (route) => {
           : {}),
         revision: REPORT_DETAIL.revision + 1,
         updated_at: "2026-07-20T10:00:00Z",
+        updated_by: 3,
+        updated_by_name: "Dana Cruz",
       };
       return json(REPORT_DETAIL);
     }
     if (url.pathname === "/api/reports/12/findings/91") {
+      if (body.expected_revision !== REPORT_DETAIL.revision) {
+        return route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "stale" }),
+        });
+      }
       REPORT_DETAIL = {
         ...REPORT_DETAIL,
         findings: [{ ...REPORT_DETAIL.findings[0], ...body }],
         revision: REPORT_DETAIL.revision + 1,
         updated_at: "2026-07-20T10:00:00Z",
+        updated_by: 3,
+        updated_by_name: "Dana Cruz",
       };
       return json(REPORT_DETAIL);
     }
@@ -510,8 +530,8 @@ check(
   patchRequests.some(
     (r) =>
       r.path === "/api/reports/12" &&
-      JSON.stringify(r.body) ===
-        JSON.stringify({ summary: "The east bay slab is cured." }),
+      r.body.summary === "The east bay slab is cured." &&
+      typeof r.body.expected_revision === "number",
   ) && (await page.getByText("The east bay slab is cured.").isVisible()),
   `(sent ${JSON.stringify(patchRequests.map((r) => r.body))})`,
 );
@@ -538,7 +558,10 @@ check(
       // 91 is the row id, 1 is display_order. Sending /findings/1 would edit
       // whatever finding happened to sit in that slot.
       r.path === "/api/reports/12/findings/91" &&
-      JSON.stringify(r.body) === JSON.stringify({ location: "West bay" }),
+      r.body.location === "West bay" &&
+      // The concurrency token rides along on every edit; without it the server
+      // would refuse the write.
+      typeof r.body.expected_revision === "number",
   ),
   `(paths ${JSON.stringify(patchRequests.map((r) => r.path))})`,
 );

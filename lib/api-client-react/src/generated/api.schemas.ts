@@ -114,9 +114,15 @@ export const ReportUpdateInputOverallStatus = {
 } as const;
 
 /**
- * Report-level fields a PM may correct. Every property is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
+ * Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
  */
 export interface ReportUpdateInput {
+  /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the report has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
   /**
      * @minLength 1
      * @maxLength 5000
@@ -149,6 +155,12 @@ export const FindingUpdateInputStatus = {
  * Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.
  */
 export interface FindingUpdateInput {
+  /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the PARENT REPORT has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
   /**
      * @minLength 1
      * @maxLength 200
@@ -234,8 +246,19 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
-  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current. */
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.
+  Also the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between. */
   revision: number;
+  /**
+     * Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.
+     * @nullable
+     */
+  updated_by: number | null;
+  /**
+     * Display name of the last editor, or null when updated_by is null
+     * @nullable
+     */
+  updated_by_name: string | null;
   /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
   updated_at: string;
 }

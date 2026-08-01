@@ -30,6 +30,7 @@ import {
   validateQuery,
   readValidatedQuery,
 } from "../middlewares/validate-query";
+import { alias } from "drizzle-orm/pg-core";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
@@ -484,10 +485,19 @@ async function buildReportResponse(reportId: number) {
         .select({
           report: reportsTable,
           ownerName: usersTable.name,
+          // A SECOND join to users, aliased, because created_by and updated_by
+          // are different people: the PM who filmed the walkthrough and the PM
+          // who last corrected what it says. Reusing the same join would make
+          // one name stand in for both.
+          editorName: editorsTable.name,
           projectName: projectsTable.name,
         })
         .from(reportsTable)
         .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+        // leftJoin, like the owner join and for the same reason: updated_by is
+        // null on every report nobody has edited, which is most of them, and an
+        // inner join would delete them all from this endpoint.
+        .leftJoin(editorsTable, eq(reportsTable.updatedBy, editorsTable.id))
         .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
         .where(eq(reportsTable.id, reportId));
 
@@ -505,7 +515,7 @@ async function buildReportResponse(reportId: number) {
   );
 
   if (!row) return null;
-  const { report, ownerName, projectName, findings } = row;
+  const { report, ownerName, editorName, projectName, findings } = row;
 
   return {
     id: report.id,
@@ -547,7 +557,43 @@ async function buildReportResponse(reportId: number) {
     created_by_name: ownerName,
     revision: report.revision,
     updated_at: report.updatedAt.toISOString(),
+    updated_by: report.updatedBy,
+    updated_by_name: editorName,
   };
+}
+
+/**
+ * Body fields that are protocol rather than content.
+ *
+ * Shared by both PATCH routes so they cannot drift, and asserted against the
+ * live generated schemas in validate-body.test.ts so a third one cannot be
+ * added to openapi.yaml and forgotten here, which would let a body carrying
+ * only control fields count as an edit.
+ */
+const CONTROL_KEYS = ["expected_revision"] as const;
+
+/**
+ * users under a second name, so one query can join it twice.
+ *
+ * A report has two people on it now and they are usually different: created_by
+ * filmed the walkthrough, updated_by last changed what it says. Without an
+ * alias the second join is ambiguous and drizzle reuses the first one's rows.
+ */
+const editorsTable = alias(usersTable, "editors");
+
+/**
+ * Thrown inside a transaction to roll it back and carry the reason out.
+ *
+ * The finding PATCH bumps the parent's revision BEFORE writing the finding, so
+ * that the concurrency guard runs first. If the finding then turns out not to
+ * exist, that bump has to be undone, and returning a value would commit it: the
+ * report would gain a revision, every stored PDF of it would be marked stale,
+ * and nothing would actually have changed.
+ */
+class RollbackWith extends Error {
+  constructor(readonly outcome: "conflict" | "not-found") {
+    super(outcome);
+  }
 }
 
 /**
@@ -627,7 +673,7 @@ router.get("/:reportId", async (req: Request, res: Response) => {
 // word before a general contractor read it.
 router.patch(
   "/:reportId",
-  validateBody(PatchReportBody),
+  validateBody(PatchReportBody, { controlKeys: CONTROL_KEYS }),
   async (req: Request, res: Response) => {
     const reportId = parsePathId(req.params.reportId);
     if (reportId === null) {
@@ -675,12 +721,39 @@ router.patch(
           // an earlier timestamp than revision 2 and read as the older
           // document.
           updatedAt: sql`now()`,
+          // Who changed what this report SAYS, which is a different question
+          // from who filmed it. requireAuth guards this router so in production
+          // this is always a real id; the fallback mirrors the generate route
+          // rather than throwing on a request that otherwise succeeded.
+          updatedBy: req.user?.id ?? null,
         })
-        .where(eq(reportsTable.id, reportId))
+        // The concurrency guard, in the WHERE and not as a read-then-compare.
+        // Reading the revision first and checking it in JavaScript leaves a
+        // window in which somebody else's edit lands, which is the exact race
+        // this closes. Matching zero rows IS the conflict.
+        .where(
+          and(
+            eq(reportsTable.id, reportId),
+            eq(reportsTable.revision, patch.expected_revision),
+          ),
+        )
         .returning({ id: reportsTable.id });
 
       if (!updated) {
-        res.status(404).json({ error: "Report not found" });
+        // Zero rows means one of two things and they need different answers, so
+        // ask which. Answering 404 for a stale revision would send a PM looking
+        // for a report that is sitting right in front of them.
+        const [exists] = await db
+          .select({ id: reportsTable.id })
+          .from(reportsTable)
+          .where(eq(reportsTable.id, reportId));
+        if (!exists) {
+          res.status(404).json({ error: "Report not found" });
+          return;
+        }
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
         return;
       }
 
@@ -703,7 +776,7 @@ router.patch(
 // PATCH /api/reports/:reportId/findings/:findingId
 router.patch(
   "/:reportId/findings/:findingId",
-  validateBody(PatchFindingBody),
+  validateBody(PatchFindingBody, { controlKeys: CONTROL_KEYS }),
   async (req: Request, res: Response) => {
     const reportId = parsePathId(req.params.reportId);
     const findingId = parsePathId(req.params.findingId);
@@ -735,38 +808,80 @@ router.patch(
       // would still match the recorded pdf_revision, so the download route
       // would consider it fresh for ever. That is precisely the bug this card
       // exists to close, reintroduced through the back door.
-      const found = await db.transaction(async (tx) => {
-        const [updatedFinding] = await tx
-          .update(findingsTable)
-          .set(updates)
-          // Both ids, matched together. Without the report_id term any report's
-          // URL could edit any finding, so /reports/3/findings/91 would happily
-          // rewrite a finding belonging to report 5. Every logged-in PM can
-          // already read every report here, so this is not a privilege
-          // escalation; it is an edit landing on a document nobody meant to
-          // touch, which is worse for being invisible.
-          .where(
-            and(
-              eq(findingsTable.id, findingId),
-              eq(findingsTable.reportId, reportId),
-            ),
-          )
-          .returning({ id: findingsTable.id });
+      const outcome = await db
+        .transaction(async (tx) => {
+          // The parent's guarded bump goes FIRST, so a stale edit is refused
+          // before anything is written. Doing it after the finding write would
+          // mean undoing a write that had already succeeded on a request that
+          // was never allowed to make it.
+          //
+          // The guard lives in the WHERE rather than in a read-then-compare:
+          // reading the revision first leaves a window in which somebody else's
+          // edit lands, which is the race this exists to close. Matching zero
+          // rows IS the conflict.
+          const [bumped] = await tx
+            .update(reportsTable)
+            .set({
+              revision: sql`${reportsTable.revision} + 1`,
+              // The database's clock, not this process's. The column default
+              // and the migration backfill both come from Postgres, and this
+              // value is printed on the PDF beside the revision, so a skewed
+              // API clock could make revision 3 look older than revision 2.
+              updatedAt: sql`now()`,
+              updatedBy: req.user?.id ?? null,
+            })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, patch.expected_revision),
+              ),
+            )
+            .returning({ id: reportsTable.id });
 
-        if (!updatedFinding) return false;
+          if (!bumped) throw new RollbackWith("conflict");
 
-        await tx
-          .update(reportsTable)
-          .set({
-            revision: sql`${reportsTable.revision} + 1`,
-            updatedAt: new Date(),
-          })
-          .where(eq(reportsTable.id, reportId));
+          const [updatedFinding] = await tx
+            .update(findingsTable)
+            .set(updates)
+            // Both ids, matched together. Without the report_id term any
+            // report's URL could edit any finding, so /reports/3/findings/91
+            // would happily rewrite a finding belonging to report 5. Every
+            // logged-in PM can already read every report here, so this is not a
+            // privilege escalation; it is an edit landing on a document nobody
+            // meant to touch, which is worse for being invisible.
+            .where(
+              and(
+                eq(findingsTable.id, findingId),
+                eq(findingsTable.reportId, reportId),
+              ),
+            )
+            .returning({ id: findingsTable.id });
 
-        return true;
-      });
+          // Rolls the parent bump back with it. Committing that bump for a
+          // finding that does not exist would mark every stored PDF of an
+          // untouched report stale, on exactly the requests that are probing
+          // for findings they cannot reach.
+          if (!updatedFinding) throw new RollbackWith("not-found");
 
-      if (!found) {
+          return "ok" as const;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      if (outcome === "conflict") {
+        // A missing report answers 409 here too, and that is deliberate rather
+        // than sloppy: telling the two apart would need a second query on a
+        // path that has already rolled back, to say something the caller learns
+        // anyway by refetching.
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
+        return;
+      }
+
+      if (outcome === "not-found") {
         // Same answer for "no such report" and "that finding belongs to another
         // report", as the spec documents. Distinguishing them would confirm the
         // existence of a finding under a report id the caller guessed.

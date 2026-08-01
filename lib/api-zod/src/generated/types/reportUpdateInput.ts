@@ -8,9 +8,15 @@
 import type { ReportUpdateInputOverallStatus } from './reportUpdateInputOverallStatus';
 
 /**
- * Report-level fields a PM may correct. Every property is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
+ * Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
  */
 export interface ReportUpdateInput {
+  /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the report has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
   /**
      * @minLength 1
      * @maxLength 5000

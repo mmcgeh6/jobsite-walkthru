@@ -42,7 +42,28 @@ declare global {
  * the silent no-op through. openapi.yaml declares `minProperties: 1` on both
  * input schemas, which orval also drops; this is the only place it is real.
  */
-export function validateBody(schema: ZodType) {
+export interface ValidateBodyOptions {
+  /**
+   * Properties that are part of the protocol rather than part of the edit.
+   *
+   * `expected_revision` is the only one today. It is REQUIRED on both patch
+   * schemas, so without this every body would satisfy the emptiness check below
+   * by carrying it alone: `{"expected_revision": 3}` asks for nothing to
+   * change, and would have answered 200 after burning a revision and rebuilding
+   * the PDF for an edit nobody made.
+   *
+   * Listed by name rather than inferred, for the same reason validate-query's
+   * integerParams is: nothing in the type system ties a schema to which of its
+   * fields mean "do something". The tests assert the list against the live
+   * generated schema so a third control field cannot be added and forgotten.
+   */
+  controlKeys?: readonly string[];
+}
+
+export function validateBody(
+  schema: ZodType,
+  { controlKeys = [] }: ValidateBodyOptions = {},
+) {
   // Made strict here rather than relied upon from the spec.
   //
   // openapi.yaml declares `additionalProperties: false` on both input schemas
@@ -81,12 +102,14 @@ export function validateBody(schema: ZodType) {
     }
 
     // Still needed alongside the strict schema above, which rejects a body with
-    // an unknown key but accepts a body with no keys at all: every property on
-    // both patch schemas is optional, so `{}` parses successfully.
+    // an unknown key but accepts one that asks for nothing: every field except
+    // the control keys is optional, so `{"expected_revision": 3}` parses
+    // successfully and describes no change at all.
     if (
       typeof parsed.data !== "object" ||
       parsed.data === null ||
-      Object.keys(parsed.data).length === 0
+      Object.keys(parsed.data).filter((key) => !controlKeys.includes(key))
+        .length === 0
     ) {
       res.status(400).json({ error: "Invalid request body" });
       return;

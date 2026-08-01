@@ -123,7 +123,12 @@ export function summarySaveState(
   // is correctly reported as no change. Sending it anyway would bump the
   // revision and mark every stored PDF stale for an edit nobody made.
   if (summary === report.summary) return blocked("No changes to save.");
-  return { kind: "ready", patch: { summary } };
+  // Every patch carries the revision the draft was opened against, so the
+  // server can refuse a write that would silently overwrite somebody else's.
+  return {
+    kind: "ready",
+    patch: { expected_revision: report.revision, summary },
+  };
 }
 
 export interface ReportDetailsDraft {
@@ -145,7 +150,7 @@ export function reportDetailsSaveState(
     );
   }
 
-  const patch: ReportUpdateInput = {};
+  const patch: Omit<ReportUpdateInput, "expected_revision"> = {};
   if (draft.overallStatus !== report.overall_status) {
     patch.overall_status = draft.overallStatus;
   }
@@ -158,7 +163,10 @@ export function reportDetailsSaveState(
   }
 
   if (Object.keys(patch).length === 0) return blocked("No changes to save.");
-  return { kind: "ready", patch };
+  return {
+    kind: "ready",
+    patch: { expected_revision: report.revision, ...patch },
+  };
 }
 
 export function actionItemsSaveState(
@@ -187,7 +195,10 @@ export function actionItemsSaveState(
     items.every((item, idx) => item === report.action_items_for_gc[idx]);
   if (unchanged) return blocked("No changes to save.");
 
-  return { kind: "ready", patch: { action_items_for_gc: items } };
+  return {
+    kind: "ready",
+    patch: { expected_revision: report.revision, action_items_for_gc: items },
+  };
 }
 
 export interface FindingDraft {
@@ -209,6 +220,10 @@ export function findingDraftFrom(finding: Finding): FindingDraft {
 }
 
 export function findingSaveState(
+  // The parent, for its revision: a finding has no revision of its own, and the
+  // edit is guarded against the REPORT moving, because that is what a rebuilt
+  // PDF is rendered from.
+  report: Report,
   finding: Finding,
   draft: FindingDraft,
 ): SaveState<FindingUpdateInput> {
@@ -240,7 +255,7 @@ export function findingSaveState(
   // but every save would then rewrite five columns and, more to the point, a
   // save with nothing changed would still bump the revision and mark the PDF
   // stale.
-  const patch: FindingUpdateInput = {};
+  const patch: Omit<FindingUpdateInput, "expected_revision"> = {};
   if (title !== finding.title) patch.title = title;
   if (location !== finding.location) patch.location = location;
   if (description !== finding.description) patch.description = description;
@@ -248,5 +263,8 @@ export function findingSaveState(
   if (trade !== (finding.trade ?? null)) patch.trade = trade;
 
   if (Object.keys(patch).length === 0) return blocked("No changes to save.");
-  return { kind: "ready", patch };
+  return {
+    kind: "ready",
+    patch: { expected_revision: report.revision, ...patch },
+  };
 }

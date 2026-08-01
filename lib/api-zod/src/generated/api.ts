@@ -197,7 +197,9 @@ export const GetReportResponse = zod.object({
   "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
   "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
   "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
-  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
   "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
 
@@ -212,6 +214,7 @@ export const PatchReportParams = zod.object({
   "reportId": zod.coerce.number()
 })
 
+
 export const patchReportBodySummaryMax = 5000;
 
 export const patchReportBodyActionItemsForGcItemMax = 1000;
@@ -223,11 +226,12 @@ export const patchReportBodyWalkthroughDateMax = 100;
 
 
 export const PatchReportBody = zod.object({
+  "expected_revision": zod.number().min(1).describe('The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the report has moved on since, so a save cannot silently overwrite somebody else\'s.\nIt does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.'),
   "summary": zod.string().min(1).max(patchReportBodySummaryMax).optional(),
   "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']).optional(),
   "action_items_for_gc": zod.array(zod.string().min(1).max(patchReportBodyActionItemsForGcItemMax)).max(patchReportBodyActionItemsForGcMax).optional().describe('Replaces the whole list. There is no per-item endpoint: the list is short, reordering is a normal edit, and a partial-update protocol over an unkeyed array of strings has no way to say which item the caller meant.'),
   "walkthrough_date": zod.string().max(patchReportBodyWalkthroughDateMax).nullish().describe('Free text as the model transcribed it, not a date type. Null clears it, which is the honest value when the PM never said a date.')
-}).describe('Report-level fields a PM may correct. Every property is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.')
+}).describe('Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.')
 
 export const PatchReportResponse = zod.object({
   "id": zod.number(),
@@ -252,7 +256,9 @@ export const PatchReportResponse = zod.object({
   "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
   "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
   "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
-  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
   "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
 
@@ -268,6 +274,7 @@ export const PatchFindingParams = zod.object({
   "findingId": zod.coerce.number()
 })
 
+
 export const patchFindingBodyTitleMax = 200;
 
 export const patchFindingBodyLocationMax = 200;
@@ -279,6 +286,7 @@ export const patchFindingBodyTradeMax = 100;
 
 
 export const PatchFindingBody = zod.object({
+  "expected_revision": zod.number().min(1).describe('The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the PARENT REPORT has moved on since, so a save cannot silently overwrite somebody else\'s.\nIt does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.'),
   "title": zod.string().min(1).max(patchFindingBodyTitleMax).optional(),
   "location": zod.string().min(1).max(patchFindingBodyLocationMax).optional(),
   "description": zod.string().min(1).max(patchFindingBodyDescriptionMax).optional(),
@@ -309,7 +317,9 @@ export const PatchFindingResponse = zod.object({
   "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
   "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
   "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
-  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
   "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
 
