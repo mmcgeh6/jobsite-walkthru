@@ -20,19 +20,40 @@ ALTER TABLE "reports" ADD COLUMN "pdf_revision" integer;--> statement-breakpoint
 -- which would be a lie: those reports have never been edited. The API contract
 -- says updated_at equals created_at until the first edit, so make that true
 -- rather than merely documented.
-UPDATE "reports" SET "updated_at" = "created_at";
+--
+-- The WHERE clause makes the statement safe to replay rather than merely
+-- unreachable twice. Drizzle wraps a migration in a transaction, so a re-run
+-- would fail on the ADD COLUMN above and roll this back with it, but CLAUDE.md
+-- documents raising a journal `when` as a live way to get a .sql offered again,
+-- and an unscoped version of this would then reset updated_at on every edited
+-- report and destroy exactly the history the column exists to hold.
+UPDATE "reports" SET "updated_at" = "created_at" WHERE "revision" = 1;
 
--- pdf_revision is deliberately left NULL for every existing row, which marks
--- every existing PDF as stale and makes the download route rebuild it once, on
--- first request.
+-- Existing PDFs are marked CURRENT, not stale.
 --
--- That is the intended effect, not a side effect. The status taxonomy change
--- (0006) moved 12 findings from NEEDS ATTENTION to PARTIALLY READY in the
--- database while every already-written PDF kept the old wording, with no
--- regeneration path in the codebase to fix them. This is that fix, and it needs
--- no backfill script: the six affected reports repair themselves the next time
--- anyone downloads one.
+-- An earlier version of this migration left pdf_revision NULL so that every
+-- already-written PDF would rebuild on its first download, repairing the six
+-- left stale by the status taxonomy change in 0006. Adversarial review killed
+-- that, for two reasons, and both are about rewriting documents nobody asked to
+-- have rewritten:
 --
--- If regeneration fails for a report, the download route serves the existing
--- stale file and logs it, so the worst case here is the behaviour we already
--- had.
+--   1. A re-render can be WORSE than the file it replaces. generatePdf skips a
+--      screenshot whose recorded path no longer resolves, so a report whose
+--      frames were cleaned up renders successfully with the images missing, and
+--      the rename destroys the copy that still had them. A successful render is
+--      indistinguishable from a good one, so the stale-file fallback in
+--      ensure-fresh-pdf.ts never fires.
+--   2. The finding header changed from the model-supplied id to display order
+--      in this same release, so a re-render renumbers findings. A general
+--      contractor holding "#3, #7, #7" would download "#1, #2, #3" for the same
+--      findings, under an unchanged "Revision 1", which is precisely what the
+--      revision line exists to prevent.
+--
+-- The staleness this drops is genuinely harmless: spike 86bb52qmj checked every
+-- affected report and all six are internal test artifacts (five "ALPHA - Field
+-- test" runs and one QA verification), none delivered to a general contractor.
+--
+-- Nothing is given up permanently. The moment anyone EDITS one of these
+-- reports, revision moves past pdf_revision and the download route rebuilds it,
+-- which is the case this card was actually written for.
+UPDATE "reports" SET "pdf_revision" = "revision" WHERE "pdf_path" IS NOT NULL;

@@ -104,11 +104,49 @@ describe("the field limits stay in step with openapi.yaml", () => {
     expect([...new Set(declared)]).toEqual([limit]);
   });
 
+  /**
+   * The block of spec lines belonging to one named property, from its own line
+   * down to the next line at the same or shallower indentation.
+   *
+   * Needed because action_items_for_gc's limits are NESTED: maxItems on the
+   * array and maxLength under `items:`. The flat scanner above keys on
+   * `^\s+<property>:$` and structurally could not reach either, so the one
+   * limit it silently skipped was the action item, while FIELD_LIMITS' doc
+   * comment claimed all of them were covered. Found by the test review.
+   */
+  const blockFor = (property: string): string[] => {
+    const start = spec.findIndex((line) =>
+      new RegExp(`^(\\s+)${property}:\\s*$`).test(line),
+    );
+    if (start === -1) return [];
+    const indent = /^(\s*)/.exec(spec[start])![1].length;
+    const rest = spec.slice(start + 1);
+    const end = rest.findIndex(
+      (line) => line.trim() !== "" && /^(\s*)/.exec(line)![1].length <= indent,
+    );
+    return rest.slice(0, end === -1 ? undefined : end);
+  };
+
   it("caps the action item list at what the spec allows", () => {
-    const maxItems = spec.find((line) => /^\s+maxItems:\s*\d+\s*$/.test(line));
+    // Anchored to the property rather than to the first maxItems anywhere in
+    // the file, which is only correct while exactly one exists.
+    const block = blockFor("action_items_for_gc");
+    expect(block.length).toBeGreaterThan(0);
+    const maxItems = block.find((line) => /^\s+maxItems:\s*\d+\s*$/.test(line));
     expect(maxItems).toBeDefined();
     expect(Number(/(\d+)/.exec(maxItems as string)?.[1])).toBe(
       MAX_ACTION_ITEMS,
+    );
+  });
+
+  it("bounds a single action item exactly as the spec does", () => {
+    const block = blockFor("action_items_for_gc");
+    const maxLength = block.find((line) =>
+      /^\s+maxLength:\s*\d+\s*$/.test(line),
+    );
+    expect(maxLength).toBeDefined();
+    expect(Number(/(\d+)/.exec(maxLength as string)?.[1])).toBe(
+      FIELD_LIMITS.actionItem,
     );
   });
 });
@@ -217,11 +255,37 @@ describe("actionItemsSaveState", () => {
     // A blank row is what a freshly clicked "Add action item" looks like.
     // Rejecting the save because of one would leave the button dead with no
     // cause the PM could see.
+    //
+    // The fixture has to carry a REAL edit alongside the blank, or dropping and
+    // refusing are indistinguishable: the first version appended a blank to an
+    // otherwise unchanged list, so `blocked` was the right answer either way
+    // and a mutant that refused on any empty row passed. Proven hollow by the
+    // review's mutation run.
+    const state = actionItemsSaveState(report, [
+      ...report.action_items_for_gc,
+      "   ",
+      "Re-stake the north line",
+    ]);
+    expect(state).toEqual({
+      kind: "ready",
+      patch: {
+        action_items_for_gc: [
+          ...report.action_items_for_gc,
+          "Re-stake the north line",
+        ],
+      },
+    });
+  });
+
+  it("blocks a list whose only change is a blank row, and says it is unchanged", () => {
     const state = actionItemsSaveState(report, [
       ...report.action_items_for_gc,
       "   ",
     ]);
     expect(state.kind).toBe("blocked");
+    // The REASON matters: "no changes" is right, "an item is empty" would mean
+    // the blank was rejected rather than dropped.
+    expect(state.kind === "blocked" && state.reason).toMatch(/no changes/i);
   });
 
   it("trims what it does send", () => {
@@ -279,6 +343,12 @@ describe("actionItemsSaveState", () => {
 
 describe("findingSaveState", () => {
   const draft = findingDraftFrom(finding);
+
+  it("turns an absent trade into an empty string", () => {
+    // The controlled-input guarantee the next test's comment describes but its
+    // fixture (trade: "Concrete") never exercises.
+    expect(findingDraftFrom({ ...finding, trade: null }).trade).toBe("");
+  });
 
   it("starts from the finding's current values", () => {
     expect(draft).toEqual({

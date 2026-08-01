@@ -17,7 +17,9 @@ const REPORT: ReportSummary = {
   overall_status: "PARTIALLY READY",
   findings_count: 4,
   created_at: "2026-07-14T09:30:00Z",
-  pdf_url: null,
+  // Non-null since 0.5.0: a PDF is derived from the rows on download rather
+  // than a stored file that may be missing, so the URL always exists.
+  pdf_url: "/api/reports/12/pdf",
   created_by: 8,
   created_by_name: "Ryan Williamson",
 };

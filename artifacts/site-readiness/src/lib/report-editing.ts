@@ -62,6 +62,52 @@ function textOrNull(value: string): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
+/**
+ * Does this draft differ from what is stored, regardless of whether it could be
+ * saved?
+ *
+ * Deliberately separate from the SaveState functions below. The unsaved-changes
+ * guard and the discard confirmation were both keyed on `save.kind === "ready"`,
+ * which is `blocked` whenever the draft is momentarily invalid: a PM who clears
+ * a title to retype it, or is mid-rewrite with the summary empty, had no
+ * protection at exactly the instant their work was most fragile. Found by the
+ * frontend review.
+ */
+export function summaryIsDirty(report: Report, draft: string): boolean {
+  return draft.trim() !== report.summary;
+}
+
+export function reportDetailsIsDirty(
+  report: Report,
+  draft: ReportDetailsDraft,
+): boolean {
+  return (
+    draft.overallStatus !== report.overall_status ||
+    textOrNull(draft.walkthroughDate) !== (report.walkthrough_date ?? null)
+  );
+}
+
+export function actionItemsAreDirty(report: Report, draft: string[]): boolean {
+  // Compared BEFORE dropping blanks, unlike actionItemsSaveState. A freshly
+  // added empty row is not savable but it is unquestionably work in progress,
+  // and losing it to a stray tap is the thing being guarded against.
+  const stored = report.action_items_for_gc;
+  return (
+    draft.length !== stored.length ||
+    draft.some((item, idx) => item.trim() !== stored[idx])
+  );
+}
+
+export function findingIsDirty(finding: Finding, draft: FindingDraft): boolean {
+  return (
+    draft.title.trim() !== finding.title ||
+    draft.location.trim() !== finding.location ||
+    draft.description.trim() !== finding.description ||
+    draft.status !== finding.status ||
+    textOrNull(draft.trade) !== (finding.trade ?? null)
+  );
+}
+
 export function summarySaveState(
   report: Report,
   draft: string,

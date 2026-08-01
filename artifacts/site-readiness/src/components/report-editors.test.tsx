@@ -227,7 +227,7 @@ describe("SummaryEditor", () => {
     expect(screen.getByRole("button", { name: /save summary/i })).toBeEnabled();
   });
 
-  it("discards the draft on cancel", async () => {
+  it("discards the draft on cancel, and asks first", async () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
@@ -242,10 +242,111 @@ describe("SummaryEditor", () => {
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
     await user.type(screen.getByRole("textbox"), " and never will be");
-    await user.click(screen.getByRole("button", { name: /cancel/i }));
 
+    // One tap arms it rather than discarding. Save and Cancel are stacked 8px
+    // apart on a 390px screen, and everything else in this component exists to
+    // stop a PM losing typed text.
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+    expect(screen.getByRole("textbox")).toHaveValue(
+      `${baseReport.summary} and never will be`,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /tap discard again/i,
+    );
+
+    await user.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(screen.getByText(baseReport.summary)).toBeInTheDocument();
     expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+
+    // Reopen and look at the FIELD. The read-only view renders report.summary
+    // unconditionally, so asserting against it proved nothing about the draft:
+    // deleting the re-seed in open() left every test green and a PM who
+    // cancelled, reopened and saved would have shipped the abandoned text.
+    // Proven hollow by the review's mutation run.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    expect(screen.getByRole("textbox")).toHaveValue(baseReport.summary);
+  });
+
+  it("does not ask before discarding a draft nobody changed", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+
+    // Nothing to lose, so no friction.
+    expect(screen.getByText(baseReport.summary)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /discard changes/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("confirms the save landed, not just silently closes", async () => {
+    const user = userEvent.setup();
+    const saved: Report = { ...baseReport, summary: "The slab is cured." };
+    stubFetch(() => jsonResponse(saved));
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "The slab is cured.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    // role="status" so a screen reader hears it. Without this the editor just
+    // closed: no announcement at all for AT, and a silent text swap for
+    // everyone else, while the file's own header claimed to cover success.
+    expect(await screen.findByRole("status")).toHaveTextContent(/saved/i);
+  });
+
+  it("warns before a pull-to-refresh throws away a draft, valid or not", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    const unloadIsBlocked = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    expect(unloadIsBlocked()).toBe(false);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.type(screen.getByRole("textbox"), " Now cured.");
+    expect(unloadIsBlocked()).toBe(true);
+
+    // And still guarded while the draft is momentarily INVALID, which is when
+    // it is most fragile: a PM clearing the field to retype it had no
+    // protection at all, because the guard was keyed on save validity.
+    await user.clear(screen.getByRole("textbox"));
+    expect(unloadIsBlocked()).toBe(true);
   });
 });
 
@@ -295,6 +396,36 @@ describe("where focus goes when a section flips mode", () => {
         screen.getByRole("button", { name: /edit the executive summary/i }),
       ).toHaveFocus(),
     );
+  });
+
+  it("gives a report with no action items a field to type in and to focus", async () => {
+    // Opening this editor on an empty list used to render no fields at all:
+    // nothing to type in until the PM found "Add action item", and
+    // firstFieldRef attached to nothing, so focus fell to <body> — the exact
+    // failure useSectionFocus exists to prevent, on precisely the report that
+    // most needs items added. Found by the frontend review.
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    const empty: Report = { ...baseReport, action_items_for_gc: [] };
+
+    renderWithClient(
+      <Harness
+        initial={empty}
+        render={(report) => <ActionItemsEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+
+    const field = screen.getByRole("textbox", { name: /^action item 1$/i });
+    await waitFor(() => expect(field).toHaveFocus());
+    // And the seeded blank row is not itself a change, so Save stays honestly
+    // disabled until something is typed.
+    expect(
+      screen.getByRole("button", { name: /save action items/i }),
+    ).toBeDisabled();
   });
 
   it("does not steal focus back while the PM is typing", async () => {

@@ -934,7 +934,7 @@ export const getGetReportQueryKey = (reportId: number,) => {
     }
 
 
-export const getGetReportQueryOptions = <TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getGetReportQueryOptions = <TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -953,14 +953,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetReportQueryResult = NonNullable<Awaited<ReturnType<typeof getReport>>>
-export type GetReportQueryError = ErrorType<UnauthorizedResponse | ErrorResponse>
+export type GetReportQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
 
 /**
  * @summary Get a report by ID
  */
 
-export function useGetReport<TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(
+export function useGetReport<TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
  reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
@@ -1163,7 +1163,7 @@ export const getDownloadReportPdfQueryKey = (reportId: number,) => {
     }
 
 
-export const getDownloadReportPdfQueryOptions = <TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getDownloadReportPdfQueryOptions = <TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -1182,14 +1182,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type DownloadReportPdfQueryResult = NonNullable<Awaited<ReturnType<typeof downloadReportPdf>>>
-export type DownloadReportPdfQueryError = ErrorType<UnauthorizedResponse | ErrorResponse>
+export type DownloadReportPdfQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
 
 /**
  * @summary Download the PDF for a report
  */
 
-export function useDownloadReportPdf<TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(
+export function useDownloadReportPdf<TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
  reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {

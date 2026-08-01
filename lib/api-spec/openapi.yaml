@@ -15,7 +15,8 @@ info:
   # on the id of the one above it. Doing this while there are still zero
   # writers is the cheap moment.
   #
-  # An old bundle against a new API reads display order as a row id. It only
+  # An old bundle against a new API reads a row id where it expected a display
+  # order. It only
   # ever used that value as a React key and never displayed it, so the visible
   # damage is nil, but do not rely on that: both services deploy together and
   # in order (API first), which the deploy workflow enforces.
@@ -436,6 +437,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Report"
+        "400":
+          description: >
+            The report id is not a plain positive integer within int4. Present
+            on this operation since 0.1.0 and simply never written down;
+            0.5.0 also widened when it fires, because the id is now parsed
+            strictly (/reports/5abc used to be read as report 5 and answered
+            200).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -569,6 +581,12 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The report id is not a plain positive integer within int4
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -762,12 +780,16 @@ components:
       required:
         - video
 
-    # The two edit inputs below share a rule the generated zod cannot express:
-    # at least one property must be present. `minProperties: 1` is declared
-    # because it is the truth about the contract, but orval's zod output does
-    # not carry it, so validate-body.ts enforces it and a test asserts that it
-    # still does. Do not delete the runtime check on the strength of this
-    # declaration.
+    # The two edit inputs below declare two rules that orval's zod output drops
+    # on the floor: `minProperties: 1` and `additionalProperties: false`.
+    # Neither survives codegen, so BOTH are enforced by hand in
+    # validate-body.ts (an emptiness check on the parsed result, and .strict()
+    # on the schema) with tests that fail if either is removed.
+    #
+    # Do not delete those runtime checks on the strength of these declarations.
+    # Before .strict() went in, `{"summary":"new","walkthough_date":"..."}`
+    # answered 200, saved the summary and discarded the typo'd field without a
+    # word.
     #
     # Every string here is bounded. The underlying columns are Postgres `text`,
     # and this API raises express.json()'s body limit to 10mb for the upload
@@ -915,7 +937,15 @@ components:
         created_at:
           type: string
         pdf_url:
-          type: ["string", "null"]
+          type: string
+          description: >-
+            Always present, and non-null since 0.5.0. It used to be null
+            whenever no PDF file had been written yet, which made the download
+            route's ability to build one on demand unreachable: a report whose
+            PDF write failed at generation time showed no download control at
+            all and so could never recover. A PDF is now derived from the rows,
+            not a stored artifact that may be missing, so the URL always exists.
+            The request behind it can still 404 if rendering fails outright.
         created_by:
           type: ["integer", "null"]
           description: >-
@@ -973,7 +1003,8 @@ components:
         created_at:
           type: string
         pdf_url:
-          type: ["string", "null"]
+          type: string
+          description: Always present and non-null; see Report.pdf_url
         created_by:
           type: ["integer", "null"]
           description: Id of the PM who generated this report; null when unowned

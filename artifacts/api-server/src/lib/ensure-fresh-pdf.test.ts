@@ -93,6 +93,13 @@ let renderGate: Promise<void> | null = null;
 vi.mock("./pdf-generator", () => ({
   generatePdf: vi.fn(async (_doc: unknown, outputPath: string) => {
     renderTargets.push(outputPath);
+    // Partial bytes BEFORE the failure, because that is what pdfkit does: it
+    // opens a write stream and streams into it, so a render that dies leaves a
+    // file behind. The first version of this mock threw before writing
+    // anything, which made "cleans up the temporary file" vacuously true and
+    // let the whole unlink() block be deleted with every test still green.
+    // Proven by the review's mutation run.
+    fs.writeFileSync(outputPath, "%PDF partial");
     if (renderGate) await renderGate;
     if (renderBehaviour === "throw") throw new Error("pdfkit fell over");
     fs.writeFileSync(outputPath, "%PDF-1.4 rendered");
@@ -102,7 +109,11 @@ vi.mock("./pdf-generator", () => ({
 const { ensureFreshPdf } = await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
 
-const storedPath = path.join(tempDir, "report-5.pdf");
+// Inside PDFS_DIR, because ensure-fresh-pdf now refuses to write anywhere else.
+// The previous fixture put it at the root of tempDir, which the containment
+// assertion correctly rejects.
+const pdfsDir = path.join(tempDir, "uploads", "pdfs");
+const storedPath = path.join(pdfsDir, "report-5.pdf");
 
 beforeEach(() => {
   updates.length = 0;
@@ -112,8 +123,9 @@ beforeEach(() => {
   documentRevision = 1;
   documentExists = true;
   vi.mocked(generatePdf).mockClear();
-  for (const entry of fs.readdirSync(tempDir)) {
-    const full = path.join(tempDir, entry);
+  fs.mkdirSync(pdfsDir, { recursive: true });
+  for (const entry of fs.readdirSync(pdfsDir)) {
+    const full = path.join(pdfsDir, entry);
     if (fs.statSync(full).isFile()) fs.unlinkSync(full);
   }
 });
@@ -157,6 +169,32 @@ describe("deciding whether the stored file is still the right answer", () => {
     expect(generatePdf).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
     expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 4 });
+  });
+
+  it("records the revision it RENDERED, not the one it read first", async () => {
+    // An edit landing between readPdfState and loadReportDocument. The two
+    // numbers are deliberately different: every other test in this file had
+    // them equal, so `pdfRevision: state.revision` passed all fourteen and
+    // nothing distinguished the value that was rendered from the value that
+    // happened to be current when the request arrived. Proven hollow by the
+    // review's mutation run.
+    //
+    // Recording 5 is what leaves pdf_revision equal to the content on disk.
+    // Recording 4 would understate it and cost a needless rebuild; recording a
+    // re-read of the current revision would be a genuine lost update, marking
+    // content as rendered that never was.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 5;
+
+    await ensureFreshPdf(5);
+
+    expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 5 });
   });
 
   it("rebuilds when the revisions match but the file is gone from disk", async () => {
@@ -237,7 +275,7 @@ describe("never writing onto the file someone might be downloading", () => {
 
     await ensureFreshPdf(5);
 
-    expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toEqual(
+    expect(fs.readdirSync(pdfsDir).filter((f) => f.endsWith(".tmp"))).toEqual(
       [],
     );
   });
@@ -256,7 +294,7 @@ describe("never writing onto the file someone might be downloading", () => {
 
     await ensureFreshPdf(5);
 
-    expect(fs.readdirSync(tempDir).filter((f) => f.endsWith(".tmp"))).toEqual(
+    expect(fs.readdirSync(pdfsDir).filter((f) => f.endsWith(".tmp"))).toEqual(
       [],
     );
   });
@@ -306,6 +344,55 @@ describe("two people downloading the same stale report at once", () => {
     // intact either way, but the second render is pure waste on a request
     // someone is waiting on.
     expect(generatePdf).toHaveBeenCalledTimes(1);
+  });
+
+  it("never hands a caller an in-flight render of an OLDER revision", async () => {
+    // The bug this loop exists for, and a single PM can hit it without trying:
+    // click Download (pdfkit starts, takes seconds), spot a typo, save the fix,
+    // click Download again inside that window. The map is keyed on report id
+    // alone, so returning the in-flight promise handed back the un-fixed
+    // document, stamped with the old revision, with nothing raised anywhere.
+    //
+    // The previous single-flight test only ever had two callers wanting the
+    // SAME revision, so it enshrined the wrong invariant.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+
+    let release!: () => void;
+    renderGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const first = ensureFreshPdf(5);
+    // Wait until the first render is genuinely under way before the edit lands.
+    // Without this both calls read the state after the bump, both see revision
+    // 3, and the test proves nothing: it was green against the old code too.
+    while (renderTargets.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+
+    // The edit lands while the first render is still gated.
+    store.revision = 3;
+    documentRevision = 3;
+    const second = ensureFreshPdf(5);
+
+    release();
+    renderGate = null;
+    await Promise.all([first, second]);
+
+    // Two renders, not one: the second caller observed revision 3 and must not
+    // adopt the revision-2 render it found in flight. With the old code this
+    // was 1.
+    expect(generatePdf).toHaveBeenCalledTimes(2);
+    // And what is recorded is the newer revision, so the file is not left
+    // marked fresh at the older one.
+    expect(updates.at(-1)).toEqual({ pdfPath: storedPath, pdfRevision: 3 });
   });
 
   it("lets a later download render again rather than reusing a settled promise", async () => {

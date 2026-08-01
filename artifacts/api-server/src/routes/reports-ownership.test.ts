@@ -102,6 +102,14 @@ const CREATED_JOB_ID = 91;
 // name lookup. Queueing the document rows would silently shift under those
 // tests and answer a report row to a query asking for something else. What this
 // file is about is which handle each write goes through, not what the PDF says.
+// The pipeline no longer renders inline; it calls ensureFreshPdf, which is the
+// single renderer in the codebase (temp file, rename, concurrency limit).
+// Stubbed here for the same reason generatePdf is: this file is about which handle each write goes through,
+// not what the PDF contains.
+vi.mock("../lib/ensure-fresh-pdf", () => ({
+  ensureFreshPdf: vi.fn(async () => "/tmp/report.pdf"),
+}));
+
 vi.mock("../lib/report-document", () => ({
   loadReportDocument: vi.fn(async (reportId: number) => ({
     reportId,
@@ -749,7 +757,7 @@ describe("GET /:reportId, the detail", () => {
     // The row is actually filtered by id. The mock returns the queued row
     // regardless of the where clause, so without this the route could drop its
     // filter entirely and serve report 5 for every id ever requested.
-    expect(builderCalls).toContain("where:reports.id");
+    expect(builderCalls).toContain("tx:where:reports.id");
   });
 
   it("still serves a report created before ownership existed", async () => {
@@ -766,12 +774,14 @@ describe("GET /:reportId, the detail", () => {
     // Kind AND condition. Recording only the table left the wrong foreign key
     // undetectable: joining reports.id to projects.id passed every test in this
     // file while pairing each report with an unrelated jobsite.
-    expect(builderCalls).toContain("leftJoin:users:reports.createdBy=users.id");
+    expect(builderCalls).toContain(
+      "tx:leftJoin:users:reports.createdBy=users.id",
+    );
     expect(builderCalls).not.toContain(
-      "innerJoin:users:reports.createdBy=users.id",
+      "tx:innerJoin:users:reports.createdBy=users.id",
     );
     expect(builderCalls).toContain(
-      "innerJoin:projects:reports.projectId=projects.id",
+      "tx:innerJoin:projects:reports.projectId=projects.id",
     );
   });
 

@@ -15,8 +15,8 @@ export interface ReportSummary {
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present and non-null; see Report.pdf_url */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report; null when unowned
      * @nullable

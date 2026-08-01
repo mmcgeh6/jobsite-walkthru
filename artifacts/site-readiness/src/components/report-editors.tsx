@@ -4,6 +4,8 @@ import {
   usePatchReport,
   usePatchFinding,
   getGetReportQueryKey,
+  getListReportsQueryKey,
+  getGetReportStatsQueryKey,
   type Finding,
   type FindingStatus,
   type FindingUpdateInput,
@@ -22,8 +24,12 @@ import {
 } from "@/components/ui/select";
 import { Loader2, Pencil, Plus, Trash2 } from "lucide-react";
 import {
+  actionItemsAreDirty,
   actionItemsSaveState,
   FIELD_LIMITS,
+  findingIsDirty,
+  reportDetailsIsDirty,
+  summaryIsDirty,
   findingDraftFrom,
   findingSaveState,
   reportDetailsSaveState,
@@ -114,6 +120,7 @@ function EditorActions({
   save,
   isPending,
   isError,
+  isDirty,
   onSave,
   onCancel,
   label,
@@ -121,12 +128,37 @@ function EditorActions({
   save: SaveState<unknown>;
   isPending: boolean;
   isError: boolean;
+  /** Whether the draft differs from what is stored, valid or not. */
+  isDirty: boolean;
   onSave: () => void;
   onCancel: () => void;
   label: string;
 }) {
   const reasonId = useId();
   const blocked = save.kind === "blocked";
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+
+  // A clean draft has nothing to confirm, and a draft that stops being dirty
+  // (the PM undid their own change) should not leave a primed Discard behind.
+  useEffect(() => {
+    if (!isDirty) setConfirmingDiscard(false);
+  }, [isDirty]);
+
+  const cancel = () => {
+    // Two taps to throw away typed text, and only when there is text to throw
+    // away. On a 390px screen Save and Cancel are stacked 8px apart and every
+    // other mechanism in this file exists to protect that draft (the draft
+    // survives a failed save, and beforeunload guards a pull-to-refresh); one
+    // mistap on the adjacent button used to discard it silently.
+    //
+    // A two-step button rather than window.confirm: a native dialog on a phone
+    // is heavier, easier to dismiss by reflex, and untestable in jsdom.
+    if (isDirty && !confirmingDiscard) {
+      setConfirmingDiscard(true);
+      return;
+    }
+    onCancel();
+  };
 
   return (
     <div className="mt-4 space-y-2">
@@ -144,6 +176,11 @@ function EditorActions({
       {blocked && !isPending && (
         <p id={reasonId} className="text-xs text-muted-foreground font-mono">
           {save.reason}
+        </p>
+      )}
+      {confirmingDiscard && (
+        <p role="alert" className="text-xs font-mono text-destructive">
+          Tap Discard again to throw away your changes.
         </p>
       )}
       <div className="flex flex-col sm:flex-row gap-2">
@@ -164,12 +201,12 @@ function EditorActions({
         </Button>
         <Button
           type="button"
-          variant="outline"
-          onClick={onCancel}
+          variant={confirmingDiscard ? "destructive" : "outline"}
+          onClick={cancel}
           disabled={isPending}
           className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
         >
-          Cancel
+          {confirmingDiscard ? "Discard changes" : "Cancel"}
         </Button>
       </div>
     </div>
@@ -181,56 +218,96 @@ function EditButton({
   onClick,
   label,
   buttonRef,
+  saved,
 }: {
   onClick: () => void;
   label: string;
   buttonRef?: React.Ref<HTMLButtonElement>;
+  /** True from a successful save until this editor is opened again. */
+  saved?: boolean;
 }) {
   return (
-    <Button
-      type="button"
-      ref={buttonRef}
-      variant="ghost"
-      size="sm"
-      onClick={onClick}
-      // The visible word is "Edit"; the accessible name says what. Half a dozen
-      // identical "Edit" buttons on one page are useless in a screen reader's
-      // element list.
-      //
-      // aria-label rather than a visible word plus an sr-only span. That
-      // composition looked right and produced "Editthe executive summary": the
-      // accessible name is built by concatenating text nodes, and the space
-      // between them did not survive. It still satisfies WCAG's label-in-name
-      // rule, because the name starts with the visible "Edit".
-      aria-label={`Edit ${label}`}
-      // min-h-11/min-w-11: 44px, the smallest reliable touch target. This is a
-      // field tool used one-handed on a phone, and jsdom cannot check it, so
-      // scripts/mobile-gate.mjs measures it in a real browser.
-      //
-      // touch-manipulation drops the ~300ms double-tap-to-zoom wait that mobile
-      // Safari otherwise puts in front of every tap.
-      className="rounded-none font-mono text-xs uppercase min-h-11 min-w-11 touch-manipulation"
-    >
-      <Pencil className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
-      Edit
-    </Button>
+    <span className="inline-flex items-center gap-2">
+      <Button
+        type="button"
+        ref={buttonRef}
+        variant="ghost"
+        size="sm"
+        onClick={onClick}
+        // The visible word is "Edit"; the accessible name says what. Half a dozen
+        // identical "Edit" buttons on one page are useless in a screen reader's
+        // element list.
+        //
+        // aria-label rather than a visible word plus an sr-only span. That
+        // composition looked right and produced "Editthe executive summary": the
+        // accessible name is built by concatenating text nodes, and the space
+        // between them did not survive. It still satisfies WCAG's label-in-name
+        // rule, because the name starts with the visible "Edit".
+        aria-label={`Edit ${label}`}
+        // min-h-11/min-w-11: 44px, the smallest reliable touch target. This is a
+        // field tool used one-handed on a phone, and jsdom cannot check it, so
+        // scripts/mobile-gate.mjs measures it in a real browser.
+        //
+        // touch-manipulation drops the ~300ms double-tap-to-zoom wait that mobile
+        // Safari otherwise puts in front of every tap.
+        className="rounded-none font-mono text-xs uppercase min-h-11 min-w-11 touch-manipulation"
+      >
+        <Pencil className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+        Edit
+      </Button>
+      {/* The success half of the loading/error/success trio this file's header
+          claims to cover, and which it did not: an editor simply closed, so a
+          screen reader user got no confirmation at all and a sighted one got a
+          silent text swap. role="status" announces it politely without stealing
+          the focus that just returned to the Edit button.
+
+          No timer: it clears when the editor is opened again (open() calls
+          reset()). A disappearing confirmation is worse than a persistent one
+          and makes the tests time-dependent for nothing. */}
+      {saved && (
+        <span
+          role="status"
+          className="font-mono text-xs uppercase text-muted-foreground"
+        >
+          Saved
+        </span>
+      )}
+    </span>
   );
 }
 
 /**
- * Wraps the report-level PATCH so the three report editors share one cache
- * policy.
+ * Write the edited report into the cache, and mark everything it also changed.
  *
- * The response body is the whole report, so it is written straight into the
- * detail query rather than invalidated. Invalidating would refetch and, for the
- * length of that request, show the PM the value they just replaced.
+ * The response body is the whole report, so the detail query is SET rather than
+ * invalidated: invalidating would refetch and, for the length of that request,
+ * show the PM the value they just replaced.
+ *
+ * The list and the stats header are a different matter. Editing overall_status
+ * changes a row on the dashboard and one of the counters at the top of every
+ * page, and neither is in this response, so both have to be refetched. It looks
+ * self-healing today only because nothing sets a staleTime, so they refetch on
+ * their next mount; the header counters sit on this very page and stayed wrong
+ * for the whole visit. The generate path already invalidates these two
+ * (job-status-panel.tsx) and the edit path was quietly diverging from it. Found
+ * by the frontend review.
  */
+function applyReportUpdate(
+  queryClient: ReturnType<typeof useQueryClient>,
+  reportId: number,
+  updated: Report,
+) {
+  queryClient.setQueryData(getGetReportQueryKey(reportId), updated);
+  queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+  queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
+}
+
 function useReportEdit(reportId: number, onSaved: () => void) {
   const queryClient = useQueryClient();
   return usePatchReport({
     mutation: {
       onSuccess: (updated: Report) => {
-        queryClient.setQueryData(getGetReportQueryKey(reportId), updated);
+        applyReportUpdate(queryClient, reportId, updated);
         onSaved();
       },
     },
@@ -242,8 +319,9 @@ export function SummaryEditor({ report }: { report: Report }) {
   const [draft, setDraft] = useState(report.summary);
   const fieldId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, reset } = useReportEdit(report.id, () =>
-    setEditing(false),
+  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
+    report.id,
+    () => setEditing(false),
   );
 
   const open = () => {
@@ -253,7 +331,8 @@ export function SummaryEditor({ report }: { report: Report }) {
   };
 
   const save = summarySaveState(report, draft);
-  useUnsavedChangesWarning(editing && save.kind === "ready");
+  const dirty = summaryIsDirty(report, draft);
+  useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
     return (
@@ -268,6 +347,7 @@ export function SummaryEditor({ report }: { report: Report }) {
           onClick={open}
           label="the executive summary"
           buttonRef={editButtonRef}
+          saved={isSuccess}
         />
       </div>
     );
@@ -284,7 +364,6 @@ export function SummaryEditor({ report }: { report: Report }) {
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         rows={8}
-        maxLength={FIELD_LIMITS.summary}
         disabled={isPending}
         className="rounded-none text-base"
       />
@@ -292,6 +371,7 @@ export function SummaryEditor({ report }: { report: Report }) {
         save={save}
         isPending={isPending}
         isError={isError}
+        isDirty={dirty}
         onCancel={() => setEditing(false)}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -306,19 +386,34 @@ export function SummaryEditor({ report }: { report: Report }) {
 export function ActionItemsEditor({ report }: { report: Report }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string[]>(report.action_items_for_gc);
+  // Hand-built global ids ("action-item-0") were correct only while exactly one
+  // of these is on the page; a second instance would break every label
+  // association. Every other editor here already derives from useId.
+  const itemsId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, reset } = useReportEdit(report.id, () =>
-    setEditing(false),
+  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
+    report.id,
+    () => setEditing(false),
   );
 
   const open = () => {
-    setDraft(report.action_items_for_gc);
+    // A report the model gave no action items opened an editor with no fields
+    // at all: nothing to type in until the PM found "Add action item", and
+    // firstFieldRef attached to nothing so focus fell to <body> — the exact
+    // failure useSectionFocus exists to prevent, on precisely the report that
+    // most needs items added. Seed one blank row instead. It is dropped on save
+    // if left empty, and an all-blank draft is not dirty, so this costs nothing
+    // when the PM changes their mind. Found by the frontend review.
+    setDraft(
+      report.action_items_for_gc.length > 0 ? report.action_items_for_gc : [""],
+    );
     reset();
     setEditing(true);
   };
 
   const save = actionItemsSaveState(report, draft);
-  useUnsavedChangesWarning(editing && save.kind === "ready");
+  const dirty = actionItemsAreDirty(report, draft);
+  useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
     return (
@@ -344,11 +439,13 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           onClick={open}
           label="the action items"
           buttonRef={editButtonRef}
+          saved={isSuccess}
         />
       </div>
     );
   }
 
+  const listId = itemsId;
   const updateAt = (idx: number, value: string) =>
     setDraft((items) => items.map((item, i) => (i === idx ? value : item)));
 
@@ -361,11 +458,11 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           // reordered only by removal, which React reconciles fine because the
           // inputs below are controlled by the same state.
           <li key={idx} className="flex items-start gap-2">
-            <Label htmlFor={`action-item-${idx}`} className="sr-only">
+            <Label htmlFor={`${listId}-item-${idx}`} className="sr-only">
               Action item {idx + 1}
             </Label>
             <Input
-              id={`action-item-${idx}`}
+              id={`${listId}-item-${idx}`}
               ref={
                 idx === 0
                   ? (firstFieldRef as React.Ref<HTMLInputElement>)
@@ -373,7 +470,6 @@ export function ActionItemsEditor({ report }: { report: Report }) {
               }
               value={item}
               onChange={(e) => updateAt(idx, e.target.value)}
-              maxLength={FIELD_LIMITS.actionItem}
               disabled={isPending}
               // Jobsite prose, not a form field a browser has ever seen before.
               // Without this, Chrome offers the PM their own postal address.
@@ -413,6 +509,7 @@ export function ActionItemsEditor({ report }: { report: Report }) {
         save={save}
         isPending={isPending}
         isError={isError}
+        isDirty={dirty}
         onCancel={() => setEditing(false)}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -433,8 +530,9 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   const dateId = useId();
   const statusId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
-  const { mutate, isPending, isError, reset } = useReportEdit(report.id, () =>
-    setEditing(false),
+  const { mutate, isPending, isError, isSuccess, reset } = useReportEdit(
+    report.id,
+    () => setEditing(false),
   );
 
   const open = () => {
@@ -447,7 +545,8 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   };
 
   const save = reportDetailsSaveState(report, draft);
-  useUnsavedChangesWarning(editing && save.kind === "ready");
+  const dirty = reportDetailsIsDirty(report, draft);
+  useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
     return (
@@ -455,6 +554,7 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
         onClick={open}
         label="the overall status and date"
         buttonRef={editButtonRef}
+        saved={isSuccess}
       />
     );
   }
@@ -498,7 +598,6 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
           onChange={(e) =>
             setDraft((d) => ({ ...d, walkthroughDate: e.target.value }))
           }
-          maxLength={FIELD_LIMITS.walkthroughDate}
           disabled={isPending}
           autoComplete="off"
           // Shows the shape rather than restating the empty state. "Not
@@ -517,6 +616,7 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
         save={save}
         isPending={isPending}
         isError={isError}
+        isDirty={dirty}
         onCancel={() => setEditing(false)}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -550,7 +650,7 @@ export function FindingEditor({
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const queryClient = useQueryClient();
-  const { mutate, isPending, isError, reset } = usePatchFinding({
+  const { mutate, isPending, isError, isSuccess, reset } = usePatchFinding({
     mutation: {
       onSuccess: (updated: Report) => {
         queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
@@ -569,7 +669,8 @@ export function FindingEditor({
   }, [finding, editing]);
 
   const save = findingSaveState(finding, draft);
-  useUnsavedChangesWarning(editing && save.kind === "ready");
+  const dirty = findingIsDirty(finding, draft);
+  useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
     return (
@@ -578,6 +679,7 @@ export function FindingEditor({
         <div className="px-5 md:px-6 pb-5">
           <EditButton
             buttonRef={editButtonRef}
+            saved={isSuccess}
             onClick={() => {
               setDraft(findingDraftFrom(finding));
               reset();
@@ -607,7 +709,6 @@ export function FindingEditor({
           ref={firstFieldRef as React.Ref<HTMLInputElement>}
           value={draft.title}
           onChange={(e) => set({ title: e.target.value })}
-          maxLength={FIELD_LIMITS.title}
           disabled={isPending}
           autoComplete="off"
           className="rounded-none text-base min-h-11"
@@ -622,7 +723,6 @@ export function FindingEditor({
             id={locationId}
             value={draft.location}
             onChange={(e) => set({ location: e.target.value })}
-            maxLength={FIELD_LIMITS.location}
             disabled={isPending}
             autoComplete="off"
             className="rounded-none text-base min-h-11"
@@ -636,7 +736,6 @@ export function FindingEditor({
             id={tradeId}
             value={draft.trade}
             onChange={(e) => set({ trade: e.target.value })}
-            maxLength={FIELD_LIMITS.trade}
             disabled={isPending}
             autoComplete="off"
             placeholder="e.g. Concrete"
@@ -677,7 +776,6 @@ export function FindingEditor({
           value={draft.description}
           onChange={(e) => set({ description: e.target.value })}
           rows={5}
-          maxLength={FIELD_LIMITS.description}
           disabled={isPending}
           className="rounded-none text-base"
         />
@@ -686,6 +784,7 @@ export function FindingEditor({
         save={save}
         isPending={isPending}
         isError={isError}
+        isDirty={dirty}
         onCancel={() => setEditing(false)}
         onSave={() => {
           if (save.kind !== "ready") return;

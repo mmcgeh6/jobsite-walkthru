@@ -222,8 +222,8 @@ export interface Report {
   findings: Finding[];
   action_items_for_gc: string[];
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route's ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright. */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.
      * @nullable
@@ -257,8 +257,8 @@ export interface ReportSummary {
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present and non-null; see Report.pdf_url */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report; null when unowned
      * @nullable

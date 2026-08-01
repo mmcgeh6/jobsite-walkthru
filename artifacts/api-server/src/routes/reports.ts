@@ -261,7 +261,8 @@ router.get(
         overall_status: r.overallStatus,
         findings_count: findingCounts[r.id] ?? 0,
         created_at: r.createdAt.toISOString(),
-        pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
+        // Unconditional, matching the detail route; see buildReportResponse.
+        pdf_url: `/api/reports/${r.id}/pdf`,
         created_by: r.createdBy,
         created_by_name: ownerName,
       }));
@@ -468,28 +469,43 @@ router.post(
  * that as the edit having wiped it.
  */
 async function buildReportResponse(reportId: number) {
-  // Mixed join kinds, same as the list route: leftJoin on users so an unowned
-  // report is still readable, innerJoin on projects because project_id is NOT
-  // NULL behind a foreign key so a match is guaranteed.
-  const [row] = await db
-    .select({
-      report: reportsTable,
-      ownerName: usersTable.name,
-      projectName: projectsTable.name,
-    })
-    .from(reportsTable)
-    .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
-    .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
-    .where(eq(reportsTable.id, reportId));
+  // One snapshot across both statements, for the same reason
+  // loadReportDocument takes one: a finding PATCH commits its text and the
+  // parent's `revision + 1` together, so a read that straddles it returns
+  // `revision: N` beside findings from N+1. REPEATABLE READ, not a bare
+  // transaction, because Postgres defaults to READ COMMITTED where every
+  // statement re-snapshots and the tear survives.
+  const row = await db.transaction(
+    async (tx) => {
+      // Mixed join kinds, same as the list route: leftJoin on users so an
+      // unowned report is still readable, innerJoin on projects because
+      // project_id is NOT NULL behind a foreign key so a match is guaranteed.
+      const [found] = await tx
+        .select({
+          report: reportsTable,
+          ownerName: usersTable.name,
+          projectName: projectsTable.name,
+        })
+        .from(reportsTable)
+        .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+        .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
+        .where(eq(reportsTable.id, reportId));
+
+      if (!found) return null;
+
+      const findings = await tx
+        .select()
+        .from(findingsTable)
+        .where(eq(findingsTable.reportId, reportId))
+        .orderBy(asc(findingsTable.findingOrder));
+
+      return { ...found, findings };
+    },
+    { isolationLevel: "repeatable read" },
+  );
 
   if (!row) return null;
-  const { report, ownerName, projectName } = row;
-
-  const findings = await db
-    .select()
-    .from(findingsTable)
-    .where(eq(findingsTable.reportId, reportId))
-    .orderBy(asc(findingsTable.findingOrder));
+  const { report, ownerName, projectName, findings } = row;
 
   return {
     id: report.id,
@@ -517,15 +533,52 @@ async function buildReportResponse(reportId: number) {
     })),
     action_items_for_gc: report.actionItemsForGc as string[],
     created_at: report.createdAt.toISOString(),
-    // Non-null the moment a report has ever had a PDF path recorded. It stays
-    // the right answer even when the stored file is stale or missing, because
-    // the download route can now rebuild it.
-    pdf_url: report.pdfPath ? `/api/reports/${report.id}/pdf` : null,
+    // Unconditional since 0.5.0, and that is a fix rather than a tidy-up.
+    //
+    // It used to be null whenever pdfPath was null, which made the download
+    // route's new ability to build a PDF on demand completely unreachable: the
+    // UI only renders a Download control when pdf_url is set, so a report whose
+    // PDF write failed at generation time showed no control and could never
+    // recover. A PDF is now derived from the rows rather than a stored artifact
+    // that may be missing, so the URL always exists. Found by cross-model
+    // review, against a commit message that claimed the recovery worked.
+    pdf_url: `/api/reports/${report.id}/pdf`,
     created_by: report.createdBy,
     created_by_name: ownerName,
     revision: report.revision,
     updated_at: report.updatedAt.toISOString(),
   };
+}
+
+/**
+ * Stream a file to the client with an error listener attached.
+ *
+ * `fs.createReadStream(p).pipe(res)` attaches none, and pipe() does not add
+ * one, so a file that disappears between the existence check and the open (or
+ * any disk error mid-stream) emits an unhandled 'error' event. That escapes the
+ * route's try/catch, because by then the handler has already returned.
+ *
+ * Nothing can be sent as JSON once bytes are on the wire, so the only correct
+ * response at that point is to destroy the connection and let the client see a
+ * truncated transfer rather than a silently short file. Before headers go out
+ * there is still time for the documented error shape.
+ */
+function streamFile(
+  req: Request,
+  res: Response,
+  filePath: string,
+  message: string,
+): void {
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", (err) => {
+    req.log.error({ err, filePath }, message);
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.status(500).json({ error: message });
+  });
+  stream.pipe(res);
 }
 
 /**
@@ -615,7 +668,13 @@ router.patch(
           // together would otherwise both read revision 3 and both write 4,
           // and the PDF would be rebuilt once for two changes.
           revision: sql`${reportsTable.revision} + 1`,
-          updatedAt: new Date(),
+          // The database's clock, not this process's. The column's default and
+          // the migration's backfill both come from Postgres, and this value is
+          // printed on the PDF next to the revision, so a skewed API clock (or
+          // a second instance with a different one) could make revision 3 carry
+          // an earlier timestamp than revision 2 and read as the older
+          // document.
+          updatedAt: sql`now()`,
         })
         .where(eq(reportsTable.id, reportId))
         .returning({ id: reportsTable.id });
@@ -773,7 +832,7 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       "Content-Disposition",
       `attachment; filename="${downloadName}"`,
     );
-    fs.createReadStream(pdfPath).pipe(res);
+    streamFile(req, res, pdfPath, "Failed to serve PDF");
   } catch (err) {
     req.log.error({ err }, "Failed to serve PDF");
     res.status(500).json({ error: "Failed to serve PDF" });
@@ -784,10 +843,15 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
 router.get(
   "/:reportId/screenshots/:filename",
   async (req: Request, res: Response) => {
-    const reportId = parseInt(String(req.params.reportId), 10);
+    // parsePathId, like every other route here. This one was left on parseInt,
+    // which accepts "5abc" as 5, so it kept the parsing the rest of this file
+    // now declares unsafe. Harmless in itself (it stays a read, the filename is
+    // regex-pinned, and ownership is matched against the report's own findings)
+    // but one parser is the point.
+    const reportId = parsePathId(req.params.reportId);
     const filename = path.basename(String(req.params.filename));
 
-    if (isNaN(reportId) || !filename.match(/^frame_\d+\.jpg$/)) {
+    if (reportId === null || !filename.match(/^frame_\d+\.jpg$/)) {
       res.status(400).json({ error: "Invalid request" });
       return;
     }
@@ -810,7 +874,7 @@ router.get(
     }
 
     res.setHeader("Content-Type", "image/jpeg");
-    fs.createReadStream(ownedPath).pipe(res);
+    streamFile(req, res, ownedPath, "Failed to serve screenshot");
   },
 );
 

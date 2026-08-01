@@ -73,6 +73,14 @@ vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
 // mock below deliberately implements only the writes that ordering depends on.
 // Without this the pipeline dies on a missing db.select before it reaches
 // anything these tests assert.
+// The pipeline no longer renders inline; it calls ensureFreshPdf, which is the
+// single renderer in the codebase (temp file, rename, concurrency limit).
+// Stubbed here for the same reason generatePdf is: this file is about the order frames are extracted in,
+// not what the PDF contains.
+vi.mock("../lib/ensure-fresh-pdf", () => ({
+  ensureFreshPdf: vi.fn(async () => "/tmp/report.pdf"),
+}));
+
 vi.mock("../lib/report-document", () => ({
   loadReportDocument: vi.fn(async () => ({
     reportId: 1,
@@ -95,7 +103,15 @@ let failTransaction = false;
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
   const c = chain as { [k: string]: (...args: unknown[]) => unknown };
-  for (const m of ["insert", "values", "set", "where", "update", "select", "from"]) {
+  for (const m of [
+    "insert",
+    "values",
+    "set",
+    "where",
+    "update",
+    "select",
+    "from",
+  ]) {
     c[m] = () => c;
   }
   // Two insert shapes reach .returning(): the project created for the request's
@@ -141,7 +157,8 @@ beforeAll(async () => {
   // creates the directories there, so importing first would point the pipeline
   // at the real data directory.
   process.env.DATA_DIR = tempDataDir;
-  runReportPipeline = (await import("../lib/report-pipeline")).runReportPipeline;
+  runReportPipeline = (await import("../lib/report-pipeline"))
+    .runReportPipeline;
 });
 
 afterAll(() => {

@@ -77,6 +77,28 @@ describe("the empty-patch guard", () => {
     expect(calledNext).toBe(false);
   });
 
+  it("rejects a body that MIXES a real field with an unknown one", () => {
+    // The likelier half of the same bug, and the one the emptiness check alone
+    // does not catch. Before validateBody made the schema strict,
+    // {"summary": "new", "walkthough_date": "..."} parsed to {summary: "new"},
+    // passed the emptiness guard, answered 200 and silently discarded the
+    // typo'd field: the caller was told their whole edit landed. Found by
+    // cross-model review.
+    const { status, calledNext } = runMiddleware(PatchReportBody, {
+      summary: "corrected",
+      walkthough_date: "January 15, 2026",
+    });
+
+    expect(status).toBe(400);
+    expect(calledNext).toBe(false);
+  });
+
+  it("rejects a mixed body on the finding schema too", () => {
+    expect(
+      runMiddleware(PatchFindingBody, { title: "New", titel: "typo" }).status,
+    ).toBe(400);
+  });
+
   it("accepts a body with exactly one real field", () => {
     const { status, calledNext, req } = runMiddleware(PatchReportBody, {
       summary: "corrected",

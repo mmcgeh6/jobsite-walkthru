@@ -68,30 +68,60 @@ export interface ReportDocument {
 export async function loadReportDocument(
   reportId: number,
 ): Promise<ReportDocument | null> {
-  // innerJoin on projects, matching the read routes: project_id is NOT NULL
-  // behind a foreign key, so a matching project always exists and the inner
-  // join states that invariant rather than inviting a null check that can never
-  // fire.
-  const [row] = await db
-    .select({ report: reportsTable, projectName: projectsTable.name })
-    .from(reportsTable)
-    .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
-    .where(eq(reportsTable.id, reportId));
+  // One snapshot, not two statements.
+  //
+  // The report row carries `revision` and the findings are a second query. A
+  // finding PATCH commits its text and its `revision + 1` in ONE transaction,
+  // so landing between these two reads gives a document whose revision is N and
+  // whose finding text is N+1. The PDF then prints "Revision N" over revision
+  // N+1 content, which is precisely the identification the revision line
+  // exists to provide. It self-heals on the next download, but the copy already
+  // handed to a general contractor does not.
+  //
+  // REPEATABLE READ specifically, not a bare transaction. Drizzle issues a
+  // plain BEGIN and Postgres defaults to READ COMMITTED, where every statement
+  // takes a fresh snapshot and the tear survives untouched: that would look
+  // like a fix and be none. Found by the concurrency review.
+  return db.transaction(
+    async (tx) => {
+      // innerJoin on projects, matching the read routes: project_id is NOT NULL
+      // behind a foreign key, so a matching project always exists and the inner
+      // join states that invariant rather than inviting a null check that can
+      // never fire.
+      const [row] = await tx
+        .select({ report: reportsTable, projectName: projectsTable.name })
+        .from(reportsTable)
+        .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
+        .where(eq(reportsTable.id, reportId));
 
-  if (!row) return null;
+      if (!row) return null;
 
-  const { report, projectName } = row;
+      const { report, projectName } = row;
 
-  const findings = await db
-    .select()
-    .from(findingsTable)
-    .where(eq(findingsTable.reportId, reportId))
-    // Explicit asc, and ordered on the same column the detail route orders on.
-    // The PDF prints these numbers as "#N"; a document whose findings are in a
-    // different order from the web page showing the same report is the exact
-    // kind of quiet inconsistency this module exists to prevent.
-    .orderBy(asc(findingsTable.findingOrder));
+      const findings = await tx
+        .select()
+        .from(findingsTable)
+        .where(eq(findingsTable.reportId, reportId))
+        // Explicit asc, and ordered on the same column the detail route orders
+        // on. The PDF prints these numbers as "#N"; a document whose findings
+        // are in a different order from the web page showing the same report is
+        // the exact kind of quiet inconsistency this module exists to prevent.
+        .orderBy(asc(findingsTable.findingOrder));
 
+      return buildDocument(report, projectName, findings);
+    },
+    { isolationLevel: "repeatable read" },
+  );
+}
+
+type ReportRow = typeof reportsTable.$inferSelect;
+type FindingRow = typeof findingsTable.$inferSelect;
+
+function buildDocument(
+  report: ReportRow,
+  projectName: string,
+  findings: FindingRow[],
+): ReportDocument {
   return {
     reportId: report.id,
     projectName,

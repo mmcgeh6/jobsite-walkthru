@@ -2,8 +2,24 @@ import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { useGetReport, getGetReportQueryKey } from "@workspace/api-client-react";
-import { Loader2, Download, ArrowLeft, Clock, MapPin, Calendar, HardHat, FileText, CheckSquare, Wrench, User, History } from "lucide-react";
+import {
+  useGetReport,
+  getGetReportQueryKey,
+} from "@workspace/api-client-react";
+import {
+  Loader2,
+  Download,
+  ArrowLeft,
+  Clock,
+  MapPin,
+  Calendar,
+  HardHat,
+  FileText,
+  CheckSquare,
+  Wrench,
+  User,
+  History,
+} from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import {
   ActionItemsEditor,
@@ -15,13 +31,22 @@ import { format } from "date-fns";
 
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
-  const reportId = params?.id ? parseInt(params.id, 10) : 0;
-  
-  const { data: report, isLoading, error } = useGetReport(reportId, { 
-    query: { 
-      enabled: !!reportId, 
-      queryKey: getGetReportQueryKey(reportId) 
-    } 
+  // Strict, matching parsePathId on the server. parseInt("5abc") is 5, so
+  // /reports/5abc used to load and display report 5 under a URL that does not
+  // name it. The API closed that class this release; the client had the same
+  // hole. Found by cross-model review.
+  const raw = params?.id ?? "";
+  const reportId = /^\d+$/.test(raw) ? Number(raw) : 0;
+
+  const {
+    data: report,
+    isLoading,
+    error,
+  } = useGetReport(reportId, {
+    query: {
+      enabled: !!reportId,
+      queryKey: getGetReportQueryKey(reportId),
+    },
   });
 
   if (isLoading) {
@@ -29,7 +54,9 @@ export function ReportDetail() {
       <Layout>
         <div className="flex-1 flex flex-col items-center justify-center p-12 text-muted-foreground">
           <Loader2 className="w-12 h-12 animate-spin mb-4 text-primary" />
-          <p className="font-mono font-bold uppercase tracking-wider">Loading Report Data...</p>
+          <p className="font-mono font-bold uppercase tracking-wider">
+            Loading Report Data...
+          </p>
         </div>
       </Layout>
     );
@@ -40,9 +67,17 @@ export function ReportDetail() {
       <Layout>
         <div className="container mx-auto px-4 py-12 max-w-3xl text-center">
           <div className="bg-destructive/10 text-destructive border-2 border-destructive p-8">
-            <h2 className="text-2xl font-bold uppercase tracking-wider mb-2">Error Loading Report</h2>
-            <p className="font-mono text-sm">The requested report could not be found or an error occurred.</p>
-            <Button asChild className="mt-6 rounded-none font-bold uppercase" variant="outline">
+            <h2 className="text-2xl font-bold uppercase tracking-wider mb-2">
+              Error Loading Report
+            </h2>
+            <p className="font-mono text-sm">
+              The requested report could not be found or an error occurred.
+            </p>
+            <Button
+              asChild
+              className="mt-6 rounded-none font-bold uppercase"
+              variant="outline"
+            >
               <Link href="/">Return to Dashboard</Link>
             </Button>
           </div>
@@ -55,15 +90,26 @@ export function ReportDetail() {
     <Layout>
       <div className="bg-primary text-primary-foreground border-b border-border">
         <div className="container mx-auto px-4 md:px-8 py-6 max-w-5xl">
-          <Button asChild variant="link" className="text-primary-foreground/70 hover:text-primary-foreground p-0 h-auto font-mono text-xs uppercase mb-6 flex items-center w-fit">
-            <Link href="/"><ArrowLeft className="w-3 h-3 mr-1" /> Back to Dashboard</Link>
+          <Button
+            asChild
+            variant="link"
+            className="text-primary-foreground/70 hover:text-primary-foreground p-0 h-auto font-mono text-xs uppercase mb-6 flex items-center w-fit"
+          >
+            <Link href="/">
+              <ArrowLeft className="w-3 h-3 mr-1" /> Back to Dashboard
+            </Link>
           </Button>
-          
+
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
             <div>
               <div className="flex items-center gap-3 mb-3">
-                <span className="font-mono text-xs bg-primary-foreground/20 px-2 py-1">ID: {String(report.id).padStart(5, '0')}</span>
-                <StatusBadge status={report.overall_status} className="border-transparent" />
+                <span className="font-mono text-xs bg-primary-foreground/20 px-2 py-1">
+                  ID: {String(report.id).padStart(5, "0")}
+                </span>
+                <StatusBadge
+                  status={report.overall_status}
+                  className="border-transparent"
+                />
               </div>
               {/* min-w-0 + break-words because a jobsite name is PM-typed and
                   unbounded ("Perry's - Cypress Wood - Bldg 2"), and this is the
@@ -72,23 +118,32 @@ export function ReportDetail() {
                 {report.project_name}
               </h1>
             </div>
-            
+
             <div className="flex items-center gap-3">
-              {report.pdf_url && (
-                <Button asChild className="bg-primary-foreground text-primary hover:bg-primary-foreground/90 rounded-none font-bold uppercase tracking-widest" size="lg">
-                  <a href={report.pdf_url} target="_blank" rel="noopener noreferrer">
-                    <Download className="w-4 h-4 mr-2" />
-                    Download PDF
-                  </a>
-                </Button>
-              )}
+              {/* Unconditional since 0.5.0. pdf_url used to be null whenever no
+                  file had been written, which hid this control on exactly the
+                  reports whose PDF the download route can now build on demand,
+                  so they could never recover. */}
+              <Button
+                asChild
+                className="bg-primary-foreground text-primary hover:bg-primary-foreground/90 rounded-none font-bold uppercase tracking-widest"
+                size="lg"
+              >
+                <a
+                  href={report.pdf_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <Download className="w-4 h-4 mr-2" />
+                  Download PDF
+                </a>
+              </Button>
             </div>
           </div>
         </div>
       </div>
-      
+
       <div className="container mx-auto px-4 md:px-8 py-8 max-w-5xl space-y-12">
-        
         {/* Summary Info */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="md:col-span-2 space-y-6">
@@ -119,20 +174,27 @@ export function ReportDetail() {
               </CardContent>
             </Card>
           </div>
-          
+
           <div className="space-y-4">
             <div className="bg-secondary/30 border border-border p-4 font-mono text-sm space-y-4">
               <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">Generated On</span>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">
+                  Generated On
+                </span>
                 <div className="flex items-center font-bold">
                   <Calendar className="w-4 h-4 mr-2 text-primary" />
                   {format(new Date(report.created_at), "PPP 'at' p")}
                 </div>
               </div>
               <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">Generated By</span>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">
+                  Generated By
+                </span>
                 <div className="flex items-center font-bold">
-                  <User className="w-4 h-4 mr-2 shrink-0 text-primary" aria-hidden="true" />
+                  <User
+                    className="w-4 h-4 mr-2 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
                   {/* Always rendered, even when unowned: silently dropping the
                       row would leave the reader unsure whether the report has no
                       owner or the field simply failed to load. */}
@@ -150,16 +212,29 @@ export function ReportDetail() {
                   read and impossible to edit: a PM correcting a date the model
                   missed had nothing to click. */}
               <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">Walkthrough Date</span>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">
+                  Walkthrough Date
+                </span>
                 <div className="flex items-center font-bold">
-                  <Clock className="w-4 h-4 mr-2 shrink-0 text-primary" aria-hidden="true" />
-                  <span className={report.walkthrough_date ? undefined : "text-muted-foreground font-normal"}>
+                  <Clock
+                    className="w-4 h-4 mr-2 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
+                  <span
+                    className={
+                      report.walkthrough_date
+                        ? undefined
+                        : "text-muted-foreground font-normal"
+                    }
+                  >
                     {report.walkthrough_date ?? "Not recorded"}
                   </span>
                 </div>
               </div>
               <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">Total Findings</span>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">
+                  Total Findings
+                </span>
                 <div className="flex items-center font-bold">
                   <HardHat className="w-4 h-4 mr-2 text-primary" />
                   {report.findings.length} Issues Documented
@@ -169,9 +244,14 @@ export function ReportDetail() {
                   has already sent a copy to a general contractor knows that the
                   next download is a different revision, and can say which. */}
               <div>
-                <span className="text-muted-foreground uppercase text-xs block mb-1">Revision</span>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">
+                  Revision
+                </span>
                 <div className="flex items-center font-bold">
-                  <History className="w-4 h-4 mr-2 shrink-0 text-primary" aria-hidden="true" />
+                  <History
+                    className="w-4 h-4 mr-2 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
                   {report.revision === 1
                     ? "1 (original)"
                     : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}`}
@@ -190,10 +270,12 @@ export function ReportDetail() {
               Inspection Log & Findings
             </h2>
           </div>
-          
+
           {report.findings.length === 0 ? (
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
-              <p className="font-mono uppercase text-muted-foreground">No specific findings documented.</p>
+              <p className="font-mono uppercase text-muted-foreground">
+                No specific findings documented.
+              </p>
             </div>
           ) : (
             <div className="space-y-6">
@@ -201,69 +283,78 @@ export function ReportDetail() {
                 // key on finding.id, which is now the database row id rather
                 // than the position. Keying on a position meant every finding
                 // below an edited one got a new key whenever the list shifted.
-                <Card key={finding.id} className="rounded-none border-2 shadow-none overflow-hidden group">
+                <Card
+                  key={finding.id}
+                  className="rounded-none border-2 shadow-none overflow-hidden group"
+                >
                   <FindingEditor report={report} finding={finding}>
-                  <div className="flex flex-col md:flex-row">
-                    {/* Image Area */}
-                    {finding.screenshot_url ? (
-                      <div className="md:w-1/3 bg-black relative min-h-[200px] border-b md:border-b-0 md:border-r border-border">
-                        <img 
-                          src={finding.screenshot_url} 
-                          alt={finding.title}
-                          className="absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
-                        />
-                        <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
-                          <Clock className="w-3 h-3 mr-1.5" />
-                          {finding.timestamp}
+                    <div className="flex flex-col md:flex-row">
+                      {/* Image Area */}
+                      {finding.screenshot_url ? (
+                        <div className="md:w-1/3 bg-black relative min-h-[200px] border-b md:border-b-0 md:border-r border-border">
+                          <img
+                            src={finding.screenshot_url}
+                            alt={finding.title}
+                            className="absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                          />
+                          <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
+                            <Clock className="w-3 h-3 mr-1.5" />
+                            {finding.timestamp}
+                          </div>
                         </div>
-                      </div>
-                    ) : (
-                      <div className="md:w-1/3 bg-secondary flex items-center justify-center min-h-[200px] border-b md:border-b-0 md:border-r border-border">
-                        <div className="text-center text-muted-foreground font-mono">
-                          <Clock className="w-4 h-4 mx-auto mb-2" />
-                          <span className="text-xs">{finding.timestamp}</span>
-                          <span className="block mt-1 text-[10px] uppercase">No Image Available</span>
+                      ) : (
+                        <div className="md:w-1/3 bg-secondary flex items-center justify-center min-h-[200px] border-b md:border-b-0 md:border-r border-border">
+                          <div className="text-center text-muted-foreground font-mono">
+                            <Clock className="w-4 h-4 mx-auto mb-2" />
+                            <span className="text-xs">{finding.timestamp}</span>
+                            <span className="block mt-1 text-[10px] uppercase">
+                              No Image Available
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    )}
-                    
-                    {/* Content Area */}
-                    <div className="md:w-2/3 p-5 md:p-6 flex flex-col justify-between">
-                      <div>
-                        <div className="flex justify-between items-start mb-3 gap-4">
-                          {/* min-w-0 + break-words: the title is model-generated
+                      )}
+
+                      {/* Content Area */}
+                      <div className="md:w-2/3 p-5 md:p-6 flex flex-col justify-between">
+                        <div>
+                          <div className="flex justify-between items-start mb-3 gap-4">
+                            {/* min-w-0 + break-words: the title is model-generated
                               and now PM-editable, so it is unbounded text in a
                               flex row on a 390px screen. */}
-                          <h3 className="font-bold text-lg uppercase leading-tight min-w-0 break-words">{finding.title}</h3>
-                          <StatusBadge status={finding.status} className="flex-shrink-0" />
-                        </div>
-                        
-                        <div className="flex flex-wrap gap-3 mb-4">
-                          <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
-                            <MapPin className="w-3 h-3 mr-1.5" />
-                            {finding.location}
+                            <h3 className="font-bold text-lg uppercase leading-tight min-w-0 break-words">
+                              {finding.title}
+                            </h3>
+                            <StatusBadge
+                              status={finding.status}
+                              className="flex-shrink-0"
+                            />
                           </div>
-                          {finding.trade && (
+
+                          <div className="flex flex-wrap gap-3 mb-4">
                             <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
-                              <HardHat className="w-3 h-3 mr-1.5" />
-                              {finding.trade}
+                              <MapPin className="w-3 h-3 mr-1.5" />
+                              {finding.location}
                             </div>
-                          )}
+                            {finding.trade && (
+                              <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
+                                <HardHat className="w-3 h-3 mr-1.5" />
+                                {finding.trade}
+                              </div>
+                            )}
+                          </div>
+
+                          <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                            {finding.description}
+                          </p>
                         </div>
-                        
-                        <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
-                          {finding.description}
-                        </p>
                       </div>
                     </div>
-                  </div>
                   </FindingEditor>
                 </Card>
               ))}
             </div>
           )}
         </section>
-        
       </div>
     </Layout>
   );

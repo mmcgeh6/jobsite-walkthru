@@ -10,12 +10,15 @@ import { PDFS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 
 /**
- * Regenerations currently running, keyed by report id.
+ * Renders currently running, keyed by report id.
  *
  * Two people downloading the same stale report at the same moment would
  * otherwise both start a render and both write the same path, and the loser
- * hands a general contractor a half-written PDF. The map collapses them onto
- * one render whose result they share.
+ * hands a general contractor a half-written PDF.
+ *
+ * The key is the report id and NOT the revision, which matters: a waiter must
+ * never simply adopt the in-flight result, because that render may be of an
+ * older revision than the waiter has already observed. See ensureFreshPdf.
  *
  * IN-PROCESS ONLY, and that is correct exactly while the API runs as a single
  * Render instance, which it does today. Scaling to two instances silently
@@ -27,6 +30,45 @@ import { logger } from "./logger";
  * report id is the fix.
  */
 const inFlight = new Map<number, Promise<string | null>>();
+
+/**
+ * How many times ensureFreshPdf will re-evaluate before giving up and serving
+ * whatever is on disk.
+ *
+ * Bounded because each pass renders the revision it observed and `revision`
+ * only ever increases, so a pass that loses the race loses to a NEWER render
+ * and no caller can be starved forever by one editor. The cap is the backstop
+ * for a pathological edit storm, where serving a slightly older but correctly
+ * labelled document is the right answer anyway.
+ */
+const MAX_RENDER_ATTEMPTS = 3;
+
+/**
+ * Renders happening across ALL reports, so one burst cannot take the process
+ * down.
+ *
+ * The single-flight map above collapses duplicate work for one report and does
+ * nothing across reports. pdfkit is synchronous CPU work on the same event loop
+ * that serves health checks, so an authenticated user asking for twenty stale
+ * reports at once would start twenty renders and stall everything else. Two at
+ * a time keeps the loop responsive while still overlapping the file I/O.
+ */
+const MAX_CONCURRENT_RENDERS = 2;
+let activeRenders = 0;
+const renderQueue: Array<() => void> = [];
+
+async function withRenderSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeRenders >= MAX_CONCURRENT_RENDERS) {
+    await new Promise<void>((resolve) => renderQueue.push(resolve));
+  }
+  activeRenders += 1;
+  try {
+    return await work();
+  } finally {
+    activeRenders -= 1;
+    renderQueue.shift()?.();
+  }
+}
 
 interface ReportPdfState {
   pdfPath: string | null;
@@ -69,6 +111,29 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
   );
 }
 
+/**
+ * Refuse to write anywhere but the PDF directory.
+ *
+ * pdfPath is read straight out of the database and used as a rename target, so
+ * a value pointing elsewhere would be an arbitrary file write. Nothing can
+ * produce one today: the column is only ever written by this file and by the
+ * pipeline, both as `path.join(PDFS_DIR, pdfStorageFilename(...))`, and
+ * slugifyProjectName strips everything outside [a-zA-Z0-9-_ ] so neither `/`
+ * nor `..` survives into a filename.
+ *
+ * It is asserted anyway because that safety is a property of a slug function
+ * two modules away, not of this one. The next writer of that column (a data
+ * import, a backfill, the Dropbox sync in Epic 6) inherits the guarantee only
+ * if something here checks. Raised by the security review.
+ */
+function assertInsidePdfsDir(candidate: string): void {
+  const resolved = path.resolve(candidate);
+  const root = path.resolve(PDFS_DIR);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    throw new Error(`refusing to write a report PDF outside ${root}`);
+  }
+}
+
 async function regenerate(
   reportId: number,
   state: ReportPdfState,
@@ -81,9 +146,36 @@ async function regenerate(
   const targetPath =
     state.pdfPath ??
     path.join(PDFS_DIR, pdfStorageFilename(reportId, state.projectName));
+  assertInsidePdfsDir(targetPath);
 
   const document = await loadReportDocument(reportId);
   if (!document) return null;
+
+  // A screenshot whose row still names a file that is gone.
+  //
+  // generatePdf silently omits the image in that case, so the render SUCCEEDS
+  // and produces a document strictly worse than the one already on disk, which
+  // the rename below then destroys. The stale-file fallback in ensureFreshPdf
+  // only fires on a throw, so nothing would notice. Found by the migration
+  // review, which is also why 0007 no longer marks every existing PDF stale.
+  //
+  // Logged rather than refused: refusing would mean an edit could never reach
+  // the PDF of a report whose frames were cleaned up, which is a worse failure
+  // than a document missing an image it cannot get back either way.
+  const missingScreenshots = document.findings.filter(
+    (finding) =>
+      finding.screenshotPath !== null && !fs.existsSync(finding.screenshotPath),
+  );
+  if (missingScreenshots.length > 0) {
+    logger.error(
+      {
+        reportId,
+        missingScreenshots: missingScreenshots.length,
+        totalFindings: document.findings.length,
+      },
+      "rendering a report PDF without screenshots whose files are missing; the new file will have fewer images than the one it replaces",
+    );
+  }
 
   // Render beside the target, never onto it. pdfkit streams over seconds, so
   // writing in place means every download during that window gets whatever
@@ -96,7 +188,7 @@ async function regenerate(
   );
 
   try {
-    await generatePdf(document, tempPath);
+    await withRenderSlot(() => generatePdf(document, tempPath));
     await fs.promises.rename(tempPath, targetPath);
   } catch (err) {
     try {
@@ -111,12 +203,58 @@ async function regenerate(
   // Written only after the rename. Recording the revision first would leave a
   // report marked as freshly rendered while the file on disk is still the old
   // one, which is the exact failure this column exists to make impossible.
+  //
+  // document.revision, not a re-read of the current revision. Stamping the
+  // current value would be a genuine lost update: an edit landing during the
+  // render would be recorded as though it had been rendered. Writing the
+  // revision that actually went into the file leaves pdf_revision below
+  // revision, which correctly marks it stale and rebuilds on the next request.
   await db
     .update(reportsTable)
     .set({ pdfPath: targetPath, pdfRevision: document.revision })
     .where(eq(reportsTable.id, reportId));
 
   return targetPath;
+}
+
+/**
+ * One render attempt, with the stale-file fallback around it.
+ *
+ * Split out of ensureFreshPdf so the promise stored in the in-flight map is
+ * exactly the unit of work a waiter needs to wait for.
+ */
+async function renderOnce(reportId: number): Promise<string | null> {
+  // Re-read before rendering. Between the caller's check and getting here,
+  // another request may have finished the very render this one was about to
+  // start, and rendering again would be pure waste on a request a PM is
+  // waiting on.
+  const current = await readPdfState(reportId);
+  if (!current) return null;
+  if (isFresh(current)) return current.pdfPath;
+
+  try {
+    return await regenerate(reportId, current);
+  } catch (err) {
+    // Falling back to the stale file, on purpose.
+    //
+    // Before this feature the download route served whatever was on disk and
+    // never failed for content reasons. Turning a rendering problem into a 404
+    // would be a real availability regression for a client deliverable, and
+    // the reader is not left guessing: the revision printed on that file tells
+    // them exactly which revision they are holding. That is the second job of
+    // the revision line, and the reason it is worth printing even when it is 1.
+    //
+    // Logged at error, not warn: a report that cannot be rendered is something
+    // to go and look at, even though the request succeeds.
+    logger.error(
+      { err, reportId, storedPath: current.pdfPath },
+      "could not regenerate report PDF; serving the stale file if one exists",
+    );
+    if (current.pdfPath && fs.existsSync(current.pdfPath)) {
+      return current.pdfPath;
+    }
+    return null;
+  }
 }
 
 /**
@@ -135,60 +273,65 @@ async function regenerate(
  * reason the download route does.
  */
 export async function ensureFreshPdf(reportId: number): Promise<string | null> {
-  const state = await readPdfState(reportId);
-  if (!state) return null;
+  for (let attempt = 0; attempt < MAX_RENDER_ATTEMPTS; attempt++) {
+    const state = await readPdfState(reportId);
+    if (!state) return null;
 
-  // Cheap path first, outside the lock: one query and one stat. Without this,
-  // every download of every report would queue behind any regeneration of the
-  // same report, including the overwhelmingly common case where there is
-  // nothing to regenerate.
-  if (isFresh(state)) return state.pdfPath;
+    // Cheap path first, outside the lock: one query and one stat. Without this,
+    // every download of every report would queue behind any regeneration of the
+    // same report, including the overwhelmingly common case where there is
+    // nothing to regenerate.
+    if (isFresh(state)) return state.pdfPath;
 
-  const running = inFlight.get(reportId);
-  if (running) return running;
-
-  const work = (async (): Promise<string | null> => {
-    // Re-read inside the lock. Between the check above and getting here another
-    // request may have finished the very render this one was about to start,
-    // and rendering again would be pure waste on a request a PM is waiting on.
-    const current = await readPdfState(reportId);
-    if (!current) return null;
-    if (isFresh(current)) return current.pdfPath;
-
-    try {
-      return await regenerate(reportId, current);
-    } catch (err) {
-      // Falling back to the stale file, on purpose.
+    const running = inFlight.get(reportId);
+    if (running) {
+      // Wait for it, and then LOOP rather than adopting its result.
       //
-      // Before this feature the download route served whatever was on disk and
-      // never failed for content reasons. Turning a rendering problem into a
-      // 404 would be a real availability regression for a client deliverable,
-      // and the reader is not left guessing: the revision printed on that file
-      // tells them exactly which revision they are holding. That is the second
-      // job of the revision line, and the reason it is worth printing even when
-      // it is 1.
+      // This is the whole reason ensureFreshPdf is a loop. The map is keyed on
+      // report id alone, so the render in flight may be of an older revision
+      // than the one just read. Returning `running` handed that older document
+      // to a caller who had already observed the newer one, and a single PM
+      // could reach it without trying: click Download (pdfkit starts, takes
+      // seconds), spot a typo, save the fix, click Download again. The second
+      // download returned the un-fixed PDF, stamped with the old revision, with
+      // nothing raised anywhere. Found by the concurrency review.
       //
-      // Logged at error, not warn: a report that cannot be rendered is
-      // something to go and look at, even though the request succeeds.
-      logger.error(
-        { err, reportId, storedPath: current.pdfPath },
-        "could not regenerate report PDF; serving the stale file if one exists",
-      );
-      if (current.pdfPath && fs.existsSync(current.pdfPath)) {
-        return current.pdfPath;
-      }
-      return null;
+      // The rejection is swallowed because the outcome of someone else's render
+      // is not this caller's error to report: re-reading the state below tells
+      // us whether it helped, and the fallback for our own failure is in
+      // renderOnce. Without this, one connection blip would 500 every
+      // concurrent download of that report instead of one.
+      await running.catch(() => {});
+      continue;
     }
-  })();
 
-  inFlight.set(reportId, work);
-  try {
-    return await work;
-  } finally {
-    // finally, not after the await: an unexpected throw that escaped the catch
-    // above would otherwise leave a settled promise in the map for ever, and
-    // every future download of that report would return the same rejection
-    // without ever trying again.
-    inFlight.delete(reportId);
+    // Declared first so the finally callback can compare against it. It only
+    // ever runs after this assignment, since the callback is queued when the
+    // render settles.
+    let tracked: Promise<string | null>;
+    tracked = renderOnce(reportId).finally(() => {
+      // Guarded rather than an unconditional delete: clearing the map without
+      // checking could remove a newer entry. It also has to happen BEFORE
+      // `tracked` settles, which .finally guarantees, so a waiter that resumes
+      // above finds an empty slot and can start its own render instead of
+      // re-awaiting a promise that is already done.
+      if (inFlight.get(reportId) === tracked) inFlight.delete(reportId);
+    });
+    inFlight.set(reportId, tracked);
+    return await tracked;
   }
+
+  // Every attempt lost a race, which takes a sustained edit storm. Serve
+  // whatever is on disk rather than failing the download; it is correctly
+  // labelled with its own revision, which is exactly the case that line exists
+  // for.
+  const settled = await readPdfState(reportId);
+  if (settled?.pdfPath && fs.existsSync(settled.pdfPath)) {
+    logger.warn(
+      { reportId, attempts: MAX_RENDER_ATTEMPTS },
+      "gave up re-rendering a report that keeps being edited; serving the last rendered file",
+    );
+    return settled.pdfPath;
+  }
+  return null;
 }

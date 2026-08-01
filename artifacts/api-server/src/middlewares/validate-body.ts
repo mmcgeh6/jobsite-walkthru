@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -43,6 +43,20 @@ declare global {
  * input schemas, which orval also drops; this is the only place it is real.
  */
 export function validateBody(schema: ZodType) {
+  // Made strict here rather than relied upon from the spec.
+  //
+  // openapi.yaml declares `additionalProperties: false` on both input schemas
+  // and orval drops it, leaving a non-strict object that STRIPS unknown keys
+  // instead of rejecting them. The emptiness check below catches a body whose
+  // keys are ALL unknown, but not a mixed one: PATCH {"summary": "new",
+  // "walkthough_date": "..."} parsed happily, saved the summary, silently
+  // discarded the typo'd field and answered 200. The caller is told their whole
+  // edit landed. Found by cross-model review.
+  //
+  // Guarded rather than cast: validateBody's parameter is ZodType, and a
+  // non-object schema has no .strict().
+  const strictSchema = schema instanceof z.ZodObject ? schema.strict() : schema;
+
   return function validateBodyMiddleware(
     req: Request,
     res: Response,
@@ -58,7 +72,7 @@ export function validateBody(schema: ZodType) {
       return;
     }
 
-    const parsed = schema.safeParse(req.body);
+    const parsed = strictSchema.safeParse(req.body);
     if (!parsed.success) {
       // Fixed message, no zod detail, matching the rest of this API. Echoing
       // validation internals is how field names and constraints leak.
@@ -66,6 +80,9 @@ export function validateBody(schema: ZodType) {
       return;
     }
 
+    // Still needed alongside the strict schema above, which rejects a body with
+    // an unknown key but accepts a body with no keys at all: every property on
+    // both patch schemas is optional, so `{}` parses successfully.
     if (
       typeof parsed.data !== "object" ||
       parsed.data === null ||

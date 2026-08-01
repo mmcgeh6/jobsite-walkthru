@@ -64,6 +64,8 @@ vi.mock("../lib/ensure-fresh-pdf", () => ({
   ensureFreshPdf: vi.fn(async () => null),
 }));
 
+const { ensureFreshPdf } = await import("../lib/ensure-fresh-pdf");
+
 vi.mock("@workspace/db", () => {
   const fakeTable = (table: string, columns: string[]) =>
     Object.fromEntries([
@@ -194,6 +196,7 @@ beforeEach(() => {
   returningIndex = 0;
   builderCalls.length = 0;
   setValues.length = 0;
+  vi.mocked(ensureFreshPdf).mockClear();
 });
 
 const reportRow = {
@@ -255,13 +258,20 @@ describe("PATCH /:reportId", () => {
     expect(describeCondition(written?.revision)).toBe("reports.revision + 1");
   });
 
-  it("moves updated_at, because a rebuilt PDF prints it", async () => {
+  it("moves updated_at from the DATABASE clock, because a rebuilt PDF prints it", async () => {
     returningResults = [[{ id: 5 }]];
     queryResults = responseRows();
 
     await request(app).patch("/5").send({ summary: "corrected" });
 
-    expect(setOn("")?.updatedAt).toBeInstanceOf(Date);
+    // now(), not `new Date()`. The column default and the migration backfill
+    // both come from Postgres, and this value is printed on the PDF beside the
+    // revision, so an API clock that has stepped (or a second instance with a
+    // different one) could make revision 3 carry an earlier timestamp than
+    // revision 2 and read as the older document.
+    const written = setOn("");
+    expect(written?.updatedAt).not.toBeInstanceOf(Date);
+    expect(describeCondition(written?.updatedAt)).toBe("now()");
   });
 
   it("filters the update to the report in the URL", async () => {
@@ -270,10 +280,23 @@ describe("PATCH /:reportId", () => {
 
     await request(app).patch("/5").send({ summary: "corrected" });
 
-    // The mock ignores where clauses and answers the queued row regardless, so
-    // without this the route could drop its filter and rewrite every report in
-    // the table while every other assertion here still passed.
-    expect(builderCalls).toContain("where:reports.id = 5");
+    // Scoped to the UPDATE chain, not asserted against the whole tape.
+    //
+    // The first version of this test just checked that the tape CONTAINED
+    // "where:reports.id = 5", which buildReportResponse also emits from its own
+    // SELECT moments later. Deleting the filter from the UPDATE therefore left
+    // all 18 tests green, and a missing WHERE on an UPDATE rewrites every report
+    // in the table. Proven hollow by the review's mutation run.
+    //
+    // The read now happens inside a transaction, so its calls carry the tx:
+    // prefix and the bare-chain window between update:reports and set belongs
+    // to the write alone.
+    const updateAt = builderCalls.indexOf("update:reports");
+    expect(updateAt).toBeGreaterThanOrEqual(0);
+    const whereAfterUpdate = builderCalls
+      .slice(updateAt)
+      .find((call) => call.startsWith("where:"));
+    expect(whereAfterUpdate).toBe("where:reports.id = 5");
   });
 
   it("clears walkthrough_date when sent an explicit null", async () => {
@@ -307,6 +330,13 @@ describe("PATCH /:reportId", () => {
     const res = await request(app).patch("/9999").send({ summary: "x" });
 
     expect(res.status).toBe(404);
+    // The second half of this test's name. A route that fell through into
+    // buildReportResponse on a report that does not exist would answer 404 too,
+    // so the status alone proves nothing about what it did on the way there.
+    expect(res.body).toEqual({ error: "Report not found" });
+    expect(builderCalls.some((call) => call.startsWith("transaction"))).toBe(
+      false,
+    );
   });
 
   it("rejects a body with no usable fields", async () => {
@@ -431,6 +461,71 @@ describe("PATCH /:reportId/findings/:findingId", () => {
 
     expect(res.status).toBe(400);
     expect(builderCalls).toHaveLength(0);
+  });
+});
+
+describe("GET /:reportId/pdf", () => {
+  // The route the whole feature lands on, and it had no test: its behaviour
+  // changed (the fs.existsSync 404 was replaced by ensureFreshPdf) with nothing
+  // covering it. ensureFreshPdf is already mocked at the top of this file.
+
+  it("streams the path ensureFreshPdf returned, not the stored one", async () => {
+    const served = path.join(tempDataDir, "regenerated.pdf");
+    fs.writeFileSync(served, "%PDF-1.4 fresh");
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(served);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(200);
+    // The bytes, not just the status. Serving report.pdfPath instead would be a
+    // 200 with a stale document, which is the exact failure this card exists to
+    // remove.
+    // Buffer, not text: supertest treats application/pdf as binary.
+    expect(Buffer.from(res.body).toString()).toContain("%PDF-1.4 fresh");
+    expect(res.headers["content-type"]).toMatch(/application\/pdf/);
+  });
+
+  it("names the download after the project's CURRENT name", async () => {
+    const served = path.join(tempDataDir, "regenerated.pdf");
+    fs.writeFileSync(served, "%PDF-1.4 fresh");
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(served);
+    // The stored file keeps whatever name it was written with; this is the
+    // documented reason the route re-reads projects at all.
+    queryResults = [[{ id: 5, projectName: "Renamed Jobsite" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.headers["content-disposition"]).toContain("renamed-jobsite");
+  });
+
+  it("404s when there is nothing servable", async () => {
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(null);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+  });
+
+  it("404s an unknown report without attempting a render", async () => {
+    queryResults = [[]];
+
+    const res = await request(app).get("/9999/pdf");
+
+    expect(res.status).toBe(404);
+    // Rendering for a report that does not exist would be wasted work on a
+    // request that is 404ing anyway, and would let an unauthenticated probe
+    // (were the gate ever removed) start pdfkit runs.
+    expect(ensureFreshPdf).not.toHaveBeenCalled();
+  });
+
+  it("rejects a report id that only starts with digits", async () => {
+    const res = await request(app).get("/5abc/pdf");
+
+    expect(res.status).toBe(400);
+    expect(ensureFreshPdf).not.toHaveBeenCalled();
   });
 });
 
