@@ -3,8 +3,14 @@ import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useGetReport, getGetReportQueryKey } from "@workspace/api-client-react";
-import { Loader2, Download, ArrowLeft, Clock, MapPin, Calendar, HardHat, FileText, CheckSquare, Wrench, User } from "lucide-react";
+import { Loader2, Download, ArrowLeft, Clock, MapPin, Calendar, HardHat, FileText, CheckSquare, Wrench, User, History } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
+import {
+  ActionItemsEditor,
+  FindingEditor,
+  ReportDetailsEditor,
+  SummaryEditor,
+} from "@/components/report-editors";
 import { format } from "date-fns";
 
 export function ReportDetail() {
@@ -94,30 +100,24 @@ export function ReportDetail() {
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-6">
-                <p className="text-sm leading-relaxed">{report.summary}</p>
+                <SummaryEditor report={report} />
               </CardContent>
             </Card>
-            
-            {report.action_items_for_gc && report.action_items_for_gc.length > 0 && (
-              <Card className="rounded-none border-2 border-primary shadow-none bg-card">
-                <CardHeader className="border-b border-border bg-primary text-primary-foreground pb-4">
-                  <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
-                    <CheckSquare className="w-4 h-4 mr-2" />
-                    Action Items for General Contractor
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="p-6">
-                  <ul className="space-y-3">
-                    {report.action_items_for_gc.map((item, idx) => (
-                      <li key={idx} className="flex gap-3 text-sm">
-                        <div className="mt-0.5 w-4 h-4 border-2 border-primary flex-shrink-0" />
-                        <span className="font-medium">{item}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </CardContent>
-              </Card>
-            )}
+
+            {/* Rendered whether or not there are any items, which the read-only
+                version did not do. A report the model gave no action items is
+                exactly the one a PM needs to be able to add some to. */}
+            <Card className="rounded-none border-2 border-primary shadow-none bg-card">
+              <CardHeader className="border-b border-border bg-primary text-primary-foreground pb-4">
+                <CardTitle className="text-sm font-black tracking-widest uppercase flex items-center">
+                  <CheckSquare className="w-4 h-4 mr-2" />
+                  Action Items for General Contractor
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="p-6">
+                <ActionItemsEditor report={report} />
+              </CardContent>
+            </Card>
           </div>
           
           <div className="space-y-4">
@@ -145,15 +145,19 @@ export function ReportDetail() {
                   </span>
                 </div>
               </div>
-              {report.walkthrough_date && (
-                <div>
-                  <span className="text-muted-foreground uppercase text-xs block mb-1">Walkthrough Date</span>
-                  <div className="flex items-center font-bold">
-                    <Clock className="w-4 h-4 mr-2 text-primary" />
-                    {report.walkthrough_date}
-                  </div>
+              {/* Always rendered now, including when there is no date. The
+                  read-only page dropped the row entirely, which is fine to
+                  read and impossible to edit: a PM correcting a date the model
+                  missed had nothing to click. */}
+              <div>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">Walkthrough Date</span>
+                <div className="flex items-center font-bold">
+                  <Clock className="w-4 h-4 mr-2 shrink-0 text-primary" aria-hidden="true" />
+                  <span className={report.walkthrough_date ? undefined : "text-muted-foreground font-normal"}>
+                    {report.walkthrough_date ?? "Not recorded"}
+                  </span>
                 </div>
-              )}
+              </div>
               <div>
                 <span className="text-muted-foreground uppercase text-xs block mb-1">Total Findings</span>
                 <div className="flex items-center font-bold">
@@ -161,6 +165,19 @@ export function ReportDetail() {
                   {report.findings.length} Issues Documented
                 </div>
               </div>
+              {/* What the downloaded PDF prints in its header. Shown so a PM who
+                  has already sent a copy to a general contractor knows that the
+                  next download is a different revision, and can say which. */}
+              <div>
+                <span className="text-muted-foreground uppercase text-xs block mb-1">Revision</span>
+                <div className="flex items-center font-bold">
+                  <History className="w-4 h-4 mr-2 shrink-0 text-primary" aria-hidden="true" />
+                  {report.revision === 1
+                    ? "1 (original)"
+                    : `${report.revision}, edited ${format(new Date(report.updated_at), "PPP")}`}
+                </div>
+              </div>
+              <ReportDetailsEditor report={report} />
             </div>
           </div>
         </section>
@@ -181,7 +198,11 @@ export function ReportDetail() {
           ) : (
             <div className="space-y-6">
               {report.findings.map((finding) => (
+                // key on finding.id, which is now the database row id rather
+                // than the position. Keying on a position meant every finding
+                // below an edited one got a new key whenever the list shifted.
                 <Card key={finding.id} className="rounded-none border-2 shadow-none overflow-hidden group">
+                  <FindingEditor report={report} finding={finding}>
                   <div className="flex flex-col md:flex-row">
                     {/* Image Area */}
                     {finding.screenshot_url ? (
@@ -210,7 +231,10 @@ export function ReportDetail() {
                     <div className="md:w-2/3 p-5 md:p-6 flex flex-col justify-between">
                       <div>
                         <div className="flex justify-between items-start mb-3 gap-4">
-                          <h3 className="font-bold text-lg uppercase leading-tight">{finding.title}</h3>
+                          {/* min-w-0 + break-words: the title is model-generated
+                              and now PM-editable, so it is unbounded text in a
+                              flex row on a 390px screen. */}
+                          <h3 className="font-bold text-lg uppercase leading-tight min-w-0 break-words">{finding.title}</h3>
                           <StatusBadge status={finding.status} className="flex-shrink-0" />
                         </div>
                         
@@ -227,12 +251,13 @@ export function ReportDetail() {
                           )}
                         </div>
                         
-                        <p className="text-sm text-foreground/80 leading-relaxed">
+                        <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
                           {finding.description}
                         </p>
                       </div>
                     </div>
                   </div>
+                  </FindingEditor>
                 </Card>
               ))}
             </div>

@@ -172,6 +172,39 @@ const REPORTS = [
   },
 ];
 
+// The detail page's own fixture, mutable so a PATCH can be seen to land. The
+// finding's id and display_order differ on purpose: a control that edits the
+// wrong finding is invisible when both are 1.
+let REPORT_DETAIL = {
+  id: 12,
+  project_id: 1,
+  project_name: "Perry's - Cypress Wood",
+  walkthrough_date: "July 14, 2026",
+  summary: "The east bay slab is not cured and the north approach is blocked.",
+  overall_status: "PARTIALLY READY",
+  findings: [
+    {
+      id: 91,
+      display_order: 1,
+      timestamp: "00:42",
+      title: "Slab edge undercut",
+      location: "East bay",
+      description: "The slab edge is undercut by roughly two inches.",
+      status: "NOT READY",
+      trade: "Concrete",
+      screenshot_url: null,
+    },
+  ],
+  action_items_for_gc: ["Cure the slab before Friday"],
+  created_at: "2026-07-14T09:30:00Z",
+  pdf_url: "/api/reports/12/pdf",
+  created_by: 8,
+  created_by_name: "Ryan Williamson",
+  revision: 1,
+  updated_at: "2026-07-14T09:30:00Z",
+};
+const patchRequests = [];
+
 const browser = await playwright.chromium.launch({ executablePath });
 const ctx = await browser.newContext({
   viewport: VIEWPORT,
@@ -193,6 +226,41 @@ await page.route("**/api/**", (route) => {
       contentType: "application/json",
       body: JSON.stringify(body),
     });
+
+  // The write paths, which the list-only version of this fixture never had.
+  if (route.request().method() === "PATCH") {
+    const body = JSON.parse(route.request().postData() ?? "{}");
+    patchRequests.push({ path: url.pathname, body });
+    if (url.pathname === "/api/reports/12") {
+      REPORT_DETAIL = {
+        ...REPORT_DETAIL,
+        ...(body.summary !== undefined ? { summary: body.summary } : {}),
+        ...(body.overall_status !== undefined
+          ? { overall_status: body.overall_status }
+          : {}),
+        ...(body.action_items_for_gc !== undefined
+          ? { action_items_for_gc: body.action_items_for_gc }
+          : {}),
+        ...(body.walkthrough_date !== undefined
+          ? { walkthrough_date: body.walkthrough_date }
+          : {}),
+        revision: REPORT_DETAIL.revision + 1,
+        updated_at: "2026-07-20T10:00:00Z",
+      };
+      return json(REPORT_DETAIL);
+    }
+    if (url.pathname === "/api/reports/12/findings/91") {
+      REPORT_DETAIL = {
+        ...REPORT_DETAIL,
+        findings: [{ ...REPORT_DETAIL.findings[0], ...body }],
+        revision: REPORT_DETAIL.revision + 1,
+        updated_at: "2026-07-20T10:00:00Z",
+      };
+      return json(REPORT_DETAIL);
+    }
+  }
+
+  if (url.pathname === "/api/reports/12") return json(REPORT_DETAIL);
 
   switch (url.pathname) {
     case "/api/auth/me":
@@ -362,6 +430,126 @@ check(
     () => document.documentElement.scrollWidth > window.innerWidth,
   )),
 );
+
+// ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
+//
+// Everything below is what jsdom cannot answer: whether a control a PM has to
+// hit one-handed on a phone is actually big enough, and whether the form fits
+// on the screen once it is open.
+
+await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+await page
+  .getByRole("button", { name: /edit the executive summary/i })
+  .waitFor({ state: "visible", timeout: 15000 });
+await page.screenshot({ path: `${OUT}/05-detail.png` });
+
+for (const name of [
+  /edit the executive summary/i,
+  /edit the action items/i,
+  /edit the overall status and date/i,
+  /edit finding 1/i,
+]) {
+  const box = await page.getByRole("button", { name }).first().boundingBox();
+  const ok =
+    box &&
+    box.height >= MIN_TOUCH_TARGET_PX &&
+    box.width >= MIN_TOUCH_TARGET_PX &&
+    box.x >= 0 &&
+    box.x + box.width <= VIEWPORT.width;
+  check(
+    // .source, not String(regex). A character class of "/" and "i" strips the
+    // delimiters AND every letter i in the label, which printed "edt the
+    // executve summary" in a passing run and read like a broken assertion.
+    `"${name.source}" is a real touch target`,
+    Boolean(ok),
+    box
+      ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+      : "(not found)",
+  );
+}
+
+await page.getByRole("button", { name: /edit the executive summary/i }).click();
+await page.waitForTimeout(200);
+await page.screenshot({ path: `${OUT}/06-summary-edit.png` });
+
+// A Save that is dead with no stated reason is how someone retypes the same
+// paragraph twice trying to work out what is wrong with it.
+check(
+  "an unchanged summary disables Save and says why, on screen",
+  (await page.getByRole("button", { name: /save summary/i }).isDisabled()) &&
+    (await page.getByText(/no changes to save/i).isVisible()),
+);
+
+for (const [label, locator] of [
+  ["summary textarea", page.getByRole("textbox").first()],
+  ["save button", page.getByRole("button", { name: /save summary/i })],
+  ["cancel button", page.getByRole("button", { name: /^cancel$/i })],
+]) {
+  const box = await locator.boundingBox();
+  const ok =
+    box &&
+    box.height >= MIN_TOUCH_TARGET_PX &&
+    box.x >= 0 &&
+    box.x + box.width <= VIEWPORT.width;
+  check(
+    `${label} is usable at ${VIEWPORT.width}px`,
+    Boolean(ok),
+    box
+      ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+      : "(not found)",
+  );
+}
+
+await page.getByRole("textbox").first().fill("The east bay slab is cured.");
+await page.getByRole("button", { name: /save summary/i }).click();
+await page.waitForTimeout(800);
+await page.screenshot({ path: `${OUT}/07-summary-saved.png` });
+
+check(
+  "saving the summary sends only that field and shows the new text",
+  patchRequests.some(
+    (r) =>
+      r.path === "/api/reports/12" &&
+      JSON.stringify(r.body) ===
+        JSON.stringify({ summary: "The east bay slab is cured." }),
+  ) && (await page.getByText("The east bay slab is cured.").isVisible()),
+  `(sent ${JSON.stringify(patchRequests.map((r) => r.body))})`,
+);
+
+// The revision is what a general contractor reads off the PDF to tell two
+// copies apart, so the PM has to be able to see which one they are about to
+// hand over.
+check(
+  "the page shows the revision the next downloaded PDF will carry",
+  await page.getByText(/^2, edited/).isVisible(),
+);
+
+await page.getByRole("button", { name: /edit finding 1/i }).click();
+await page.waitForTimeout(200);
+await page.getByLabel(/^location$/i).fill("West bay");
+await page.getByRole("button", { name: /save finding/i }).click();
+await page.waitForTimeout(800);
+await page.screenshot({ path: `${OUT}/08-finding-saved.png` });
+
+check(
+  "a finding edit is addressed by its row id, not its position",
+  patchRequests.some(
+    (r) =>
+      // 91 is the row id, 1 is display_order. Sending /findings/1 would edit
+      // whatever finding happened to sit in that slot.
+      r.path === "/api/reports/12/findings/91" &&
+      JSON.stringify(r.body) === JSON.stringify({ location: "West bay" }),
+  ),
+  `(paths ${JSON.stringify(patchRequests.map((r) => r.path))})`,
+);
+
+check(
+  "no horizontal overflow on the detail page either",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
 check(
   "no console errors",
   errors.length === 0,
