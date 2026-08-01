@@ -67,6 +67,26 @@ vi.mock("../lib/frame-extractor", () => ({
 
 vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
 
+// The pipeline reads the committed report back out of the database to build the
+// PDF's input (report-document.ts). Stubbed for the same reason generatePdf
+// above is: this file is about the order frames are extracted in, and the db
+// mock below deliberately implements only the writes that ordering depends on.
+// Without this the pipeline dies on a missing db.select before it reaches
+// anything these tests assert.
+vi.mock("../lib/report-document", () => ({
+  loadReportDocument: vi.fn(async () => ({
+    reportId: 1,
+    projectName: "Test Site",
+    walkthroughDate: null,
+    summary: "summary",
+    overallStatus: "NOT READY",
+    actionItemsForGc: [],
+    findings: [],
+    revision: 1,
+    updatedAt: new Date("2026-01-01T00:00:00Z"),
+  })),
+}));
+
 // Flipped by the orphan-directory test to make the transaction blow up after
 // the frames are already on disk. Module-level because vi.mock is hoisted and
 // the factory runs once.

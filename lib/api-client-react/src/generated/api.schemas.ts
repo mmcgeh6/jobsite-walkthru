@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 export interface HealthStatus {
   status: string;
@@ -104,6 +104,74 @@ export interface ReportGenerateInput {
   new_project_name?: string;
 }
 
+export type ReportUpdateInputOverallStatus = typeof ReportUpdateInputOverallStatus[keyof typeof ReportUpdateInputOverallStatus];
+
+
+export const ReportUpdateInputOverallStatus = {
+  NOT_READY: 'NOT READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
+} as const;
+
+/**
+ * Report-level fields a PM may correct. Every property is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
+ */
+export interface ReportUpdateInput {
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  summary?: string;
+  overall_status?: ReportUpdateInputOverallStatus;
+  /**
+     * Replaces the whole list. There is no per-item endpoint: the list is short, reordering is a normal edit, and a partial-update protocol over an unkeyed array of strings has no way to say which item the caller meant.
+     * @maxItems 50
+     */
+  action_items_for_gc?: string[];
+  /**
+     * Free text as the model transcribed it, not a date type. Null clears it, which is the honest value when the PM never said a date.
+     * @maxLength 100
+     * @nullable
+     */
+  walkthrough_date?: string | null;
+}
+
+export type FindingUpdateInputStatus = typeof FindingUpdateInputStatus[keyof typeof FindingUpdateInputStatus];
+
+
+export const FindingUpdateInputStatus = {
+  NOT_READY: 'NOT READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
+} as const;
+
+/**
+ * Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.
+ */
+export interface FindingUpdateInput {
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  title?: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  location?: string;
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  description?: string;
+  status?: FindingUpdateInputStatus;
+  /**
+     * @maxLength 100
+     * @nullable
+     */
+  trade?: string | null;
+}
+
 export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];
 
 
@@ -114,7 +182,10 @@ export const FindingStatus = {
 } as const;
 
 export interface Finding {
+  /** The finding's own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for. */
   id: number;
+  /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it. */
+  display_order: number;
   /** MM:SS format */
   timestamp: string;
   title: string;
@@ -163,6 +234,10 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current. */
+  revision: number;
+  /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
+  updated_at: string;
 }
 
 export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof typeof ReportSummaryOverallStatus];

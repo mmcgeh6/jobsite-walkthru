@@ -91,6 +91,31 @@ vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn(async () => {}) }));
 const CREATED_PROJECT_ID = 42;
 const CREATED_JOB_ID = 91;
 
+// The pipeline reads the committed report back out of the database to build the
+// PDF's input, rather than mapping the Gemini result it still holds in memory
+// (report-document.ts explains why: one mapping shared with the regeneration
+// path, so a freshly generated PDF and a rebuilt one cannot drift).
+//
+// Stubbed rather than fed through the db mock's result queue below. That queue
+// is positional, and the number of queries before this read is not fixed:
+// passing a jobId adds an in-transaction update, passing a projectId adds a
+// name lookup. Queueing the document rows would silently shift under those
+// tests and answer a report row to a query asking for something else. What this
+// file is about is which handle each write goes through, not what the PDF says.
+vi.mock("../lib/report-document", () => ({
+  loadReportDocument: vi.fn(async (reportId: number) => ({
+    reportId,
+    projectName: "Rendered Site",
+    walkthroughDate: null,
+    summary: "summary",
+    overallStatus: "NOT READY",
+    actionItemsForGc: [],
+    findings: [],
+    revision: 1,
+    updatedAt: new Date("2026-01-01T00:00:00Z"),
+  })),
+}));
+
 vi.mock("@workspace/db", () => {
   // Tagged so a join can be attributed to a table AND to the columns it compares.
   // Without the table tag every table is `{}` and the two joins are
@@ -696,6 +721,10 @@ describe("GET /:reportId, the detail", () => {
     pdfPath: null,
     createdBy,
     createdAt: new Date("2026-01-01T00:00:00Z"),
+    // Real values, not placeholders. The response mapper calls .toISOString()
+    // on updatedAt, so omitting it is not a thinner fixture, it is a 500.
+    revision: 1,
+    updatedAt: new Date("2026-01-01T00:00:00Z"),
   });
 
   it("returns the owner's name and the project", async () => {

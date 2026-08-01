@@ -13,6 +13,7 @@ import {
 import { analyzeVideo } from "./gemini";
 import { getVideoDuration, extractFrame } from "./frame-extractor";
 import { generatePdf } from "./pdf-generator";
+import { loadReportDocument } from "./report-document";
 import { pdfStorageFilename } from "./report-filenames";
 import { SCREENSHOTS_DIR, PDFS_DIR } from "./storage-paths";
 import { logger } from "./logger";
@@ -233,25 +234,46 @@ export async function runReportPipeline(
     );
     reportPersisted = true;
 
+    // Read back out of the database rather than mapping what is already in
+    // memory here. That looks like a wasted SELECT and is the point: it is the
+    // ONLY mapping from stored rows to a rendered PDF, shared with the
+    // regeneration path the download route uses. Building a second mapping here
+    // from geminiResult and findingsWithScreenshots would put two functions in
+    // the codebase that have to agree for ever, and the day they drift a freshly
+    // generated PDF and a regenerated one would silently disagree with nothing
+    // able to catch it. One query against a pipeline that has already spent two
+    // to ten minutes is not a cost worth reopening that for.
+    const document = await loadReportDocument(insertedReport.id);
+    if (!document) {
+      // The transaction above committed this row moments ago and nothing deletes
+      // reports, so this is unreachable. It is here because the alternative is a
+      // non-null assertion that would turn the same impossible state into a
+      // confusing TypeError inside the renderer.
+      throw new Error(
+        `report ${insertedReport.id} vanished between insert and PDF render`,
+      );
+    }
+
     const pdfFilename = pdfStorageFilename(insertedReport.id, projectName);
     const pdfPath = path.join(PDFS_DIR, pdfFilename);
 
-    await generatePdf(
-      geminiResult,
-      findingsWithScreenshots,
-      projectName,
-      pdfPath,
-    );
+    await generatePdf(document, pdfPath);
 
     // Deliberately outside the transaction above: generatePdf writes to the
     // filesystem and takes seconds, and holding a database transaction open
     // across it would pin a pool connection for the duration. The report and its
     // findings are already durable here; a failure updating pdfPath leaves it
     // null, which the list and detail endpoints already handle by omitting the
-    // download link.
+    // download link, and which the download route can now recover from by
+    // rendering on demand.
+    //
+    // pdfRevision comes from the document rather than being written as a literal
+    // 1. If an edit landed between the insert and this line, the file on disk is
+    // that later revision and saying so is what stops the download route
+    // rebuilding a PDF that is already current.
     await db
       .update(reportsTable)
-      .set({ pdfPath })
+      .set({ pdfPath, pdfRevision: document.revision })
       .where(eq(reportsTable.id, insertedReport.id));
 
     return { reportId: insertedReport.id, projectName };

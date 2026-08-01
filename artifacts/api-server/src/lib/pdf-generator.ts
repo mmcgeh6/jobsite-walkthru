@@ -1,8 +1,7 @@
 import PDFDocument from "pdfkit";
 import fs from "fs";
-import path from "path";
 import { logger } from "./logger";
-import type { GeminiReportResult, GeminiFinding } from "./gemini";
+import type { ReportDocument } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
 
 // The GC reads this page, so red has to jump off it.
@@ -19,14 +18,21 @@ export const STATUS_COLORS: Record<SiteStatus, [number, number, number]> = {
   COMPLETE: [22, 163, 74],
 };
 
-interface FindingWithScreenshot extends GeminiFinding {
-  screenshotPath?: string | null;
-}
-
+/**
+ * Render a report to a PDF at `outputPath`.
+ *
+ * Takes a ReportDocument, which is always loaded from the database, so this is
+ * callable both when a report is first created and every time it is edited
+ * afterwards. It used to take the Gemini result directly, which is why for the
+ * first six months of this codebase a PDF was written once and could never be
+ * rebuilt (spike 86bb52qmj).
+ *
+ * The caller owns atomicity. This writes straight to outputPath, so a caller
+ * replacing a file someone might be downloading must render to a temporary path
+ * and rename; ensure-fresh-pdf.ts does exactly that.
+ */
 export async function generatePdf(
-  report: GeminiReportResult,
-  findingsWithScreenshots: FindingWithScreenshot[],
-  projectName: string,
+  document: ReportDocument,
   outputPath: string
 ): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -98,22 +104,43 @@ export async function generatePdf(
     // trims and rejects a blank one, so nothing reachable through the API lands
     // here empty. The fallback is for a name written straight into the database,
     // which is the only remaining way to get one.
-    const displayName = projectName.trim() || "Unnamed Project";
+    const displayName = document.projectName.trim() || "Unnamed Project";
     doc.text(displayName, 60, 80);
 
-    if (report.walkthrough_date) {
+    if (document.walkthroughDate) {
       doc
         .fontSize(10)
         .fillColor([100, 100, 100])
         .font("Helvetica")
-        .text(`Walkthrough Date: ${report.walkthrough_date}`, 60, 98);
+        .text(`Walkthrough Date: ${document.walkthroughDate}`, 60, 98);
     }
 
-    const dateText = `Report Generated: ${new Date().toLocaleDateString("en-US", {
+    // The revision line, and the reason this whole module was decoupled.
+    //
+    // A general contractor may be holding two copies of the same report. This
+    // is the only thing on the page that tells them apart: the old line said
+    // "Report Generated: <date>", which is the same string on both when they
+    // were produced on the same day.
+    //
+    // The revision is printed even when it is 1. Omitting it there would look
+    // tidier and would mean a reader who has only ever seen an unedited report
+    // has no way to know the document is versioned at all, so the first time
+    // they receive a "Revision 2" they cannot tell whether it supersedes what
+    // they have or is a different document.
+    //
+    // The date comes from updatedAt, not from `new Date()`. Rendering happens
+    // lazily on download, which can be months after the edit, and stamping the
+    // render time would date the document by when someone last clicked
+    // download.
+    const stamped = document.updatedAt.toLocaleDateString("en-US", {
       year: "numeric",
       month: "long",
       day: "numeric",
-    })}`;
+    });
+    const dateText =
+      document.revision > 1
+        ? `Revision ${document.revision}  |  Updated ${stamped}`
+        : `Revision 1  |  Generated ${stamped}`;
     doc
       .fontSize(10)
       .fillColor([100, 100, 100])
@@ -121,7 +148,7 @@ export async function generatePdf(
       .text(dateText, 60, 112);
 
     // Overall status badge
-    drawStatusBadge(60, 132, report.overall_status, 160, 24);
+    drawStatusBadge(60, 132, document.overallStatus, 160, 24);
 
     drawDivider(168);
 
@@ -136,7 +163,7 @@ export async function generatePdf(
       .fontSize(10)
       .fillColor([50, 50, 50])
       .font("Helvetica")
-      .text(report.summary, 60, 196, { width: pageWidth, lineGap: 3 });
+      .text(document.summary, 60, 196, { width: pageWidth, lineGap: 3 });
 
     drawDivider(doc.y + 16);
 
@@ -149,7 +176,7 @@ export async function generatePdf(
 
     doc.moveDown(0.5);
 
-    for (const finding of findingsWithScreenshots) {
+    for (const finding of document.findings) {
       const blockTopY = doc.y + 8;
 
       if (blockTopY > doc.page.height - 200) {
@@ -167,7 +194,12 @@ export async function generatePdf(
         .fillColor("white")
         .font("Helvetica-Bold")
         .text(
-          `#${finding.id}  ${finding.timestamp}  |  ${finding.title.toUpperCase()}`,
+          // displayOrder, not a row id. This used to print the model-supplied
+          // finding.id, which the model can repeat, so two findings in one
+          // report could both be "#3". displayOrder is the same 1-based
+          // position the web UI shows, so the page and the document now number
+          // the same finding the same way.
+          `#${finding.displayOrder}  ${finding.timestamp}  |  ${finding.title.toUpperCase()}`,
           66,
           cardY + 2,
           { width: pageWidth - 12 }
@@ -255,7 +287,7 @@ export async function generatePdf(
 
     doc.moveDown(0.5);
 
-    report.action_items_for_gc.forEach((item, idx) => {
+    document.actionItemsForGc.forEach((item, idx) => {
       if (doc.y > doc.page.height - 80) {
         doc.addPage();
       }

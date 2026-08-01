@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 import * as zod from 'zod';
 
@@ -182,7 +182,8 @@ export const GetReportResponse = zod.object({
   "summary": zod.string(),
   "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "findings": zod.array(zod.object({
-  "id": zod.number(),
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
   "timestamp": zod.string().describe('MM:SS format'),
   "title": zod.string(),
   "location": zod.string(),
@@ -195,7 +196,121 @@ export const GetReportResponse = zod.object({
   "created_at": zod.string(),
   "pdf_url": zod.string().nullish(),
   "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
-  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null')
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
+})
+
+
+/**
+ * Every field on a report is drafted by an LLM from a phone video, so every one of them can be wrong. This is how a PM fixes one before the report reaches a general contractor.
+Each successful call increments the report's revision and moves updated_at. The stored PDF is NOT rebuilt here: it is rebuilt lazily on the next download, so saving a correction stays fast on a jobsite connection and a PDF rendering problem can never block a text edit.
+
+ * @summary Correct the report-level fields a PM can edit
+ */
+export const PatchReportParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+export const patchReportBodySummaryMax = 5000;
+
+export const patchReportBodyActionItemsForGcItemMax = 1000;
+
+export const patchReportBodyActionItemsForGcMax = 50;
+
+export const patchReportBodyWalkthroughDateMax = 100;
+
+
+
+export const PatchReportBody = zod.object({
+  "summary": zod.string().min(1).max(patchReportBodySummaryMax).optional(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']).optional(),
+  "action_items_for_gc": zod.array(zod.string().min(1).max(patchReportBodyActionItemsForGcItemMax)).max(patchReportBodyActionItemsForGcMax).optional().describe('Replaces the whole list. There is no per-item endpoint: the list is short, reordering is a normal edit, and a partial-update protocol over an unkeyed array of strings has no way to say which item the caller meant.'),
+  "walkthrough_date": zod.string().max(patchReportBodyWalkthroughDateMax).nullish().describe('Free text as the model transcribed it, not a date type. Null clears it, which is the honest value when the PM never said a date.')
+}).describe('Report-level fields a PM may correct. Every property is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.')
+
+export const PatchReportResponse = zod.object({
+  "id": zod.number(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
+  "walkthrough_date": zod.string().nullish(),
+  "summary": zod.string(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "findings": zod.array(zod.object({
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
+  "timestamp": zod.string().describe('MM:SS format'),
+  "title": zod.string(),
+  "location": zod.string(),
+  "description": zod.string(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().nullish(),
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
+})),
+  "action_items_for_gc": zod.array(zod.string()),
+  "created_at": zod.string(),
+  "pdf_url": zod.string().nullish(),
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
+})
+
+
+/**
+ * findingId is the finding's own id (Finding.id), not its position. Both ids are required and are matched together, so one report's URL cannot reach another report's finding.
+Like patchReport, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download.
+
+ * @summary Correct one finding within a report
+ */
+export const PatchFindingParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number()
+})
+
+export const patchFindingBodyTitleMax = 200;
+
+export const patchFindingBodyLocationMax = 200;
+
+export const patchFindingBodyDescriptionMax = 5000;
+
+export const patchFindingBodyTradeMax = 100;
+
+
+
+export const PatchFindingBody = zod.object({
+  "title": zod.string().min(1).max(patchFindingBodyTitleMax).optional(),
+  "location": zod.string().min(1).max(patchFindingBodyLocationMax).optional(),
+  "description": zod.string().min(1).max(patchFindingBodyDescriptionMax).optional(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']).optional(),
+  "trade": zod.string().max(patchFindingBodyTradeMax).nullish()
+}).describe('Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.')
+
+export const PatchFindingResponse = zod.object({
+  "id": zod.number(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
+  "walkthrough_date": zod.string().nullish(),
+  "summary": zod.string(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "findings": zod.array(zod.object({
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
+  "timestamp": zod.string().describe('MM:SS format'),
+  "title": zod.string(),
+  "location": zod.string(),
+  "description": zod.string(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().nullish(),
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
+})),
+  "action_items_for_gc": zod.array(zod.string()),
+  "created_at": zod.string(),
+  "pdf_url": zod.string().nullish(),
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
 
 

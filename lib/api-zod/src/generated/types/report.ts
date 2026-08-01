@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 import type { Finding } from './finding';
 import type { ReportOverallStatus } from './reportOverallStatus';
@@ -32,4 +32,8 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current. */
+  revision: number;
+  /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
+  updated_at: string;
 }

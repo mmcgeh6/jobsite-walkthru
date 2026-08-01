@@ -2,6 +2,24 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.5.0 is BREAKING, in one specific place: Finding.id used to be the
+  # finding's position within its report and is now the database row id, with
+  # the position moving to Finding.display_order. Everything else in 0.5.0 is
+  # additive (two PATCH operations, two input schemas, and revision/updated_at
+  # on Report).
+  #
+  # The rename is what makes a finding addressable. PATCH
+  # /reports/{id}/findings/{findingId} has to name a row that survives its
+  # neighbours changing, and a position does not: card 86bb0vk99 inserts
+  # findings, and every finding below the insertion point would silently take
+  # on the id of the one above it. Doing this while there are still zero
+  # writers is the cheap moment.
+  #
+  # An old bundle against a new API reads display order as a row id. It only
+  # ever used that value as a React key and never displayed it, so the visible
+  # damage is nil, but do not rely on that: both services deploy together and
+  # in order (API first), which the deploy workflow enforces.
+  #
   # 0.4.0 is additive, not breaking: listReports gains four optional query
   # parameters and a documented 400, and listReportOwners is new. An old client
   # that sends no parameters gets exactly what it got before. The generated hook
@@ -26,7 +44,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.4.0
+  version: 0.5.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -426,6 +444,111 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      operationId: patchReport
+      tags: [reports]
+      summary: Correct the report-level fields a PM can edit
+      description: >
+        Every field on a report is drafted by an LLM from a phone video, so
+        every one of them can be wrong. This is how a PM fixes one before the
+        report reaches a general contractor.
+
+        Each successful call increments the report's revision and moves
+        updated_at. The stored PDF is NOT rebuilt here: it is rebuilt lazily on
+        the next download, so saving a correction stays fast on a jobsite
+        connection and a PDF rendering problem can never block a text edit.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportUpdateInput"
+      responses:
+        "200":
+          description: The report as it now stands, in the same shape getReport returns
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: >
+            No field was supplied, or one failed validation. An empty body is
+            rejected rather than treated as a no-op, because a no-op that
+            answers 200 would still have burned a revision and told the caller
+            their edit landed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/{reportId}/findings/{findingId}:
+    patch:
+      operationId: patchFinding
+      tags: [reports]
+      summary: Correct one finding within a report
+      description: >
+        findingId is the finding's own id (Finding.id), not its position. Both
+        ids are required and are matched together, so one report's URL cannot
+        reach another report's finding.
+
+        Like patchReport, this increments the parent report's revision and
+        leaves the PDF to be rebuilt on the next download.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FindingUpdateInput"
+      responses:
+        "200":
+          description: The parent report as it now stands, findings included
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: No field was supplied, or one failed validation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            No such report, or that finding does not belong to that report.
+            The two are deliberately the same answer, because telling them
+            apart would confirm the existence of a finding under a report the
+            caller guessed at.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /reports/{reportId}/pdf:
     get:
@@ -639,11 +762,97 @@ components:
       required:
         - video
 
+    # The two edit inputs below share a rule the generated zod cannot express:
+    # at least one property must be present. `minProperties: 1` is declared
+    # because it is the truth about the contract, but orval's zod output does
+    # not carry it, so validate-body.ts enforces it and a test asserts that it
+    # still does. Do not delete the runtime check on the strength of this
+    # declaration.
+    #
+    # Every string here is bounded. The underlying columns are Postgres `text`,
+    # and this API raises express.json()'s body limit to 10mb for the upload
+    # routes, so without these a single paste puts megabytes of prose into a
+    # document a general contractor is meant to read.
+    ReportUpdateInput:
+      type: object
+      minProperties: 1
+      description: >-
+        Report-level fields a PM may correct. Every property is optional and
+        only the ones present are written, so a client can send one field
+        without having to round-trip the rest.
+      properties:
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        overall_status:
+          type: string
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
+        action_items_for_gc:
+          type: array
+          description: >-
+            Replaces the whole list. There is no per-item endpoint: the list is
+            short, reordering is a normal edit, and a partial-update protocol
+            over an unkeyed array of strings has no way to say which item the
+            caller meant.
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1000
+        walkthrough_date:
+          type: ["string", "null"]
+          maxLength: 100
+          description: >-
+            Free text as the model transcribed it, not a date type. Null clears
+            it, which is the honest value when the PM never said a date.
+      additionalProperties: false
+
+    FindingUpdateInput:
+      type: object
+      minProperties: 1
+      description: >-
+        Fields of a single finding a PM may correct. timestamp and
+        screenshot_url are absent on purpose: both point at a specific moment of
+        video, and letting text drift from the frame it was extracted from is
+        how a report starts describing a picture it is not showing.
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        location:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        status:
+          type: string
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
+        trade:
+          type: ["string", "null"]
+          maxLength: 100
+      additionalProperties: false
+
     Finding:
       type: object
       properties:
         id:
           type: integer
+          description: >-
+            The finding's own database id, stable for the life of the row. This
+            is what patchFinding addresses. It used to be the position within
+            the report; see the 0.5.0 note at the top of this file for why that
+            changed and what display_order is for.
+        display_order:
+          type: integer
+          description: >-
+            Position within the report, 1-based. This is the number the PDF
+            prints as "#N" and the only one a reader ever sees. It is NOT an
+            identifier: inserting a finding renumbers everything below it.
         timestamp:
           type: string
           description: "MM:SS format"
@@ -668,6 +877,7 @@ components:
           description: URL to the extracted frame screenshot
       required:
         - id
+        - display_order
         - timestamp
         - title
         - location
@@ -715,6 +925,18 @@ components:
         created_by_name:
           type: ["string", "null"]
           description: Display name of the owner, or null when created_by is null
+        revision:
+          type: integer
+          description: >-
+            Starts at 1 and increments on every edit that changes what the
+            report says. It is printed on the PDF, which is what lets a reader
+            holding two copies of the same report tell which one is current.
+        updated_at:
+          type: string
+          description: >-
+            When the content last changed. Equal to created_at until the first
+            edit. Distinct from created_at, which keeps meaning "when the
+            walkthrough was processed" and must not move.
       required:
         - id
         - project_id
@@ -724,6 +946,8 @@ components:
         - findings
         - action_items_for_gc
         - created_at
+        - revision
+        - updated_at
         # Required but nullable. The server always emits both, so a client that
         # cannot see them is talking to a stale API, which is a different problem
         # from a report that genuinely has no owner. Keeping them optional made

@@ -47,6 +47,30 @@ export const reportsTable = pgTable(
       onDelete: "set null",
     }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
+    // Bumped by every edit that changes what this report says, and PRINTED ON
+    // THE PDF. That is the whole job: two copies of the same report can
+    // otherwise only be told apart by a generation date, which is the same
+    // string on both when they were made the same day.
+    //
+    // Always incremented in SQL (`revision + 1`), never read-modify-write, so
+    // two concurrent edits cannot both read 3 and both write 4.
+    revision: integer("revision").notNull().default(1),
+    // When the CONTENT last changed. Deliberately separate from createdAt,
+    // which keeps meaning "when the walkthrough was processed" and must not
+    // move: it is what the list sorts on and what the PM recognises a report
+    // by.
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    // The revision the file at pdfPath was rendered from. The PDF is stale iff
+    // this differs from `revision`, and the download route rebuilds it then.
+    //
+    // A number that has to MATCH, rather than a `pdf_stale` boolean, on
+    // purpose. A boolean has to be set correctly by every writer, and the one
+    // writer that forgets leaves a stale file that looks fresh for ever. There
+    // is no equivalent way to forget to not-increment a counter.
+    //
+    // Null means no PDF has been rendered yet, which is the same condition
+    // pdfPath being null describes; both are set together.
+    pdfRevision: integer("pdf_revision"),
   },
   // "My reports" (card 86bb0vk3r) filters the list on created_by, and both
   // "move reports between projects" (86bb0vkvw) and the project filter in

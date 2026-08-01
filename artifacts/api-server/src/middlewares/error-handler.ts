@@ -46,5 +46,40 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     return;
   }
 
+  // body-parser (express.json / express.urlencoded) rejects a body it cannot
+  // read by throwing an error tagged with an `entity.*` / `request.*` type.
+  // Without this branch every one of them lands on the 500 below, so a client
+  // sending `{"summary":` gets told the server broke when in fact the request
+  // did. The PATCH routes document a 400 for a malformed body, and this is what
+  // makes that true.
+  //
+  // All of them answer 400, including entity.too.large, whose textbook code is
+  // 413. Every case means the same thing to a caller ("we could not read what
+  // you sent"), 400 is documented on every route in this API that takes a body,
+  // and the 10MB limit is unreachable from our own UI, where the longest field
+  // is capped at 5000 characters. Precision that no client can act on is not
+  // worth an undocumented status code.
+  if (isBodyParserError(err)) {
+    res.status(400).json({ error: "Malformed request body" });
+    return;
+  }
+
   res.status(500).json({ error: "Internal server error" });
 };
+
+/**
+ * Recognise a body-parser rejection without importing body-parser's internals.
+ *
+ * Matched on the `type` tag rather than on `err.status`, because plenty of
+ * unrelated libraries attach a `status` to an error and a generic "has a 4xx
+ * status" check would quietly start swallowing those into a 400 as
+ * dependencies change.
+ */
+function isBodyParserError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const type = (err as { type?: unknown }).type;
+  return (
+    typeof type === "string" &&
+    (type.startsWith("entity.") || type.startsWith("request."))
+  );
+}
