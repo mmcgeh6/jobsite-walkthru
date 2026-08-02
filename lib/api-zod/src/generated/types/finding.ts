@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.5.0
+ * OpenAPI spec version: 0.6.0
  */
 import type { FindingStatus } from './findingStatus';
 
@@ -12,8 +12,11 @@ export interface Finding {
   id: number;
   /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it. */
   display_order: number;
-  /** MM:SS format */
-  timestamp: string;
+  /**
+     * Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and "N/A" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.
+     * @nullable
+     */
+  timestamp: string | null;
   title: string;
   location: string;
   description: string;
