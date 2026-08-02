@@ -23,6 +23,7 @@ import {
 import { StatusBadge } from "@/components/status-badge";
 import {
   ActionItemsEditor,
+  AddFindingSection,
   FindingEditor,
   ReportDetailsEditor,
   SummaryEditor,
@@ -278,6 +279,13 @@ export function ReportDetail() {
             </h2>
           </div>
 
+          {/* Above the list, not below it. On a 390px phone a control at the
+            bottom of eleven findings is several screens down, and the moment a
+            PM wants it is right after they have looked at what is already
+            there. It also stays reachable when the list is empty, which is the
+            case where adding one by hand matters most. */}
+          <AddFindingSection report={report} />
+
           {report.findings.length === 0 ? (
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
               <p className="font-mono uppercase text-muted-foreground">
@@ -304,16 +312,37 @@ export function ReportDetail() {
                             alt={finding.title}
                             className="absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
                           />
-                          <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
-                            <Clock className="w-3 h-3 mr-1.5" />
-                            {finding.timestamp}
-                          </div>
+                          {/* The whole badge is conditional, not just the text
+                            inside it. A finding a PM added by hand has no
+                            timestamp, and rendering `{null}` here is legal
+                            TypeScript that produces a black box with a clock
+                            icon and nothing after it, floating over their
+                            photo. React drops the null, the compiler is happy,
+                            and only a person looking at the screen can tell
+                            anything is wrong. */}
+                          {finding.timestamp && (
+                            <div className="absolute top-2 left-2 bg-black/80 text-white font-mono text-xs px-2 py-1 flex items-center">
+                              <Clock className="w-3 h-3 mr-1.5" />
+                              {finding.timestamp}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="md:w-1/3 bg-secondary flex items-center justify-center min-h-[200px] border-b md:border-b-0 md:border-r border-border">
                           <div className="text-center text-muted-foreground font-mono">
-                            <Clock className="w-4 h-4 mx-auto mb-2" />
-                            <span className="text-xs">{finding.timestamp}</span>
+                            {/* Clock and timestamp travel together. The icon is
+                              there to say "this is a moment in the video", so
+                              on a finding that has no such moment it is not a
+                              neutral decoration, it is a claim about where the
+                              finding came from. */}
+                            {finding.timestamp && (
+                              <>
+                                <Clock className="w-4 h-4 mx-auto mb-2" />
+                                <span className="text-xs">
+                                  {finding.timestamp}
+                                </span>
+                              </>
+                            )}
                             <span className="block mt-1 text-[10px] uppercase">
                               No Image Available
                             </span>

@@ -89,6 +89,21 @@ export interface RecordedCall {
    * instead of just what changed. Undefined for GETs.
    */
   body?: string;
+  /**
+   * The multipart fields, for the upload paths, since `body` above is only
+   * populated for a string body and a FormData is not one.
+   *
+   * Recorded for the same reason `body` is: on a multipart POST the URL and
+   * method prove nothing at all. Every "adds a finding with a photo" test would
+   * pass identically against a component that sent no photo, sent the wrong
+   * revision, or sent an untrimmed title. Text fields come through as strings;
+   * a file is reduced to the three properties worth asserting on, because the
+   * File object itself is not usefully comparable.
+   */
+  form?: Record<
+    string,
+    string | { filename: string; size: number; type: string }
+  >;
 }
 
 export interface FetchStub {
@@ -125,10 +140,30 @@ export function stubFetch(handler: FetchHandler): FetchStub {
           ? input.toString()
           : (input as Request).url;
 
+    // Read eagerly, here, rather than left on the call for the test to read
+    // later: the component may revoke or replace the File as soon as the
+    // request resolves, and a lazily-read FormData would then describe
+    // something other than what was sent.
+    let form: RecordedCall["form"];
+    if (init?.body instanceof FormData) {
+      form = {};
+      for (const [key, value] of init.body.entries()) {
+        form[key] =
+          typeof value === "string"
+            ? value
+            : {
+                filename: value.name,
+                size: value.size,
+                type: value.type,
+              };
+      }
+    }
+
     calls.push({
       url,
       method: (init?.method ?? "GET").toUpperCase(),
       body: typeof init?.body === "string" ? init.body : undefined,
+      form,
     });
     return Promise.resolve(handler(url, init));
   });

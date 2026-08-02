@@ -69,3 +69,42 @@ if (!Element.prototype.releasePointerCapture) {
   Element.prototype.releasePointerCapture =
     function releasePointerCaptureStub(): void {};
 }
+
+// "URL.createObjectURL is not a function", thrown from the photo preview in
+// report-editors.tsx the moment a PM picks a file. jsdom deliberately does not
+// implement the object-URL store: there is no renderer to hand a blob: URL to.
+//
+// Counted rather than returning a constant, and paired with a revoke that
+// deletes, because the thing worth checking in these tests is that every URL
+// this component creates is released. An object URL pins the whole file in
+// memory until revoked, and these are multi-megabyte photos straight off a
+// phone; a leak here would never fail a test that only asserted the <img> was
+// rendered.
+//
+// Guarded through a widened alias rather than with `"createObjectURL" in URL`.
+// lib.dom already declares both methods, so the `in` check narrows URL to
+// `never` inside the branch and typecheck fails on the assignment even though
+// the value is genuinely missing at run time. Test files in this package ARE
+// typechecked, so that is a build failure rather than a squiggle.
+const urlObjectStore = URL as unknown as {
+  createObjectURL?: (object: Blob) => string;
+  revokeObjectURL?: (url: string) => void;
+};
+if (typeof urlObjectStore.createObjectURL !== "function") {
+  let nextObjectUrl = 0;
+  const live = new Set<string>();
+  urlObjectStore.createObjectURL = function createObjectURLStub(): string {
+    const url = `blob:jsdom/${nextObjectUrl++}`;
+    live.add(url);
+    return url;
+  };
+  urlObjectStore.revokeObjectURL = function revokeObjectURLStub(
+    url: string,
+  ): void {
+    live.delete(url);
+  };
+  // Exposed for the leak assertion in add-finding.test.tsx. Not a shim of a
+  // browser API, so it is namespaced rather than hung on URL itself.
+  (globalThis as { __liveObjectUrls?: ReadonlySet<string> }).__liveObjectUrls =
+    live;
+}

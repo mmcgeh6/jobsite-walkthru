@@ -5,12 +5,16 @@ import { fileURLToPath } from "url";
 import type { Finding, Report } from "@workspace/api-client-react";
 import {
   actionItemsSaveState,
+  emptyNewFindingDraft,
   FIELD_LIMITS,
   findingDraftFrom,
   findingSaveState,
   MAX_ACTION_ITEMS,
+  MAX_PHOTO_BYTES,
+  newFindingSaveState,
   reportDetailsSaveState,
   summarySaveState,
+  type NewFindingDraft,
 } from "./report-editing";
 
 // What this file protects: which fields an edit actually sends, and whether a
@@ -439,5 +443,130 @@ describe("findingSaveState", () => {
         status: "PARTIALLY READY",
       },
     });
+  });
+});
+
+describe("the photo size limit stays in step with the server", () => {
+  it("matches MAX_PHOTO_BYTES in photo-normalizer.ts", () => {
+    // Read off disk rather than imported, because api-server is not a
+    // dependency of this package and should not become one over a constant.
+    // Same technique this file already uses for openapi.yaml.
+    //
+    // Without this the form happily accepts a photo the server then refuses,
+    // and the PM finds out after waiting for the whole upload on jobsite
+    // cellular. The limit is not in openapi.yaml because a multipart size cap
+    // is enforced by the upload middleware, not by the schema, so there is
+    // nothing in the contract for the generated client to carry.
+    const normalizerPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../../artifacts/api-server/src/lib/photo-normalizer.ts",
+    );
+    const source = fs.readFileSync(normalizerPath, "utf8");
+    const match = source.match(
+      /export const MAX_PHOTO_BYTES\s*=\s*([0-9*\s]+);/,
+    );
+    expect(
+      match,
+      "MAX_PHOTO_BYTES was renamed or reformatted in photo-normalizer.ts",
+    ).not.toBeNull();
+
+    // eslint-disable-next-line no-eval
+    const serverValue = Number(
+      match![1]
+        .split("*")
+        .map((n) => Number(n.trim()))
+        .reduce((a, b) => a * b, 1),
+    );
+    expect(serverValue).toBe(MAX_PHOTO_BYTES);
+  });
+});
+
+describe("newFindingSaveState", () => {
+  const report = { revision: 4 } as Report;
+  const draft = (over: Partial<NewFindingDraft> = {}): NewFindingDraft => ({
+    ...emptyNewFindingDraft(),
+    title: "Missing handrail",
+    location: "Mezzanine stair",
+    description: "No handrail on the east stair.",
+    ...over,
+  });
+
+  it("defaults a new finding to NOT READY, not to COMPLETE", () => {
+    // A PM adding a finding by hand is recording a problem. Defaulting to "this
+    // is fine" is the value most likely to be left unchanged by accident, and
+    // the one whose being wrong misleads a general contractor rather than
+    // merely annoying them.
+    expect(emptyNewFindingDraft().status).toBe("NOT READY");
+  });
+
+  it("carries the report's revision so the server's guard can fire", () => {
+    const state = newFindingSaveState(report, draft());
+    expect(state.kind).toBe("ready");
+    if (state.kind !== "ready") return;
+    expect(state.patch.expected_revision).toBe(4);
+  });
+
+  it("trims the text it sends", () => {
+    const state = newFindingSaveState(report, draft({ title: "  Gap  " }));
+    if (state.kind !== "ready") throw new Error("expected ready");
+    expect(state.patch.title).toBe("Gap");
+  });
+
+  it("sends an absent trade as null rather than as an empty string", () => {
+    // trade is nullable, and "" would render as a blank labelled row in the PDF
+    // rather than as an absent one.
+    const state = newFindingSaveState(report, draft({ trade: "   " }));
+    if (state.kind !== "ready") throw new Error("expected ready");
+    expect(state.patch.trade).toBeNull();
+  });
+
+  it("sends no photo as undefined, not null", () => {
+    // The generated client appends anything that is not undefined, so null
+    // would arrive at the server as a file field containing "null".
+    const state = newFindingSaveState(report, draft({ photo: null }));
+    if (state.kind !== "ready") throw new Error("expected ready");
+    expect(state.patch.photo).toBeUndefined();
+  });
+
+  it.each([
+    ["title", { title: "  " }, /title cannot be empty/i],
+    ["location", { location: "" }, /location cannot be empty/i],
+    ["description", { description: " " }, /description cannot be empty/i],
+  ])(
+    "blocks on an empty %s with a reason a person can read",
+    (_n, over, re) => {
+      const state = newFindingSaveState(report, draft(over));
+      expect(state.kind).toBe("blocked");
+      if (state.kind !== "blocked") return;
+      expect(state.reason).toMatch(re);
+    },
+  );
+
+  it("blocks on a title over the limit and says how far over", () => {
+    const state = newFindingSaveState(
+      report,
+      draft({ title: "x".repeat(FIELD_LIMITS.title + 1) }),
+    );
+    if (state.kind !== "blocked") throw new Error("expected blocked");
+    expect(state.reason).toContain(String(FIELD_LIMITS.title + 1));
+    expect(state.reason).toContain(String(FIELD_LIMITS.title));
+  });
+
+  it("blocks an oversized photo before the upload rather than after it", () => {
+    const photo = {
+      size: MAX_PHOTO_BYTES + 1,
+      name: "huge.jpg",
+      type: "image/jpeg",
+    } as File;
+    const state = newFindingSaveState(report, draft({ photo }));
+    if (state.kind !== "blocked") throw new Error("expected blocked");
+    expect(state.reason).toMatch(/the limit is 25\s?MB/i);
+  });
+
+  it("accepts a photo exactly at the limit", () => {
+    // Off-by-one at the boundary is the difference between refusing a photo the
+    // server would have taken and accepting one it will not.
+    const photo = { size: MAX_PHOTO_BYTES, name: "ok.jpg" } as File;
+    expect(newFindingSaveState(report, draft({ photo })).kind).toBe("ready");
   });
 });
