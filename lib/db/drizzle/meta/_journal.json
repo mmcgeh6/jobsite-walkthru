@@ -64,6 +64,13 @@
       "when": 1785560564779,
       "tag": "0008_report_updated_by",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1785706120446,
+      "tag": "0009_manual_findings",
+      "breakpoints": true
     }
   ]
 }
