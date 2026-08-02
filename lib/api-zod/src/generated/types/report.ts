@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 import type { Finding } from './finding';
 import type { ReportOverallStatus } from './reportOverallStatus';
@@ -20,8 +20,8 @@ export interface Report {
   findings: Finding[];
   action_items_for_gc: string[];
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route's ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright. */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.
      * @nullable
@@ -32,4 +32,19 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.
+  Also the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between. */
+  revision: number;
+  /**
+     * Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.
+     * @nullable
+     */
+  updated_by: number | null;
+  /**
+     * Display name of the last editor, or null when updated_by is null
+     * @nullable
+     */
+  updated_by_name: string | null;
+  /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
+  updated_at: string;
 }

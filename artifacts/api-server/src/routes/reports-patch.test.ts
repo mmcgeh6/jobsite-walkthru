@@ -1,0 +1,671 @@
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import express from "express";
+import request from "supertest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+
+// What this file protects: the two PATCH routes, which are the first write path
+// in this product that a person drives directly.
+//
+// Three of the things it pins are silent in production if they break:
+//
+//  - The revision bump. If an edit lands without it, the stored PDF still
+//    matches the recorded pdf_revision, so the download route considers it
+//    fresh for ever and hands a general contractor a document that disagrees
+//    with the app. Nothing errors, nothing logs.
+//  - The report_id term on the finding update. Without it, /reports/3/findings/91
+//    edits report 5's finding and answers 200.
+//  - The transaction around the finding write and its parent's revision bump.
+//    Committing one without the other is the first bullet again, arrived at
+//    from a different direction.
+//
+// It records the VALUES bound into each condition, not just the columns, for
+// the same reason reports-filters.test.ts does: column names cannot tell
+// `findings.id = 91` from `findings.id = 3`.
+
+let queryResults: unknown[][] = [];
+let queryIndex = 0;
+let returningResults: unknown[][] = [];
+let returningIndex = 0;
+const builderCalls: string[] = [];
+/** Every object handed to .set(), in order, tagged with the chain that took it. */
+const setValues: Array<{ chain: string; values: Record<string, unknown> }> = [];
+
+// Renders a drizzle condition as readable text, values included. Lifted from
+// reports-filters.test.ts; see the long comment there for why each branch
+// exists and which drizzle internals it depends on.
+const describeCondition = (condition: unknown): string => {
+  const chunks = (condition as { queryChunks?: unknown[] } | undefined)
+    ?.queryChunks;
+  if (!Array.isArray(chunks)) return "";
+  return chunks
+    .map((chunk) => {
+      if (chunk !== null && typeof chunk === "object") {
+        const col = (chunk as { __col?: unknown }).__col;
+        if (typeof col === "string") return col;
+        const value = (chunk as { value?: unknown }).value;
+        if (Array.isArray(value)) return value.join("");
+        return describeCondition(chunk);
+      }
+      return typeof chunk === "string" ? `'${chunk}'` : String(chunk);
+    })
+    .join("")
+    .trim();
+};
+
+vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
+vi.mock("../lib/frame-extractor", () => ({
+  getVideoDuration: vi.fn(),
+  extractFrame: vi.fn(),
+}));
+vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
+vi.mock("../lib/ensure-fresh-pdf", () => ({
+  ensureFreshPdf: vi.fn(async () => null),
+}));
+
+const { ensureFreshPdf } = await import("../lib/ensure-fresh-pdf");
+
+vi.mock("@workspace/db", () => {
+  const fakeTable = (table: string, columns: string[]) =>
+    Object.fromEntries([
+      ["__table", table],
+      ...columns.map((c) => [c, { __col: `${table}.${c}` }]),
+    ]) as Record<string, never>;
+
+  const reportsTable = fakeTable("reports", [
+    "id",
+    "createdBy",
+    "projectId",
+    "createdAt",
+    "overallStatus",
+    "pdfPath",
+    "revision",
+    "updatedAt",
+  ]);
+  const findingsTable = fakeTable("findings", [
+    "id",
+    "reportId",
+    "findingOrder",
+  ]);
+  const usersTable = fakeTable("users", ["id", "name"]);
+  const projectsTable = fakeTable("projects", ["id", "name"]);
+  const reportJobsTable = fakeTable("report_jobs", ["id", "status"]);
+
+  const BUILDER_METHODS = [
+    "select",
+    "selectDistinct",
+    "from",
+    "where",
+    "leftJoin",
+    "innerJoin",
+    "limit",
+    "groupBy",
+    "orderBy",
+    "update",
+    "insert",
+  ];
+
+  // Two chains, for the same reason reports-ownership.test.ts has two: sharing
+  // one object makes db and tx literally the same thing, so moving a write out
+  // of the transaction changes nothing any assertion can see.
+  const makeChain = (prefix: string) => {
+    const chain: Record<string, unknown> = {};
+    const c = chain as {
+      [k: string]: (...args: unknown[]) => unknown;
+      then: (resolve: (v: unknown) => void) => void;
+    };
+    for (const m of BUILDER_METHODS) {
+      c[m] = (...args: unknown[]) => {
+        const target = (args[0] as { __table?: string } | undefined)?.__table;
+        let tag = `${prefix}${m}`;
+        if (target) tag += `:${target}`;
+        const conditions = (target ? args.slice(1) : args)
+          .map(describeCondition)
+          .filter((text) => text !== "");
+        if (conditions.length > 0) tag += `:${conditions.join(",")}`;
+        else if (m === "where") tag += ":<none>";
+        builderCalls.push(tag);
+        return c;
+      };
+    }
+    // set() is captured by VALUE, not just by name. The whole question these
+    // tests answer is which columns an edit writes and what it writes into
+    // them, and a tag that says "set happened" answers none of it.
+    c.set = (...args: unknown[]) => {
+      builderCalls.push(`${prefix}set`);
+      setValues.push({
+        chain: prefix,
+        values: args[0] as Record<string, unknown>,
+      });
+      return c;
+    };
+    c.returning = () => returningResults[returningIndex++] ?? [];
+    c.then = (resolve: (v: unknown) => void) =>
+      resolve(queryResults[queryIndex++] ?? []);
+    return c;
+  };
+
+  const c = makeChain("");
+  const tx = makeChain("tx:");
+
+  return {
+    db: {
+      select: (...args: unknown[]) => c.select(...args),
+      selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
+      insert: (...args: unknown[]) => c.insert(...args),
+      update: (...args: unknown[]) => c.update(...args),
+      transaction: async (fn: (tx: unknown) => unknown) => {
+        builderCalls.push("transaction");
+        return fn(tx);
+      },
+    },
+    reportsTable,
+    findingsTable,
+    usersTable,
+    projectsTable,
+    reportJobsTable,
+  };
+});
+
+let app: express.Express;
+let tempDataDir: string;
+
+beforeAll(async () => {
+  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-test-"));
+  process.env.DATA_DIR = tempDataDir;
+  const router = (await import("./reports")).default;
+  app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    (req as unknown as { log: Record<string, () => void> }).log = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      debug: () => {},
+    };
+    next();
+  });
+  app.use(router);
+});
+
+beforeEach(() => {
+  queryResults = [];
+  queryIndex = 0;
+  returningResults = [];
+  returningIndex = 0;
+  builderCalls.length = 0;
+  setValues.length = 0;
+  vi.mocked(ensureFreshPdf).mockClear();
+});
+
+const reportRow = {
+  id: 5,
+  projectId: 4,
+  walkthroughDate: null,
+  summary: "summary",
+  overallStatus: "NOT READY",
+  actionItemsForGc: [],
+  pdfPath: "/data/report-5.pdf",
+  createdBy: 3,
+  createdAt: new Date("2026-01-01T00:00:00Z"),
+  revision: 2,
+  updatedAt: new Date("2026-02-01T00:00:00Z"),
+};
+
+/** The rows buildReportResponse reads after a successful write. */
+const responseRows = () => [
+  [{ report: reportRow, ownerName: "Garrett Harman", projectName: "Perry's" }],
+  [], // findings
+];
+
+const setOn = (chain: string) =>
+  setValues.find((entry) => entry.chain === chain)?.values;
+
+describe("PATCH /:reportId", () => {
+  it("writes only the fields the caller sent", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "The east bay slab is cured." });
+
+    expect(res.status).toBe(200);
+
+    const written = setOn("");
+    expect(written?.summary).toBe("The east bay slab is cured.");
+    // The absent ones must not appear at all. A `{ ...patch }` spread would put
+    // them in as explicit undefined, which drizzle happens to ignore today, so
+    // this pins the behaviour rather than the accident.
+    expect(written).not.toHaveProperty("overallStatus");
+    expect(written).not.toHaveProperty("actionItemsForGc");
+    expect(written).not.toHaveProperty("walkthroughDate");
+  });
+
+  it("increments the revision in SQL rather than reading and writing it", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
+
+    const written = setOn("");
+    // A plain number here would mean the route read the revision first and
+    // wrote back a value it computed, so two edits arriving together would both
+    // read 2 and both write 3: one of the two changes would never trigger a PDF
+    // rebuild.
+    expect(typeof written?.revision).not.toBe("number");
+    expect(describeCondition(written?.revision)).toBe("reports.revision + 1");
+  });
+
+  it("moves updated_at from the DATABASE clock, because a rebuilt PDF prints it", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
+
+    // now(), not `new Date()`. The column default and the migration backfill
+    // both come from Postgres, and this value is printed on the PDF beside the
+    // revision, so an API clock that has stepped (or a second instance with a
+    // different one) could make revision 3 carry an earlier timestamp than
+    // revision 2 and read as the older document.
+    const written = setOn("");
+    expect(written?.updatedAt).not.toBeInstanceOf(Date);
+    expect(describeCondition(written?.updatedAt)).toBe("now()");
+  });
+
+  it("filters the update to the report in the URL", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
+
+    // Scoped to the UPDATE chain, not asserted against the whole tape.
+    //
+    // The first version of this test just checked that the tape CONTAINED
+    // "where:reports.id = 5", which buildReportResponse also emits from its own
+    // SELECT moments later. Deleting the filter from the UPDATE therefore left
+    // all 18 tests green, and a missing WHERE on an UPDATE rewrites every report
+    // in the table. Proven hollow by the review's mutation run.
+    //
+    // The read now happens inside a transaction, so its calls carry the tx:
+    // prefix and the bare-chain window between update:reports and set belongs
+    // to the write alone.
+    const updateAt = builderCalls.indexOf("update:reports");
+    expect(updateAt).toBeGreaterThanOrEqual(0);
+    const whereAfterUpdate = builderCalls
+      .slice(updateAt)
+      .find((call) => call.startsWith("where:"));
+    // Both terms: the row being written AND the revision it is allowed to be
+    // written from. Dropping either is a different bug (rewriting every report,
+    // or overwriting somebody else's edit) and both are silent.
+    expect(whereAfterUpdate).toBe(
+      "where:(reports.id = 5 and reports.revision = 2)",
+    );
+  });
+
+  it("clears walkthrough_date when sent an explicit null", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, walkthrough_date: null });
+
+    expect(res.status).toBe(200);
+    // null, not undefined and not absent. drizzle drops undefined from a .set(),
+    // so a route that collapsed the two would silently make the field
+    // unclearable while still answering 200.
+    expect(setOn("")).toHaveProperty("walkthroughDate", null);
+  });
+
+  it("answers the report as it now stands, not a bare acknowledgement", async () => {
+    returningResults = [[{ id: 5 }]];
+    queryResults = responseRows();
+
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, summary: "corrected" });
+
+    expect(res.body.id).toBe(5);
+    expect(res.body.revision).toBe(2);
+    expect(res.body.updated_at).toBe("2026-02-01T00:00:00.000Z");
+    expect(res.body.project_name).toBe("Perry's");
+  });
+
+  it("404s an unknown report without writing a response body from nothing", async () => {
+    returningResults = [[]]; // the UPDATE matched no row
+
+    const res = await request(app)
+      .patch("/9999")
+      .send({ expected_revision: 2, summary: "x" });
+
+    expect(res.status).toBe(404);
+    // The second half of this test's name. A route that fell through into
+    // buildReportResponse on a report that does not exist would answer 404 too,
+    // so the status alone proves nothing about what it did on the way there.
+    expect(res.body).toEqual({ error: "Report not found" });
+    expect(builderCalls.some((call) => call.startsWith("transaction"))).toBe(
+      false,
+    );
+  });
+
+  it("rejects a body with no usable fields", async () => {
+    const res = await request(app).patch("/5").send({ expected_revision: 2 });
+
+    expect(res.status).toBe(400);
+    // Nothing reached the database. A 400 that still ran the UPDATE would have
+    // burned a revision on a request it rejected.
+    expect(builderCalls).toHaveLength(0);
+  });
+
+  it("rejects a status outside the agreed vocabulary", async () => {
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2, overall_status: "NEEDS ATTENTION" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
+  });
+
+  it("rejects a report id that only starts with digits", async () => {
+    // parseInt("5abc") is 5. On a read route that meant serving report 5 for a
+    // URL that does not exist; on this one it would mean EDITING report 5.
+    const res = await request(app)
+      .patch("/5abc")
+      .send({ expected_revision: 2, summary: "x" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
+  });
+});
+
+describe("PATCH /:reportId/findings/:findingId", () => {
+  it("matches the finding on its own id AND its report", async () => {
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
+
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Slab edge undercut" });
+
+    expect(res.status).toBe(200);
+    // Both terms, both values. Without the report_id term any report's URL
+    // reaches any finding, so /reports/3/findings/91 would rewrite a finding
+    // that belongs to report 5 and answer 200.
+    // The findings WHERE specifically. The parent's guarded bump now runs first
+    // inside the same transaction, so the first tx:where: on the tape is the
+    // report's, not this one.
+    const where = builderCalls.find((call) =>
+      call.startsWith("tx:where:(findings."),
+    );
+    expect(where).toContain("findings.id = 91");
+    expect(where).toContain("findings.reportId = 3");
+  });
+
+  it("bumps the parent report's revision through the SAME transaction handle", async () => {
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Corrected" });
+
+    expect(builderCalls).toContain("transaction");
+    expect(builderCalls).toContain("tx:update:findings");
+    expect(builderCalls).toContain("tx:update:reports");
+    // Never on the bare pool. If the finding write committed and the revision
+    // bump did not, the report would say one thing while its PDF kept saying
+    // another, and the download route would consider that PDF fresh for ever.
+    expect(builderCalls).not.toContain("update:reports");
+    expect(builderCalls).not.toContain("update:findings");
+  });
+
+  it("increments the parent revision in SQL here too", async () => {
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Corrected" });
+
+    const reportSet = setValues.find(
+      (entry) => entry.chain === "tx:" && "revision" in entry.values,
+    );
+    expect(describeCondition(reportSet?.values.revision)).toBe(
+      "reports.revision + 1",
+    );
+    // now(), for the same reason the report route uses it: one clock writes
+    // this column, and it is printed on the PDF.
+    expect(describeCondition(reportSet?.values.updatedAt)).toBe("now()");
+  });
+
+  it("writes only the finding fields the caller sent", async () => {
+    // Two returning() calls now, in write order: the guarded parent bump, then
+    // the finding itself.
+    returningResults = [[{ id: 5 }], [{ id: 91 }]];
+    queryResults = responseRows();
+
+    await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, status: "COMPLETE", trade: null });
+
+    const written = setValues.find(
+      (entry) => entry.chain === "tx:" && !("revision" in entry.values),
+    )?.values;
+    expect(written?.status).toBe("COMPLETE");
+    expect(written).toHaveProperty("trade", null);
+    expect(written).not.toHaveProperty("title");
+    expect(written).not.toHaveProperty("description");
+  });
+
+  it("404s and rolls the parent bump back when the finding belongs to another report", async () => {
+    // The parent bump succeeds (the report exists and the revision matches);
+    // the finding update matches nothing.
+    returningResults = [[{ id: 5 }], []];
+
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2, title: "Corrected" });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Finding not found" });
+    // The parent bump DID run, because it goes first so the concurrency guard
+    // is checked before anything is written, and it is undone by the throw that
+    // rolls the transaction back. What this pins is that the bump and the
+    // finding write share ONE transaction handle, which is what makes that
+    // rollback possible; committing the bump alone would mark every PDF of an
+    // untouched report stale on a request that changed nothing.
+    expect(builderCalls).toContain("tx:update:reports");
+    expect(builderCalls).not.toContain("update:reports");
+    // And the route stopped there rather than building a response.
+    expect(builderCalls.filter((call) => call.startsWith("select"))).toEqual(
+      [],
+    );
+  });
+
+  it("409s a finding edit made against a stale revision", async () => {
+    // The guarded parent bump matches no row.
+    returningResults = [[]];
+
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 1, title: "Corrected" });
+
+    expect(res.status).toBe(409);
+    // The finding is never touched: the guard runs before any write.
+    expect(builderCalls).not.toContain("tx:update:findings");
+  });
+
+  it("409s a report edit made against a stale revision, and says so", async () => {
+    // The UPDATE matched nothing because of the revision term...
+    returningResults = [[]];
+    // ...and the report itself does exist.
+    queryResults = [[{ id: 5 }]];
+
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 1, summary: "corrected" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/changed while you were editing/i);
+  });
+
+  it("still 404s when the report genuinely does not exist", async () => {
+    // Zero rows for the same reason shape, but nothing behind it. Answering 409
+    // here would send a PM hunting a conflict on a report that is not there;
+    // answering 404 for a stale revision would send them hunting a report
+    // sitting right in front of them.
+    returningResults = [[]];
+    queryResults = [[]];
+
+    const res = await request(app)
+      .patch("/9999")
+      .send({ expected_revision: 1, summary: "corrected" });
+
+    expect(res.status).toBe(404);
+  });
+
+  it("rejects a body carrying only the concurrency token", async () => {
+    // expected_revision is REQUIRED, so without the controlKeys exclusion every
+    // body would satisfy the emptiness guard by carrying it alone: a request
+    // asking for nothing to change would burn a revision and mark the PDF
+    // stale.
+    const res = await request(app).patch("/5").send({ expected_revision: 2 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
+  });
+
+  it("rejects a non-numeric finding id", async () => {
+    const res = await request(app)
+      .patch("/3/findings/91x")
+      .send({ expected_revision: 2, title: "x" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
+  });
+
+  it("rejects an empty finding patch", async () => {
+    const res = await request(app)
+      .patch("/3/findings/91")
+      .send({ expected_revision: 2 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toHaveLength(0);
+  });
+});
+
+describe("GET /:reportId/pdf", () => {
+  // The route the whole feature lands on, and it had no test: its behaviour
+  // changed (the fs.existsSync 404 was replaced by ensureFreshPdf) with nothing
+  // covering it. ensureFreshPdf is already mocked at the top of this file.
+
+  it("streams the path ensureFreshPdf returned, not the stored one", async () => {
+    const served = path.join(tempDataDir, "regenerated.pdf");
+    fs.writeFileSync(served, "%PDF-1.4 fresh");
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(served);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(200);
+    // The bytes, not just the status. Serving report.pdfPath instead would be a
+    // 200 with a stale document, which is the exact failure this card exists to
+    // remove.
+    // Buffer, not text: supertest treats application/pdf as binary.
+    expect(Buffer.from(res.body).toString()).toContain("%PDF-1.4 fresh");
+    expect(res.headers["content-type"]).toMatch(/application\/pdf/);
+  });
+
+  it("names the download after the project's CURRENT name", async () => {
+    const served = path.join(tempDataDir, "regenerated.pdf");
+    fs.writeFileSync(served, "%PDF-1.4 fresh");
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(served);
+    // The stored file keeps whatever name it was written with; this is the
+    // documented reason the route re-reads projects at all.
+    queryResults = [[{ id: 5, projectName: "Renamed Jobsite" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.headers["content-disposition"]).toContain("renamed-jobsite");
+  });
+
+  it("404s when there is nothing servable", async () => {
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(null);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+  });
+
+  it("404s an unknown report without attempting a render", async () => {
+    queryResults = [[]];
+
+    const res = await request(app).get("/9999/pdf");
+
+    expect(res.status).toBe(404);
+    // Rendering for a report that does not exist would be wasted work on a
+    // request that is 404ing anyway, and would let an unauthenticated probe
+    // (were the gate ever removed) start pdfkit runs.
+    expect(ensureFreshPdf).not.toHaveBeenCalled();
+  });
+
+  it("rejects a report id that only starts with digits", async () => {
+    const res = await request(app).get("/5abc/pdf");
+
+    expect(res.status).toBe(400);
+    expect(ensureFreshPdf).not.toHaveBeenCalled();
+  });
+});
+
+describe("the detail response after the id change", () => {
+  it("carries the row id as id and the position as display_order", async () => {
+    queryResults = [
+      [
+        {
+          report: reportRow,
+          ownerName: "Garrett Harman",
+          projectName: "Perry's",
+        },
+      ],
+      [
+        {
+          id: 91,
+          reportId: 5,
+          findingOrder: 1,
+          timestamp: "00:42",
+          title: "Slab edge",
+          location: "East bay",
+          description: "Undercut",
+          status: "NOT READY",
+          trade: null,
+          screenshotPath: null,
+        },
+      ],
+    ];
+
+    const res = await request(app).get("/5");
+
+    expect(res.status).toBe(200);
+    // These two must not be the same number, or a test asserting either one
+    // would pass against a route that returned the other. The fixture uses
+    // 91 and 1 deliberately.
+    expect(res.body.findings[0].id).toBe(91);
+    expect(res.body.findings[0].display_order).toBe(1);
+  });
+});

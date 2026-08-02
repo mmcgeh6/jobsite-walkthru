@@ -1,9 +1,52 @@
 import PDFDocument from "pdfkit";
 import fs from "fs";
-import path from "path";
 import { logger } from "./logger";
-import type { GeminiReportResult, GeminiFinding } from "./gemini";
+import type { ReportDocument, ReportDocumentFinding } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
+
+/**
+ * The line a general contractor reads to tell two copies of one report apart.
+ *
+ * Pulled out of the drawing body and exported so it can be tested without a PDF
+ * rendering harness. It is the user-visible payoff of the whole editing
+ * feature, and it went in untested; the review caught that.
+ *
+ * Two things it must keep doing:
+ *
+ *  - Print the revision even when it is 1. A reader who has only ever seen an
+ *    unedited report would otherwise have no way to know the document is
+ *    versioned at all, so the first "Revision 2" they receive would not
+ *    obviously supersede what they already have.
+ *  - Take the date from updatedAt, never from `new Date()`. Rendering is lazy
+ *    and happens on download, which can be months after the edit, so the render
+ *    clock would date the document by when somebody last clicked a button.
+ */
+export function revisionLine(
+  document: Pick<ReportDocument, "revision" | "updatedAt">,
+): string {
+  const stamped = document.updatedAt.toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+  return document.revision > 1
+    ? `Revision ${document.revision}  |  Updated ${stamped}`
+    : `Revision 1  |  Generated ${stamped}`;
+}
+
+/**
+ * The dark bar at the top of each finding.
+ *
+ * displayOrder, not a row id. This used to print the model-supplied finding id,
+ * which the model can repeat, so two findings in one report could both be "#3".
+ * displayOrder is the same 1-based position the web UI shows, so the page and
+ * the document now number the same finding the same way.
+ */
+export function findingHeading(
+  finding: Pick<ReportDocumentFinding, "displayOrder" | "timestamp" | "title">,
+): string {
+  return `#${finding.displayOrder}  ${finding.timestamp}  |  ${finding.title.toUpperCase()}`;
+}
 
 // The GC reads this page, so red has to jump off it.
 //
@@ -19,15 +62,22 @@ export const STATUS_COLORS: Record<SiteStatus, [number, number, number]> = {
   COMPLETE: [22, 163, 74],
 };
 
-interface FindingWithScreenshot extends GeminiFinding {
-  screenshotPath?: string | null;
-}
-
+/**
+ * Render a report to a PDF at `outputPath`.
+ *
+ * Takes a ReportDocument, which is always loaded from the database, so this is
+ * callable both when a report is first created and every time it is edited
+ * afterwards. It used to take the Gemini result directly, which is why for the
+ * first six months of this codebase a PDF was written once and could never be
+ * rebuilt (spike 86bb52qmj).
+ *
+ * The caller owns atomicity. This writes straight to outputPath, so a caller
+ * replacing a file someone might be downloading must render to a temporary path
+ * and rename; ensure-fresh-pdf.ts does exactly that.
+ */
 export async function generatePdf(
-  report: GeminiReportResult,
-  findingsWithScreenshots: FindingWithScreenshot[],
-  projectName: string,
-  outputPath: string
+  document: ReportDocument,
+  outputPath: string,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
@@ -39,258 +89,317 @@ export async function generatePdf(
     const stream = fs.createWriteStream(outputPath);
     doc.pipe(stream);
 
-    const pageWidth = doc.page.width - 120;
-    const primaryColor: [number, number, number] = [30, 30, 30];
-    const silverColor: [number, number, number] = [160, 160, 168];
-    const lightGray: [number, number, number] = [245, 245, 247];
-    const borderGray: [number, number, number] = [210, 210, 215];
+    // Attached HERE, not after the drawing below.
+    //
+    // The listeners used to go on at the very end, ~280 lines later. Any
+    // synchronous throw in the drawing body rejected the promise with the
+    // stream still open and never destroyed, and on Linux unlinking a file that
+    // still has an open descriptor keeps its blocks allocated until that
+    // descriptor closes, which never happened. Every such failure permanently
+    // cost one fd and the partial PDF's bytes on a 10GB disk until restart.
+    //
+    // A throw in here is a contemplated failure, not a theoretical one: the
+    // grey-status fallback below exists precisely because a crash during
+    // generation loses the whole report.
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      stream.destroy();
+      reject(err);
+    };
+    stream.on("error", fail);
+    stream.on("finish", () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
 
-    const drawStatusBadge = (
-      x: number,
-      y: number,
-      status: SiteStatus,
-      width = 120,
-      height = 20
-    ) => {
-      // The `??` looks unreachable to the compiler now that both the parameter
-      // and the map are keyed by SiteStatus, and for anything this image writes
-      // it is: Gemini output passes a Zod enum before it ever gets here. It stays
-      // because the value ultimately comes from a plain `text` column, and a
-      // grey badge is a far better failure than a crash inside PDF generation,
-      // which would lose the whole report rather than one colour.
-      const color = STATUS_COLORS[status] ?? [100, 100, 100];
-      doc.roundedRect(x, y, width, height, 4).fill(color);
+    try {
+      draw();
+    } catch (err) {
+      fail(err);
+    }
+    return;
+
+    function draw() {
+      const pageWidth = doc.page.width - 120;
+      const primaryColor: [number, number, number] = [30, 30, 30];
+      const silverColor: [number, number, number] = [160, 160, 168];
+      const lightGray: [number, number, number] = [245, 245, 247];
+      const borderGray: [number, number, number] = [210, 210, 215];
+
+      const drawStatusBadge = (
+        x: number,
+        y: number,
+        status: SiteStatus,
+        width = 120,
+        height = 20,
+      ) => {
+        // The `??` looks unreachable to the compiler now that both the parameter
+        // and the map are keyed by SiteStatus, and for anything this image writes
+        // it is: Gemini output passes a Zod enum before it ever gets here. It stays
+        // because the value ultimately comes from a plain `text` column, and a
+        // grey badge is a far better failure than a crash inside PDF generation,
+        // which would lose the whole report rather than one colour.
+        const color = STATUS_COLORS[status] ?? [100, 100, 100];
+        doc.roundedRect(x, y, width, height, 4).fill(color);
+        doc
+          .fontSize(9)
+          .fillColor("white")
+          .font("Helvetica-Bold")
+          .text(status, x, y + 5, { width, align: "center" });
+      };
+
+      const drawDivider = (y: number) => {
+        doc
+          .moveTo(60, y)
+          .lineTo(60 + pageWidth, y)
+          .strokeColor(borderGray)
+          .lineWidth(0.5)
+          .stroke();
+      };
+
+      // ─── Page 1 Header ───────────────────────────────────────────────
+      // TME header bar
+      doc.rect(0, 0, doc.page.width, 8).fill(primaryColor);
+
       doc
-        .fontSize(9)
-        .fillColor("white")
+        .fontSize(20)
+        .fillColor(primaryColor)
         .font("Helvetica-Bold")
-        .text(status, x, y + 5, { width, align: "center" });
-    };
+        .text("SITE READINESS REPORT", 60, 30, { align: "left" });
 
-    const drawDivider = (y: number) => {
       doc
-        .moveTo(60, y)
-        .lineTo(60 + pageWidth, y)
-        .strokeColor(borderGray)
-        .lineWidth(0.5)
-        .stroke();
-    };
+        .fontSize(10)
+        .fillColor(silverColor)
+        .font("Helvetica")
+        .text("Texas Metal Equipment", 60, 55);
 
-    // ─── Page 1 Header ───────────────────────────────────────────────
-    // TME header bar
-    doc.rect(0, 0, doc.page.width, 8).fill(primaryColor);
+      // Project name & date
+      doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
+      // The project is mandatory, its name is NOT NULL, and the generate route
+      // trims and rejects a blank one, so nothing reachable through the API lands
+      // here empty. The fallback is for a name written straight into the database,
+      // which is the only remaining way to get one.
+      const displayName = document.projectName.trim() || "Unnamed Project";
+      doc.text(displayName, 60, 80);
 
-    doc
-      .fontSize(20)
-      .fillColor(primaryColor)
-      .font("Helvetica-Bold")
-      .text("SITE READINESS REPORT", 60, 30, { align: "left" });
+      if (document.walkthroughDate) {
+        doc
+          .fontSize(10)
+          .fillColor([100, 100, 100])
+          .font("Helvetica")
+          .text(`Walkthrough Date: ${document.walkthroughDate}`, 60, 98);
+      }
 
-    doc
-      .fontSize(10)
-      .fillColor(silverColor)
-      .font("Helvetica")
-      .text("Texas Metal Equipment", 60, 55);
-
-    // Project name & date
-    doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
-    // The project is mandatory, its name is NOT NULL, and the generate route
-    // trims and rejects a blank one, so nothing reachable through the API lands
-    // here empty. The fallback is for a name written straight into the database,
-    // which is the only remaining way to get one.
-    const displayName = projectName.trim() || "Unnamed Project";
-    doc.text(displayName, 60, 80);
-
-    if (report.walkthrough_date) {
+      // The revision line, and the reason this whole module was decoupled.
+      //
+      // A general contractor may be holding two copies of the same report. This
+      // is the only thing on the page that tells them apart: the old line said
+      // "Report Generated: <date>", which is the same string on both when they
+      // were produced on the same day.
+      //
+      // The revision is printed even when it is 1. Omitting it there would look
+      // tidier and would mean a reader who has only ever seen an unedited report
+      // has no way to know the document is versioned at all, so the first time
+      // they receive a "Revision 2" they cannot tell whether it supersedes what
+      // they have or is a different document.
+      //
+      // The date comes from updatedAt, not from `new Date()`. Rendering happens
+      // lazily on download, which can be months after the edit, and stamping the
+      // render time would date the document by when someone last clicked
+      // download.
+      const dateText = revisionLine(document);
       doc
         .fontSize(10)
         .fillColor([100, 100, 100])
         .font("Helvetica")
-        .text(`Walkthrough Date: ${report.walkthrough_date}`, 60, 98);
-    }
+        .text(dateText, 60, 112);
 
-    const dateText = `Report Generated: ${new Date().toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "long",
-      day: "numeric",
-    })}`;
-    doc
-      .fontSize(10)
-      .fillColor([100, 100, 100])
-      .font("Helvetica")
-      .text(dateText, 60, 112);
+      // Overall status badge
+      drawStatusBadge(60, 132, document.overallStatus, 160, 24);
 
-    // Overall status badge
-    drawStatusBadge(60, 132, report.overall_status, 160, 24);
+      drawDivider(168);
 
-    drawDivider(168);
+      // Summary
+      doc
+        .fontSize(11)
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .text("SUMMARY", 60, 180);
 
-    // Summary
-    doc
-      .fontSize(11)
-      .fillColor(primaryColor)
-      .font("Helvetica-Bold")
-      .text("SUMMARY", 60, 180);
-
-    doc
-      .fontSize(10)
-      .fillColor([50, 50, 50])
-      .font("Helvetica")
-      .text(report.summary, 60, 196, { width: pageWidth, lineGap: 3 });
-
-    drawDivider(doc.y + 16);
-
-    // ─── Findings ────────────────────────────────────────────────────
-    doc
-      .fontSize(14)
-      .fillColor(primaryColor)
-      .font("Helvetica-Bold")
-      .text("FINDINGS", 60, doc.y + 20);
-
-    doc.moveDown(0.5);
-
-    for (const finding of findingsWithScreenshots) {
-      const blockTopY = doc.y + 8;
-
-      if (blockTopY > doc.page.height - 200) {
-        doc.addPage();
-      }
-
-      const cardY = doc.y + 8;
-
-      // Card background
-      doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);
-
-      // Finding header
       doc
         .fontSize(10)
-        .fillColor("white")
-        .font("Helvetica-Bold")
-        .text(
-          `#${finding.id}  ${finding.timestamp}  |  ${finding.title.toUpperCase()}`,
-          66,
-          cardY + 2,
-          { width: pageWidth - 12 }
-        );
-
-      doc.y = cardY + 18;
-
-      // Screenshot
-      if (finding.screenshotPath && fs.existsSync(finding.screenshotPath)) {
-        try {
-          const imgWidth = Math.min(pageWidth * 0.6, 320);
-          const imgX = 60;
-          const imgY = doc.y + 4;
-
-          if (imgY + 180 > doc.page.height - 80) {
-            doc.addPage();
-          }
-
-          doc.image(finding.screenshotPath, imgX, doc.y + 4, {
-            fit: [imgWidth, 180],
-          });
-          doc.y = doc.y + 188;
-        } catch (err) {
-          logger.warn({ err, path: finding.screenshotPath }, "Failed to embed screenshot");
-        }
-      }
-
-      // Status badge
-      drawStatusBadge(60, doc.y + 4, finding.status, 140, 20);
-      doc.y = doc.y + 28;
-
-      // Finding details
-      const detailStartY = doc.y;
-
-      doc
-        .fontSize(9)
-        .fillColor([80, 80, 80])
-        .font("Helvetica-Bold")
-        .text("LOCATION", 60, detailStartY);
-      doc
-        .fontSize(9)
         .fillColor([50, 50, 50])
         .font("Helvetica")
-        .text(finding.location, 110, detailStartY);
+        .text(document.summary, 60, 196, { width: pageWidth, lineGap: 3 });
 
-      if (finding.trade) {
+      drawDivider(doc.y + 16);
+
+      // ─── Findings ────────────────────────────────────────────────────
+      doc
+        .fontSize(14)
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .text("FINDINGS", 60, doc.y + 20);
+
+      doc.moveDown(0.5);
+
+      for (const finding of document.findings) {
+        const blockTopY = doc.y + 8;
+
+        if (blockTopY > doc.page.height - 200) {
+          doc.addPage();
+        }
+
+        const cardY = doc.y + 8;
+
+        // Card background
+        doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);
+
+        // Finding header
+        doc
+          .fontSize(10)
+          .fillColor("white")
+          .font("Helvetica-Bold")
+          .text(findingHeading(finding), 66, cardY + 2, {
+            width: pageWidth - 12,
+          });
+
+        doc.y = cardY + 18;
+
+        // Screenshot
+        if (finding.screenshotPath && fs.existsSync(finding.screenshotPath)) {
+          try {
+            const imgWidth = Math.min(pageWidth * 0.6, 320);
+            const imgX = 60;
+            const imgY = doc.y + 4;
+
+            if (imgY + 180 > doc.page.height - 80) {
+              doc.addPage();
+            }
+
+            doc.image(finding.screenshotPath, imgX, doc.y + 4, {
+              fit: [imgWidth, 180],
+            });
+            doc.y = doc.y + 188;
+          } catch (err) {
+            logger.warn(
+              { err, path: finding.screenshotPath },
+              "Failed to embed screenshot",
+            );
+          }
+        } else if (finding.screenshotPath) {
+          // The row names a file that is not there. Silently omitting it was how a
+          // regenerated PDF could come out with fewer images than the one it
+          // replaced, with nothing in the logs. ensure-fresh-pdf.ts checks for
+          // this before rendering; this is the backstop for every other caller.
+          logger.warn(
+            { path: finding.screenshotPath, finding: finding.displayOrder },
+            "A finding's screenshot file is missing; rendering the PDF without it",
+          );
+        }
+
+        // Status badge
+        drawStatusBadge(60, doc.y + 4, finding.status, 140, 20);
+        doc.y = doc.y + 28;
+
+        // Finding details
+        const detailStartY = doc.y;
+
         doc
           .fontSize(9)
           .fillColor([80, 80, 80])
           .font("Helvetica-Bold")
-          .text("TRADE", 60, doc.y + 4);
+          .text("LOCATION", 60, detailStartY);
         doc
           .fontSize(9)
           .fillColor([50, 50, 50])
           .font("Helvetica")
-          .text(finding.trade, 110, doc.y);
+          .text(finding.location, 110, detailStartY);
+
+        if (finding.trade) {
+          doc
+            .fontSize(9)
+            .fillColor([80, 80, 80])
+            .font("Helvetica-Bold")
+            .text("TRADE", 60, doc.y + 4);
+          doc
+            .fontSize(9)
+            .fillColor([50, 50, 50])
+            .font("Helvetica")
+            .text(finding.trade, 110, doc.y);
+        }
+
+        doc
+          .fontSize(9)
+          .fillColor([80, 80, 80])
+          .font("Helvetica-Bold")
+          .text("DEFICIENCY", 60, doc.y + 6);
+        doc.moveDown(0.3);
+        doc
+          .fontSize(10)
+          .fillColor([30, 30, 30])
+          .font("Helvetica")
+          .text(finding.description, 60, doc.y, {
+            width: pageWidth,
+            lineGap: 2,
+          });
+
+        drawDivider(doc.y + 12);
+        doc.y = doc.y + 20;
       }
 
-      doc
-        .fontSize(9)
-        .fillColor([80, 80, 80])
-        .font("Helvetica-Bold")
-        .text("DEFICIENCY", 60, doc.y + 6);
-      doc.moveDown(0.3);
-      doc
-        .fontSize(10)
-        .fillColor([30, 30, 30])
-        .font("Helvetica")
-        .text(finding.description, 60, doc.y, { width: pageWidth, lineGap: 2 });
-
-      drawDivider(doc.y + 12);
-      doc.y = doc.y + 20;
-    }
-
-    // ─── Action Items ─────────────────────────────────────────────────
-    if (doc.y > doc.page.height - 160) {
-      doc.addPage();
-    }
-
-    doc
-      .fontSize(14)
-      .fillColor(primaryColor)
-      .font("Helvetica-Bold")
-      .text("ACTION ITEMS FOR GC SUPERINTENDENT", 60, doc.y + 12);
-
-    doc.moveDown(0.5);
-
-    report.action_items_for_gc.forEach((item, idx) => {
-      if (doc.y > doc.page.height - 80) {
+      // ─── Action Items ─────────────────────────────────────────────────
+      if (doc.y > doc.page.height - 160) {
         doc.addPage();
       }
-      doc
-        .fontSize(10)
-        .fillColor([30, 30, 30])
-        .font("Helvetica")
-        .text(`${idx + 1}.  ${item}`, 60, doc.y + 2, {
-          width: pageWidth,
-          lineGap: 2,
-        });
-      doc.moveDown(0.4);
-    });
 
-    // ─── Footer on every page ─────────────────────────────────────────
-    const pageCount = doc.bufferedPageRange().count;
-    for (let i = 0; i < pageCount; i++) {
-      doc.switchToPage(i);
-      doc.rect(0, doc.page.height - 28, doc.page.width, 28).fill(primaryColor);
       doc
-        .fontSize(8)
-        .fillColor(silverColor)
-        .font("Helvetica")
-        .text(
-          `Texas Metal Equipment  |  Site Readiness Report  |  Page ${i + 1} of ${pageCount}`,
-          60,
-          doc.page.height - 18,
-          { align: "center", width: pageWidth }
-        );
+        .fontSize(14)
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .text("ACTION ITEMS FOR GC SUPERINTENDENT", 60, doc.y + 12);
+
+      doc.moveDown(0.5);
+
+      document.actionItemsForGc.forEach((item, idx) => {
+        if (doc.y > doc.page.height - 80) {
+          doc.addPage();
+        }
+        doc
+          .fontSize(10)
+          .fillColor([30, 30, 30])
+          .font("Helvetica")
+          .text(`${idx + 1}.  ${item}`, 60, doc.y + 2, {
+            width: pageWidth,
+            lineGap: 2,
+          });
+        doc.moveDown(0.4);
+      });
+
+      // ─── Footer on every page ─────────────────────────────────────────
+      const pageCount = doc.bufferedPageRange().count;
+      for (let i = 0; i < pageCount; i++) {
+        doc.switchToPage(i);
+        doc
+          .rect(0, doc.page.height - 28, doc.page.width, 28)
+          .fill(primaryColor);
+        doc
+          .fontSize(8)
+          .fillColor(silverColor)
+          .font("Helvetica")
+          .text(
+            `Texas Metal Equipment  |  Site Readiness Report  |  Page ${i + 1} of ${pageCount}`,
+            60,
+            doc.page.height - 18,
+            { align: "center", width: pageWidth },
+          );
+      }
+
+      doc.flushPages();
+      doc.end();
     }
-
-    doc.flushPages();
-    doc.end();
-
-    stream.on("finish", resolve);
-    stream.on("error", reject);
   });
 }

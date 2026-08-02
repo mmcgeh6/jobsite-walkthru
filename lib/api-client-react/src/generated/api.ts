@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 import {
   useMutation,
@@ -22,6 +22,7 @@ import type {
 import type {
   AuthUserResponse,
   ErrorResponse,
+  FindingUpdateInput,
   HealthStatus,
   ListReportsParams,
   LoginInput,
@@ -33,6 +34,7 @@ import type {
   ReportOwners,
   ReportStats,
   ReportSummary,
+  ReportUpdateInput,
   UnauthorizedResponse
 } from './api.schemas';
 
@@ -932,7 +934,7 @@ export const getGetReportQueryKey = (reportId: number,) => {
     }
 
 
-export const getGetReportQueryOptions = <TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getGetReportQueryOptions = <TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -951,14 +953,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type GetReportQueryResult = NonNullable<Awaited<ReturnType<typeof getReport>>>
-export type GetReportQueryError = ErrorType<UnauthorizedResponse | ErrorResponse>
+export type GetReportQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
 
 /**
  * @summary Get a report by ID
  */
 
-export function useGetReport<TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(
+export function useGetReport<TData = Awaited<ReturnType<typeof getReport>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
  reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getReport>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
@@ -975,6 +977,158 @@ export function useGetReport<TData = Awaited<ReturnType<typeof getReport>>, TErr
 
 
 
+
+export const getPatchReportUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}`
+}
+
+/**
+ * Every field on a report is drafted by an LLM from a phone video, so every one of them can be wrong. This is how a PM fixes one before the report reaches a general contractor.
+Each successful call increments the report's revision and moves updated_at. The stored PDF is NOT rebuilt here: it is rebuilt lazily on the next download, so saving a correction stays fast on a jobsite connection and a PDF rendering problem can never block a text edit.
+
+ * @summary Correct the report-level fields a PM can edit
+ */
+export const patchReport = async (reportId: number,
+    reportUpdateInput: ReportUpdateInput, options?: RequestInit): Promise<Report> => {
+
+  return customFetch<Report>(getPatchReportUrl(reportId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      reportUpdateInput,)
+  }
+);}
+
+
+
+
+export const getPatchReportMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchReport>>, TError,{reportId: number;data: BodyType<ReportUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof patchReport>>, TError,{reportId: number;data: BodyType<ReportUpdateInput>}, TContext> => {
+
+const mutationKey = ['patchReport'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof patchReport>>, {reportId: number;data: BodyType<ReportUpdateInput>}> = (props) => {
+          const {reportId,data} = props ?? {};
+
+          return  patchReport(reportId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PatchReportMutationResult = NonNullable<Awaited<ReturnType<typeof patchReport>>>
+    export type PatchReportMutationBody = BodyType<ReportUpdateInput>
+    export type PatchReportMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Correct the report-level fields a PM can edit
+ */
+export const usePatchReport = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchReport>>, TError,{reportId: number;data: BodyType<ReportUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof patchReport>>,
+        TError,
+        {reportId: number;data: BodyType<ReportUpdateInput>},
+        TContext
+      > => {
+      return useMutation(getPatchReportMutationOptions(options));
+    }
+
+export const getPatchFindingUrl = (reportId: number,
+    findingId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}`
+}
+
+/**
+ * findingId is the finding's own id (Finding.id), not its position. Both ids are required and are matched together, so one report's URL cannot reach another report's finding.
+Like patchReport, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download.
+
+ * @summary Correct one finding within a report
+ */
+export const patchFinding = async (reportId: number,
+    findingId: number,
+    findingUpdateInput: FindingUpdateInput, options?: RequestInit): Promise<Report> => {
+
+  return customFetch<Report>(getPatchFindingUrl(reportId,findingId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      findingUpdateInput,)
+  }
+);}
+
+
+
+
+export const getPatchFindingMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof patchFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingUpdateInput>}, TContext> => {
+
+const mutationKey = ['patchFinding'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof patchFinding>>, {reportId: number;findingId: number;data: BodyType<FindingUpdateInput>}> = (props) => {
+          const {reportId,findingId,data} = props ?? {};
+
+          return  patchFinding(reportId,findingId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PatchFindingMutationResult = NonNullable<Awaited<ReturnType<typeof patchFinding>>>
+    export type PatchFindingMutationBody = BodyType<FindingUpdateInput>
+    export type PatchFindingMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Correct one finding within a report
+ */
+export const usePatchFinding = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof patchFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof patchFinding>>,
+        TError,
+        {reportId: number;findingId: number;data: BodyType<FindingUpdateInput>},
+        TContext
+      > => {
+      return useMutation(getPatchFindingMutationOptions(options));
+    }
 
 export const getDownloadReportPdfUrl = (reportId: number,) => {
 
@@ -1009,7 +1163,7 @@ export const getDownloadReportPdfQueryKey = (reportId: number,) => {
     }
 
 
-export const getDownloadReportPdfQueryOptions = <TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getDownloadReportPdfQueryOptions = <TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
@@ -1028,14 +1182,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 }
 
 export type DownloadReportPdfQueryResult = NonNullable<Awaited<ReturnType<typeof downloadReportPdf>>>
-export type DownloadReportPdfQueryError = ErrorType<UnauthorizedResponse | ErrorResponse>
+export type DownloadReportPdfQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
 
 
 /**
  * @summary Download the PDF for a report
  */
 
-export function useDownloadReportPdf<TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<UnauthorizedResponse | ErrorResponse>>(
+export function useDownloadReportPdf<TData = Awaited<ReturnType<typeof downloadReportPdf>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
  reportId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadReportPdf>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {

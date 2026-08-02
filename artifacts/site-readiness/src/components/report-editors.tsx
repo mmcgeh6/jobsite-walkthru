@@ -1,0 +1,1095 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  usePatchReport,
+  usePatchFinding,
+  getGetReportQueryKey,
+  getListReportsQueryKey,
+  getGetReportStatsQueryKey,
+  type Finding,
+  type FindingStatus,
+  type FindingUpdateInput,
+  type Report,
+} from "@workspace/api-client-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Loader2, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  actionItemsAreDirty,
+  actionItemsSaveState,
+  FIELD_LIMITS,
+  findingIsDirty,
+  reportDetailsIsDirty,
+  summaryIsDirty,
+  findingDraftFrom,
+  findingSaveState,
+  reportDetailsSaveState,
+  summarySaveState,
+  type FindingDraft,
+  type ReportDetailsDraft,
+  type SaveState,
+} from "@/lib/report-editing";
+import {
+  clearDraft,
+  draftKey,
+  hasDraft,
+  readDraft,
+  writeDraft,
+} from "@/lib/draft-stash";
+
+// The edit surface for a report, one section at a time.
+//
+// Deliberately NOT a single "edit mode" over the whole page with one Save. Each
+// section here maps to exactly one PATCH, so a save is atomic and carries its
+// own loading, error and success state. A page-wide Save would fan out to one
+// report call plus one call per changed finding, and there is no honest way to
+// report "three of those five landed" in a single button.
+//
+// It is also the shape the next card needs: an "Add finding" control belongs
+// beside the findings heading, not inside a global form.
+
+const STATUS_OPTIONS: FindingStatus[] = [
+  "NOT READY",
+  "PARTIALLY READY",
+  "COMPLETE",
+];
+
+/**
+ * Move focus with the section as it flips between reading and editing.
+ *
+ * Without this the click that opens an editor destroys the button it was made
+ * on, and focus falls back to <body>. A keyboard or screen reader user is then
+ * dropped at the top of the document and has to tab all the way back to the
+ * form they just opened; closing it strands them again. Nothing about that is
+ * visible while clicking with a mouse, which is why it survives review.
+ */
+function useSectionFocus(editing: boolean) {
+  const firstFieldRef = useRef<HTMLElement | null>(null);
+  const editButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wasEditing = useRef(editing);
+
+  useEffect(() => {
+    if (editing !== wasEditing.current) {
+      // Only on the transition. Focusing on every render would steal the caret
+      // back to the first field on every keystroke in any other one.
+      (editing ? firstFieldRef.current : editButtonRef.current)?.focus();
+      wasEditing.current = editing;
+    }
+  }, [editing]);
+
+  return { firstFieldRef, editButtonRef };
+}
+
+/**
+ * Ask the browser to confirm before discarding an editor with real changes in
+ * it.
+ *
+ * This is a phone tool used outdoors: an accidental pull-to-refresh or a
+ * swipe-closed tab is a normal way to lose a paragraph that took two minutes to
+ * type on a jobsite. It cannot catch in-app navigation, because wouter routes
+ * without a page unload; that gap is recorded on the card rather than papered
+ * over here.
+ */
+function useUnsavedChangesWarning(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Assigning returnValue is what still triggers the prompt in Safari,
+      // which is most of the fleet here. preventDefault alone is enough in
+      // Chrome and Firefox.
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
+}
+
+/**
+ * Keep an in-progress draft somewhere that survives the component unmounting.
+ *
+ * The beforeunload guard above only fires on a real page unload. It cannot see
+ * "Back to Dashboard" (wouter routes in-process) or the session expiring (the
+ * auth redirect unmounts this page), and those are the two ways a PM's typing
+ * actually disappears. Recorded on the card as a gap; this closes it.
+ *
+ * Persisted only while the editor is OPEN and the draft is DIRTY, and cleared
+ * the moment it stops being either, so a stale stash cannot outlive the edit and
+ * resurrect old text weeks later.
+ */
+function useDraftStash(
+  reportId: number,
+  section: string,
+  editing: boolean,
+  dirty: boolean,
+  draft: unknown,
+) {
+  const key = draftKey(reportId, section);
+  const [stashed, setStashed] = useState(() => hasDraft(key));
+  // Serialised once, and used as the effect's dependency. Depending on the
+  // draft object itself would re-run this on every render, because it gets a
+  // new identity each time.
+  const serialized = JSON.stringify(draft);
+
+  useEffect(() => {
+    if (!editing) return;
+    if (dirty) {
+      writeDraft(key, serialized);
+      setStashed(true);
+    } else {
+      clearDraft(key);
+      setStashed(false);
+    }
+  }, [key, editing, dirty, serialized]);
+
+  return {
+    /** True when this section has work waiting that was never saved. */
+    stashed,
+    /** What to open the editor with: the stashed draft, or the stored value. */
+    restore<T>(fallback: T): T {
+      return readDraft<T>(key) ?? fallback;
+    },
+    /** Called on a successful save and on an explicit discard. */
+    forget() {
+      clearDraft(key);
+      setStashed(false);
+    },
+  };
+}
+
+/**
+ * The button row every editor ends with, plus the two things that are easy to
+ * leave out and expensive to leave out.
+ *
+ * One: a disabled Save always states WHY it is disabled, in text, next to it.
+ * Two: the error from a failed save is shown inline and the draft is kept, so a
+ * PM who loses connectivity on a jobsite does not also lose the paragraph they
+ * just typed.
+ */
+/**
+ * Did this save fail because somebody else got there first?
+ *
+ * Read structurally rather than by importing the client's ApiError, which the
+ * package does not re-export. A 409 needs different words from a 500: the
+ * request was fine, the report simply moved.
+ */
+function isConflict(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { status?: unknown }).status === 409
+  );
+}
+
+function EditorActions({
+  save,
+  isPending,
+  isError,
+  error,
+  isDirty,
+  onSave,
+  onCancel,
+  onReload,
+  theirVersion,
+  label,
+}: {
+  save: SaveState<unknown>;
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  /** Whether the draft differs from what is stored, valid or not. */
+  isDirty: boolean;
+  onSave: () => void;
+  onCancel: () => void;
+  onReload: () => Promise<unknown>;
+  /**
+   * The stored value as it is RIGHT NOW, rendered by the editor that owns it.
+   * Shown inside the conflict banner once the PM asks for it. Read from the
+   * live report, so it is the other person's text by the time it appears.
+   */
+  theirVersion: ReactNode;
+  label: string;
+}) {
+  const reasonId = useId();
+  const blocked = save.kind === "blocked";
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [loadingTheirs, setLoadingTheirs] = useState(false);
+  const [showTheirs, setShowTheirs] = useState(false);
+  const theirVersionId = useId();
+  const theirVersionRef = useRef<HTMLDivElement | null>(null);
+
+  // Catch focus where the button used to be.
+  useEffect(() => {
+    if (showTheirs) theirVersionRef.current?.focus();
+  }, [showTheirs]);
+
+  // A clean draft has nothing to confirm, and a draft that stops being dirty
+  // (the PM undid their own change) should not leave a primed Discard behind.
+  useEffect(() => {
+    if (!isDirty) setConfirmingDiscard(false);
+  }, [isDirty]);
+
+  // A retry that succeeds, or any later save, clears the conflict. Leaving
+  // somebody else's text pinned under the field after that would read as part
+  // of the current report.
+  useEffect(() => {
+    if (!isError) setShowTheirs(false);
+  }, [isError]);
+
+  const cancel = () => {
+    // Two taps to throw away typed text, and only when there is text to throw
+    // away. On a 390px screen Save and Cancel are stacked 8px apart and every
+    // other mechanism in this file exists to protect that draft (the draft
+    // survives a failed save, and beforeunload guards a pull-to-refresh); one
+    // mistap on the adjacent button used to discard it silently.
+    //
+    // A two-step button rather than window.confirm: a native dialog on a phone
+    // is heavier, easier to dismiss by reflex, and untestable in jsdom.
+    if (isDirty && !confirmingDiscard) {
+      setConfirmingDiscard(true);
+      return;
+    }
+    onCancel();
+  };
+
+  return (
+    <div className="mt-4 space-y-2">
+      {isError && isConflict(error) && (
+        <div
+          role="alert"
+          className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2"
+        >
+          <p>
+            Somebody else edited this report while you had it open, so nothing
+            was saved. Your changes are still here.
+          </p>
+          {/* Before this showed their text, the button refetched the report and
+              the only thing that visibly changed was the revision line at the
+              top of the page. With the editor open on a 390px screen that line
+              is off-screen, so the PM tapped "Load their version" and saw
+              nothing happen at all. Found by driving the real app in a real
+              browser: the jsdom test asserted the refetch was requested, which
+              was true and beside the point. */}
+          {showTheirs ? (
+            // tabIndex/-1 plus the focus call below: revealing this panel
+            // destroys the button the tap landed on, and focus would otherwise
+            // fall back to <body> and strand a keyboard or screen reader user
+            // at the top of the document. Same failure useSectionFocus exists
+            // to prevent when an editor opens.
+            <div
+              ref={theirVersionRef}
+              tabIndex={-1}
+              role="group"
+              aria-labelledby={theirVersionId}
+              className="space-y-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <p
+                id={theirVersionId}
+                className="font-mono text-xs uppercase tracking-wider"
+              >
+                Their version
+              </p>
+              <div className="border-2 border-amber-600/40 bg-background p-2">
+                {theirVersion}
+              </div>
+              <p className="text-xs">
+                Yours is still in the field below. Keep it and save again, or
+                cancel to take theirs.
+              </p>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={loadingTheirs}
+              onClick={async () => {
+                setLoadingTheirs(true);
+                try {
+                  await onReload();
+                  setShowTheirs(true);
+                } finally {
+                  setLoadingTheirs(false);
+                }
+              }}
+              className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+            >
+              {loadingTheirs && (
+                <Loader2
+                  className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+              )}
+              {loadingTheirs ? "Loading…" : "Load their version"}
+            </Button>
+          )}
+        </div>
+      )}
+      {isError && !isConflict(error) && (
+        <p
+          role="alert"
+          className="text-sm font-medium text-destructive border-2 border-destructive bg-destructive/10 p-3"
+        >
+          That did not save. Your changes are still here, so you can try again.
+        </p>
+      )}
+      {/* Rendered whenever Save is unavailable, and tied to the button with
+          aria-describedby so a screen reader gets the reason too rather than
+          just "button, dimmed". */}
+      {blocked && !isPending && (
+        <p id={reasonId} className="text-xs text-muted-foreground font-mono">
+          {save.reason}
+        </p>
+      )}
+      {confirmingDiscard && (
+        <p role="alert" className="text-xs font-mono text-destructive">
+          Tap Discard again to throw away your changes.
+        </p>
+      )}
+      <div className="flex flex-col sm:flex-row gap-2">
+        <Button
+          type="button"
+          onClick={onSave}
+          disabled={blocked || isPending}
+          aria-describedby={blocked && !isPending ? reasonId : undefined}
+          className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+        >
+          {isPending && (
+            <Loader2
+              className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+          )}
+          {isPending ? "Saving…" : `Save ${label}`}
+        </Button>
+        <Button
+          type="button"
+          variant={confirmingDiscard ? "destructive" : "outline"}
+          onClick={cancel}
+          disabled={isPending}
+          className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+        >
+          {confirmingDiscard ? "Discard changes" : "Cancel"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The pencil affordance that turns a read-only section into a form. */
+function EditButton({
+  onClick,
+  label,
+  buttonRef,
+  saved,
+  stashed,
+}: {
+  onClick: () => void;
+  label: string;
+  buttonRef?: React.Ref<HTMLButtonElement>;
+  /** True from a successful save until this editor is opened again. */
+  saved?: boolean;
+  /** True when a draft from an earlier visit is waiting to be reopened. */
+  stashed?: boolean;
+}) {
+  return (
+    <span className="inline-flex items-center gap-2">
+      <Button
+        type="button"
+        ref={buttonRef}
+        variant="ghost"
+        size="sm"
+        onClick={onClick}
+        // The visible word is "Edit"; the accessible name says what. Half a dozen
+        // identical "Edit" buttons on one page are useless in a screen reader's
+        // element list.
+        //
+        // aria-label rather than a visible word plus an sr-only span. That
+        // composition looked right and produced "Editthe executive summary": the
+        // accessible name is built by concatenating text nodes, and the space
+        // between them did not survive. It still satisfies WCAG's label-in-name
+        // rule, because the name starts with the visible "Edit".
+        aria-label={`Edit ${label}`}
+        // min-h-11/min-w-11: 44px, the smallest reliable touch target. This is a
+        // field tool used one-handed on a phone, and jsdom cannot check it, so
+        // scripts/mobile-gate.mjs measures it in a real browser.
+        //
+        // touch-manipulation drops the ~300ms double-tap-to-zoom wait that mobile
+        // Safari otherwise puts in front of every tap.
+        className="rounded-none font-mono text-xs uppercase min-h-11 min-w-11 touch-manipulation"
+      >
+        <Pencil className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+        Edit
+      </Button>
+      {/* The success half of the loading/error/success trio this file's header
+          claims to cover, and which it did not: an editor simply closed, so a
+          screen reader user got no confirmation at all and a sighted one got a
+          silent text swap. role="status" announces it politely without stealing
+          the focus that just returned to the Edit button.
+
+          No timer: it clears when the editor is opened again (open() calls
+          reset()). A disappearing confirmation is worse than a persistent one
+          and makes the tests time-dependent for nothing. */}
+      {saved && (
+        <span
+          role="status"
+          className="font-mono text-xs uppercase text-muted-foreground"
+        >
+          Saved
+        </span>
+      )}
+      {/* Otherwise a restored draft is a surprise: the PM returns to a page that
+          looks unchanged, opens the editor and finds different text. This says
+          the work is still there before they open anything. */}
+      {stashed && !saved && (
+        <span
+          role="status"
+          className="font-mono text-xs uppercase text-amber-700 dark:text-amber-500"
+        >
+          Unsaved changes
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Write the edited report into the cache, and mark everything it also changed.
+ *
+ * The response body is the whole report, so the detail query is SET rather than
+ * invalidated: invalidating would refetch and, for the length of that request,
+ * show the PM the value they just replaced.
+ *
+ * The list and the stats header are a different matter. Editing overall_status
+ * changes a row on the dashboard and one of the counters at the top of every
+ * page, and neither is in this response, so both have to be refetched. It looks
+ * self-healing today only because nothing sets a staleTime, so they refetch on
+ * their next mount; the header counters sit on this very page and stayed wrong
+ * for the whole visit. The generate path already invalidates these two
+ * (job-status-panel.tsx) and the edit path was quietly diverging from it. Found
+ * by the frontend review.
+ */
+function applyReportUpdate(
+  queryClient: ReturnType<typeof useQueryClient>,
+  reportId: number,
+  updated: Report,
+) {
+  queryClient.setQueryData(getGetReportQueryKey(reportId), updated);
+  queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+  queryClient.invalidateQueries({ queryKey: getGetReportStatsQueryKey() });
+}
+
+function useReportEdit(reportId: number, onSaved: () => void) {
+  const queryClient = useQueryClient();
+  const mutation = usePatchReport({
+    mutation: {
+      onSuccess: (updated: Report) => {
+        applyReportUpdate(queryClient, reportId, updated);
+        onSaved();
+      },
+    },
+  });
+  return { ...mutation, reload: () => reloadReport(queryClient, reportId) };
+}
+
+/**
+ * Pull the current report down, leaving the open draft alone.
+ *
+ * Offered after a 409 so the PM can see what the other person wrote before
+ * deciding what to keep. It deliberately does NOT touch the draft: replacing
+ * their text with somebody else's is the outcome the conflict check exists to
+ * prevent, and doing it automatically would just move the loss one step later.
+ *
+ * refetch rather than invalidate, and the promise is returned, because the
+ * caller has to know when the new value has actually arrived before it can show
+ * it. invalidate resolves before the request does, so rendering off the back of
+ * it displays the value the PM already had for one frame.
+ */
+function reloadReport(
+  queryClient: ReturnType<typeof useQueryClient>,
+  reportId: number,
+): Promise<unknown> {
+  return queryClient.refetchQueries({
+    queryKey: getGetReportQueryKey(reportId),
+  });
+}
+
+export function SummaryEditor({ report }: { report: Report }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(report.summary);
+  const fieldId = useId();
+  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
+
+  const open = () => {
+    setDraft(stash.restore(report.summary));
+    reset();
+    setEditing(true);
+  };
+
+  const save = summarySaveState(report, draft);
+  const dirty = summaryIsDirty(report, draft);
+  const stash = useDraftStash(report.id, "summary", editing, dirty, draft);
+  useUnsavedChangesWarning(editing && dirty);
+
+  if (!editing) {
+    return (
+      <div className="space-y-3">
+        {/* break-words as well as pre-wrap: the text is model-generated from a
+            spoken walkthrough and can contain a long unbroken token (a part
+            number, a URL) that pre-wrap alone will push past a 390px screen. */}
+        <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+          {report.summary}
+        </p>
+        <EditButton
+          onClick={open}
+          label="the executive summary"
+          buttonRef={editButtonRef}
+          saved={isSuccess}
+          stashed={stash.stashed}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <Label htmlFor={fieldId} className="sr-only">
+        Executive summary
+      </Label>
+      <Textarea
+        id={fieldId}
+        ref={firstFieldRef as React.Ref<HTMLTextAreaElement>}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        rows={8}
+        disabled={isPending}
+        className="rounded-none text-base"
+      />
+      <EditorActions
+        save={save}
+        isPending={isPending}
+        isError={isError}
+        isDirty={dirty}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        theirVersion={
+          <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+            {report.summary}
+          </p>
+        }
+        error={error}
+        onSave={() => {
+          if (save.kind !== "ready") return;
+          mutate({ reportId: report.id, data: save.patch });
+        }}
+        label="summary"
+      />
+    </div>
+  );
+}
+
+export function ActionItemsEditor({ report }: { report: Report }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<string[]>(report.action_items_for_gc);
+  // Hand-built global ids ("action-item-0") were correct only while exactly one
+  // of these is on the page; a second instance would break every label
+  // association. Every other editor here already derives from useId.
+  const itemsId = useId();
+  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
+
+  const open = () => {
+    // A report the model gave no action items opened an editor with no fields
+    // at all: nothing to type in until the PM found "Add action item", and
+    // firstFieldRef attached to nothing so focus fell to <body> — the exact
+    // failure useSectionFocus exists to prevent, on precisely the report that
+    // most needs items added. Seed one blank row instead. It is dropped on save
+    // if left empty, and an all-blank draft is not dirty, so this costs nothing
+    // when the PM changes their mind. Found by the frontend review.
+    setDraft(
+      stash.restore(
+        report.action_items_for_gc.length > 0
+          ? report.action_items_for_gc
+          : [""],
+      ),
+    );
+    reset();
+    setEditing(true);
+  };
+
+  const save = actionItemsSaveState(report, draft);
+  const dirty = actionItemsAreDirty(report, draft);
+  const stash = useDraftStash(report.id, "action-items", editing, dirty, draft);
+  useUnsavedChangesWarning(editing && dirty);
+
+  if (!editing) {
+    return (
+      <div className="space-y-4">
+        {report.action_items_for_gc.length === 0 ? (
+          <p className="text-sm text-muted-foreground font-mono uppercase">
+            No action items recorded.
+          </p>
+        ) : (
+          <ul className="space-y-3">
+            {report.action_items_for_gc.map((item, idx) => (
+              <li key={idx} className="flex gap-3 text-sm">
+                <div
+                  className="mt-0.5 w-4 h-4 border-2 border-primary flex-shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="font-medium min-w-0 break-words">{item}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <EditButton
+          onClick={open}
+          label="the action items"
+          buttonRef={editButtonRef}
+          saved={isSuccess}
+          stashed={stash.stashed}
+        />
+      </div>
+    );
+  }
+
+  const listId = itemsId;
+  const updateAt = (idx: number, value: string) =>
+    setDraft((items) => items.map((item, i) => (i === idx ? value : item)));
+
+  return (
+    <div>
+      <ul className="space-y-2">
+        {draft.map((item, idx) => (
+          // Index as key, and it is correct here rather than lazy: these are
+          // bare strings with no identity of their own, and the list is
+          // reordered only by removal, which React reconciles fine because the
+          // inputs below are controlled by the same state.
+          <li key={idx} className="flex items-start gap-2">
+            <Label htmlFor={`${listId}-item-${idx}`} className="sr-only">
+              Action item {idx + 1}
+            </Label>
+            <Input
+              id={`${listId}-item-${idx}`}
+              ref={
+                idx === 0
+                  ? (firstFieldRef as React.Ref<HTMLInputElement>)
+                  : undefined
+              }
+              value={item}
+              onChange={(e) => updateAt(idx, e.target.value)}
+              disabled={isPending}
+              // Jobsite prose, not a form field a browser has ever seen before.
+              // Without this, Chrome offers the PM their own postal address.
+              autoComplete="off"
+              className="rounded-none text-base min-h-11"
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              disabled={isPending}
+              onClick={() =>
+                setDraft((items) => items.filter((_, i) => i !== idx))
+              }
+              // aria-label rather than an sr-only child, for the same reason
+              // EditButton uses one: the name is built by concatenation and the
+              // spacing between nodes is not something to rely on.
+              aria-label={`Remove action item ${idx + 1}`}
+              className="rounded-none min-h-11 min-w-11 shrink-0 touch-manipulation"
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={isPending}
+        onClick={() => setDraft((items) => [...items, ""])}
+        className="mt-3 rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"
+      >
+        <Plus className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+        Add action item
+      </Button>
+      <EditorActions
+        save={save}
+        isPending={isPending}
+        isError={isError}
+        isDirty={dirty}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        theirVersion={
+          report.action_items_for_gc.length === 0 ? (
+            <p className="text-sm italic">No action items.</p>
+          ) : (
+            <ul className="text-sm list-disc pl-5 space-y-1">
+              {report.action_items_for_gc.map((item, idx) => (
+                <li key={idx} className="break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          )
+        }
+        error={error}
+        onSave={() => {
+          if (save.kind !== "ready") return;
+          mutate({ reportId: report.id, data: save.patch });
+        }}
+        label="action items"
+      />
+    </div>
+  );
+}
+
+export function ReportDetailsEditor({ report }: { report: Report }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<ReportDetailsDraft>({
+    overallStatus: report.overall_status,
+    walkthroughDate: report.walkthrough_date ?? "",
+  });
+  const dateId = useId();
+  const statusId = useId();
+  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+  const { mutate, isPending, isError, isSuccess, error, reset, reload } =
+    useReportEdit(report.id, () => setEditing(false));
+
+  const open = () => {
+    setDraft(
+      stash.restore({
+        overallStatus: report.overall_status,
+        walkthroughDate: report.walkthrough_date ?? "",
+      }),
+    );
+    reset();
+    setEditing(true);
+  };
+
+  const save = reportDetailsSaveState(report, draft);
+  const dirty = reportDetailsIsDirty(report, draft);
+  const stash = useDraftStash(report.id, "details", editing, dirty, draft);
+  useUnsavedChangesWarning(editing && dirty);
+
+  if (!editing) {
+    return (
+      <EditButton
+        onClick={open}
+        label="the overall status and date"
+        buttonRef={editButtonRef}
+        saved={isSuccess}
+        stashed={stash.stashed}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="space-y-1.5">
+        <Label htmlFor={statusId} className="text-xs uppercase">
+          Overall status
+        </Label>
+        <Select
+          value={draft.overallStatus}
+          disabled={isPending}
+          onValueChange={(value) =>
+            setDraft((d) => ({ ...d, overallStatus: value as FindingStatus }))
+          }
+        >
+          <SelectTrigger
+            id={statusId}
+            ref={firstFieldRef as React.Ref<HTMLButtonElement>}
+            className="rounded-none min-h-11 touch-manipulation"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {STATUS_OPTIONS.map((status) => (
+              <SelectItem key={status} value={status}>
+                {status}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={dateId} className="text-xs uppercase">
+          Walkthrough date
+        </Label>
+        <Input
+          id={dateId}
+          value={draft.walkthroughDate}
+          onChange={(e) =>
+            setDraft((d) => ({ ...d, walkthroughDate: e.target.value }))
+          }
+          disabled={isPending}
+          autoComplete="off"
+          // Shows the shape rather than restating the empty state. "Not
+          // recorded" told the PM what they could already see.
+          placeholder="e.g. January 15, 2026"
+          className="rounded-none text-base min-h-11"
+        />
+        {/* Free text, not a date picker, and that is on purpose: the model
+            transcribes whatever the PM said out loud, which is not always a
+            date a picker can express. */}
+        <p className="text-xs text-muted-foreground">
+          As spoken in the walkthrough. Leave empty if none was given.
+        </p>
+      </div>
+      <EditorActions
+        save={save}
+        isPending={isPending}
+        isError={isError}
+        isDirty={dirty}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        theirVersion={
+          <dl className="text-sm space-y-1">
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Status: </dt>
+              <dd className="inline">{report.overall_status}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Date: </dt>
+              <dd className="inline">
+                {report.walkthrough_date ?? "not recorded"}
+              </dd>
+            </div>
+          </dl>
+        }
+        error={error}
+        onSave={() => {
+          if (save.kind !== "ready") return;
+          mutate({ reportId: report.id, data: save.patch });
+        }}
+        label="details"
+      />
+    </div>
+  );
+}
+
+export function FindingEditor({
+  report,
+  finding,
+  children,
+}: {
+  report: Report;
+  finding: Finding;
+  /** The read-only rendering, shown whenever this finding is not being edited. */
+  children: ReactNode;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<FindingDraft>(() =>
+    findingDraftFrom(finding),
+  );
+  const titleId = useId();
+  const locationId = useId();
+  const tradeId = useId();
+  const descriptionId = useId();
+  const statusId = useId();
+  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+
+  const queryClient = useQueryClient();
+  const reload = () => reloadReport(queryClient, report.id);
+  const { mutate, isPending, isError, isSuccess, error, reset } =
+    usePatchFinding({
+      mutation: {
+        onSuccess: (updated: Report) => {
+          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+          setEditing(false);
+        },
+      },
+    });
+
+  // Keeps the draft honest when the finding changes underneath a closed
+  // editor, which happens on every successful save of any other section: the
+  // whole report is replaced in the cache, so this component gets a new
+  // `finding` object. Without this, opening the editor afterwards would show
+  // the values from whenever this component first mounted.
+  useEffect(() => {
+    if (!editing) setDraft(findingDraftFrom(finding));
+  }, [finding, editing]);
+
+  const save = findingSaveState(report, finding, draft);
+  const dirty = findingIsDirty(finding, draft);
+  const stash = useDraftStash(
+    report.id,
+    `finding-${finding.id}`,
+    editing,
+    dirty,
+    draft,
+  );
+  useUnsavedChangesWarning(editing && dirty);
+
+  if (!editing) {
+    return (
+      <>
+        {children}
+        <div className="px-5 md:px-6 pb-5">
+          <EditButton
+            buttonRef={editButtonRef}
+            saved={isSuccess}
+            stashed={stash.stashed}
+            onClick={() => {
+              setDraft(stash.restore(findingDraftFrom(finding)));
+              reset();
+              setEditing(true);
+            }}
+            label={`finding ${finding.display_order}, ${finding.title}`}
+          />
+        </div>
+      </>
+    );
+  }
+
+  const set = (patch: Partial<FindingDraft>) =>
+    setDraft((d) => ({ ...d, ...patch }));
+
+  return (
+    <div className="p-5 md:p-6 space-y-4">
+      <p className="font-mono text-xs uppercase text-muted-foreground">
+        Editing finding #{finding.display_order} at {finding.timestamp}
+      </p>
+      <div className="space-y-1.5">
+        <Label htmlFor={titleId} className="text-xs uppercase">
+          Title
+        </Label>
+        <Input
+          id={titleId}
+          ref={firstFieldRef as React.Ref<HTMLInputElement>}
+          value={draft.title}
+          onChange={(e) => set({ title: e.target.value })}
+          disabled={isPending}
+          autoComplete="off"
+          className="rounded-none text-base min-h-11"
+        />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="space-y-1.5">
+          <Label htmlFor={locationId} className="text-xs uppercase">
+            Location
+          </Label>
+          <Input
+            id={locationId}
+            value={draft.location}
+            onChange={(e) => set({ location: e.target.value })}
+            disabled={isPending}
+            autoComplete="off"
+            className="rounded-none text-base min-h-11"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor={tradeId} className="text-xs uppercase">
+            Trade
+          </Label>
+          <Input
+            id={tradeId}
+            value={draft.trade}
+            onChange={(e) => set({ trade: e.target.value })}
+            disabled={isPending}
+            autoComplete="off"
+            placeholder="e.g. Concrete"
+            className="rounded-none text-base min-h-11"
+          />
+        </div>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={statusId} className="text-xs uppercase">
+          Status
+        </Label>
+        <Select
+          value={draft.status}
+          disabled={isPending}
+          onValueChange={(value) => set({ status: value as FindingStatus })}
+        >
+          <SelectTrigger
+            id={statusId}
+            className="rounded-none min-h-11 touch-manipulation"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {STATUS_OPTIONS.map((status) => (
+              <SelectItem key={status} value={status}>
+                {status}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={descriptionId} className="text-xs uppercase">
+          Deficiency
+        </Label>
+        <Textarea
+          id={descriptionId}
+          value={draft.description}
+          onChange={(e) => set({ description: e.target.value })}
+          rows={5}
+          disabled={isPending}
+          className="rounded-none text-base"
+        />
+      </div>
+      <EditorActions
+        save={save}
+        isPending={isPending}
+        isError={isError}
+        isDirty={dirty}
+        onCancel={() => {
+          stash.forget();
+          setEditing(false);
+        }}
+        onReload={reload}
+        theirVersion={
+          <dl className="text-sm space-y-1">
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Title: </dt>
+              <dd className="inline break-words">{finding.title}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Status: </dt>
+              <dd className="inline">{finding.status}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">
+                Deficiency:{" "}
+              </dt>
+              <dd className="inline break-words">{finding.description}</dd>
+            </div>
+          </dl>
+        }
+        error={error}
+        onSave={() => {
+          if (save.kind !== "ready") return;
+          mutate({
+            reportId: report.id,
+            findingId: finding.id,
+            data: save.patch as FindingUpdateInput,
+          });
+        }}
+        label="finding"
+      />
+    </div>
+  );
+}

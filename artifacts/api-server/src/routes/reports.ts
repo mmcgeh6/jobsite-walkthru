@@ -10,14 +10,31 @@ import {
   projectsTable,
   reportJobsTable,
 } from "@workspace/db";
-import { eq, desc, asc, count, inArray, and, ilike, isNull } from "drizzle-orm";
-import { ListReportsQueryParams } from "@workspace/api-zod";
+import {
+  eq,
+  desc,
+  asc,
+  count,
+  inArray,
+  and,
+  ilike,
+  isNull,
+  sql,
+} from "drizzle-orm";
+import {
+  ListReportsQueryParams,
+  PatchReportBody,
+  PatchFindingBody,
+} from "@workspace/api-zod";
 import {
   validateQuery,
   readValidatedQuery,
 } from "../middlewares/validate-query";
+import { alias } from "drizzle-orm/pg-core";
+import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
+import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { kickJobRunner } from "../lib/job-runner";
 import { VIDEOS_DIR } from "../lib/storage-paths";
 
@@ -245,7 +262,8 @@ router.get(
         overall_status: r.overallStatus,
         findings_count: findingCounts[r.id] ?? 0,
         created_at: r.createdAt.toISOString(),
-        pdf_url: r.pdfPath ? `/api/reports/${r.id}/pdf` : null,
+        // Unconditional, matching the detail route; see buildReportResponse.
+        pdf_url: `/api/reports/${r.id}/pdf`,
         created_by: r.createdBy,
         created_by_name: ownerName,
       }));
@@ -443,87 +461,466 @@ router.post(
   },
 );
 
+/**
+ * Build the Report response body, or null when there is no such report.
+ *
+ * Shared by getReport and by both PATCH routes, which answer with the report as
+ * it now stands. Returning a hand-rolled body from each edit route would work
+ * until one of them forgot a field the client needs, and the client would read
+ * that as the edit having wiped it.
+ */
+async function buildReportResponse(reportId: number) {
+  // One snapshot across both statements, for the same reason
+  // loadReportDocument takes one: a finding PATCH commits its text and the
+  // parent's `revision + 1` together, so a read that straddles it returns
+  // `revision: N` beside findings from N+1. REPEATABLE READ, not a bare
+  // transaction, because Postgres defaults to READ COMMITTED where every
+  // statement re-snapshots and the tear survives.
+  const row = await db.transaction(
+    async (tx) => {
+      // Mixed join kinds, same as the list route: leftJoin on users so an
+      // unowned report is still readable, innerJoin on projects because
+      // project_id is NOT NULL behind a foreign key so a match is guaranteed.
+      const [found] = await tx
+        .select({
+          report: reportsTable,
+          ownerName: usersTable.name,
+          // A SECOND join to users, aliased, because created_by and updated_by
+          // are different people: the PM who filmed the walkthrough and the PM
+          // who last corrected what it says. Reusing the same join would make
+          // one name stand in for both.
+          editorName: editorsTable.name,
+          projectName: projectsTable.name,
+        })
+        .from(reportsTable)
+        .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+        // leftJoin, like the owner join and for the same reason: updated_by is
+        // null on every report nobody has edited, which is most of them, and an
+        // inner join would delete them all from this endpoint.
+        .leftJoin(editorsTable, eq(reportsTable.updatedBy, editorsTable.id))
+        .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
+        .where(eq(reportsTable.id, reportId));
+
+      if (!found) return null;
+
+      const findings = await tx
+        .select()
+        .from(findingsTable)
+        .where(eq(findingsTable.reportId, reportId))
+        .orderBy(asc(findingsTable.findingOrder));
+
+      return { ...found, findings };
+    },
+    { isolationLevel: "repeatable read" },
+  );
+
+  if (!row) return null;
+  const { report, ownerName, editorName, projectName, findings } = row;
+
+  return {
+    id: report.id,
+    project_id: report.projectId,
+    project_name: projectName,
+    walkthrough_date: report.walkthroughDate,
+    summary: report.summary,
+    overall_status: report.overallStatus,
+    findings: findings.map((f) => ({
+      // The row id, and NOT findingOrder, which is what this field used to
+      // carry. It is what patchFinding addresses, so it has to survive a
+      // neighbour being inserted or removed; a position does not. See the
+      // 0.5.0 note in openapi.yaml.
+      id: f.id,
+      display_order: f.findingOrder,
+      timestamp: f.timestamp,
+      title: f.title,
+      location: f.location,
+      description: f.description,
+      status: f.status,
+      trade: f.trade,
+      screenshot_url: f.screenshotPath
+        ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
+        : null,
+    })),
+    action_items_for_gc: report.actionItemsForGc as string[],
+    created_at: report.createdAt.toISOString(),
+    // Unconditional since 0.5.0, and that is a fix rather than a tidy-up.
+    //
+    // It used to be null whenever pdfPath was null, which made the download
+    // route's new ability to build a PDF on demand completely unreachable: the
+    // UI only renders a Download control when pdf_url is set, so a report whose
+    // PDF write failed at generation time showed no control and could never
+    // recover. A PDF is now derived from the rows rather than a stored artifact
+    // that may be missing, so the URL always exists. Found by cross-model
+    // review, against a commit message that claimed the recovery worked.
+    pdf_url: `/api/reports/${report.id}/pdf`,
+    created_by: report.createdBy,
+    created_by_name: ownerName,
+    revision: report.revision,
+    updated_at: report.updatedAt.toISOString(),
+    updated_by: report.updatedBy,
+    updated_by_name: editorName,
+  };
+}
+
+/**
+ * Body fields that are protocol rather than content.
+ *
+ * Shared by both PATCH routes so they cannot drift, and asserted against the
+ * live generated schemas in validate-body.test.ts so a third one cannot be
+ * added to openapi.yaml and forgotten here, which would let a body carrying
+ * only control fields count as an edit.
+ */
+const CONTROL_KEYS = ["expected_revision"] as const;
+
+/**
+ * users under a second name, so one query can join it twice.
+ *
+ * A report has two people on it now and they are usually different: created_by
+ * filmed the walkthrough, updated_by last changed what it says. Without an
+ * alias the second join is ambiguous and drizzle reuses the first one's rows.
+ */
+const editorsTable = alias(usersTable, "editors");
+
+/**
+ * Thrown inside a transaction to roll it back and carry the reason out.
+ *
+ * The finding PATCH bumps the parent's revision BEFORE writing the finding, so
+ * that the concurrency guard runs first. If the finding then turns out not to
+ * exist, that bump has to be undone, and returning a value would commit it: the
+ * report would gain a revision, every stored PDF of it would be marked stale,
+ * and nothing would actually have changed.
+ */
+class RollbackWith extends Error {
+  constructor(readonly outcome: "conflict" | "not-found") {
+    super(outcome);
+  }
+}
+
+/**
+ * Stream a file to the client with an error listener attached.
+ *
+ * `fs.createReadStream(p).pipe(res)` attaches none, and pipe() does not add
+ * one, so a file that disappears between the existence check and the open (or
+ * any disk error mid-stream) emits an unhandled 'error' event. That escapes the
+ * route's try/catch, because by then the handler has already returned.
+ *
+ * Nothing can be sent as JSON once bytes are on the wire, so the only correct
+ * response at that point is to destroy the connection and let the client see a
+ * truncated transfer rather than a silently short file. Before headers go out
+ * there is still time for the documented error shape.
+ */
+function streamFile(
+  req: Request,
+  res: Response,
+  filePath: string,
+  message: string,
+): void {
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", (err) => {
+    req.log.error({ err, filePath }, message);
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.status(500).json({ error: message });
+  });
+  stream.pipe(res);
+}
+
+/**
+ * Parse a path parameter that the spec declares as an integer.
+ *
+ * parseInt is deliberately not enough on its own: parseInt("5abc") is 5, so
+ * /reports/5abc would read report 5 and answer 200 for a URL that does not
+ * exist. That was survivable while every such route was a read; it is not once
+ * the same parsing decides which row an edit writes to.
+ */
+function parsePathId(raw: unknown): number | null {
+  const value = String(raw);
+  if (!/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  // Postgres int4. Beyond this the query is a guaranteed database error, which
+  // would surface as a 500 for what is really a malformed request.
+  if (parsed < 1 || parsed > 2147483647) return null;
+  return parsed;
+}
+
 // GET /api/reports/:reportId
 router.get("/:reportId", async (req: Request, res: Response) => {
-  const reportId = parseInt(String(req.params.reportId), 10);
-  if (isNaN(reportId)) {
+  const reportId = parsePathId(req.params.reportId);
+  if (reportId === null) {
     res.status(400).json({ error: "Invalid report ID" });
     return;
   }
 
   try {
-    // Mixed join kinds, same as the list route: leftJoin on users so an unowned
-    // report is still readable, innerJoin on projects because project_id is NOT
-    // NULL behind a foreign key so a match is guaranteed.
-    const [row] = await db
-      .select({
-        report: reportsTable,
-        ownerName: usersTable.name,
-        projectName: projectsTable.name,
-      })
-      .from(reportsTable)
-      .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
-      .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
-      .where(eq(reportsTable.id, reportId));
-
-    if (!row) {
+    const report = await buildReportResponse(reportId);
+    if (!report) {
       res.status(404).json({ error: "Report not found" });
       return;
     }
-    const { report, ownerName, projectName } = row;
-
-    const findings = await db
-      .select()
-      .from(findingsTable)
-      .where(eq(findingsTable.reportId, reportId))
-      .orderBy(findingsTable.findingOrder);
-
-    res.json({
-      id: report.id,
-      project_id: report.projectId,
-      project_name: projectName,
-      walkthrough_date: report.walkthroughDate,
-      summary: report.summary,
-      overall_status: report.overallStatus,
-      findings: findings.map((f) => ({
-        id: f.findingOrder,
-        timestamp: f.timestamp,
-        title: f.title,
-        location: f.location,
-        description: f.description,
-        status: f.status,
-        trade: f.trade,
-        screenshot_url: f.screenshotPath
-          ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
-          : null,
-      })),
-      action_items_for_gc: report.actionItemsForGc as string[],
-      created_at: report.createdAt.toISOString(),
-      pdf_url: report.pdfPath ? `/api/reports/${report.id}/pdf` : null,
-      created_by: report.createdBy,
-      created_by_name: ownerName,
-    });
+    res.json(report);
   } catch (err) {
     req.log.error({ err }, "Failed to get report");
     res.status(500).json({ error: "Failed to get report" });
   }
 });
 
+// PATCH /api/reports/:reportId
+//
+// Every field here was drafted by an LLM from a phone video, so every one of
+// them can be wrong, and until this route existed nobody could fix a single
+// word before a general contractor read it.
+router.patch(
+  "/:reportId",
+  validateBody(PatchReportBody, { controlKeys: CONTROL_KEYS }),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    try {
+      const patch = readValidatedBody(req, PatchReportBody);
+
+      // Built key by key rather than spread, because absent and null mean
+      // different things here and a spread flattens them together.
+      // walkthrough_date is nullable, so `null` is a real instruction to clear
+      // it, while `undefined` means the caller did not mention the field. A
+      // `{ ...patch }` would hand drizzle an object whose absent keys are
+      // explicit undefined, and drizzle's .set() ignores undefined, so it would
+      // work today by accident and break the moment a nullable field is added
+      // that someone expects to be clearable.
+      const updates: {
+        summary?: string;
+        overallStatus?: string;
+        actionItemsForGc?: string[];
+        walkthroughDate?: string | null;
+      } = {};
+      if (patch.summary !== undefined) updates.summary = patch.summary;
+      if (patch.overall_status !== undefined)
+        updates.overallStatus = patch.overall_status;
+      if (patch.action_items_for_gc !== undefined)
+        updates.actionItemsForGc = patch.action_items_for_gc;
+      if (patch.walkthrough_date !== undefined)
+        updates.walkthroughDate = patch.walkthrough_date;
+
+      const [updated] = await db
+        .update(reportsTable)
+        .set({
+          ...updates,
+          // Incremented in SQL, never read-modify-write. Two edits arriving
+          // together would otherwise both read revision 3 and both write 4,
+          // and the PDF would be rebuilt once for two changes.
+          revision: sql`${reportsTable.revision} + 1`,
+          // The database's clock, not this process's. The column's default and
+          // the migration's backfill both come from Postgres, and this value is
+          // printed on the PDF next to the revision, so a skewed API clock (or
+          // a second instance with a different one) could make revision 3 carry
+          // an earlier timestamp than revision 2 and read as the older
+          // document.
+          updatedAt: sql`now()`,
+          // Who changed what this report SAYS, which is a different question
+          // from who filmed it. requireAuth guards this router so in production
+          // this is always a real id; the fallback mirrors the generate route
+          // rather than throwing on a request that otherwise succeeded.
+          updatedBy: req.user?.id ?? null,
+        })
+        // The concurrency guard, in the WHERE and not as a read-then-compare.
+        // Reading the revision first and checking it in JavaScript leaves a
+        // window in which somebody else's edit lands, which is the exact race
+        // this closes. Matching zero rows IS the conflict.
+        .where(
+          and(
+            eq(reportsTable.id, reportId),
+            eq(reportsTable.revision, patch.expected_revision),
+          ),
+        )
+        .returning({ id: reportsTable.id });
+
+      if (!updated) {
+        // Zero rows means one of two things and they need different answers, so
+        // ask which. Answering 404 for a stale revision would send a PM looking
+        // for a report that is sitting right in front of them.
+        const [exists] = await db
+          .select({ id: reportsTable.id })
+          .from(reportsTable)
+          .where(eq(reportsTable.id, reportId));
+        if (!exists) {
+          res.status(404).json({ error: "Report not found" });
+          return;
+        }
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
+        return;
+      }
+
+      // Nothing rebuilds the PDF here on purpose. It is rebuilt on the next
+      // download, so this response is fast on a jobsite connection and a
+      // failing disk can never stop a PM saving a correction.
+      const report = await buildReportResponse(reportId);
+      if (!report) {
+        res.status(404).json({ error: "Report not found" });
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to update report");
+      res.status(500).json({ error: "Failed to update report" });
+    }
+  },
+);
+
+// PATCH /api/reports/:reportId/findings/:findingId
+router.patch(
+  "/:reportId/findings/:findingId",
+  validateBody(PatchFindingBody, { controlKeys: CONTROL_KEYS }),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const patch = readValidatedBody(req, PatchFindingBody);
+
+      const updates: {
+        title?: string;
+        location?: string;
+        description?: string;
+        status?: string;
+        trade?: string | null;
+      } = {};
+      if (patch.title !== undefined) updates.title = patch.title;
+      if (patch.location !== undefined) updates.location = patch.location;
+      if (patch.description !== undefined)
+        updates.description = patch.description;
+      if (patch.status !== undefined) updates.status = patch.status;
+      if (patch.trade !== undefined) updates.trade = patch.trade;
+
+      // One transaction, and it has to be. If the finding write committed and
+      // the revision bump did not, the report would say one thing and its PDF
+      // would keep saying another with nothing left to notice: the stored file
+      // would still match the recorded pdf_revision, so the download route
+      // would consider it fresh for ever. That is precisely the bug this card
+      // exists to close, reintroduced through the back door.
+      const outcome = await db
+        .transaction(async (tx) => {
+          // The parent's guarded bump goes FIRST, so a stale edit is refused
+          // before anything is written. Doing it after the finding write would
+          // mean undoing a write that had already succeeded on a request that
+          // was never allowed to make it.
+          //
+          // The guard lives in the WHERE rather than in a read-then-compare:
+          // reading the revision first leaves a window in which somebody else's
+          // edit lands, which is the race this exists to close. Matching zero
+          // rows IS the conflict.
+          const [bumped] = await tx
+            .update(reportsTable)
+            .set({
+              revision: sql`${reportsTable.revision} + 1`,
+              // The database's clock, not this process's. The column default
+              // and the migration backfill both come from Postgres, and this
+              // value is printed on the PDF beside the revision, so a skewed
+              // API clock could make revision 3 look older than revision 2.
+              updatedAt: sql`now()`,
+              updatedBy: req.user?.id ?? null,
+            })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, patch.expected_revision),
+              ),
+            )
+            .returning({ id: reportsTable.id });
+
+          if (!bumped) throw new RollbackWith("conflict");
+
+          const [updatedFinding] = await tx
+            .update(findingsTable)
+            .set(updates)
+            // Both ids, matched together. Without the report_id term any
+            // report's URL could edit any finding, so /reports/3/findings/91
+            // would happily rewrite a finding belonging to report 5. Every
+            // logged-in PM can already read every report here, so this is not a
+            // privilege escalation; it is an edit landing on a document nobody
+            // meant to touch, which is worse for being invisible.
+            .where(
+              and(
+                eq(findingsTable.id, findingId),
+                eq(findingsTable.reportId, reportId),
+              ),
+            )
+            .returning({ id: findingsTable.id });
+
+          // Rolls the parent bump back with it. Committing that bump for a
+          // finding that does not exist would mark every stored PDF of an
+          // untouched report stale, on exactly the requests that are probing
+          // for findings they cannot reach.
+          if (!updatedFinding) throw new RollbackWith("not-found");
+
+          return "ok" as const;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      if (outcome === "conflict") {
+        // A missing report answers 409 here too, and that is deliberate rather
+        // than sloppy: telling the two apart would need a second query on a
+        // path that has already rolled back, to say something the caller learns
+        // anyway by refetching.
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
+        return;
+      }
+
+      if (outcome === "not-found") {
+        // Same answer for "no such report" and "that finding belongs to another
+        // report", as the spec documents. Distinguishing them would confirm the
+        // existence of a finding under a report id the caller guessed.
+        res.status(404).json({ error: "Finding not found" });
+        return;
+      }
+
+      const report = await buildReportResponse(reportId);
+      if (!report) {
+        res.status(404).json({ error: "Finding not found" });
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to update finding");
+      res.status(500).json({ error: "Failed to update finding" });
+    }
+  },
+);
+
 // GET /api/reports/:reportId/pdf
+//
+// This is where a PDF is brought up to date, not the PATCH routes. See
+// ensure-fresh-pdf.ts for why the work sits on the download rather than on the
+// edit.
 router.get("/:reportId/pdf", async (req: Request, res: Response) => {
-  const reportId = parseInt(String(req.params.reportId), 10);
-  if (isNaN(reportId)) {
+  const reportId = parsePathId(req.params.reportId);
+  if (reportId === null) {
     res.status(400).json({ error: "Invalid report ID" });
     return;
   }
 
   try {
-    // Joined for the download filename only. The stored file on disk keeps the
-    // name it was written with; this is the name the browser saves it as, so it
-    // follows the project's CURRENT name rather than whatever it was called the
-    // day the report was generated.
+    // Read for the download filename. The stored file on disk keeps the name it
+    // was written with; this is the name the browser saves it as, so it follows
+    // the project's CURRENT name rather than whatever it was called the day the
+    // report was generated.
     const [row] = await db
-      .select({ report: reportsTable, projectName: projectsTable.name })
+      .select({ id: reportsTable.id, projectName: projectsTable.name })
       .from(reportsTable)
       .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
       .where(eq(reportsTable.id, reportId));
@@ -532,29 +929,25 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       res.status(404).json({ error: "PDF not found" });
       return;
     }
-    const { report, projectName } = row;
-    // Narrowed here rather than on row.report above: TypeScript does not carry a
-    // narrowing through the destructure, and pdfPath is nullable until the PDF
-    // write completes.
-    const { pdfPath } = report;
+
+    // Rebuilds when the stored file is stale, missing, or was never written,
+    // and returns null only when there is genuinely nothing to serve. A report
+    // whose PDF write failed at generation time is downloadable from here now,
+    // where it used to 404 for ever.
+    const pdfPath = await ensureFreshPdf(reportId);
     if (!pdfPath) {
       res.status(404).json({ error: "PDF not found" });
       return;
     }
 
-    if (!fs.existsSync(pdfPath)) {
-      res.status(404).json({ error: "PDF file not found on disk" });
-      return;
-    }
-
-    const downloadName = pdfDownloadFilename(report.id, projectName);
+    const downloadName = pdfDownloadFilename(row.id, row.projectName);
 
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
       `attachment; filename="${downloadName}"`,
     );
-    fs.createReadStream(pdfPath).pipe(res);
+    streamFile(req, res, pdfPath, "Failed to serve PDF");
   } catch (err) {
     req.log.error({ err }, "Failed to serve PDF");
     res.status(500).json({ error: "Failed to serve PDF" });
@@ -565,10 +958,15 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
 router.get(
   "/:reportId/screenshots/:filename",
   async (req: Request, res: Response) => {
-    const reportId = parseInt(String(req.params.reportId), 10);
+    // parsePathId, like every other route here. This one was left on parseInt,
+    // which accepts "5abc" as 5, so it kept the parsing the rest of this file
+    // now declares unsafe. Harmless in itself (it stays a read, the filename is
+    // regex-pinned, and ownership is matched against the report's own findings)
+    // but one parser is the point.
+    const reportId = parsePathId(req.params.reportId);
     const filename = path.basename(String(req.params.filename));
 
-    if (isNaN(reportId) || !filename.match(/^frame_\d+\.jpg$/)) {
+    if (reportId === null || !filename.match(/^frame_\d+\.jpg$/)) {
       res.status(400).json({ error: "Invalid request" });
       return;
     }
@@ -591,7 +989,7 @@ router.get(
     }
 
     res.setHeader("Content-Type", "image/jpeg");
-    fs.createReadStream(ownedPath).pipe(res);
+    streamFile(req, res, ownedPath, "Failed to serve screenshot");
   },
 );
 

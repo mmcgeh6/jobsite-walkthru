@@ -12,9 +12,8 @@ import {
 } from "@workspace/db";
 import { analyzeVideo } from "./gemini";
 import { getVideoDuration, extractFrame } from "./frame-extractor";
-import { generatePdf } from "./pdf-generator";
-import { pdfStorageFilename } from "./report-filenames";
-import { SCREENSHOTS_DIR, PDFS_DIR } from "./storage-paths";
+import { ensureFreshPdf } from "./ensure-fresh-pdf";
+import { SCREENSHOTS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 
 export interface PipelineInput {
@@ -233,26 +232,26 @@ export async function runReportPipeline(
     );
     reportPersisted = true;
 
-    const pdfFilename = pdfStorageFilename(insertedReport.id, projectName);
-    const pdfPath = path.join(PDFS_DIR, pdfFilename);
-
-    await generatePdf(
-      geminiResult,
-      findingsWithScreenshots,
-      projectName,
-      pdfPath,
-    );
-
-    // Deliberately outside the transaction above: generatePdf writes to the
-    // filesystem and takes seconds, and holding a database transaction open
-    // across it would pin a pool connection for the duration. The report and its
-    // findings are already durable here; a failure updating pdfPath leaves it
-    // null, which the list and detail endpoints already handle by omitting the
-    // download link.
-    await db
-      .update(reportsTable)
-      .set({ pdfPath })
-      .where(eq(reportsTable.id, insertedReport.id));
+    // The same call the download route makes, rather than a render of its own.
+    //
+    // This used to load the document and call generatePdf inline, writing
+    // straight to the final path. That made the pipeline a SECOND unsynchronised
+    // writer of the same file and the same two columns: pdfStorageFilename is
+    // deterministic, so a download landing while this render was in progress
+    // computed the identical path, took part in none of the single-flight, and
+    // streamed whatever bytes had been written so far. Reachable, because the
+    // job exposes its report_id while it is still running. Found by the
+    // concurrency review.
+    //
+    // Going through ensureFreshPdf leaves exactly one renderer in the codebase:
+    // one mapping from rows to a document, one temp-file-then-rename, one
+    // concurrency limit, one containment check.
+    //
+    // It deliberately does not throw on a render failure. A report whose PDF
+    // could not be written is now a report you can still open and still
+    // download later, instead of a failed job with a committed report behind
+    // it, because the download route rebuilds on demand.
+    await ensureFreshPdf(insertedReport.id);
 
     return { reportId: insertedReport.id, projectName };
   } catch (err) {

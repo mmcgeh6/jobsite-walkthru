@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 import type { ReportSummaryOverallStatus } from './reportSummaryOverallStatus';
 
@@ -15,8 +15,8 @@ export interface ReportSummary {
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present and non-null; see Report.pdf_url */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report; null when unowned
      * @nullable

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 export interface HealthStatus {
   status: string;
@@ -104,6 +104,86 @@ export interface ReportGenerateInput {
   new_project_name?: string;
 }
 
+export type ReportUpdateInputOverallStatus = typeof ReportUpdateInputOverallStatus[keyof typeof ReportUpdateInputOverallStatus];
+
+
+export const ReportUpdateInputOverallStatus = {
+  NOT_READY: 'NOT READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
+} as const;
+
+/**
+ * Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.
+ */
+export interface ReportUpdateInput {
+  /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the report has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  summary?: string;
+  overall_status?: ReportUpdateInputOverallStatus;
+  /**
+     * Replaces the whole list. There is no per-item endpoint: the list is short, reordering is a normal edit, and a partial-update protocol over an unkeyed array of strings has no way to say which item the caller meant.
+     * @maxItems 50
+     */
+  action_items_for_gc?: string[];
+  /**
+     * Free text as the model transcribed it, not a date type. Null clears it, which is the honest value when the PM never said a date.
+     * @maxLength 100
+     * @nullable
+     */
+  walkthrough_date?: string | null;
+}
+
+export type FindingUpdateInputStatus = typeof FindingUpdateInputStatus[keyof typeof FindingUpdateInputStatus];
+
+
+export const FindingUpdateInputStatus = {
+  NOT_READY: 'NOT READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
+} as const;
+
+/**
+ * Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.
+ */
+export interface FindingUpdateInput {
+  /**
+     * The revision the caller was looking at when they made this edit. REQUIRED. The write is refused with 409 if the PARENT REPORT has moved on since, so a save cannot silently overwrite somebody else's.
+  It does not count as an edit: a body carrying only this is still a 400, because it asks for nothing to change. validate-body.ts enforces that (see `controlKeys`), since the generated zod cannot.
+     * @minimum 1
+     */
+  expected_revision: number;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  title?: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  location?: string;
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  description?: string;
+  status?: FindingUpdateInputStatus;
+  /**
+     * @maxLength 100
+     * @nullable
+     */
+  trade?: string | null;
+}
+
 export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];
 
 
@@ -114,7 +194,10 @@ export const FindingStatus = {
 } as const;
 
 export interface Finding {
+  /** The finding's own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for. */
   id: number;
+  /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it. */
+  display_order: number;
   /** MM:SS format */
   timestamp: string;
   title: string;
@@ -151,8 +234,8 @@ export interface Report {
   findings: Finding[];
   action_items_for_gc: string[];
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route's ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright. */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.
      * @nullable
@@ -163,6 +246,21 @@ export interface Report {
      * @nullable
      */
   created_by_name: string | null;
+  /** Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.
+  Also the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between. */
+  revision: number;
+  /**
+     * Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.
+     * @nullable
+     */
+  updated_by: number | null;
+  /**
+     * Display name of the last editor, or null when updated_by is null
+     * @nullable
+     */
+  updated_by_name: string | null;
+  /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
+  updated_at: string;
 }
 
 export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof typeof ReportSummaryOverallStatus];
@@ -182,8 +280,8 @@ export interface ReportSummary {
   overall_status: ReportSummaryOverallStatus;
   findings_count: number;
   created_at: string;
-  /** @nullable */
-  pdf_url?: string | null;
+  /** Always present and non-null; see Report.pdf_url */
+  pdf_url?: string;
   /**
      * Id of the PM who generated this report; null when unowned
      * @nullable

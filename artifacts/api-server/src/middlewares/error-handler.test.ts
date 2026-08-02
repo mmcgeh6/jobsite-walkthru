@@ -24,6 +24,72 @@ function appThatThrows(thrown: unknown) {
   return app;
 }
 
+/**
+ * A real express.json() in front of the handler, so body-parser produces its own
+ * errors rather than a hand-made stand-in. That matters: the branch under test
+ * matches on body-parser's `type` tag, which only a real one carries.
+ */
+function appWithJsonBody() {
+  const app = express();
+  app.use((req, _res, next) => {
+    (req as unknown as { log: { error: () => void } }).log = {
+      error: () => {},
+    };
+    next();
+  });
+  app.use(express.json({ limit: "1kb" }));
+  app.post("/echo", (_req, res) => {
+    res.json({ ok: true });
+  });
+  app.use(errorHandler);
+  return app;
+}
+
+describe("errorHandler, malformed request bodies", () => {
+  // Added with the PATCH routes, which document a 400 for a body the server
+  // cannot read. Without this branch every one of them landed on the generic
+  // 500 below, telling a client the server broke when in fact their request
+  // did.
+
+  it("answers 400 for JSON that does not parse", async () => {
+    const res = await request(appWithJsonBody())
+      .post("/echo")
+      .set("Content-Type", "application/json")
+      .send('{"summary":');
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Malformed request body" });
+  });
+
+  it("answers 400 rather than 413 for a body over the limit", async () => {
+    // A deliberate choice, pinned so it is not "corrected" by accident: every
+    // body-parser failure means the same thing to a caller, 400 is documented
+    // on every route in this API that takes a body, and the real 10MB limit is
+    // unreachable from a UI whose longest field is capped at 5000 characters.
+    const res = await request(appWithJsonBody())
+      .post("/echo")
+      .set("Content-Type", "application/json")
+      .send(JSON.stringify({ summary: "x".repeat(4000) }));
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Malformed request body" });
+  });
+
+  it("still 500s an unrelated error that merely carries a 4xx status", async () => {
+    // The reason the matcher reads `type` and not `err.status`. Plenty of
+    // libraries attach a status to an error, and a "has a 4xx status" check
+    // would quietly start swallowing those into a 400 as dependencies change.
+    const res = await request(
+      appThatThrows(
+        Object.assign(new Error("upstream said no"), { status: 400 }),
+      ),
+    ).get("/boom");
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: "Internal server error" });
+  });
+});
+
 describe("errorHandler", () => {
   it("maps a multer LIMIT_FILE_SIZE error to 400 with the friendly limit message", async () => {
     const res = await request(

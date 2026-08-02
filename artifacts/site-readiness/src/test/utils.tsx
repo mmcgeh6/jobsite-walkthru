@@ -80,6 +80,15 @@ export function renderWithClient(
 export interface RecordedCall {
   url: string;
   method: string;
+  /**
+   * The request body as the client serialised it, for the write paths.
+   *
+   * Recorded because for a PATCH the URL and method prove almost nothing: every
+   * "edit the summary" test would pass identically against a component that
+   * sent the wrong field, sent an untrimmed value, or sent the whole object
+   * instead of just what changed. Undefined for GETs.
+   */
+  body?: string;
 }
 
 export interface FetchStub {
@@ -116,7 +125,11 @@ export function stubFetch(handler: FetchHandler): FetchStub {
           ? input.toString()
           : (input as Request).url;
 
-    calls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
+    calls.push({
+      url,
+      method: (init?.method ?? "GET").toUpperCase(),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    });
     return Promise.resolve(handler(url, init));
   });
 
