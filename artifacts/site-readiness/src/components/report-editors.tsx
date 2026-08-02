@@ -199,6 +199,7 @@ function EditorActions({
   onSave,
   onCancel,
   onReload,
+  theirVersion,
   label,
 }: {
   save: SaveState<unknown>;
@@ -209,18 +210,40 @@ function EditorActions({
   isDirty: boolean;
   onSave: () => void;
   onCancel: () => void;
-  onReload: () => void;
+  onReload: () => Promise<unknown>;
+  /**
+   * The stored value as it is RIGHT NOW, rendered by the editor that owns it.
+   * Shown inside the conflict banner once the PM asks for it. Read from the
+   * live report, so it is the other person's text by the time it appears.
+   */
+  theirVersion: ReactNode;
   label: string;
 }) {
   const reasonId = useId();
   const blocked = save.kind === "blocked";
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [loadingTheirs, setLoadingTheirs] = useState(false);
+  const [showTheirs, setShowTheirs] = useState(false);
+  const theirVersionId = useId();
+  const theirVersionRef = useRef<HTMLDivElement | null>(null);
+
+  // Catch focus where the button used to be.
+  useEffect(() => {
+    if (showTheirs) theirVersionRef.current?.focus();
+  }, [showTheirs]);
 
   // A clean draft has nothing to confirm, and a draft that stops being dirty
   // (the PM undid their own change) should not leave a primed Discard behind.
   useEffect(() => {
     if (!isDirty) setConfirmingDiscard(false);
   }, [isDirty]);
+
+  // A retry that succeeds, or any later save, clears the conflict. Leaving
+  // somebody else's text pinned under the field after that would read as part
+  // of the current report.
+  useEffect(() => {
+    if (!isError) setShowTheirs(false);
+  }, [isError]);
 
   const cancel = () => {
     // Two taps to throw away typed text, and only when there is text to throw
@@ -249,14 +272,65 @@ function EditorActions({
             Somebody else edited this report while you had it open, so nothing
             was saved. Your changes are still here.
           </p>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={onReload}
-            className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
-          >
-            Load their version
-          </Button>
+          {/* Before this showed their text, the button refetched the report and
+              the only thing that visibly changed was the revision line at the
+              top of the page. With the editor open on a 390px screen that line
+              is off-screen, so the PM tapped "Load their version" and saw
+              nothing happen at all. Found by driving the real app in a real
+              browser: the jsdom test asserted the refetch was requested, which
+              was true and beside the point. */}
+          {showTheirs ? (
+            // tabIndex/-1 plus the focus call below: revealing this panel
+            // destroys the button the tap landed on, and focus would otherwise
+            // fall back to <body> and strand a keyboard or screen reader user
+            // at the top of the document. Same failure useSectionFocus exists
+            // to prevent when an editor opens.
+            <div
+              ref={theirVersionRef}
+              tabIndex={-1}
+              role="group"
+              aria-labelledby={theirVersionId}
+              className="space-y-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <p
+                id={theirVersionId}
+                className="font-mono text-xs uppercase tracking-wider"
+              >
+                Their version
+              </p>
+              <div className="border-2 border-amber-600/40 bg-background p-2">
+                {theirVersion}
+              </div>
+              <p className="text-xs">
+                Yours is still in the field below. Keep it and save again, or
+                cancel to take theirs.
+              </p>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={loadingTheirs}
+              onClick={async () => {
+                setLoadingTheirs(true);
+                try {
+                  await onReload();
+                  setShowTheirs(true);
+                } finally {
+                  setLoadingTheirs(false);
+                }
+              }}
+              className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+            >
+              {loadingTheirs && (
+                <Loader2
+                  className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+              )}
+              {loadingTheirs ? "Loading…" : "Load their version"}
+            </Button>
+          )}
         </div>
       )}
       {isError && !isConflict(error) && (
@@ -433,12 +507,19 @@ function useReportEdit(reportId: number, onSaved: () => void) {
  * deciding what to keep. It deliberately does NOT touch the draft: replacing
  * their text with somebody else's is the outcome the conflict check exists to
  * prevent, and doing it automatically would just move the loss one step later.
+ *
+ * refetch rather than invalidate, and the promise is returned, because the
+ * caller has to know when the new value has actually arrived before it can show
+ * it. invalidate resolves before the request does, so rendering off the back of
+ * it displays the value the PM already had for one frame.
  */
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
-) {
-  queryClient.invalidateQueries({ queryKey: getGetReportQueryKey(reportId) });
+): Promise<unknown> {
+  return queryClient.refetchQueries({
+    queryKey: getGetReportQueryKey(reportId),
+  });
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
@@ -504,6 +585,11 @@ export function SummaryEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={reload}
+        theirVersion={
+          <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+            {report.summary}
+          </p>
+        }
         error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -651,6 +737,19 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={reload}
+        theirVersion={
+          report.action_items_for_gc.length === 0 ? (
+            <p className="text-sm italic">No action items.</p>
+          ) : (
+            <ul className="text-sm list-disc pl-5 space-y-1">
+              {report.action_items_for_gc.map((item, idx) => (
+                <li key={idx} className="break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          )
+        }
         error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -765,6 +864,20 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
           setEditing(false);
         }}
         onReload={reload}
+        theirVersion={
+          <dl className="text-sm space-y-1">
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Status: </dt>
+              <dd className="inline">{report.overall_status}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Date: </dt>
+              <dd className="inline">
+                {report.walkthrough_date ?? "not recorded"}
+              </dd>
+            </div>
+          </dl>
+        }
         error={error}
         onSave={() => {
           if (save.kind !== "ready") return;
@@ -948,6 +1061,24 @@ export function FindingEditor({
           setEditing(false);
         }}
         onReload={reload}
+        theirVersion={
+          <dl className="text-sm space-y-1">
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Title: </dt>
+              <dd className="inline break-words">{finding.title}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Status: </dt>
+              <dd className="inline">{finding.status}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">
+                Deficiency:{" "}
+              </dt>
+              <dd className="inline break-words">{finding.description}</dd>
+            </div>
+          </dl>
+        }
         error={error}
         onSave={() => {
           if (save.kind !== "ready") return;

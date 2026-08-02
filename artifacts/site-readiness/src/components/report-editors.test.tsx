@@ -500,6 +500,141 @@ describe("when somebody else edited first", () => {
     expect(screen.getByRole("textbox")).toHaveValue("My version.");
   });
 
+  it("SHOWS their text when asked, rather than only fetching it", async () => {
+    // The assertion above stops at "the button is on screen", and that is
+    // exactly how the defect survived: the handler refetched the report and the
+    // only thing that changed on screen was the revision line at the top of the
+    // page, which on a 390px phone is scrolled far off the top while the editor
+    // is open. Live QA in a real browser found a PM tapping a button that
+    // appeared to do nothing at all. What has to be true is that their words
+    // reach the PM's eyes, so that is what this asserts.
+    const user = userEvent.setup();
+    const theirs: Report = {
+      ...baseReport,
+      summary: "Marcus corrected this from the office.",
+      revision: 3,
+      updated_by_name: "Marcus Vega",
+    };
+    // A live query rather than the shared Harness: `enabled: false` there means
+    // the query never fetches, and a refetch against a disabled query is a no-op,
+    // so the test would prove nothing about the reload.
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+
+    stubFetch((_url, init) =>
+      (init?.method ?? "GET").toUpperCase() === "PATCH"
+        ? jsonResponse({ error: "conflict" }, { status: 409 })
+        : jsonResponse(theirs),
+    );
+
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    // Their version must not be on screen BEFORE the PM asks for it: seeing it
+    // is a decision, not an ambush. Asserted on the panel rather than on their
+    // words, because their words have not been fetched yet either way, so a
+    // queryByText here would pass whether or not the reveal is gated. Exact
+    // match, so the "Load their version" BUTTON does not satisfy it.
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+
+    expect(
+      await screen.findByText(/marcus corrected this from the office/i),
+    ).toBeInTheDocument();
+    // And the whole reason the reload exists: the PM's own draft is still theirs
+    // to keep. Showing their text must not be a euphemism for replacing it.
+    expect(screen.getByRole("textbox")).toHaveValue("My version.");
+  });
+
+  it("waits for their version to arrive before claiming to show it", async () => {
+    // Without this, revealing the panel the instant the button is tapped passes
+    // every assertion above: the refetch lands a moment later and the text is
+    // there by the time findByText looks. What the PM would actually see on a
+    // jobsite connection is their OWN stored text sitting under a heading that
+    // says "Their version", for as long as the request takes.
+    const user = userEvent.setup();
+    const theirs: Report = {
+      ...baseReport,
+      summary: "Marcus corrected this from the office.",
+      revision: 3,
+    };
+
+    let releaseReload: (() => void) | null = null;
+    let getCount = 0;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      getCount += 1;
+      // The first GET is the query mounting; only the RELOAD is held open.
+      if (getCount === 1) return jsonResponse(baseReport);
+      return new Promise<Response>((resolve) => {
+        releaseReload = () => resolve(jsonResponse(theirs));
+      });
+    });
+
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+
+    // Mid-flight: the request is out and the PM is told so, and NOTHING is
+    // presented as the other person's version yet.
+    await screen.findByRole("button", { name: /loading/i });
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+
+    await waitFor(() => expect(releaseReload).not.toBeNull());
+    releaseReload!();
+
+    expect(
+      await screen.findByText(/marcus corrected this from the office/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Their version")).toBeInTheDocument();
+
+    // Revealing the panel destroys the button the tap landed on. Without
+    // somewhere for focus to go it falls back to <body>, which drops a keyboard
+    // or screen reader user at the top of the document with the conflict they
+    // were reading now somewhere below them.
+    expect(document.activeElement).toBe(
+      screen.getByRole("group", { name: "Their version" }),
+    );
+  });
+
   it("sends the revision the draft was opened against", async () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));

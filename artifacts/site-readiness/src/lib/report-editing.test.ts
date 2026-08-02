@@ -277,7 +277,6 @@ describe("actionItemsSaveState", () => {
       kind: "ready",
       patch: {
         expected_revision: 2,
-        expected_revision: 2,
         action_items_for_gc: [
           ...report.action_items_for_gc,
           "Re-stake the north line",
