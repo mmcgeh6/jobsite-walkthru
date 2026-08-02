@@ -64,3 +64,12 @@ seed-credentials.txt
 # never actually ignored, so a `git add -A` swept the whole directory into a
 # commit. Ignoring it is what makes that decision hold.
 plans/
+
+# Optional local test fixture for the HEIC decode path
+# (artifacts/api-server/src/lib/photo-normalizer.test.ts). Untracked on purpose:
+# nothing in this repo can ENCODE a HEIC (sharp's prebuilt libvips cannot, and
+# ffmpeg is not a dev dependency), and every readily available sample on GitHub
+# carries no licence, which is not something to commit into a client repository
+# over a test fixture. Drop any .heic there to run that test; it skips loudly
+# without one.
+artifacts/api-server/src/lib/__fixtures__/*.heic

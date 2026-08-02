@@ -42,10 +42,22 @@ export function revisionLine(
  * displayOrder is the same 1-based position the web UI shows, so the page and
  * the document now number the same finding the same way.
  */
+/**
+ * The one line a general contractor reads first on every finding.
+ *
+ * The timestamp is omitted WITH its separator when there is none, rather than
+ * left as a gap. A finding a PM added by hand (card 86bb0vk99) has no moment in
+ * the video to point at, and every cheaper option prints something wrong on a
+ * client deliverable: interpolating null gives `#3  null  |  TITLE`, a sentinel
+ * like "N/A" invites the GC to ask what it means, and dropping only the value
+ * leaves `#3    |  TITLE` with a stray pipe that reads as a rendering fault.
+ */
 export function findingHeading(
   finding: Pick<ReportDocumentFinding, "displayOrder" | "timestamp" | "title">,
 ): string {
-  return `#${finding.displayOrder}  ${finding.timestamp}  |  ${finding.title.toUpperCase()}`;
+  const title = finding.title.toUpperCase();
+  if (!finding.timestamp) return `#${finding.displayOrder}  ${title}`;
+  return `#${finding.displayOrder}  ${finding.timestamp}  |  ${title}`;
 }
 
 // The GC reads this page, so red has to jump off it.
