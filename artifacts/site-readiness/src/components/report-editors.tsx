@@ -23,7 +23,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Loader2, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  Loader2,
+  Pencil,
+  Plus,
+  Trash2,
+  Image as ImageIcon,
+} from "lucide-react";
 import {
   actionItemsAreDirty,
   actionItemsSaveState,
@@ -1419,14 +1425,44 @@ export function AddFindingSection({ report }: { report: Report }) {
  */
 function PhotoPreview({ file }: { file: File }) {
   const [url, setUrl] = useState<string | null>(null);
+  const [undecodable, setUndecodable] = useState(false);
 
   useEffect(() => {
     const objectUrl = URL.createObjectURL(file);
     setUrl(objectUrl);
+    setUndecodable(false);
     return () => URL.revokeObjectURL(objectUrl);
   }, [file]);
 
   if (!url) return null;
+
+  // The browser could not decode the file, which for this product means one
+  // specific thing: an iPhone HEIC opened anywhere other than Safari. Chrome
+  // and Firefox have no HEIC decoder, so <img> yields a blank 64x64 box.
+  //
+  // Found by live QA, not by any test: naturalWidth is 0 for a HEIC and 300 for
+  // a JPEG, in real Chromium, with everything else identical. Every unit test
+  // passed either way, because jsdom decodes nothing and the component's code
+  // path is the same.
+  //
+  // A blank box is the wrong message. The upload will succeed, the server
+  // converts the file, and the photo appears in the report and in the PDF. What
+  // the PM must not conclude, standing on a jobsite, is that their photo is
+  // broken and they should go back and take it again.
+  if (undecodable) {
+    return (
+      <div
+        className="w-16 h-16 flex-shrink-0 border border-border bg-secondary flex items-center justify-center"
+        title="This browser cannot preview this format. The photo itself is fine."
+      >
+        <ImageIcon
+          className="w-5 h-5 text-muted-foreground"
+          aria-hidden="true"
+        />
+      </div>
+    );
+  }
+
   return (
     <img
       src={url}
@@ -1441,6 +1477,13 @@ function PhotoPreview({ file }: { file: File }) {
       // filename beside it to jump.
       width={64}
       height={64}
+      // Both handlers, because a format the browser cannot decode does not
+      // reliably reach onError: Chromium reports a HEIC as complete with
+      // naturalWidth 0 rather than as a load failure.
+      onError={() => setUndecodable(true)}
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth === 0) setUndecodable(true);
+      }}
       className="w-16 h-16 object-cover border border-border flex-shrink-0"
     />
   );

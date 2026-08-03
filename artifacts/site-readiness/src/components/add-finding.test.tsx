@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Report } from "@workspace/api-client-react";
 import { AddFindingSection, FindingEditor } from "./report-editors";
@@ -379,5 +379,53 @@ describe("FindingEditor, a finding with no timestamp", () => {
     expect(await screen.findByText(/editing finding/i)).toHaveTextContent(
       "Editing finding #2 at 01:23",
     );
+  });
+});
+
+describe("AddFindingSection, a photo the browser cannot decode", () => {
+  it("shows a placeholder instead of a blank box, and still uploads the file", async () => {
+    // Chrome and Firefox have no HEIC decoder, so <img src=blob:...> for an
+    // iPhone photo yields a 64x64 blank box. Live QA measured it: naturalWidth
+    // 0 for a HEIC and 300 for a JPEG, in real Chromium, everything else
+    // identical. Every test passed either way, because jsdom decodes nothing
+    // and the component takes the same code path.
+    //
+    // A blank box tells a PM standing on a jobsite that their photo is broken.
+    // It is not: the server converts it, and it appears in the report and the
+    // PDF. Only the preview cannot be drawn.
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(
+      screen.getByLabelText(/photo/i),
+      new File([new Uint8Array(64)], "IMG_4471.HEIC", { type: "image/heic" }),
+    );
+
+    const img = await screen
+      .findByRole("presentation", { hidden: true })
+      .catch(() => null);
+    const preview = img ?? document.querySelector("img[src^='blob:']");
+    expect(preview, "no preview element rendered at all").toBeTruthy();
+
+    // jsdom never loads an image, so the failure is simulated the way the
+    // browser reports it.
+    fireEvent.error(preview as HTMLImageElement);
+
+    expect(document.querySelector("img[src^='blob:']")).toBeNull();
+    expect(
+      screen.getByTitle(/cannot preview this format/i),
+    ).toBeInTheDocument();
+    // The filename is still there, so the PM can tell they picked the right one.
+    expect(screen.getByText("IMG_4471.HEIC")).toBeInTheDocument();
+
+    // And crucially the file still goes up. The preview failing must not stop
+    // the upload, which is the whole reason the server does the conversion.
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.form?.photo).toMatchObject({
+      filename: "IMG_4471.HEIC",
+    });
   });
 });
