@@ -1,4 +1,13 @@
-import { pgTable, serial, text, integer, timestamp, jsonb, index } from "drizzle-orm/pg-core";
+import {
+  pgTable,
+  serial,
+  text,
+  integer,
+  timestamp,
+  jsonb,
+  index,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { usersTable } from "./users";
@@ -108,21 +117,77 @@ export const findingsTable = pgTable(
       .notNull()
       .references(() => reportsTable.id, { onDelete: "cascade" }),
     findingOrder: integer("finding_order").notNull(),
-    timestamp: text("timestamp").notNull(),
+    // Where in the walkthrough video this finding was narrated, and NULL when
+    // there is no such moment. Nullable since card 86bb0vk99, which lets a PM
+    // add a finding by hand for something they photographed but never filmed.
+    //
+    // NULL rather than "" or "N/A" on purpose. The PDF heading is
+    // `#3  00:01:23  |  TITLE` (pdf-generator.ts findingHeading), so a sentinel
+    // renders as a stray pipe with a gap in front of it, and every future reader
+    // has to know which sentinel this codebase happened to pick. Absent is a
+    // thing the type system can force a caller to handle; "N/A" is not.
+    timestamp: text("timestamp"),
     title: text("title").notNull(),
     location: text("location").notNull(),
     description: text("description").notNull(),
     status: text("status").notNull(),
     trade: text("trade"),
     screenshotPath: text("screenshot_path"),
+    // Whether Gemini wrote this finding or a PM typed it ("ai" | "manual").
+    //
+    // Deliberately NOT rendered anywhere: the acceptance criterion of 86bb0vk99
+    // is that a general contractor cannot tell the two apart, and they cannot.
+    // This is for us. It answers "why does finding #4 have no timestamp" without
+    // guessing, and card 86bb0vkb3 (autocorrect) has a scope option that applies
+    // only to text a person entered.
+    //
+    // Nullable permanently, like reports.created_by: every finding that predates
+    // this column was written by Gemini, but recording that as fact would be
+    // inventing data to fill a column, and the whole value of this column is
+    // that it was written by the code that knew. NULL means "recorded before
+    // anyone was tracking". Anything reading it must handle null.
+    //
+    // Not recoverable later. A finding added before this column exists can never
+    // be classified afterwards, which is why it lands with the feature rather
+    // than when something first needs it.
+    source: text("source"),
   },
-  // Findings are always queried and grouped by report_id (see reports.ts routes),
-  // and the FK cascade deletes on it — index it. (CodeRabbit review, PR #9.)
-  (table) => [index("findings_report_id_idx").on(table.reportId)],
+  (table) => [
+    // Findings are always queried and grouped by report_id (see reports.ts routes),
+    // and the FK cascade deletes on it — index it. (CodeRabbit review, PR #9.)
+    //
+    // Strictly subsumed by the unique index below, whose leading column is the
+    // same. Left in place deliberately rather than dropped in the same migration
+    // that adds a feature: rolling this card back should not also have to
+    // restore an index, and the write cost on a table this size is nothing.
+    index("findings_report_id_idx").on(table.reportId),
+    // Two findings in one report cannot share a position. This is the "#N" the
+    // PDF prints and the order both the PDF and the detail page sort on, so a
+    // duplicate is not a tidiness problem: it makes the document's own numbering
+    // ambiguous and the sort non-deterministic between two identical requests.
+    //
+    // Added with card 86bb0vk99, which introduces the first writer that computes
+    // a position instead of enumerating one. The route computes
+    // max(finding_order) + 1 AFTER its guarded revision bump has succeeded,
+    // which is what actually serialises two concurrent adds; this constraint is
+    // the backstop that turns any future violation of that ordering into a loud
+    // error instead of a silently duplicated number. Cross-model review found
+    // the ordering bug in the design, and this is the half of the fix that
+    // survives someone rewriting the route.
+    uniqueIndex("findings_report_id_finding_order_idx").on(
+      table.reportId,
+      table.findingOrder,
+    ),
+  ],
 );
 
-export const insertReportSchema = createInsertSchema(reportsTable).omit({ id: true, createdAt: true });
-export const insertFindingSchema = createInsertSchema(findingsTable).omit({ id: true });
+export const insertReportSchema = createInsertSchema(reportsTable).omit({
+  id: true,
+  createdAt: true,
+});
+export const insertFindingSchema = createInsertSchema(findingsTable).omit({
+  id: true,
+});
 
 export type InsertReport = z.infer<typeof insertReportSchema>;
 export type Report = typeof reportsTable.$inferSelect;

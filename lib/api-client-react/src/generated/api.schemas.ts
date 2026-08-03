@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.5.0
+ * OpenAPI spec version: 0.6.0
  */
 export interface HealthStatus {
   status: string;
@@ -142,6 +142,52 @@ export interface ReportUpdateInput {
   walkthrough_date?: string | null;
 }
 
+export type FindingCreateInputStatus = typeof FindingCreateInputStatus[keyof typeof FindingCreateInputStatus];
+
+
+export const FindingCreateInputStatus = {
+  NOT_READY: 'NOT READY',
+  PARTIALLY_READY: 'PARTIALLY READY',
+  COMPLETE: 'COMPLETE',
+} as const;
+
+/**
+ * A finding a PM writes by hand. Unlike FindingUpdateInput, every content field is REQUIRED: this creates a row rather than correcting one, and a finding with no location or no description is not something a general contractor can act on.
+timestamp is absent and cannot be supplied. A manual finding has no moment in the video to point at, and letting a PM type one would invite a number that indexes nothing. The server stores null.
+display_order is absent for the same kind of reason: the finding is appended, and the server owns the position because it is the only party that knows what is already there.
+ */
+export interface FindingCreateInput {
+  /** An optional photo, JPEG, PNG or HEIC. Normalised server-side before storage; see the operation description for why that is not negotiable. */
+  photo?: Blob;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  title: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  location: string;
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  description: string;
+  status: FindingCreateInputStatus;
+  /**
+     * @maxLength 100
+     * @nullable
+     */
+  trade?: string | null;
+  /**
+     * The revision the caller was looking at. REQUIRED, and it means the same thing here as on the PATCH operations even though this adds a row rather than changing one: two PMs adding a finding to the same report at the same moment would otherwise both append, and the second would land on a report that no longer looks like the one they were reading. The loser gets a 409 and refetches.
+  It also removes a race the server would otherwise have to handle by itself. The new finding's position is max(finding_order) + 1, and the guarded revision bump serialises concurrent adds before either can compute it.
+     * @minimum 1
+     */
+  expected_revision: number;
+}
+
 export type FindingUpdateInputStatus = typeof FindingUpdateInputStatus[keyof typeof FindingUpdateInputStatus];
 
 
@@ -198,8 +244,11 @@ export interface Finding {
   id: number;
   /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it. */
   display_order: number;
-  /** MM:SS format */
-  timestamp: string;
+  /**
+     * Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and "N/A" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.
+     * @nullable
+     */
+  timestamp: string | null;
   title: string;
   location: string;
   description: string;

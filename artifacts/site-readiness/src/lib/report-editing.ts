@@ -201,12 +201,133 @@ export function actionItemsSaveState(
   };
 }
 
+/**
+ * The largest photo the server will accept, in bytes.
+ *
+ * Mirrors MAX_PHOTO_BYTES in artifacts/api-server/src/lib/photo-normalizer.ts,
+ * and report-editing.test.ts reads that file off disk and asserts the two agree,
+ * the same way it already does for FIELD_LIMITS against openapi.yaml. Without
+ * that check the form would happily accept a photo the server then refuses,
+ * after the PM has waited for the whole upload on jobsite cellular.
+ *
+ * It is not in openapi.yaml because a multipart size limit is enforced by the
+ * upload middleware rather than by the schema, so there is nothing in the
+ * contract for the generated client to carry.
+ */
+export const MAX_PHOTO_BYTES = 25 * 1024 * 1024;
+
 export interface FindingDraft {
   title: string;
   location: string;
   description: string;
   status: FindingStatus;
   trade: string;
+}
+
+/** A finding being written from scratch, plus the photo picked for it. */
+export interface NewFindingDraft extends FindingDraft {
+  /** Null until the PM picks one. A finding with no photo is allowed. */
+  photo: File | null;
+}
+
+export function emptyNewFindingDraft(): NewFindingDraft {
+  return {
+    title: "",
+    location: "",
+    description: "",
+    // Defaulted to the most serious status rather than to COMPLETE. A PM
+    // adding a finding by hand is recording a problem; defaulting to "this is
+    // fine" is the value most likely to be left unchanged by accident, and the
+    // one whose being wrong misleads a general contractor rather than merely
+    // annoying them.
+    status: "NOT READY",
+    trade: "",
+    photo: null,
+  };
+}
+
+export function newFindingIsDirty(draft: NewFindingDraft): boolean {
+  return (
+    draft.title.trim() !== "" ||
+    draft.location.trim() !== "" ||
+    draft.description.trim() !== "" ||
+    draft.trade.trim() !== "" ||
+    draft.photo !== null
+  );
+}
+
+/**
+ * What the "Add finding" Save button should do right now.
+ *
+ * Unlike findingSaveState this is a CREATE, so every content field is required
+ * rather than optional: there is no stored row to fall back on, and a finding
+ * with no location or no description is not something a general contractor can
+ * act on.
+ *
+ * The photo is checked for size here so the refusal arrives before the upload
+ * rather than after it. On jobsite cellular the difference is a message now
+ * versus a message in ninety seconds.
+ */
+export function newFindingSaveState(
+  report: Report,
+  draft: NewFindingDraft,
+): SaveState<{
+  title: string;
+  location: string;
+  description: string;
+  status: FindingStatus;
+  trade: string | null;
+  expected_revision: number;
+  photo: File | undefined;
+}> {
+  const title = draft.title.trim();
+  const location = draft.location.trim();
+  const description = draft.description.trim();
+  const trade = textOrNull(draft.trade);
+
+  const required: Array<[string, string, number]> = [
+    ["title", title, FIELD_LIMITS.title],
+    ["location", location, FIELD_LIMITS.location],
+    ["description", description, FIELD_LIMITS.description],
+  ];
+  for (const [name, value, limit] of required) {
+    if (value === "") return blocked(`The ${name} cannot be empty.`);
+    if (value.length > limit) {
+      return blocked(
+        `The ${name} is ${value.length} characters; the limit is ${limit}.`,
+      );
+    }
+  }
+  if (trade !== null && trade.length > FIELD_LIMITS.trade) {
+    return blocked(
+      `The trade is ${trade.length} characters; the limit is ${FIELD_LIMITS.trade}.`,
+    );
+  }
+  if (draft.photo !== null && draft.photo.size > MAX_PHOTO_BYTES) {
+    const mb = (draft.photo.size / (1024 * 1024)).toFixed(1);
+    const limit = Math.round(MAX_PHOTO_BYTES / (1024 * 1024));
+    // Non-breaking spaces before the unit. On a 390px screen this sentence
+    // wraps, and "26.0" ending a line with "MB" starting the next is the one
+    // place a reader has to stop and reassemble the number.
+    return blocked(`That photo is ${mb} MB; the limit is ${limit} MB.`);
+  }
+
+  return {
+    kind: "ready",
+    patch: {
+      title,
+      location,
+      description,
+      status: draft.status,
+      trade,
+      expected_revision: report.revision,
+      // undefined rather than null: the generated client checks
+      // `!== undefined` before appending it to the FormData, so null would be
+      // appended as the string "null" and reach the server as a file field
+      // carrying four characters.
+      photo: draft.photo ?? undefined,
+    },
+  };
 }
 
 export function findingDraftFrom(finding: Finding): FindingDraft {

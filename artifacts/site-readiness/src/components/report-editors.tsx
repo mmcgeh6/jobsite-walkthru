@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   usePatchReport,
   usePatchFinding,
+  useCreateFinding,
   getGetReportQueryKey,
   getListReportsQueryKey,
   getGetReportStatsQueryKey,
@@ -22,7 +23,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Loader2, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  Loader2,
+  Pencil,
+  Plus,
+  Trash2,
+  Image as ImageIcon,
+} from "lucide-react";
 import {
   actionItemsAreDirty,
   actionItemsSaveState,
@@ -34,7 +41,11 @@ import {
   findingSaveState,
   reportDetailsSaveState,
   summarySaveState,
+  emptyNewFindingDraft,
+  newFindingIsDirty,
+  newFindingSaveState,
   type FindingDraft,
+  type NewFindingDraft,
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
@@ -968,8 +979,14 @@ export function FindingEditor({
 
   return (
     <div className="p-5 md:p-6 space-y-4">
+      {/* The " at <time>" clause is dropped whole when there is no timestamp,
+        which is the case for a finding a PM added by hand. Interpolating null
+        into the middle of a sentence leaves "Editing finding #3 at " with the
+        preposition dangling: React renders the null as nothing, TypeScript is
+        satisfied, and the only symptom is a sentence that stops mid-thought. */}
       <p className="font-mono text-xs uppercase text-muted-foreground">
-        Editing finding #{finding.display_order} at {finding.timestamp}
+        Editing finding #{finding.display_order}
+        {finding.timestamp ? ` at ${finding.timestamp}` : ""}
       </p>
       <div className="space-y-1.5">
         <Label htmlFor={titleId} className="text-xs uppercase">
@@ -1091,5 +1108,383 @@ export function FindingEditor({
         label="finding"
       />
     </div>
+  );
+}
+
+/**
+ * Add a finding by hand, with an optional photo.
+ *
+ * A PM photographs things on a jobsite that they never narrate, and until this
+ * existed there was no way to get them into the report at all.
+ *
+ * Sited beside the findings heading rather than at the end of the list, and
+ * built as its own section rather than as a mode on FindingEditor, because a
+ * create is not an edit: every field is required, there is no stored value to
+ * fall back on, and a 409 here means something quite different. On the edit
+ * path a conflict can offer "their version" of the row being changed; there is
+ * no their-version of a row that does not exist yet, so the conflict copy tells
+ * the PM to reload and try again and the draft is kept either way.
+ */
+export function AddFindingSection({ report }: { report: Report }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<NewFindingDraft>(emptyNewFindingDraft);
+  const queryClient = useQueryClient();
+  const titleId = useId();
+  const locationId = useId();
+  const descriptionId = useId();
+  const tradeId = useId();
+  const statusId = useId();
+  const photoId = useId();
+  const photoLabelId = useId();
+  const sectionLabelId = useId();
+  const reasonId = useId();
+  const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
+
+  const dirty = newFindingIsDirty(draft);
+  // Stashed like every other editor, but WITHOUT the photo: a File cannot be
+  // serialised into sessionStorage, and a stash that silently dropped it would
+  // restore a draft the PM believes still has their picture attached.
+  // photoStashWarning below is what makes that honest rather than silent.
+  const stash = useDraftStash(report.id, "new-finding", editing, dirty, {
+    ...draft,
+    photo: null,
+  });
+  useUnsavedChangesWarning(editing && dirty);
+
+  const { mutate, isPending, isError, error, reset } = useCreateFinding({
+    mutation: {
+      onSuccess: (updated: Report) => {
+        applyReportUpdate(queryClient, report.id, updated);
+        stash.forget();
+        setDraft(emptyNewFindingDraft());
+        setEditing(false);
+      },
+    },
+  });
+
+  const save = newFindingSaveState(report, draft);
+  const set = (patch: Partial<NewFindingDraft>) =>
+    setDraft((d) => ({ ...d, ...patch }));
+
+  if (!editing) {
+    return (
+      <div className="mb-6">
+        <Button
+          ref={editButtonRef}
+          type="button"
+          variant="outline"
+          onClick={() => {
+            reset();
+            // Restores everything except the photo, which sessionStorage
+            // cannot hold. See the stash comment above.
+            setDraft({
+              ...stash.restore(emptyNewFindingDraft()),
+              photo: null,
+            });
+            setEditing(true);
+          }}
+          className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto"
+        >
+          <Plus className="w-4 h-4 mr-2" aria-hidden="true" />
+          Add finding
+        </Button>
+        {stash.stashed && (
+          <p className="mt-2 text-xs font-mono uppercase text-muted-foreground">
+            You have an unsaved finding here.
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    // A labelled section rather than a bare div: this form appears above the
+    // findings list, so a screen reader moving by landmark or heading would
+    // otherwise meet six unexplained inputs sitting between the "Inspection Log
+    // & Findings" heading and the findings themselves.
+    <section
+      aria-labelledby={sectionLabelId}
+      className="mb-6 border-2 border-primary p-5 md:p-6 space-y-4"
+    >
+      <h3
+        id={sectionLabelId}
+        className="font-mono text-xs uppercase text-muted-foreground"
+      >
+        New finding
+      </h3>
+
+      <div className="space-y-1.5">
+        {/* Two different labelling mechanisms, because the control changes.
+          With no photo picked there is a real file input to point htmlFor at.
+          Once one IS picked that input unmounts, and a <label htmlFor> aimed at
+          an element that no longer exists is an orphan: the group of controls
+          that replaced it has no accessible name at all. */}
+        {draft.photo ? (
+          <div
+            role="group"
+            aria-labelledby={photoLabelId}
+            className="flex items-center gap-3 border-2 border-border p-2"
+          >
+            <span id={photoLabelId} className="sr-only">
+              Photo (optional)
+            </span>
+            {/* Rendered from the File itself, so the PM sees the picture they
+              picked rather than a filename. The object URL is revoked when
+              PhotoPreview unmounts: it pins the whole file in memory until
+              released, and these are multi-megabyte photos. */}
+            <PhotoPreview file={draft.photo} />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm break-words">{draft.photo.name}</p>
+              <p className="text-xs font-mono text-muted-foreground">
+                {/* Non-breaking space: "2.0 MB" must never wrap onto two lines
+                  in a 390px-wide column. */}
+                {(draft.photo.size / (1024 * 1024)).toFixed(1)}
+                {" "}MB
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => set({ photo: null })}
+              disabled={isPending}
+              className="rounded-none min-h-11 min-w-11 touch-manipulation"
+              aria-label={`Remove photo ${draft.photo.name}`}
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+            </Button>
+          </div>
+        ) : (
+          <>
+            <Label htmlFor={photoId} className="text-xs uppercase">
+              Photo (optional)
+            </Label>
+            <Input
+              id={photoId}
+              type="file"
+              // Not "image/jpeg,image/png": iOS reports a camera-roll pick as
+              // application/octet-stream often enough that a narrow accept list
+              // hides real photos from the picker on the exact device this
+              // product is built for. The server identifies the file by its
+              // bytes, so a wrong guess here costs nothing.
+              accept="image/*"
+              onChange={(e) => set({ photo: e.target.files?.[0] ?? null })}
+              disabled={isPending}
+              className="rounded-none text-base min-h-11 file:mr-3 file:border-0 file:bg-transparent file:font-mono file:text-xs file:uppercase"
+            />
+          </>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={titleId} className="text-xs uppercase">
+          Title
+        </Label>
+        <Input
+          id={titleId}
+          ref={firstFieldRef as React.Ref<HTMLInputElement>}
+          value={draft.title}
+          onChange={(e) => set({ title: e.target.value })}
+          disabled={isPending}
+          autoComplete="off"
+          maxLength={FIELD_LIMITS.title}
+          className="rounded-none text-base min-h-11"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={locationId} className="text-xs uppercase">
+          Location
+        </Label>
+        <Input
+          id={locationId}
+          value={draft.location}
+          onChange={(e) => set({ location: e.target.value })}
+          disabled={isPending}
+          autoComplete="off"
+          maxLength={FIELD_LIMITS.location}
+          className="rounded-none text-base min-h-11"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={statusId} className="text-xs uppercase">
+          Status
+        </Label>
+        <Select
+          value={draft.status}
+          onValueChange={(value) => set({ status: value as FindingStatus })}
+          disabled={isPending}
+        >
+          <SelectTrigger id={statusId} className="rounded-none min-h-11">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {STATUS_OPTIONS.map((option) => (
+              <SelectItem key={option} value={option}>
+                {option}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={tradeId} className="text-xs uppercase">
+          Trade (optional)
+        </Label>
+        <Input
+          id={tradeId}
+          value={draft.trade}
+          onChange={(e) => set({ trade: e.target.value })}
+          disabled={isPending}
+          autoComplete="off"
+          maxLength={FIELD_LIMITS.trade}
+          className="rounded-none text-base min-h-11"
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={descriptionId} className="text-xs uppercase">
+          Deficiency
+        </Label>
+        <Textarea
+          id={descriptionId}
+          value={draft.description}
+          onChange={(e) => set({ description: e.target.value })}
+          rows={5}
+          disabled={isPending}
+          className="rounded-none text-base"
+        />
+      </div>
+
+      <div className="mt-4 space-y-2">
+        {isError && (
+          <div
+            role="alert"
+            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3"
+          >
+            {isConflict(error)
+              ? // No "load their version" here, unlike the edit path: this
+                // finding does not exist yet, so there is nothing of theirs to
+                // compare it against. Reloading the page is the whole remedy.
+                "Somebody else edited this report while you were writing, so nothing was saved. Your finding is still here. Reload the page and add it again."
+              : "That did not save. Your finding is still here, so you can try again."}
+          </div>
+        )}
+        <div className="flex flex-col sm:flex-row gap-2">
+          <Button
+            type="button"
+            onClick={() => {
+              if (save.kind !== "ready") return;
+              mutate({ reportId: report.id, data: save.patch });
+            }}
+            disabled={save.kind !== "ready" || isPending}
+            aria-describedby={save.kind === "blocked" ? reasonId : undefined}
+            className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+          >
+            {isPending && (
+              <Loader2
+                className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+            )}
+            {isPending ? "Adding…" : "Add finding"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              stash.forget();
+              setDraft(emptyNewFindingDraft());
+              setEditing(false);
+            }}
+            disabled={isPending}
+            className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+          >
+            Cancel
+          </Button>
+        </div>
+        {/* A disabled Save always states why, in text, next to it. Without this
+          a PM retypes the same field twice trying to work out what is wrong. */}
+        {save.kind === "blocked" && !isPending && (
+          <p id={reasonId} className="text-xs text-muted-foreground">
+            {save.reason}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A thumbnail of the picked file, with its object URL released on unmount.
+ *
+ * Its own component so the URL's lifetime is tied to the preview being on
+ * screen. createObjectURL pins the entire file in memory until revoke is
+ * called, and these are photos straight off a phone camera.
+ */
+function PhotoPreview({ file }: { file: File }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [undecodable, setUndecodable] = useState(false);
+
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    setUndecodable(false);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [file]);
+
+  if (!url) return null;
+
+  // The browser could not decode the file, which for this product means one
+  // specific thing: an iPhone HEIC opened anywhere other than Safari. Chrome
+  // and Firefox have no HEIC decoder, so <img> yields a blank 64x64 box.
+  //
+  // Found by live QA, not by any test: naturalWidth is 0 for a HEIC and 300 for
+  // a JPEG, in real Chromium, with everything else identical. Every unit test
+  // passed either way, because jsdom decodes nothing and the component's code
+  // path is the same.
+  //
+  // A blank box is the wrong message. The upload will succeed, the server
+  // converts the file, and the photo appears in the report and in the PDF. What
+  // the PM must not conclude, standing on a jobsite, is that their photo is
+  // broken and they should go back and take it again.
+  if (undecodable) {
+    return (
+      <div
+        className="w-16 h-16 flex-shrink-0 border border-border bg-secondary flex items-center justify-center"
+        title="This browser cannot preview this format. The photo itself is fine."
+      >
+        <ImageIcon
+          className="w-5 h-5 text-muted-foreground"
+          aria-hidden="true"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={url}
+      // Empty alt, deliberately: the filename is already rendered as text
+      // beside this, so describing the image here would make a screen reader
+      // announce the same thing twice. The picture is decoration for someone
+      // who cannot see it.
+      alt=""
+      // Explicit dimensions as well as the classes. The classes size it once
+      // CSS has applied; the attributes reserve the box before the image
+      // decodes, which on a phone decoding a 12MP photo is long enough for the
+      // filename beside it to jump.
+      width={64}
+      height={64}
+      // Both handlers, because a format the browser cannot decode does not
+      // reliably reach onError: Chromium reports a HEIC as complete with
+      // naturalWidth 0 rather than as a load failure.
+      onError={() => setUndecodable(true)}
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth === 0) setUndecodable(true);
+      }}
+      className="w-16 h-16 object-cover border border-border flex-shrink-0"
+    />
   );
 }

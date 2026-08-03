@@ -1,0 +1,62 @@
+-- Let a finding be written by a person rather than by Gemini (card 86bb0vk99).
+--
+-- Three statements. The first two are widenings; the third is a new constraint,
+-- and it is the only one that can fail on existing data.
+--
+-- 1. `timestamp` DROP NOT NULL. Every finding so far came from a moment in a
+--    walkthrough video, so a timestamp always existed. A PM adding a finding for
+--    something they photographed but never filmed has no such moment. NULL says
+--    that; "" and "N/A" say it in a private dialect every future reader has to
+--    learn, and the PDF heading (`#3  00:01:23  |  TITLE`, pdf-generator.ts
+--    findingHeading) would print a stray separator around either one.
+--
+-- 2. `source` added, nullable, no default and no backfill. It records whether
+--    Gemini or a person wrote the row ('ai' | 'manual'). Deliberately not
+--    rendered anywhere: the acceptance criterion of this card is that a general
+--    contractor cannot tell a manual finding from an AI one, and they cannot.
+--    This exists so WE can, which a null timestamp alone cannot tell us once
+--    anything else is ever allowed to omit one.
+--
+--    No backfill on purpose. Every existing row was written by Gemini, and
+--    stamping them all 'ai' would be true today and unfalsifiable tomorrow. NULL
+--    honestly means "written before anyone was tracking this", the same way
+--    reports.created_by is nullable permanently. From this deploy on, both
+--    writers set it explicitly: the pipeline writes 'ai', the new route writes
+--    'manual'.
+--
+-- 3. UNIQUE (report_id, finding_order). Two findings in one report cannot share
+--    a position. That number is the "#N" the PDF prints and the column both the
+--    PDF and the detail page sort on, so a duplicate makes the document's own
+--    numbering ambiguous and the sort non-deterministic between two identical
+--    requests.
+--
+--    This card introduces the first writer that COMPUTES a position
+--    (max(finding_order) + 1) rather than enumerating one from an array. The
+--    route computes it only after its guarded revision bump has succeeded, which
+--    is what actually serialises two concurrent adds, because the bump takes a
+--    row lock on the report. This constraint is the backstop for the day someone
+--    reorders those two statements. Cross-model review found exactly that bug in
+--    the design of this card, before any of it was written.
+--
+--    Verified against production before writing this: zero duplicate
+--    (report_id, finding_order) pairs across all 54 existing findings, so the
+--    index builds cleanly. It is the one statement here that could fail the
+--    preDeploy step, which is why it was checked rather than assumed.
+--
+-- Render's preDeploy window (old image, new schema, a few minutes) is safe for
+-- all three. The old code never selects or inserts `source`, it cannot observe a
+-- NULL timestamp because nothing writes one until the new image is live, and its
+-- only insert path enumerates finding_order from an array index so it cannot
+-- violate the new constraint.
+--
+-- ROLLBACK: Render's rollback button does not revert schema. To undo by hand.
+-- Note that step 2 FAILS if any manual finding has already been added, which is
+-- correct: it refuses to destroy rows rather than silently dropping them.
+--   DROP INDEX "findings_report_id_finding_order_idx";
+--   DELETE FROM "findings" WHERE "source" = 'manual';  -- destroys real data, see above
+--   ALTER TABLE "findings" ALTER COLUMN "timestamp" SET NOT NULL;
+--   ALTER TABLE "findings" DROP COLUMN "source";
+
+ALTER TABLE "findings" ALTER COLUMN "timestamp" DROP NOT NULL;--> statement-breakpoint
+ALTER TABLE "findings" ADD COLUMN "source" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "findings_report_id_finding_order_idx" ON "findings" USING btree ("report_id","finding_order");

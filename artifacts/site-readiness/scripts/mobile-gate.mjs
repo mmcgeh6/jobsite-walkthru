@@ -206,6 +206,7 @@ let REPORT_DETAIL = {
   updated_by_name: null,
 };
 const patchRequests = [];
+const createRequests = [];
 
 const browser = await playwright.chromium.launch({ executablePath });
 const ctx = await browser.newContext({
@@ -228,6 +229,54 @@ await page.route("**/api/**", (route) => {
       contentType: "application/json",
       body: JSON.stringify(body),
     });
+
+  // Adding a finding by hand (card 86bb0vk99). Multipart rather than JSON,
+  // because it carries a photo, so the body is read as raw bytes and the
+  // fields are pulled out by name: playwright does not parse multipart, and
+  // what matters here is only whether the photo made it into the request at
+  // all.
+  if (
+    route.request().method() === "POST" &&
+    url.pathname === "/api/reports/12/findings"
+  ) {
+    const raw = route.request().postData() ?? "";
+    createRequests.push({
+      path: url.pathname,
+      hasPhoto: raw.includes('name="photo"'),
+      title: /name="title"\r?\n\r?\n([^\r\n]*)/.exec(raw)?.[1] ?? "",
+      expectedRevision:
+        /name="expected_revision"\r?\n\r?\n([^\r\n]*)/.exec(raw)?.[1] ?? "",
+    });
+    REPORT_DETAIL = {
+      ...REPORT_DETAIL,
+      findings: [
+        ...REPORT_DETAIL.findings,
+        {
+          id: 92,
+          display_order: REPORT_DETAIL.findings.length + 1,
+          // Null, which is the whole point: a manual finding has no moment in
+          // the video, and the page must not render a clock badge with nothing
+          // in it or a sentence ending in "at".
+          timestamp: null,
+          title: "Missing handrail",
+          location: "Mezzanine stair",
+          description: "No handrail on the east stair.",
+          status: "NOT READY",
+          trade: null,
+          screenshot_url: null,
+        },
+      ],
+      revision: REPORT_DETAIL.revision + 1,
+      updated_at: "2026-07-20T10:00:00Z",
+      updated_by: 3,
+      updated_by_name: "Dana Cruz",
+    };
+    return route.fulfill({
+      status: 201,
+      contentType: "application/json",
+      body: JSON.stringify(REPORT_DETAIL),
+    });
+  }
 
   // The write paths, which the list-only version of this fixture never had.
   if (route.request().method() === "PATCH") {
@@ -568,6 +617,202 @@ check(
 
 check(
   "no horizontal overflow on the detail page either",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
+// -----------------------------------------------------------------------
+// Adding a finding by hand (card 86bb0vk99).
+//
+// jsdom proves the form renders and sends the right multipart body. It cannot
+// prove any of what follows: that six inputs and three buttons stacked in a
+// 390px column are each still tappable, that the photo row does not push the
+// layout sideways once a filename is in it, or that a finding with no
+// timestamp does not leave an empty clock badge on the page.
+// -----------------------------------------------------------------------
+
+const addFinding = page.getByRole("button", { name: /^add finding$/i }).first();
+const addBox = await addFinding.boundingBox();
+check(
+  '"add finding" is a real touch target',
+  Boolean(
+    addBox &&
+    addBox.height >= MIN_TOUCH_TARGET_PX &&
+    addBox.x >= 0 &&
+    addBox.x + addBox.width <= VIEWPORT.width,
+  ),
+  addBox
+    ? `(${addBox.width.toFixed(0)}x${addBox.height.toFixed(0)} at x=${addBox.x.toFixed(0)})`
+    : "(not found)",
+);
+
+await addFinding.click();
+await page.getByLabel(/^title$/i).waitFor({ state: "visible", timeout: 5000 });
+await page.screenshot({ path: `${OUT}/09-add-finding-open.png` });
+
+for (const [label, matcher] of [
+  ["new finding title", /^title$/i],
+  ["new finding location", /^location$/i],
+  ["new finding trade", /^trade/i],
+  ["new finding photo", /^photo/i],
+]) {
+  const box = await page.getByLabel(matcher).first().boundingBox();
+  const ok =
+    box &&
+    box.height >= MIN_TOUCH_TARGET_PX &&
+    box.x >= 0 &&
+    box.x + box.width <= VIEWPORT.width;
+  check(
+    `${label} >= ${MIN_TOUCH_TARGET_PX}px and inside the viewport`,
+    Boolean(ok),
+    box
+      ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+      : "(not found)",
+  );
+}
+
+// The disabled Save states its reason ON SCREEN, not in a title attribute.
+check(
+  "an empty new finding disables Add and says why, on screen",
+  await page.getByText(/title cannot be empty/i).isVisible(),
+);
+
+// A real file picked through the real file input, so the photo row is laid out
+// with an actual object URL and an actual filename behind it.
+await page.getByLabel(/^photo/i).setInputFiles({
+  name: "east-stair-handrail-missing.jpg",
+  mimeType: "image/jpeg",
+  buffer: Buffer.from("ffd8ffe000104a46494600010100000100010000ffd9", "hex"),
+});
+await page.getByText(/east-stair-handrail-missing\.jpg/).waitFor({
+  state: "visible",
+  timeout: 5000,
+});
+await page.screenshot({ path: `${OUT}/10-add-finding-photo.png` });
+
+check(
+  "a long filename in the photo row does not push the page sideways",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
+const removeBox = await page
+  .getByRole("button", { name: /remove photo/i })
+  .boundingBox();
+check(
+  '"remove photo" is a real touch target',
+  Boolean(
+    removeBox &&
+    removeBox.height >= MIN_TOUCH_TARGET_PX &&
+    removeBox.width >= MIN_TOUCH_TARGET_PX,
+  ),
+  removeBox
+    ? `(${removeBox.width.toFixed(0)}x${removeBox.height.toFixed(0)})`
+    : "(not found)",
+);
+
+await page.getByLabel(/^title$/i).fill("Missing handrail");
+await page.getByLabel(/^location$/i).fill("Mezzanine stair");
+await page.getByLabel(/deficiency/i).fill("No handrail on the east stair.");
+await page
+  .getByRole("button", { name: /^add finding$/i })
+  .last()
+  .click();
+await page.waitForTimeout(900);
+await page.screenshot({ path: `${OUT}/11-finding-added.png` });
+
+check(
+  "the new finding reaches the API as multipart, photo included",
+  createRequests.some(
+    (r) =>
+      r.hasPhoto &&
+      r.title === "Missing handrail" &&
+      // The revision the PM was looking at. Without it the server's conflict
+      // guard either never fires or always does.
+      /^\d+$/.test(r.expectedRevision),
+  ),
+  `(${JSON.stringify(createRequests)})`,
+);
+
+// The one thing no jsdom test can settle: what a person actually sees on the
+// page for a finding that has no timestamp. Rendering {null} in JSX is legal
+// TypeScript and renders nothing, so the badge came out as a black box with a
+// clock icon and an empty space after it.
+check(
+  "the added finding is on the page",
+  await page
+    .getByText(/missing handrail/i)
+    .first()
+    .isVisible(),
+);
+check(
+  "a finding with no timestamp shows no empty clock badge",
+  await page
+    .evaluate(() => {
+      // Written against the DOM as it actually is, after two earlier versions
+      // of this check passed while being wrong. The first swept the whole
+      // document and matched an unrelated section icon. The second scoped to a
+      // wrapper holding the OTHER finding's card and cheerfully measured
+      // "00:42". The third looked for an icon whose parent had no text, which
+      // never matches here because the parent also holds "No Image Available".
+      //
+      // What the page really renders for a finding with no screenshot is one
+      // placeholder div. With a timestamp it holds a clock, the time, and the
+      // "No Image Available" label. Without one it must hold the label ALONE:
+      // a clock icon means "here is a moment in the video", so on a finding
+      // that has no such moment it is a false claim, and an empty <span> where
+      // the time should be is a gap a person can see.
+      const heading = Array.from(document.querySelectorAll("h3")).find((h) =>
+        /missing handrail/i.test(h.textContent ?? ""),
+      );
+      if (!heading)
+        return { ok: false, why: "no heading for the manual finding" };
+
+      let card = heading;
+      while (card.parentElement) {
+        const text = card.textContent ?? "";
+        if (
+          /no image available/i.test(text) &&
+          !/slab edge undercut/i.test(text)
+        )
+          break;
+        card = card.parentElement;
+      }
+      if (/slab edge undercut/i.test(card.textContent ?? "")) {
+        return { ok: false, why: "scoped to the wrong card" };
+      }
+
+      const placeholder = Array.from(card.querySelectorAll("div")).find(
+        (d) =>
+          /no image available/i.test(d.textContent ?? "") &&
+          d.querySelectorAll("div").length === 0,
+      );
+      if (!placeholder) return { ok: false, why: "no placeholder found" };
+
+      const children = Array.from(placeholder.children);
+      return {
+        ok:
+          children.length === 1 &&
+          children[0].tagName.toLowerCase() === "span" &&
+          /no image available/i.test(children[0].textContent ?? ""),
+        why: "",
+        children: children.map(
+          (c) =>
+            `${c.tagName.toLowerCase()}:${(c.textContent ?? "").trim() || "(empty)"}`,
+        ),
+      };
+    })
+    .then((r) => {
+      globalThis.__clockDetail = r;
+      return r.ok;
+    }),
+  JSON.stringify(globalThis.__clockDetail ?? {}),
+);
+
+check(
+  "no horizontal overflow after the finding is added",
   !(await page.evaluate(
     () => document.documentElement.scrollWidth > window.innerWidth,
   )),

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { STATUS_COLORS } from "./pdf-generator";
+import { STATUS_COLORS, findingHeading } from "./pdf-generator";
 import { GeminiFindingSchema } from "./gemini";
 import { SITE_STATUSES } from "./status-vocabulary";
 
@@ -47,5 +47,35 @@ describe("STATUS_COLORS", () => {
       STATUS_COLORS["PARTIALLY READY"],
     );
     expect(STATUS_COLORS["NOT READY"]).not.toEqual(STATUS_COLORS.COMPLETE);
+  });
+});
+
+describe("findingHeading", () => {
+  const base = { displayOrder: 3, title: "Missing handrail" };
+
+  it("prints the timestamp and its separator for a finding taken from the video", () => {
+    expect(findingHeading({ ...base, timestamp: "01:23" })).toBe(
+      "#3  01:23  |  MISSING HANDRAIL",
+    );
+  });
+
+  it("drops the separator WITH the timestamp on a manually added finding", () => {
+    // A PM adding a finding by hand has no moment in the video to point at.
+    // Every cheaper option prints something wrong on a document a general
+    // contractor reads: interpolating null gives "#3  null  |  TITLE", and
+    // dropping only the value leaves "#3    |  TITLE" with a stray pipe that
+    // reads as a rendering fault.
+    const heading = findingHeading({ ...base, timestamp: null });
+    expect(heading).toBe("#3  MISSING HANDRAIL");
+    expect(heading).not.toContain("|");
+    expect(heading).not.toContain("null");
+  });
+
+  it("treats an empty timestamp the same as an absent one", () => {
+    // The column is nullable now, but nothing stops an older row or a future
+    // writer putting "" there, and "#3    |  TITLE" is the same bad output.
+    expect(findingHeading({ ...base, timestamp: "" })).toBe(
+      "#3  MISSING HANDRAIL",
+    );
   });
 });

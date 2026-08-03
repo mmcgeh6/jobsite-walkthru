@@ -24,6 +24,38 @@ export const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
 // the moment that job reaches a terminal state.
 export const VIDEOS_DIR = path.join(UPLOADS_DIR, "videos");
 
-[UPLOADS_DIR, SCREENSHOTS_DIR, PDFS_DIR, VIDEOS_DIR].forEach((dir) => {
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-});
+// Where multer lands a manually uploaded photo, before it has been identified.
+//
+// A staging area, NOT where the photo ends up. multer writes the client's bytes
+// under a random name with no extension and no idea what they are; only after
+// photo-normalizer.ts has read the magic bytes, decoded whatever it found and
+// re-encoded it as a JPEG does the result move under SCREENSHOTS_DIR. Keeping
+// the unidentified copy out of the screenshots tree means nothing that serves or
+// renders a screenshot can ever reach a file this server has not vouched for.
+//
+// Every request deletes its own staging file, on the success path and on all
+// four rejection paths.
+export const PHOTO_STAGING_DIR = path.join(UPLOADS_DIR, "photo-staging");
+
+[UPLOADS_DIR, SCREENSHOTS_DIR, PDFS_DIR, VIDEOS_DIR, PHOTO_STAGING_DIR].forEach(
+  (dir) => {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  },
+);
+
+/**
+ * Where a report's manually uploaded photos live.
+ *
+ * A sibling of the `report_<uuid>` directories the generation pipeline creates,
+ * and deliberately not the same one. The pipeline names its directory before the
+ * report row exists, so it uses a UUID; here the report id is already known and
+ * is itself unique, which makes the location derivable rather than something to
+ * look up from a neighbouring finding's stored path.
+ *
+ * Created on demand by the caller, not here. storage-paths only mkdirs at MODULE
+ * LOAD, so anything depending on a directory that appears later has to make it
+ * itself.
+ */
+export function manualPhotoDir(reportId: number): string {
+  return path.join(SCREENSHOTS_DIR, `report_manual_${reportId}`);
+}

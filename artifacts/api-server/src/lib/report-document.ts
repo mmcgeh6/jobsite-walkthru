@@ -19,8 +19,16 @@ import type { SiteStatus } from "./status-vocabulary";
 export interface ReportDocumentFinding {
   /** 1-based position within the report. This is the "#N" the PDF prints. */
   displayOrder: number;
-  /** MM:SS into the walkthrough video. */
-  timestamp: string;
+  /**
+   * MM:SS into the walkthrough video, or null when there is no such moment.
+   *
+   * Null only on a finding a PM added by hand (card 86bb0vk99). The renderer has
+   * to drop the separator with it rather than print an empty slot, which is why
+   * this is nullable here and not smoothed over to "" at the boundary: the
+   * comment at the top of this file says a field is nullable exactly when its
+   * column is, and hiding it here would move the decision somewhere nobody looks.
+   */
+  timestamp: string | null;
   title: string;
   location: string;
   description: string;

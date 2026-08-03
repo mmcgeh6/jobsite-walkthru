@@ -1,0 +1,431 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { screen, waitFor, fireEvent } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { Report } from "@workspace/api-client-react";
+import { AddFindingSection, FindingEditor } from "./report-editors";
+import {
+  renderWithClient,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+  pendingForever,
+  type FetchStub,
+} from "@/test/utils";
+
+// The draft stash is sessionStorage, keyed by report id and section, and it is
+// SUPPOSED to outlive the component: that is the whole feature, so that "Back to
+// Dashboard" or an expired session does not eat a PM's typing. It therefore also
+// outlives a test. Every test here uses report 5, so without this one test opens
+// the form already carrying the previous one's draft, and the failure looks like
+// the component sending the wrong fields.
+beforeEach(() => {
+  sessionStorage.clear();
+});
+
+// What this file protects: the "Add finding" surface, and specifically the
+// things about it that are invisible when they break.
+//
+// A photo that is picked but never attached to the request looks identical to
+// one that was, right up until the general contractor opens a PDF with no
+// picture in it. So the assertions here read the multipart body the component
+// actually sent, not just that a POST happened. That distinction is this repo's
+// recurring defect: a test asserting "the request was made" was true and about
+// the wrong subject.
+
+const report: Report = {
+  id: 5,
+  project_id: 4,
+  project_name: "Perry's - Cypress Wood",
+  walkthrough_date: null,
+  summary: "Slab is cured.",
+  overall_status: "PARTIALLY READY",
+  findings: [],
+  action_items_for_gc: [],
+  created_at: "2026-01-01T00:00:00.000Z",
+  pdf_url: "/api/reports/5/pdf",
+  created_by: 3,
+  created_by_name: "Garrett Harman",
+  revision: 7,
+  updated_at: "2026-02-01T00:00:00.000Z",
+  updated_by: null,
+  updated_by_name: null,
+};
+
+const photoFile = (
+  name = "east-stair.jpg",
+  type = "image/jpeg",
+  bytes = 2048,
+) => new File([new Uint8Array(bytes)], name, { type });
+
+const arrange = (
+  respond: () => Response = () => jsonResponse({ ...report, revision: 8 }),
+): FetchStub =>
+  stubFetch((url, init) => {
+    if ((init?.method ?? "GET") === "POST") return respond();
+    return jsonResponse(report);
+  });
+
+const openForm = async () => {
+  const user = userEvent.setup();
+  renderWithClient(<AddFindingSection report={report} />);
+  await user.click(screen.getByRole("button", { name: /add finding/i }));
+  return user;
+};
+
+const fillRequired = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
+  await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+  await user.type(
+    screen.getByLabelText(/deficiency/i),
+    "No handrail on the east stair.",
+  );
+};
+
+const postCall = (fetchStub: FetchStub) =>
+  fetchStub.calls.find((c) => c.method === "POST");
+
+describe("AddFindingSection", () => {
+  it("starts collapsed, so it does not push the findings off a phone screen", () => {
+    arrange();
+    renderWithClient(<AddFindingSection report={report} />);
+    expect(
+      screen.getByRole("button", { name: /add finding/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^title$/i)).not.toBeInTheDocument();
+  });
+
+  it("blocks the save with a stated reason until the required fields are filled", async () => {
+    arrange();
+    const user = await openForm();
+
+    const save = screen.getAllByRole("button", { name: /add finding/i })[0];
+    expect(save).toBeDisabled();
+    // A disabled control with no visible reason is how this kind of form wastes
+    // someone's time. The reason has to be readable text, not a title attribute.
+    expect(screen.getByText(/title cannot be empty/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
+    expect(screen.getByText(/location cannot be empty/i)).toBeInTheDocument();
+  });
+
+  it("sends every field, trimmed, with the report's current revision", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await user.type(screen.getByLabelText(/^title$/i), "  Missing handrail  ");
+    await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+    await user.type(
+      screen.getByLabelText(/deficiency/i),
+      "No handrail on the east stair.",
+    );
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.url).toBe("/api/reports/5/findings");
+    expect(postCall(fetchStub)!.form).toMatchObject({
+      title: "Missing handrail",
+      location: "Mezzanine stair",
+      description: "No handrail on the east stair.",
+      status: "NOT READY",
+      // The revision the PM was looking at, not a hardcoded 1. Without this the
+      // server's conflict guard either never fires or always does.
+      expected_revision: "7",
+    });
+  });
+
+  it("attaches the picked photo to the request, not just to the preview", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+
+    const file = photoFile("east-stair.jpg", "image/jpeg", 4096);
+    await user.upload(screen.getByLabelText(/photo/i), file);
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+
+    // The whole point of the card. A photo shown in the preview but absent from
+    // the request is indistinguishable on screen from one that was sent, and
+    // only shows up as a PDF with no picture in it.
+    expect(postCall(fetchStub)!.form?.photo).toEqual({
+      filename: "east-stair.jpg",
+      size: 4096,
+      type: "image/jpeg",
+    });
+  });
+
+  it("omits the photo field entirely when none was picked", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+
+    // Not the string "null". The generated client appends anything that is not
+    // undefined, so a null photo would arrive as a four-character file.
+    expect(postCall(fetchStub)!.form).not.toHaveProperty("photo");
+  });
+
+  it("shows the picked photo and lets it be removed again", async () => {
+    arrange();
+    const user = await openForm();
+    await user.upload(screen.getByLabelText(/photo/i), photoFile("gap.jpg"));
+
+    // The filename is shown as text a person can read, so they can tell they
+    // picked the right one of forty near-identical jobsite photos.
+    expect(await screen.findByText("gap.jpg")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /remove photo/i }));
+    expect(screen.queryByText("gap.jpg")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/photo/i)).toBeInTheDocument();
+  });
+
+  it("refuses an oversized photo before the upload, naming the size", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    // 26MB, just over the server's limit. Catching it here rather than after
+    // the upload is the difference between a message now and a message in
+    // ninety seconds on jobsite cellular.
+    await user.upload(
+      screen.getByLabelText(/photo/i),
+      photoFile("huge.jpg", "image/jpeg", 26 * 1024 * 1024),
+    );
+
+    expect(
+      await screen.findByText(/26\.0\s?MB; the limit is 25\s?MB/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    ).toBeDisabled();
+    expect(postCall(fetchStub)).toBeUndefined();
+  });
+
+  it("keeps the typed finding when the save fails", async () => {
+    const fetchStub = arrange(() => errorResponse(500));
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /your finding is still here/i,
+    );
+    // The text itself, still in the field. A PM on bad LTE must not lose the
+    // paragraph they just typed along with the request.
+    expect(screen.getByLabelText(/^title$/i)).toHaveValue("Missing handrail");
+    expect(postCall(fetchStub)).toBeDefined();
+  });
+
+  it("says something different, and actionable, on a conflict", async () => {
+    arrange(() => errorResponse(409, "This report changed"));
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    // A 409 is not a failure the PM caused and retrying blindly will not fix
+    // it, so the words have to differ from the generic error above.
+    expect(alert).toHaveTextContent(/somebody else edited this report/i);
+    expect(alert).toHaveTextContent(/reload the page/i);
+    // And crucially there is no "load their version" here: the finding does not
+    // exist yet, so there is nothing of theirs to compare against.
+    expect(
+      screen.queryByRole("button", { name: /load their version/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("closes and clears itself after a successful add", async () => {
+    arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/^title$/i)).not.toBeInTheDocument(),
+    );
+    // Reopening must not resurrect the finding that was just saved, which is
+    // how a PM ends up adding the same thing twice.
+    await user.click(screen.getByRole("button", { name: /add finding/i }));
+    expect(screen.getByLabelText(/^title$/i)).toHaveValue("");
+  });
+
+  it("disables the controls while the add is in flight and says so", async () => {
+    // Never settles, so the pending state is one the component actually reaches
+    // rather than a prop set by a mock.
+    stubFetch((_url, init) =>
+      (init?.method ?? "GET") === "POST"
+        ? pendingForever()
+        : jsonResponse(report),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+
+    const save = screen.getAllByRole("button", { name: /add finding/i })[0];
+    await user.click(save);
+
+    expect(await screen.findByText(/adding…/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^title$/i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /cancel/i })).toBeDisabled();
+  });
+});
+
+describe("AddFindingSection, photo preview memory", () => {
+  it("releases every object URL it creates", async () => {
+    // An object URL pins the entire file in memory until it is revoked, and
+    // these are multi-megabyte photos straight off a phone camera. A test that
+    // only asserted the <img> rendered would pass just as happily against a
+    // component that leaked one file per preview for the life of the tab.
+    const live = (globalThis as { __liveObjectUrls?: ReadonlySet<string> })
+      .__liveObjectUrls;
+    expect(
+      live,
+      "the jsdom object-URL shim in setup.ts is missing",
+    ).toBeDefined();
+
+    arrange();
+    const user = await openForm();
+    const before = live!.size;
+
+    await user.upload(screen.getByLabelText(/photo/i), photoFile("a.jpg"));
+    await screen.findByText("a.jpg");
+    expect(live!.size).toBe(before + 1);
+
+    // Swapping the photo has to release the first one, not just stop pointing
+    // at it.
+    await user.click(screen.getByRole("button", { name: /remove photo/i }));
+    await user.upload(screen.getByLabelText(/photo/i), photoFile("b.jpg"));
+    await screen.findByText("b.jpg");
+    expect(live!.size).toBe(before + 1);
+
+    await user.click(screen.getByRole("button", { name: /remove photo/i }));
+    await waitFor(() => expect(live!.size).toBe(before));
+  });
+});
+
+describe("FindingEditor, a finding with no timestamp", () => {
+  it("does not leave the sentence dangling after 'at'", async () => {
+    // A manual finding has no moment in the video. Interpolating null renders
+    // "Editing finding #1 at " with the preposition hanging: React drops the
+    // null, TypeScript is satisfied, and the only symptom is a sentence that
+    // stops mid-thought. Asserted on the rendered TEXT rather than on the prop,
+    // because the prop was always correct.
+    const manual = {
+      id: 91,
+      display_order: 1,
+      timestamp: null,
+      title: "Missing handrail",
+      location: "Mezzanine stair",
+      description: "No handrail on the east stair.",
+      status: "NOT READY" as const,
+      trade: null,
+      screenshot_url: null,
+    };
+    arrange();
+    const user = userEvent.setup();
+    renderWithClient(
+      <FindingEditor
+        report={{ ...report, findings: [manual] }}
+        finding={manual}
+      >
+        <div />
+      </FindingEditor>,
+    );
+    await user.click(screen.getByRole("button", { name: /edit finding/i }));
+
+    const heading = await screen.findByText(/editing finding/i);
+    expect(heading).toHaveTextContent("Editing finding #1");
+    expect(heading.textContent).not.toMatch(/\bat\s*$/);
+    expect(heading.textContent).not.toMatch(/null/);
+  });
+
+  it("still shows the timestamp when there is one", async () => {
+    // The other half. Without this, deleting the timestamp from the heading
+    // entirely would satisfy the test above.
+    const fromVideo = {
+      id: 92,
+      display_order: 2,
+      timestamp: "01:23",
+      title: "Cracked slab",
+      location: "East bay",
+      description: "Hairline crack.",
+      status: "NOT READY" as const,
+      trade: null,
+      screenshot_url: null,
+    };
+    arrange();
+    const user = userEvent.setup();
+    renderWithClient(
+      <FindingEditor
+        report={{ ...report, findings: [fromVideo] }}
+        finding={fromVideo}
+      >
+        <div />
+      </FindingEditor>,
+    );
+    await user.click(screen.getByRole("button", { name: /edit finding/i }));
+
+    expect(await screen.findByText(/editing finding/i)).toHaveTextContent(
+      "Editing finding #2 at 01:23",
+    );
+  });
+});
+
+describe("AddFindingSection, a photo the browser cannot decode", () => {
+  it("shows a placeholder instead of a blank box, and still uploads the file", async () => {
+    // Chrome and Firefox have no HEIC decoder, so <img src=blob:...> for an
+    // iPhone photo yields a 64x64 blank box. Live QA measured it: naturalWidth
+    // 0 for a HEIC and 300 for a JPEG, in real Chromium, everything else
+    // identical. Every test passed either way, because jsdom decodes nothing
+    // and the component takes the same code path.
+    //
+    // A blank box tells a PM standing on a jobsite that their photo is broken.
+    // It is not: the server converts it, and it appears in the report and the
+    // PDF. Only the preview cannot be drawn.
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(
+      screen.getByLabelText(/photo/i),
+      new File([new Uint8Array(64)], "IMG_4471.HEIC", { type: "image/heic" }),
+    );
+
+    const img = await screen
+      .findByRole("presentation", { hidden: true })
+      .catch(() => null);
+    const preview = img ?? document.querySelector("img[src^='blob:']");
+    expect(preview, "no preview element rendered at all").toBeTruthy();
+
+    // jsdom never loads an image, so the failure is simulated the way the
+    // browser reports it.
+    fireEvent.error(preview as HTMLImageElement);
+
+    expect(document.querySelector("img[src^='blob:']")).toBeNull();
+    expect(
+      screen.getByTitle(/cannot preview this format/i),
+    ).toBeInTheDocument();
+    // The filename is still there, so the PM can tell they picked the right one.
+    expect(screen.getByText("IMG_4471.HEIC")).toBeInTheDocument();
+
+    // And crucially the file still goes up. The preview failing must not stop
+    // the upload, which is the whole reason the server does the conversion.
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.form?.photo).toMatchObject({
+      filename: "IMG_4471.HEIC",
+    });
+  });
+});

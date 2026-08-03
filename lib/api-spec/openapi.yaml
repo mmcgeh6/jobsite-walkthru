@@ -2,6 +2,18 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.6.0 is additive: createFinding is new, and Finding.timestamp becomes
+  # nullable. A client that never adds a finding sees no change except that it
+  # must now handle a null timestamp, which only a manually added finding can
+  # carry, so in practice nothing existing is affected until this feature is
+  # used.
+  #
+  # createFinding is multipart because it carries a photo. That photo is
+  # normalised on the SERVER (rotation baked in from EXIF, resized, re-encoded
+  # to JPEG) rather than by the client, because pdfkit embeds only JPEG and PNG
+  # and honours no EXIF orientation, and the answer must not depend on which
+  # browser the PM is holding.
+  #
   # 0.5.0 is BREAKING, in one specific place: Finding.id used to be the
   # finding's position within its report and is now the database row id, with
   # the position moving to Finding.display_order. Everything else in 0.5.0 is
@@ -45,7 +57,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.5.0
+  version: 0.6.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -516,6 +528,92 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /reports/{reportId}/findings:
+    post:
+      operationId: createFinding
+      tags: [reports]
+      summary: Add a finding to a report by hand, optionally with a photo
+      description: >
+        A PM photographs things on a jobsite that they never narrate, and until
+        this existed there was no way to get them into the report. The finding
+        is appended to the end of the report and renders identically to one
+        Gemini wrote: the general contractor reading the PDF cannot tell them
+        apart, and is not meant to.
+
+        The photo is optional. A PM may want to record something they observed
+        but did not photograph, and refusing that would be a worse product for
+        no gain.
+
+        multipart/form-data because of the photo. Every non-file field therefore
+        arrives as a string on the wire, including expected_revision.
+
+        The uploaded image is normalised on the server before it is stored: EXIF
+        orientation is applied and stripped, the long edge is capped, and the
+        result is re-encoded as JPEG. HEIC, which is what an iPhone shoots by
+        default, is decoded on the way in. None of this is optional politeness.
+        pdfkit embeds only JPEG and PNG and ignores EXIF entirely, so without it
+        an iPhone photo is either dropped from the PDF with nothing but a log
+        line, or printed on its side.
+
+        Like the PATCH operations, this increments the parent report's revision
+        and leaves the PDF to be rebuilt on the next download.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/FindingCreateInput"
+      responses:
+        "201":
+          description: >
+            The parent report as it now stands, with the new finding last. The
+            whole report rather than the finding alone, matching both PATCH
+            operations: the caller needs the new revision, and rebuilding a
+            partial view from a fragment is how a client starts disagreeing with
+            the server about what it is showing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: >
+            A field is missing or failed validation, the uploaded file is not an
+            image this server can turn into something pdfkit will embed, or it
+            is over the size limit. The format and size cases each name what was
+            wrong, because "invalid file" tells a PM standing in a half-built
+            warehouse nothing they can act on.
+
+            Size answers 400 rather than 413, matching every other body-size
+            rejection in this API; the reasoning is in error-handler.ts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No such report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            Somebody else edited this report after the caller loaded it, so
+            expected_revision no longer matches. Nothing was written and the
+            uploaded photo was discarded. The client should refetch and let the
+            person decide what to keep.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/{reportId}/findings/{findingId}:
     patch:
       operationId: patchFinding
@@ -861,6 +959,70 @@ components:
         - expected_revision
       additionalProperties: false
 
+    FindingCreateInput:
+      type: object
+      description: >-
+        A finding a PM writes by hand. Unlike FindingUpdateInput, every content
+        field is REQUIRED: this creates a row rather than correcting one, and a
+        finding with no location or no description is not something a general
+        contractor can act on.
+
+        timestamp is absent and cannot be supplied. A manual finding has no
+        moment in the video to point at, and letting a PM type one would invite
+        a number that indexes nothing. The server stores null.
+
+        display_order is absent for the same kind of reason: the finding is
+        appended, and the server owns the position because it is the only party
+        that knows what is already there.
+      properties:
+        photo:
+          type: string
+          format: binary
+          description: >-
+            An optional photo, JPEG, PNG or HEIC. Normalised server-side before
+            storage; see the operation description for why that is not
+            negotiable.
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        location:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        status:
+          type: string
+          enum: ["NOT READY", "PARTIALLY READY", "COMPLETE"]
+        trade:
+          type: ["string", "null"]
+          maxLength: 100
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The revision the caller was looking at. REQUIRED, and it means the
+            same thing here as on the PATCH operations even though this adds a
+            row rather than changing one: two PMs adding a finding to the same
+            report at the same moment would otherwise both append, and the
+            second would land on a report that no longer looks like the one they
+            were reading. The loser gets a 409 and refetches.
+
+            It also removes a race the server would otherwise have to handle by
+            itself. The new finding's position is max(finding_order) + 1, and
+            the guarded revision bump serialises concurrent adds before either
+            can compute it.
+      required:
+        - title
+        - location
+        - description
+        - status
+        - expected_revision
+      additionalProperties: false
+
     FindingUpdateInput:
       type: object
       minProperties: 2
@@ -920,8 +1082,13 @@ components:
             prints as "#N" and the only one a reader ever sees. It is NOT an
             identifier: inserting a finding renumbers everything below it.
         timestamp:
-          type: string
-          description: "MM:SS format"
+          type: ["string", "null"]
+          description: >-
+            Where in the walkthrough video this finding was narrated, MM:SS.
+            Null since 0.6.0, and only ever on a finding a PM added by hand for
+            something they photographed but never filmed. There is no moment to
+            point at, and "N/A" would be a sentinel every reader has to learn.
+            Renderers must drop the separator with it, not print an empty slot.
         title:
           type: string
         location:

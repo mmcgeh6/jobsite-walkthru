@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.5.0
+ * OpenAPI spec version: 0.6.0
  */
 import * as zod from 'zod';
 
@@ -184,7 +184,7 @@ export const GetReportResponse = zod.object({
   "findings": zod.array(zod.object({
   "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
   "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
-  "timestamp": zod.string().describe('MM:SS format'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
   "title": zod.string(),
   "location": zod.string(),
   "description": zod.string(),
@@ -243,7 +243,7 @@ export const PatchReportResponse = zod.object({
   "findings": zod.array(zod.object({
   "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
   "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
-  "timestamp": zod.string().describe('MM:SS format'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
   "title": zod.string(),
   "location": zod.string(),
   "description": zod.string(),
@@ -261,6 +261,41 @@ export const PatchReportResponse = zod.object({
   "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
   "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
+
+
+/**
+ * A PM photographs things on a jobsite that they never narrate, and until this existed there was no way to get them into the report. The finding is appended to the end of the report and renders identically to one Gemini wrote: the general contractor reading the PDF cannot tell them apart, and is not meant to.
+The photo is optional. A PM may want to record something they observed but did not photograph, and refusing that would be a worse product for no gain.
+multipart/form-data because of the photo. Every non-file field therefore arrives as a string on the wire, including expected_revision.
+The uploaded image is normalised on the server before it is stored: EXIF orientation is applied and stripped, the long edge is capped, and the result is re-encoded as JPEG. HEIC, which is what an iPhone shoots by default, is decoded on the way in. None of this is optional politeness. pdfkit embeds only JPEG and PNG and ignores EXIF entirely, so without it an iPhone photo is either dropped from the PDF with nothing but a log line, or printed on its side.
+Like the PATCH operations, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download.
+
+ * @summary Add a finding to a report by hand, optionally with a photo
+ */
+export const CreateFindingParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+export const createFindingBodyTitleMax = 200;
+
+export const createFindingBodyLocationMax = 200;
+
+export const createFindingBodyDescriptionMax = 5000;
+
+export const createFindingBodyTradeMax = 100;
+
+
+
+
+export const CreateFindingBody = zod.object({
+  "photo": zod.instanceof(File).optional().describe('An optional photo, JPEG, PNG or HEIC. Normalised server-side before storage; see the operation description for why that is not negotiable.'),
+  "title": zod.string().min(1).max(createFindingBodyTitleMax),
+  "location": zod.string().min(1).max(createFindingBodyLocationMax),
+  "description": zod.string().min(1).max(createFindingBodyDescriptionMax),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().max(createFindingBodyTradeMax).nullish(),
+  "expected_revision": zod.number().min(1).describe('The revision the caller was looking at. REQUIRED, and it means the same thing here as on the PATCH operations even though this adds a row rather than changing one: two PMs adding a finding to the same report at the same moment would otherwise both append, and the second would land on a report that no longer looks like the one they were reading. The loser gets a 409 and refetches.\nIt also removes a race the server would otherwise have to handle by itself. The new finding\'s position is max(finding_order) + 1, and the guarded revision bump serialises concurrent adds before either can compute it.')
+}).describe('A finding a PM writes by hand. Unlike FindingUpdateInput, every content field is REQUIRED: this creates a row rather than correcting one, and a finding with no location or no description is not something a general contractor can act on.\ntimestamp is absent and cannot be supplied. A manual finding has no moment in the video to point at, and letting a PM type one would invite a number that indexes nothing. The server stores null.\ndisplay_order is absent for the same kind of reason: the finding is appended, and the server owns the position because it is the only party that knows what is already there.')
 
 
 /**
@@ -304,7 +339,7 @@ export const PatchFindingResponse = zod.object({
   "findings": zod.array(zod.object({
   "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
   "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it.'),
-  "timestamp": zod.string().describe('MM:SS format'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
   "title": zod.string(),
   "location": zod.string(),
   "description": zod.string(),

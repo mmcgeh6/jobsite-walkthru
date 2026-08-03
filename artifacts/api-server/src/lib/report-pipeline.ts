@@ -213,6 +213,15 @@ export async function runReportPipeline(
               status: f.status,
               trade: f.trade ?? null,
               screenshotPath: f.screenshotPath ?? null,
+              // Written here, not defaulted in the schema, and this is the half
+              // of card 86bb0vk99 that is easy to forget: without it every
+              // finding this pipeline writes from now on is ALSO null, and the
+              // column stops distinguishing "written by Gemini" from "written
+              // before anyone was tracking". It would still look correct in the
+              // only place anyone would check, which is a manual finding
+              // correctly reading 'manual'. Caught by cross-model review of the
+              // design.
+              source: "ai" as const,
             })),
           );
         }

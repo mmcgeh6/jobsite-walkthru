@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.5.0
+ * OpenAPI spec version: 0.6.0
  */
 import {
   useMutation,
@@ -22,6 +22,7 @@ import type {
 import type {
   AuthUserResponse,
   ErrorResponse,
+  FindingCreateInput,
   FindingUpdateInput,
   HealthStatus,
   ListReportsParams,
@@ -1051,6 +1052,96 @@ export const usePatchReport = <TError = ErrorType<ErrorResponse | UnauthorizedRe
         TContext
       > => {
       return useMutation(getPatchReportMutationOptions(options));
+    }
+
+export const getCreateFindingUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings`
+}
+
+/**
+ * A PM photographs things on a jobsite that they never narrate, and until this existed there was no way to get them into the report. The finding is appended to the end of the report and renders identically to one Gemini wrote: the general contractor reading the PDF cannot tell them apart, and is not meant to.
+The photo is optional. A PM may want to record something they observed but did not photograph, and refusing that would be a worse product for no gain.
+multipart/form-data because of the photo. Every non-file field therefore arrives as a string on the wire, including expected_revision.
+The uploaded image is normalised on the server before it is stored: EXIF orientation is applied and stripped, the long edge is capped, and the result is re-encoded as JPEG. HEIC, which is what an iPhone shoots by default, is decoded on the way in. None of this is optional politeness. pdfkit embeds only JPEG and PNG and ignores EXIF entirely, so without it an iPhone photo is either dropped from the PDF with nothing but a log line, or printed on its side.
+Like the PATCH operations, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download.
+
+ * @summary Add a finding to a report by hand, optionally with a photo
+ */
+export const createFinding = async (reportId: number,
+    findingCreateInput: FindingCreateInput, options?: RequestInit): Promise<Report> => {
+    const formData = new FormData();
+if(findingCreateInput.photo !== undefined) {
+ formData.append(`photo`, findingCreateInput.photo);
+ }
+formData.append(`title`, findingCreateInput.title);
+formData.append(`location`, findingCreateInput.location);
+formData.append(`description`, findingCreateInput.description);
+formData.append(`status`, findingCreateInput.status);
+if(findingCreateInput.trade !== undefined && findingCreateInput.trade !== null) {
+ formData.append(`trade`, findingCreateInput.trade);
+ }
+formData.append(`expected_revision`, findingCreateInput.expected_revision.toString())
+
+  return customFetch<Report>(getCreateFindingUrl(reportId),
+  {
+    ...options,
+    method: 'POST'
+    ,
+    body:
+      formData,
+  }
+);}
+
+
+
+
+export const getCreateFindingMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createFinding>>, TError,{reportId: number;data: BodyType<FindingCreateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof createFinding>>, TError,{reportId: number;data: BodyType<FindingCreateInput>}, TContext> => {
+
+const mutationKey = ['createFinding'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof createFinding>>, {reportId: number;data: BodyType<FindingCreateInput>}> = (props) => {
+          const {reportId,data} = props ?? {};
+
+          return  createFinding(reportId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type CreateFindingMutationResult = NonNullable<Awaited<ReturnType<typeof createFinding>>>
+    export type CreateFindingMutationBody = BodyType<FindingCreateInput>
+    export type CreateFindingMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Add a finding to a report by hand, optionally with a photo
+ */
+export const useCreateFinding = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createFinding>>, TError,{reportId: number;data: BodyType<FindingCreateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof createFinding>>,
+        TError,
+        {reportId: number;data: BodyType<FindingCreateInput>},
+        TContext
+      > => {
+      return useMutation(getCreateFindingMutationOptions(options));
     }
 
 export const getPatchFindingUrl = (reportId: number,

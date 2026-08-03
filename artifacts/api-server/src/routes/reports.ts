@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
+import { randomBytes } from "crypto";
 import { db } from "@workspace/db";
 import {
   reportsTable,
@@ -36,7 +37,13 @@ import { pdfDownloadFilename } from "../lib/report-filenames";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { kickJobRunner } from "../lib/job-runner";
-import { VIDEOS_DIR } from "../lib/storage-paths";
+import {
+  VIDEOS_DIR,
+  PHOTO_STAGING_DIR,
+  manualPhotoDir,
+} from "../lib/storage-paths";
+import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 
 const router = Router();
 
@@ -82,6 +89,37 @@ const upload = multer({
     } else {
       cb(new Error("Only video files are accepted"));
     }
+  },
+});
+
+/**
+ * A second multer, for a manually uploaded photo. Not a reuse of `upload`.
+ *
+ * Every one of its three settings differs, and each difference matters: it lands
+ * in the staging directory rather than beside the walkthrough videos, it caps at
+ * megabytes rather than half a gigabyte, and it does NOT filter on the declared
+ * MIME type.
+ *
+ * That last one is deliberate and is the opposite of the video filter above.
+ * Two reasons. iOS supplies `application/octet-stream` for a camera-roll pick
+ * often enough that filtering here would reject real photos from the exact
+ * device this product is built for. And the check that actually protects the
+ * PDF renderer has to read the bytes, not the header, so a MIME filter here
+ * would be a second, weaker gate that could disagree with the real one. The
+ * bytes are identified in photo-normalizer.ts, which is also what pdfkit does.
+ *
+ * The cost of having no filter is that a 25MB non-image reaches the disk before
+ * being rejected. It is deleted on that path like every other rejection, and
+ * the size cap is what bounds the damage.
+ */
+const photoUpload = multer({
+  dest: PHOTO_STAGING_DIR,
+  limits: {
+    fileSize: MAX_PHOTO_BYTES,
+    // Well above the 5000-character description the spec allows, since a
+    // character can be four bytes, and still far below anything that would let
+    // a text field carry a payload. busboy's own default is 1MB.
+    fieldSize: 32 * 1024,
   },
 });
 
@@ -773,6 +811,207 @@ router.patch(
   },
 );
 
+// POST /api/reports/:reportId/findings
+//
+// A PM photographs things on a jobsite that they never narrate. Until this
+// existed there was no way to get them into the report at all.
+router.post(
+  "/:reportId/findings",
+  photoUpload.single("photo"),
+  async (req: Request, res: Response) => {
+    // multer has ALREADY written the upload by the time this handler runs, the
+    // same as on /generate, so every exit from here has to delete it. Unlike
+    // /generate there is no success path that keeps the staged file: it is
+    // re-encoded into a new file under SCREENSHOTS_DIR and the staged copy is
+    // never referenced again.
+    const stagedPath = req.file?.path ?? null;
+    const discardStaged = () => {
+      if (!stagedPath) return;
+      try {
+        fs.unlinkSync(stagedPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    // Set once the normalised JPEG is on disk, so a later rejection can remove
+    // it. A rollback that leaves the file behind is not a correctness problem
+    // (nothing references it) but it is unbounded growth on a 10GB disk driven
+    // by whoever is retrying.
+    let writtenPhotoPath: string | null = null;
+    const discardWrittenPhoto = () => {
+      if (!writtenPhotoPath) return;
+      try {
+        fs.unlinkSync(writtenPhotoPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    const reject = (status: number, error: string) => {
+      discardWrittenPhoto();
+      discardStaged();
+      res.status(status).json({ error });
+    };
+
+    try {
+      const reportId = parsePathId(req.params.reportId);
+      if (reportId === null) {
+        reject(400, "Invalid report ID");
+        return;
+      }
+
+      // Parsed here rather than through the validateBody middleware, and that
+      // is the one real difference from the PATCH routes. The middleware would
+      // answer 400 before this handler ever ran, leaving the staged upload on
+      // disk with nothing left to delete it. Same schema, same strictness, one
+      // frame further in so the cleanup above is in scope.
+      const parsed = CreateFindingMultipartBody.strict().safeParse(req.body);
+      if (!parsed.success) {
+        // Fixed message, no zod detail, matching the rest of this API.
+        reject(400, "Invalid request body");
+        return;
+      }
+      const body = parsed.data;
+
+      // Normalised BEFORE the transaction, deliberately. Decoding a 12MP HEIC
+      // in pure JavaScript takes seconds, and the transaction below holds a row
+      // lock on the report for exactly as long as it runs. Doing this inside it
+      // would make one PM's photo upload block every other edit to the same
+      // report for the duration.
+      if (stagedPath) {
+        const raw = await fs.promises.readFile(stagedPath);
+        const normalised = await normalizePhoto(raw);
+        if (!normalised) {
+          // Names the type the client claimed, because the bytes said nothing
+          // recognisable and "invalid file" is not something a PM standing in a
+          // half-built warehouse can act on. The claimed type is untrusted, so
+          // it is reported as a claim rather than as fact.
+          reject(
+            400,
+            `That file is not a photo this server can read (received "${req.file?.mimetype ?? "unknown"}"). JPEG, PNG and HEIC are accepted.`,
+          );
+          return;
+        }
+
+        const dir = manualPhotoDir(reportId);
+        // Made here, not at module load. storage-paths only mkdirs the fixed
+        // directories when it is first imported, so anything per-report has to
+        // create itself or the write fails with ENOENT on a server that has
+        // been running perfectly well.
+        await fs.promises.mkdir(dir, { recursive: true });
+        // Random, not derived from the finding id, because the file is written
+        // before the row exists. 16 bytes of entropy cannot collide, which
+        // matters more than being able to read the id out of the name: the
+        // ownership check on the read path matches this basename against the
+        // finding's stored path, so a collision across reports would serve one
+        // report's photo under another's URL.
+        const filename = `photo_${randomBytes(16).toString("hex")}.jpg`;
+        writtenPhotoPath = path.join(dir, filename);
+        await fs.promises.writeFile(writtenPhotoPath, normalised);
+      }
+
+      const outcome = await db
+        .transaction(async (tx) => {
+          // ORDER IS THE WHOLE MECHANISM HERE, and getting it backwards is a
+          // silent data bug rather than a failure. Cross-model review of this
+          // card's design caught it before any of this was written.
+          //
+          // The guarded bump goes FIRST because it takes a row lock on the
+          // report, which is what serialises two PMs adding a finding at the
+          // same moment. Reading max(finding_order) before it would let request
+          // B read 5, block on A's lock, watch A commit as revision 11 with
+          // order 6, then have its own guard against revision 11 succeed and
+          // insert a SECOND order 6. Same transaction, duplicate position, no
+          // error anywhere. The unique index added by migration 0009 is the
+          // backstop for the day someone swaps these two statements back.
+          const [bumped] = await tx
+            .update(reportsTable)
+            .set({
+              revision: sql`${reportsTable.revision} + 1`,
+              updatedAt: sql`now()`,
+              updatedBy: req.user?.id ?? null,
+            })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, body.expected_revision),
+              ),
+            )
+            .returning({ id: reportsTable.id });
+
+          // Zero rows means either a stale revision or no such report. Unlike
+          // patchReport, which asks a second question to tell them apart, this
+          // route cannot: it is already inside a transaction that must roll
+          // back either way, and the caller learns which by refetching.
+          if (!bumped) throw new RollbackWith("conflict");
+
+          // Only now, with the report row locked and the caller's revision
+          // proven current, is it safe to ask what the last position is.
+          const [{ maxOrder }] = await tx
+            .select({
+              maxOrder: sql<number>`coalesce(max(${findingsTable.findingOrder}), 0)`,
+            })
+            .from(findingsTable)
+            .where(eq(findingsTable.reportId, reportId));
+
+          const [inserted] = await tx
+            .insert(findingsTable)
+            .values({
+              reportId,
+              findingOrder: Number(maxOrder) + 1,
+              // Null, not "". There is no moment in a video to point at, and
+              // the PDF heading drops its separator rather than printing a gap.
+              timestamp: null,
+              title: body.title,
+              location: body.location,
+              description: body.description,
+              status: body.status,
+              trade: body.trade ?? null,
+              screenshotPath: writtenPhotoPath,
+              source: "manual",
+            })
+            .returning({ id: findingsTable.id });
+
+          return inserted.id;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      if (outcome === "conflict") {
+        reject(409, "This report changed while you were editing it");
+        return;
+      }
+      if (outcome === "not-found") {
+        reject(404, "Report not found");
+        return;
+      }
+
+      const report = await buildReportResponse(reportId);
+      if (!report) {
+        reject(404, "Report not found");
+        return;
+      }
+
+      // The staged upload only, never the written photo: that one is now
+      // referenced by a committed row.
+      discardStaged();
+      // 201, not 200. A row was created, and the client needs to tell that
+      // apart from the PATCH routes that answer 200 with the same body.
+      res.status(201).json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to add finding");
+      // Not `reject`, because the response shape for an unexpected failure is
+      // the generic one this API always sends; the cleanup is the same.
+      discardWrittenPhoto();
+      discardStaged();
+      res.status(500).json({ error: "Failed to add finding" });
+    }
+  },
+);
+
 // PATCH /api/reports/:reportId/findings/:findingId
 router.patch(
   "/:reportId/findings/:findingId",
@@ -954,6 +1193,23 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * The two filename shapes this server ever writes for a finding's image.
+ *
+ * `frame_<n>.jpg` comes from the generation pipeline, one per finding, numbered
+ * from the array index. `photo_<32 hex>.jpg` is a photo a PM uploaded, named
+ * from 16 random bytes.
+ *
+ * An exact alternation of two known shapes, and NOT a general pattern like
+ * `[\w.-]+\.jpg`. This is defence in depth rather than the real gate: the actual
+ * authorization is resolveOwnedScreenshotPath matching the requested basename
+ * against paths this server itself wrote for THIS report, and the served path is
+ * the stored one rather than anything rebuilt from client input. But a
+ * path-serving route is not the place to widen a validator by more than the
+ * feature needs, and adding a third shape should require thinking about it.
+ */
+const SERVABLE_SCREENSHOT_FILENAME = /^(?:frame_\d+|photo_[0-9a-f]{32})\.jpg$/;
+
 // GET /api/reports/:reportId/screenshots/:filename
 router.get(
   "/:reportId/screenshots/:filename",
@@ -966,7 +1222,7 @@ router.get(
     const reportId = parsePathId(req.params.reportId);
     const filename = path.basename(String(req.params.filename));
 
-    if (reportId === null || !filename.match(/^frame_\d+\.jpg$/)) {
+    if (reportId === null || !SERVABLE_SCREENSHOT_FILENAME.test(filename)) {
       res.status(400).json({ error: "Invalid request" });
       return;
     }

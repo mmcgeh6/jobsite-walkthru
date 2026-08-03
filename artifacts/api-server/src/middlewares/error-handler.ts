@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler } from "express";
 import { MulterError } from "multer";
+import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 
 // The fileFilter rejects non-video uploads with this exact message, defined at
 // artifacts/api-server/src/routes/reports.ts. The two MUST stay in sync: if that
@@ -34,7 +35,23 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
 
   if (err instanceof MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
-      res.status(400).json({ error: "Video exceeds the 500MB upload limit" });
+      // Branched on the multipart FIELD NAME, not on the route, because this
+      // handler never sees which route threw. There are two uploads with two
+      // very different limits, and before this branch existed a PM whose 30MB
+      // photo was refused would have been told "Video exceeds the 500MB upload
+      // limit", which is wrong about the file, wrong about the number, and
+      // unactionable.
+      //
+      // `field` is structural rather than a message string, so unlike the
+      // NON_VIDEO_REJECTION_MESSAGE coupling above it cannot drift silently:
+      // renaming the form field breaks the upload itself long before it
+      // reaches here.
+      res.status(400).json({
+        error:
+          err.field === "photo"
+            ? `Photo exceeds the ${Math.round(MAX_PHOTO_BYTES / (1024 * 1024))}MB upload limit`
+            : "Video exceeds the 500MB upload limit",
+      });
       return;
     }
     res.status(400).json({ error: err.message });
