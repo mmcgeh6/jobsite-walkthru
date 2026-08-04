@@ -1,11 +1,38 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import {
+  analyzeVideo,
   resolveVideoMimeType,
   toDisplayName,
   GeminiReportResultSchema,
   GeminiFindingSchema,
   RESPONSE_SCHEMA,
 } from "./gemini";
+
+// The Gemini SDK, stubbed for the whole file.
+//
+// Safe to do at file scope even though most tests below only touch the pure
+// helpers: nothing in this module reaches `ai` until analyzeVideo is called.
+// GEMINI_API_KEY comes from vitest.config.ts, so the module-scope throw is
+// already satisfied.
+//
+// `new GoogleGenAI(...)` against a vi.fn that returns an object works because
+// `new` yields the returned object when the constructor returns one.
+const genai = vi.hoisted(() => ({
+  upload: vi.fn(),
+  get: vi.fn(),
+  generateContent: vi.fn(),
+  remove: vi.fn(),
+}));
+
+vi.mock("@google/genai", () => ({
+  GoogleGenAI: vi.fn(() => ({
+    files: { upload: genai.upload, get: genai.get, delete: genai.remove },
+    models: { generateContent: genai.generateContent },
+  })),
+}));
 
 // resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts. The
 // rest of the module (analyzeVideo) uploads to the Gemini Files API and polls
@@ -219,5 +246,134 @@ describe("GeminiReportResultSchema", () => {
   it("rejects an empty object", () => {
     const result = GeminiReportResultSchema.safeParse({});
     expect(result.success).toBe(false);
+  });
+});
+
+// How the video reaches Gemini, which is a memory question rather than a
+// correctness one.
+//
+// The upload used to be `fs.readFileSync` into a Buffer, then `new Blob([buf])`,
+// which copies. multer accepts up to 500MB, so one upload could hold roughly a
+// gigabyte resident on a Standard 2GB instance that is also the web server and
+// the health check. ADR 0001 called this R3.
+//
+// The SDK's `file` parameter is typed `string | Blob` and streams from disk when
+// given a path, so the fix is to hand it the path. These tests exist to stop the
+// buffering coming back, and they are written so that no version which reads the
+// file itself can pass them.
+describe("analyzeVideo: how the video reaches Gemini", () => {
+  const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    genai.upload.mockResolvedValue({ name: "files/abc123" });
+    genai.get.mockResolvedValue({
+      state: "ACTIVE",
+      uri: "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+    });
+    genai.generateContent.mockResolvedValue({
+      text: JSON.stringify(validResponse),
+    });
+    genai.remove.mockResolvedValue(undefined);
+  });
+
+  it("hands the SDK the file path, not the file's bytes", async () => {
+    await analyzeVideo({
+      videoPath: VIDEO_PATH,
+      mimeType: "video/quicktime",
+      displayName: "walkthrough.mov",
+    });
+
+    expect(genai.upload).toHaveBeenCalledWith({
+      file: VIDEO_PATH,
+      config: {
+        // The .mov gotcha, asserted here rather than only in the pure helper
+        // test: this is the call that actually carries it to Gemini, and Gemini
+        // rejects video/quicktime.
+        mimeType: "video/mov",
+        displayName: "walkthrough.mov",
+      },
+    });
+  });
+
+  // A path that does not exist cannot be read, so an implementation that reads
+  // the file unconditionally to build a Blob fails here with ENOENT, including
+  // the "read it and write a temp file" variant that would satisfy an assertion
+  // about the argument's type.
+  //
+  // Not sufficient on its own: cross-model review pointed out that a read
+  // guarded by `fs.existsSync` slips past this one. That is what the next test
+  // is for.
+  it("never opens the video itself: it works on a path that is not on disk", async () => {
+    const missing = path.join(
+      os.tmpdir(),
+      "gemini-streaming-test-no-such-dir",
+      "walkthrough.mov",
+    );
+    // Guard the guard. If this file ever existed the test would pass for the
+    // wrong reason and prove nothing.
+    expect(fs.existsSync(missing)).toBe(false);
+
+    await expect(
+      analyzeVideo({
+        videoPath: missing,
+        mimeType: "video/mp4",
+        displayName: "walkthrough.mp4",
+      }),
+    ).resolves.toMatchObject({ overall_status: "PARTIALLY READY" });
+  });
+
+  // The load-bearing one, and deliberately run against a file that DOES exist.
+  //
+  // Pointing this at a missing path would make it fail by ENOENT, the same way
+  // the test above does, which proves nothing about the spies: a `vi.spyOn` that
+  // failed to intercept the module's `fs` binding would then sit green forever
+  // and assert nothing. With a real file, a buffering implementation reads it
+  // successfully and the only thing that can fail is the assertion itself.
+  //
+  // All four read entry points, not just readFileSync. Cross-model review found
+  // the gap in an earlier version of this test: it watched readFileSync alone,
+  // so `if (fs.existsSync(p)) await fs.promises.readFile(p)` buffered the whole
+  // video and passed every assertion here. `fs.promises.readFile` is the same
+  // function object as `fs/promises`'s export on Node 22 (checked, not assumed),
+  // so one spy covers both import styles.
+  //
+  // What this proves, stated no wider than it is: nothing in analyzeVideo pulls
+  // the video's bytes in through these four APIs. An implementation determined
+  // to buffer could still reach for a raw file descriptor, and no unit test in
+  // jsdom-free node is going to stop that. The real ceiling on this guarantee is
+  // the memory measurement in QA, on a real upload.
+  it("does not read the video through fs, even when the file is there", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-stream-"));
+    const realVideo = path.join(dir, "walkthrough.mp4");
+    fs.writeFileSync(realVideo, Buffer.from("not really a video, but readable"));
+
+    const spies = {
+      readFileSync: vi.spyOn(fs, "readFileSync"),
+      readFile: vi.spyOn(fs, "readFile"),
+      "promises.readFile": vi.spyOn(fs.promises, "readFile"),
+      createReadStream: vi.spyOn(fs, "createReadStream"),
+    };
+
+    try {
+      await analyzeVideo({
+        videoPath: realVideo,
+        mimeType: "video/mp4",
+        displayName: "walkthrough.mp4",
+      });
+
+      const touchedTheVideo = Object.entries(spies)
+        .filter(([, spy]) =>
+          spy.mock.calls.some(([target]) => target === realVideo),
+        )
+        .map(([name]) => name);
+
+      // Named rather than a bare boolean, so a failure says WHICH door was used
+      // instead of only that one was.
+      expect(touchedTheVideo).toEqual([]);
+    } finally {
+      for (const spy of Object.values(spies)) spy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

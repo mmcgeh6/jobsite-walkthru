@@ -1,5 +1,4 @@
 import { GoogleGenAI } from "@google/genai";
-import fs from "fs";
 import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
@@ -198,11 +197,24 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
   const resolvedMimeType = resolveVideoMimeType(input.mimeType);
   logger.info({ videoPath: input.videoPath, mimeType: resolvedMimeType }, "Uploading video to Gemini Files API");
 
-  const videoBuffer = fs.readFileSync(input.videoPath);
-  const videoBlob = new Blob([videoBuffer], { type: resolvedMimeType });
-
+  // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`, and
+  // given a path the SDK streams it from disk.
+  //
+  // This used to be `fs.readFileSync` into a Buffer and then `new Blob([buf])`,
+  // which copies rather than wraps. multer accepts up to 500MB
+  // (`routes/reports.ts`), so a single walkthrough could hold roughly a gigabyte
+  // resident on the Standard 2GB instance that is also the web server and the
+  // thing answering Render's health check. ADR 0001 predicted it as R3 and it
+  // stayed in the code through the async rewrite, because moving the work into a
+  // background job changed WHEN it ran, not how much memory it took.
+  //
+  // Compression (card 86bb0vkgf) does not remove this: a smaller video read
+  // whole is still read whole. Only not reading it does.
+  //
+  // mimeType stays explicit. Left to infer from the extension, a .mov would go
+  // up as video/quicktime, which Gemini rejects — see resolveVideoMimeType.
   const uploadedFile = await ai.files.upload({
-    file: videoBlob,
+    file: input.videoPath,
     config: {
       mimeType: resolvedMimeType,
       displayName: toDisplayName(input.displayName),
