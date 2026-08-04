@@ -145,10 +145,20 @@ controllable.
   (`execSync` ffmpeg, `readFileSync` video), starving even `/healthz` → Render restarts
   the instance mid-job. The worker split is mandatory, not optional. (`reports.ts`,
   `frame-extractor.ts`, `gemini.ts`)
+  **RESOLVED.** Both halves are gone: `execSync` became async `spawn` (PR #27)
+  and the synchronous `readFileSync` of the video became a streamed upload
+  (card `86bb80pb0`). Nothing on the report path blocks the event loop now, and
+  the in-process job runner with concurrency 1 replaced the worker split this
+  risk called mandatory. See R11 for why that split stayed unbuilt.
 - **R2 — 15-min inline request** won't survive cellular / proxy timeouts; the async
   `202 + poll` model replaces it. Verify Render's actual request timeout regardless.
 - **R3 — OOM:** 500MB `readFileSync` + Blob ≈ 1GB+ per request; gated on the
   compression/streaming fix.
+  **Streaming half RESOLVED 2026-08-04** (card `86bb80pb0`): `gemini.ts` hands
+  the SDK the file path, so peak upload memory is a constant ~16MB rather than
+  ~2x the file. The compression half is still open (card `86bb0vkgf`). Note the
+  resolution is only as durable as `@google/genai`'s uploader, which no test in
+  the repo can gate — see the Gemini bullet in CLAUDE.md's Gotchas.
 - **R4 — public unauthenticated `/generate`** on a public URL = DoS + Gemini
   cost-amplification. Auth + rate limit before it goes public.
 - **R5 — storage path coupling:** code hardcodes `process.cwd()/uploads`. Fine behind a

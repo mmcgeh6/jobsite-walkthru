@@ -21,6 +21,7 @@ have been re-estimated after reading the code:
 | `86bb0vk6y` editable fields | 5 | **8** | Six layers, the product's first write path, and a migration. |
 | `86bb0vk99` manual finding + photo | 3 | **8** | New route, migration, codegen, PDF renderer, and an image format problem nobody had looked for. |
 | `86bb0vkrm` field testing | 5 | **2** | The opposite direction: the substance had already left the card into two others, leaving re-execution and a verdict. |
+| `86bb0vk50` unify statuses | 3 | **5** (unreconciled) | Sized from the description as mechanical renaming. It also carried a data migration for existing rows. Its body still says 3 while its Story Points field says 5, and nobody reconciled them. |
 
 Three of four moved up. The one that moved down did so because work had been
 split out, not because the estimate was generous.
@@ -52,18 +53,19 @@ migration, no new UI.
 
 ### 3 points
 
-**`86bb0vk50` Unify statuses** (U=1 C=1 V=3, though see the caveat). Mechanical
-work across many files: DB enum, Gemini response schema, `openapi.yaml`, UI
-badges, PDF badges, plus a data migration for existing rows. Every individual
-change is obvious; there are just a lot of them and they must not disagree.
+**No settled anchor yet.** The obvious candidate, `86bb0vk50` (unify statuses),
+disagrees with itself: its body says 3 and its Story Points field says 5, and
+what it actually touched argues for 5. It is listed in the table above as a
+mis-estimate rather than here as a reference, because an anchor a reader has to
+be warned about is not an anchor.
 
-Caveat, recorded rather than hidden: this card's body says 3 and its ClickUp
-Story Points field says 5. They were never reconciled. Given what it actually
-touched, 5 is the more honest number, and it is listed here as a 3 only because
-that is what its sizing line claims. **Do not treat this anchor as settled**;
-prefer `86bb0vk3r` when sizing something in this range.
+Until a real one exists, size the gap between the 2 and the 5 by shape: a 3 is
+high volume and low complexity with no open question, touching several files
+that all have to agree but where each individual edit is obvious. A card that
+changes the API contract is not a 3, because the codegen fan-out puts a floor
+under it.
 
-Shape: high volume, low complexity, no open question.
+If you ship something that lands here, record it and delete this note.
 
 ### 5 points
 

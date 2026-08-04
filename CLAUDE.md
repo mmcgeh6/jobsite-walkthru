@@ -205,6 +205,17 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
+- **The video upload is bounded only by the SDK, and nothing in CI checks that.**
+  `gemini.ts` hands `ai.files.upload` the file _path_ rather than bytes, because
+  `@google/genai` 2.6.0 chunk-reads a string path (`fs.open` + 8MB
+  `FileHandle.read`). `gemini.test.ts` cannot protect this: it `vi.mock`s
+  `@google/genai` outright, so the streaming tests stay green no matter what the
+  real uploader does. The dependency is ranged `^2.6.0`. A bump that normalises
+  a path into a Blob restores the roughly 1GB-per-report OOM (ADR 0001 R3) with
+  the whole suite, typecheck and both artifact gates green. Re-read
+  `dist/node`'s uploader when bumping it. Passing `mimeType` explicitly is also
+  required, not defensive: multer's `dest:` writes extensionless filenames, so
+  the SDK's inference returns undefined and the upload throws.
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.
 

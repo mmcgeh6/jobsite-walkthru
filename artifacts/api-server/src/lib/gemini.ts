@@ -197,8 +197,7 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
   const resolvedMimeType = resolveVideoMimeType(input.mimeType);
   logger.info({ videoPath: input.videoPath, mimeType: resolvedMimeType }, "Uploading video to Gemini Files API");
 
-  // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`, and
-  // given a path the SDK streams it from disk.
+  // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`.
   //
   // This used to be `fs.readFileSync` into a Buffer and then `new Blob([buf])`,
   // which copies rather than wraps. multer accepts up to 500MB
@@ -206,13 +205,31 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
   // resident on the Standard 2GB instance that is also the web server and the
   // thing answering Render's health check. ADR 0001 predicted it as R3 and it
   // stayed in the code through the async rewrite, because moving the work into a
-  // background job changed WHEN it ran, not how much memory it took.
+  // background job changed WHEN it ran, not how much memory it took. It was also
+  // a SYNCHRONOUS 500MB read, so it blocked the event loop while it happened.
   //
   // Compression (card 86bb0vkgf) does not remove this: a smaller video read
   // whole is still read whole. Only not reading it does.
   //
-  // mimeType stays explicit. Left to infer from the extension, a .mov would go
-  // up as video/quicktime, which Gemini rejects — see resolveVideoMimeType.
+  // **Verified against @google/genai 2.6.0, and this is the load-bearing claim
+  // no test in this repo can hold.** A string path goes through `fs.open` plus
+  // chunked `FileHandle.read` at MAX_CHUNK_SIZE (8MB, so roughly 16MB live once
+  // each chunk is copied into a Blob), never a whole-file read. The Blob branch
+  // in the same uploader slices a Blob that is already entirely in memory. The
+  // dependency is ranged `^2.6.0`, so a minor bump arrives on any install: if a
+  // future version normalises a path into a Blob first, the ~1GB regression
+  // returns with the whole suite green, because gemini.test.ts mocks this SDK
+  // outright. Re-read `dist/node`'s uploader when bumping it.
+  //
+  // mimeType stays explicit, and it is not optional. multer's `dest:` writes a
+  // random extensionless filename, so the SDK's extension inference yields
+  // undefined and `files.upload` throws "Can not determine mimeType". The
+  // video/quicktime hazard lives in resolveVideoMimeType, not here.
+  //
+  // One thing the path branch adds on the wire: the SDK derives an
+  // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
+  // omitted. Harmless only because that basename is multer's random hex. Do not
+  // give VIDEOS_DIR human-readable filenames without revisiting this.
   const uploadedFile = await ai.files.upload({
     file: input.videoPath,
     config: {
