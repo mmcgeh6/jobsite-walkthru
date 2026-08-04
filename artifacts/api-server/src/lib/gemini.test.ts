@@ -50,19 +50,25 @@ vi.mock("@google/genai", () => ({
 // working: these tests create and delete real temp files.
 const fsReads = vi.hoisted(() => {
   const calls: Array<[string, unknown]> = [];
+  const record =
+    <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
+    (...args: Parameters<T>) => {
+      calls.push([name, args[0]]);
+      return fn(...args);
+    };
+
   const factory = async (importOriginal: () => Promise<typeof import("fs")>) => {
     const actual = await importOriginal();
-    const record =
-      <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
-      (...args: Parameters<T>) => {
-        calls.push([name, args[0]]);
-        return fn(...args);
-      };
     const patched = {
       ...actual,
       readFileSync: record("readFileSync", actual.readFileSync),
       readFile: record("readFile", actual.readFile),
       createReadStream: record("createReadStream", actual.createReadStream),
+      // Node 19+. `await (await openAsBlob(p)).arrayBuffer()` materialises the
+      // whole file without touching any of the four above.
+      ...(actual.openAsBlob
+        ? { openAsBlob: record("openAsBlob", actual.openAsBlob) }
+        : {}),
       promises: {
         ...actual.promises,
         readFile: record("promises.readFile", actual.promises.readFile),
@@ -70,13 +76,33 @@ const fsReads = vi.hoisted(() => {
     };
     return { ...patched, default: patched };
   };
-  return { calls, factory };
+
+  const promisesFactory = async (
+    importOriginal: () => Promise<typeof import("fs/promises")>,
+  ) => {
+    const actual = await importOriginal();
+    const patched = {
+      ...actual,
+      readFile: record("fs/promises.readFile", actual.readFile),
+      // `open` too: a FileHandle's own readFile buffers the same way, one hop
+      // further out.
+      open: record("fs/promises.open", actual.open),
+    };
+    return { ...patched, default: patched };
+  };
+
+  return { calls, factory, promisesFactory };
 });
 
-// Both specifiers: vitest treats "fs" and "node:fs" as different modules, so
-// mocking one leaves the other as a door.
+// Four specifiers, because vitest keys mocks by specifier and each of these is a
+// separate module record. Mocking "fs" does NOT intercept an import from
+// "fs/promises", which is how the third round of this test still let a buffering
+// read through: `import { readFile } from "node:fs/promises"` resolved to an
+// untouched module.
 vi.mock("fs", fsReads.factory);
 vi.mock("node:fs", fsReads.factory);
+vi.mock("fs/promises", fsReads.promisesFactory);
+vi.mock("node:fs/promises", fsReads.promisesFactory);
 
 // resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts. The
 // rest of the module (analyzeVideo) uploads to the Gemini Files API and polls
@@ -377,10 +403,17 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
   // and a failure still names which door was used.
   //
   // What this proves, stated no wider than it is: nothing reachable from
-  // analyzeVideo pulls bytes in through fs's four buffering entry points. An
-  // implementation determined to buffer could still open a raw file descriptor,
-  // and no unit test is going to stop that. The real ceiling on this guarantee
-  // is the memory measurement against a live upload.
+  // analyzeVideo pulls bytes in through fs's buffering entry points, across
+  // every specifier those are importable from.
+  //
+  // What is left, enumerated rather than hand-waved, because "an implementation
+  // could still find a way" is not a ceiling anyone can act on: raw descriptor
+  // APIs (`openSync` plus `readSync`/`readv`), `createRequire("fs")`,
+  // `process.getBuiltinModule("fs")`, a worker thread outside vitest's module
+  // graph, and a child process that hands back bytes. Every one of those is a
+  // deliberate act rather than a slip, which is the line this test draws. The
+  // real ceiling on the guarantee is the memory measurement against a live
+  // upload.
   it("does not read the video through fs, even when the file is there", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-stream-"));
     const realVideo = path.join(dir, "walkthrough.mp4");
