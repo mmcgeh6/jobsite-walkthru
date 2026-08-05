@@ -26,10 +26,12 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * behind them on the same event loop.
  *
  * NOT WIRED UP YET, and that is deliberate rather than abandoned. Nothing calls
- * `startDropboxSyncPoller`; `index.ts` is untouched. It starts beside
- * `kickJobRunner` there once the REST uploader exists, because a poller running
- * against an uploader that does not exist would dead-letter reports for a
- * reason that is not their fault. Card 86bb0vkkq.
+ * `startDropboxSyncPoller`; `index.ts` is untouched. The uploader it was waiting
+ * on now exists (`dropbox-client.ts`), so the remaining precondition is no
+ * longer a missing module: it is the live run against the real account, and the
+ * answer on the Dropbox app's Access Type. An App-folder-scoped app cannot see
+ * the configured root, and starting the poller before that is settled would push
+ * client deliverables into a folder nobody at TME opens. Card 86bb0vkkq.
  *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
@@ -128,8 +130,8 @@ export class DropboxSyncError extends Error {
 }
 
 /**
- * Implemented by the REST client, still to be written under card 86bb0vkkq.
- * Nothing here knows about HTTP.
+ * Implemented by `dropbox-client.ts`, which is the only file in the sweeper that
+ * knows about HTTP. Nothing here does.
  *
  * BOTH METHODS TAKE AN AbortSignal, AND THAT IS NOT OPTIONAL POLITENESS.
  *
