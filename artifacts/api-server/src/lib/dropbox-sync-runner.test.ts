@@ -95,6 +95,7 @@ function makeHarness(
     recordDropboxPath: track("recordDropboxPath", undefined),
     recordSuccess: track("recordSuccess", undefined),
     recordPermanentFailure: track("recordPermanentFailure", undefined),
+    deadLetter: track("deadLetter", undefined),
     recordTransientFailure: track("recordTransientFailure", undefined),
     release: track("release", undefined),
   } as unknown as Harness["store"];
@@ -419,9 +420,13 @@ describe("runDropboxSyncTick", () => {
   });
 
   it("dead-letters an oversized PDF immediately instead of retrying it", async () => {
-    // Retrying cannot make a file smaller, so a transient classification here
-    // would burn the whole retry budget one attempt at a time before giving the
-    // operator the same answer.
+    // "Immediately" is load-bearing and this test used to lie about it. It
+    // asserted recordPermanentFailure, which INCREMENTS, so the report would
+    // have been re-rendered and re-rejected on five successive ticks before
+    // reaching the same answer. Retrying cannot make a file smaller, and four
+    // extra pdfkit runs on the event loop are four a PM's download waits behind.
+    // Found by the outside voice, which is the seventh instance on this repo of
+    // a test name promising what its assertions never checked.
     const h = makeHarness({ sizeBytes: 500 * 1024 * 1024 });
 
     const result = await runDropboxSyncTick(h.deps);
@@ -432,10 +437,28 @@ describe("runDropboxSyncTick", () => {
       classification: "permanent",
     });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
-    expect(h.store.recordPermanentFailure).toHaveBeenCalledWith(
+    expect(h.store.deadLetter).toHaveBeenCalledWith(
       7,
       expect.stringContaining("ceiling"),
     );
+    // The incrementing path would take five ticks to get here.
+    expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+  });
+
+  it("still uses the counting path for a fault that might not recur", async () => {
+    // The two are not interchangeable. A path Dropbox rejected could be a
+    // transient server-side quirk as easily as a real problem with the name, so
+    // it earns the retry budget. A file over the size ceiling cannot be either.
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("malformed path", "permanent");
+      }),
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.recordPermanentFailure).toHaveBeenCalled();
+    expect(h.store.deadLetter).not.toHaveBeenCalled();
   });
 
   /**

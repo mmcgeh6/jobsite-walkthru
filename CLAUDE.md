@@ -203,6 +203,24 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   browser via `chromium.executablePath()` rather than globbing the cache: this
   machine holds several builds and launching a mismatched one segfaults.
 
+- **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing
+  that executes the Dropbox sweeper's SQL, and it is manual for the same reason
+  the mobile gate is.** `pnpm test` has no Postgres, so not one line of
+  `dropbox-sync-store.ts` is reachable by the suite; the sweeper's rules were
+  deliberately put in `dropbox-sync-runner.ts` behind injected dependencies
+  precisely because of that. What is left in SQL is still real: the marking
+  statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
+  gate applies every committed migration to PGlite and then runs those
+  statements, including a section that reproduces a bug against the unguarded
+  marking statement and proves the guarded one refuses it. It also greps
+  `dropbox-sync-store.ts` for the statements it copied, so editing the store
+  without editing the gate fails the gate rather than silently testing a stale
+  copy. PGlite is not a repo dependency (`pnpm add` rewrites
+  `pnpm-workspace.yaml` wholesale), so it resolves one already on the machine
+  and exits 2 with a loud message when there is none. Run it after any change to
+  that file: `npm install --no-save @electric-sql/pglite` then `node
+artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`.
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 - **The video upload is bounded only by the SDK, and nothing in CI checks that.**

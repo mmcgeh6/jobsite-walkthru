@@ -70,6 +70,7 @@ export interface DropboxSyncStore {
   recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
   recordSuccess(reportId: number, syncedRevision: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
+  deadLetter(reportId: number, message: string): Promise<void>;
   recordTransientFailure(
     reportId: number,
     message: string,
@@ -102,6 +103,24 @@ export interface DropboxSyncStore {
  *
  * The `IS NULL` filter is also what stops this rewriting every already-marked
  * row on every tick.
+ *
+ * THE `WHERE` ON THE `DO UPDATE` IS NOT REDUNDANT WITH THE `WHERE` ON THE
+ * `SELECT`, and the outside voice found the gap. The two run at different
+ * moments: the SELECT decides which rows to offer, the DO UPDATE applies them
+ * after Postgres has taken the row lock. A success committing in between leaves
+ * this statement about to stamp `behind_since` on a row that is now IN SYNC.
+ *
+ * The damage is not the stray timestamp, it is what happens next. The SELECT
+ * above only anchors rows whose `behind_since IS NULL`, so on that report's next
+ * edit it keeps the stale anchor instead of getting a fresh one. If the stale
+ * value is older than the ceiling, the ceiling fires on the first tick and the
+ * report is uploaded mid-edit, which is precisely what the quiet period exists
+ * to prevent. Re-checking both conditions under the lock closes it.
+ *
+ * Executed against a real Postgres engine by
+ * `artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`, which also asserts
+ * that the unguarded version reproduces the bug. `pnpm run test` cannot reach
+ * any of this.
  */
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`
@@ -115,6 +134,10 @@ async function markReportsBehind(epoch: Date): Promise<number> {
     ON CONFLICT (report_id) DO UPDATE
        SET behind_since = coalesce(report_dropbox_syncs.behind_since, now()),
            updated_at   = now()
+     WHERE report_dropbox_syncs.behind_since IS NULL
+       AND coalesce(report_dropbox_syncs.synced_revision, -1) <> (
+             SELECT r2.revision FROM reports r2
+              WHERE r2.id = report_dropbox_syncs.report_id)
   `);
   return result.rowCount ?? 0;
 }
@@ -256,6 +279,26 @@ async function recordDropboxPath(
  * and `retry_after = null` releases the lease. Both counters go to zero: the
  * transient one because Dropbox is evidently working, the permanent one because
  * a report that just uploaded is by definition not unpushable.
+ *
+ * `behind_since` IS CLEARED EVEN WHEN THE REVISION JUST UPLOADED IS ALREADY
+ * STALE, and that is deliberate rather than an oversight. The outside voice
+ * argued the anchor should be preserved when a PM's edit lands mid-upload, and
+ * preserving it is actively worse.
+ *
+ * Work it through. A PM edits every 90 seconds, so the quiet period never
+ * elapses and only the ceiling can deliver anything. The ceiling fires at
+ * anchor + 10 minutes and the report goes out. Preserve the anchor and it is
+ * still 10 minutes old on the very next tick, so the ceiling fires again, and
+ * again, every 30 seconds for as long as that PM keeps working. The general
+ * contractor's folder churns with a new version twice a minute, which is the
+ * exact behaviour the quiet period was built to stop.
+ *
+ * Clearing it means the report's next behind-life is anchored by the next tick's
+ * marking statement, so it is delivered again at most 10 minutes later. That is
+ * what "syncs at least every ten minutes while under continuous edit" means, and
+ * it is a success criterion of this card rather than a compromise. The window
+ * where the row is behind with a null anchor closes inside one tick, because
+ * `markReportsBehind` runs before `listCandidates` on every pass.
  */
 async function recordSuccess(
   reportId: number,
@@ -323,6 +366,31 @@ async function recordTransientFailure(
 }
 
 /**
+ * Stop trying, now, in one write.
+ *
+ * For a fault that retrying cannot change: a rendered PDF over the single-shot
+ * upload ceiling is the case that exists. `recordPermanentFailure` increments,
+ * so it takes MAX_PERMANENT_SYNC_FAILURES ticks to reach the same place, and the
+ * outside voice caught that the code said "immediately" while doing that. Five
+ * renders and five rejected uploads produce the same answer more slowly and put
+ * four extra pdfkit runs on the event loop for nothing.
+ *
+ * Sets the counter TO the cap rather than past it, so `permanent_failures`
+ * stays readable as a count and the candidate query's `< MAX` still excludes it.
+ */
+async function deadLetter(reportId: number, message: string): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      permanentFailures: MAX_PERMANENT_SYNC_FAILURES,
+      retryAfter: null,
+      lastError: message,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
  * Give the lease back without judging anything. Used when the work did not
  * happen for a reason that is nobody's fault, the render race being the one
  * that occurs: `ensureFreshPdf` exhausted its attempts and handed back a stale
@@ -346,6 +414,7 @@ export const dropboxSyncStore: DropboxSyncStore = {
   recordDropboxPath,
   recordSuccess,
   recordPermanentFailure,
+  deadLetter,
   recordTransientFailure,
   release,
 };

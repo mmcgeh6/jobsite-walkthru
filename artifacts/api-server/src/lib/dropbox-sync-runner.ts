@@ -345,11 +345,18 @@ async function syncOne(
     const bytes = await deps.pdfSizeBytes(localPath);
     const maxBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
     if (bytes > maxBytes) {
-      return await failPermanently(
-        deps,
-        candidate,
-        `rendered PDF is ${bytes} bytes, above the ${maxBytes} byte ceiling for a single-shot upload`,
+      // Dead-lettered in ONE write, not counted towards the cap one tick at a
+      // time. Retrying cannot make a file smaller, so the increment path would
+      // reach the same answer five ticks later having run four more pdfkit
+      // renders on the event loop for nothing. The outside voice caught that
+      // this said "immediately" while doing the slow thing.
+      const reason = `rendered PDF is ${bytes} bytes, above the ${maxBytes} byte ceiling for a single-shot upload`;
+      await store.deadLetter(reportId, reason);
+      logger.error(
+        { reportId, bytes, maxBytes },
+        "a report PDF is too large to push to Dropbox; it will not be retried",
       );
+      return { kind: "failed", reportId, classification: "permanent" };
     }
 
     const folder = dropboxPath.slice(0, dropboxPath.lastIndexOf("/"));
