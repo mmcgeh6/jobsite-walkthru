@@ -1,17 +1,23 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   runDropboxSyncTick,
   startDropboxSyncPoller,
-  dropboxPdfPath,
+  dropboxRelativePdfPath,
+  joinDropboxPath,
   transientBackoffMs,
   DropboxSyncError,
   SYNC_CANDIDATE_WINDOW,
+  SYNC_LEASE_SECONDS,
+  SYNC_TICK_MS,
+  BACKOFF_CEILING_MS,
+  RENDER_RACE_RETRY_MS,
   type DropboxSyncDeps,
 } from "./dropbox-sync-runner";
 import {
   SYNC_QUIET_PERIOD_MS,
   SYNC_CEILING_MS,
 } from "./dropbox-sync-eligibility";
+import { logger } from "./logger";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
 /**
@@ -24,14 +30,35 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * mocked module turns states into props you set, while a fake of the seam still
  * has to be reached by real control flow.
  *
+ * ASSERT THE ARGUMENTS, NOT JUST THE CALL. An earlier version of this file
+ * checked that `claim` happened and not what it was given, that `ensureFreshPdf`
+ * ran and not for which report, and that a path was recorded and not which path.
+ * A review found seven mutants that survived it, the worst being "render report
+ * 1 and upload it under report 2's name": every test stayed green while the
+ * general contractor received another jobsite's document. `expect.any(Number)`
+ * is how a test looks thorough and proves nothing.
+ *
  * What this file CANNOT prove, stated so nobody reads more into a green run than
  * is there: the SQL in `dropbox-sync-store.ts`. The marking statement, the epoch
- * filter and the claim's exclusion are executed only in the PGlite QA run, which
- * is part of this card for exactly that reason.
+ * filter and the claim's exclusion are executed only by
+ * `scripts/dropbox-sync-sql-gate.mjs`, which is part of this card for exactly
+ * that reason.
  */
 
 const BASE = 1_000_000_000_000;
 const t = (ms: number) => new Date(ms);
+const ROOT = "/TME - Houston Sales Folder/_Site Visits";
+// Deliberately NOT the unix epoch. With `new Date(0)` here, an implementation
+// that ignores the configured value and hardcodes `new Date(0)` produces the
+// identical call and the assertion proves nothing. Mutation testing found it.
+const EPOCH = new Date("2026-07-01T00:00:00.000Z");
+
+// The logger is spied on in places. Restoring per test rather than at the end
+// of a test body: a failing assertion would otherwise skip the restore and
+// leave every later test running against a stubbed logger.
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function makeCandidate(over: Partial<SyncCandidate> = {}): SyncCandidate {
   return {
@@ -40,6 +67,7 @@ function makeCandidate(over: Partial<SyncCandidate> = {}): SyncCandidate {
     reportUpdatedAt: t(BASE),
     behindSince: t(BASE),
     dropboxPath: null,
+    projectId: 4,
     projectName: "Willow Bend",
     permanentFailures: 0,
     transientFailures: 0,
@@ -56,6 +84,7 @@ interface Harness {
   };
   ensureFreshPdf: ReturnType<typeof vi.fn>;
   order: string[];
+  renderInFlight: () => boolean;
 }
 
 function makeHarness(
@@ -64,11 +93,13 @@ function makeHarness(
     now?: Date;
     pdfRevision?: number | null;
     claimed?: boolean;
-    renderInFlight?: boolean;
+    /** A function so a test can flip it mid-tick. */
+    renderInFlight?: () => boolean;
     localPath?: string | null;
     sizeBytes?: number;
     uploadPdf?: ReturnType<typeof vi.fn>;
     ensureFolder?: ReturnType<typeof vi.fn>;
+    config?: Partial<DropboxSyncDeps["config"]>;
   } = {},
 ): Harness {
   const order: string[] = [];
@@ -101,8 +132,16 @@ function makeHarness(
   } as unknown as Harness["store"];
 
   const uploader = {
-    ensureFolder: options.ensureFolder ?? track("ensureFolder", undefined),
-    uploadPdf: options.uploadPdf ?? track("uploadPdf", undefined),
+    ensureFolder:
+      options.ensureFolder ??
+      vi.fn(async () => {
+        order.push("ensureFolder");
+      }),
+    uploadPdf:
+      options.uploadPdf ??
+      vi.fn(async () => {
+        order.push("uploadPdf");
+      }),
   };
 
   const ensureFreshPdf = vi.fn(async () => {
@@ -112,80 +151,133 @@ function makeHarness(
       : options.localPath;
   });
 
+  const renderInFlight = options.renderInFlight ?? (() => false);
+
   const deps: DropboxSyncDeps = {
     store: store as unknown as DropboxSyncStore,
     uploader,
     ensureFreshPdf,
-    isRenderInFlight: () => options.renderInFlight ?? false,
+    isRenderInFlight: renderInFlight,
     pdfSizeBytes: async () => options.sizeBytes ?? 40_000,
     config: {
-      rootFolder: "/TME - Houston Sales Folder/_Site Visits",
-      syncEpoch: t(0),
+      rootFolder: ROOT,
+      syncEpoch: EPOCH,
+      ...options.config,
     },
   };
 
-  return { deps, store, uploader, ensureFreshPdf, order };
+  return { deps, store, uploader, ensureFreshPdf, order, renderInFlight };
 }
 
-describe("dropboxPdfPath", () => {
+describe("dropboxRelativePdfPath", () => {
   it("puts the jobsite in the folder AND in the filename", () => {
     // The filename matters as much as the folder. On disk nobody opens
     // /var/data, so a path of serial numbers costs nothing. In Dropbox the path
     // IS the artefact and a general contractor reads it.
-    expect(
-      dropboxPdfPath(
-        "/TME - Houston Sales Folder/_Site Visits",
-        7,
-        "Willow Bend",
-      ),
-    ).toBe(
-      "/TME - Houston Sales Folder/_Site Visits/willow-bend/willow-bend-report-7.pdf",
+    expect(dropboxRelativePdfPath(7, 4, "Willow Bend")).toBe(
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
-  it("falls back to the report id when nothing survives slugification", () => {
-    // slugifyProjectName returns "" here, and its own doc comment says callers
-    // must handle that. Interpolating it directly would produce a path with an
-    // empty segment, which Dropbox would either reject or file somewhere nobody
-    // expects.
-    const path = dropboxPdfPath("/_Site Visits", 7, "現場");
+  it("is RELATIVE, carrying no root folder", () => {
+    // Frozen into dropbox_path, so anything in it can never be changed again.
+    // The root is a config value that spike 86bb8k2c4 is expected to change, and
+    // freezing it would split the population across two roots for ever.
+    const relative = dropboxRelativePdfPath(7, 4, "Willow Bend");
 
-    expect(path).toBe("/_Site Visits/report-7/report-7.pdf");
-    expect(path).not.toContain("//");
+    expect(relative.startsWith("/")).toBe(false);
+    expect(relative).not.toContain("_Site Visits");
   });
 
-  it("collapses three spellings of one jobsite into one folder", () => {
-    const folders = ["Willow Bend", "willow bend", "Willow-Bend"].map((name) =>
-      dropboxPdfPath("/_Site Visits", 1, name).split("/").at(-2),
+  /**
+   * The finding that mattered most in this review, because it is a product
+   * failure rather than a bug.
+   *
+   * `projects.name` has no unique constraint and the generate flow creates a
+   * project from a PM's free text, so two rows can share a name and NOT be the
+   * same jobsite. Keying the folder on the slug alone put two jobsites'
+   * deliverables in one folder that a general contractor reads. Nothing
+   * overwrote anything, because the report id is in the filename, which is
+   * precisely what made it silent.
+   */
+  it("never puts two different jobsites in one folder, even with identical names", () => {
+    const first = dropboxRelativePdfPath(1, 4, "Willow Bend");
+    const second = dropboxRelativePdfPath(2, 9, "Willow Bend");
+
+    expect(first.split("/")[0]).not.toBe(second.split("/")[0]);
+  });
+
+  it("still collapses three spellings of the SAME jobsite into one folder", () => {
+    // Same project row, so this is one jobsite by definition rather than by
+    // guessing from a string.
+    const folders = ["Willow Bend", "willow bend", "Willow-Bend"].map(
+      (name) => dropboxRelativePdfPath(1, 4, name).split("/")[0],
     );
 
     expect(new Set(folders).size).toBe(1);
   });
 
-  it("gives two reports for one jobsite two filenames in one folder", () => {
-    // The whole reason the id is in the filename. Without it the second report
-    // for a jobsite silently overwrites the first in the client's folder.
-    const first = dropboxPdfPath("/_Site Visits", 1, "Willow Bend");
-    const second = dropboxPdfPath("/_Site Visits", 2, "Willow Bend");
+  it("falls back to ids when nothing survives slugification", () => {
+    // slugifyProjectName returns "" here, and its own doc comment says callers
+    // must handle that. Interpolating it would produce an empty path segment.
+    const path = dropboxRelativePdfPath(7, 4, "現場");
 
-    expect(first).not.toBe(second);
-    expect(first.split("/").at(-2)).toBe(second.split("/").at(-2));
+    expect(path).toBe("project-4/report-7.pdf");
+    expect(path).not.toContain("//");
   });
 
+  it("gives two reports for one jobsite two filenames in one folder", () => {
+    const first = dropboxRelativePdfPath(1, 4, "Willow Bend");
+    const second = dropboxRelativePdfPath(2, 4, "Willow Bend");
+
+    expect(first).not.toBe(second);
+    expect(first.split("/")[0]).toBe(second.split("/")[0]);
+  });
+
+  it("bounds a pasted name so the path cannot be born invalid", () => {
+    // Dropbox caps a component at 255 characters and nothing upstream bounds
+    // the name: new_project_name has no maxLength in the spec. An over-long
+    // path would be frozen into dropbox_path and stay broken even after
+    // somebody shortened the name, because nothing recomputes.
+    const path = dropboxRelativePdfPath(7, 4, "A".repeat(600));
+
+    for (const segment of path.split("/")) {
+      expect(segment.length).toBeLessThan(255);
+    }
+  });
+});
+
+describe("joinDropboxPath", () => {
   it("normalises a root folder however it was typed into the dashboard", () => {
-    const expected = "/_Site Visits/willow-bend/willow-bend-report-1.pdf";
+    const expected = "/_Site Visits/willow-bend-4/willow-bend-report-1.pdf";
+    const relative = dropboxRelativePdfPath(1, 4, "Willow Bend");
 
     for (const root of ["_Site Visits", "/_Site Visits", "/_Site Visits/"]) {
-      expect(dropboxPdfPath(root, 1, "Willow Bend")).toBe(expected);
+      expect(joinDropboxPath(root, relative)).toBe(expected);
+    }
+  });
+
+  /**
+   * The empty string is the dangerous value, not a merely invalid one. It would
+   * yield a root of "/", so the sweeper would create jobsite folders at the TOP
+   * LEVEL of the client's Dropbox, which their whole organisation can see. The
+   * value is typed into the Render dashboard by hand because render.yaml never
+   * syncs, so a missing variable is the expected failure, not an exotic one.
+   */
+  it("refuses a root that normalises to nothing", () => {
+    for (const root of ["", "/", "///"]) {
+      expect(() => joinDropboxPath(root, "a/b.pdf")).toThrow(/top level/);
     }
   });
 });
 
 describe("transientBackoffMs", () => {
   it("waits longer than the tick even on the first failure", () => {
-    // A backoff below the tick interval is not a backoff; the report would be
-    // retried on the very next pass.
-    expect(transientBackoffMs(0)).toBeGreaterThan(30_000);
+    // Against the CONSTANT, not the literal 30_000 it happens to equal today.
+    // Raising SYNC_TICK_MS is a plausible tuning change, and against a literal
+    // this test would stay green while the relation its name states was broken:
+    // a backoff below the tick expires before the next pass and is a no-op.
+    expect(transientBackoffMs(0)).toBeGreaterThan(SYNC_TICK_MS);
   });
 
   it("doubles", () => {
@@ -194,20 +286,15 @@ describe("transientBackoffMs", () => {
   });
 
   it("stops at a ceiling instead of growing without bound", () => {
-    // A curve with no ceiling means an outage that lasted a day leaves every
-    // report waiting days after Dropbox came back.
     expect(transientBackoffMs(50)).toBe(transientBackoffMs(500));
-    expect(transientBackoffMs(500)).toBeLessThanOrEqual(30 * 60_000);
+    expect(transientBackoffMs(500)).toBeLessThanOrEqual(BACKOFF_CEILING_MS);
     expect(Number.isFinite(transientBackoffMs(1000))).toBe(true);
   });
 });
 
 describe("runDropboxSyncTick", () => {
   it("yields the moment a person's render is in flight, before touching the database", async () => {
-    // The assertion that matters is the second one. Returning the right label
-    // while still running the marking statement would defeat the point: this
-    // exists so a PM's download never queues behind a push nobody is waiting on.
-    const h = makeHarness({ renderInFlight: true });
+    const h = makeHarness({ renderInFlight: () => true });
 
     const result = await runDropboxSyncTick(h.deps);
 
@@ -215,21 +302,85 @@ describe("runDropboxSyncTick", () => {
     expect(h.order).toEqual([]);
   });
 
+  /**
+   * The first check happens before four database round trips. A PM's download
+   * landing in that window starts a render the sweeper already decided was
+   * absent, and the sweeper then takes a slot beside it against a global cap of
+   * two.
+   */
+  it("re-checks for a person's render immediately before rendering, not only at the top", async () => {
+    let calls = 0;
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
+    const h = makeHarness({
+      now,
+      // False for the tick's opening check, true by the time the claim is done.
+      renderInFlight: () => ++calls > 1,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "render-busy" });
+    expect(h.ensureFreshPdf).not.toHaveBeenCalled();
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    // The lease goes straight back, or the report waits five minutes to be
+    // reconsidered for something that was nobody's fault. The EXACT time, not
+    // "a Date": a retry in the past makes the row instantly re-claimable, so a
+    // busy process would claim and release the same report on every tick.
+    expect(h.store.release).toHaveBeenCalledWith(
+      7,
+      new Date(now.getTime() + RENDER_RACE_RETRY_MS),
+    );
+  });
+
   it("anchors behind_since before it reads candidates, not after", async () => {
-    // Reversed, a report going behind between the two statements is read with a
-    // null anchor, and a null anchor is a report the ceiling can never rescue.
+    // Both assertions, and the first is not decoration. indexOf returns -1 for
+    // a step that never ran, and -1 is less than every real index, so the
+    // ordering assertion alone passes for an implementation that deleted the
+    // marking statement entirely. Caught by mutation testing.
     const h = makeHarness();
 
     await runDropboxSyncTick(h.deps);
 
-    // Both assertions, and the first is not decoration. indexOf returns -1 for
-    // a step that never ran, and -1 is less than every real index, so the
-    // ordering assertion on its own passes for an implementation that deleted
-    // the marking statement entirely. Caught by mutation testing.
     expect(h.order).toContain("markReportsBehind");
     expect(h.order.indexOf("markReportsBehind")).toBeLessThan(
       h.order.indexOf("listCandidates"),
     );
+  });
+
+  it("passes the configured epoch and window to the store, not something else", async () => {
+    // A mutant substituting `new Date(0)` for the epoch is green without this,
+    // and it removes the deploy-day protection: the entire pre-launch backlog
+    // gets anchored and drained at one report per tick, ahead of the report the
+    // client is actually watching.
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.markReportsBehind).toHaveBeenCalledWith(
+      h.deps.config.syncEpoch,
+    );
+    expect(h.store.listCandidates).toHaveBeenCalledWith(
+      h.deps.config.syncEpoch,
+      SYNC_CANDIDATE_WINDOW,
+    );
+  });
+
+  it("claims for the configured lease, not for zero", async () => {
+    // `expect.any(Number)` passed for a zero-second lease, which sets
+    // retry_after to now() and deletes the exclusion the claim exists for.
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledWith(7, SYNC_LEASE_SECONDS);
+  });
+
+  it("honours a lease override from config", async () => {
+    const h = makeHarness({ config: { leaseSeconds: 42 } });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledWith(7, 42);
   });
 
   it("reports idle with nothing behind", async () => {
@@ -240,15 +391,11 @@ describe("runDropboxSyncTick", () => {
   });
 
   /**
-   * The starvation bug that an earlier design had, and the reason the store
-   * selects a window instead of claiming the single oldest row.
-   *
-   * A report somebody is still editing stays the oldest-behind for as long as
-   * they keep working. Claim-then-check would claim it, find it ineligible,
-   * release it, and do that on every tick for ever, while a settled report right
-   * behind it in the queue is never once looked at.
+   * The starvation bug an earlier design had, and the reason the store selects
+   * a window instead of claiming the single oldest row. A report somebody is
+   * still editing stays the oldest-behind for as long as they keep working.
    */
-  it("takes the first ELIGIBLE candidate, not the first candidate", async () => {
+  it("takes the first ELIGIBLE candidate, and does all its work for THAT report", async () => {
     const now = t(BASE + 200_000);
     const stillBeingEdited = makeCandidate({
       reportId: 1,
@@ -266,11 +413,41 @@ describe("runDropboxSyncTick", () => {
 
     expect(result).toEqual({ kind: "synced", reportId: 2, syncedRevision: 3 });
     expect(h.store.claim).toHaveBeenCalledTimes(1);
-    expect(h.store.claim).toHaveBeenCalledWith(2, expect.any(Number));
+    expect(h.store.claim).toHaveBeenCalledWith(2, SYNC_LEASE_SECONDS);
+    // The claim naming report 2 does not prove the RENDER did. Without these,
+    // a runner that claims 2 and then renders and uploads report 1 is green,
+    // and the general contractor gets another jobsite's document filed under
+    // this one, permanently, with recordSuccess marking it delivered.
+    expect(h.ensureFreshPdf).toHaveBeenCalledWith(2);
+    expect(h.store.readPdfRevision).toHaveBeenCalledWith(2);
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(2, 3);
+  });
+
+  it("syncs one report per tick even when several are eligible", async () => {
+    // The header of the module states this as a rule. MAX_CONCURRENT_RENDERS is
+    // 2 and global, so a tick that queued 25 renders would put every PM's
+    // download behind them on the same event loop.
+    const now = t(BASE + 200_000);
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({ reportId: 1, reportUpdatedAt: t(BASE) }),
+        makeCandidate({ reportId: 2, reportUpdatedAt: t(BASE) }),
+        makeCandidate({ reportId: 3, reportUpdatedAt: t(BASE) }),
+      ],
+      now,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 1, syncedRevision: 3 });
+    expect(h.store.claim).toHaveBeenCalledTimes(1);
+    expect(h.ensureFreshPdf).toHaveBeenCalledTimes(1);
+    expect(h.uploader.uploadPdf).toHaveBeenCalledTimes(1);
   });
 
   it("claims nothing at all when every candidate is mid-edit", async () => {
     const now = t(BASE + 60_000);
+    const warn = vi.spyOn(logger, "warn");
     const h = makeHarness({
       candidates: [
         makeCandidate({ reportId: 1, reportUpdatedAt: t(BASE + 59_000) }),
@@ -284,24 +461,27 @@ describe("runDropboxSyncTick", () => {
     expect(result).toEqual({ kind: "deferred", candidates: 2 });
     expect(h.store.claim).not.toHaveBeenCalled();
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    // The negative half. Without it the window guard can be deleted and the
+    // warning fires on every tick where anyone is editing anything, which is
+    // routine, so the one signal that means "a settled report is not being
+    // seen" becomes noise and stops being actionable.
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("says out loud when the candidate window is full and nothing is eligible", async () => {
-    // A bounded window is a silent cap unless something says so: a settled
-    // report just outside it is waiting on other people's typing, and nothing
-    // else in the system would ever mention that.
     const now = t(BASE + 60_000);
     const candidates = Array.from({ length: SYNC_CANDIDATE_WINDOW }, (_, i) =>
       makeCandidate({ reportId: i + 1, reportUpdatedAt: t(BASE + 59_000) }),
     );
     const h = makeHarness({ candidates, now });
-    const { logger } = await import("./logger");
-    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const warn = vi.spyOn(logger, "warn");
 
     await runDropboxSyncTick(h.deps);
 
-    expect(warn).toHaveBeenCalled();
-    warn.mockRestore();
+    expect(warn).toHaveBeenCalledWith(
+      { window: SYNC_CANDIDATE_WINDOW },
+      expect.stringContaining("window"),
+    );
   });
 
   it("does no work when another worker already holds the lease", async () => {
@@ -314,23 +494,42 @@ describe("runDropboxSyncTick", () => {
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
   });
 
-  it("renders, uploads and records the revision that was actually on disk", async () => {
+  it("renders, uploads to the joined path, and records the revision on disk", async () => {
     const h = makeHarness();
 
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
     expect(h.uploader.uploadPdf).toHaveBeenCalledWith(
-      "/TME - Houston Sales Folder/_Site Visits/willow-bend/willow-bend-report-7.pdf",
+      `${ROOT}/willow-bend-4/willow-bend-report-7.pdf`,
       "/var/data/pdfs/report-7.pdf",
+      expect.any(AbortSignal),
     );
     expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3);
+    // Success is recorded only after the bytes are gone. Reversed, a report
+    // whose upload throws is written as synced, so `synced_revision <>
+    // revision` excludes it from every future tick: it never retries, never
+    // dead-letters, and the only signal is the client saying it never arrived.
+    expect(h.order.indexOf("uploadPdf")).toBeLessThan(
+      h.order.indexOf("recordSuccess"),
+    );
+  });
+
+  it("creates the FOLDER, not a folder named after the file", async () => {
+    // `dropboxPath.slice(0, lastIndexOf("/"))` was asserted nowhere. Passing
+    // the whole path creates a folder called willow-bend-report-7.pdf, and the
+    // upload to that same path then conflicts for ever.
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.uploader.ensureFolder).toHaveBeenCalledWith(
+      `${ROOT}/willow-bend-4`,
+      expect.any(AbortSignal),
+    );
   });
 
   it("records the path when it computes it, before the folder exists", async () => {
-    // A failure between creating the folder and recording the path would
-    // otherwise recompute next time, from a project name that may have been
-    // edited in between, and the report would end up in two folders.
     const h = makeHarness();
 
     await runDropboxSyncTick(h.deps);
@@ -338,44 +537,60 @@ describe("runDropboxSyncTick", () => {
     expect(h.order.indexOf("recordDropboxPath")).toBeLessThan(
       h.order.indexOf("ensureFolder"),
     );
+    // And it must be the SAME path, not merely a path. Recording one value and
+    // uploading to another splits the report across two files, which is the
+    // exact failure freezing the path exists to prevent.
+    const recorded = h.store.recordDropboxPath.mock.calls[0][1] as string;
+    const uploaded = h.uploader.uploadPdf.mock.calls[0][0] as string;
+    expect(uploaded).toBe(joinDropboxPath(ROOT, recorded));
   });
 
   /**
-   * The worst finding of the second review round.
-   *
-   * `walkthrough_date` is part of the filename AND is PATCHable. Recomputing the
-   * path on every sync means a PM correcting the date writes a SECOND PDF and
-   * leaves the first, so the client's folder holds two files for one report with
-   * nothing saying which is current. Freezing the path is the fix, and this is
-   * the assertion that the freeze is actually honoured.
+   * The worst finding of the second review round. `walkthrough_date` is part of
+   * the filename AND is PATCHable, so recomputing on every sync means a PM
+   * correcting the date writes a SECOND PDF and leaves the first.
    */
   it("reuses a frozen path and never computes a second one", async () => {
-    const frozen = "/_Site Visits/willow-bnd/willow-bnd-report-7.pdf";
+    const frozen = "willow-bnd-4/willow-bnd-report-7.pdf";
     const h = makeHarness({
-      candidates: [
-        makeCandidate({ dropboxPath: frozen, projectName: "Willow Bend" }),
-      ],
+      candidates: [makeCandidate({ dropboxPath: frozen })],
     });
 
     await runDropboxSyncTick(h.deps);
 
     expect(h.uploader.uploadPdf).toHaveBeenCalledWith(
-      frozen,
+      `${ROOT}/${frozen}`,
       expect.any(String),
+      expect.any(AbortSignal),
     );
     expect(h.store.recordDropboxPath).not.toHaveBeenCalled();
   });
 
-  /**
-   * `ensureFreshPdf` returns the STALE file rather than failing when it loses
-   * three render races in a row. Uploading that would put an old document in the
-   * client's folder labelled as the current one, which is the only outcome worse
-   * than not uploading at all.
-   */
+  it("relocates a frozen path when the root folder changes", async () => {
+    // The point of storing it relative. The spike is expected to change this
+    // value, and freezing it would leave already-synced reports in the old root
+    // for ever while new ones went to the new one.
+    const frozen = "willow-bend-4/willow-bend-report-7.pdf";
+    const h = makeHarness({
+      candidates: [makeCandidate({ dropboxPath: frozen })],
+      config: { rootFolder: "/Somewhere Else" },
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.uploader.uploadPdf).toHaveBeenCalledWith(
+      `/Somewhere Else/${frozen}`,
+      expect.any(String),
+      expect.any(AbortSignal),
+    );
+  });
+
   it("refuses to upload a PDF older than the report, and charges nobody for it", async () => {
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
     const h = makeHarness({
       candidates: [makeCandidate({ reportRevision: 5 })],
       pdfRevision: 4,
+      now,
     });
 
     const result = await runDropboxSyncTick(h.deps);
@@ -383,17 +598,19 @@ describe("runDropboxSyncTick", () => {
     expect(result).toEqual({ kind: "render-race", reportId: 7 });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
-    // A popular report is not a failing one. Either counter moving here would
-    // eventually dead-letter a report whose only problem is being downloaded.
+    // A popular report is not a failing one.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
     expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
-    expect(h.store.release).toHaveBeenCalledWith(7, expect.any(Date));
+    // The exact delay, not "a Date". Negative and the row is instantly
+    // re-claimable, so a popular report burns a render slot every 30 seconds
+    // for ever; too long and one lost race hides it for a month.
+    expect(h.store.release).toHaveBeenCalledWith(
+      7,
+      new Date(now.getTime() + RENDER_RACE_RETRY_MS),
+    );
   });
 
   it("uploads happily when the file on disk is NEWER than the report it picked up", async () => {
-    // A concurrent download rendered a newer revision mid-tick. The bytes are
-    // strictly better than what was asked for, and recording the higher number
-    // is what stops the sweeper immediately picking the report up again.
     const h = makeHarness({
       candidates: [makeCandidate({ reportRevision: 3 })],
       pdfRevision: 4,
@@ -416,17 +633,34 @@ describe("runDropboxSyncTick", () => {
       classification: "transient",
     });
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
   });
 
+  it("treats a PDF on disk with no recorded revision as transient", async () => {
+    // Without the explicit guard, `null < 3` coerces to `0 < 3` and the report
+    // takes the render-race path for ever; with reportRevision 0 it goes the
+    // other way and writes NULL into synced_revision, which leaves the report
+    // permanently behind and re-uploaded on every tick.
+    const h = makeHarness({ pdfRevision: null });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({
+      kind: "failed",
+      reportId: 7,
+      classification: "transient",
+    });
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
+    expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
+      7,
+      expect.stringContaining("revision"),
+      expect.any(Date),
+    );
+  });
+
   it("dead-letters an oversized PDF immediately instead of retrying it", async () => {
-    // "Immediately" is load-bearing and this test used to lie about it. It
-    // asserted recordPermanentFailure, which INCREMENTS, so the report would
-    // have been re-rendered and re-rejected on five successive ticks before
-    // reaching the same answer. Retrying cannot make a file smaller, and four
-    // extra pdfkit runs on the event loop are four a PM's download waits behind.
-    // Found by the outside voice, which is the seventh instance on this repo of
-    // a test name promising what its assertions never checked.
     const h = makeHarness({ sizeBytes: 500 * 1024 * 1024 });
 
     const result = await runDropboxSyncTick(h.deps);
@@ -441,14 +675,12 @@ describe("runDropboxSyncTick", () => {
       7,
       expect.stringContaining("ceiling"),
     );
-    // The incrementing path would take five ticks to get here.
+    // The incrementing path would take five ticks and four more pdfkit renders
+    // to reach the same answer.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
   });
 
   it("still uses the counting path for a fault that might not recur", async () => {
-    // The two are not interchangeable. A path Dropbox rejected could be a
-    // transient server-side quirk as easily as a real problem with the name, so
-    // it earns the retry budget. A file over the size ceiling cannot be either.
     const h = makeHarness({
       uploadPdf: vi.fn(async () => {
         throw new DropboxSyncError("malformed path", "permanent");
@@ -457,18 +689,14 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    expect(h.store.recordPermanentFailure).toHaveBeenCalled();
+    expect(h.store.recordPermanentFailure).toHaveBeenCalledWith(
+      7,
+      "malformed path",
+    );
     expect(h.store.deadLetter).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
   });
 
-  /**
-   * The reason there are two counters rather than one.
-   *
-   * A Dropbox outage, an expired app secret or a wrong path-root does not
-   * dead-letter one report, it dead-letters the entire population, one per tick,
-   * silently, with no success available anywhere to reset anything. Recovery
-   * would then be a table-wide SQL update.
-   */
   it("never counts a Dropbox outage against the report", async () => {
     const h = makeHarness({
       uploadPdf: vi.fn(async () => {
@@ -484,33 +712,11 @@ describe("runDropboxSyncTick", () => {
       classification: "transient",
     });
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
     expect(h.store.recordTransientFailure).toHaveBeenCalled();
   });
 
-  it("does count a fault that is a property of this report", async () => {
-    const h = makeHarness({
-      uploadPdf: vi.fn(async () => {
-        throw new DropboxSyncError("malformed path", "permanent");
-      }),
-    });
-
-    const result = await runDropboxSyncTick(h.deps);
-
-    expect(result).toEqual({
-      kind: "failed",
-      reportId: 7,
-      classification: "permanent",
-    });
-    expect(h.store.recordPermanentFailure).toHaveBeenCalledWith(
-      7,
-      "malformed path",
-    );
-  });
-
   it("treats an unrecognised throw as transient", async () => {
-    // The safe direction. Guessing transient costs a retry; guessing permanent
-    // dead-letters a client deliverable, and until card 86bb8k2f8 ships the only
-    // way back is SQL.
     const h = makeHarness({
       uploadPdf: vi.fn(async () => {
         throw new TypeError("fetch failed");
@@ -522,20 +728,21 @@ describe("runDropboxSyncTick", () => {
     expect(result.kind).toBe("failed");
     expect(h.store.recordTransientFailure).toHaveBeenCalled();
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
   });
 
   it("backs off further for a report that has already been failing", async () => {
+    const throwing = () =>
+      vi.fn(async () => {
+        throw new DropboxSyncError("503", "transient");
+      });
     const fresh = makeHarness({
       candidates: [makeCandidate({ transientFailures: 0 })],
-      uploadPdf: vi.fn(async () => {
-        throw new DropboxSyncError("503", "transient");
-      }),
+      uploadPdf: throwing(),
     });
     const struggling = makeHarness({
       candidates: [makeCandidate({ transientFailures: 3 })],
-      uploadPdf: vi.fn(async () => {
-        throw new DropboxSyncError("503", "transient");
-      }),
+      uploadPdf: throwing(),
     });
 
     await runDropboxSyncTick(fresh.deps);
@@ -550,13 +757,11 @@ describe("runDropboxSyncTick", () => {
   });
 
   it("honours a rate limit's own Retry-After over the curve", async () => {
-    // A 429 tells you when to come back. Using the curve instead is how a rate
-    // limit becomes a rate limit that never clears.
     const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
     const h = makeHarness({
       now,
       // A high prior count, so the curve would ask for far longer than the 429
-      // does. Without that the assertion would pass for an implementation that
+      // does. Without that the assertion passes for an implementation that
       // ignores retryAfterMs entirely.
       candidates: [makeCandidate({ transientFailures: 10 })],
       uploadPdf: vi.fn(async () => {
@@ -571,15 +776,93 @@ describe("runDropboxSyncTick", () => {
     expect(transientBackoffMs(10)).toBeGreaterThan(5_000);
   });
 
+  /**
+   * `retryAfterMs` is the only number in the mechanism that comes from outside
+   * the process, and it was the only one with no bound while the curve beside it
+   * had two.
+   */
+  it("clamps an absurd Retry-After to the ceiling instead of losing the report", async () => {
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
+    const oneYearMs = 365 * 24 * 60 * 60 * 1000;
+    const h = makeHarness({
+      now,
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("429", "transient", oneYearMs);
+      }),
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    const wait = h.store.recordTransientFailure.mock.calls[0][2] as Date;
+    expect(wait.getTime()).toBe(now.getTime() + BACKOFF_CEILING_MS);
+  });
+
+  it("falls back to the curve when Retry-After is not a number at all", async () => {
+    // new Date(NaN) is an Invalid Date, drizzle throws on it, and this path runs
+    // inside a catch block, so the throw escaped the whole tick. The poller
+    // logged "the tick crashed" while the lease parked the row for five minutes.
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
+    const h = makeHarness({
+      now,
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("429", "transient", Number.NaN);
+      }),
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("failed");
+    const wait = h.store.recordTransientFailure.mock.calls[0][2] as Date;
+    expect(Number.isNaN(wait.getTime())).toBe(false);
+    expect(wait.getTime()).toBe(now.getTime() + transientBackoffMs(0));
+  });
+
+  /**
+   * Without a deadline, one Dropbox connection that trickles bytes does not
+   * stall one report, it stalls the sweeper: the tick never settles, the
+   * poller's guard never clears, and nothing throws or logs.
+   */
+  it("aborts an upload that outlives its deadline, and calls it transient", async () => {
+    const h = makeHarness({
+      config: { uploadDeadlineMs: 20 },
+      uploadPdf: vi.fn(
+        (_path: string, _local: string, signal: AbortSignal) =>
+          new Promise<void>((_resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(new Error("aborted")),
+            );
+          }),
+      ),
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({
+      kind: "failed",
+      reportId: 7,
+      classification: "transient",
+    });
+    expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
+      7,
+      expect.stringContaining("did not respond"),
+      expect.any(Date),
+    );
+    expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
+  });
+
+  it("gives the uploader a signal that is not already aborted", async () => {
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    const signal = h.uploader.uploadPdf.mock.calls[0][2] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+  });
+
   it("measures the quiet period against the database clock, not the process clock", async () => {
     // Every timestamp in play was written by Postgres. Measuring them against
-    // Date.now() folds container clock skew straight into a two minute window,
-    // and the failure mode is a report that syncs early or never with nothing
-    // in the logs to explain it.
-    //
-    // The database clock here is far in the past relative to the process clock,
-    // and says the report is still being edited. An implementation using
-    // Date.now() would find the quiet period long elapsed and sync it.
+    // Date.now() folds container skew into a two minute window.
     const dbNow = t(BASE + 30_000);
     const h = makeHarness({
       now: dbNow,
@@ -592,8 +875,6 @@ describe("runDropboxSyncTick", () => {
   });
 
   it("delivers a report that is edited continuously past the ceiling", async () => {
-    // The starvation case three designs got wrong. The PM has never stopped for
-    // the quiet period, so only the ceiling can release this.
     const now = t(BASE + SYNC_CEILING_MS + 60_000);
     const h = makeHarness({
       now,
@@ -609,12 +890,52 @@ describe("runDropboxSyncTick", () => {
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
   });
+
+  it("logs which rule released the report", async () => {
+    // decideSyncEligibility returns a reason and its doc justifies that by
+    // calling it an operational signal. It was not one: the only production
+    // caller read .eligible and dropped the reason, so the signal existed for
+    // the tests alone. `ceiling-reached` in the logs means somebody is editing
+    // faster than the report can be delivered.
+    const info = vi.spyOn(logger, "info");
+    const now = t(BASE + SYNC_CEILING_MS + 60_000);
+    const h = makeHarness({
+      now,
+      candidates: [
+        makeCandidate({
+          behindSince: t(BASE),
+          reportUpdatedAt: t(now.getTime() - 30_000),
+        }),
+      ],
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(info).toHaveBeenCalledWith(
+      { reportId: 7, reason: "ceiling-reached" },
+      expect.any(String),
+    );
+  });
+
+  it("warns when it syncs a report the marking statement never anchored", async () => {
+    const warn = vi.spyOn(logger, "warn");
+    const h = makeHarness({
+      candidates: [makeCandidate({ behindSince: null })],
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(warn).toHaveBeenCalledWith(
+      { reportId: 7 },
+      expect.stringContaining("anchor"),
+    );
+  });
 });
 
 describe("startDropboxSyncPoller", () => {
   it("never runs two ticks at once", async () => {
-    // Real timers and a real slow tick. Fake timers freeze the promise the guard
-    // is waiting on, so the test would time out rather than fail.
+    // Real timers and a real slow tick. Fake timers freeze the promise the
+    // guard is waiting on, so the test would time out rather than fail.
     let started = 0;
     let release: () => void = () => {};
     const blocked = new Promise<void>((resolve) => {
@@ -629,7 +950,6 @@ describe("startDropboxSyncPoller", () => {
     });
 
     const stop = startDropboxSyncPoller(h.deps, 5);
-    // Ten intervals' worth of wall clock while the first tick is still stuck.
     await new Promise((resolve) => setTimeout(resolve, 60));
 
     expect(started).toBe(1);
@@ -638,10 +958,36 @@ describe("startDropboxSyncPoller", () => {
     stop();
   });
 
+  it("says out loud when a tick has been stuck long enough to matter", async () => {
+    // A tick that never SETTLES is not the same as one that rejects, and only
+    // the second is visible. The first stops the sweeper for the whole
+    // population while the process serves requests normally and nothing logs.
+    const error = vi.spyOn(logger, "error");
+    let release: () => void = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = makeHarness();
+    h.store.markReportsBehind.mockImplementation(async () => {
+      await blocked;
+      return 0;
+    });
+
+    const stop = startDropboxSyncPoller(h.deps, 5);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    stop();
+    release();
+
+    expect(error).toHaveBeenCalledWith(
+      { stalledForMs: expect.any(Number) },
+      expect.stringContaining("has not finished"),
+    );
+    // Once per stall, not once per tick, or the log becomes the noise it exists
+    // to stand out from.
+    expect(error.mock.calls.length).toBe(1);
+  });
+
   it("keeps ticking after a tick throws", async () => {
-    // runDropboxSyncTick handles per-report failures itself, so reaching the
-    // catch means the loop broke. An unhandled rejection here would take the
-    // process down and every request being served with it.
     let calls = 0;
     const h = makeHarness();
     h.store.markReportsBehind.mockImplementation(async () => {
@@ -654,6 +1000,20 @@ describe("startDropboxSyncPoller", () => {
     stop();
 
     expect(calls).toBeGreaterThan(1);
+  });
+
+  it("does not hold the process open during a shutdown", async () => {
+    // Render sends SIGTERM and waits. A ref'd interval keeps the event loop
+    // alive and turns a deploy into a hang. The other poller tests all call
+    // stop() explicitly, so they pass with or without the unref.
+    const spy = vi.spyOn(globalThis, "setInterval");
+    const h = makeHarness();
+
+    const stop = startDropboxSyncPoller(h.deps, 5);
+    const timer = spy.mock.results[0]?.value as NodeJS.Timeout;
+
+    expect(timer.hasRef()).toBe(false);
+    stop();
   });
 
   it("stops when told to", async () => {

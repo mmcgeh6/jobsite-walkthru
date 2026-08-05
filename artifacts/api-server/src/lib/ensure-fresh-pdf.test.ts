@@ -500,4 +500,38 @@ describe("isRenderInFlight", () => {
     // nothing would report that reports had quietly stopped reaching the client.
     expect(isRenderInFlight()).toBe(false);
   });
+
+  it("stays true while renders are queued behind the cap, and clears when they drain", async () => {
+    // MAX_CONCURRENT_RENDERS is 2 and global, so a third render waits. The
+    // sweeper must read that whole period as busy.
+    //
+    // Honest limit, stated rather than papered over: the `renderQueue.length`
+    // half of isRenderInFlight cannot be isolated from the `activeRenders` half
+    // through this module's public surface. The only state where the queue is
+    // non-empty and the counter is zero lives inside the microtask between a
+    // waiter being resolved and resuming. The clause is kept because
+    // withRenderSlot decrements before it hands the slot over, so that window is
+    // real; this test proves the pool as a whole, not that one clause.
+    store = {
+      pdfPath: null,
+      pdfRevision: null,
+      revision: 1,
+      projectName: "Perry's - Katy",
+    };
+    let openGate: () => void = () => {};
+    renderGate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+
+    const pending = [1, 2, 3].map((id) => ensureFreshPdf(id));
+    await vi.waitFor(() => expect(generatePdf).toHaveBeenCalledTimes(2));
+
+    expect(isRenderInFlight()).toBe(true);
+
+    openGate();
+    await Promise.all(pending);
+
+    expect(generatePdf).toHaveBeenCalledTimes(3);
+    expect(isRenderInFlight()).toBe(false);
+  });
 });

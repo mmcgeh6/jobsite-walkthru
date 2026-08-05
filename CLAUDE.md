@@ -211,15 +211,34 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   precisely because of that. What is left in SQL is still real: the marking
   statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
   gate applies every committed migration to PGlite and then runs those
-  statements, including a section that reproduces a bug against the unguarded
-  marking statement and proves the guarded one refuses it. It also greps
-  `dropbox-sync-store.ts` for the statements it copied, so editing the store
-  without editing the gate fails the gate rather than silently testing a stale
-  copy. PGlite is not a repo dependency (`pnpm add` rewrites
-  `pnpm-workspace.yaml` wholesale), so it resolves one already on the machine
-  and exits 2 with a loud message when there is none. Run it after any change to
-  that file: `npm install --no-save @electric-sql/pglite` then `node
-artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`.
+  statements. It also greps `dropbox-sync-store.ts` for fifteen load-bearing
+  fragments of the statements it copied, so lowering the failure cap, dropping
+  the `LIMIT` or deleting the `ON CONFLICT` guard fails the gate instead of
+  silently testing a stale copy. Fragments, not whole statements: a clause
+  outside that list can still drift, which is why the list is long and why
+  adding a clause to the store means adding a fragment to the gate.
+
+  **Its section 3 does not prove the concurrency case**, and says so in its own
+  comment. PGlite is a single embedded backend, so the interleaving that the
+  `ON CONFLICT` guard defends against is out of reach; only the clause is
+  isolated. An earlier version of that section claimed to reproduce the race and
+  was running a hand-written stand-in to do it.
+
+  PGlite is deliberately not a repo dependency, because `pnpm add` rewrites
+  `pnpm-workspace.yaml` wholesale. **Do not `npm install` it here** either: the
+  root `preinstall` hook blocks npm and deletes lockfiles first. Install it
+  somewhere else on the machine and point the gate at it:
+
+  ```
+  PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js \
+    node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs
+  ```
+
+  It exits 2 with a loud message when it cannot find one. Run it under
+  `TZ=America/Chicago` as well as the default: the client is in Houston, and
+  section 7 exists because node-postgres parses a naive `timestamp` using the
+  process timezone, so the sweeper's arithmetic goes negative and nothing ever
+  syncs.
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).

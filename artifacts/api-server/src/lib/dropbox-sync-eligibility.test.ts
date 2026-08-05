@@ -66,8 +66,13 @@ describe("decideSyncEligibility", () => {
       // Poll every 30 seconds (the real tick) from the first edit until the
       // quiet period after the LAST edit has elapsed.
       const decisions: boolean[] = [];
-      for (let clock = BASE; clock <= lastEdit + SYNC_QUIET_PERIOD_MS; clock += 30_000) {
-        const mostRecentEdit = editTimes.filter((e) => e <= clock).pop() ?? BASE;
+      for (
+        let clock = BASE;
+        clock <= lastEdit + SYNC_QUIET_PERIOD_MS;
+        clock += 30_000
+      ) {
+        const mostRecentEdit =
+          editTimes.filter((e) => e <= clock).pop() ?? BASE;
         decisions.push(
           decideSyncEligibility({
             updatedAt: t(mostRecentEdit),
@@ -146,6 +151,24 @@ describe("decideSyncEligibility", () => {
       });
 
       expect(decision).toEqual({ eligible: false, reason: "quiet-period" });
+    });
+
+    it("treats the ceiling as reached only strictly after it", () => {
+      // The quiet period has an exact-boundary test; this rule did not, so `>`
+      // versus `>=` was pinned on one of the two and a reader seeing the
+      // asymmetry would reasonably assume both. `updatedAt` is one millisecond
+      // in, so the quiet period cannot be what answers.
+      // updatedAt has to sit INSIDE the quiet period, or the quiet period
+      // answers first and the ceiling boundary is never reached. My first
+      // version of this test put it one millisecond after BASE, which is ten
+      // minutes of settling, so it asserted the wrong rule.
+      const exactly = decideSyncEligibility({
+        updatedAt: t(BASE + SYNC_CEILING_MS - 1),
+        behindSince: t(BASE),
+        now: t(BASE + SYNC_CEILING_MS),
+      });
+
+      expect(exactly).toEqual({ eligible: false, reason: "quiet-period" });
     });
 
     it("prefers the quiet period as the reason when both rules would allow it", () => {

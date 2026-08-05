@@ -24,6 +24,23 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * One report per tick, on purpose. `MAX_CONCURRENT_RENDERS` is 2 and it is
  * global, so a tick that queued twenty renders would put every PM's download
  * behind them on the same event loop.
+ *
+ * NOT WIRED UP YET, and that is deliberate rather than abandoned. Nothing calls
+ * `startDropboxSyncPoller`; `index.ts` is untouched. It starts beside
+ * `kickJobRunner` there once the REST uploader exists, because a poller running
+ * against an uploader that does not exist would dead-letter reports for a
+ * reason that is not their fault. Card 86bb0vkkq.
+ *
+ * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
+ * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
+ * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance
+ * `isRenderInFlight()` cannot see the other process's render and the headline
+ * "yield to a person" guarantee is simply void; the global render cap becomes
+ * four; "one report per tick" becomes two. Worse, `regenerate()` writes
+ * `reports.pdf_path`, an absolute path on the RENDERING instance's local disk,
+ * into the shared database, and this is the first thing in the codebase that
+ * renders without a request. Do not scale this service out until report PDFs
+ * live in shared storage.
  */
 
 /** How often the sweeper looks for work. */
@@ -59,16 +76,23 @@ export const SYNC_CANDIDATE_WINDOW = 25;
  */
 export const SYNC_LEASE_SECONDS = 300;
 
+/**
+ * The folder call plus the upload, together, get this long before they are
+ * aborted. Two minutes against a five minute lease, so an abort always lands
+ * with the lease still held and this process still owns the row it writes to.
+ */
+export const UPLOAD_DEADLINE_MS = 120_000;
+
 /** First backoff after a transient failure. Above the tick, or it is a no-op. */
-const BACKOFF_BASE_MS = 60_000;
+export const BACKOFF_BASE_MS = 60_000;
 /** Ceiling on the curve. A Dropbox outage should not mean silence for hours. */
-const BACKOFF_CEILING_MS = 30 * 60_000;
+export const BACKOFF_CEILING_MS = 30 * 60_000;
 
 /**
  * A report that keeps losing the render race is not failing, so it gets a short
  * nudge rather than a backoff and no counter is touched.
  */
-const RENDER_RACE_RETRY_MS = 60_000;
+export const RENDER_RACE_RETRY_MS = 60_000;
 
 /**
  * Single-shot `files/upload` tops out at 150MB. A report PDF is normally well
@@ -103,12 +127,35 @@ export class DropboxSyncError extends Error {
   }
 }
 
-/** Implemented by the REST client in T1. Nothing here knows about HTTP. */
+/**
+ * Implemented by the REST client, still to be written under card 86bb0vkkq.
+ * Nothing here knows about HTTP.
+ *
+ * BOTH METHODS TAKE AN AbortSignal, AND THAT IS NOT OPTIONAL POLITENESS.
+ *
+ * The runner holds a database lease across these two calls and the poller runs
+ * one tick at a time. Node's `fetch` does not time out a connection that keeps
+ * trickling bytes, so without a deadline a single hung upload does not merely
+ * stall one report: the tick never settles, the `ticking` guard never clears,
+ * and the sweeper stops delivering for the WHOLE population, with no error
+ * anywhere because nothing threw. The lease would expire underneath the upload
+ * at the same time, so a second worker could pick the report up while the first
+ * is still writing it.
+ *
+ * The deadline is created here rather than left to the client because this is
+ * the layer that knows about the lease. Leaving it to an unwritten module is
+ * exactly the "guarantee somewhere no assertion reaches" this card keeps
+ * learning not to do.
+ */
 export interface DropboxUploader {
   /** Create the folder if it is missing. Idempotent. */
-  ensureFolder(folderPath: string): Promise<void>;
+  ensureFolder(folderPath: string, signal: AbortSignal): Promise<void>;
   /** Upload with `mode: overwrite` and `mute: true`. */
-  uploadPdf(dropboxPath: string, localPath: string): Promise<void>;
+  uploadPdf(
+    dropboxPath: string,
+    localPath: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface DropboxSyncConfig {
@@ -128,6 +175,12 @@ export interface DropboxSyncConfig {
   leaseSeconds?: number;
   candidateWindow?: number;
   maxPdfBytes?: number;
+  /**
+   * How long the folder call and the upload get, together, before they are
+   * aborted. Must stay comfortably below the lease, or the row is claimable
+   * again while this process is still writing to it.
+   */
+  uploadDeadlineMs?: number;
 }
 
 export interface DropboxSyncDeps {
@@ -160,40 +213,88 @@ export type SyncTickResult =
     };
 
 /**
- * Where a report's PDF lives in Dropbox.
+ * The longest a jobsite name may contribute to one path segment.
  *
- * Pure, and computed exactly once per report: the result is frozen into
- * `dropbox_path` on first sync and reused for ever after. That is what stops a
- * PM correcting `walkthrough_date` from writing a SECOND PDF and leaving the
- * first, which would put two files for one report in the client's folder with
- * nothing saying which is current. It is the same pattern as
- * `ensure-fresh-pdf.ts:146`, and it was the worst finding of the second review
- * round.
+ * Dropbox caps a path component at 255 characters and nothing upstream bounds
+ * the name: `new_project_name` in `openapi.yaml` is a bare string with no
+ * maxLength, the route does not check it, and `projects.name` is `text`. A PM
+ * pasting a 600 character name would otherwise freeze a permanently invalid
+ * path into `dropbox_path`, which stays broken even after somebody shortens the
+ * name, because nothing recomputes. Bounding it here makes the guarantee local
+ * rather than a property of a validator two layers away.
+ */
+const MAX_SLUG_SEGMENT = 100;
+
+/**
+ * Where a report's PDF lives, RELATIVE to the configured root folder.
+ *
+ * Relative, and that is the point. An earlier version baked `rootFolder` into
+ * the frozen value, which is a trap this card walked into with its eyes open:
+ * the root is a config value precisely because spike 86bb8k2c4 has not settled
+ * which namespace a bare path resolves in, so it is a setting the very next card
+ * is expected to change. Freezing it would mean that the day somebody edits that
+ * variable, every already-synced report keeps uploading into the OLD root while
+ * new ones go to the new one, permanently, with one jobsite split across two
+ * places and nothing in the app able to see it. The identity that must not drift
+ * is the folder and filename; the namespace prefix is joined at upload time, so
+ * changing the root relocates the whole population on the next tick.
+ *
+ * Everything else here IS frozen, computed once and reused for ever, which is
+ * what stops a PM correcting `walkthrough_date` from writing a SECOND PDF and
+ * leaving the first. Same pattern as `regenerate()` in `ensure-fresh-pdf.ts`,
+ * which keeps writing to the path already recorded.
+ *
+ * THE FOLDER CARRIES THE PROJECT ID, and that is not decoration either.
+ * `projects.name` has no unique constraint and the generate flow creates a
+ * project from a project manager's free text, so "Willow Bend", "willow bend"
+ * and "Willow-Bend" are routinely three separate project rows. Keying the folder
+ * on the slug alone merges them, and they are not reliably the same jobsite:
+ * they can be two real sites plus a typo. Filenames would not collide, because
+ * the report id is in them, so nothing would be overwritten. It is worse than
+ * that. Two jobsites' deliverables would sit silently in one folder that a
+ * general contractor reads. The id in the folder is the same fix, for the same
+ * reason, that the id in the filename already is.
  *
  * `slugifyProjectName` returns an empty string when nothing survives
  * sanitisation, and its own doc comment says callers must handle that rather
- * than interpolate it. Interpolating would give `_Site Visits//report-7.pdf`
- * for a jobsite named in non-Latin characters.
- *
- * The slug is in the FILENAME as well as the folder, unlike local storage. On
- * disk the path is invisible; nobody opens `/var/data`. In Dropbox the path is
- * the artefact, and `report-12.pdf` hands the general contractor a list of our
- * internal serial numbers.
+ * than interpolate it. Interpolating would give `//report-7.pdf` for a jobsite
+ * named in non-Latin characters. In that one case the id is all there is, so the
+ * path does expose a serial number; there is no better name available.
  */
-export function dropboxPdfPath(
-  rootFolder: string,
+export function dropboxRelativePdfPath(
   reportId: number,
+  projectId: number,
   projectName: string | null,
 ): string {
-  const slug = slugifyProjectName(projectName);
-  const folder = slug || `report-${reportId}`;
+  const slug = slugifyProjectName(projectName).slice(0, MAX_SLUG_SEGMENT);
+  const folder = slug ? `${slug}-${projectId}` : `project-${projectId}`;
   const filename = slug
     ? `${slug}-report-${reportId}.pdf`
     : `report-${reportId}.pdf`;
-  // Tolerate a configured root with or without its slashes. This value is typed
-  // into the Render dashboard by hand, because render.yaml never syncs.
-  const root = `/${rootFolder.replace(/^\/+|\/+$/g, "")}`;
-  return `${root}/${folder}/${filename}`;
+  return `${folder}/${filename}`;
+}
+
+/**
+ * Join the configured root to a frozen relative path.
+ *
+ * Throws on a root that normalises to nothing, and refusing is the right
+ * behaviour. The empty string is the dangerous value here: it would yield a root
+ * of `/`, so the sweeper would start creating jobsite folders at the TOP LEVEL
+ * of the client's connected Dropbox, which is the namespace their whole
+ * organisation can see. The doc on `rootFolder` says the value is typed into the
+ * Render dashboard by hand because `render.yaml` never syncs, which makes a
+ * missing or fat-fingered variable the expected failure rather than an exotic
+ * one. Blast radius if it were tolerated is not one report, it is all of them,
+ * into a folder nobody chose.
+ */
+export function joinDropboxPath(rootFolder: string, relative: string): string {
+  const root = rootFolder.replace(/^\/+|\/+$/g, "");
+  if (root === "") {
+    throw new Error(
+      "the Dropbox root folder is empty; refusing to write to the top level of the account",
+    );
+  }
+  return `/${root}/${relative}`;
 }
 
 /**
@@ -240,6 +341,7 @@ export async function runDropboxSyncTick(
   if (candidates.length === 0) return { kind: "idle" };
 
   const chosen = candidates.find((candidate) => isEligible(candidate, now));
+  if (chosen) reportWhy(chosen, now);
   if (!chosen) {
     if (candidates.length >= window) {
       // Not a silent cap. Every report in the window is mid-edit, so a settled
@@ -267,6 +369,41 @@ function isEligible(candidate: SyncCandidate, now: Date): boolean {
   }).eligible;
 }
 
+/**
+ * Log WHICH rule released this report.
+ *
+ * `decideSyncEligibility` returns a reason as well as a boolean, and its own doc
+ * comment justifies that by saying the reason is an operational signal. It was
+ * not one: the only production caller read `.eligible` and dropped the reason on
+ * the floor, so the signal existed exclusively for the tests. A justification
+ * that is only true of the test suite is the same defect as a test name that
+ * over-promises, one layer up.
+ *
+ * Two things worth seeing in the logs. `ceiling-reached` means somebody is
+ * editing a report faster than it can be delivered. Either `*-without-anchor`
+ * means the marking statement did not run for that row, which the store's own
+ * comments describe as upstream breakage, so it is a warning rather than a note.
+ */
+function reportWhy(candidate: SyncCandidate, now: Date): void {
+  const { reason } = decideSyncEligibility({
+    updatedAt: candidate.reportUpdatedAt,
+    behindSince: candidate.behindSince,
+    now,
+  });
+
+  if (reason === "quiet-period-elapsed-without-anchor") {
+    logger.warn(
+      { reportId: candidate.reportId },
+      "syncing a report that has no behind_since anchor; the marking statement did not reach it",
+    );
+    return;
+  }
+  logger.info(
+    { reportId: candidate.reportId, reason },
+    "picked a report to push to Dropbox",
+  );
+}
+
 async function syncOne(
   candidate: SyncCandidate,
   deps: DropboxSyncDeps,
@@ -281,14 +418,32 @@ async function syncOne(
     // a failure in between would otherwise recompute next time from a project
     // name that may have been edited, and the report would end up in two
     // folders.
-    let dropboxPath = candidate.dropboxPath;
-    if (!dropboxPath) {
-      dropboxPath = dropboxPdfPath(
-        config.rootFolder,
+    let relativePath = candidate.dropboxPath;
+    if (!relativePath) {
+      relativePath = dropboxRelativePdfPath(
         reportId,
+        candidate.projectId,
         candidate.projectName,
       );
-      await store.recordDropboxPath(reportId, dropboxPath);
+      await store.recordDropboxPath(reportId, relativePath);
+    }
+    // Joined here, never stored. See dropboxRelativePdfPath.
+    const dropboxPath = joinDropboxPath(config.rootFolder, relativePath);
+
+    // Re-check, immediately before the render rather than only at the top of
+    // the tick. Four database round trips have happened since that first check
+    // (the marking statement, the candidate read, the claim, and possibly the
+    // path write), and a PM's download landing in that window starts a render
+    // the sweeper has already decided was absent. `ensure-fresh-pdf.ts` states
+    // the intent as staying out of the way ENTIRELY rather than merely not
+    // queueing, and one check at the top of a multi-round-trip tick does not
+    // deliver that. Give the lease straight back so the next tick can retry.
+    if (deps.isRenderInFlight()) {
+      await store.release(
+        reportId,
+        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
+      );
+      return { kind: "render-busy" };
     }
 
     const localPath = await deps.ensureFreshPdf(reportId);
@@ -359,9 +514,30 @@ async function syncOne(
       return { kind: "failed", reportId, classification: "permanent" };
     }
 
+    // One deadline covering both network calls. See DropboxUploader: without
+    // it, a Dropbox connection that trickles bytes stalls the whole sweeper
+    // rather than one report, because the poller's guard waits on this promise.
     const folder = dropboxPath.slice(0, dropboxPath.lastIndexOf("/"));
-    await uploader.ensureFolder(folder);
-    await uploader.uploadPdf(dropboxPath, localPath);
+    const deadline = new AbortController();
+    const deadlineMs = config.uploadDeadlineMs ?? UPLOAD_DEADLINE_MS;
+    const timer = setTimeout(() => deadline.abort(), deadlineMs);
+    try {
+      await uploader.ensureFolder(folder, deadline.signal);
+      await uploader.uploadPdf(dropboxPath, localPath, deadline.signal);
+    } catch (err) {
+      // An abort is about the world, not about this report, so it takes the
+      // backoff curve rather than the cap. Rethrown as a classified error so
+      // the catch below does not have to guess.
+      if (deadline.signal.aborted) {
+        throw new DropboxSyncError(
+          `Dropbox did not respond within ${deadlineMs}ms`,
+          "transient",
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
 
     await store.recordSuccess(reportId, pdfRevision);
     logger.info(
@@ -420,10 +596,26 @@ async function failTransiently(
   message: string,
   retryAfterMs?: number,
 ): Promise<SyncTickResult> {
-  // A 429 carries its own instruction and it wins. Honouring the curve instead
-  // is how a rate limit becomes a rate limit that never clears.
+  // A 429 carries its own instruction and it wins, WITHIN THE CEILING.
+  // Honouring the curve instead is how a rate limit becomes a rate limit that
+  // never clears; honouring an unbounded header is how a report leaves for ever.
+  //
+  // This is the only number in the whole mechanism that originates outside the
+  // process, and until the clamp it was also the only one with no bound, while
+  // the curve two functions up has both a ceiling and an exponent clamp. A
+  // `Retry-After: 86400` read as milliseconds by the client, an HTTP-date
+  // variant parsed into a huge delta, or a broken proxy would park a client
+  // deliverable years in the future after exactly one warning line.
+  //
+  // A non-finite value was worse than merely wrong. `new Date(NaN)` is an
+  // Invalid Date, drizzle throws on it, and this function is called from the
+  // CATCH block in syncOne, so that throw escapes syncOne and the whole tick:
+  // the poller would log "the tick crashed" while the lease kept the row parked
+  // for its full five minutes. Found by the red team.
   const waitMs =
-    retryAfterMs ?? transientBackoffMs(candidate.transientFailures);
+    retryAfterMs === undefined || !Number.isFinite(retryAfterMs)
+      ? transientBackoffMs(candidate.transientFailures)
+      : Math.min(Math.max(retryAfterMs, 0), BACKOFF_CEILING_MS);
   await deps.store.recordTransientFailure(
     candidate.reportId,
     message,
@@ -473,10 +665,36 @@ export function startDropboxSyncPoller(
   intervalMs: number = SYNC_TICK_MS,
 ): () => void {
   let ticking = false;
+  let tickStartedAt = 0;
+  let stallReported = false;
 
   const timer = setInterval(() => {
-    if (ticking) return;
+    if (ticking) {
+      // A tick that never SETTLES is not the same as one that rejects, and only
+      // the second is visible. The first leaves `ticking` true for ever, so the
+      // sweeper stops delivering for the whole population while the process
+      // keeps serving requests normally and nothing throws, nothing logs, and
+      // the only symptom is the client saying the reports stopped arriving.
+      //
+      // The upload deadline closes the path this feature owns. The remaining
+      // one is the database: `lib/db/src/index.ts` builds its Pool with no
+      // `connectionTimeoutMillis` and no `statement_timeout`, so pg's default
+      // of zero means a saturated pool waits for ever. That is a repo-wide
+      // concern rather than this card's, so the honest thing here is to make
+      // the stall loud rather than to pretend it cannot happen.
+      const stalledFor = Date.now() - tickStartedAt;
+      if (!stallReported && stalledFor > 10 * intervalMs) {
+        stallReported = true;
+        logger.error(
+          { stalledForMs: stalledFor },
+          "a Dropbox sync tick has not finished; no report has been pushed since it started",
+        );
+      }
+      return;
+    }
     ticking = true;
+    tickStartedAt = Date.now();
+    stallReported = false;
     void runDropboxSyncTick(deps)
       .catch((err) => {
         logger.error({ err }, "the Dropbox sync tick crashed; will try again");

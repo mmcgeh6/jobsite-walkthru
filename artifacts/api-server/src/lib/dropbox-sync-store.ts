@@ -30,6 +30,45 @@ import { eq } from "drizzle-orm";
  * part of this card rather than a nice-to-have.
  */
 
+/**
+ * THE TIMEZONE CONVENTION, which is load-bearing and was a real bug.
+ *
+ * Every timestamp column in this schema is `timestamp` (no zone), matching
+ * `reports`. That is fine as storage and it is a trap at the driver boundary:
+ * node-postgres parses `timestamp` (OID 1114) using the NODE PROCESS timezone
+ * and `timestamptz` (OID 1184) as an absolute instant. Measured with this
+ * repo's own pg-types@2.2.0: the naive string `2026-08-04 12:00:00` parses to
+ * `12:00Z` under TZ=UTC and to `17:00Z` under TZ=America/Chicago, while the same
+ * moment as timestamptz parses to `12:00Z` in both.
+ *
+ * The runner subtracts a column-derived time from a `now()`-derived time, so
+ * under any non-UTC process timezone that subtraction is wrong by the offset.
+ * West of UTC it goes NEGATIVE, `quietElapsed` is never true, the ceiling never
+ * fires, and NOT ONE REPORT EVER SYNCS, silently. That is the same starvation
+ * failure this design killed three times in SQL, coming back through the
+ * driver. The client is in Houston, so `TZ=America/Chicago` is exactly the value
+ * somebody eventually sets.
+ *
+ * Production is only accidentally safe: the Dockerfile sets no TZ and
+ * node:22-bookworm-slim defaults to UTC. Accident is not a guarantee.
+ *
+ * So the boundary is explicit in both directions, and every statement below
+ * uses these rather than a bare `now()`:
+ *
+ *  - WRITING a naive column: `DB_NOW_NAIVE`, which is UTC wall-clock regardless
+ *    of the session TimeZone. Drizzle's own mapper writes `toISOString()`, so
+ *    this matches what the ORM path already stores.
+ *  - READING one for arithmetic: `utcInstant(col)`, which hands the driver a
+ *    timestamptz so it parses an absolute instant.
+ *  - COMPARING one to a JS Date parameter: cast the PARAMETER down rather than
+ *    the column, so an index on the column stays usable.
+ */
+const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`;
+
+/** Read a naive column as an absolute instant. See DB_NOW_NAIVE. */
+const utcInstant = (column: ReturnType<typeof sql.raw>) =>
+  sql`(${column} AT TIME ZONE 'UTC')`;
+
 /** One report the sweeper could work on, with everything it needs to decide. */
 export interface SyncCandidate {
   reportId: number;
@@ -39,8 +78,13 @@ export interface SyncCandidate {
   reportUpdatedAt: Date;
   /** Null only if the marking statement did not run. See the runner. */
   behindSince: Date | null;
-  /** Null until the first sync computed one. */
+  /**
+   * The frozen path RELATIVE to the configured root, or null before the first
+   * sync computed one. Relative on purpose: see `dropboxRelativePdfPath`.
+   */
   dropboxPath: string | null;
+  /** In the folder name, so two same-named jobsites cannot share one. */
+  projectId: number;
   projectName: string;
   permanentFailures: number;
   transientFailures: number;
@@ -125,15 +169,15 @@ export interface DropboxSyncStore {
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`
     INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
-    SELECT r.id, now(), now()
+    SELECT r.id, ${DB_NOW_NAIVE}, ${DB_NOW_NAIVE}
       FROM reports r
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
      WHERE coalesce(s.synced_revision, -1) <> r.revision
-       AND r.updated_at >= ${epoch}
+       AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
-       SET behind_since = coalesce(report_dropbox_syncs.behind_since, now()),
-           updated_at   = now()
+       SET behind_since = coalesce(report_dropbox_syncs.behind_since, ${DB_NOW_NAIVE}),
+           updated_at   = ${DB_NOW_NAIVE}
      WHERE report_dropbox_syncs.behind_since IS NULL
        AND coalesce(report_dropbox_syncs.synced_revision, -1) <> (
              SELECT r2.revision FROM reports r2
@@ -163,21 +207,22 @@ async function listCandidates(
 ): Promise<SyncCandidateBatch> {
   const result = await db.execute(sql`
     SELECT s.report_id,
-           s.behind_since,
+           ${utcInstant(sql.raw("s.behind_since"))}  AS behind_since,
            s.dropbox_path,
            s.permanent_failures,
            s.transient_failures,
            r.revision   AS report_revision,
-           r.updated_at AS report_updated_at,
-           p.name       AS project_name,
-           now()        AS db_now
+           r.project_id AS project_id,
+           ${utcInstant(sql.raw("r.updated_at"))}    AS report_updated_at,
+           p.name     AS project_name,
+           now()      AS db_now
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
      WHERE coalesce(s.synced_revision, -1) <> r.revision
-       AND r.updated_at >= ${epoch}
+       AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
-       AND coalesce(s.retry_after, '-infinity'::timestamp) < now()
+       AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
      LIMIT ${limit}
   `);
@@ -188,6 +233,7 @@ async function listCandidates(
     candidates: rows.map((row) => ({
       reportId: Number(row["report_id"]),
       reportRevision: Number(row["report_revision"]),
+      projectId: Number(row["project_id"]),
       reportUpdatedAt: row["report_updated_at"] as Date,
       behindSince: (row["behind_since"] as Date | null) ?? null,
       dropboxPath: (row["dropbox_path"] as string | null) ?? null,
@@ -210,8 +256,12 @@ async function listCandidates(
  * same row `routes/reports.ts:754` writes when a PM taps save. The lock would
  * have been held across a pdfkit render and an HTTP call to Dropbox, so saving
  * an edit on a phone would block behind an external service, and behind a
- * Dropbox outage until it timed out. `FOR UPDATE OF s` is not an option either:
- * Postgres refuses `FOR UPDATE` on the nullable side of an outer join.
+ * Dropbox outage until it timed out. `FOR UPDATE OF s` was not available in the shape
+ * that design had either, because ITS candidate query outer-joined the sync
+ * row and Postgres refuses `FOR UPDATE` on the nullable side of an outer
+ * join. The query below has no outer join; only `markReportsBehind` still
+ * does. Scoped that way because a reader checking the claim against the code
+ * next door would otherwise conclude the comment is wrong.
  *
  * `coalesce(retry_after, '-infinity') < now()` has to be in THIS statement, not
  * only in whatever selected the candidate. Two workers can both read the same
@@ -227,10 +277,10 @@ async function listCandidates(
 async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
   const result = await db.execute(sql`
     UPDATE report_dropbox_syncs
-       SET retry_after = now() + make_interval(secs => ${leaseSeconds}),
-           updated_at  = now()
+       SET retry_after = ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds}),
+           updated_at  = ${DB_NOW_NAIVE}
      WHERE report_id = ${reportId}
-       AND coalesce(retry_after, '-infinity'::timestamp) < now()
+       AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
     RETURNING report_id
   `);
   return (result.rowCount ?? 0) > 0;
@@ -334,7 +384,24 @@ async function recordPermanentFailure(
     .update(reportDropboxSyncsTable)
     .set({
       permanentFailures: sql`${reportDropboxSyncsTable.permanentFailures} + 1`,
-      retryAfter: null,
+      // SPACED OUT, not released immediately, and the asymmetry with transient
+      // failures was a real hole. With `retry_after = null` the row was a
+      // candidate again on the very next 30 second tick, so five attempts and
+      // the dead letter arrived TWO AND A HALF MINUTES after the first fault:
+      // faster than a person could read the log line, and faster than most
+      // causes could clear.
+      //
+      // The taxonomy calls this class "a property of this report", but the real
+      // examples are softer than that sounds. A path is rejected because a
+      // parent folder is mid-move, because the namespace is briefly wrong after
+      // a config edit, because a shared-folder permission is being re-granted.
+      // Any of those would have dead-lettered the entire population in 150
+      // seconds, which is the outcome the two-counter split exists to prevent,
+      // arriving through the other door. Found by the red team.
+      //
+      // Five minutes a step gives an operator a window before the dead letter,
+      // which today only SQL can undo.
+      retryAfter: sql`${DB_NOW_NAIVE} + make_interval(mins => 5 * (${reportDropboxSyncsTable.permanentFailures} + 1))`,
       lastError: message,
       updatedAt: new Date(),
     })

@@ -76,7 +76,17 @@ export const reportDropboxSyncsTable = pgTable(
     // Freezing it is what stops a PM correcting `walkthrough_date` from writing
     // a SECOND PDF and leaving the first, which would put two files for one
     // report in the client's folder with nothing saying which is current. Same
-    // pattern as `ensure-fresh-pdf.ts:146` and for the same reason.
+    // pattern as `regenerate()` in `ensure-fresh-pdf.ts`, which keeps writing to
+    // the path already recorded, and for the same reason. Named by function
+    // rather than by line: an earlier draft cited `ensure-fresh-pdf.ts:146`, and
+    // the same pull request that wrote it added 31 lines above the target, so
+    // the citation ended up pointing at a path-traversal assertion instead.
+    //
+    // STORED RELATIVE to the configured root folder, not absolute. The root is a
+    // config value precisely because spike 86bb8k2c4 has not settled which
+    // namespace a bare path resolves in, so it is the setting most likely to
+    // change next; freezing it here would leave every already-synced report
+    // uploading into the old root while new ones went to the new one.
     //
     // The known cost: a jobsite renamed after its first report keeps pushing old
     // reports into the old folder while new ones go to the new one. One jobsite,
