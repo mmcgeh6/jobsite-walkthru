@@ -1,0 +1,484 @@
+import { decideSyncEligibility } from "./dropbox-sync-eligibility";
+import { slugifyProjectName } from "./report-filenames";
+import { logger } from "./logger";
+import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
+
+/**
+ * The Dropbox sweeper: the first scheduled poller in this codebase.
+ *
+ * Everything that can be wrong here is decided in this file, and every
+ * dependency that would need a database, a filesystem or a network is a
+ * parameter. That is not a style preference. `pnpm run test` has no Postgres, so
+ * a rule written into the SQL next door is a rule no assertion can reach, and
+ * this repo's recorded recurring defect is precisely a test whose name promises
+ * what its assertions never check.
+ *
+ * What runs on a tick, in order:
+ *
+ *   1. Yield if any PDF is being rendered for a person. See isRenderInFlight.
+ *   2. Anchor `behind_since` on any report newly observed behind.
+ *   3. Read a window of candidates, oldest-behind first.
+ *   4. Walk the window and take the FIRST eligible one. Not the first one.
+ *   5. Claim it, render it, push it, record what happened.
+ *
+ * One report per tick, on purpose. `MAX_CONCURRENT_RENDERS` is 2 and it is
+ * global, so a tick that queued twenty renders would put every PM's download
+ * behind them on the same event loop.
+ */
+
+/** How often the sweeper looks for work. */
+export const SYNC_TICK_MS = 30_000;
+
+/**
+ * How many candidates to read before deciding none are eligible.
+ *
+ * Step 4 above is why this exists, and it is a fix for a starvation bug that an
+ * earlier design had. Claiming the single oldest-behind row and then asking
+ * whether it is eligible does not work: a report somebody is still editing stays
+ * the oldest-behind for as long as they keep working, so it gets claimed and
+ * released on every tick while a settled report behind it in the queue is never
+ * looked at.
+ *
+ * A window rather than the whole table because the walk is O(n) on the event
+ * loop. If every report in the window is mid-edit, the sweeper logs that and
+ * waits, which is visible rather than silent. At this product's volume, a
+ * handful of PMs and one jobsite each, a window of 25 is not a real ceiling.
+ */
+export const SYNC_CANDIDATE_WINDOW = 25;
+
+/**
+ * How long a claim is held before the row becomes available again.
+ *
+ * Must exceed the worst case of a pdfkit render plus a Dropbox upload, and that
+ * is a number to measure against the real account rather than to guess. Too
+ * short means a second worker picks up a report that is already mid-upload; that
+ * is survivable, because every upload is `mode: overwrite` against a path frozen
+ * in the sync row, so the second one is idempotent rather than a duplicate file.
+ * Too long means a report killed mid-upload by a deploy waits this long before
+ * anyone retries it.
+ */
+export const SYNC_LEASE_SECONDS = 300;
+
+/** First backoff after a transient failure. Above the tick, or it is a no-op. */
+const BACKOFF_BASE_MS = 60_000;
+/** Ceiling on the curve. A Dropbox outage should not mean silence for hours. */
+const BACKOFF_CEILING_MS = 30 * 60_000;
+
+/**
+ * A report that keeps losing the render race is not failing, so it gets a short
+ * nudge rather than a backoff and no counter is touched.
+ */
+const RENDER_RACE_RETRY_MS = 60_000;
+
+/**
+ * Single-shot `files/upload` tops out at 150MB. A report PDF is normally well
+ * under a megabyte, so anything near this is a bug rather than a big report, and
+ * it is refused as a PERMANENT fault so it dead-letters immediately with its own
+ * message instead of burning the retry budget one attempt at a time.
+ */
+export const MAX_SYNC_PDF_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Why an upload failed, as the uploader sees it.
+ *
+ * `permanent` means a property of THIS report that trying again will not change:
+ * a path Dropbox rejected, a malformed name. `transient` means everything about
+ * the world rather than the report: 401, 429, 5xx, a connection reset, DNS.
+ *
+ * Anything the uploader throws that is NOT one of these is treated as transient,
+ * and that default is deliberate. Getting it wrong in the transient direction
+ * costs a retry. Getting it wrong in the permanent direction dead-letters a
+ * client deliverable, and until card 86bb8k2f8 ships there is no button that
+ * revives one, only SQL.
+ */
+export class DropboxSyncError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "permanent" | "transient",
+    /** From a 429's `Retry-After`. Overrides the backoff curve when present. */
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
+    this.name = "DropboxSyncError";
+  }
+}
+
+/** Implemented by the REST client in T1. Nothing here knows about HTTP. */
+export interface DropboxUploader {
+  /** Create the folder if it is missing. Idempotent. */
+  ensureFolder(folderPath: string): Promise<void>;
+  /** Upload with `mode: overwrite` and `mute: true`. */
+  uploadPdf(dropboxPath: string, localPath: string): Promise<void>;
+}
+
+export interface DropboxSyncConfig {
+  /** e.g. `/TME - Houston Sales Folder/_Site Visits`. A config value, not a
+   * constant, because which namespace a bare path resolves in is what spike
+   * 86bb8k2c4 settles, and the answer must not be a code change. */
+  rootFolder: string;
+  /**
+   * Reports untouched since before this are not the sweeper's job.
+   *
+   * Draining pre-launch history at one report per tick would make a report
+   * generated on deploy day wait hours behind the backlog, which is the day the
+   * client is watching. A backfill script does that deliberately, at a rate
+   * somebody chose.
+   */
+  syncEpoch: Date;
+  leaseSeconds?: number;
+  candidateWindow?: number;
+  maxPdfBytes?: number;
+}
+
+export interface DropboxSyncDeps {
+  store: DropboxSyncStore;
+  uploader: DropboxUploader;
+  /** `ensureFreshPdf`. Injected so a test never renders a real PDF. */
+  ensureFreshPdf(reportId: number): Promise<string | null>;
+  /** `isRenderInFlight` from ensure-fresh-pdf. */
+  isRenderInFlight(): boolean;
+  /** Size of the rendered file, in bytes. */
+  pdfSizeBytes(localPath: string): Promise<number>;
+  config: DropboxSyncConfig;
+}
+
+export type SyncTickResult =
+  /** A person is waiting on a render. Yielded. */
+  | { kind: "render-busy" }
+  /** Nothing is behind. */
+  | { kind: "idle" }
+  /** Reports are behind, none settled enough yet. */
+  | { kind: "deferred"; candidates: number }
+  /** Another worker held the lease. */
+  | { kind: "raced"; reportId: number }
+  | { kind: "synced"; reportId: number; syncedRevision: number }
+  | { kind: "render-race"; reportId: number }
+  | {
+      kind: "failed";
+      reportId: number;
+      classification: "permanent" | "transient";
+    };
+
+/**
+ * Where a report's PDF lives in Dropbox.
+ *
+ * Pure, and computed exactly once per report: the result is frozen into
+ * `dropbox_path` on first sync and reused for ever after. That is what stops a
+ * PM correcting `walkthrough_date` from writing a SECOND PDF and leaving the
+ * first, which would put two files for one report in the client's folder with
+ * nothing saying which is current. It is the same pattern as
+ * `ensure-fresh-pdf.ts:146`, and it was the worst finding of the second review
+ * round.
+ *
+ * `slugifyProjectName` returns an empty string when nothing survives
+ * sanitisation, and its own doc comment says callers must handle that rather
+ * than interpolate it. Interpolating would give `_Site Visits//report-7.pdf`
+ * for a jobsite named in non-Latin characters.
+ *
+ * The slug is in the FILENAME as well as the folder, unlike local storage. On
+ * disk the path is invisible; nobody opens `/var/data`. In Dropbox the path is
+ * the artefact, and `report-12.pdf` hands the general contractor a list of our
+ * internal serial numbers.
+ */
+export function dropboxPdfPath(
+  rootFolder: string,
+  reportId: number,
+  projectName: string | null,
+): string {
+  const slug = slugifyProjectName(projectName);
+  const folder = slug || `report-${reportId}`;
+  const filename = slug
+    ? `${slug}-report-${reportId}.pdf`
+    : `report-${reportId}.pdf`;
+  // Tolerate a configured root with or without its slashes. This value is typed
+  // into the Render dashboard by hand, because render.yaml never syncs.
+  const root = `/${rootFolder.replace(/^\/+|\/+$/g, "")}`;
+  return `${root}/${folder}/${filename}`;
+}
+
+/**
+ * How long to wait after a transient failure, given how many came before it.
+ *
+ * Doubling from a minute to a thirty minute ceiling. The exponent comes from
+ * `transient_failures`, which counts only faults that say something about
+ * Dropbox rather than about the report, and which a success clears. Without a
+ * separate counter there is nothing to raise, and every behind report would
+ * retry on every tick for as long as an outage lasted, which is the traffic
+ * pattern most likely to make the outage partly ours.
+ */
+export function transientBackoffMs(priorTransientFailures: number): number {
+  const exponent = Math.max(0, priorTransientFailures);
+  // Cap the exponent before shifting, or a long outage overflows into nonsense.
+  const scaled = BACKOFF_BASE_MS * 2 ** Math.min(exponent, 20);
+  return Math.min(scaled, BACKOFF_CEILING_MS);
+}
+
+/**
+ * One pass. Exported so the suite can drive it directly with a fake store; the
+ * poller below is only a timer around this.
+ *
+ * Never throws for a per-report reason. The caller treats a throw as the loop
+ * itself having broken.
+ */
+export async function runDropboxSyncTick(
+  deps: DropboxSyncDeps,
+): Promise<SyncTickResult> {
+  const { store, config } = deps;
+  const leaseSeconds = config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+  const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
+
+  // Before any query. A render in progress means somebody is waiting on a
+  // download, and nothing here is worth a second of that.
+  if (deps.isRenderInFlight()) return { kind: "render-busy" };
+
+  await store.markReportsBehind(config.syncEpoch);
+
+  const { candidates, now } = await store.listCandidates(
+    config.syncEpoch,
+    window,
+  );
+  if (candidates.length === 0) return { kind: "idle" };
+
+  const chosen = candidates.find((candidate) => isEligible(candidate, now));
+  if (!chosen) {
+    if (candidates.length >= window) {
+      // Not a silent cap. Every report in the window is mid-edit, so a settled
+      // one just outside it is waiting on somebody else's typing.
+      logger.warn(
+        { window },
+        "every Dropbox sync candidate in the window is still being edited; a settled report outside the window is not being seen",
+      );
+    }
+    return { kind: "deferred", candidates: candidates.length };
+  }
+
+  if (!(await store.claim(chosen.reportId, leaseSeconds))) {
+    return { kind: "raced", reportId: chosen.reportId };
+  }
+
+  return await syncOne(chosen, deps, now);
+}
+
+function isEligible(candidate: SyncCandidate, now: Date): boolean {
+  return decideSyncEligibility({
+    updatedAt: candidate.reportUpdatedAt,
+    behindSince: candidate.behindSince,
+    now,
+  }).eligible;
+}
+
+async function syncOne(
+  candidate: SyncCandidate,
+  deps: DropboxSyncDeps,
+  now: Date,
+): Promise<SyncTickResult> {
+  const { store, uploader, config } = deps;
+  const { reportId } = candidate;
+
+  try {
+    // Reuse the frozen path, or compute and freeze one. Recorded as soon as it
+    // is computed, before the folder exists and long before anything uploads:
+    // a failure in between would otherwise recompute next time from a project
+    // name that may have been edited, and the report would end up in two
+    // folders.
+    let dropboxPath = candidate.dropboxPath;
+    if (!dropboxPath) {
+      dropboxPath = dropboxPdfPath(
+        config.rootFolder,
+        reportId,
+        candidate.projectName,
+      );
+      await store.recordDropboxPath(reportId, dropboxPath);
+    }
+
+    const localPath = await deps.ensureFreshPdf(reportId);
+    if (localPath === null) {
+      // No such report, or a render failed with nothing on disk to fall back
+      // on. Transient: the report may well render on the next attempt, and
+      // dead-lettering a report because one render failed is exactly the
+      // over-eager permanence this taxonomy exists to avoid.
+      return await failTransiently(
+        deps,
+        candidate,
+        now,
+        "no servable PDF for this report",
+      );
+    }
+
+    // Re-read AFTER the render, because the render is what would have moved it.
+    const pdfRevision = await store.readPdfRevision(reportId);
+    if (pdfRevision === null) {
+      return await failTransiently(
+        deps,
+        candidate,
+        now,
+        "PDF exists on disk but no revision is recorded for it",
+      );
+    }
+
+    if (pdfRevision < candidate.reportRevision) {
+      // `ensureFreshPdf` exhausted its attempts and handed back the STALE file.
+      // Uploading it would put an old document in the client's folder labelled
+      // as the current one, which is the one outcome worse than not uploading.
+      //
+      // Not a failure of any kind, so no counter moves. This report is popular,
+      // not broken, and an earlier design scored it as a render failure and
+      // burned the cap on it.
+      await store.release(
+        reportId,
+        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
+      );
+      logger.info(
+        { reportId, pdfRevision, reportRevision: candidate.reportRevision },
+        "skipped a Dropbox sync because the rendered PDF is older than the report; will retry",
+      );
+      return { kind: "render-race", reportId };
+    }
+
+    // A HIGHER pdfRevision is normal and fine: a concurrent download rendered a
+    // newer revision while this ran, and the bytes on disk are strictly better
+    // than what was asked for. What gets RECORDED is the revision actually on
+    // disk, never `candidate.reportRevision` and never a fresh read of it, so an
+    // edit landing mid-upload correctly leaves this row behind rather than being
+    // recorded as delivered.
+
+    const bytes = await deps.pdfSizeBytes(localPath);
+    const maxBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
+    if (bytes > maxBytes) {
+      return await failPermanently(
+        deps,
+        candidate,
+        `rendered PDF is ${bytes} bytes, above the ${maxBytes} byte ceiling for a single-shot upload`,
+      );
+    }
+
+    const folder = dropboxPath.slice(0, dropboxPath.lastIndexOf("/"));
+    await uploader.ensureFolder(folder);
+    await uploader.uploadPdf(dropboxPath, localPath);
+
+    await store.recordSuccess(reportId, pdfRevision);
+    logger.info(
+      { reportId, syncedRevision: pdfRevision, dropboxPath },
+      "pushed a report PDF to Dropbox",
+    );
+    return { kind: "synced", reportId, syncedRevision: pdfRevision };
+  } catch (err) {
+    const classified =
+      err instanceof DropboxSyncError
+        ? err
+        : // Everything unrecognised is transient. See DropboxSyncError: a wrong
+          // guess towards transient costs a retry, a wrong guess towards
+          // permanent dead-letters a client deliverable with no way back that
+          // does not involve SQL.
+          new DropboxSyncError(messageOf(err), "transient");
+
+    if (classified.kind === "permanent") {
+      return await failPermanently(deps, candidate, classified.message);
+    }
+    return await failTransiently(
+      deps,
+      candidate,
+      now,
+      classified.message,
+      classified.retryAfterMs,
+    );
+  }
+}
+
+async function failPermanently(
+  deps: DropboxSyncDeps,
+  candidate: SyncCandidate,
+  message: string,
+): Promise<SyncTickResult> {
+  await deps.store.recordPermanentFailure(candidate.reportId, message);
+  logger.error(
+    {
+      reportId: candidate.reportId,
+      priorPermanentFailures: candidate.permanentFailures,
+      reason: message,
+    },
+    "a report could not be pushed to Dropbox for a reason retrying will not fix",
+  );
+  return {
+    kind: "failed",
+    reportId: candidate.reportId,
+    classification: "permanent",
+  };
+}
+
+async function failTransiently(
+  deps: DropboxSyncDeps,
+  candidate: SyncCandidate,
+  now: Date,
+  message: string,
+  retryAfterMs?: number,
+): Promise<SyncTickResult> {
+  // A 429 carries its own instruction and it wins. Honouring the curve instead
+  // is how a rate limit becomes a rate limit that never clears.
+  const waitMs =
+    retryAfterMs ?? transientBackoffMs(candidate.transientFailures);
+  await deps.store.recordTransientFailure(
+    candidate.reportId,
+    message,
+    new Date(now.getTime() + waitMs),
+  );
+  logger.warn(
+    { reportId: candidate.reportId, waitMs, reason: message },
+    "a report could not be pushed to Dropbox; backing off",
+  );
+  return {
+    kind: "failed",
+    reportId: candidate.reportId,
+    classification: "transient",
+  };
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Start the timer. Returns a stop function.
+ *
+ * Three properties, each of which the job runner earns a different way and none
+ * of which is inherited by naming it:
+ *
+ *  - NON-OVERLAPPING. A tick that outlives the interval must not have a second
+ *    one start beside it, or two workers race for the same row and the lease is
+ *    doing work a guard could have done for free.
+ *  - SURVIVES ITS OWN THROW. `runDropboxSyncTick` handles per-report failures
+ *    itself, so reaching the catch here means the loop broke, most plausibly a
+ *    database blip on the marking statement. Logging and continuing is right;
+ *    an unhandled rejection here would take the process down and with it every
+ *    request being served.
+ *  - UNREF'D. A pending tick must never hold the process open during a shutdown.
+ *    Render sends SIGTERM and waits, and a timer that keeps the loop alive turns
+ *    a deploy into a hang.
+ */
+export function startDropboxSyncPoller(
+  deps: DropboxSyncDeps,
+  /**
+   * A parameter only so the suite can drive this with real timers and a five
+   * millisecond interval. `CLAUDE.md` records why fake timers do not work here:
+   * they freeze the promise resolution the tick depends on, so the guard being
+   * tested never releases and the test times out instead of failing.
+   */
+  intervalMs: number = SYNC_TICK_MS,
+): () => void {
+  let ticking = false;
+
+  const timer = setInterval(() => {
+    if (ticking) return;
+    ticking = true;
+    void runDropboxSyncTick(deps)
+      .catch((err) => {
+        logger.error({ err }, "the Dropbox sync tick crashed; will try again");
+      })
+      .finally(() => {
+        ticking = false;
+      });
+  }, intervalMs);
+
+  timer.unref();
+  return () => clearInterval(timer);
+}

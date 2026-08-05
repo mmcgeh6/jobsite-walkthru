@@ -1,0 +1,351 @@
+import { sql } from "drizzle-orm";
+import {
+  db,
+  reportDropboxSyncsTable,
+  MAX_PERMANENT_SYNC_FAILURES,
+} from "@workspace/db";
+import { eq } from "drizzle-orm";
+
+/**
+ * Every SQL statement the Dropbox sweeper runs, and nothing else.
+ *
+ * Split out from the runner deliberately, and the reason is not tidiness.
+ *
+ * `artifacts/api-server/vitest.config.ts` points `DATABASE_URL` at
+ * `test_unused`, and the route tests stub drizzle wholesale. THERE IS NO
+ * POSTGRES IN `pnpm run test`. So every line in this file is unreachable by the
+ * suite, and every line in `dropbox-sync-runner.ts` is reachable by injecting a
+ * fake of the interface below.
+ *
+ * That is why the timing rules, the failure classification and the tick
+ * orchestration all live over there, and only coarse filtering lives here. It is
+ * the same lesson this card learned three times: a guarantee written where no
+ * assertion can reach it is not a guarantee, and this repo's recorded recurring
+ * defect is exactly a test whose name promises what its assertions never check.
+ *
+ * What lives here is still real and still has to be executed by something:
+ * that every behind report gets a sync row, that `behind_since` is anchored on
+ * the first tick that saw it, that the claim excludes a second worker, and the
+ * ordering. The PGlite QA run is the ONLY place that happens, which is why it is
+ * part of this card rather than a nice-to-have.
+ */
+
+/** One report the sweeper could work on, with everything it needs to decide. */
+export interface SyncCandidate {
+  reportId: number;
+  /** `reports.revision`. What the file in Dropbox would have to match. */
+  reportRevision: number;
+  /** `reports.updated_at`. Moves on every edit; drives the quiet period. */
+  reportUpdatedAt: Date;
+  /** Null only if the marking statement did not run. See the runner. */
+  behindSince: Date | null;
+  /** Null until the first sync computed one. */
+  dropboxPath: string | null;
+  projectName: string;
+  permanentFailures: number;
+  transientFailures: number;
+}
+
+export interface SyncCandidateBatch {
+  candidates: SyncCandidate[];
+  /**
+   * `now()` as the DATABASE saw it, in the same statement that read the rows.
+   *
+   * The runner uses this as its clock rather than `new Date()`. Every timestamp
+   * being compared here was written by the database clock (`reports.updated_at`
+   * comes from `sql\`now()\`` at the three revision bump sites, `behind_since`
+   * from this module), so measuring them against the Node process clock would
+   * fold container clock skew straight into the quiet period. On a two minute
+   * window that is not a rounding error, and the failure would be a report that
+   * syncs early or never, with nothing in the logs to say why.
+   */
+  now: Date;
+}
+
+export interface DropboxSyncStore {
+  markReportsBehind(epoch: Date): Promise<number>;
+  listCandidates(epoch: Date, limit: number): Promise<SyncCandidateBatch>;
+  claim(reportId: number, leaseSeconds: number): Promise<boolean>;
+  readPdfRevision(reportId: number): Promise<number | null>;
+  recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
+  recordSuccess(reportId: number, syncedRevision: number): Promise<void>;
+  recordPermanentFailure(reportId: number, message: string): Promise<void>;
+  recordTransientFailure(
+    reportId: number,
+    message: string,
+    retryAfter: Date,
+  ): Promise<void>;
+  release(reportId: number, retryAfter: Date | null): Promise<void>;
+}
+
+/**
+ * Stamp `behind_since` on every report that is behind and has no anchor yet.
+ *
+ * Runs on every tick, before anything is claimed, and it is what guarantees a
+ * sync row exists for every eligible report. That is what lets `listCandidates`
+ * be an inner join rather than an outer one.
+ *
+ * `r.updated_at >= epoch`, NOT `created_at`, and an outside reviewer caught the
+ * difference. Filtering on `created_at` excludes every pre-launch report FOR
+ * EVER, including one a PM edits next week: that report would silently never
+ * reach the client, and the only signal would be the general contractor
+ * complaining. On `updated_at` an old report re-enters the moment somebody
+ * touches it, while untouched history stays out until a backfill runs
+ * deliberately.
+ *
+ * `(s.report_id IS NULL OR s.behind_since IS NULL)` covers two different rows
+ * and an earlier version covered only the first. With just `s.report_id IS
+ * NULL` this finds reports that have never synced and silently skips reports
+ * that DID sync (clearing `behind_since`) and have since been edited. Those
+ * keep a null anchor for ever, the ceiling can never fire for them, and the
+ * starvation defect comes back on every report's second life.
+ *
+ * The `IS NULL` filter is also what stops this rewriting every already-marked
+ * row on every tick.
+ */
+async function markReportsBehind(epoch: Date): Promise<number> {
+  const result = await db.execute(sql`
+    INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
+    SELECT r.id, now(), now()
+      FROM reports r
+      LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+     WHERE coalesce(s.synced_revision, -1) <> r.revision
+       AND r.updated_at >= ${epoch}
+       AND (s.report_id IS NULL OR s.behind_since IS NULL)
+    ON CONFLICT (report_id) DO UPDATE
+       SET behind_since = coalesce(report_dropbox_syncs.behind_since, now()),
+           updated_at   = now()
+  `);
+  return result.rowCount ?? 0;
+}
+
+/**
+ * The reports the sweeper could work on, oldest-behind first.
+ *
+ * READ ONLY. Nothing is claimed here, and that ordering matters more than it
+ * looks. An earlier design claimed the single oldest row and then asked
+ * TypeScript whether it was eligible, which starves: a report still being
+ * edited is the oldest-behind for as long as the PM keeps working, so it is
+ * claimed and released on every tick while a settled report behind it in the
+ * queue never gets picked at all. Selecting a window and letting the runner walk
+ * it is what fixes that, and the claim below is still atomic.
+ *
+ * Coarse filtering only. Is this report behind, is it under the failure cap, is
+ * a backoff or a lease pending, which one went behind first. The quiet period
+ * and the ceiling are decided by the runner.
+ */
+async function listCandidates(
+  epoch: Date,
+  limit: number,
+): Promise<SyncCandidateBatch> {
+  const result = await db.execute(sql`
+    SELECT s.report_id,
+           s.behind_since,
+           s.dropbox_path,
+           s.permanent_failures,
+           s.transient_failures,
+           r.revision   AS report_revision,
+           r.updated_at AS report_updated_at,
+           p.name       AS project_name,
+           now()        AS db_now
+      FROM report_dropbox_syncs s
+      JOIN reports  r ON r.id = s.report_id
+      JOIN projects p ON p.id = r.project_id
+     WHERE coalesce(s.synced_revision, -1) <> r.revision
+       AND r.updated_at >= ${epoch}
+       AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
+       AND coalesce(s.retry_after, '-infinity'::timestamp) < now()
+     ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+     LIMIT ${limit}
+  `);
+
+  const rows = result.rows as Array<Record<string, unknown>>;
+
+  return {
+    candidates: rows.map((row) => ({
+      reportId: Number(row["report_id"]),
+      reportRevision: Number(row["report_revision"]),
+      reportUpdatedAt: row["report_updated_at"] as Date,
+      behindSince: (row["behind_since"] as Date | null) ?? null,
+      dropboxPath: (row["dropbox_path"] as string | null) ?? null,
+      projectName: String(row["project_name"]),
+      permanentFailures: Number(row["permanent_failures"]),
+      transientFailures: Number(row["transient_failures"]),
+    })),
+    // Every row carries the same value; with no rows there is nothing to time.
+    now: (rows[0]?.["db_now"] as Date | undefined) ?? new Date(),
+  };
+}
+
+/**
+ * Take exclusive ownership of one report for `leaseSeconds`. False means
+ * somebody else got there first.
+ *
+ * The lease IS the exclusion, and there is no lock and no transaction held open
+ * across the render and the upload that follow. An earlier design used
+ * `FOR UPDATE OF r SKIP LOCKED`, which locks the `reports` row, and that is the
+ * same row `routes/reports.ts:754` writes when a PM taps save. The lock would
+ * have been held across a pdfkit render and an HTTP call to Dropbox, so saving
+ * an edit on a phone would block behind an external service, and behind a
+ * Dropbox outage until it timed out. `FOR UPDATE OF s` is not an option either:
+ * Postgres refuses `FOR UPDATE` on the nullable side of an outer join.
+ *
+ * `coalesce(retry_after, '-infinity') < now()` has to be in THIS statement, not
+ * only in whatever selected the candidate. Two workers can both read the same
+ * row as claimable before either writes; repeating the condition here makes the
+ * second re-evaluate it under the row lock Postgres has already taken, update
+ * zero rows and get nothing back.
+ *
+ * A process killed mid-upload leaves nothing to reconcile. There is no
+ * in-progress marker, no `running` status and no boot sweep, because the lease
+ * simply expires and the row returns on a later tick. `mode: overwrite` is what
+ * makes that retry idempotent rather than a second file.
+ */
+async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
+  const result = await db.execute(sql`
+    UPDATE report_dropbox_syncs
+       SET retry_after = now() + make_interval(secs => ${leaseSeconds}),
+           updated_at  = now()
+     WHERE report_id = ${reportId}
+       AND coalesce(retry_after, '-infinity'::timestamp) < now()
+    RETURNING report_id
+  `);
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * Which revision the file currently on disk was rendered from.
+ *
+ * Read AFTER `ensureFreshPdf` returns, never from the candidate row, because the
+ * render is the thing that would have moved it. This is the value that gets
+ * recorded as `synced_revision`, and reading it separately is what makes the
+ * difference between "the file we uploaded" and "what the report said when we
+ * picked it up" visible instead of assumed.
+ *
+ * Null means no render has ever completed for this report.
+ */
+async function readPdfRevision(reportId: number): Promise<number | null> {
+  const result = await db.execute(sql`
+    SELECT pdf_revision FROM reports WHERE id = ${reportId}
+  `);
+  const row = (result.rows as Array<Record<string, unknown>>)[0];
+  if (!row) return null;
+  const value = row["pdf_revision"];
+  return value === null || value === undefined ? null : Number(value);
+}
+
+/**
+ * Written when the path is COMPUTED, not when an upload succeeds.
+ *
+ * A failure between creating the folder and recording the path would otherwise
+ * recompute on the next attempt, from a project name that may have changed in
+ * between, and the report would end up in two folders.
+ */
+async function recordDropboxPath(
+  reportId: number,
+  dropboxPath: string,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({ dropboxPath, updatedAt: new Date() })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * `behind_since = null` is what re-arms the ceiling for this report's next life,
+ * and `retry_after = null` releases the lease. Both counters go to zero: the
+ * transient one because Dropbox is evidently working, the permanent one because
+ * a report that just uploaded is by definition not unpushable.
+ */
+async function recordSuccess(
+  reportId: number,
+  syncedRevision: number,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      syncedRevision,
+      syncedAt: new Date(),
+      behindSince: null,
+      retryAfter: null,
+      permanentFailures: 0,
+      transientFailures: 0,
+      lastError: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * A fault that is a property of THIS report. Increments the cap counter and
+ * releases the lease so the next tick can try again until the cap is reached.
+ *
+ * `transient_failures` is untouched: nothing here says anything about whether
+ * Dropbox is healthy.
+ */
+async function recordPermanentFailure(
+  reportId: number,
+  message: string,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      permanentFailures: sql`${reportDropboxSyncsTable.permanentFailures} + 1`,
+      retryAfter: null,
+      lastError: message,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * A fault that is global or transient. NEVER increments the cap.
+ *
+ * One Dropbox outage must not detach the whole population from the client, and
+ * a single counter would do exactly that: one report per tick, silently, with
+ * no success available anywhere to reset anything, until recovery meant a
+ * table-wide SQL update.
+ */
+async function recordTransientFailure(
+  reportId: number,
+  message: string,
+  retryAfter: Date,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      transientFailures: sql`${reportDropboxSyncsTable.transientFailures} + 1`,
+      retryAfter,
+      lastError: message,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * Give the lease back without judging anything. Used when the work did not
+ * happen for a reason that is nobody's fault, the render race being the one
+ * that occurs: `ensureFreshPdf` exhausted its attempts and handed back a stale
+ * file, which means the report is popular, not broken.
+ */
+async function release(
+  reportId: number,
+  retryAfter: Date | null,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({ retryAfter, updatedAt: new Date() })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+export const dropboxSyncStore: DropboxSyncStore = {
+  markReportsBehind,
+  listCandidates,
+  claim,
+  readPdfRevision,
+  recordDropboxPath,
+  recordSuccess,
+  recordPermanentFailure,
+  recordTransientFailure,
+  release,
+};
