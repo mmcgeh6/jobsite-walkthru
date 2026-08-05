@@ -1,0 +1,159 @@
+import { pgTable, integer, text, timestamp, index } from "drizzle-orm/pg-core";
+import { reportsTable } from "./reports";
+
+/**
+ * What has already been pushed to TME's Dropbox, and what went wrong last time.
+ *
+ * NOT an outbox, and the distinction is the whole design. Nothing in the request
+ * path writes here. `routes/reports.ts` and `report-pipeline.ts` are untouched by
+ * this feature, so a PM saving an edit cannot fail because of Dropbox, and there
+ * is no enqueue that can be lost.
+ *
+ * Intent lives in `reports` instead: a report is behind exactly when
+ * `synced_revision` differs from `reports.revision`. The sweeper derives its own
+ * work from that comparison on every tick, so a row here records only what the
+ * sweeper has already done or already tried. Losing a row costs one re-upload,
+ * not a report that silently never reaches the client.
+ *
+ * Every column has exactly one job. An earlier design had a single `attempts`
+ * that was claim token, backoff counter and failure cap at once, and those three
+ * have incompatible reset policies: claiming has to increment it, success has to
+ * clear it, and the cap needs it to survive. It cannot be all three, and the
+ * version that tried shipped a cap one network blip could disable.
+ */
+export const reportDropboxSyncsTable = pgTable(
+  "report_dropbox_syncs",
+  {
+    // Also the primary key: one report has one sync state. `serial` would allow
+    // two rows racing to describe the same report, and then "is this report
+    // behind" stops having a single answer.
+    //
+    // `cascade` never fires today, because there is no report-deletion route in
+    // the spec or the router (`dismissReportJob` removes a job row, not a
+    // report). Whoever adds one should know it destroys the only record of what
+    // was pushed, leaving the file in the client's Dropbox with nothing here
+    // pointing at it.
+    reportId: integer("report_id")
+      .primaryKey()
+      .references(() => reportsTable.id, { onDelete: "cascade" }),
+
+    // The revision of the file that is in Dropbox right now.
+    //
+    // NULL until the first successful upload, and it has to be: the sweeper
+    // creates this row when it first notices a report is behind, which is before
+    // any upload exists to describe. An earlier design declared this NOT NULL
+    // and was simply unsatisfiable.
+    //
+    // Written from the `pdf_revision` that was actually on disk when the bytes
+    // were read, never from a fresh read of `reports.revision`. An edit landing
+    // mid-upload must leave this row behind rather than be recorded as
+    // delivered.
+    syncedRevision: integer("synced_revision"),
+    syncedAt: timestamp("synced_at"),
+
+    // The first tick that observed this report behind. Cleared on success.
+    //
+    // THIS COLUMN IS THE ANTI-STARVATION CEILING, and three designs died before
+    // it existed. A PM correcting a report more often than the quiet period
+    // keeps pushing `reports.updated_at` forward, so "has the PM stopped typing"
+    // is never true and the report never syncs, silently, for as long as they
+    // keep working. Those are exactly the reports a general contractor most
+    // needs.
+    //
+    // The anchor MUST be the moment the report went behind. Anchoring on
+    // anything the edit itself moves (`updated_at`) or on the last success
+    // (`synced_at`, which measures time spent correctly in sync) is the same bug
+    // wearing a different column name: a deadline reset by the event it is
+    // timing.
+    behindSince: timestamp("behind_since"),
+
+    // Where in Dropbox this report's PDF lives, computed once and then never
+    // again. Written when it is COMPUTED, not when an upload succeeds: a failure
+    // between creating the folder and recording the path would otherwise
+    // recompute on the next attempt from a project name that may have changed in
+    // between.
+    //
+    // Freezing it is what stops a PM correcting `walkthrough_date` from writing
+    // a SECOND PDF and leaving the first, which would put two files for one
+    // report in the client's folder with nothing saying which is current. Same
+    // pattern as `ensure-fresh-pdf.ts:146` and for the same reason.
+    //
+    // The known cost: a jobsite renamed after its first report keeps pushing old
+    // reports into the old folder while new ones go to the new one. One jobsite,
+    // two folders, permanently, and invisible from inside the app. That is the
+    // price of never recomputing, and it is the better trade, because a
+    // duplicate of the same report is worse than a split folder. This column
+    // being recorded is what makes the divergence detectable later.
+    dropboxPath: text("dropbox_path"),
+
+    // Earliest moment the sweeper may try this report again. ONE meaning, three
+    // writers: a short lease while a sync is in flight, a backoff curve after a
+    // transient failure, and NULL after a success.
+    //
+    // The lease is also the exclusion. Setting it inside the claiming UPDATE is
+    // what stops a second worker selecting the same row, and it needs no lock
+    // held across a pdfkit render and an HTTP upload. A process killed
+    // mid-upload leaves nothing to reconcile: the lease expires and the row
+    // comes back on a later tick.
+    retryAfter: timestamp("retry_after"),
+
+    // Counts ONLY faults that are properties of this report: a path Dropbox
+    // rejected, a file over the size ceiling. Never a 401, a 429, a 5xx or a
+    // connection reset.
+    //
+    // That split is not fastidiousness. A Dropbox outage or a wrong path-root
+    // would not dead-letter one report, it would dead-letter the entire
+    // population, one per tick, silently, with no success available anywhere to
+    // reset anything. Recovery would then be a table-wide SQL update.
+    //
+    // Nothing resets this on a new edit, which is safe precisely because of that
+    // split: a per-report fault is still a fault after an edit, and the failures
+    // a PM could edit their way out of never reach this counter.
+    permanentFailures: integer("permanent_failures").notNull().default(0),
+
+    // Drives the backoff curve, and nothing else. Counts 401s, 429s, 5xx and
+    // connection resets. Reset to 0 on any success.
+    //
+    // Separate from `permanent_failures` because the two answer different
+    // questions and share no reset policy. This one asks "how hard is Dropbox
+    // failing right now", so a success has to clear it or the curve never
+    // recovers. That one asks "is this particular report unpushable", so a
+    // success must NOT clear it, and it caps.
+    //
+    // Folding both into one counter is the same mistake, one layer down, that
+    // the design already made and undid with `attempts`. Without this column the
+    // backoff has no exponent to raise, and a Dropbox outage means every behind
+    // report retrying on every tick for as long as the outage lasts, which is
+    // the traffic pattern most likely to make the outage ours.
+    transientFailures: integer("transient_failures").notNull().default(0),
+
+    // Operator-facing, never shown to a PM. Card 86bb8k2f8 is what puts sync
+    // state in front of a person; until it ships, this column and the logs are
+    // the only way anyone learns a client deliverable stopped reaching the
+    // client.
+    lastError: text("last_error"),
+
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    // The claim is ORDER BY behind_since ASC, oldest-behind first. Indexed now
+    // while the table is small rather than during the card that first notices,
+    // following the precedent set on `reports`.
+    index("report_dropbox_syncs_behind_since_idx").on(table.behindSince),
+  ],
+);
+
+export type ReportDropboxSync = typeof reportDropboxSyncsTable.$inferSelect;
+
+/**
+ * How many per-report faults before the sweeper stops trying.
+ *
+ * Declared here rather than in the API package, the same way
+ * `MAX_REPORT_JOB_ATTEMPTS` is, so the number lives next to the column it
+ * governs.
+ *
+ * Reaching this is a dead letter, and until card 86bb8k2f8 ships there is no
+ * button that revives one. It is a SQL update. That is the strongest argument
+ * for treating that card as a dependency rather than a sibling.
+ */
+export const MAX_PERMANENT_SYNC_FAILURES = 5;
