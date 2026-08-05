@@ -71,6 +71,13 @@
       "when": 1785706120446,
       "tag": "0009_manual_findings",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1785888265921,
+      "tag": "0010_report_dropbox_syncs",
+      "breakpoints": true
     }
   ]
 }

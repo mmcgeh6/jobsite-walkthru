@@ -1,0 +1,587 @@
+#!/usr/bin/env node
+/**
+ * Run the Dropbox sweeper's SQL against a real Postgres engine.
+ *
+ * WHY THIS EXISTS
+ *
+ * `pnpm run test` has no Postgres. `artifacts/api-server/vitest.config.ts`
+ * points `DATABASE_URL` at `test_unused` and the route tests stub drizzle
+ * wholesale, so not one line of `src/lib/dropbox-sync-store.ts` is executed by
+ * the suite. The runner's rules were deliberately moved into TypeScript for
+ * exactly that reason, but real guarantees still live in the SQL: that every
+ * behind report gets a sync row, that `behind_since` is anchored once and not
+ * moved, that the claim excludes a second worker, and the ordering.
+ *
+ * This is not theoretical. The guard on the marking statement's
+ * `ON CONFLICT DO UPDATE` exists because an outside review found that without
+ * it a success committing mid-statement leaves a stale anchor that makes the
+ * ceiling fire on the first tick of the report's NEXT life, uploading it
+ * mid-edit.
+ *
+ * Section 3 isolates that guard, and its own comment is explicit about what it
+ * does NOT do: the interleaving needs two connections and PGlite is one
+ * embedded backend. An earlier version claimed to reproduce the race and was
+ * running a hand-written stand-in to do it. Read that section before quoting
+ * this script as coverage of concurrency.
+ *
+ * MANUAL ON PURPOSE, the same way `artifacts/site-readiness/scripts/
+ * mobile-gate.mjs` is. PGlite is not a repo dependency: adding one means
+ * `pnpm add`, which rewrites `pnpm-workspace.yaml` wholesale and strips the
+ * comment block that says not to lower `minimumReleaseAge`. So this resolves a
+ * copy already on the machine and skips loudly when there is none.
+ *
+ * RUN
+ *
+ * Do NOT `npm install` inside this repository. The root `preinstall` hook
+ * DELETES package-lock.json and yarn.lock before it refuses npm, so following an
+ * npm instruction here costs a lockfile, not just an error message. Install
+ * PGlite anywhere else on the machine and point this at the ENTRY FILE:
+ *
+ *   PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js \
+ *     node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs
+ *
+ * The entry file, not the package directory: ESM `import()` of a directory
+ * fails with ERR_UNSUPPORTED_DIR_IMPORT, and the loader below reports that
+ * rather than pretending PGlite is absent.
+ *
+ * It applies every migration in `lib/db/drizzle/` in journal order, so a
+ * migration that does not apply cleanly fails this too.
+ */
+
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, "..", "..", "..");
+const DRIZZLE = path.join(REPO, "lib", "db", "drizzle");
+const STORE = path.join(
+  REPO,
+  "artifacts",
+  "api-server",
+  "src",
+  "lib",
+  "dropbox-sync-store.ts",
+);
+
+// ---------------------------------------------------------------- resolve PGlite
+async function loadPGlite() {
+  const candidates = [process.env.PGLITE_PATH, "@electric-sql/pglite"].filter(
+    Boolean,
+  );
+
+  for (const candidate of candidates) {
+    try {
+      return (await import(candidate)).PGlite;
+    } catch (err) {
+      // An EXPLICITLY configured PGLITE_PATH that fails is a different event
+      // from "not installed", and reporting it as the latter sends the operator
+      // to install something they already have. The likeliest cause is pointing
+      // at the package directory instead of its entry file.
+      if (candidate === process.env.PGLITE_PATH) {
+        console.error(
+          `PGLITE_PATH is set to ${candidate} but could not be imported: ` +
+            `${err.code ?? err.message}` +
+            (err.code === "ERR_UNSUPPORTED_DIR_IMPORT"
+              ? "\nPoint it at the entry file, e.g. .../pglite/dist/index.js"
+              : ""),
+        );
+      }
+      // Try the next one.
+    }
+  }
+  // Last resort: a global install.
+  try {
+    // execFileSync, not execSync: no shell, so nothing here can be a command
+    // injection even if npm's output or PATH is odd.
+    const { execFileSync } = await import("child_process");
+    const root = execFileSync("npm", ["root", "-g"], {
+      encoding: "utf8",
+    }).trim();
+    return (
+      await import(
+        path.join(root, "@electric-sql", "pglite", "dist", "index.js")
+      )
+    ).PGlite;
+  } catch {
+    return null;
+  }
+}
+
+const PGlite = await loadPGlite();
+if (!PGlite) {
+  console.error(
+    "SKIPPED: no @electric-sql/pglite on this machine, so the sweeper's SQL was NOT executed.\n" +
+      "This is the only thing that ever runs it. Do NOT npm install inside this\n" +
+      "repository: the root preinstall hook deletes lockfiles before refusing npm.\n" +
+      "Install it elsewhere on the machine, then point at the entry FILE:\n" +
+      "  PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js",
+  );
+  process.exit(2);
+}
+
+// -------------------------------------------------- the statements under test
+//
+// Copied from dropbox-sync-store.ts rather than imported, because that module
+// imports @workspace/db, which opens a real connection pool at module load and
+// throws without DATABASE_URL. The drift check below is what keeps the copy
+// honest: edit the store without editing this file and the gate fails.
+
+const DB_NOW = `(now() AT TIME ZONE 'UTC')`;
+
+const MARK_UNGUARDED = `
+    INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
+    SELECT r.id, ${DB_NOW}, ${DB_NOW}
+      FROM reports r
+      LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+     WHERE coalesce(s.synced_revision, -1) <> r.revision
+       AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+       AND (s.report_id IS NULL OR s.behind_since IS NULL)
+    ON CONFLICT (report_id) DO UPDATE
+       SET behind_since = coalesce(report_dropbox_syncs.behind_since, ${DB_NOW}),
+           updated_at   = ${DB_NOW}`;
+
+const MARK = `${MARK_UNGUARDED}
+     WHERE report_dropbox_syncs.behind_since IS NULL
+       AND coalesce(report_dropbox_syncs.synced_revision, -1) <> (
+             SELECT r2.revision FROM reports r2
+              WHERE r2.id = report_dropbox_syncs.report_id)`;
+
+const CANDIDATES = `
+    SELECT s.report_id,
+           (s.behind_since AT TIME ZONE 'UTC') AS behind_since,
+           s.dropbox_path,
+           s.permanent_failures,
+           s.transient_failures,
+           r.revision   AS report_revision,
+           r.project_id AS project_id,
+           (r.updated_at AT TIME ZONE 'UTC')   AS report_updated_at,
+           p.name     AS project_name,
+           now()      AS db_now
+      FROM report_dropbox_syncs s
+      JOIN reports  r ON r.id = s.report_id
+      JOIN projects p ON p.id = r.project_id
+     WHERE coalesce(s.synced_revision, -1) <> r.revision
+       AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+       AND s.permanent_failures < $2
+       AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
+     ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+     LIMIT $3`;
+
+const CLAIM = `
+    UPDATE report_dropbox_syncs
+       SET retry_after = ${DB_NOW} + make_interval(secs => $2),
+           updated_at  = ${DB_NOW}
+     WHERE report_id = $1
+       AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW}
+    RETURNING report_id`;
+
+let failures = 0;
+const check = (name, ok, detail = "") => {
+  console.log(
+    `${ok ? "  ok  " : "  FAIL"}  ${name}${detail ? `  (${detail})` : ""}`,
+  );
+  if (!ok) failures++;
+};
+const section = (title) => console.log(`\n${title}`);
+
+// --------------------------------------------------------------- drift check
+section("0. the statements here still match the ones the server runs");
+{
+  const store = fs.readFileSync(STORE, "utf8");
+  // One distinctive fragment per statement. Whitespace-insensitive, so
+  // reformatting the store does not fail the gate but changing its logic does.
+  const squash = (s) => s.replace(/\s+/g, " ").trim();
+  const haystack = squash(store);
+  //
+  // The list is deliberately long. An earlier version checked five fragments
+  // and CLAUDE.md claimed on that basis that editing the store without editing
+  // the gate fails the gate. That was true for five substrings and false for
+  // the rest of the SQL: flipping `permanent_failures <` to `<=`, or `LIMIT` to
+  // a constant, or `<>` to `<`, all passed section 0 while sections 5 and 6
+  // went on testing the gate's own unmutated copy. A drift check that covers
+  // part of a statement is worse than none, because it is quoted as coverage.
+  const fragments = [
+    [
+      "marking: the anchor coalesce",
+      "SET behind_since = coalesce(report_dropbox_syncs.behind_since,",
+    ],
+    [
+      "marking: the DO UPDATE guard",
+      "WHERE report_dropbox_syncs.behind_since IS NULL",
+    ],
+    [
+      "marking: the guard re-checks the revision under the lock",
+      "AND coalesce(report_dropbox_syncs.synced_revision, -1) <> ( SELECT r2.revision FROM reports r2",
+    ],
+    [
+      "marking: behind means synced_revision differs from revision",
+      "WHERE coalesce(s.synced_revision, -1) <> r.revision",
+    ],
+    [
+      "marking: the epoch is on updated_at, never created_at",
+      "AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')",
+    ],
+    [
+      "marking: only unanchored rows are offered",
+      "AND (s.report_id IS NULL OR s.behind_since IS NULL)",
+    ],
+    [
+      // Added after this exact clause drifted: the store started selecting the
+      // project id, the copy below did not, and section 0 passed anyway while
+      // the later sections tested a stale statement. Which is the failure the
+      // fragment list exists to prevent, so the list gained an entry rather
+      // than the copy being quietly fixed.
+      "candidates: the project id the folder name is built from",
+      "r.project_id AS project_id,",
+    ],
+    [
+      "candidates: oldest-behind ordering",
+      "ORDER BY s.behind_since ASC NULLS LAST, r.id ASC",
+    ],
+    [
+      "candidates: the failure cap is strict",
+      "AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}",
+    ],
+    ["candidates: the window is bounded by the caller", "LIMIT ${limit}"],
+    [
+      "candidates: behind_since is read as an absolute instant",
+      '${utcInstant(sql.raw("s.behind_since"))} AS behind_since',
+    ],
+    [
+      "candidates: updated_at is read as an absolute instant",
+      '${utcInstant(sql.raw("r.updated_at"))} AS report_updated_at',
+    ],
+    ["candidates: the clock is the database clock", "now() AS db_now"],
+    [
+      "claim: the lease is the exclusion",
+      "AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}",
+    ],
+    [
+      "claim: the lease is set from the UTC clock",
+      "SET retry_after = ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})",
+    ],
+    [
+      "the UTC clock helper still means what this gate copies",
+      "const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`",
+    ],
+  ];
+  for (const [name, fragment] of fragments) {
+    check(name, haystack.includes(squash(fragment)));
+  }
+}
+
+// ------------------------------------------------------------------ migrate
+const db = await new PGlite();
+const q = (sql, params) => db.query(sql, params);
+
+section("1. every committed migration applies cleanly, in journal order");
+const failuresBeforeMigrations = failures;
+{
+  const journal = JSON.parse(
+    fs.readFileSync(path.join(DRIZZLE, "meta", "_journal.json"), "utf8"),
+  );
+  const entries = [...journal.entries].sort((a, b) => a.when - b.when);
+  for (const entry of entries) {
+    const file = path.join(DRIZZLE, `${entry.tag}.sql`);
+    const sql = fs
+      .readFileSync(file, "utf8")
+      .split("--> statement-breakpoint")
+      .map((chunk) => chunk.trim())
+      .filter(Boolean);
+    try {
+      for (const statement of sql) await db.exec(statement);
+      check(entry.tag, true);
+    } catch (err) {
+      check(entry.tag, false, err.message);
+    }
+  }
+}
+
+// Only a MIGRATION failure is fatal here. A drift failure in section 0 is worth
+// reporting alongside everything else rather than hiding the rest of the run
+// behind a message about migrations that did apply perfectly well.
+if (failures > failuresBeforeMigrations) {
+  console.error(
+    "\nmigrations did not apply, so every check below would be meaningless",
+  );
+  process.exit(1);
+}
+
+const EPOCH = new Date(0);
+// Read out of the schema rather than duplicated. A literal here would let
+// somebody lower MAX_PERMANENT_SYNC_FAILURES while this gate went on asserting
+// the old boundary and still printed PASS, which is the "silently testing a
+// stale copy" failure section 0 exists to prevent.
+const SCHEMA = fs.readFileSync(
+  path.join(REPO, "lib", "db", "src", "schema", "report-dropbox-syncs.ts"),
+  "utf8",
+);
+const capMatch = SCHEMA.match(/MAX_PERMANENT_SYNC_FAILURES = (\d+)/);
+if (!capMatch) {
+  console.error("could not read MAX_PERMANENT_SYNC_FAILURES from the schema");
+  process.exit(1);
+}
+const MAX_PERMANENT = Number(capMatch[1]);
+await q(`INSERT INTO projects (name) VALUES ('Willow Bend')`);
+
+section("2. a report's normal life");
+await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc)
+         VALUES (1, 's', 'NOT READY', '[]'::jsonb)`);
+await q(MARK, [EPOCH]);
+let row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check("a never-synced report is given an anchor", row?.behind_since != null);
+
+const firstAnchor = String(row.behind_since);
+await new Promise((r) => setTimeout(r, 20));
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "a later tick does not move an anchor that is already set",
+  String(row.behind_since) === firstAnchor,
+);
+
+await q(
+  `UPDATE report_dropbox_syncs SET synced_revision = 1, behind_since = NULL WHERE report_id = 1`,
+);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check("an in-sync report is not given an anchor", row.behind_since === null);
+
+await q(`UPDATE reports SET revision = 2, updated_at = ${DB_NOW} WHERE id = 1`);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "an edit after a sync re-anchors the report for its second life",
+  row.behind_since != null,
+);
+
+section(
+  "3. the DO UPDATE guard, isolated from the interleaving it defends against",
+);
+// WHAT THIS SECTION CAN AND CANNOT DO, because the first version of it lied.
+//
+// The defect: worker A's marking statement selects a report that is behind with
+// no anchor; worker B commits a success in between; A's ON CONFLICT DO UPDATE
+// then takes the row lock, re-reads a row that is now IN SYNC, and stamps
+// behind_since on it anyway. The stray timestamp is not the damage. The SELECT
+// only ever anchors rows whose behind_since IS NULL, so on that report's NEXT
+// edit it keeps the stale anchor, and if that anchor is older than the ceiling
+// the report is uploaded mid-edit on the first tick.
+//
+// That sequence needs two connections. PGlite is one embedded backend, so it is
+// out of reach here, and the earlier version of this section pretended
+// otherwise: it ran a hand-written INSERT ... VALUES and called the result "the
+// bug reproduces". Running the REAL statement against the same arranged state
+// proves nothing at all, because its SELECT correctly finds no behind row and
+// the DO UPDATE never fires. The check went red and was right to.
+//
+// So this isolates the CLAUSE instead, honestly labelled. The VALUES form below
+// forces the conflict that the interleaving would have produced, which is the
+// only part reachable from one connection. The full race still wants a real
+// two-connection test.
+const forceConflict = (guard) =>
+  q(`INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
+     VALUES (1, ${DB_NOW}, ${DB_NOW})
+     ON CONFLICT (report_id) DO UPDATE
+        SET behind_since = coalesce(report_dropbox_syncs.behind_since, ${DB_NOW}),
+            updated_at = ${DB_NOW}
+     ${guard}`);
+
+const GUARD = `WHERE report_dropbox_syncs.behind_since IS NULL
+                 AND coalesce(report_dropbox_syncs.synced_revision, -1) <> (
+                       SELECT r2.revision FROM reports r2
+                        WHERE r2.id = report_dropbox_syncs.report_id)`;
+
+await q(`UPDATE reports SET revision = 5 WHERE id = 1`);
+await q(
+  `UPDATE report_dropbox_syncs SET synced_revision = 5, behind_since = NULL WHERE report_id = 1`,
+);
+
+await forceConflict("");
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "WITHOUT the guard, a conflicting write anchors a row that is in sync",
+  row.behind_since != null,
+);
+
+await q(
+  `UPDATE report_dropbox_syncs SET behind_since = NULL WHERE report_id = 1`,
+);
+await forceConflict(GUARD);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check("WITH the guard, the same write is refused", row.behind_since === null);
+
+// And the real statement, on the real state, still does the right thing.
+await forceConflict(GUARD);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "the real marking statement leaves an in-sync report unanchored",
+  row.behind_since === null,
+);
+
+section("4. the epoch filter is on updated_at, not created_at");
+await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, created_at, updated_at)
+         VALUES (1, 's', 'NOT READY', '[]'::jsonb, '2020-01-01', '2020-01-01')`);
+await q(MARK, [new Date("2025-01-01")]);
+check(
+  "a report untouched since before the epoch stays out",
+  (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
+    .length === 0,
+);
+await q(`UPDATE reports SET updated_at = ${DB_NOW} WHERE id = 2`);
+await q(MARK, [new Date("2025-01-01")]);
+check(
+  "the same pre-launch report enters the moment a PM edits it",
+  (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
+    .length === 1,
+);
+
+section("5. a claimed row is not claimable again until its lease expires");
+// NOT proof of the interleaved case, and the title says so deliberately.
+// PGlite is a single embedded backend, so these calls run strictly one after
+// the other against committed state. The property the lease exists for, two
+// workers resolving the same row as claimable before either writes, is out of
+// reach here and needs a real two-connection test. Saying it plainly is what
+// stops the section being read later as evidence it was covered.
+check(
+  "the first worker claims the row",
+  (await q(CLAIM, [2, 300])).rows.length === 1,
+);
+check(
+  "a second worker gets nothing back",
+  (await q(CLAIM, [2, 300])).rows.length === 0,
+);
+await q(
+  `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} - interval '1 second' WHERE report_id = 2`,
+);
+check(
+  "an expired lease returns the row with no reconcile step anywhere",
+  (await q(CLAIM, [2, 300])).rows.length === 1,
+);
+
+section("6. what the candidate query includes and excludes");
+await q(`UPDATE report_dropbox_syncs SET retry_after = NULL`);
+await q(
+  `UPDATE report_dropbox_syncs SET behind_since = ${DB_NOW} - interval '10 minutes' WHERE report_id = 2`,
+);
+await q(
+  `UPDATE report_dropbox_syncs SET behind_since = ${DB_NOW} - interval '1 minute', synced_revision = 1 WHERE report_id = 1`,
+);
+await q(`UPDATE reports SET revision = 9 WHERE id = 1`);
+
+let candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+check(
+  "oldest-behind sorts first",
+  candidates[0]?.report_id === 2,
+  candidates.map((c) => c.report_id).join(","),
+);
+check(
+  "the database clock comes back on every row",
+  candidates.length > 0 && candidates.every((c) => c.db_now instanceof Date),
+);
+check(
+  "the project name is joined through, for the folder",
+  candidates.every((c) => c.project_name === "Willow Bend"),
+);
+
+await q(
+  `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 2`,
+);
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+check(
+  "a dead-lettered report is not a candidate",
+  !candidates.some((c) => c.report_id === 2),
+);
+
+await q(
+  `UPDATE report_dropbox_syncs SET permanent_failures = 0, retry_after = ${DB_NOW} + interval '5 minutes' WHERE report_id = 2`,
+);
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+check(
+  "a report inside its backoff, or under a live lease, is not a candidate",
+  !candidates.some((c) => c.report_id === 2),
+);
+
+section("7. the timezone boundary, which is where the driver bites");
+{
+  // node-postgres parses `timestamp` (OID 1114) using the NODE PROCESS
+  // timezone and `timestamptz` (1184) as an absolute instant. The runner
+  // subtracts a column-derived time from a now()-derived time, so a naive read
+  // is wrong by the process offset. West of UTC it goes NEGATIVE and nothing
+  // ever syncs, silently. Run this whole gate under `TZ=America/Chicago` as
+  // well as UTC; the client is in Houston.
+  const row = (
+    await q(`
+    SELECT r.updated_at                      AS naive,
+           (r.updated_at AT TIME ZONE 'UTC') AS cast_utc,
+           now()                             AS db_now,
+           EXTRACT(EPOCH FROM (now() - (r.updated_at AT TIME ZONE 'UTC'))) AS true_age_s
+      FROM reports r WHERE r.id = 2`)
+  ).rows[0];
+
+  const trueAge = Number(row.true_age_s);
+  const castAge = (row.db_now.getTime() - row.cast_utc.getTime()) / 1000;
+  const naiveAge = (row.db_now.getTime() - row.naive.getTime()) / 1000;
+  const offsetMinutes = new Date().getTimezoneOffset();
+
+  check(
+    "the cast column agrees with the database's own arithmetic",
+    Math.abs(castAge - trueAge) < 2,
+    `cast=${castAge.toFixed(1)}s db=${trueAge.toFixed(1)}s`,
+  );
+
+  if (offsetMinutes === 0) {
+    console.log(
+      "  note  running under UTC, so the naive read cannot be wrong here. " +
+        "Re-run with TZ=America/Chicago to exercise the case that matters.",
+    );
+  } else {
+    check(
+      "and a NAIVE read would have been wrong, which is why the cast is there",
+      Math.abs(naiveAge - trueAge) > 60,
+      `naive=${naiveAge.toFixed(1)}s vs true=${trueAge.toFixed(1)}s`,
+    );
+  }
+
+  // The engine above is PGlite. The thing that actually runs in production is
+  // node-postgres, so assert its parser contract directly rather than assuming
+  // the two agree.
+  try {
+    const require = (await import("module")).createRequire(import.meta.url);
+    // pnpm isolates node_modules, so pg-types is only reachable through its
+    // parent. Resolve `pg` from the package that depends on it, then pg-types
+    // from there.
+    const pgEntry = require.resolve("pg", {
+      paths: [path.join(REPO, "lib", "db")],
+    });
+    const pgTypes = require(
+      require.resolve("pg-types", { paths: [path.dirname(pgEntry)] }),
+    );
+    const naiveParsed = pgTypes.getTypeParser(1114)("2026-08-04 12:00:00");
+    const tzParsed = pgTypes.getTypeParser(1184)("2026-08-04 12:00:00+00");
+    const skewMin = (naiveParsed.getTime() - tzParsed.getTime()) / 60000;
+    check(
+      "node-postgres skews naive timestamps by exactly the process offset",
+      skewMin === offsetMinutes,
+      `skew=${skewMin}min offset=${offsetMinutes}min`,
+    );
+  } catch (err) {
+    console.log(
+      `  note  could not load pg-types to check the real driver: ${err.message}`,
+    );
+  }
+}
+
+console.log(
+  `\n${failures === 0 ? "PASS: the sweeper's SQL does what the runner assumes." : `FAIL: ${failures} check(s)`}`,
+);
+process.exit(failures === 0 ? 0 : 1);

@@ -68,6 +68,31 @@ export const reportsTable = pgTable(
     // which keeps meaning "when the walkthrough was processed" and must not
     // move: it is what the list sorts on and what the PM recognises a report
     // by.
+    //
+    // DO NOT ADD `.$onUpdate(() => new Date())` TO THIS COLUMN. It is the
+    // standard drizzle idiom for a column with this name, it would read as a
+    // tidy-up, and it would break the Dropbox sync silently.
+    //
+    // The sync decides "has the PM stopped editing" from this timestamp, and it
+    // works because the only writers are the three revision bumps in
+    // `routes/reports.ts`, named rather than cited by line because a line
+    // number rots on the next edit to that file:
+    //
+    //   PATCH  /:reportId                        (edit the report)
+    //   POST   /:reportId/findings               (add a finding)
+    //   PATCH  /:reportId/findings/:findingId    (edit a finding)
+    //
+    // Each sets this with the database clock in the same `.set()` as the bump,
+    // so the two cannot diverge. `ensureFreshPdf` writes `pdf_path` and
+    // `pdf_revision` and deliberately leaves this alone.
+    //
+    // With `$onUpdate`, every write to this row would push the timestamp
+    // forward, including the sync's own. The quiet period would then never
+    // elapse for a report the sync is trying to deliver, so it would never
+    // deliver it, while every clause involved still reads as correct. Three
+    // designs already died on that exact shape of bug, a deadline reset by the
+    // event it is timing, so this is the fourth and it would arrive as a
+    // one-line improvement.
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
     // Who last changed what this report SAYS, as opposed to createdBy, which is
     // who filmed the walkthrough. Both are needed and neither substitutes for

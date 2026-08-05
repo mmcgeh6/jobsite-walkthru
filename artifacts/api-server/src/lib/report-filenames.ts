@@ -1,7 +1,11 @@
 /**
  * Filename helpers for generated report PDFs.
  *
- * There are two distinct names in play and they are deliberately different:
+ * There are three distinct names in play and they are deliberately different.
+ * The third, the path inside the client's Dropbox, lives with the sweeper in
+ * `dropbox-sync-runner.ts` (`dropboxRelativePdfPath`) because it is frozen into
+ * a database column and carries the project id, which is a concern of that
+ * feature rather than of this module. It reuses `slugifyProjectName` below.
  *
  *  - the STORAGE key (what the file is called on disk / in a bucket) must be
  *    unique per report, because two reports for the same project would otherwise
