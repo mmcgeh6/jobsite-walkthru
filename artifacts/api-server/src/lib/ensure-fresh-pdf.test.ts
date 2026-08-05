@@ -106,7 +106,7 @@ vi.mock("./pdf-generator", () => ({
   }),
 }));
 
-const { ensureFreshPdf } = await import("./ensure-fresh-pdf");
+const { ensureFreshPdf, isRenderInFlight } = await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
 
 // Inside PDFS_DIR, because ensure-fresh-pdf now refuses to write anywhere else.
@@ -459,5 +459,45 @@ describe("when the render cannot be done at all", () => {
 
     expect(await ensureFreshPdf(5)).toBeNull();
     expect(generatePdf).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The Dropbox sweeper asks this before rendering anything, so that a push
+ * nobody is waiting on never takes a render slot from a PM who is.
+ *
+ * Asserted HERE rather than only in the sweeper's own suite, and the difference
+ * is the whole point. Over there the predicate is injected, so those tests prove
+ * the sweeper obeys a boolean; they would pass just as happily against a
+ * function that always returned false. This is the only place that proves the
+ * boolean is connected to anything.
+ */
+describe("isRenderInFlight", () => {
+  it("is false when nothing is being rendered", () => {
+    expect(isRenderInFlight()).toBe(false);
+  });
+
+  it("is true for the duration of a render and false once it settles", async () => {
+    store = {
+      pdfPath: null,
+      pdfRevision: null,
+      revision: 1,
+      projectName: "Perry's - Katy",
+    };
+    let openGate: () => void = () => {};
+    renderGate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+
+    const pending = ensureFreshPdf(5);
+    await vi.waitFor(() => expect(isRenderInFlight()).toBe(true));
+
+    openGate();
+    await pending;
+
+    // The second half matters as much as the first: a predicate that latches on
+    // and never clears would stop the sweeper for the life of the process, and
+    // nothing would report that reports had quietly stopped reaching the client.
+    expect(isRenderInFlight()).toBe(false);
   });
 });
