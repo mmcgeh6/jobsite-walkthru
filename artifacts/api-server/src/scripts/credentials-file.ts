@@ -39,6 +39,7 @@
  */
 import { randomBytes } from "crypto";
 import fs from "fs";
+import path from "path";
 
 /**
  * A readable, high-entropy temporary password (~72 bits: 9 random bytes in
@@ -84,6 +85,8 @@ export function appendCredential(
     0o600,
   );
 
+  let wasEmpty = false;
+
   try {
     // Re-assert the mode on the descriptor rather than the path: a file left
     // behind by an earlier run keeps its old permissions, and `open` only
@@ -91,12 +94,14 @@ export function appendCredential(
     fs.fchmodSync(fd, 0o600);
 
     // Header only into an empty file. Checked through the descriptor so it
-    // cannot be raced by another writer between the check and the write.
-    if (fs.fstatSync(fd).size === 0) {
-      fs.writeSync(fd, HEADER);
-    }
+    // cannot be raced by another writer between the check and the write, and
+    // emitted in the SAME write as the credential so one O_APPEND call carries
+    // the whole record.
+    wasEmpty = fs.fstatSync(fd).size === 0;
+    const payload =
+      (wasEmpty ? HEADER : "") + `${stamp}  ${email}  ${password}\n`;
 
-    fs.writeSync(fd, `${stamp}  ${email}  ${password}\n`);
+    writeAll(fd, payload);
 
     // The caller's whole durability argument rests on this line.
     fs.fsyncSync(fd);
@@ -104,5 +109,45 @@ export function appendCredential(
     fs.closeSync(fd);
   }
 
+  // fsync on the file flushes its CONTENTS, not the parent directory entry that
+  // names it. On POSIX, a crash right after the caller commits can therefore
+  // lose a newly created file entirely while the password change is already
+  // live, which is the lockout this module exists to prevent. Only needed when
+  // we just created the file; opening a directory for fsync is read-only and
+  // safe. Best effort: some platforms (notably Windows) refuse to open a
+  // directory, and failing to harden an already-written file is not a reason to
+  // abort a password change whose credential is on disk.
+  if (wasEmpty) {
+    try {
+      const dirFd = fs.openSync(path.dirname(filePath), fs.constants.O_RDONLY);
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch {
+      // Nothing to do; the credential line itself is already fsynced.
+    }
+  }
+
   return stamp;
+}
+
+/**
+ * `fs.writeSync` may write FEWER bytes than asked without throwing (a full or
+ * quota-limited filesystem is the realistic case). This module is the durability
+ * gate a password change commits behind, so a silently truncated credential line
+ * is exactly the failure it exists to prevent: the caller would commit a hash
+ * whose plaintext is half-written.
+ *
+ * Not covered by a test — provoking a short write needs a filesystem at its
+ * limit, which the suite cannot arrange. The loop is here because the failure is
+ * unrecoverable, not because it was observed.
+ */
+function writeAll(fd: number, text: string): void {
+  const buf = Buffer.from(text, "utf8");
+  let written = 0;
+  while (written < buf.length) {
+    written += fs.writeSync(fd, buf, written, buf.length - written);
+  }
 }
