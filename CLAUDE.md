@@ -90,6 +90,12 @@ wholesale on every spec change.
   bundling them rebases those paths and breaks at runtime.
 - **`PORT` is required** by the API (`artifacts/api-server/src/index.ts` throws if
   unset); the frontend build requires `BASE_PATH` (`vite.config.ts`).
+- **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
+  hand-rolled REST on purpose: both `DropboxUploader` methods take an
+  `AbortSignal`, the runner's whole liveness argument rests on that deadline, and
+  the SDK's generated methods take no per-call request options. The client is
+  also not yet wired into `index.ts`, which is deliberate; see the header of
+  `dropbox-sync-runner.ts`.
 
 ## Gotchas
 

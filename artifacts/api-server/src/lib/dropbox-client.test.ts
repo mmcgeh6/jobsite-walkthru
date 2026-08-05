@@ -1,0 +1,861 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import {
+  classifyDropboxFailure,
+  createDropboxUploader,
+  dropboxCredentialsFromEnv,
+  toApiArgHeader,
+} from "./dropbox-client";
+import { DropboxSyncError } from "./dropbox-sync-runner";
+
+// ASSERT THE ARGUMENTS, NOT JUST THE CALL.
+//
+// Same lesson this repo keeps relearning, and it bites harder here than usual:
+// every one of these assertions stands in for a real HTTP request that nothing
+// in CI can make. A test that proves "upload was called" would pass just as
+// happily against a client that posts to the wrong host, omits `mute`, sends the
+// path unescaped, or uploads an empty body. So the fake fetch below records the
+// whole request and the tests read it: URL, method, headers, body bytes.
+//
+// What these tests genuinely cannot prove is that Dropbox accepts any of it.
+// The wire format is taken from Dropbox's own docs; T6, the live run against the
+// real account, is the only thing that settles it. Two facts came from the docs
+// and are load-bearing here: a 429 always carries `Retry-After` in seconds, and
+// `/files/upload` is single-shot only below 150MB.
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal | null | undefined;
+}
+
+// Typed off RequestInit rather than as `HeadersInit`: this package compiles
+// without the DOM lib, so that global does not exist here.
+const headersToObject = (h: RequestInit["headers"]): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!h) return out;
+  for (const [k, v] of Object.entries(h as Record<string, string>)) {
+    out[k.toLowerCase()] = v;
+  }
+  return out;
+};
+
+/**
+ * A fetch that returns queued responses and records every request.
+ *
+ * Queued rather than keyed by URL: the order the client makes its calls in is
+ * part of what is under test (token before upload, refresh before retry), and a
+ * URL-keyed stub would let a client that skipped the token call still pass.
+ */
+const fakeFetch = (
+  responses: Array<{
+    status?: number;
+    body?: string;
+    headers?: Record<string, string>;
+  }>,
+) => {
+  const calls: RecordedCall[] = [];
+  const queue = [...responses];
+  const impl = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      url: String(url),
+      method: init?.method ?? "GET",
+      headers: headersToObject(init?.headers),
+      body: init?.body,
+      signal: init?.signal,
+    });
+    const next = queue.shift();
+    if (!next) throw new Error(`fakeFetch ran out of responses at ${url}`);
+    return new Response(next.body ?? "", {
+      status: next.status ?? 200,
+      headers: next.headers,
+    });
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+};
+
+// Distinct tokens per call, and that is not cosmetic: with every response
+// carrying the same string, "the retry used the refreshed token" passes against
+// a client that reuses the stale one, because the two are indistinguishable.
+let tokenSerial = 0;
+const tokenOk = (expiresIn = 14400) => ({
+  status: 200,
+  body: JSON.stringify({
+    access_token: `sl.u.token-${++tokenSerial}`,
+    expires_in: expiresIn,
+  }),
+});
+
+const CREDS = {
+  appKey: "key-abc",
+  appSecret: "secret-def",
+  refreshToken: "refresh-ghi",
+};
+
+describe("dropboxCredentialsFromEnv", () => {
+  it("reads all three settings", () => {
+    expect(
+      dropboxCredentialsFromEnv({
+        DROPBOX_APP_KEY: "k",
+        DROPBOX_APP_SECRET: "s",
+        DROPBOX_REFRESH_TOKEN: "r",
+      } as NodeJS.ProcessEnv),
+    ).toEqual({ appKey: "k", appSecret: "s", refreshToken: "r" });
+  });
+
+  it.each([
+    ["DROPBOX_APP_KEY"],
+    ["DROPBOX_APP_SECRET"],
+    ["DROPBOX_REFRESH_TOKEN"],
+  ])("returns null when %s alone is missing", (missing) => {
+    const env: Record<string, string> = {
+      DROPBOX_APP_KEY: "k",
+      DROPBOX_APP_SECRET: "s",
+      DROPBOX_REFRESH_TOKEN: "r",
+    };
+    delete env[missing];
+    // All or nothing. A half-configured client fails at the first upload with
+    // an auth error, which reads as a Dropbox outage rather than a variable
+    // somebody forgot to paste into the Render dashboard.
+    expect(dropboxCredentialsFromEnv(env as NodeJS.ProcessEnv)).toBeNull();
+  });
+
+  it("treats a whitespace-only value as absent", () => {
+    // Copy-pasting into the Render dashboard is exactly how a variable ends up
+    // holding a single space.
+    expect(
+      dropboxCredentialsFromEnv({
+        DROPBOX_APP_KEY: "k",
+        DROPBOX_APP_SECRET: "   ",
+        DROPBOX_REFRESH_TOKEN: "r",
+      } as NodeJS.ProcessEnv),
+    ).toBeNull();
+  });
+});
+
+describe("toApiArgHeader", () => {
+  it("leaves plain ASCII alone", () => {
+    expect(toApiArgHeader({ path: "/a/b-c_d.pdf" })).toBe(
+      '{"path":"/a/b-c_d.pdf"}',
+    );
+  });
+
+  it("escapes a non-ASCII character rather than emitting it raw", () => {
+    // An en dash is the realistic case: "TME - Houston Sales Folder" is one
+    // rename away from carrying one, and DROPBOX_ROOT_FOLDER is free text.
+    const header = toApiArgHeader({ path: "/TME – Houston/x.pdf" });
+    expect(header).toContain("\\u2013");
+    expect(header).not.toContain("–");
+  });
+
+  it("escapes BOTH halves of a surrogate pair", () => {
+    // The bug this catches is specific: iterating per code point instead of per
+    // UTF-16 unit emits only the high surrogate and silently corrupts the path.
+    const header = toApiArgHeader({ path: "/\u{1F4C1}/x.pdf" });
+    expect(header).toContain("\\ud83d");
+    expect(header).toContain("\\udcc1");
+  });
+
+  it("produces a value Node will accept as a header, for every input", () => {
+    // The reason the escaping exists at all: Node throws on a non-ASCII header
+    // value, so an accented folder name would fail before the request is sent.
+    // Asserting the property directly, not just one escaped character.
+    const header = toApiArgHeader({
+      path: "/Perry’s – Cypress Wöod/\u{1F4C1}.pdf",
+    });
+    expect(header).toMatch(/^[\x00-\x7e]*$/);
+    // And it still round-trips to the original path.
+    expect(JSON.parse(header)).toEqual({
+      path: "/Perry’s – Cypress Wöod/\u{1F4C1}.pdf",
+    });
+    expect(() => new Headers({ "Dropbox-API-Arg": header })).not.toThrow();
+  });
+});
+
+describe("classifyDropboxFailure", () => {
+  it("reads Retry-After off a 429 and converts seconds to ms", () => {
+    const err = classifyDropboxFailure(
+      429,
+      undefined,
+      "too_many_requests",
+      "7",
+    );
+    expect(err.kind).toBe("transient");
+    expect(err.retryAfterMs).toBe(7000);
+  });
+
+  it("leaves retryAfterMs undefined when a 429 carries no usable header", () => {
+    // Undefined rather than zero: the runner falls back to its own backoff
+    // curve when this is absent, and a zero would mean retry immediately.
+    expect(
+      classifyDropboxFailure(429, undefined, "", null).retryAfterMs,
+    ).toBeUndefined();
+    expect(
+      classifyDropboxFailure(429, undefined, "", "soon").retryAfterMs,
+    ).toBeUndefined();
+  });
+
+  it.each([["path/malformed_path/..."], ["path/disallowed_name/..."]])(
+    "calls %s TRANSIENT, because the rejected path includes the configured root",
+    (tag) => {
+      // The reversal that matters most in this file, and the one an earlier
+      // version got backwards. These look like the textbook permanent case, but
+      // the path Dropbox rejected is DROPBOX_ROOT_FOLDER joined to the report's
+      // path and the error does not say which half is at fault. One bad
+      // character typed into the Render dashboard would therefore dead-letter
+      // every report in the queue as the sweeper walked past it.
+      const err = classifyDropboxFailure(409, { error_summary: tag }, "", null);
+      expect(err.kind).toBe("transient");
+      // And the message has to point at the config, or the log sends whoever
+      // reads it looking at a report whose path is sanitised by construction.
+      expect(err.message).toContain("DROPBOX_ROOT_FOLDER");
+    },
+  );
+
+  it.each([
+    [401, "expired_access_token/..."],
+    [409, "path/insufficient_space/..."],
+    [409, "path/no_write_permission/..."],
+    [500, "internal_error"],
+    [503, ""],
+  ])(
+    "calls %i %s transient, because it fails every report and not this one",
+    (status, tag) => {
+      // The asymmetry that decides these: a wrong `transient` costs a retry, a
+      // wrong `permanent` dead-letters a client deliverable with no way back.
+      // A full account and a revoked token are hopeless for a single retry and
+      // still must not be permanent, or the queue dead-letters on the way past.
+      expect(
+        classifyDropboxFailure(status, { error_summary: tag }, "", null).kind,
+      ).toBe("transient");
+    },
+  );
+
+  it("keeps the summary in the message so a log names the real cause", () => {
+    const err = classifyDropboxFailure(
+      409,
+      { error_summary: "path/conflict/file/..." },
+      "",
+      null,
+    );
+    expect(err.message).toContain("409");
+    expect(err.message).toContain("path/conflict/file");
+  });
+});
+
+describe("the token exchange", () => {
+  it("posts the refresh-token grant with the app credentials in Basic auth", async () => {
+    const { impl, calls } = fakeFetch([tokenOk(), { status: 200 }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.ensureFolder("/root/x", new AbortController().signal);
+
+    const token = calls[0];
+    expect(token.url).toBe("https://api.dropboxapi.com/oauth2/token");
+    expect(token.method).toBe("POST");
+    // The secret rides in the Authorization header rather than the form body,
+    // so anything that logs a request body does not capture it.
+    expect(token.headers.authorization).toBe(
+      "Basic " + Buffer.from("key-abc:secret-def").toString("base64"),
+    );
+    const body = String(token.body);
+    expect(body).toContain("grant_type=refresh_token");
+    expect(body).toContain("refresh_token=refresh-ghi");
+  });
+
+  it("reuses a cached token instead of minting one per call", async () => {
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      { status: 200 },
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await uploader.ensureFolder("/root/x", signal);
+    await uploader.ensureFolder("/root/y", signal);
+
+    expect(calls.filter((c) => c.url.includes("oauth2/token"))).toHaveLength(1);
+  });
+
+  it("refreshes early, before the token has actually expired", async () => {
+    // The skew is 60s. Asserting the boundary in both directions, because a
+    // test that only checks "expired means refresh" passes against a client
+    // with no skew at all, and the skew is the point: a token still valid when
+    // the request is built can be rejected by the time it lands.
+    let clock = 1_000_000;
+    const { impl, calls } = fakeFetch([
+      tokenOk(3600),
+      { status: 200 },
+      { status: 200 },
+      tokenOk(3600),
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, {
+      fetchImpl: impl,
+      now: () => clock,
+    });
+    const signal = new AbortController().signal;
+
+    await uploader.ensureFolder("/root/a", signal);
+    const tokenCalls = () =>
+      calls.filter((c) => c.url.includes("oauth2/token")).length;
+    expect(tokenCalls()).toBe(1);
+
+    // 1ms inside the skew window: still cached.
+    clock += (3600 - 60) * 1000 - 1;
+    await uploader.ensureFolder("/root/b", signal);
+    expect(tokenCalls()).toBe(1);
+
+    // Cross the skew boundary, with the real expiry still a minute away.
+    clock += 1;
+    await uploader.ensureFolder("/root/c", signal);
+    expect(tokenCalls()).toBe(2);
+  });
+
+  it("shares one refresh between concurrent callers", async () => {
+    // Two calls that both find the token stale must not mint two tokens:
+    // Dropbox counts token requests against the same rate limit as everything
+    // else, and the sweeper's whole failure mode here is 429.
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      { status: 200 },
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await Promise.all([
+      uploader.ensureFolder("/root/a", signal),
+      uploader.ensureFolder("/root/b", signal),
+    ]);
+    expect(calls.filter((c) => c.url.includes("oauth2/token"))).toHaveLength(1);
+  });
+
+  it("classifies a refused refresh as transient, so it cannot dead-letter", async () => {
+    // A revoked refresh token is hopeless for a retry and STILL must not be
+    // permanent: it fails every report equally, so marking it permanent would
+    // dead-letter the entire queue on the way past.
+    const { impl } = fakeFetch([
+      { status: 400, body: '{"error":"invalid_grant"}' },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+  });
+
+  it("keeps the token response body out of the error it persists", async () => {
+    // This is the one request carrying both the app secret (Basic header) and
+    // the refresh token (form body), and the resulting message is not a
+    // rotating log line: the sweeper writes it to
+    // `report_dropbox_syncs.last_error`, where it stays. Dropbox's documented
+    // token errors do not echo credentials, so this is hardening, but the
+    // blast radius is a durable column.
+    const { impl } = fakeFetch([
+      {
+        status: 400,
+        body: JSON.stringify({
+          error: "invalid_grant",
+          leaked: "refresh-ghi-SHOULD-NOT-APPEAR",
+        }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const err = await uploader
+      .ensureFolder("/root/x", new AbortController().signal)
+      .catch((e: DropboxSyncError) => e);
+    const message = (err as DropboxSyncError).message;
+    expect(message).not.toContain("SHOULD-NOT-APPEAR");
+    // Still useful: the status and the short error code survive.
+    expect(message).toContain("400");
+    expect(message).toContain("invalid_grant");
+  });
+
+  it("does not discard a token another caller just minted, on a 401", async () => {
+    // Compare-and-swap rather than a blind clear. Two uploads hold the same
+    // token, both get a 401, the first refreshes. Without the CAS the second
+    // one clears the token the first just obtained and forces a third mint.
+    // Token requests count against the same rate limit as everything else, and
+    // 429 is this sweeper's whole failure mode, so a needless mint is not free.
+    // Driven through ensureFolder rather than uploadPdf: both go through the
+    // same `authed()` helper, which is where the clear happens, and this way
+    // the test needs no file on disk.
+    //
+    // The interleaving is FORCED, not hoped for, and getting it wrong is how an
+    // earlier version of this test passed against the bug. Both callers must
+    // hold the SAME token, then A must finish refreshing BEFORE B handles its
+    // own 401. Only then is B holding a token that has already been replaced,
+    // which is the single state where a blind clear differs from a
+    // compare-and-swap.
+    let tokens = 0;
+    let apiCalls = 0;
+    let releaseB: (() => void) | undefined;
+    const aHasRefreshed = new Promise<void>((r) => (releaseB = r));
+
+    const impl = (async (url: string) => {
+      if (String(url).includes("oauth2/token")) {
+        tokens += 1;
+        if (tokens === 2) releaseB!();
+        return new Response(
+          JSON.stringify({
+            access_token: `minted-${tokens}`,
+            expires_in: 14400,
+          }),
+          { status: 200 },
+        );
+      }
+      const n = ++apiCalls;
+      // A's first attempt: dead token.
+      if (n === 1) {
+        return new Response('{"error_summary":"expired_access_token/..."}', {
+          status: 401,
+        });
+      }
+      // B's first attempt: also dead, but held back until A has replaced the
+      // cached token, so B's `used` is provably stale when it clears.
+      if (n === 2) {
+        await aHasRefreshed;
+        return new Response('{"error_summary":"expired_access_token/..."}', {
+          status: 401,
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await Promise.all([
+      uploader.ensureFolder("/root/a", signal).catch(() => {}),
+      uploader.ensureFolder("/root/b", signal).catch(() => {}),
+    ]);
+
+    // Two mints: the original, and one refresh after the first 401. The second
+    // upload's 401 carried the already-replaced token, so it must reuse the
+    // fresh one rather than clearing it.
+    expect(tokens).toBe(2);
+  });
+
+  it("refuses a token response with no access_token rather than caching junk", async () => {
+    const { impl } = fakeFetch([{ status: 200, body: "{}" }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+});
+
+describe("ensureFolder", () => {
+  it("creates the folder with autorename off", async () => {
+    const token = tokenOk();
+    const { impl, calls } = fakeFetch([token, { status: 200 }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.ensureFolder(
+      "/root/willow-bend-4",
+      new AbortController().signal,
+    );
+
+    const create = calls[1];
+    expect(create.url).toBe(
+      "https://api.dropboxapi.com/2/files/create_folder_v2",
+    );
+    // Read off the token response rather than hardcoded, so the assertion
+    // cannot drift from what the fake actually handed out.
+    expect(create.headers.authorization).toBe(
+      `Bearer ${JSON.parse(token.body).access_token}`,
+    );
+    // autorename false is the whole point: with it on, a collision makes
+    // Dropbox invent "willow-bend-4 (1)" and report success, so one jobsite's
+    // reports split across two folders and the GC reads whichever they open.
+    expect(JSON.parse(String(create.body))).toEqual({
+      path: "/root/willow-bend-4",
+      autorename: false,
+    });
+  });
+
+  it("treats an already-existing folder as success", async () => {
+    // The steady state, not an edge case: this runs before every upload and
+    // actually creates the folder once in the life of a jobsite.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 409,
+        body: JSON.stringify({
+          error_summary: "path/conflict/folder/...",
+          error: { ".tag": "path" },
+        }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).resolves.toBeUndefined();
+  });
+
+  it("does not read 'already exists' out of a body that merely mentions it", async () => {
+    // Anchored on the parsed tag, not a substring of the whole body, and the
+    // direction of the difference is what matters: an unanchored match fails
+    // OPEN on the one call whose success means "carry on and upload". Dropbox
+    // echoes the rejected path back inside its error bodies, so a path that
+    // contains the conflict tag as text is enough to trigger it.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 409,
+        body: JSON.stringify({
+          error_summary:
+            "path/malformed_path/...rejected /root/path/conflict/folder/x",
+        }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("names DROPBOX_ROOT_FOLDER when the parent does not exist", async () => {
+    // Only the last segment is ours to create, so not_found means the
+    // configured root points at nothing. Transient, because it fails every
+    // report, but the message has to say so or the log sends whoever reads it
+    // looking at the report instead of the dashboard.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 409,
+        body: JSON.stringify({ error_summary: "path/not_found/..." }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const err = await uploader
+      .ensureFolder("/root/x", new AbortController().signal)
+      .catch((e: DropboxSyncError) => e);
+    expect(err).toBeInstanceOf(DropboxSyncError);
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    expect((err as DropboxSyncError).message).toContain("DROPBOX_ROOT_FOLDER");
+  });
+
+  it("puts the caller's signal on the API call and an internal one on the token", async () => {
+    // Not politeness on the API call: the runner holds a database lease across
+    // these, and node's fetch does not time out a connection that keeps
+    // trickling bytes, so a dropped signal means one hung upload stops the
+    // sweeper delivering for the whole population with nothing thrown anywhere.
+    //
+    // The token request is deliberately the exception. Its fetch runs under an
+    // internal signal so that one caller's deadline cannot abort a refresh that
+    // other callers are waiting on, and it carries its own timeout instead. The
+    // caller's deadline is still enforced, by racing it against the shared
+    // refresh, which the next test covers.
+    const controller = new AbortController();
+    const { impl, calls } = fakeFetch([tokenOk(), { status: 200 }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.ensureFolder("/root/x", controller.signal);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toContain("oauth2/token");
+    expect(calls[0].signal).not.toBe(controller.signal);
+    // Still bounded, rather than swapped for nothing.
+    expect(calls[0].signal).toBeInstanceOf(AbortSignal);
+    expect(calls[1].signal).toBe(controller.signal);
+  });
+
+  it("does not let one caller's deadline fail another's refresh", async () => {
+    // Both reviewers found this independently. Caller A initiates the refresh
+    // and its deadline fires; caller B, with a perfectly live deadline, joined
+    // the same in-flight promise. If the refresh runs on A's signal, B is
+    // failed by A's timeout, and in the sweeper that is report B's
+    // transient_failures incremented and its backoff doubled because report A
+    // ran out of time.
+    const a = new AbortController();
+    const b = new AbortController();
+
+    let releaseToken: (() => void) | undefined;
+    const gate = new Promise<void>((r) => (releaseToken = r));
+    const token = tokenOk();
+
+    const impl = (async (url: string) => {
+      if (String(url).includes("oauth2/token")) {
+        await gate;
+        return new Response(token.body, { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const aPromise = uploader.ensureFolder("/root/a", a.signal);
+    const bPromise = uploader.ensureFolder("/root/b", b.signal);
+    // Let both reach the shared refresh before anything aborts.
+    await Promise.resolve();
+
+    a.abort();
+    await expect(aPromise).rejects.toThrow();
+
+    releaseToken!();
+    // B's own deadline never fired, so B must still succeed.
+    await expect(bPromise).resolves.toBeUndefined();
+    expect(b.signal.aborted).toBe(false);
+  });
+});
+
+describe("uploadPdf", () => {
+  let dir: string;
+  let pdf: string;
+  const bytes = Buffer.from("%PDF-1.7 not really a pdf");
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "dropbox-client-test-"));
+    pdf = path.join(dir, "report-9.pdf");
+    fs.writeFileSync(pdf, bytes);
+  });
+
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it("posts the file to the content host with overwrite and mute", async () => {
+    const { impl, calls } = fakeFetch([tokenOk(), { status: 200, body: "{}" }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.uploadPdf(
+      "/root/willow-bend-4/willow-bend-report-9.pdf",
+      pdf,
+      new AbortController().signal,
+    );
+
+    const upload = calls[1];
+    // The content host, not the RPC host. Posting the body to api.dropboxapi.com
+    // fails, and a test that only counted calls would not notice.
+    expect(upload.url).toBe("https://content.dropboxapi.com/2/files/upload");
+    expect(upload.headers["content-type"]).toBe("application/octet-stream");
+    expect(JSON.parse(upload.headers["dropbox-api-arg"])).toEqual({
+      path: "/root/willow-bend-4/willow-bend-report-9.pdf",
+      // overwrite: the PDF is a rendering of the current report, so the folder
+      // holds one file per report. `add` would autorename and leave the
+      // contractor a pile of near-identical PDFs to choose between.
+      mode: "overwrite",
+      autorename: false,
+      // mute: a PM correcting fields rewrites the same report several times,
+      // and each one would otherwise notify everyone on the shared folder.
+      mute: true,
+    });
+    // The bytes, not just that something was sent.
+    expect(Buffer.from(upload.body as Uint8Array)).toEqual(bytes);
+  });
+
+  it("escapes a non-ASCII path in the header instead of throwing", async () => {
+    const { impl, calls } = fakeFetch([tokenOk(), { status: 200, body: "{}" }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.uploadPdf(
+      "/TME – Houston/report.pdf",
+      pdf,
+      new AbortController().signal,
+    );
+    const header = calls[1].headers["dropbox-api-arg"];
+    expect(header).toMatch(/^[\x00-\x7e]*$/);
+    expect(JSON.parse(header).path).toBe("/TME – Houston/report.pdf");
+  });
+
+  it("refuses a file above Dropbox's single-request limit", async () => {
+    // Permanent here, unlike almost everything else, because it IS a property
+    // of this report: the same file will be too big on every retry. It should
+    // never fire, since the runner's MAX_SYNC_PDF_BYTES is 100MB against
+    // Dropbox's 150MB, and the message says so, because if it ever does fire
+    // the real defect is those two numbers drifting apart.
+    // Sparse, via truncate: `stat.size` is what the guard reads, so allocating
+    // 151MB of real bytes would cost the RSS and the write for nothing.
+    const big = path.join(dir, "big.pdf");
+    fs.closeSync(fs.openSync(big, "w"));
+    fs.truncateSync(big, 151 * 1024 * 1024);
+    try {
+      const { impl } = fakeFetch([tokenOk()]);
+      const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+      const err = await uploader
+        .uploadPdf("/root/x.pdf", big, new AbortController().signal)
+        .catch((e: DropboxSyncError) => e);
+      expect((err as DropboxSyncError).kind).toBe("permanent");
+      expect((err as DropboxSyncError).message).toContain("MAX_SYNC_PDF_BYTES");
+    } finally {
+      fs.rmSync(big, { force: true });
+    }
+  });
+
+  it("refreshes and retries exactly once after a 401", async () => {
+    const first = tokenOk();
+    const second = tokenOk();
+    const { impl, calls } = fakeFetch([
+      first,
+      { status: 401, body: '{"error_summary":"expired_access_token/..."}' },
+      second,
+      { status: 200, body: "{}" },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal);
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.dropboxapi.com/oauth2/token",
+      "https://content.dropboxapi.com/2/files/upload",
+      "https://api.dropboxapi.com/oauth2/token",
+      "https://content.dropboxapi.com/2/files/upload",
+    ]);
+    // The retry carries the NEW token, which is the only thing that makes the
+    // retry worth making. Compared against the two token bodies rather than a
+    // fixed string, so a client that re-sent the stale token fails here.
+    const tokenOf = (r: { body: string }) =>
+      `Bearer ${JSON.parse(r.body).access_token}`;
+    expect(calls[1].headers.authorization).toBe(tokenOf(first));
+    expect(calls[3].headers.authorization).toBe(tokenOf(second));
+    expect(tokenOf(first)).not.toBe(tokenOf(second));
+  });
+
+  it("gives up after a second 401 rather than looping", async () => {
+    // Retrying more belongs to the runner, which counts failures and spaces
+    // them out. A second loop here would multiply both curves and hide the
+    // count from the column that drives the backoff.
+    const unauthorized = {
+      status: 401,
+      body: '{"error_summary":"expired_access_token/..."}',
+    };
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      unauthorized,
+      tokenOk(),
+      unauthorized,
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls.filter((c) => c.url.includes("files/upload"))).toHaveLength(2);
+  });
+
+  it("surfaces a 429's Retry-After to the runner", async () => {
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 429,
+        body: "too_many_requests",
+        headers: { "retry-after": "12" },
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const err = await uploader
+      .uploadPdf("/root/x.pdf", pdf, new AbortController().signal)
+      .catch((e: DropboxSyncError) => e);
+    // Dropbox sends this as text/plain, so a client that assumed JSON would
+    // lose the header while parsing the body.
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    expect((err as DropboxSyncError).retryAfterMs).toBe(12000);
+  });
+
+  it("rejects when Dropbox stored the file somewhere other than asked", async () => {
+    // The finding this whole client nearly shipped without. An App-folder-scoped
+    // app is sandboxed to /Apps/<name>/, so a bare path resolves inside the
+    // sandbox rather than the client's folder and Dropbox answers 200. Without
+    // reading the response the runner records the report as delivered, the row
+    // leaves the behind set for good, and the general contractor's folder stays
+    // empty with nothing in the system disagreeing.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 200,
+        body: JSON.stringify({
+          path_lower: "/apps/tme site visit/willow-bend-4/r.pdf",
+          path_display: "/Apps/TME Site Visit/willow-bend-4/r.pdf",
+        }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const err = await uploader
+      .uploadPdf(
+        "/TME - Houston Sales Folder/_Site Visits/willow-bend-4/r.pdf",
+        pdf,
+        new AbortController().signal,
+      )
+      .catch((e: DropboxSyncError) => e);
+
+    expect(err).toBeInstanceOf(DropboxSyncError);
+    // Transient, not permanent: it is a property of the APP's access type, so
+    // it fails every report equally and fixing the app recovers all of them.
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    // The message has to carry where it actually went, or the operator is
+    // debugging an empty folder with no lead.
+    expect((err as DropboxSyncError).message).toContain("/apps/");
+    expect((err as DropboxSyncError).message).toContain("App folder");
+  });
+
+  it("accepts the path Dropbox echoes back when it matches, case-insensitively", async () => {
+    // Dropbox lowercases `path_lower` by definition, so comparing raw would
+    // reject every correct upload whose path has a capital in it. "TME" does.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      {
+        status: 200,
+        body: JSON.stringify({ path_lower: "/tme/_site visits/r.pdf" }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.uploadPdf(
+        "/TME/_Site Visits/r.pdf",
+        pdf,
+        new AbortController().signal,
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("does not invent a failure when the success body carries no path", async () => {
+    // An unparseable or path-less 200 is not evidence of a wrong destination,
+    // and treating it as one would stall delivery on a response-shape change.
+    const { impl } = fakeFetch([tokenOk(), { status: 200, body: "not json" }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal),
+    ).resolves.toBeUndefined();
+  });
+
+  it("refuses to overwrite a delivered PDF with an empty file", async () => {
+    // The only path in this feature that DESTROYS a deliverable rather than
+    // failing to produce one: `mode: overwrite` plus a zero-byte body replaces
+    // the PDF the contractor already has, and the runner then records success
+    // and never retries.
+    const empty = path.join(dir, "empty.pdf");
+    fs.writeFileSync(empty, "");
+    const { impl, calls } = fakeFetch([tokenOk()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const err = await uploader
+      .uploadPdf("/root/x.pdf", empty, new AbortController().signal)
+      .catch((e: DropboxSyncError) => e);
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    expect((err as DropboxSyncError).message).toContain("empty");
+    // And it never reached the network, which is the point.
+    expect(calls.filter((c) => c.url.includes("files/upload"))).toHaveLength(0);
+  });
+
+  it("propagates an abort that fires on the upload itself", async () => {
+    // Aborting on the FIRST call would only prove the token request honours the
+    // signal, which is the easy half. The deadline the runner sets exists for a
+    // hung upload, so the abort has to land after the token succeeds, on the
+    // content request, with the file already read.
+    const controller = new AbortController();
+    const token = tokenOk();
+    const seen: string[] = [];
+    const impl = (async (url: string, init?: RequestInit) => {
+      seen.push(String(url));
+      if (String(url).includes("files/upload")) {
+        controller.abort();
+        init?.signal?.throwIfAborted();
+      }
+      return new Response(token.body, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    // The NAME, not just "it threw". `rejects.toThrow()` passes on a TypeError
+    // from a refactor, which is this repo's own recorded recurring defect.
+    await expect(
+      uploader.uploadPdf("/root/x.pdf", pdf, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    // The upload was genuinely reached, so the rejection is the abort and not
+    // the token step failing early.
+    expect(seen).toEqual([
+      "https://api.dropboxapi.com/oauth2/token",
+      "https://content.dropboxapi.com/2/files/upload",
+    ]);
+  });
+});
