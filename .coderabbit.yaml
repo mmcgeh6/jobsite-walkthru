@@ -5,17 +5,26 @@
 # fep-building-intelligence-prod and lca-platform have had a config for a while
 # and this one did not.
 #
-# Only the settings whose DEFAULT is wrong for this repo are overridden. Two
-# values below (profile: chill, poem: false) are already the defaults and are
-# pinned only so a future default change cannot quietly alter review behaviour.
+# Only the settings whose DEFAULT is wrong for this repo are overridden. One
+# value below (poem: false) is already the default and is pinned only so a
+# future default change cannot quietly alter review behaviour.
 #
 # CodeRabbit is a THIRD opinion here, not a gate. Every PR already gets an
 # adversarial cross-model review plus the in-house review skill, and only
-# `verify` is a required status check.
+# `verify` is a required status check. That is also why profile is `quiet`
+# (the 2026-07 tier below `chill`): only critical findings earn an inline
+# comment; lower-priority feedback lands grouped in the walkthrough. The review
+# quota is per developer and shared across every repo in the org, throttling
+# adaptively with 7-day volume — measured 70 reviews/7d on 2026-08-05, which
+# already meant 3/hr — so quota goes to real findings, not ceremony.
 language: en-US
+tone_instructions: >-
+  Be concise and direct. Prioritise correctness, mobile behaviour, and the
+  conventions in CLAUDE.md. Skip nitpicks, style preferences already enforced
+  by Prettier/typecheck, and praise.
 
 reviews:
-  profile: chill
+  profile: quiet
   request_changes_workflow: false
   high_level_summary: true
   poem: false
@@ -79,6 +88,31 @@ reviews:
         its loading, empty, error and success states, a visible reason for any
         disabled control, touch targets of at least 44px, and text that wraps or
         truncates rather than overflowing at 390px wide.
+    - path: "artifacts/api-server/src/**"
+      instructions: >-
+        The error contract returns generic 500s — `err.message` must never
+        cross the wire. Dropbox calls go through the hand-rolled
+        `dropbox-client.ts` (its methods take an AbortSignal deadline), never
+        the official SDK. Runtime uploads under `uploads/` are client jobsite
+        media and must stay gitignored.
+
+  # Docstring/unit-test generation collides with our own TDD and review gates
+  # and widens the comment surface; keep CodeRabbit scoped to review findings.
+  finishing_touches:
+    docstrings:
+      enabled: false
+    unit_tests:
+      enabled: false
+
+knowledge_base:
+  # Default scope is "auto" = ORG-WIDE for private repos. This org hosts
+  # multiple clients; learnings must never travel between client repos.
+  learnings:
+    scope: local
+  issues:
+    scope: local
+  pull_requests:
+    scope: local
 
 chat:
   auto_reply: true
