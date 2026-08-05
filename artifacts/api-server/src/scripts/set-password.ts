@@ -12,68 +12,92 @@
  *
  * WHAT IT DOES
  *
- *   1. Refuses unless the email already exists. It never creates an account:
- *      creating one is `seed-users.ts`'s job, and a typo'd email here would
- *      otherwise produce a second, subtly-wrong account rather than an error.
- *   2. Generates a fresh temporary password (never accepts one as an argument —
- *      argv is visible to every other process on the host via `ps`).
- *   3. Updates the hash and DELETES that user's existing sessions, atomically.
- *   4. Appends the plaintext to an owner-only (0600) file, never stdout.
+ *   1. Refuses unless the email already exists. It never creates an account.
+ *   2. Shows the operator the resolved account AND the target database, and
+ *      asks before changing anything (see WHY IT CONFIRMS).
+ *   3. Generates a fresh temporary password. Never takes one as an argument:
+ *      argv is readable by every other process on the host via `ps`.
+ *   4. Updates the hash and DELETES that user's sessions, atomically, and fails
+ *      loudly if the UPDATE matched no row.
+ *   5. Appends the plaintext to an owner-only file, never stdout.
+ *
+ * WHY IT CONFIRMS
+ *
+ * The change is irreversible: the old bcrypt hash is overwritten and saved
+ * nowhere, and the account's sessions are gone. Refusing an email that matches
+ * NO account only catches the harmless typo. The dangerous typo is the one that
+ * matches a DIFFERENT real account, and the seeded PM list is full of pairs that
+ * make that easy: rvera@ vs mrivera@, cbrown@ vs tbrown@. So the resolved name
+ * and the target database are printed BEFORE the change, not after it, and a
+ * non-interactive run has to pass `--yes` to say it meant it.
  *
  * WHY SESSIONS ARE DELETED
  *
- * A password change that leaves live sessions alone is not a password change:
- * anyone holding an old session cookie keeps full access for the rest of the
- * 30-day TTL, which defeats the reason someone asked for a reset. Sessions are
- * server-side rows here, so revoking is a delete. The cost is that the user is
- * signed out everywhere and signs in again with the new password, which is the
- * expected behaviour of a reset.
+ * A password change that leaves live cookies working is not a password change;
+ * sessions are server-side rows here, so revoking is a delete.
+ *
+ * KNOWN GAP, do not read this as airtight: a login that is already past its
+ * `SELECT` and inside its bcrypt compare (~300ms at cost 12) when the reset
+ * commits will INSERT its session afterwards, and that session was minted from
+ * the OLD password. Closing it needs `users.password_changed_at` plus a check in
+ * `require-auth.ts`, which is tracked separately. Until then this revokes
+ * sessions that exist, which is the ordinary case, and not a determined attacker
+ * racing the reset.
  *
  * WHY THE CREDENTIAL IS RECORDED BEFORE THE COMMIT
  *
  * The failure to avoid is a committed password change whose plaintext nobody
- * recorded: the account is then locked out permanently and the only fix is
- * another reset. So the credential is written INSIDE the transaction, before it
- * commits, and a failed write throws and rolls the change back, leaving the OLD
- * password working. This is the opposite ordering to `seed-users.ts`, which
- * inserts first and rolls back on a failed append, and the reason is that the
- * two have different worst cases: there, a lost credential means an account
- * nobody can use yet; here, it means an account someone is already using is now
- * bricked.
+ * recorded: the account is then locked out permanently. So the credential is
+ * written INSIDE the transaction, before it commits, and a failed write throws
+ * and rolls the change back, leaving the OLD password working.
  *
- * The logic lives behind injected dependencies (`resetPassword` below) for the
- * same reason `dropbox-sync-runner.ts` does: `pnpm test` has no Postgres, so
- * anything welded to a live `db` handle is unreachable by the suite.
+ * `seed-users.ts` orders the two the other way round, and the difference is the
+ * durability boundary rather than the call order: there the INSERT is already
+ * committed when it appends, and it compensates with a DELETE if the append
+ * fails; here the UPDATE is still uncommitted, so the abort is the database's
+ * rather than ours. The worst cases differ, which is why the orderings do: there,
+ * a lost credential means an account nobody can use yet; here, it means an
+ * account someone is already using is now bricked.
+ *
+ * The residual failure this does NOT remove: the append can succeed and the
+ * COMMIT still fail (connection drop, deadlock, the container recycled). The
+ * file then holds a line for a password that never took effect while the old one
+ * still works. That is why every line is timestamped and why the failure path
+ * below tells the operator to disregard the line it just wrote.
+ *
+ * The logic lives behind injected dependencies (`resetPassword`) for the same
+ * reason `dropbox-sync-runner.ts` does: `pnpm test` has no Postgres.
  *
  * RUN (needs DATABASE_URL in the environment)
  *
- *   ./scripts/set-password.sh someone@tmeco.com                    # local, loads .env
- *   pnpm --filter @workspace/api-server run set:password x@y.z     # Render shell
+ *   ./scripts/set-password.sh someone@tmeco.com
+ *   pnpm --filter @workspace/api-server run set:password someone@tmeco.com --yes
  *
  * Then read the file, hand the password over out of band, and delete the file.
  */
-import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { db, usersTable, sessionsTable, pool } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
+import { appendCredential, generateTempPassword } from "./credentials-file";
 
 const CREDENTIALS_FILE = path.join(
   process.cwd(),
   "password-reset-credentials.txt",
 );
 
-/** The account this script was pointed at, as far as it could be resolved. */
 export type ResetOutcome =
   | { status: "usage" }
   | { status: "unknown-email"; email: string }
+  | { status: "cancelled"; email: string; name: string }
   | {
       status: "reset";
       email: string;
       name: string;
       revokedSessions: number;
+      stamp: string;
     };
 
 export interface ResetDeps {
@@ -81,8 +105,8 @@ export interface ResetDeps {
   findUser(email: string): Promise<{ id: number; name: string } | undefined>;
   /**
    * Apply the change atomically and return how many sessions were revoked.
-   * `recordCredential` MUST be invoked before the change is durable, and a throw
-   * from it MUST abort the whole change — see the header.
+   * `recordCredential` MUST run before the change is durable, and a throw from
+   * it MUST abort the whole change. Must also fail if the UPDATE matched no row.
    */
   applyReset(
     userId: number,
@@ -91,7 +115,10 @@ export interface ResetDeps {
   ): Promise<number>;
   generatePassword(): string;
   hash(plaintext: string): Promise<string>;
-  recordCredential(email: string, password: string): void;
+  /** Append the plaintext and return the timestamp the line was stamped with. */
+  recordCredential(email: string, password: string): string;
+  /** Ask the operator to approve an irreversible change. */
+  confirm(prompt: string): boolean;
 }
 
 /**
@@ -105,17 +132,28 @@ export function normaliseEmail(raw: string): string {
 }
 
 /**
- * A readable, high-entropy temporary password (~72 bits). Same generator as
- * `seed-users.ts` on purpose: every PM's credential then has the same shape, so
- * one set of hand-over instructions covers both scripts.
+ * Which database this is about to write to, with the credentials stripped.
+ *
+ * Returns the placeholder unless the URL has a real authority component. That is
+ * not defensive padding: `new URL("postgresql:user:pw@host/db")` (a scheme with
+ * no `//`) parses as an opaque path, leaving `host` empty and putting the
+ * PASSWORD in `pathname`, so returning `${host}${pathname}` would print the
+ * database password to stdout, which on Render is captured into log aggregation.
  */
-export function generateTempPassword(): string {
-  return randomBytes(9).toString("base64url");
+export function describeTarget(databaseUrl: string | undefined): string {
+  try {
+    const url = new URL(databaseUrl ?? "");
+    if (!url.host) return "(unparseable DATABASE_URL)";
+    return `${url.host}${url.pathname}`;
+  } catch {
+    return "(unparseable DATABASE_URL)";
+  }
 }
 
 /** The whole decision. Returns what happened; never prints, never exits. */
 export async function resetPassword(
   rawEmail: string | undefined,
+  target: string,
   deps: ResetDeps,
 ): Promise<ResetOutcome> {
   if (!rawEmail || rawEmail.trim() === "") return { status: "usage" };
@@ -123,72 +161,31 @@ export async function resetPassword(
   const email = normaliseEmail(rawEmail);
 
   // Look the account up before generating anything. An unknown email is an
-  // operator error (a typo, or an account that was never seeded), and the useful
-  // response is to say so rather than to create a second account.
+  // operator error, and the useful response is to say so rather than to create
+  // a second account.
   const user = await deps.findUser(email);
   if (!user) return { status: "unknown-email", email };
+
+  // Everything above this line is read-only. Everything below is irreversible.
+  const approved = deps.confirm(
+    `Reset the password for ${email} (${user.name}) on ${target}?\n` +
+      `This signs them out everywhere and cannot be undone.`,
+  );
+  if (!approved) return { status: "cancelled", email, name: user.name };
 
   const password = deps.generatePassword();
   // Hash before applying: bcrypt at cost 12 is deliberately slow, and there is
   // no reason to hold a database transaction open while it runs.
   const passwordHash = await deps.hash(password);
 
-  const revokedSessions = await deps.applyReset(user.id, passwordHash, () =>
-    deps.recordCredential(email, password),
-  );
+  let stamp = "";
+  const revokedSessions = await deps.applyReset(user.id, passwordHash, () => {
+    stamp = deps.recordCredential(email, password);
+  });
 
-  return {
-    status: "reset",
-    email,
-    name: user.name,
-    revokedSessions,
-  };
+  return { status: "reset", email, name: user.name, revokedSessions, stamp };
 }
 
-/**
- * Ensure the 0600 credentials file exists WITHOUT truncating it — an earlier
- * reset's password may still be in there and must not be erased. Only writes the
- * header when the file is new; always re-asserts owner-only permissions, so a
- * file left behind with loose modes is tightened rather than trusted.
- */
-function ensureCredentialsFile(): void {
-  if (!fs.existsSync(CREDENTIALS_FILE)) {
-    fs.writeFileSync(
-      CREDENTIALS_FILE,
-      "# Temporary passwords — distribute out of band, then delete this file.\n",
-      { mode: 0o600 },
-    );
-  }
-  fs.chmodSync(CREDENTIALS_FILE, 0o600);
-}
-
-/**
- * Which database this is about to write to, with the credentials stripped. This
- * script is run by hand against production, so the one mistake worth making
- * loud is running it against the wrong database and reporting success. Returns a
- * placeholder rather than throwing on an unparseable URL: failing to pretty-print
- * a host is not a reason to refuse a reset.
- */
-export function describeTarget(databaseUrl: string | undefined): string {
-  try {
-    const url = new URL(databaseUrl ?? "");
-    return `${url.host}${url.pathname}`;
-  } catch {
-    return "(unparseable DATABASE_URL)";
-  }
-}
-
-/**
- * The real implementations. NOTE WHAT THE SUITE CANNOT REACH: `pnpm test` has no
- * Postgres, so `applyReset` below is the one part of this script no test
- * executes — the UPDATE, the session DELETE, and the rollback-on-throw are
- * drizzle's contract here, not something asserted anywhere. `set-password.test.ts`
- * covers the decision logic around it by injecting a stand-in, and a stand-in
- * cannot prove the transaction aborts. If this grows any real branching, it
- * belongs behind the PGlite gate that already exists for the Dropbox sweeper's
- * SQL (artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs) rather than
- * staying on trust.
- */
 const liveDeps: ResetDeps = {
   async findUser(email) {
     const [row] = await db
@@ -201,21 +198,36 @@ const liveDeps: ResetDeps = {
 
   applyReset(userId, passwordHash, recordCredential) {
     return db.transaction(async (tx) => {
-      await tx
+      // `.returning()` is not decoration: the lookup happened outside this
+      // transaction, so the row can be gone by now. Without this the UPDATE
+      // matches nothing, the credential is still written, the transaction
+      // commits clean, and the operator is told a password was reset that was
+      // not. On a tool for rotating a credential believed compromised, a silent
+      // no-op is the worst possible outcome.
+      const updated = await tx
         .update(usersTable)
         .set({ passwordHash })
-        .where(eq(usersTable.id, userId));
+        .where(eq(usersTable.id, userId))
+        .returning({ id: usersTable.id });
 
+      if (updated.length === 0) {
+        throw new Error(
+          `User ${userId} disappeared between the lookup and the update; nothing was changed.`,
+        );
+      }
+
+      // rowCount rather than `.returning()`: matches dropbox-sync-store.ts, and
+      // there is no reason to drag every deleted session token back over the
+      // wire just to count them.
       const revoked = await tx
         .delete(sessionsTable)
-        .where(eq(sessionsTable.userId, userId))
-        .returning({ tokenHash: sessionsTable.tokenHash });
+        .where(eq(sessionsTable.userId, userId));
 
       // Last, and inside the transaction on purpose — see the header. If this
       // throws, the password change is rolled back and the old one still works.
       recordCredential();
 
-      return revoked.length;
+      return revoked.rowCount ?? 0;
     });
   },
 
@@ -223,18 +235,66 @@ const liveDeps: ResetDeps = {
   hash: hashPassword,
 
   recordCredential(email, password) {
-    ensureCredentialsFile();
-    fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+    return appendCredential(CREDENTIALS_FILE, email, password);
+  },
+
+  confirm(prompt) {
+    // `--yes` is handled by the caller. Reaching here means we must ask, and we
+    // can only ask a terminal. A non-interactive run that did not pass `--yes`
+    // gets a refusal rather than an assumed yes: this is the one irreversible
+    // step in the script.
+    if (!process.stdin.isTTY) {
+      console.error(`\n${prompt}`);
+      console.error(
+        "\nRefusing: stdin is not a terminal and --yes was not passed.",
+      );
+      return false;
+    }
+    process.stderr.write(`\n${prompt} [y/N] `);
+    const buf = Buffer.alloc(8);
+    let answer = "";
+    try {
+      const read = fs.readSync(0, buf, 0, buf.length, null);
+      answer = buf.toString("utf8", 0, read).trim().toLowerCase();
+    } catch {
+      return false;
+    }
+    return answer === "y" || answer === "yes";
   },
 };
 
-export async function main(): Promise<void> {
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const assumeYes = args.includes("--yes");
+  const rawEmail = args.find((a) => !a.startsWith("--"));
   const target = describeTarget(process.env.DATABASE_URL);
-  const outcome = await resetPassword(process.argv[2], liveDeps);
+
+  const deps: ResetDeps = assumeYes
+    ? { ...liveDeps, confirm: () => true }
+    : liveDeps;
+
+  // Printed before anything is resolved or changed. The header calls running
+  // against the wrong database the one mistake worth making loud, and it is only
+  // loud if it is said first.
+  console.error(`target database: ${target}`);
+
+  let outcome: ResetOutcome;
+  try {
+    outcome = await resetPassword(rawEmail, target, deps);
+  } catch (err) {
+    console.error("Password reset failed:", err);
+    console.error(
+      `\nIf a line for ${rawEmail ?? "that address"} was written to ` +
+        `${CREDENTIALS_FILE}, the change was ROLLED BACK: that password is NOT ` +
+        `live and the previous one still works. Disregard that line.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   switch (outcome.status) {
     case "usage":
-      console.error("Usage: set:password <email>");
+      console.error("Usage: set:password <email> [--yes]");
       console.error("Sets a new temporary password on an EXISTING account.");
       process.exitCode = 1;
       return;
@@ -242,20 +302,38 @@ export async function main(): Promise<void> {
     case "unknown-email":
       console.error(`No account with email ${outcome.email} on ${target}.`);
       console.error(
-        "This script only resets an existing account; run seed:users to create one.",
+        "This script only resets an existing account. Accounts come from the " +
+          "hardcoded PM list in seed-users.ts; a new address has to be added " +
+          "there first (re-running seed:users will not create an arbitrary one).",
       );
       process.exitCode = 1;
       return;
 
+    case "cancelled":
+      console.error(`Cancelled. ${outcome.email} was not changed.`);
+      process.exitCode = 1;
+      return;
+
     case "reset":
-      // Email and counts only — never the password — reach stdout, which on a
-      // host like Render is captured into log aggregation and long outlives the
-      // credential's one-time use.
+      // Email, stamp and counts only — never the password — reach stdout, which
+      // on a host like Render is captured into log aggregation and long outlives
+      // the credential's one-time use.
       console.log(`Password reset for ${outcome.email} (${outcome.name})`);
       console.log(`  database:         ${target}`);
       console.log(`  sessions revoked: ${outcome.revokedSessions}`);
       console.log(`\nPassword written to ${CREDENTIALS_FILE} (mode 0600).`);
-      console.log("Read it, hand it over out of band, then delete the file.");
+      console.log(`The live credential is the line stamped ${outcome.stamp}.`);
+      console.log("Hand it over out of band, then delete the file.");
+      // The most common reason to run this is a PM who could not get in, and
+      // that PM is often throttled. The counter lives in an in-memory Map in
+      // routes/auth.ts, keyed by email, and only a SUCCESSFUL login clears it —
+      // which is unreachable while throttled. A separate process cannot touch
+      // it, so say so rather than let the new password look broken.
+      console.log(
+        "\nNote: if they had already failed 10 logins, the API throttles that " +
+          "address for up to 15 minutes and will answer 429 even with the new " +
+          "password. That clears on its own; it is not a bad credential.",
+      );
       return;
   }
 }

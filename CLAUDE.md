@@ -151,10 +151,13 @@ check:migrations` catches all of this and runs in CI.
   and success into props you set rather than states the component reaches, and a
   "Retry refetches" assertion against a mocked hook only proves a stub was
   called. Stubbing fetch keeps it honest: a real second request has to arrive.
-- **Unlike the api-server's, the frontend's test files ARE typechecked.**
-  `artifacts/api-server/tsconfig.json` excludes `**/*.test.ts`; site-readiness's
-  exclude does not match `.test.tsx`, so `pnpm run typecheck` covers them. One
-  consequence worth knowing: jest-dom must be imported as
+- **Test files ARE typechecked, in both packages.** This entry used to say the
+  api-server excluded them; it does not. `artifacts/api-server/tsconfig.json` has
+  no `exclude` at all and its `include: ["src"]` pulls in every `.test.ts`, and
+  site-readiness's `exclude` does not match `.test.tsx`, so `pnpm run typecheck`
+  covers both. Verified by probe, not by reading: appending
+  `const x: number = "a string"` to a test file fails `typecheck` with TS2322.
+  A consequence that is specific to site-readiness: jest-dom must be imported as
   `@testing-library/jest-dom/vitest`, not `/matchers` plus a manual
   `expect.extend`, because only the former ships the type augmentation. With the
   wrong one the suite passes and typecheck fails on every matcher.
