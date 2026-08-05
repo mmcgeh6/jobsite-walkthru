@@ -74,11 +74,17 @@ export const reportsTable = pgTable(
     // tidy-up, and it would break the Dropbox sync silently.
     //
     // The sync decides "has the PM stopped editing" from this timestamp, and it
-    // works because the only writers are the three revision bumps
-    // (`routes/reports.ts:761`, `:932`, `:1069`), each setting it with the
-    // database clock in the same `.set()` as the bump, so the two cannot
-    // diverge. `ensureFreshPdf` writes `pdf_path` and `pdf_revision` and
-    // deliberately leaves this alone.
+    // works because the only writers are the three revision bumps in
+    // `routes/reports.ts`, named rather than cited by line because a line
+    // number rots on the next edit to that file:
+    //
+    //   PATCH  /:reportId                        (edit the report)
+    //   POST   /:reportId/findings               (add a finding)
+    //   PATCH  /:reportId/findings/:findingId    (edit a finding)
+    //
+    // Each sets this with the database clock in the same `.set()` as the bump,
+    // so the two cannot diverge. `ensureFreshPdf` writes `pdf_path` and
+    // `pdf_revision` and deliberately leaves this alone.
     //
     // With `$onUpdate`, every write to this row would push the timestamp
     // forward, including the sync's own. The quiet period would then never

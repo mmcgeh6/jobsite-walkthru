@@ -1,10 +1,9 @@
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   db,
   reportDropboxSyncsTable,
   MAX_PERMANENT_SYNC_FAILURES,
 } from "@workspace/db";
-import { eq } from "drizzle-orm";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.

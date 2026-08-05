@@ -88,10 +88,14 @@ async function getAccessToken() {
  * which is the whole comparison this spike is built around.
  */
 async function rpc(token, endpoint, payload, pathRoot) {
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  };
+  const headers = { Authorization: `Bearer ${token}` };
+  // Content-Type ONLY when there is a body. Dropbox's no-argument RPC endpoints,
+  // and `users/get_current_account` is the one this spike opens with, reject a
+  // request that declares application/json and then sends nothing: they answer
+  // 400 before the call is even attempted. Sending it unconditionally would make
+  // the spike's first probe fail for a reason that has nothing to do with the
+  // namespace question it exists to answer.
+  if (payload !== null) headers["Content-Type"] = "application/json";
   if (pathRoot) headers["Dropbox-API-Path-Root"] = pathRoot;
 
   const res = await fetch(`https://api.dropboxapi.com/2/${endpoint}`, {
@@ -165,7 +169,9 @@ async function main() {
   const pathRootHeader = rootNs
     ? JSON.stringify({ ".tag": "root", root: rootNs })
     : null;
-  log(`  path-root header:   ${pathRootHeader ?? "(cannot build, no root ns)"}`);
+  log(
+    `  path-root header:   ${pathRootHeader ?? "(cannot build, no root ns)"}`,
+  );
 
   rule();
   log(`RESOLVE "${ROOT_FOLDER}" BOTH WAYS`);
@@ -184,7 +190,8 @@ async function main() {
   );
 
   const differ =
-    withHeader.ok !== withoutHeader.ok || withHeader.text !== withoutHeader.text;
+    withHeader.ok !== withoutHeader.ok ||
+    withHeader.text !== withoutHeader.text;
   log(`  LOOKUPS DIFFER:  ${String(differ).toUpperCase()}`);
 
   rule();
@@ -220,7 +227,12 @@ async function main() {
     });
     summarise(
       "delete        ",
-      await rpc(token, "files/delete_v2", { path: sentinelPath }, pathRootHeader),
+      await rpc(
+        token,
+        "files/delete_v2",
+        { path: sentinelPath },
+        pathRootHeader,
+      ),
     );
   }
 

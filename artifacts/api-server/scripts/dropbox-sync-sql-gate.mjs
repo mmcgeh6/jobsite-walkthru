@@ -32,13 +32,17 @@
  *
  * RUN
  *
- *   npm install --no-save @electric-sql/pglite   # once, anywhere on the machine
- *   node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs
+ * Do NOT `npm install` inside this repository. The root `preinstall` hook
+ * DELETES package-lock.json and yarn.lock before it refuses npm, so following an
+ * npm instruction here costs a lockfile, not just an error message. Install
+ * PGlite anywhere else on the machine and point this at the ENTRY FILE:
  *
- * Or point it at an existing copy:
- *
- *   PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite \
+ *   PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js \
  *     node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs
+ *
+ * The entry file, not the package directory: ESM `import()` of a directory
+ * fails with ERR_UNSUPPORTED_DIR_IMPORT, and the loader below reports that
+ * rather than pretending PGlite is absent.
  *
  * It applies every migration in `lib/db/drizzle/` in journal order, so a
  * migration that does not apply cleanly fails this too.
@@ -69,7 +73,20 @@ async function loadPGlite() {
   for (const candidate of candidates) {
     try {
       return (await import(candidate)).PGlite;
-    } catch {
+    } catch (err) {
+      // An EXPLICITLY configured PGLITE_PATH that fails is a different event
+      // from "not installed", and reporting it as the latter sends the operator
+      // to install something they already have. The likeliest cause is pointing
+      // at the package directory instead of its entry file.
+      if (candidate === process.env.PGLITE_PATH) {
+        console.error(
+          `PGLITE_PATH is set to ${candidate} but could not be imported: ` +
+            `${err.code ?? err.message}` +
+            (err.code === "ERR_UNSUPPORTED_DIR_IMPORT"
+              ? "\nPoint it at the entry file, e.g. .../pglite/dist/index.js"
+              : ""),
+        );
+      }
       // Try the next one.
     }
   }
@@ -95,9 +112,10 @@ const PGlite = await loadPGlite();
 if (!PGlite) {
   console.error(
     "SKIPPED: no @electric-sql/pglite on this machine, so the sweeper's SQL was NOT executed.\n" +
-      "This is the only thing that ever runs it. Install it and re-run:\n" +
-      "  npm install --no-save @electric-sql/pglite\n" +
-      "or set PGLITE_PATH to a copy you already have.",
+      "This is the only thing that ever runs it. Do NOT npm install inside this\n" +
+      "repository: the root preinstall hook deletes lockfiles before refusing npm.\n" +
+      "Install it elsewhere on the machine, then point at the entry FILE:\n" +
+      "  PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js",
   );
   process.exit(2);
 }
@@ -135,7 +153,8 @@ const CANDIDATES = `
            s.dropbox_path,
            s.permanent_failures,
            s.transient_failures,
-           r.revision AS report_revision,
+           r.revision   AS report_revision,
+           r.project_id AS project_id,
            (r.updated_at AT TIME ZONE 'UTC')   AS report_updated_at,
            p.name     AS project_name,
            now()      AS db_now
@@ -206,6 +225,15 @@ section("0. the statements here still match the ones the server runs");
     [
       "marking: only unanchored rows are offered",
       "AND (s.report_id IS NULL OR s.behind_since IS NULL)",
+    ],
+    [
+      // Added after this exact clause drifted: the store started selecting the
+      // project id, the copy below did not, and section 0 passed anyway while
+      // the later sections tested a stale statement. Which is the failure the
+      // fragment list exists to prevent, so the list gained an entry rather
+      // than the copy being quietly fixed.
+      "candidates: the project id the folder name is built from",
+      "r.project_id AS project_id,",
     ],
     [
       "candidates: oldest-behind ordering",
