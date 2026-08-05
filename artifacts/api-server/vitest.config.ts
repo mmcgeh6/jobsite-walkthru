@@ -4,6 +4,34 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // Vitest's defaults are 5000ms for a test and 10000ms for a hook, and they
+    // assume a test does almost nothing. This package's costs are bcrypt at
+    // cost 12, which is deliberately expensive CPU work, so it is the first
+    // thing to overshoot when the root `pnpm run test` puts three vitest
+    // instances on one four-core machine. A login test that times out reads as
+    // broken auth and is not.
+    //
+    // This package's own numbers, measured on an idle four-core box: one cost-12
+    // hash or compare is ~300-400ms, and the three login tests that each run one
+    // real compare cost ~280-330ms. The slowest test in the package is now
+    // ~330ms, so 20s is roughly 60x of headroom. It is not a licence for a slow
+    // test; it is the line past which a test is not slow but hung.
+    //
+    // `hookTimeout` is a SEPARATE budget and raising only `testTimeout` moves
+    // the failure into the hook rather than fixing it. That is not
+    // hypothetical: it is what this suite did after the first half of this
+    // change. auth.test.ts's `beforeAll` pays both a real cost-12 hash and an
+    // `await import("./index")` that pulls in the whole router graph, and the
+    // import is the larger half, so do not go looking only at bcrypt.
+    //
+    // The `throttles (429)` test in auth.test.ts already carried an inline
+    // budget for exactly this reason, and fixing it per-test is why the problem
+    // came back: before this change the next expensive test started from the 5s
+    // default again. That inline budget is gone now, because the cost it was
+    // buying room for turned out to be redundant. See the comment on
+    // `skipRealPasswordCompare` in that file.
+    testTimeout: 20000,
+    hookTimeout: 20000,
     // The api-server imports @workspace/db at module load, which throws when
     // DATABASE_URL is unset. Tests must not depend on a live database; any
     // test that needs one belongs behind an explicit integration tag.
