@@ -1,5 +1,4 @@
 import { GoogleGenAI } from "@google/genai";
-import fs from "fs";
 import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
@@ -70,7 +69,14 @@ export const RESPONSE_SCHEMA = {
           status: { type: "string", enum: [...SITE_STATUSES] },
           trade: { type: "string", nullable: true },
         },
-        required: ["id", "timestamp", "title", "location", "description", "status"],
+        required: [
+          "id",
+          "timestamp",
+          "title",
+          "location",
+          "description",
+          "status",
+        ],
       },
     },
     action_items_for_gc: {
@@ -168,7 +174,10 @@ export function resolveVideoMimeType(received: string): string {
   if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
     return resolved;
   }
-  logger.warn({ receivedMimeType: received }, "Unrecognized video MIME type, falling back to video/mp4");
+  logger.warn(
+    { receivedMimeType: received },
+    "Unrecognized video MIME type, falling back to video/mp4",
+  );
   return FALLBACK_VIDEO_MIME_TYPE;
 }
 
@@ -194,22 +203,66 @@ export interface AnalyzeVideoInput {
   displayName: string;
 }
 
-export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiReportResult> {
+export async function analyzeVideo(
+  input: AnalyzeVideoInput,
+): Promise<GeminiReportResult> {
   const resolvedMimeType = resolveVideoMimeType(input.mimeType);
-  logger.info({ videoPath: input.videoPath, mimeType: resolvedMimeType }, "Uploading video to Gemini Files API");
+  logger.info(
+    { videoPath: input.videoPath, mimeType: resolvedMimeType },
+    "Uploading video to Gemini Files API",
+  );
 
-  const videoBuffer = fs.readFileSync(input.videoPath);
-  const videoBlob = new Blob([videoBuffer], { type: resolvedMimeType });
-
+  // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`.
+  //
+  // This used to be `fs.readFileSync` into a Buffer and then `new Blob([buf])`,
+  // which copies rather than wraps. multer accepts up to 500MB
+  // (`routes/reports.ts`), so a single walkthrough could hold roughly a gigabyte
+  // resident on the Standard 2GB instance that is also the web server and the
+  // thing answering Render's health check. ADR 0001 predicted it as R3 and it
+  // stayed in the code through the async rewrite, because moving the work into a
+  // background job changed WHEN it ran, not how much memory it took. It was also
+  // a SYNCHRONOUS 500MB read, so it blocked the event loop while it happened.
+  //
+  // Compression (card 86bb0vkgf) does not remove this: a smaller video read
+  // whole is still read whole. Only not reading it does.
+  //
+  // **Verified against @google/genai 2.6.0, and this is the load-bearing claim
+  // no test in this repo can hold.** A string path goes through `fs.open` plus
+  // chunked `FileHandle.read` at MAX_CHUNK_SIZE (8MB, and each chunk allocates a
+  // Uint8Array plus a Blob COPY of it, so 16MB live per chunk), never a
+  // whole-file read. Note 16MB is the per-chunk allocation and NOT the process
+  // cost: see ADR 0001 R3 for the measured figure, which is far higher. The Blob branch
+  // in the same uploader slices a Blob that is already entirely in memory. The
+  // dependency is ranged `^2.6.0`, so a version bump arrives on any install: if
+  // a future version normalises a path into a Blob first, the ~1GB regression
+  // returns and no test here would catch it, because gemini.test.ts mocks this
+  // SDK outright.
+  //
+  // What stands in for that is a version pin in gemini.test.ts, asserting the
+  // installed manifest is exactly 2.6.0, so the bump goes red instead of quiet.
+  // Re-read `dist/node`'s uploader, then raise the pin.
+  //
+  // mimeType stays explicit, and it is not optional. multer's `dest:` writes a
+  // random extensionless filename, so the SDK's extension inference yields
+  // undefined and `files.upload` throws "Can not determine mimeType". The
+  // video/quicktime hazard lives in resolveVideoMimeType, not here.
+  //
+  // One thing the path branch adds on the wire: the SDK derives an
+  // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
+  // omitted. Harmless only because that basename is multer's random hex. Do not
+  // give VIDEOS_DIR human-readable filenames without revisiting this.
   const uploadedFile = await ai.files.upload({
-    file: videoBlob,
+    file: input.videoPath,
     config: {
       mimeType: resolvedMimeType,
       displayName: toDisplayName(input.displayName),
     },
   });
 
-  logger.info({ fileName: uploadedFile.name }, "Video uploaded, polling for ACTIVE state");
+  logger.info(
+    { fileName: uploadedFile.name },
+    "Video uploaded, polling for ACTIVE state",
+  );
 
   const timeoutMs = 10 * 60 * 1000;
   const startTime = Date.now();
@@ -276,7 +329,10 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
     // snippet of the invalid input, which here is raw model output. Log only
     // the error name and the length — enough to diagnose, nothing leaked.
     logger.error(
-      { errorName: err instanceof Error ? err.name : typeof err, textLength: text.length },
+      {
+        errorName: err instanceof Error ? err.name : typeof err,
+        textLength: text.length,
+      },
       "Gemini returned non-JSON output",
     );
     throw new Error("Gemini returned a malformed response");
