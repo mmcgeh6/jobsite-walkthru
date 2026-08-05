@@ -69,7 +69,14 @@ export const RESPONSE_SCHEMA = {
           status: { type: "string", enum: [...SITE_STATUSES] },
           trade: { type: "string", nullable: true },
         },
-        required: ["id", "timestamp", "title", "location", "description", "status"],
+        required: [
+          "id",
+          "timestamp",
+          "title",
+          "location",
+          "description",
+          "status",
+        ],
       },
     },
     action_items_for_gc: {
@@ -167,7 +174,10 @@ export function resolveVideoMimeType(received: string): string {
   if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
     return resolved;
   }
-  logger.warn({ receivedMimeType: received }, "Unrecognized video MIME type, falling back to video/mp4");
+  logger.warn(
+    { receivedMimeType: received },
+    "Unrecognized video MIME type, falling back to video/mp4",
+  );
   return FALLBACK_VIDEO_MIME_TYPE;
 }
 
@@ -193,9 +203,14 @@ export interface AnalyzeVideoInput {
   displayName: string;
 }
 
-export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiReportResult> {
+export async function analyzeVideo(
+  input: AnalyzeVideoInput,
+): Promise<GeminiReportResult> {
   const resolvedMimeType = resolveVideoMimeType(input.mimeType);
-  logger.info({ videoPath: input.videoPath, mimeType: resolvedMimeType }, "Uploading video to Gemini Files API");
+  logger.info(
+    { videoPath: input.videoPath, mimeType: resolvedMimeType },
+    "Uploading video to Gemini Files API",
+  );
 
   // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`.
   //
@@ -213,13 +228,19 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
   //
   // **Verified against @google/genai 2.6.0, and this is the load-bearing claim
   // no test in this repo can hold.** A string path goes through `fs.open` plus
-  // chunked `FileHandle.read` at MAX_CHUNK_SIZE (8MB, so roughly 16MB live once
-  // each chunk is copied into a Blob), never a whole-file read. The Blob branch
+  // chunked `FileHandle.read` at MAX_CHUNK_SIZE (8MB, and each chunk allocates a
+  // Uint8Array plus a Blob COPY of it, so 16MB live per chunk), never a
+  // whole-file read. Note 16MB is the per-chunk allocation and NOT the process
+  // cost: see ADR 0001 R3 for the measured figure, which is far higher. The Blob branch
   // in the same uploader slices a Blob that is already entirely in memory. The
-  // dependency is ranged `^2.6.0`, so a minor bump arrives on any install: if a
-  // future version normalises a path into a Blob first, the ~1GB regression
-  // returns with the whole suite green, because gemini.test.ts mocks this SDK
-  // outright. Re-read `dist/node`'s uploader when bumping it.
+  // dependency is ranged `^2.6.0`, so a version bump arrives on any install: if
+  // a future version normalises a path into a Blob first, the ~1GB regression
+  // returns and no test here would catch it, because gemini.test.ts mocks this
+  // SDK outright.
+  //
+  // What stands in for that is a version pin in gemini.test.ts, asserting the
+  // installed manifest is exactly 2.6.0, so the bump goes red instead of quiet.
+  // Re-read `dist/node`'s uploader, then raise the pin.
   //
   // mimeType stays explicit, and it is not optional. multer's `dest:` writes a
   // random extensionless filename, so the SDK's extension inference yields
@@ -238,7 +259,10 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
     },
   });
 
-  logger.info({ fileName: uploadedFile.name }, "Video uploaded, polling for ACTIVE state");
+  logger.info(
+    { fileName: uploadedFile.name },
+    "Video uploaded, polling for ACTIVE state",
+  );
 
   const timeoutMs = 10 * 60 * 1000;
   const startTime = Date.now();
@@ -305,7 +329,10 @@ export async function analyzeVideo(input: AnalyzeVideoInput): Promise<GeminiRepo
     // snippet of the invalid input, which here is raw model output. Log only
     // the error name and the length — enough to diagnose, nothing leaked.
     logger.error(
-      { errorName: err instanceof Error ? err.name : typeof err, textLength: text.length },
+      {
+        errorName: err instanceof Error ? err.name : typeof err,
+        textLength: text.length,
+      },
       "Gemini returned non-JSON output",
     );
     throw new Error("Gemini returned a malformed response");

@@ -23,6 +23,7 @@ phone walkthrough → uploads → Gemini analysis → ffmpeg frame extraction �
 PDF. Volume today ~10 inspections/month, target ~100. Videos are ~100MB+.
 
 Constraints and decisions already documented (07/17 call + repo review):
+
 - Individual PM logins required (no auth exists today).
 - **Keep the source video** (compressed) — reverses the current delete-after-processing.
 - **Async processing** (enqueue + poll) — the current synchronous 2–15 min request
@@ -35,8 +36,10 @@ Constraints and decisions already documented (07/17 call + repo review):
 ## Decision
 
 ### Compute — Render
+
 Two stages, because the scaffold card ("off Replit, pipeline runs E2E") and the
 reliability hardening are different amounts of work:
+
 - **Scaffold MVP — one combined service, Standard 2GB ($25).** Runs the whole app
   (upload + Gemini → ffmpeg → PDF) in a single Render web service with an in-process job
   queue, mounting a Persistent Disk for the servable PDF. Gets it off Replit and running
@@ -53,6 +56,7 @@ reliability hardening are different amounts of work:
   service (the generated client calls `/api` relative to origin — see risk R6).
 
 ### Data / auth / durable storage — Render (no Supabase)
+
 - **Postgres**: Render managed Postgres, Basic-256mb — **$10.5/mo as actually provisioned**
   ($6 compute + Render's default 15GB disk at $0.30/GB = $4.5) — the relational data
   (reports + findings) is small; media never lives here. Drizzle points `DATABASE_URL` at
@@ -67,7 +71,7 @@ reliability hardening are different amounts of work:
   **servable copy of each finished PDF**:
   - **Scaffold MVP — combined service + Render Persistent Disk ($0.25/GB/mo).** Simplest
     lift off Replit. A Render disk mounts to exactly **one** service, so this holds only
-    while web + worker are the *same* service. Accepts the disk trade-offs (no
+    while web + worker are the _same_ service. Accepts the disk trade-offs (no
     zero-downtime deploy, single instance, absent at build/pre-deploy — verified on
     render.com); fine for one low-traffic client.
   - **After the worker split — external object storage** (Cloudflare R2, ~$0.015/GB, no
@@ -77,11 +81,13 @@ reliability hardening are different amounts of work:
     only ever holds small, bounded working copies.
 
 ### Archive — Dropbox (TME account)
+
 - Compressed videos and finalized PDFs auto-save to TME's Dropbox (Epic 6). The
   large, growing files live on the client's own storage; Render holds only bounded
   working artifacts. This is the structural answer to Julie's storage-cost concern.
 
 ### Processing model
+
 - **ffmpeg**: ship the worker as a Docker image that `apt-get install ffmpeg`
   (provides **both `ffmpeg` and `ffprobe`** — the code needs both, and `ffmpeg-static`
   ships ffmpeg only). Add a startup preflight that fails loud if either binary is
@@ -101,17 +107,17 @@ Numbers below are the **actual** figures from Render's Blueprint provisioning on
 TACL-managed Render platform, plus Google's Gemini usage. Dropbox is on TME's existing
 account (no new bill to this budget — but see risk R9).
 
-| Line | Pilot (~10/mo) | Production (~100/mo) | Source / confidence |
-|---|---|---|---|
-| Render compute | Combined Standard 2GB $25 | Web Starter $7 + Worker Standard $25 = $32 | render.com/pricing — **confirmed** |
-| Render Postgres | Basic-256mb + 15GB **$10.5** | Basic-256mb + 15GB **$10.5** | Render Blueprint — **actual** |
-| Working-file storage | Render Disk 10GB $2.5 | R2 ~$1–3 | Render Blueprint — actual (pilot) |
-| Render static site | $0 | $0 | render.com/docs/free — high |
-| Render workspace | see note | see note | TME workspace is on **Pro** |
-| Render bandwidth | $0 (~2GB < 5GB incl.) | ~$3 (~20GB, $0.15/GB over) | high |
-| Gemini (Google, variable) | ~$0.30–1.20 | ~$3–12 | ai.google.dev — high |
-| Dropbox | TME's account | TME's account | — |
-| **All-in** | **~$38/mo** | **~$54–62/mo (budget $70)** | |
+| Line                      | Pilot (~10/mo)               | Production (~100/mo)                       | Source / confidence                |
+| ------------------------- | ---------------------------- | ------------------------------------------ | ---------------------------------- |
+| Render compute            | Combined Standard 2GB $25    | Web Starter $7 + Worker Standard $25 = $32 | render.com/pricing — **confirmed** |
+| Render Postgres           | Basic-256mb + 15GB **$10.5** | Basic-256mb + 15GB **$10.5**               | Render Blueprint — **actual**      |
+| Working-file storage      | Render Disk 10GB $2.5        | R2 ~$1–3                                   | Render Blueprint — actual (pilot)  |
+| Render static site        | $0                           | $0                                         | render.com/docs/free — high        |
+| Render workspace          | see note                     | see note                                   | TME workspace is on **Pro**        |
+| Render bandwidth          | $0 (~2GB < 5GB incl.)        | ~$3 (~20GB, $0.15/GB over)                 | high                               |
+| Gemini (Google, variable) | ~$0.30–1.20                  | ~$3–12                                     | ai.google.dev — high               |
+| Dropbox                   | TME's account                | TME's account                              | —                                  |
+| **All-in**                | **~$38/mo**                  | **~$54–62/mo (budget $70)**                |                                    |
 
 The pilot **$38/mo** is the number Render itself showed at deploy (compute $25 + Postgres
 $10.5 + disk $2.5). The Postgres came in at **$10.5, not the $6** an earlier draft quoted —
@@ -125,6 +131,7 @@ Basic-1gb $19): **~$95–130/mo** — every escalation path below is individuall
 controllable.
 
 **Firm findings, verified:**
+
 - **Render Postgres, actual:** the Basic-256mb **compute** tier is $6, but Render provisions a
   default **15GB DB disk** ($0.30/GB = $4.5) on top, so the real line is **$10.5/mo** (seen at
   provisioning). Tiers for reference (render.com/pricing): Free $0 but **self-deletes after 30
@@ -147,18 +154,47 @@ controllable.
   `frame-extractor.ts`, `gemini.ts`)
   **RESOLVED.** Both halves are gone: `execSync` became async `spawn` (PR #27)
   and the synchronous `readFileSync` of the video became a streamed upload
-  (card `86bb80pb0`). Nothing on the report path blocks the event loop now, and
-  the in-process job runner with concurrency 1 replaced the worker split this
-  risk called mandatory. See R11 for why that split stayed unbuilt.
+  (card `86bb80pb0`), and the in-process job runner with concurrency 1 replaced
+  the worker split this risk called mandatory. See R11 for why that split stayed
+  unbuilt.
+  Narrowed deliberately: BOTH HALVES THIS RISK NAMED are gone, which is not the
+  same as "nothing blocks the event loop". pdfkit is entirely synchronous and is
+  on the report path (`generatePdf` reads each screenshot through `readFileSync`
+  inside `doc.image`, then assembles on `doc.end()`), measured at roughly 90ms
+  unbroken for a 25-finding report with small fixtures. That is two orders of
+  magnitude away from the multi-second stalls this risk was about, so it is not
+  reopened, but the earlier sentence claimed more than shipped.
 - **R2 — 15-min inline request** won't survive cellular / proxy timeouts; the async
   `202 + poll` model replaces it. Verify Render's actual request timeout regardless.
 - **R3 — OOM:** 500MB `readFileSync` + Blob ≈ 1GB+ per request; gated on the
   compression/streaming fix.
   **Streaming half RESOLVED 2026-08-04** (card `86bb80pb0`): `gemini.ts` hands
-  the SDK the file path, so peak upload memory is a constant ~16MB rather than
-  ~2x the file. The compression half is still open (card `86bb0vkgf`). Note the
-  resolution is only as durable as `@google/genai`'s uploader, which no test in
-  the repo can gate — see the Gemini bullet in CLAUDE.md's Gotchas.
+  the SDK the file path, so peak upload memory no longer scales with the file.
+  The compression half is still open (card `86bb0vkgf`).
+
+  **The figure, corrected 2026-08-05, because the first one was wrong by roughly
+  8x and this is the number the next capacity decision gets made from.** An
+  earlier version of this entry said "a constant ~16MB". 16MB is the SDK's
+  PER-CHUNK allocation (`MAX_CHUNK_SIZE` 8MB, plus a Blob copy of each chunk),
+  not the cost to the process. Measured against the real 2.6.0 uploader with a
+  500MB file and forced GC between rounds: peak RSS ~220MB and settled ~194MB
+  against a ~77MB baseline, so the delta is roughly **+115MB steady, +140MB
+  peak**. The old shape measured 1188MB peak on the same harness, so the fix is
+  real and large; only the number was wrong.
+
+  "Constant" survives, and that is the part that matters: 100MB, 250MB and
+  500MB files all plateau around the same figure, so this is not a leak and it
+  does not scale with the upload cap. But two concurrent uploads is ~280MB on a
+  2GB box that is also the web server, which reads very differently from 32MB.
+  Budget against the measured figure before raising job concurrency past 1 or
+  raising multer's 500MB cap. Caveat: measured against a loopback stand-in for
+  the Files API, so real peak is likely lower, since GC gets more room when the
+  chunk POSTs are not instant. It cannot be 16MB.
+
+  Note the resolution is only as durable as `@google/genai`'s uploader, which no
+  test can exercise directly. `gemini.test.ts` pins the installed version to
+  exactly 2.6.0 so a bump goes red — see the Gemini bullet in CLAUDE.md.
+
 - **R4 — public unauthenticated `/generate`** on a public URL = DoS + Gemini
   cost-amplification. Auth + rate limit before it goes public.
 - **R5 — storage path coupling:** code hardcodes `process.cwd()/uploads`. Fine behind a
@@ -182,7 +218,7 @@ controllable.
   hashing, reset flow, rate-limiting. Real work in a later epic. The scaffold ships without
   auth, so `/generate` must not be publicly reachable until it lands (compounds R4).
 - **R11 — worker is always-on ($25 fixed, no scale-to-zero):** for a low-volume pilot a
-  mostly-idle 2GB worker dominates cost; the scaffold MVP therefore *starts* as one
+  mostly-idle 2GB worker dominates cost; the scaffold MVP therefore _starts_ as one
   combined Standard 2GB service ($25) with an in-process queue, splitting into web+worker
   only when concurrency demands it.
 - **R12 — a Render Persistent Disk mounts to one service only:** the day the async worker

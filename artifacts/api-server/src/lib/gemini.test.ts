@@ -74,6 +74,15 @@ const fsReads = vi.hoisted(() => {
       promises: {
         ...actual.promises,
         readFile: record("promises.readFile", actual.promises.readFile),
+        // `open` too, and its ABSENCE here was the third instance of this
+        // file's recurring defect. The `fs/promises` factory below already
+        // recorded `open`, with a comment explaining why; this one did not, so
+        // `(await fs.promises.open(p)).readFile()` reached through the default
+        // `fs` import unrecorded. Reproduced before fixing: patching that exact
+        // read into analyzeVideo left all 29 tests green, while the same patch
+        // using `fs.readFileSync` turned them red. An asymmetric slip, not a
+        // scoped decision.
+        open: record("promises.open", actual.promises.open),
       },
     };
     return { ...patched, default: patched };
@@ -401,13 +410,56 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
     ).resolves.toEqual(validResponse);
   });
 
+  // Proves the RECORDER before anything trusts it, and this test exists because
+  // the file's own reasoning about that was wrong.
+  //
+  // `fsReads.calls` was only ever cleared and then asserted EMPTY. An empty list
+  // is exactly what a dead interception produces, so the guarantee below passed
+  // identically whether the harness worked or not. Reproduced: making both
+  // factories return the untouched module, which is what a vitest upgrade or an
+  // alias change would do, left all 29 tests green. The comment that used to sit
+  // here claimed running against a real file closed that hole. It does not: a
+  // real file only makes a hypothetical BUFFERING implementation readable, it
+  // never exercises the recorder on the green path.
+  //
+  // So: read through each mocked specifier deliberately, and assert the recorder
+  // saw it. If any of the four stops intercepting, this goes red here rather
+  // than silently disarming the test below.
+  it("the recorder actually records, through every specifier it mocks", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-recorder-"));
+    const probe = path.join(dir, "probe.bin");
+    fs.writeFileSync(probe, "bytes");
+    try {
+      fsReads.calls.length = 0;
+
+      fs.readFileSync(probe);
+      await fs.promises.readFile(probe);
+      const handle = await fs.promises.open(probe);
+      await handle.readFile();
+      await handle.close();
+
+      const seen = fsReads.calls.map(([name]) => name);
+      expect(seen).toContain("readFileSync");
+      expect(seen).toContain("promises.readFile");
+      // The door that was open until this commit.
+      expect(seen).toContain("promises.open");
+      // And the argument is recorded, not just the call: the second hole this
+      // harness closed was an assertion that matched arguments too narrowly.
+      expect(fsReads.calls).toContainEqual(["readFileSync", probe]);
+    } finally {
+      fsReads.calls.length = 0;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // The load-bearing one, and deliberately run against a file that DOES exist.
   //
   // Pointing this at a missing path would make it fail by ENOENT, the same way
-  // the test above does, which proves nothing about the recorder: an
-  // interception that silently failed would then sit green forever and assert
-  // nothing. With a real file on disk, a buffering implementation reads it
-  // successfully and the only thing left that can fail is the assertion.
+  // the test above does, which proves nothing: a buffering implementation would
+  // fail for the same reason a streaming one does. With a real file on disk, a
+  // buffering implementation reads it successfully and the only thing left that
+  // can fail is the assertion. The recorder itself is proved by the test above,
+  // not by this one.
   //
   // It asserts NO read happened, rather than no read OF THIS PATH. That is not
   // pedantry, it is what closes the second hole: argument matching let a read
@@ -425,22 +477,34 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
   // APIs (`openSync` plus `readSync`/`readv`), `createRequire("fs")`,
   // `process.getBuiltinModule("fs")`, a worker thread outside vitest's module
   // graph, and a child process that hands back bytes. Every one of those is a
-  // deliberate act rather than a slip, which is the line this test draws. The
-  // real ceiling on the guarantee is the memory measurement against a live
-  // upload.
+  // deliberate act rather than a slip, which is the line this test draws.
+  //
+  // That enumeration was WRONG until this commit, and the way it was wrong is
+  // the lesson: it listed only exotic doors while `fs.promises.open().readFile()`
+  // sat open through the ordinary default import. A list of what a test cannot
+  // catch is itself a claim, and it decays the same way any other comment does.
+  // The real ceiling on the guarantee is still the memory measurement against a
+  // live upload.
+
   // The other half of the guarantee, and the half this file cannot assert
   // directly: `@google/genai` is mocked here, so nothing above proves the SDK
   // streams. It proves only that WE hand over a path and never read the bytes.
   // Whether a path then becomes 8MB chunks or one 500MB buffer is the SDK's
-  // choice, verified by reading its uploader at 2.6.0.
+  // choice, verified by reading `dist/node`'s uploader at exactly 2.6.0:
+  // `MAX_CHUNK_SIZE` is 8MB, and each chunk allocates a `Uint8Array` plus a
+  // `Blob` COPY of it, so 16MB is live per chunk.
   //
-  // The dependency is ranged `^2.6.0`, so a routine minor bump could change that
-  // choice and every test here would stay green while the OOM this card fixed
-  // came back. This is the tripwire for that: it does not test the SDK, it makes
-  // the version move loudly instead of silently, so somebody re-reads the
-  // uploader before shipping. Raise the bound WITH that re-read, not to make a
-  // red suite go green.
-  it("pins the SDK minor whose upload path was actually read", () => {
+  // The EXACT version, patch included, and that is the point rather than
+  // fussiness. The declared range is `^2.6.0`, so `pnpm update` can move the
+  // uploader within 2.6.x with nothing to see, and the patch component is the
+  // one that moves most often and most quietly. Pinning only the minor would
+  // leave the verified file free to change under the assertion that claims to
+  // guard it.
+  //
+  // This does not test the SDK, which is not reachable from here. It makes the
+  // version move loudly, so somebody re-reads the uploader and raises the bound
+  // deliberately. Raise it WITH that re-read, not to make a red suite go green.
+  it("pins the exact SDK version whose upload path was actually read", () => {
     // Read by path rather than resolved. `@google/genai` declares an `exports`
     // map that does not list `./package.json`, so `require.resolve` throws
     // ERR_PACKAGE_PATH_NOT_EXPORTED on it. Under pnpm this path is a symlink
@@ -452,9 +516,7 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
     const pkg = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
       version: string;
     };
-    const [major, minor] = pkg.version.split(".").map(Number);
-    expect(major).toBe(2);
-    expect(minor).toBe(6);
+    expect(pkg.version).toBe("2.6.0");
   });
 
   it("does not read the video through fs, even when the file is there", async () => {
