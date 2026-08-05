@@ -60,6 +60,11 @@ artifacts/api-server/uploads/
 # Temp credentials from scripts/seed-users.sh — never commit
 seed-credentials.txt
 
+# Same, from scripts/set-password.sh. Both scripts write their file to the
+# process's cwd, which for `pnpm --filter @workspace/api-server` is the package
+# directory rather than the repo root, so this has to match at any depth.
+password-reset-credentials.txt
+
 # Queued pre-work notes. Deliberately untracked (CLAUDE.md says so), but it was
 # never actually ignored, so a `git add -A` swept the whole directory into a
 # commit. Ignoring it is what makes that decision hold.

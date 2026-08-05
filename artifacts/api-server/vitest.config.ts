@@ -13,9 +13,19 @@ export default defineConfig({
     //
     // This package's own numbers, measured on an idle four-core box: one cost-12
     // hash or compare is ~300-400ms, and the three login tests that each run one
-    // real compare cost ~280-330ms. The slowest test in the package is now
-    // ~330ms, so 20s is roughly 60x of headroom. It is not a licence for a slow
-    // test; it is the line past which a test is not slow but hung.
+    // real compare cost ~280-330ms.
+    //
+    // The slowest test is NO LONGER one of those. `set-password.test.ts`'s
+    // entry-point guard spawns tsx as a subprocess: ~2.6-3.3s idle and ~7.7s
+    // under the exact contention this comment describes (root `pnpm run test`,
+    // three vitest instances, four cores). So the headroom against 20s is about
+    // 2.6x, not the 60x it was. That is still a hang-detector rather than a
+    // slow-test allowance, but the margin is mostly spent: the next test that
+    // wants seconds rather than milliseconds should go in a manual gate, the way
+    // dropbox-sync-sql-gate.mjs and mobile-gate.mjs already do, instead of
+    // pushing this number up. That test carries a `timeout` on execFileSync
+    // itself, because vitest cannot interrupt synchronous code and would
+    // otherwise not bound it at all.
     //
     // `hookTimeout` is a SEPARATE budget and raising only `testTimeout` moves
     // the failure into the hook rather than fixing it. That is not

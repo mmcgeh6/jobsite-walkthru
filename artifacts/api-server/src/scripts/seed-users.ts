@@ -22,12 +22,11 @@
  *   ./scripts/seed-users.sh                              # local, loads .env
  *   pnpm --filter @workspace/api-server run seed:users   # Render shell (env set)
  */
-import { randomBytes } from "crypto";
-import fs from "fs";
 import path from "path";
 import { db, usersTable, pool } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
+import { appendCredential, generateTempPassword } from "./credentials-file";
 
 const CREDENTIALS_FILE = path.join(process.cwd(), "seed-credentials.txt");
 
@@ -42,25 +41,6 @@ const PM_USERS: ReadonlyArray<{ name: string; email: string }> = [
   { name: "Justin Eli", email: "jeli@tmeco.com" },
   { name: "Alim Branham", email: "abranham@tmeco.com" },
 ];
-
-/** A readable, high-entropy temporary password (~72 bits). */
-function generateTempPassword(): string {
-  return randomBytes(9).toString("base64url");
-}
-
-// Ensure the 0600 credentials file exists WITHOUT truncating it: a previous
-// (possibly partial) run may hold passwords we must never erase. Only writes the
-// header when the file is new; always re-asserts owner-only permissions.
-function ensureCredentialsFile(): void {
-  if (!fs.existsSync(CREDENTIALS_FILE)) {
-    fs.writeFileSync(
-      CREDENTIALS_FILE,
-      "# Temporary passwords — distribute out of band, then delete this file.\n",
-      { mode: 0o600 },
-    );
-  }
-  fs.chmodSync(CREDENTIALS_FILE, 0o600);
-}
 
 async function main(): Promise<void> {
   let created = 0;
@@ -92,8 +72,7 @@ async function main(): Promise<void> {
     // recorded password, and a re-run recreates it cleanly. The plaintext is
     // never written to a log, only to the 0600 file.
     try {
-      ensureCredentialsFile();
-      fs.appendFileSync(CREDENTIALS_FILE, `${email}  ${password}\n`);
+      appendCredential(CREDENTIALS_FILE, email, password);
     } catch (err) {
       await db.delete(usersTable).where(eq(usersTable.email, email));
       console.error(

@@ -11,3 +11,12 @@ attached_assets
 .env.*
 !.env.example
 **/.replit-artifact
+
+# Plaintext temporary passwords written by scripts/seed-users.sh and
+# scripts/set-password.sh. Both are gitignored, but git is not the only way into
+# an image: dockerContext is the repo root and the Dockerfile does `COPY . .`, so
+# a build run from a working tree that still holds one would bake it into a
+# layer, where mode 0600 means nothing. Unanchored, because `pnpm --filter` runs
+# in the package directory and the file lands there, not at the root.
+seed-credentials.txt
+password-reset-credentials.txt
