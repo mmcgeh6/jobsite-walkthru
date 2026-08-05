@@ -15,6 +15,17 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    # GitHub's default is 360 minutes, which is not a ceiling so much as an
+    # absence of one, and `verify` is a required check: a wedged run blocks the
+    # PR for six hours instead of failing. Vitest runs the tests in a file
+    # sequentially, so one hung file burns its per-test budget once per test,
+    # and this repo now sets that budget to 20s. A single wedged 25-test file is
+    # therefore over eight minutes on its own.
+    #
+    # A green run is well under two minutes of install, typecheck, test and the
+    # two artifact gates, so 15 leaves room for a slow runner without leaving
+    # room for a hang.
+    timeout-minutes: 15
     steps:
       # persist-credentials: false so the GITHUB_TOKEN is not left in the
       # checkout's git config where a lifecycle script from an untrusted PR

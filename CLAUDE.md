@@ -158,6 +158,21 @@ check:migrations` catches all of this and runs in CI.
   `hasPointerCapture`/`releasePointerCapture` (Radix Select throws the moment
   its trigger is clicked). Each carries the error it fixes. A speculative shim
   papers over the next real incompatibility instead of surfacing it.
+- **Both test packages set `testTimeout` and `hookTimeout` to 20000, and 20s
+  means hung rather than slow.** Vitest's 5s/10s defaults assume a test does
+  almost nothing; these do not, and the symptom was a _different_ test timing
+  out on each run of the root `pnpm run test`, in whichever package lost the CPU
+  race. That reads as a broken feature and is really the budget. If a test needs
+  more than a couple of seconds on an idle machine, fix the test rather than the
+  number, and note that `scripts` is deliberately left on the defaults (all 38
+  of its tests run in ~400ms). Two fixes were measured and did NOT work, so do
+  not spend the afternoon on them again: `userEvent.setup({ delay: null })` and
+  `pnpm --workspace-concurrency=1`. Three separate budgets are in play and
+  raising one moves the failure into the next, which is exactly what happened
+  here: `testTimeout`, `hookTimeout`, and testing-library's own
+  `asyncUtilTimeout`, which bounds each `waitFor` and is still at its 1s
+  default on purpose. `timeout-minutes` on the CI job is what bounds a hang now.
+
 - **Do not use fake timers to test a debounce here.** They freeze the promise
   resolution the generated hooks' `fetch` depends on, so the component never
   re-renders and the test times out. Use real timers plus `waitFor`, and assert

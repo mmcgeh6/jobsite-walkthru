@@ -16,6 +16,37 @@ let selectResult: unknown[] = [];
 // so importing the router never reaches the real SDK.
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 
+// Steers `verifyPassword` the same way `selectResult` steers the database, and
+// exactly one test turns it on: the throttle test, whose subject is the failure
+// COUNTER and not bcrypt.
+//
+// Every other login test keeps the real compare, so the cost-12 work factor and
+// the equal-time path for an unknown email are still exercised end to end by
+// "returns a generic 401 for an unknown email", "returns a generic 401 for a
+// wrong password", and "logs in with the correct password". Those three pay it
+// once each. The throttle test paid it ELEVEN times for an assertion that reads
+// `expect(res.status).toBe(429)`, which no amount of bcrypt makes truer: the
+// route's guard is `entry.count >= MAX_FAILS` and it cannot tell why a login
+// failed. That was ~3.3s of the api-server suite, it was the single most
+// expensive test in the repo, and it was the first thing to fall over whenever
+// the machine was busy.
+//
+// Do NOT widen this to the whole file to make the suite faster. The moment no
+// test runs a real compare, "the password check works" stops being covered and
+// nothing goes red.
+let skipRealPasswordCompare = false;
+
+vi.mock("../lib/auth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/auth")>();
+  return {
+    ...actual,
+    verifyPassword: (plaintext: string, hash: string) =>
+      skipRealPasswordCompare
+        ? Promise.resolve(false)
+        : actual.verifyPassword(plaintext, hash),
+  };
+});
+
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
   const c = chain as {
@@ -181,33 +212,38 @@ describe("POST /auth/login", () => {
     expect(setCookie).toContain("HttpOnly");
   });
 
-  // Explicit timeout, still needed above the 20s vitest.config.ts now sets for
-  // the whole package. Every attempt here runs a real bcrypt compare at cost 12
-  // (~300ms): an unknown email is deliberately compared against
-  // DUMMY_PASSWORD_HASH so the response time cannot be used to enumerate
-  // accounts. Eleven attempts is therefore ~3.3s of honest CPU work before the
-  // assertion, which left almost no headroom under vitest's old 5s default once
-  // other test files competed for the same cores; it failed exactly that way
-  // when a tenth test file was added. Raising the budget is the fix; lowering
-  // the bcrypt cost for tests would weaken what the test covers.
+  // This test used to carry an inline 30s budget and a comment arguing that the
+  // eleven real bcrypt compares were irreducible because removing them "would
+  // weaken what the test covers". That was wrong, and it was wrong in this
+  // repo's recurring shape: the comment described a property (equal response
+  // time for an unknown email, so accounts cannot be enumerated) that NOTHING
+  // here asserts. There is no timing assertion in this file. The only assertion
+  // below is on a status code produced by a counter.
   //
-  // This is the most expensive test in the repo and it stays the first to fall
-  // over: on a machine starved to roughly a third of its cores it has been
-  // measured at 26s. The 30s here is deliberately kept as the one local
-  // exception rather than dragging the package-wide budget up to meet it.
+  // So the compare is stubbed for this one test and the budget is gone. See
+  // `skipRealPasswordCompare` at the top of the file for what still covers the
+  // real bcrypt path.
   it("throttles (429) after too many failed attempts for one email", async () => {
     selectResult = []; // unknown email → every attempt fails
+    skipRealPasswordCompare = true;
     const email = "throttle-me@tmeco.com";
-    for (let i = 0; i < 10; i++) {
-      await request(app)
+    try {
+      for (let i = 0; i < 10; i++) {
+        await request(app)
+          .post("/api/auth/login")
+          .send({ email, password: "wrong" });
+      }
+      const res = await request(app)
         .post("/api/auth/login")
         .send({ email, password: "wrong" });
+      expect(res.status).toBe(429);
+    } finally {
+      // try/finally, not a bare reset after the assertion: a failing expect
+      // throws, and leaking this flag would silently disarm the real password
+      // check for every test that runs after it.
+      skipRealPasswordCompare = false;
     }
-    const res = await request(app)
-      .post("/api/auth/login")
-      .send({ email, password: "wrong" });
-    expect(res.status).toBe(429);
-  }, 30_000);
+  });
 });
 
 describe("authenticated access", () => {

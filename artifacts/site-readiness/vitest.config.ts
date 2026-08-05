@@ -47,11 +47,27 @@ export default defineConfig({
     // retrying: `userEvent.setup({ delay: null })` (14% off the slowest file,
     // still red 4/4) and serialising the packages with
     // `--workspace-concurrency=1` (red 4/4). The cost is real work per
-    // keystroke, not scheduling.
+    // keystroke, not scheduling: the draft stash serialises the form and writes
+    // it to sessionStorage on every character, which is the feature working.
     testTimeout: 20000,
-    // A separate budget from testTimeout, with its own 10s default. Raised for
-    // the same reason and kept equal so there is one number to reason about.
+    // A separate budget with its own 10s default. Raised for SYMMETRY, not on
+    // evidence, and the distinction matters: every hook in this package is
+    // synchronous (three `sessionStorage.clear()`, one `setUrl`, and the global
+    // `afterEach(cleanup)` in src/test/setup.ts), so nothing here has ever come
+    // close to 10s. The cost of the symmetry is that the global cleanup runs
+    // after all 189 tests, so if an unmount ever starts hanging, this doubles
+    // how long the suite takes to say so. Bounded by `timeout-minutes` on the
+    // CI job rather than by this number.
     hookTimeout: 20000,
+    // Deliberately NOT raised: testing-library's own `asyncUtilTimeout`, which
+    // bounds each individual `waitFor`/`findBy*` and defaults to 1000ms. It is
+    // a separate budget from both of the above, and there are ~105 call sites
+    // here, so it is a real candidate for the next flake. It stays at 1s
+    // because across roughly thirty reproduced red runs not one failure was an
+    // RTL "Unable to find element" error; every one was a vitest timeout. The
+    // individual awaits stay under a second even when the whole test reaches
+    // 2.5s. If that ever changes, the symptom will look like a missing element
+    // rather than a slow test, and this is the line to revisit.
     setupFiles: ["./src/test/setup.ts"],
     // Matches the api-server config: describe/it/expect are imported, not
     // ambient. The one consequence is that testing-library's automatic
