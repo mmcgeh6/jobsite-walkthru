@@ -57,7 +57,9 @@ const fsReads = vi.hoisted(() => {
       return fn(...args);
     };
 
-  const factory = async (importOriginal: () => Promise<typeof import("fs")>) => {
+  const factory = async (
+    importOriginal: () => Promise<typeof import("fs")>,
+  ) => {
     const actual = await importOriginal();
     const patched = {
       ...actual,
@@ -129,7 +131,9 @@ describe("resolveVideoMimeType", () => {
   });
 
   it("strips a parameter suffix and still resolves the alias (video/quicktime; ...)", () => {
-    expect(resolveVideoMimeType("video/quicktime; charset=binary")).toBe("video/mov");
+    expect(resolveVideoMimeType("video/quicktime; charset=binary")).toBe(
+      "video/mov",
+    );
   });
 
   it("falls back to video/mp4 for an unrecognized type without throwing", () => {
@@ -248,31 +252,37 @@ describe("GeminiReportResultSchema", () => {
   // you read it. These four cases are what stops either half drifting back.
   const AGREED_STATUSES = ["NOT READY", "PARTIALLY READY", "COMPLETE"] as const;
 
-  it.each(AGREED_STATUSES)("accepts %s for both a finding and the report", (status) => {
-    const result = GeminiReportResultSchema.safeParse({
-      ...validResponse,
-      overall_status: status,
-      findings: [{ ...validResponse.findings[0], status }],
-    });
-    expect(result.success).toBe(true);
-  });
+  it.each(AGREED_STATUSES)(
+    "accepts %s for both a finding and the report",
+    (status) => {
+      const result = GeminiReportResultSchema.safeParse({
+        ...validResponse,
+        overall_status: status,
+        findings: [{ ...validResponse.findings[0], status }],
+      });
+      expect(result.success).toBe(true);
+    },
+  );
 
   // The retired vocabulary specifically, not just "some invalid string". A
   // regression here would most likely reintroduce one of these two exact values,
   // and both would otherwise sail through as plausible-looking data.
-  it.each(["NEEDS ATTENTION", "READY"])("rejects the retired status %s", (retired) => {
-    const asFinding = GeminiReportResultSchema.safeParse({
-      ...validResponse,
-      findings: [{ ...validResponse.findings[0], status: retired }],
-    });
-    expect(asFinding.success).toBe(false);
+  it.each(["NEEDS ATTENTION", "READY"])(
+    "rejects the retired status %s",
+    (retired) => {
+      const asFinding = GeminiReportResultSchema.safeParse({
+        ...validResponse,
+        findings: [{ ...validResponse.findings[0], status: retired }],
+      });
+      expect(asFinding.success).toBe(false);
 
-    const asReport = GeminiReportResultSchema.safeParse({
-      ...validResponse,
-      overall_status: retired,
-    });
-    expect(asReport.success).toBe(false);
-  });
+      const asReport = GeminiReportResultSchema.safeParse({
+        ...validResponse,
+        overall_status: retired,
+      });
+      expect(asReport.success).toBe(false);
+    },
+  );
 
   // The Zod validator above and the schema sent to Gemini describe the same
   // contract from opposite sides. Editing one and forgetting the other is the
@@ -288,14 +298,18 @@ describe("GeminiReportResultSchema", () => {
   // AGREED_STATUSES survives as the third anchor: without it, re-hardcoding both
   // sides to the same wrong set would agree with itself and pass.
   it("asks Gemini for exactly the statuses the validator accepts", () => {
-    const properties = RESPONSE_SCHEMA.properties as Record<string, { enum?: string[] }>;
+    const properties = RESPONSE_SCHEMA.properties as Record<
+      string,
+      { enum?: string[] }
+    >;
     const findingProperties = (
       RESPONSE_SCHEMA.properties.findings as {
         items: { properties: Record<string, { enum?: string[] }> };
       }
     ).items.properties;
 
-    const reportStatuses = GeminiReportResultSchema.shape.overall_status.options;
+    const reportStatuses =
+      GeminiReportResultSchema.shape.overall_status.options;
     const findingStatuses = GeminiFindingSchema.shape.status.options;
 
     expect(properties.overall_status.enum).toEqual([...reportStatuses]);
@@ -414,10 +428,42 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
   // deliberate act rather than a slip, which is the line this test draws. The
   // real ceiling on the guarantee is the memory measurement against a live
   // upload.
+  // The other half of the guarantee, and the half this file cannot assert
+  // directly: `@google/genai` is mocked here, so nothing above proves the SDK
+  // streams. It proves only that WE hand over a path and never read the bytes.
+  // Whether a path then becomes 8MB chunks or one 500MB buffer is the SDK's
+  // choice, verified by reading its uploader at 2.6.0.
+  //
+  // The dependency is ranged `^2.6.0`, so a routine minor bump could change that
+  // choice and every test here would stay green while the OOM this card fixed
+  // came back. This is the tripwire for that: it does not test the SDK, it makes
+  // the version move loudly instead of silently, so somebody re-reads the
+  // uploader before shipping. Raise the bound WITH that re-read, not to make a
+  // red suite go green.
+  it("pins the SDK minor whose upload path was actually read", () => {
+    // Read by path rather than resolved. `@google/genai` declares an `exports`
+    // map that does not list `./package.json`, so `require.resolve` throws
+    // ERR_PACKAGE_PATH_NOT_EXPORTED on it. Under pnpm this path is a symlink
+    // into the store, which reads fine.
+    const manifest = path.resolve(
+      import.meta.dirname,
+      "../../node_modules/@google/genai/package.json",
+    );
+    const pkg = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+      version: string;
+    };
+    const [major, minor] = pkg.version.split(".").map(Number);
+    expect(major).toBe(2);
+    expect(minor).toBe(6);
+  });
+
   it("does not read the video through fs, even when the file is there", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-stream-"));
     const realVideo = path.join(dir, "walkthrough.mp4");
-    fs.writeFileSync(realVideo, Buffer.from("not really a video, but readable"));
+    fs.writeFileSync(
+      realVideo,
+      Buffer.from("not really a video, but readable"),
+    );
     // After the setup above, which legitimately touches the disk.
     fsReads.calls.length = 0;
 
