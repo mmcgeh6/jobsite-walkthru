@@ -181,14 +181,20 @@ describe("POST /auth/login", () => {
     expect(setCookie).toContain("HttpOnly");
   });
 
-  // Explicit timeout, not the 5s default. Every attempt here runs a real bcrypt
-  // compare at cost 12 (~300ms): an unknown email is deliberately compared
-  // against DUMMY_PASSWORD_HASH so the response time cannot be used to
-  // enumerate accounts. Eleven attempts is therefore ~3.3s of honest CPU work
-  // before the assertion, which leaves almost no headroom under the 5s default
-  // once other test files are competing for the same cores — it failed exactly
-  // that way when a tenth test file was added. Raising the budget is the fix;
-  // lowering the bcrypt cost for tests would weaken what the test covers.
+  // Explicit timeout, still needed above the 20s vitest.config.ts now sets for
+  // the whole package. Every attempt here runs a real bcrypt compare at cost 12
+  // (~300ms): an unknown email is deliberately compared against
+  // DUMMY_PASSWORD_HASH so the response time cannot be used to enumerate
+  // accounts. Eleven attempts is therefore ~3.3s of honest CPU work before the
+  // assertion, which left almost no headroom under vitest's old 5s default once
+  // other test files competed for the same cores; it failed exactly that way
+  // when a tenth test file was added. Raising the budget is the fix; lowering
+  // the bcrypt cost for tests would weaken what the test covers.
+  //
+  // This is the most expensive test in the repo and it stays the first to fall
+  // over: on a machine starved to roughly a third of its cores it has been
+  // measured at 26s. The 30s here is deliberately kept as the one local
+  // exception rather than dragging the package-wide budget up to meet it.
   it("throttles (429) after too many failed attempts for one email", async () => {
     selectResult = []; // unknown email → every attempt fails
     const email = "throttle-me@tmeco.com";
