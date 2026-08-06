@@ -75,16 +75,28 @@ export const STATUS_COLORS: Record<SiteStatus, [number, number, number]> = {
 };
 
 /**
+ * The gap between the previous finding and the top of this one's card.
+ *
+ * Named because it is the one term that appears TWICE, in the reserve and in
+ * the draw, and the whole point of the constants below is that those two can
+ * never disagree.
+ */
+const FINDING_CARD_GAP = 8;
+
+/**
  * What one finding costs vertically, in points, taken from the draws in the
  * findings loop rather than estimated.
  *
  * These exist because the guard that decides "does this finding fit on what is
  * left of the page" used to reserve a flat 200, while the block spends
- * 18 + 188 + 28 = 234 before it draws a single character of text. A finding
- * starting in that gap had nowhere to put its first line, and pdfkit answers
- * that by breaking the page underneath the label. Every report generated before
- * 2026-08-06 has at least one page whose whole content is the word LOCATION;
- * 8 of the 11 in production did.
+ * 18 + 188 + 28 = 234 between the top of the card and the first line of the
+ * DETAIL block. (Text is drawn inside that span: the card heading, and the
+ * status word inside drawStatusBadge. What has nowhere to go is the
+ * LOCATION/TRADE/DEFICIENCY block that follows it.) A finding starting in that
+ * gap left the detail block past the bottom of the page, and pdfkit answers
+ * that by breaking the page underneath the label. 8 of the 11 reports in
+ * production on 2026-08-06 carried at least one page whose whole content was
+ * the word LOCATION.
  *
  * Keep each of these equal to the advance it names. They are a description of
  * the code below, not a tuning knob: raising the total until a symptom
@@ -98,10 +110,24 @@ const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
  *
  * Measured at 69 points on a real report by instrumenting pdfkit and reading
  * the y advances (321.7 at the LOCATION line, 390.7 after the first line of the
- * description), then rounded up. Only the LOCATION line has to fit for the
- * orphan to be impossible, because it is the one pair that shares a captured
- * coordinate; the rest is reserved so a finding's card stays on one page
- * instead of merely not stranding a label.
+ * description). Carried at 72, so a font metric drift of up to 3 points cannot
+ * reopen the orphan; that is slack, not rounding.
+ *
+ * THIS IS THE ONE CONSTANT HERE THAT BUYS SOMETHING RATHER THAN DESCRIBING
+ * SOMETHING, and it is not free. Only the LOCATION line has to fit for the
+ * orphan to be impossible, because it is the one label/value pair that shares a
+ * captured coordinate, and that needs roughly 24. Reserving the whole detail
+ * block instead keeps a finding's card on one page, so a general contractor
+ * never turns a page to find the deficiency belonging to the photo they just
+ * looked at.
+ *
+ * The price, measured over 476 generated report shapes rather than argued:
+ * about 5% more pages on average against the old renderer, and up to a third
+ * more on some shapes. Dropping to 24 produces zero stranded labels too and
+ * about 14% fewer pages than this. None of the 11 real production reports grew
+ * a page either way, which is why this was affordable; a client who starts
+ * complaining about page counts should have this number lowered, not the
+ * orphan fix reverted.
  */
 const FINDING_DETAIL_MIN_HEIGHT = 72;
 
@@ -326,21 +352,25 @@ export async function generatePdf(
             ? finding.screenshotPath
             : null;
 
-        // What this finding needs before its first line of text has somewhere
-        // to go. Compare against maxY, which is where pdfkit itself breaks,
-        // rather than page.height, which is 60 points below it and was half of
-        // why the old flat 200 was not enough.
+        // What this finding needs before its detail block has somewhere to go.
+        // Compare against maxY, which is where pdfkit itself breaks, rather
+        // than page.height. With these margins they are 732 and 792, so the old
+        // comparison granted itself 60 points that do not exist, which was half
+        // of why the flat 200 was not enough. (The action items section below still
+        // compares against page.height. It is not a live overflow there, since
+        // its guards fire at 632 and 712 against a maxY of 732, but it is the
+        // discredited convention and should not be copied from.)
         const blockReserve =
           FINDING_HEADER_HEIGHT +
           (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
           FINDING_BADGE_HEIGHT +
           FINDING_DETAIL_MIN_HEIGHT;
 
-        if (doc.y + 8 + blockReserve > doc.page.maxY()) {
+        if (doc.y + FINDING_CARD_GAP + blockReserve > doc.page.maxY()) {
           doc.addPage();
         }
 
-        const cardY = doc.y + 8;
+        const cardY = doc.y + FINDING_CARD_GAP;
 
         // Card background
         doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);

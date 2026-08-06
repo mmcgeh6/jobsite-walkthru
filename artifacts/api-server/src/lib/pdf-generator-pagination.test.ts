@@ -61,11 +61,15 @@ function pageCount(pdf: Buffer): number {
  * Selected structurally, by SKIPPING any stream whose own dictionary marks it as
  * an image or a font, rather than by assuming page content is the only thing
  * pdfkit deflates. It is not: PNG image data and embedded font subsets are both
- * FlateDecode, and only JPEG is DCTDecode. Every fixture here sets
- * `screenshotPath: null`, which is the one shape a real report never has, so an
- * "inflate everything" version passes today and turns red the moment somebody
- * writes a fixture with a PNG screenshot in it - reporting a page-count
- * mismatch that is really an embedded image.
+ * FlateDecode, and only JPEG is DCTDecode.
+ *
+ * `findingsWithPhotos` below embeds a JPEG, which survives an "inflate
+ * everything" version by accident: DCTDecode fails inflateSync and lands in the
+ * catch. The `/Subtype /Image` skip is what a PNG fixture would need, and the
+ * font-subset skip is load-bearing for every fixture in the file. This comment
+ * used to say no fixture here had a screenshot at all, and predicted that
+ * adding one would turn the helper red. The fixture arrived on 2026-08-06 and
+ * the prediction was wrong, because it assumed PNG.
  */
 function pageStreams(pdf: Buffer): string[] {
   const raw = pdf.toString("latin1");
@@ -211,8 +215,37 @@ function pageContentTexts(pdf: Buffer): string[] {
   );
 }
 
+/**
+ * Every page carries drawing commands, so none of them is blank.
+ *
+ * Shared by the footer regression and the finding-block regression because both
+ * assert the same floor, and a floor that lives in two places drifts.
+ */
+function expectEveryPageHasContent(pdf: Buffer): void {
+  const sizes = pageStreams(pdf).map((stream) => stream.length);
+
+  expect(sizes.length).toBeGreaterThan(1);
+  expect(sizes.length).toBe(pageCount(pdf));
+  for (const size of sizes) {
+    expect(size).toBeGreaterThan(MIN_CONTENT_STREAM_BYTES);
+  }
+}
+
 let tmpDir: string | undefined;
 let photoPath: string;
+/** The photo-bearing render, built once: every finding-block test reads it. */
+let photoPdf: Buffer;
+/**
+ * A second shape, and it is not redundant.
+ *
+ * `photoPdf` catches FINDING_PHOTO_HEIGHT and FINDING_DETAIL_MIN_HEIGHT going
+ * to zero, but NOT the `maxY()` to `page.height` swap, which is the exact 60
+ * point mistake that caused this bug in the first place. That swap was swept
+ * across 192 shapes and breaks only at 7 to 9 findings with SHORT descriptions,
+ * 1 to 8 words. 5 findings never catches it and neither does 12 words, so this
+ * fixture sits at 7 findings and 4 words, mid-band on both axes.
+ */
+let photoPdfSeven: Buffer;
 
 beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-pagination-"));
@@ -231,6 +264,12 @@ beforeAll(async () => {
   })
     .jpeg()
     .toFile(photoPath);
+
+  photoPdf = await render(findingsWithPhotos(5, 12, photoPath), "photos.pdf");
+  photoPdfSeven = await render(
+    findingsWithPhotos(7, 4, photoPath),
+    "photos-7.pdf",
+  );
 });
 
 afterAll(() => {
@@ -260,14 +299,7 @@ describe("generatePdf pagination", () => {
   // layout change would legitimately move. Every page must carry drawing
   // commands; a footer-only page does not.
   it("leaves no page holding nothing but a footer", async () => {
-    const pdf = await render(manyFindings(9), "many.pdf");
-    const sizes = pageStreams(pdf).map((stream) => stream.length);
-
-    expect(sizes.length).toBeGreaterThan(1);
-    expect(sizes.length).toBe(pageCount(pdf));
-    for (const size of sizes) {
-      expect(size).toBeGreaterThan(MIN_CONTENT_STREAM_BYTES);
-    }
+    expectEveryPageHasContent(await render(manyFindings(9), "many.pdf"));
   });
 
   // The guarantee the other two only reach through a side effect. Both of them
@@ -304,14 +336,9 @@ describe("generatePdf pagination", () => {
 // pointed past the bottom of the previous page, so it broke a second time and
 // left the label stranded.
 describe("generatePdf finding blocks", () => {
-  it("never leaves a section label alone on a page", async () => {
-    const pdf = await render(
-      findingsWithPhotos(5, 12, photoPath),
-      "orphan.pdf",
-    );
-
-    const contents = pageContentTexts(pdf);
-    expect(contents.length).toBe(pageCount(pdf));
+  it("never leaves a section label alone on a page", () => {
+    const contents = pageContentTexts(photoPdf);
+    expect(contents.length).toBe(pageCount(photoPdf));
     contents.forEach((content, index) => {
       expect(
         SECTION_LABELS,
@@ -320,23 +347,73 @@ describe("generatePdf finding blocks", () => {
     });
   });
 
-  // The byte-level form of the same guarantee, and the one that fails loudest.
+  // The positive control for the assertion above, which is negative space: it
+  // reads pages back and asserts none of them says only a label. A
+  // pageContentTexts that returned "" for every page would satisfy that
+  // vacuously, and the page-count self-check would still hold, so the
+  // guarantee would pass with the instrument dead. This is the companion that
+  // proves the recorder is alive. Breaking the footer filter to strip every
+  // line turns this red and leaves the rest of the file green.
+  it("can read back a page that carries a label AND its section", () => {
+    const contents = pageContentTexts(photoPdf);
+    expect(
+      contents.some(
+        (content) =>
+          content.includes("LOCATION") && content.includes("DEFICIENCY"),
+      ),
+    ).toBe(true);
+  });
+
+  // The byte-level form of the label guarantee, and the one that fails loudest.
   // The stranded page inflates to 661 bytes against a floor of 1000, so this
   // catches a label-only page even if someone renames the labels out from under
   // SECTION_LABELS above.
-  it("gives every page of a report with photos real content", async () => {
-    const pdf = await render(
-      findingsWithPhotos(5, 12, photoPath),
-      "orphan-bytes.pdf",
-    );
-    const sizes = pageStreams(pdf).map((stream) => stream.length);
-
-    expect(sizes.length).toBeGreaterThan(1);
-    expect(sizes.length).toBe(pageCount(pdf));
-    for (const size of sizes) {
-      expect(size).toBeGreaterThan(MIN_CONTENT_STREAM_BYTES);
-    }
+  it("gives every page of a report with photos real content", () => {
+    expectEveryPageHasContent(photoPdf);
   });
+
+  // What actually protects the reserve constants, and the reason this test
+  // exists at all: WITHOUT it, every one of them can be set to zero and the
+  // whole file stays green. drawnLabelY is why. Once a stranded label is
+  // impossible, a wrong reserve stops producing a one word page and starts
+  // producing a card split silently across two sheets, which no other
+  // assertion here can see. The two halves of the fix mask each other, and
+  // only this distinguishes them.
+  //
+  // Stated as a relationship rather than a page count so a legitimate layout
+  // change does not have to edit a magic number: every page carrying a card
+  // heading must carry exactly as many LOCATION labels as it has headings.
+  //
+  // Measured coverage, so the next reader knows what this does and does not
+  // buy. Mutating each reserve term to zero: FINDING_PHOTO_HEIGHT and
+  // FINDING_DETAIL_MIN_HEIGHT go red on the 5 finding shape, the `maxY()` to
+  // `page.height` swap goes red on the 7 finding shape, and
+  // FINDING_HEADER_HEIGHT and FINDING_BADGE_HEIGHT survive BOTH. That last
+  // pair is not a hole in this test: zeroing either produces no observable
+  // violation across 192 rendered shapes (2 to 9 findings, 1 to 24 words),
+  // because the reserve carries more slack than 18 or 28 points. Asserting
+  // them would mean asserting a constant against itself.
+  it.each([
+    ["5 findings", () => photoPdf, 5],
+    ["7 findings", () => photoPdfSeven, 7],
+  ])(
+    "keeps each finding's card on the page its heading is on (%s)",
+    (_label, getPdf, expected) => {
+      const texts = pageTexts(getPdf());
+      let headings = 0;
+
+      texts.forEach((text, index) => {
+        const onPage = (text.match(/#\d+\s+00:01:12/g) ?? []).length;
+        headings += onPage;
+        expect(
+          (text.match(/LOCATION/g) ?? []).length,
+          `page ${index + 1} carries ${onPage} finding headings`,
+        ).toBe(onPage);
+      });
+
+      expect(headings).toBe(expected);
+    },
+  );
 });
 
 // The second half of the fix, tested directly because the block reserve should
@@ -354,8 +431,29 @@ describe("drawnLabelY", () => {
   // The requested y here is 736.3, the real value traced out of production
   // report 2. Returning it would put the value past the bottom of a page it is
   // no longer on, which is the second break that strands the label.
-  it("uses the new page's top margin when the label broke to a new page", () => {
-    const nextPage = { margins: { top: 60 } };
-    expect(drawnLabelY(736.3, page, nextPage)).toBe(60);
+  //
+  // The new page's top margin is deliberately NOT 60. With both stand-ins on
+  // the same margin this assertion passed just as happily against an
+  // implementation that read the OLD page's margin, so it proved nothing about
+  // which page is consulted, which is the entire content of the function.
+  it("uses the NEW page's top margin when the label broke to a new page", () => {
+    const nextPage = { margins: { top: 96 } };
+    expect(drawnLabelY(736.3, page, nextPage)).toBe(96);
+  });
+
+  // drawnLabelY can be correct and simply not wired in: reverting the call site
+  // to pass the captured detailStartY again leaves every other test in this
+  // file green, because the reserve keeps the stranding unreachable. Nothing
+  // observable in a rendered PDF distinguishes the two, so the call site is
+  // asserted from source text instead. Same technique, and the same reason, as
+  // the fragment greps in scripts/dropbox-sync-sql-gate.mjs.
+  it("is what the location value is actually positioned with", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "pdf-generator.ts"),
+      "utf8",
+    );
+    expect(source).toMatch(
+      /\.text\(\s*finding\.location,\s*110,\s*drawnLabelY\(/,
+    );
   });
 });
