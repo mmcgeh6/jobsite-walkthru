@@ -214,23 +214,39 @@ const UNACTIONABLE_REJECTION = "Invalid request body";
  * The server's own wording for a rejection the PM can do something about, or
  * null when there is none.
  *
- * Only 400. A 409 has its own words already, and a 500 is deliberately opaque
- * on this API (the error-contract middleware exists so `err.message` never
- * crosses the wire), so there is nothing behind it worth showing.
+ * CLOSED BY DEFAULT, and that is the whole shape of this function. The first
+ * version gated only on "status is 400 and the text is not
+ * `UNACTIONABLE_REJECTION`", which is a denylist of one: every other 400 this
+ * route can answer would have rendered verbatim in the PM's alert. There are
+ * several, and none of them is for a PM to read - `Invalid report ID` is a bug
+ * in this client, `Malformed request body` is the same, and multer failures
+ * fall through to `res.status(400).json({ error: err.message })` in
+ * error-handler.ts, which is raw library prose like "Unexpected field". Every
+ * message anyone adds server-side would have leaked by default.
  *
- * The case this exists for is the photo. It is the one thing a PM attaches that
- * this client cannot check itself: no browser decodes HEIC, so the only place
- * that knows whether a file is really a readable image is photo-normalizer.ts
- * on the server, and it already answers with a sentence written for a PM -
- * which format it got and which three it accepts. That sentence was being
- * thrown away and replaced with "you can try again", advice that cannot work,
- * since retrying sends the same unreadable bytes. Someone standing in a
- * half-built warehouse would loop on it until they gave up.
+ * So the gate is the PHOTO, structurally, rather than the wording. `hadPhoto`
+ * is what this form knows and the server does not have to agree with: if the
+ * request carried no file, nothing the server says about it can be actionable,
+ * and the plain fallback is right. That is an allowlist of one case, which is
+ * exactly how many cases there are.
+ *
+ * Only 400 either way. A 409 has its own words, and a 500 on this API is
+ * deliberately opaque - the error-contract middleware exists so `err.message`
+ * never crosses the wire - so there is nothing behind it worth showing.
+ *
+ * The photo is the one thing a PM attaches that this client cannot check
+ * itself: no browser decodes HEIC, and an iPhone shoots HEIC by default, so the
+ * only place that knows whether a file is really a readable image is
+ * photo-normalizer.ts on the server. It already answers with a sentence written
+ * for a PM. That sentence was being thrown away and replaced with "you can try
+ * again", advice that cannot work, since retrying sends the same unreadable
+ * bytes.
  *
  * Truncated because part of the photo message is the client-supplied MIME type.
  * React escapes it, so this is a length guard and not an injection one.
  */
-function actionableRejection(error: unknown): string | null {
+function actionableRejection(error: unknown, hadPhoto: boolean): string | null {
+  if (!hadPhoto) return null;
   if (typeof error !== "object" || error === null) return null;
   const { status, data } = error as { status?: unknown; data?: unknown };
   if (status !== 400) return null;
@@ -1402,19 +1418,54 @@ export function AddFindingSection({ report }: { report: Report }) {
         {isError && (
           <div
             role="alert"
-            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3"
+            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 break-words"
           >
-            {isConflict(error)
-              ? // No "load their version" here, unlike the edit path: this
-                // finding does not exist yet, so there is nothing of theirs to
-                // compare it against. Reloading the page is the whole remedy.
-                "Somebody else edited this report while you were writing, so nothing was saved. Your finding is still here. Reload the page and add it again."
-              : // The server's wording first, when it has one. This is the only
+            {isConflict(error) ? (
+              // No "load their version" here, unlike the edit path: this
+              // finding does not exist yet, so there is nothing of theirs to
+              // compare it against. Reloading the page is the whole remedy.
+              <p>
+                Somebody else edited this report while you were writing, so
+                nothing was saved. Your finding is still here. Reload the page
+                and add it again.
+              </p>
+            ) : (
+              (() => {
+                // The server's wording first, when it has one. This is the only
                 // editor on the page that takes a file, so it is the only one
                 // that can fail for a reason the PM can fix but this client
                 // cannot name.
-                (actionableRejection(error) ??
-                "That did not save. Your finding is still here, so you can try again.")}
+                const rejected = actionableRejection(
+                  error,
+                  Boolean(draft.photo),
+                );
+                if (!rejected) {
+                  return (
+                    <p>
+                      That did not save. Your finding is still here, so you can
+                      try again.
+                    </p>
+                  );
+                }
+                return (
+                  <>
+                    <p>{rejected}</p>
+                    {/*
+                      The server says what is wrong; only this component knows
+                      what to DO about it, because once a photo is attached the
+                      file input is unmounted and replaced by a preview with a
+                      remove button. "Try again" was called out as advice that
+                      cannot work, and a diagnosis with no next step is the
+                      milder version of the same thing.
+                    */}
+                    <p className="mt-2">
+                      Remove the photo below and attach a different one, or add
+                      the finding without a photo.
+                    </p>
+                  </>
+                );
+              })()
+            )}
           </div>
         )}
         <div className="flex flex-col sm:flex-row gap-2">

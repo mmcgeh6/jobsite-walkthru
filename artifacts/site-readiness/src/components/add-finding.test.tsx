@@ -253,18 +253,15 @@ describe("AddFindingSection", () => {
   // shoots HEIC by default, so whether a file is a readable image is a fact only
   // the server has. It answers with a sentence written for a PM, and that
   // sentence used to be discarded.
+  const rejectPhoto = (
+    message = 'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
+  ) => arrange(() => jsonResponse({ error: message }, { status: 400 }));
+
   it("shows the server's own wording when it is the photo that was rejected", async () => {
-    arrange(() =>
-      jsonResponse(
-        {
-          error:
-            'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
-        },
-        { status: 400 },
-      ),
-    );
+    rejectPhoto();
     const user = await openForm();
     await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
     await user.click(
       screen.getAllByRole("button", { name: /add finding/i })[0],
     );
@@ -275,6 +272,64 @@ describe("AddFindingSection", () => {
     // The generic line must be gone, not merely joined. "Try again" alongside
     // "this format is not accepted" still sends the PM back round the loop.
     expect(alert).not.toHaveTextContent(/you can try again/i);
+    // And the diagnosis has to come with the remedy. Once a photo is attached
+    // the file input is unmounted, so "attach a different one" is not something
+    // the PM can work out from the screen.
+    expect(alert).toHaveTextContent(/remove the photo below/i);
+  });
+
+  // The gate is the photo, not the wording, and this is what proves it. Every
+  // other 400 this route answers is a bug in this client rather than something
+  // a PM can fix: "Invalid report ID", "Malformed request body", and multer
+  // failures that fall through to res.json({ error: err.message }) as raw
+  // library prose. With no file attached, none of them can be about a file.
+  it("keeps plain English for a 400 when no photo was attached", async () => {
+    rejectPhoto("Unexpected field");
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/unexpected field/i);
+  });
+
+  // `??` only catches null and undefined, so without the empty check a 400
+  // carrying a blank message renders an empty amber box and suppresses the
+  // fallback: strictly worse than the sentence it replaced.
+  it("falls back to plain English when the 400 message is blank", async () => {
+    rejectPhoto("   ");
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert.textContent?.trim()).not.toBe("");
+  });
+
+  // The MIME type inside that message is client-supplied, so its length is not
+  // something the server bounds. Nothing else pins the cap or the ellipsis.
+  it("truncates a 400 message that runs long, and marks it", async () => {
+    rejectPhoto(
+      `That file is not a photo this server can read (received "${"x".repeat(500)}").`,
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    const rejection = alert.querySelector("p")!.textContent!;
+    expect(rejection).toHaveLength(300);
+    expect(rejection.endsWith("…")).toBe(true);
   });
 
   // The other half of the same decision, and the reason this is a filter rather
