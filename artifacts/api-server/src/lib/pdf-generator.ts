@@ -392,22 +392,48 @@ export async function generatePdf(
       });
 
       // ─── Footer on every page ─────────────────────────────────────────
+      //
+      // THE BOTTOM MARGIN HAS TO BE LIFTED WHILE THE FOOTER IS DRAWN, and
+      // dropping that is not cosmetic: it doubles the length of the client's
+      // deliverable and moves the footer off the pages it belongs to.
+      //
+      // pdfkit's `text()` starts a NEW PAGE whenever the line it is about to
+      // draw would cross `page.maxY()`, which is `height - margins.bottom`.
+      // The footer is deliberately drawn at `height - 18`, inside the 60pt
+      // bottom margin, so every single footer write triggered that auto-break.
+      // The write then landed on the freshly created page instead of the one
+      // `switchToPage` had selected. A 3-page report came out as 6 pages: three
+      // with the content and no footer at all, then three blank ones carrying
+      // the footers, each numbered "Page N of 3" while sitting fourth, fifth
+      // and sixth in a six-page document. A one-finding report came out as two
+      // pages, the second blank. Every report the tool has ever produced.
+      //
+      // `pageCount` is read once, before the loop, which is what kept the
+      // numbering internally consistent and the symptom looking like a
+      // formatting quirk rather than a break. Restore the margin after each
+      // page so nothing later in the document inherits a zero bottom margin.
       const pageCount = doc.bufferedPageRange().count;
       for (let i = 0; i < pageCount; i++) {
         doc.switchToPage(i);
-        doc
-          .rect(0, doc.page.height - 28, doc.page.width, 28)
-          .fill(primaryColor);
-        doc
-          .fontSize(8)
-          .fillColor(silverColor)
-          .font("Helvetica")
-          .text(
-            `Texas Metal Equipment  |  Site Readiness Report  |  Page ${i + 1} of ${pageCount}`,
-            60,
-            doc.page.height - 18,
-            { align: "center", width: pageWidth },
-          );
+        const bottomMargin = doc.page.margins.bottom;
+        doc.page.margins.bottom = 0;
+        try {
+          doc
+            .rect(0, doc.page.height - 28, doc.page.width, 28)
+            .fill(primaryColor);
+          doc
+            .fontSize(8)
+            .fillColor(silverColor)
+            .font("Helvetica")
+            .text(
+              `Texas Metal Equipment  |  Site Readiness Report  |  Page ${i + 1} of ${pageCount}`,
+              60,
+              doc.page.height - 18,
+              { align: "center", width: pageWidth, lineBreak: false },
+            );
+        } finally {
+          doc.page.margins.bottom = bottomMargin;
+        }
       }
 
       doc.flushPages();
