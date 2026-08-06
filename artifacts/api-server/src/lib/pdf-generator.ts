@@ -75,6 +75,97 @@ export const STATUS_COLORS: Record<SiteStatus, [number, number, number]> = {
 };
 
 /**
+ * The gap between the previous finding and the top of this one's card.
+ *
+ * Named because it is the one term that appears TWICE, in the reserve and in
+ * the draw, and the whole point of the constants below is that those two can
+ * never disagree.
+ */
+const FINDING_CARD_GAP = 8;
+
+/**
+ * What one finding costs vertically, in points, taken from the draws in the
+ * findings loop rather than estimated.
+ *
+ * These exist because the guard that decides "does this finding fit on what is
+ * left of the page" used to reserve a flat 200, while the block spends
+ * 18 + 188 + 28 = 234 between the top of the card and the first line of the
+ * DETAIL block. (Text is drawn inside that span: the card heading, and the
+ * status word inside drawStatusBadge. What has nowhere to go is the
+ * LOCATION/TRADE/DEFICIENCY block that follows it.) A finding starting in that
+ * gap left the detail block past the bottom of the page, and pdfkit answers
+ * that by breaking the page underneath the label. 8 of the 11 reports in
+ * production on 2026-08-06 carried at least one page whose whole content was
+ * the word LOCATION.
+ *
+ * Keep each of these equal to the advance it names. They are a description of
+ * the code below, not a tuning knob: raising the total until a symptom
+ * disappears is what produces the next version of this bug.
+ */
+const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18
+const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
+const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
+/**
+ * LOCATION and its value through the first line of the deficiency text.
+ *
+ * Measured at 69 points on a real report by instrumenting pdfkit and reading
+ * the y advances (321.7 at the LOCATION line, 390.7 after the first line of the
+ * description). Carried at 72, so a font metric drift of up to 3 points cannot
+ * reopen the orphan; that is slack, not rounding.
+ *
+ * THIS IS THE ONE CONSTANT HERE THAT BUYS SOMETHING RATHER THAN DESCRIBING
+ * SOMETHING, and it is not free. Only the LOCATION line has to fit for the
+ * orphan to be impossible, because it is the one label/value pair that shares a
+ * captured coordinate, and that needs roughly 24. Reserving the detail block's
+ * opening lines instead keeps a finding's heading, photo, status and location
+ * together, so a general contractor is not handed a photo whose location is on
+ * the next sheet.
+ *
+ * It does NOT guarantee a whole card on one page, and cannot: this is a fixed
+ * reserve, while a deficiency paragraph is any length, so a long enough one
+ * still wraps. That wrapping is ordinary typographic flow rather than the
+ * defect this fixes. Making the guarantee total would mean measuring the real
+ * detail height with heightOfString and adding a continuation layout for a
+ * finding taller than a page, which is a pagination redesign and a different
+ * card. Raised by CodeRabbit against an earlier version of this comment that
+ * claimed the stronger property.
+ *
+ * The price, measured over 476 generated report shapes rather than argued:
+ * about 5% more pages on average against the old renderer, and up to a third
+ * more on some shapes. Dropping to 24 produces zero stranded labels too and
+ * about 14% fewer pages than this. None of the 11 real production reports grew
+ * a page either way, which is why this was affordable; a client who starts
+ * complaining about page counts should have this number lowered, not the
+ * orphan fix reverted.
+ */
+const FINDING_DETAIL_MIN_HEIGHT = 72;
+
+/**
+ * The y a label was actually drawn at, which is not always the y it was asked
+ * for.
+ *
+ * `text()` breaks the page by itself when the y it is given is past the bottom
+ * of the current one, and it then draws at the top of the next page. Anything
+ * that wants to put a value BESIDE that label has to use where the label
+ * landed. Reusing the requested y positions the value with a coordinate that
+ * belongs to the previous page, which is still past the bottom, so `text()`
+ * breaks a SECOND time and the label is left alone on a page of its own. That
+ * is precisely how the one word pages were produced.
+ *
+ * Exported for the same reason revisionLine and findingHeading are: it makes
+ * the invariant testable without a rendering harness. The reserve above should
+ * keep the page-changed branch unreachable through generatePdf, which is why it
+ * is tested directly instead.
+ */
+export function drawnLabelY<TPage extends { margins: { top: number } }>(
+  requestedY: number,
+  pageBefore: TPage,
+  pageAfter: TPage,
+): number {
+  return pageAfter === pageBefore ? requestedY : pageAfter.margins.top;
+}
+
+/**
  * Render a report to a PDF at `outputPath`.
  *
  * Takes a ReportDocument, which is always loaded from the database, so this is
@@ -259,13 +350,36 @@ export async function generatePdf(
       doc.moveDown(0.5);
 
       for (const finding of document.findings) {
-        const blockTopY = doc.y + 8;
+        // Resolved once, and used for BOTH the reserve below and the draw
+        // further down. Deciding twice with two existsSync calls lets the
+        // reserve and the draw disagree about whether there is a photo, and the
+        // disagreement that matters is reserving nothing for an image that then
+        // renders.
+        const photoPath =
+          finding.screenshotPath !== null &&
+          fs.existsSync(finding.screenshotPath)
+            ? finding.screenshotPath
+            : null;
 
-        if (blockTopY > doc.page.height - 200) {
+        // What this finding needs before its detail block has somewhere to go.
+        // Compare against maxY, which is where pdfkit itself breaks, rather
+        // than page.height. With these margins they are 732 and 792, so the old
+        // comparison granted itself 60 points that do not exist, which was half
+        // of why the flat 200 was not enough. (The action items section below still
+        // compares against page.height. It is not a live overflow there, since
+        // its guards fire at 632 and 712 against a maxY of 732, but it is the
+        // discredited convention and should not be copied from.)
+        const blockReserve =
+          FINDING_HEADER_HEIGHT +
+          (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
+          FINDING_BADGE_HEIGHT +
+          FINDING_DETAIL_MIN_HEIGHT;
+
+        if (doc.y + FINDING_CARD_GAP + blockReserve > doc.page.maxY()) {
           doc.addPage();
         }
 
-        const cardY = doc.y + 8;
+        const cardY = doc.y + FINDING_CARD_GAP;
 
         // Card background
         doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);
@@ -282,17 +396,19 @@ export async function generatePdf(
         doc.y = cardY + 18;
 
         // Screenshot
-        if (finding.screenshotPath && fs.existsSync(finding.screenshotPath)) {
+        if (photoPath) {
           try {
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
-            const imgY = doc.y + 4;
 
-            if (imgY + 180 > doc.page.height - 80) {
-              doc.addPage();
-            }
-
-            doc.image(finding.screenshotPath, imgX, doc.y + 4, {
+            // The guard that used to sit here is gone on purpose. The block
+            // reserve above already includes FINDING_PHOTO_HEIGHT, so this one
+            // could only fire when that reserve is wrong, and what it did about
+            // it was add a page mid-block, leaving the header on one page and
+            // the photo on the next. A backstop that splits the card is a worse
+            // outcome than the miscalculation it is covering for, and it hid
+            // the wrong reserve instead of surfacing it.
+            doc.image(photoPath, imgX, doc.y + 4, {
               fit: [imgWidth, 180],
             });
             doc.y = doc.y + 188;
@@ -318,7 +434,13 @@ export async function generatePdf(
         doc.y = doc.y + 28;
 
         // Finding details
+        //
+        // LOCATION is the one label here that shares a line with its value, so
+        // it is the one that has to be told where the label actually landed.
+        // TRADE and DEFICIENCY below read the live doc.y, which is already
+        // correct after a break.
         const detailStartY = doc.y;
+        const pageBeforeLabel = doc.page;
 
         doc
           .fontSize(9)
@@ -329,7 +451,11 @@ export async function generatePdf(
           .fontSize(9)
           .fillColor([50, 50, 50])
           .font("Helvetica")
-          .text(finding.location, 110, detailStartY);
+          .text(
+            finding.location,
+            110,
+            drawnLabelY(detailStartY, pageBeforeLabel, doc.page),
+          );
 
         if (finding.trade) {
           doc
