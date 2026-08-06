@@ -11,7 +11,8 @@ import type { ReportDocument } from "./report-document";
 // Report: .gstack/qa-reports/qa-report-127-0-0-1-2026-08-05.md
 //
 // What this file protects: how many pages the general contractor's deliverable
-// actually has, and that none of them is blank.
+// has, that none of them is blank, and that the footer is on the page whose
+// number it prints.
 //
 // Its two siblings both open by saying that asserting on rendered PDF bytes
 // needs a harness nobody wanted to build, and then test pure functions instead.
@@ -32,7 +33,19 @@ import type { ReportDocument } from "./report-document";
 // tree carries `/Type /Pages ... /Count N` uncompressed, and each page's drawing
 // commands are a FlateDecode stream that node's own zlib inflates. Adding a PDF
 // parsing dependency for this would sit under the 24h `minimumReleaseAge` and
-// rewrite `pnpm-workspace.yaml` (see CLAUDE.md), for two numbers.
+// rewrite `pnpm-workspace.yaml` (see CLAUDE.md), for three assertions.
+
+/**
+ * The floor that separates a page with real content from a footer-only page.
+ *
+ * Measured against the fixtures in this file, in inflated bytes of drawing
+ * commands: `manyFindings(9)` renders as 7409, 7387, 7387 and 3164. The 3164 is
+ * the sparsest page a real report can produce, the one carrying only the action
+ * items. A page holding nothing but the footer bar and one line of 8pt text
+ * inflates to 322. Any floor between those two clusters separates them; 1000
+ * leaves roughly 3x headroom on each side.
+ */
+const MIN_CONTENT_STREAM_BYTES = 1000;
 
 function pageCount(pdf: Buffer): number {
   const raw = pdf.toString("latin1");
@@ -42,34 +55,68 @@ function pageCount(pdf: Buffer): number {
 }
 
 /**
- * Inflated byte length of every page's drawing commands, in file order.
+ * Every page's inflated drawing commands, in file order.
  *
- * The gap this measures is not subtle. Rendering the four-finding report used
- * by local QA, the three real pages inflate to 5416, 4109 and 3889 bytes while
- * a page carrying nothing but the footer bar and one line of 8pt text inflates
- * to 322. Any floor between those two clusters separates them; 1000 is used
- * below because it is an order of magnitude clear of the blank page and still
- * far under the smallest page that has a finding on it.
+ * Selected structurally, by SKIPPING any stream whose own dictionary marks it as
+ * an image or a font, rather than by assuming page content is the only thing
+ * pdfkit deflates. It is not: PNG image data and embedded font subsets are both
+ * FlateDecode, and only JPEG is DCTDecode. Every fixture here sets
+ * `screenshotPath: null`, which is the one shape a real report never has, so an
+ * "inflate everything" version passes today and turns red the moment somebody
+ * writes a fixture with a PNG screenshot in it - reporting a page-count
+ * mismatch that is really an embedded image.
  */
-function pageStreamSizes(pdf: Buffer): number[] {
+function pageStreams(pdf: Buffer): string[] {
   const raw = pdf.toString("latin1");
-  const sizes: number[] = [];
+  const out: string[] = [];
   const opener = /stream\r?\n/g;
   let match: RegExpExecArray | null;
   while ((match = opener.exec(raw)) !== null) {
+    // The object dictionary sits immediately before the `stream` keyword.
+    const dictStart = raw.lastIndexOf("<<", match.index);
+    const dict = dictStart < 0 ? "" : raw.slice(dictStart, match.index);
+    if (
+      /\/Subtype\s*\/Image|\/Type\s*\/Font|\/Subtype\s*\/\w*Type\w*/.test(dict)
+    )
+      continue;
+
     const start = match.index + match[0].length;
     const end = raw.indexOf("endstream", start);
     if (end < 0) continue;
     try {
-      sizes.push(
-        zlib.inflateSync(Buffer.from(raw.slice(start, end), "latin1")).length,
+      out.push(
+        zlib
+          .inflateSync(Buffer.from(raw.slice(start, end), "latin1"))
+          .toString("latin1"),
       );
     } catch {
-      // Not a deflate stream (an embedded image, a font). Only the page
-      // content streams matter here and pdfkit always deflates those.
+      // Not a deflate stream. A JPEG screenshot is DCTDecode and lands here.
     }
   }
-  return sizes;
+  return out;
+}
+
+/**
+ * The visible text of each page, recovered from its drawing commands.
+ *
+ * pdfkit writes text as `[ <hex> num <hex> ... ] TJ`, where the hex runs are
+ * glyph ids from a subset font and the numbers are kerning. Concatenating the
+ * hex and dropping the numbers is enough to read back an ASCII footer, which is
+ * all this needs: without it, deleting the footer loop outright passes every
+ * other assertion in this file, since a page with no footer is neither an extra
+ * page nor a blank one.
+ */
+function pageTexts(pdf: Buffer): string[] {
+  return pageStreams(pdf).map((stream) => {
+    let text = "";
+    for (const tj of stream.matchAll(/\[([^\]]*)\]\s*TJ/g)) {
+      for (const hex of tj[1].matchAll(/<([0-9a-fA-F]*)>/g)) {
+        text += Buffer.from(hex[1], "hex").toString("latin1");
+      }
+      text += "\n";
+    }
+    return text;
+  });
 }
 
 const baseDocument: ReportDocument = {
@@ -111,18 +158,21 @@ function manyFindings(count: number): ReportDocument {
   };
 }
 
-let tmpDir: string;
+let tmpDir: string | undefined;
 
 beforeAll(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-pagination-"));
 });
 
 afterAll(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  // Guarded: if mkdtempSync above threw, tmpDir is undefined and an unguarded
+  // rmSync throws ERR_INVALID_ARG_TYPE on top of the real failure. `force`
+  // suppresses ENOENT, not argument validation.
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 async function render(document: ReportDocument, name: string): Promise<Buffer> {
-  const out = path.join(tmpDir, name);
+  const out = path.join(tmpDir!, name);
   await generatePdf(document, out);
   return fs.readFileSync(out);
 }
@@ -142,20 +192,32 @@ describe("generatePdf pagination", () => {
   // commands; a footer-only page does not.
   it("leaves no page holding nothing but a footer", async () => {
     const pdf = await render(manyFindings(9), "many.pdf");
-    const sizes = pageStreamSizes(pdf);
+    const sizes = pageStreams(pdf).map((stream) => stream.length);
 
     expect(sizes.length).toBeGreaterThan(1);
     expect(sizes.length).toBe(pageCount(pdf));
     for (const size of sizes) {
-      expect(size).toBeGreaterThan(1000);
+      expect(size).toBeGreaterThan(MIN_CONTENT_STREAM_BYTES);
     }
   });
 
-  // The two above are the whole set on purpose. A third case asserting that
-  // page counts "do not double" reads well and proves nothing: the broken
-  // renderer had a content-stream per page and a self-consistent page tree, so
-  // every shape-of-the-document assertion passes on it too. What separates the
-  // two renderers is a page total that cannot drift (one short finding is one
-  // page) and a page with nothing drawn on it. Padding this file with a third
-  // test would only make the suite look more thorough than it is.
+  // The guarantee the other two only reach through a side effect. Both of them
+  // pass with the footer loop deleted entirely, which was found by mutating it
+  // out: a page with no footer at all is neither an extra page nor a blank one.
+  // This is the one that fails when a footer goes missing or lands on the wrong
+  // sheet, which is exactly what the bug did.
+  it("puts a correctly numbered footer on every page", async () => {
+    const pdf = await render(manyFindings(9), "footers.pdf");
+    const texts = pageTexts(pdf);
+
+    expect(texts.length).toBe(pageCount(pdf));
+    texts.forEach((text, index) => {
+      const stamp = text.match(/Page (\d+) of (\d+)/);
+      expect(stamp, `page ${index + 1} carries no footer`).not.toBeNull();
+      // The number printed has to be the page it is printed on. The broken
+      // renderer numbered them 1..3 while they sat fourth, fifth and sixth.
+      expect(Number(stamp![1])).toBe(index + 1);
+      expect(Number(stamp![2])).toBe(texts.length);
+    });
+  });
 });

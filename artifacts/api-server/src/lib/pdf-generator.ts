@@ -410,8 +410,21 @@ export async function generatePdf(
       //
       // `pageCount` is read once, before the loop, which is what kept the
       // numbering internally consistent and the symptom looking like a
-      // formatting quirk rather than a break. Restore the margin after each
-      // page so nothing later in the document inherits a zero bottom margin.
+      // formatting quirk rather than a break.
+      //
+      // THE MARGIN LIFT IS THE WHOLE FIX. `lineBreak: false` was in this call
+      // for one commit and was removed: pdfkit 0.18.0 reads that flag in
+      // exactly one place, where it only decides whether to default `width`,
+      // and `width` is passed explicitly here. Measured against 0.18.0 on this
+      // loop: margin lift alone gives 2 pages for a one-finding report, the
+      // flag alone gives 4. It did nothing and read as if it were the
+      // containment, which is worse than absent.
+      //
+      // Restoring the margin protects THIS page, not later ones. Each pdfkit
+      // page builds its own margins object (`normalizeSides` per page), so a
+      // page added afterwards is created at 60 regardless. The restore is in a
+      // `finally` so a throw mid-footer cannot leave the page it was drawing
+      // with `maxY` at the paper edge.
       const pageCount = doc.bufferedPageRange().count;
       for (let i = 0; i < pageCount; i++) {
         doc.switchToPage(i);
@@ -429,7 +442,7 @@ export async function generatePdf(
               `Texas Metal Equipment  |  Site Readiness Report  |  Page ${i + 1} of ${pageCount}`,
               60,
               doc.page.height - 18,
-              { align: "center", width: pageWidth, lineBreak: false },
+              { align: "center", width: pageWidth },
             );
         } finally {
           doc.page.margins.bottom = bottomMargin;
