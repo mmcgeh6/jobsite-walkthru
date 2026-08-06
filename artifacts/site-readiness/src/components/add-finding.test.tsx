@@ -255,7 +255,13 @@ describe("AddFindingSection", () => {
   // sentence used to be discarded.
   const rejectPhoto = (
     message = 'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
-  ) => arrange(() => jsonResponse({ error: message }, { status: 400 }));
+  ) =>
+    arrange(() =>
+      jsonResponse(
+        { error: message, code: "photo_not_readable" },
+        { status: 400 },
+      ),
+    );
 
   it("shows the server's own wording when it is the photo that was rejected", async () => {
     rejectPhoto();
@@ -278,15 +284,18 @@ describe("AddFindingSection", () => {
     expect(alert).toHaveTextContent(/remove the photo below/i);
   });
 
-  // The gate is the photo, not the wording, and this is what proves it. Every
-  // other 400 this route answers is a bug in this client rather than something
-  // a PM can fix: "Invalid report ID", "Malformed request body", and multer
-  // failures that fall through to res.json({ error: err.message }) as raw
-  // library prose. With no file attached, none of them can be about a file.
-  it("keeps plain English for a 400 when no photo was attached", async () => {
-    rejectPhoto("Unexpected field");
+  // The gate is the server's `code`, and this is what proves it, because it is
+  // the case every weaker version of the gate got wrong. A photo IS attached
+  // and the request still failed for a reason that has nothing to do with it:
+  // `Invalid report ID` on this route, or a multer failure surfacing
+  // `err.message` as raw library prose. Gating on "the request had a photo"
+  // would render that message and send the PM off to replace a photo that was
+  // never the problem. Raised by CodeRabbit on PR #45.
+  it("keeps plain English for a 400 that is not flagged as a photo rejection", async () => {
+    arrange(() => jsonResponse({ error: "Unexpected field" }, { status: 400 }));
     const user = await openForm();
     await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
     await user.click(
       screen.getAllByRole("button", { name: /add finding/i })[0],
     );
@@ -294,6 +303,8 @@ describe("AddFindingSection", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/your finding is still here/i);
     expect(alert).not.toHaveTextContent(/unexpected field/i);
+    // And no instruction to go and change a photo that was never at fault.
+    expect(alert).not.toHaveTextContent(/remove the photo below/i);
   });
 
   // `??` only catches null and undefined, so without the empty check a 400
@@ -332,10 +343,10 @@ describe("AddFindingSection", () => {
     expect(rejection.endsWith("…")).toBe(true);
   });
 
-  // The other half of the same decision, and the reason this is a filter rather
-  // than "print whatever the server said". `Invalid request body` is what every
-  // schema rejection on this API answers, and it describes a bug in this client,
-  // not anything a PM in a half-built warehouse can do something about.
+  // The most common 400 on this API, kept as its own case because it is the one
+  // a reader would expect to leak. It carries no code, so it falls back, and it
+  // should: it describes a bug in this client, not anything a PM in a half-built
+  // warehouse can do something about.
   it("falls back to plain English when the 400 only says the body was invalid", async () => {
     arrange(() =>
       jsonResponse({ error: "Invalid request body" }, { status: 400 }),

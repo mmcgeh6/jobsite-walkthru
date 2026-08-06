@@ -69,8 +69,16 @@ export interface ReportJob {
   updated_at: string;
 }
 
+export type ErrorResponseCode = typeof ErrorResponseCode[keyof typeof ErrorResponseCode];
+
+
+export const ErrorResponseCode = {
+  photo_not_readable: 'photo_not_readable',
+} as const;
+
 export interface ErrorResponse {
   error: string;
+  code?: ErrorResponseCode;
 }
 
 export interface LoginInput {

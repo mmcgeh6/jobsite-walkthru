@@ -202,37 +202,31 @@ function isConflict(error: unknown): boolean {
 }
 
 /**
- * The generic 400 this API answers whenever a body fails schema validation.
- *
- * Named so it can be filtered out below: it describes a bug in this client
- * rather than anything a PM standing on a jobsite can act on, and showing it to
- * them would be worse than the plain-English fallback.
+ * The one rejection this API gives a machine-readable name, because it is the
+ * one a client has to react to differently (`ErrorResponse.code` in
+ * openapi.yaml). Everything else answers with prose meant for a person.
  */
-const UNACTIONABLE_REJECTION = "Invalid request body";
+const PHOTO_NOT_READABLE = "photo_not_readable";
 
 /**
  * The server's own wording for a rejection the PM can do something about, or
  * null when there is none.
  *
- * CLOSED BY DEFAULT, and that is the whole shape of this function. The first
- * version gated only on "status is 400 and the text is not
- * `UNACTIONABLE_REJECTION`", which is a denylist of one: every other 400 this
- * route can answer would have rendered verbatim in the PM's alert. There are
- * several, and none of them is for a PM to read - `Invalid report ID` is a bug
- * in this client, `Malformed request body` is the same, and multer failures
- * fall through to `res.status(400).json({ error: err.message })` in
- * error-handler.ts, which is raw library prose like "Unexpected field". Every
- * message anyone adds server-side would have leaked by default.
+ * CLOSED BY DEFAULT, and the gate is the server's `code`, not the wording and
+ * not anything this form infers.
  *
- * So the gate is the PHOTO, structurally, rather than the wording. `hadPhoto`
- * is what this form knows and the server does not have to agree with: if the
- * request carried no file, nothing the server says about it can be actionable,
- * and the plain fallback is right. That is an allowlist of one case, which is
- * exactly how many cases there are.
+ * Two weaker versions were written first and both are worth naming, because
+ * each looks sufficient. Gating on "the text is not `Invalid request body`" is
+ * a denylist of one: every other 400 on this route would have rendered verbatim
+ * to the PM, and none of them is for a PM to read (`Invalid report ID` is a bug
+ * in this client, and multer failures reach `res.json({ error: err.message })`
+ * as raw library prose like "Unexpected field"). Gating on "the request carried
+ * a photo" is better but still wrong: it proves the request HAD a photo, not
+ * that the photo caused the rejection, so an `Invalid report ID` on a request
+ * with a photo attached would have told the PM to go and replace that photo.
  *
- * Only 400 either way. A 409 has its own words, and a 500 on this API is
- * deliberately opaque - the error-contract middleware exists so `err.message`
- * never crosses the wire - so there is nothing behind it worth showing.
+ * `code` settles it, and it is why the field exists. See ErrorResponse in
+ * openapi.yaml.
  *
  * The photo is the one thing a PM attaches that this client cannot check
  * itself: no browser decodes HEIC, and an iPhone shoots HEIC by default, so the
@@ -242,19 +236,23 @@ const UNACTIONABLE_REJECTION = "Invalid request body";
  * again", advice that cannot work, since retrying sends the same unreadable
  * bytes.
  *
+ * The status check stays even though only one rejection carries this code: a
+ * 500 on this API is deliberately opaque, and nothing should be one server-side
+ * mistake away from putting an exception in front of a PM.
+ *
  * Truncated because part of the photo message is the client-supplied MIME type.
  * React escapes it, so this is a length guard and not an injection one.
  */
-function actionableRejection(error: unknown, hadPhoto: boolean): string | null {
-  if (!hadPhoto) return null;
+function actionableRejection(error: unknown): string | null {
   if (typeof error !== "object" || error === null) return null;
   const { status, data } = error as { status?: unknown; data?: unknown };
   if (status !== 400) return null;
   if (typeof data !== "object" || data === null) return null;
+  if ((data as { code?: unknown }).code !== PHOTO_NOT_READABLE) return null;
   const message = (data as { error?: unknown }).error;
   if (typeof message !== "string") return null;
   const trimmed = message.trim();
-  if (trimmed === "" || trimmed === UNACTIONABLE_REJECTION) return null;
+  if (trimmed === "") return null;
   return trimmed.length > 300 ? `${trimmed.slice(0, 299)}…` : trimmed;
 }
 
@@ -1431,14 +1429,11 @@ export function AddFindingSection({ report }: { report: Report }) {
               </p>
             ) : (
               (() => {
-                // The server's wording first, when it has one. This is the only
-                // editor on the page that takes a file, so it is the only one
-                // that can fail for a reason the PM can fix but this client
-                // cannot name.
-                const rejected = actionableRejection(
-                  error,
-                  Boolean(draft.photo),
-                );
+                // The server's wording first, when it flags the rejection as
+                // one the PM can act on. This is the only editor on the page
+                // that takes a file, so it is the only one that can fail for a
+                // reason the PM can fix but this client cannot name.
+                const rejected = actionableRejection(error);
                 if (!rejected) {
                   return (
                     <p>
