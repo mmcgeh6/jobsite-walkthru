@@ -3,7 +3,8 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import zlib from "zlib";
-import { generatePdf } from "./pdf-generator";
+import sharp from "sharp";
+import { generatePdf, drawnLabelY } from "./pdf-generator";
 import type { ReportDocument } from "./report-document";
 
 // Regression: ISSUE-001 - the page footer appended a blank page per page.
@@ -158,10 +159,78 @@ function manyFindings(count: number): ReportDocument {
   };
 }
 
-let tmpDir: string | undefined;
+/**
+ * The labels the findings section prints before a value.
+ *
+ * A page whose entire content is one of these is the second defect this file
+ * protects against; see the "one word page" test below.
+ */
+const SECTION_LABELS = ["LOCATION", "TRADE", "DEFICIENCY"];
 
-beforeAll(() => {
+/**
+ * A finding's photo is load-bearing for the orphan, so this fixture is the one
+ * in the file that has one.
+ *
+ * Without a photo a finding block costs 18 + 28 = 46 points before its first
+ * line of text, which cannot push that line past the bottom of a Letter page
+ * from any legal starting position. With one it costs 234, which can. Every
+ * other fixture here sets `screenshotPath: null`, so none of them can reach
+ * this bug no matter how many findings they render.
+ *
+ * 5 findings and a 12-word description is not an arbitrary shape: it was found
+ * by rendering 210 combinations of finding count and description length against
+ * the PRE-FIX renderer and keeping one that reproduced. The reproducing band for
+ * 5 findings runs from 9 to 16 words, so this sits in the middle of it rather
+ * than on an edge that font metrics could drift off.
+ */
+function findingsWithPhotos(
+  count: number,
+  words: number,
+  screenshotPath: string,
+): ReportDocument {
+  return {
+    ...baseDocument,
+    findings: Array.from({ length: count }, (_, index) => ({
+      ...baseDocument.findings[0],
+      displayOrder: index + 1,
+      title: `Finding number ${index + 1}`,
+      description: "requirement ".repeat(words).trim(),
+      screenshotPath,
+    })),
+  };
+}
+
+/** Each page's text with the footer line removed, so only content is left. */
+function pageContentTexts(pdf: Buffer): string[] {
+  return pageTexts(pdf).map((text) =>
+    text
+      .split("\n")
+      .filter((line) => !/Site Readiness Report/.test(line))
+      .join("\n")
+      .trim(),
+  );
+}
+
+let tmpDir: string | undefined;
+let photoPath: string;
+
+beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-pagination-"));
+  // A real JPEG, generated rather than committed, exactly as
+  // photo-normalizer.test.ts does it. It has to be decodable: pdfkit parses the
+  // SOF marker for dimensions, and a failed embed is caught by generatePdf and
+  // skips the 188 point advance that this fixture depends on.
+  photoPath = path.join(tmpDir, "frame_1.jpg");
+  await sharp({
+    create: {
+      width: 320,
+      height: 180,
+      channels: 3,
+      background: { r: 200, g: 30, b: 30 },
+    },
+  })
+    .jpeg()
+    .toFile(photoPath);
 });
 
 afterAll(() => {
@@ -219,5 +288,74 @@ describe("generatePdf pagination", () => {
       expect(Number(stamp![1])).toBe(index + 1);
       expect(Number(stamp![2])).toBe(texts.length);
     });
+  });
+});
+
+// Regression: card 86bb9c2cz - a finding's LOCATION label alone on a page.
+// Found on 2026-08-06 by re-rendering production report 2 offline and reading
+// the page streams, AFTER the footer fix above had shipped. 8 of the 11 reports
+// in production carry at least one of these pages.
+//
+// Distinct from the footer bug and untouched by its fix. The block guard
+// reserved a flat 200 points while a finding with a photo spends 234 before its
+// first line of text, so the detail block could start past the bottom of the
+// page. `text()` broke the page under the LOCATION label, and then the location
+// VALUE was positioned with the y captured BEFORE that break, which still
+// pointed past the bottom of the previous page, so it broke a second time and
+// left the label stranded.
+describe("generatePdf finding blocks", () => {
+  it("never leaves a section label alone on a page", async () => {
+    const pdf = await render(
+      findingsWithPhotos(5, 12, photoPath),
+      "orphan.pdf",
+    );
+
+    const contents = pageContentTexts(pdf);
+    expect(contents.length).toBe(pageCount(pdf));
+    contents.forEach((content, index) => {
+      expect(
+        SECTION_LABELS,
+        `page ${index + 1} of ${contents.length} contains nothing but a label`,
+      ).not.toContain(content);
+    });
+  });
+
+  // The byte-level form of the same guarantee, and the one that fails loudest.
+  // The stranded page inflates to 661 bytes against a floor of 1000, so this
+  // catches a label-only page even if someone renames the labels out from under
+  // SECTION_LABELS above.
+  it("gives every page of a report with photos real content", async () => {
+    const pdf = await render(
+      findingsWithPhotos(5, 12, photoPath),
+      "orphan-bytes.pdf",
+    );
+    const sizes = pageStreams(pdf).map((stream) => stream.length);
+
+    expect(sizes.length).toBeGreaterThan(1);
+    expect(sizes.length).toBe(pageCount(pdf));
+    for (const size of sizes) {
+      expect(size).toBeGreaterThan(MIN_CONTENT_STREAM_BYTES);
+    }
+  });
+});
+
+// The second half of the fix, tested directly because the block reserve should
+// keep it unreachable through generatePdf. That is the point of it: the reserve
+// is arithmetic over four constants and can drift, and when it does this is what
+// stops a drifted number turning back into a stranded label rather than merely
+// a card split across two pages.
+describe("drawnLabelY", () => {
+  const page = { margins: { top: 60 } };
+
+  it("keeps the requested y when the label did not change page", () => {
+    expect(drawnLabelY(321.7, page, page)).toBe(321.7);
+  });
+
+  // The requested y here is 736.3, the real value traced out of production
+  // report 2. Returning it would put the value past the bottom of a page it is
+  // no longer on, which is the second break that strands the label.
+  it("uses the new page's top margin when the label broke to a new page", () => {
+    const nextPage = { margins: { top: 60 } };
+    expect(drawnLabelY(736.3, page, nextPage)).toBe(60);
   });
 });
