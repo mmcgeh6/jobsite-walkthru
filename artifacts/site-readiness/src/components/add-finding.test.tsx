@@ -244,6 +244,76 @@ describe("AddFindingSection", () => {
     ).not.toBeInTheDocument();
   });
 
+  // Regression: ISSUE-002 - the server's photo rejection was replaced with
+  // "you can try again", advice that cannot work.
+  // Found by /qa on 2026-08-05.
+  //
+  // This is the one failure on this form the PM can actually fix, and the only
+  // one this client cannot describe itself: no browser decodes HEIC, an iPhone
+  // shoots HEIC by default, so whether a file is a readable image is a fact only
+  // the server has. It answers with a sentence written for a PM, and that
+  // sentence used to be discarded.
+  it("shows the server's own wording when it is the photo that was rejected", async () => {
+    arrange(() =>
+      jsonResponse(
+        {
+          error:
+            'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
+        },
+        { status: 400 },
+      ),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/not a photo this server can read/i);
+    expect(alert).toHaveTextContent(/JPEG, PNG and HEIC are accepted/i);
+    // The generic line must be gone, not merely joined. "Try again" alongside
+    // "this format is not accepted" still sends the PM back round the loop.
+    expect(alert).not.toHaveTextContent(/you can try again/i);
+  });
+
+  // The other half of the same decision, and the reason this is a filter rather
+  // than "print whatever the server said". `Invalid request body` is what every
+  // schema rejection on this API answers, and it describes a bug in this client,
+  // not anything a PM in a half-built warehouse can do something about.
+  it("falls back to plain English when the 400 only says the body was invalid", async () => {
+    arrange(() =>
+      jsonResponse({ error: "Invalid request body" }, { status: 400 }),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/invalid request body/i);
+  });
+
+  // A 500 on this API is deliberately opaque: a JSON error-contract middleware
+  // exists so `err.message` never crosses the wire (CLAUDE.md). If one ever
+  // carries a message anyway, it is not for a PM to read.
+  it("does not repeat a server message that came with a 500", async () => {
+    arrange(() =>
+      jsonResponse({ error: "ECONNREFUSED 10.0.0.4:5432" }, { status: 500 }),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/ECONNREFUSED/);
+  });
+
   it("closes and clears itself after a successful add", async () => {
     arrange();
     const user = await openForm();
