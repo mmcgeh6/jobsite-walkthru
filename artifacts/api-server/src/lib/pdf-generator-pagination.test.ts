@@ -198,6 +198,12 @@ function findingsWithPhotos(
       ...baseDocument.findings[0],
       displayOrder: index + 1,
       title: `Finding number ${index + 1}`,
+      // Unique per finding, so the card-integrity assertion can check IDENTITY
+      // rather than a count. With every finding sharing one location string,
+      // a page holding heading #3 and finding #4's location value would still
+      // balance, and the assertion would pass on a document that had moved a
+      // detail block off its own card.
+      location: `Kitchen line ${index + 1}`,
       description: "requirement ".repeat(words).trim(),
       screenshotPath,
     })),
@@ -397,21 +403,37 @@ describe("generatePdf finding blocks", () => {
     ["5 findings", () => photoPdf, 5],
     ["7 findings", () => photoPdfSeven, 7],
   ])(
-    "keeps each finding's card on the page its heading is on (%s)",
+    "keeps each finding's location on the page its heading is on (%s)",
     (_label, getPdf, expected) => {
       const texts = pageTexts(getPdf());
-      let headings = 0;
+      const seen: string[] = [];
 
       texts.forEach((text, index) => {
-        const onPage = (text.match(/#\d+\s+00:01:12/g) ?? []).length;
-        headings += onPage;
+        // Identity, not a count. The heading numbers on a page must be exactly
+        // the location numbers on that page: counting alone would balance on a
+        // document that had put heading #3 with finding #4's location.
+        const headings = [...text.matchAll(/#(\d+)\s+00:01:12/g)].map(
+          (m) => m[1],
+        );
+        const locations = [...text.matchAll(/Kitchen line (\d+)/g)].map(
+          (m) => m[1],
+        );
+        seen.push(...headings);
+
+        expect(locations, `page ${index + 1} of ${texts.length}`).toEqual(
+          headings,
+        );
         expect(
           (text.match(/LOCATION/g) ?? []).length,
-          `page ${index + 1} carries ${onPage} finding headings`,
-        ).toBe(onPage);
+          `page ${index + 1} label count`,
+        ).toBe(headings.length);
       });
 
-      expect(headings).toBe(expected);
+      // Every finding actually rendered, so a document that dropped one cannot
+      // pass by having nothing left to disagree about.
+      expect(seen).toEqual(
+        Array.from({ length: expected }, (_, index) => String(index + 1)),
+      );
     },
   );
 });

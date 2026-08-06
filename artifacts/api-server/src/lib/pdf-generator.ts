@@ -116,10 +116,19 @@ const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
  * THIS IS THE ONE CONSTANT HERE THAT BUYS SOMETHING RATHER THAN DESCRIBING
  * SOMETHING, and it is not free. Only the LOCATION line has to fit for the
  * orphan to be impossible, because it is the one label/value pair that shares a
- * captured coordinate, and that needs roughly 24. Reserving the whole detail
- * block instead keeps a finding's card on one page, so a general contractor
- * never turns a page to find the deficiency belonging to the photo they just
- * looked at.
+ * captured coordinate, and that needs roughly 24. Reserving the detail block's
+ * opening lines instead keeps a finding's heading, photo, status and location
+ * together, so a general contractor is not handed a photo whose location is on
+ * the next sheet.
+ *
+ * It does NOT guarantee a whole card on one page, and cannot: this is a fixed
+ * reserve, while a deficiency paragraph is any length, so a long enough one
+ * still wraps. That wrapping is ordinary typographic flow rather than the
+ * defect this fixes. Making the guarantee total would mean measuring the real
+ * detail height with heightOfString and adding a continuation layout for a
+ * finding taller than a page, which is a pagination redesign and a different
+ * card. Raised by CodeRabbit against an earlier version of this comment that
+ * claimed the stronger property.
  *
  * The price, measured over 476 generated report shapes rather than argued:
  * about 5% more pages on average against the old renderer, and up to a third
