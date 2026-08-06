@@ -818,6 +818,21 @@ components:
       properties:
         error:
           type: string
+        # A stable identifier for the ONE failure a client is expected to react
+        # to differently, as opposed to `error`, which is prose written for a
+        # person and may be reworded at any time.
+        #
+        # Optional and rare on purpose. Almost every rejection this API answers
+        # needs no discriminator, because the client's response to it is the
+        # same generic message; adding a code to each one would be a vocabulary
+        # nobody reads. It exists because the add-finding form has to tell a
+        # photo rejection apart from every other 400 on the same route, and the
+        # alternatives are both wrong: matching the prose couples two packages
+        # to an English sentence, and inferring it from "the request had a
+        # photo" proves the request carried one, not that it caused the failure.
+        code:
+          type: string
+          enum: [photo_not_readable]
       required:
         - error
 

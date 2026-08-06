@@ -9,6 +9,7 @@
 export * from './authUser';
 export * from './authUserResponse';
 export * from './errorResponse';
+export * from './errorResponseCode';
 export * from './finding';
 export * from './findingCreateInput';
 export * from './findingCreateInputStatus';

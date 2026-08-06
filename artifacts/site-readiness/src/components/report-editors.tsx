@@ -201,6 +201,61 @@ function isConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * The one rejection this API gives a machine-readable name, because it is the
+ * one a client has to react to differently (`ErrorResponse.code` in
+ * openapi.yaml). Everything else answers with prose meant for a person.
+ */
+const PHOTO_NOT_READABLE = "photo_not_readable";
+
+/**
+ * The server's own wording for a rejection the PM can do something about, or
+ * null when there is none.
+ *
+ * CLOSED BY DEFAULT, and the gate is the server's `code`, not the wording and
+ * not anything this form infers.
+ *
+ * Two weaker versions were written first and both are worth naming, because
+ * each looks sufficient. Gating on "the text is not `Invalid request body`" is
+ * a denylist of one: every other 400 on this route would have rendered verbatim
+ * to the PM, and none of them is for a PM to read (`Invalid report ID` is a bug
+ * in this client, and multer failures reach `res.json({ error: err.message })`
+ * as raw library prose like "Unexpected field"). Gating on "the request carried
+ * a photo" is better but still wrong: it proves the request HAD a photo, not
+ * that the photo caused the rejection, so an `Invalid report ID` on a request
+ * with a photo attached would have told the PM to go and replace that photo.
+ *
+ * `code` settles it, and it is why the field exists. See ErrorResponse in
+ * openapi.yaml.
+ *
+ * The photo is the one thing a PM attaches that this client cannot check
+ * itself: no browser decodes HEIC, and an iPhone shoots HEIC by default, so the
+ * only place that knows whether a file is really a readable image is
+ * photo-normalizer.ts on the server. It already answers with a sentence written
+ * for a PM. That sentence was being thrown away and replaced with "you can try
+ * again", advice that cannot work, since retrying sends the same unreadable
+ * bytes.
+ *
+ * The status check stays even though only one rejection carries this code: a
+ * 500 on this API is deliberately opaque, and nothing should be one server-side
+ * mistake away from putting an exception in front of a PM.
+ *
+ * Truncated because part of the photo message is the client-supplied MIME type.
+ * React escapes it, so this is a length guard and not an injection one.
+ */
+function actionableRejection(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  const { status, data } = error as { status?: unknown; data?: unknown };
+  if (status !== 400) return null;
+  if (typeof data !== "object" || data === null) return null;
+  if ((data as { code?: unknown }).code !== PHOTO_NOT_READABLE) return null;
+  const message = (data as { error?: unknown }).error;
+  if (typeof message !== "string") return null;
+  const trimmed = message.trim();
+  if (trimmed === "") return null;
+  return trimmed.length > 300 ? `${trimmed.slice(0, 299)}…` : trimmed;
+}
+
 function EditorActions({
   save,
   isPending,
@@ -1361,14 +1416,51 @@ export function AddFindingSection({ report }: { report: Report }) {
         {isError && (
           <div
             role="alert"
-            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3"
+            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 break-words"
           >
-            {isConflict(error)
-              ? // No "load their version" here, unlike the edit path: this
-                // finding does not exist yet, so there is nothing of theirs to
-                // compare it against. Reloading the page is the whole remedy.
-                "Somebody else edited this report while you were writing, so nothing was saved. Your finding is still here. Reload the page and add it again."
-              : "That did not save. Your finding is still here, so you can try again."}
+            {isConflict(error) ? (
+              // No "load their version" here, unlike the edit path: this
+              // finding does not exist yet, so there is nothing of theirs to
+              // compare it against. Reloading the page is the whole remedy.
+              <p>
+                Somebody else edited this report while you were writing, so
+                nothing was saved. Your finding is still here. Reload the page
+                and add it again.
+              </p>
+            ) : (
+              (() => {
+                // The server's wording first, when it flags the rejection as
+                // one the PM can act on. This is the only editor on the page
+                // that takes a file, so it is the only one that can fail for a
+                // reason the PM can fix but this client cannot name.
+                const rejected = actionableRejection(error);
+                if (!rejected) {
+                  return (
+                    <p>
+                      That did not save. Your finding is still here, so you can
+                      try again.
+                    </p>
+                  );
+                }
+                return (
+                  <>
+                    <p>{rejected}</p>
+                    {/*
+                      The server says what is wrong; only this component knows
+                      what to DO about it, because once a photo is attached the
+                      file input is unmounted and replaced by a preview with a
+                      remove button. "Try again" was called out as advice that
+                      cannot work, and a diagnosis with no next step is the
+                      milder version of the same thing.
+                    */}
+                    <p className="mt-2">
+                      Remove the photo below and attach a different one, or add
+                      the finding without a photo.
+                    </p>
+                  </>
+                );
+              })()
+            )}
           </div>
         )}
         <div className="flex flex-col sm:flex-row gap-2">

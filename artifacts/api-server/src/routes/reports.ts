@@ -848,10 +848,18 @@ router.post(
       }
     };
 
-    const reject = (status: number, error: string) => {
+    // `code` is optional and is set on exactly one rejection below. It is the
+    // only failure on this route a client reacts to differently, and it needs a
+    // machine-readable name because the alternatives are both wrong: matching
+    // the prose couples the web app to an English sentence that is reworded
+    // freely, and inferring it from "the request carried a photo" proves the
+    // request had one, not that it caused the failure. `Invalid report ID`
+    // below is the case that makes the difference concrete, since it can answer
+    // 400 to a request that did attach a photo.
+    const reject = (status: number, error: string, code?: string) => {
       discardWrittenPhoto();
       discardStaged();
-      res.status(status).json({ error });
+      res.status(status).json(code ? { error, code } : { error });
     };
 
     try {
@@ -890,6 +898,7 @@ router.post(
           reject(
             400,
             `That file is not a photo this server can read (received "${req.file?.mimetype ?? "unknown"}"). JPEG, PNG and HEIC are accepted.`,
+            "photo_not_readable",
           );
           return;
         }

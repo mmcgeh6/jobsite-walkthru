@@ -410,8 +410,28 @@ describe("POST /:reportId/findings, the photo", () => {
     // The message has to be actionable. "Invalid file" tells a PM standing in a
     // half-built warehouse nothing they can do next.
     expect(res.body.error).toMatch(/JPEG, PNG and HEIC/);
+    // And the machine-readable half, which is what the web app actually gates
+    // on. Without it the app cannot tell this apart from `Invalid report ID` on
+    // the same route, and would tell the PM to replace a photo that was never
+    // the problem. Nothing else couples the two sides: the app's copy of this
+    // string lives in another package, so an assertion on each side is what
+    // keeps them honest.
+    expect(res.body.code).toBe("photo_not_readable");
     expect(insertValues).toHaveLength(0);
     expect(stagedFiles()).toEqual([]);
+  });
+
+  // The other side of the same contract. Every OTHER rejection on this route
+  // must stay codeless, because the app renders the server's prose only when a
+  // code says the PM can act on it, and a code appearing where it does not
+  // belong puts an internal message in front of a client.
+  it("gives no code to a rejection the PM cannot act on", async () => {
+    arrangeSuccess();
+
+    const res = await post().field("title", "");
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBeUndefined();
   });
 
   it("does not trust the declared MIME type over the bytes", async () => {

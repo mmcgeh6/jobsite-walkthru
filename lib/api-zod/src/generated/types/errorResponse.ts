@@ -5,7 +5,9 @@
  * Site Readiness Report API
  * OpenAPI spec version: 0.6.0
  */
+import type { ErrorResponseCode } from './errorResponseCode';
 
 export interface ErrorResponse {
   error: string;
+  code?: ErrorResponseCode;
 }

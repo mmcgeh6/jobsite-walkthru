@@ -244,6 +244,142 @@ describe("AddFindingSection", () => {
     ).not.toBeInTheDocument();
   });
 
+  // Regression: ISSUE-002 - the server's photo rejection was replaced with
+  // "you can try again", advice that cannot work.
+  // Found by /qa on 2026-08-05.
+  //
+  // This is the one failure on this form the PM can actually fix, and the only
+  // one this client cannot describe itself: no browser decodes HEIC, an iPhone
+  // shoots HEIC by default, so whether a file is a readable image is a fact only
+  // the server has. It answers with a sentence written for a PM, and that
+  // sentence used to be discarded.
+  const rejectPhoto = (
+    message = 'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
+  ) =>
+    arrange(() =>
+      jsonResponse(
+        { error: message, code: "photo_not_readable" },
+        { status: 400 },
+      ),
+    );
+
+  it("shows the server's own wording when it is the photo that was rejected", async () => {
+    rejectPhoto();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/not a photo this server can read/i);
+    expect(alert).toHaveTextContent(/JPEG, PNG and HEIC are accepted/i);
+    // The generic line must be gone, not merely joined. "Try again" alongside
+    // "this format is not accepted" still sends the PM back round the loop.
+    expect(alert).not.toHaveTextContent(/you can try again/i);
+    // And the diagnosis has to come with the remedy. Once a photo is attached
+    // the file input is unmounted, so "attach a different one" is not something
+    // the PM can work out from the screen.
+    expect(alert).toHaveTextContent(/remove the photo below/i);
+  });
+
+  // The gate is the server's `code`, and this is what proves it, because it is
+  // the case every weaker version of the gate got wrong. A photo IS attached
+  // and the request still failed for a reason that has nothing to do with it:
+  // `Invalid report ID` on this route, or a multer failure surfacing
+  // `err.message` as raw library prose. Gating on "the request had a photo"
+  // would render that message and send the PM off to replace a photo that was
+  // never the problem. Raised by CodeRabbit on PR #45.
+  it("keeps plain English for a 400 that is not flagged as a photo rejection", async () => {
+    arrange(() => jsonResponse({ error: "Unexpected field" }, { status: 400 }));
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/unexpected field/i);
+    // And no instruction to go and change a photo that was never at fault.
+    expect(alert).not.toHaveTextContent(/remove the photo below/i);
+  });
+
+  // `??` only catches null and undefined, so without the empty check a 400
+  // carrying a blank message renders an empty amber box and suppresses the
+  // fallback: strictly worse than the sentence it replaced.
+  it("falls back to plain English when the 400 message is blank", async () => {
+    rejectPhoto("   ");
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert.textContent?.trim()).not.toBe("");
+  });
+
+  // The MIME type inside that message is client-supplied, so its length is not
+  // something the server bounds. Nothing else pins the cap or the ellipsis.
+  it("truncates a 400 message that runs long, and marks it", async () => {
+    rejectPhoto(
+      `That file is not a photo this server can read (received "${"x".repeat(500)}").`,
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    const rejection = alert.querySelector("p")!.textContent!;
+    expect(rejection).toHaveLength(300);
+    expect(rejection.endsWith("…")).toBe(true);
+  });
+
+  // The most common 400 on this API, kept as its own case because it is the one
+  // a reader would expect to leak. It carries no code, so it falls back, and it
+  // should: it describes a bug in this client, not anything a PM in a half-built
+  // warehouse can do something about.
+  it("falls back to plain English when the 400 only says the body was invalid", async () => {
+    arrange(() =>
+      jsonResponse({ error: "Invalid request body" }, { status: 400 }),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/invalid request body/i);
+  });
+
+  // A 500 on this API is deliberately opaque: a JSON error-contract middleware
+  // exists so `err.message` never crosses the wire (CLAUDE.md). If one ever
+  // carries a message anyway, it is not for a PM to read.
+  it("does not repeat a server message that came with a 500", async () => {
+    arrange(() =>
+      jsonResponse({ error: "ECONNREFUSED 10.0.0.4:5432" }, { status: 500 }),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/your finding is still here/i);
+    expect(alert).not.toHaveTextContent(/ECONNREFUSED/);
+  });
+
   it("closes and clears itself after a successful add", async () => {
     arrange();
     const user = await openForm();
