@@ -201,6 +201,47 @@ function isConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * The generic 400 this API answers whenever a body fails schema validation.
+ *
+ * Named so it can be filtered out below: it describes a bug in this client
+ * rather than anything a PM standing on a jobsite can act on, and showing it to
+ * them would be worse than the plain-English fallback.
+ */
+const UNACTIONABLE_REJECTION = "Invalid request body";
+
+/**
+ * The server's own wording for a rejection the PM can do something about, or
+ * null when there is none.
+ *
+ * Only 400. A 409 has its own words already, and a 500 is deliberately opaque
+ * on this API (the error-contract middleware exists so `err.message` never
+ * crosses the wire), so there is nothing behind it worth showing.
+ *
+ * The case this exists for is the photo. It is the one thing a PM attaches that
+ * this client cannot check itself: no browser decodes HEIC, so the only place
+ * that knows whether a file is really a readable image is photo-normalizer.ts
+ * on the server, and it already answers with a sentence written for a PM -
+ * which format it got and which three it accepts. That sentence was being
+ * thrown away and replaced with "you can try again", advice that cannot work,
+ * since retrying sends the same unreadable bytes. Someone standing in a
+ * half-built warehouse would loop on it until they gave up.
+ *
+ * Truncated because part of the photo message is the client-supplied MIME type.
+ * React escapes it, so this is a length guard and not an injection one.
+ */
+function actionableRejection(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  const { status, data } = error as { status?: unknown; data?: unknown };
+  if (status !== 400) return null;
+  if (typeof data !== "object" || data === null) return null;
+  const message = (data as { error?: unknown }).error;
+  if (typeof message !== "string") return null;
+  const trimmed = message.trim();
+  if (trimmed === "" || trimmed === UNACTIONABLE_REJECTION) return null;
+  return trimmed.length > 300 ? `${trimmed.slice(0, 299)}…` : trimmed;
+}
+
 function EditorActions({
   save,
   isPending,
@@ -1368,7 +1409,12 @@ export function AddFindingSection({ report }: { report: Report }) {
                 // finding does not exist yet, so there is nothing of theirs to
                 // compare it against. Reloading the page is the whole remedy.
                 "Somebody else edited this report while you were writing, so nothing was saved. Your finding is still here. Reload the page and add it again."
-              : "That did not save. Your finding is still here, so you can try again."}
+              : // The server's wording first, when it has one. This is the only
+                // editor on the page that takes a file, so it is the only one
+                // that can fail for a reason the PM can fix but this client
+                // cannot name.
+                (actionableRejection(error) ??
+                "That did not save. Your finding is still here, so you can try again.")}
           </div>
         )}
         <div className="flex flex-col sm:flex-row gap-2">
