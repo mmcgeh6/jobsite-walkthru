@@ -484,3 +484,9 @@ describe("cross-review fixes", () => {
     expect(nested["deep"][0]).toBe("GET https://x/y 500");
   });
 });
+
+describe("empty-host shapes", () => {
+  it("scrubs scheme://?query instead of skipping it", () => {
+    expect(stripUrlsInText("x https://?token=t y")).toBe("x https:// y");
+  });
+});
