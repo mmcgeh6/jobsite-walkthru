@@ -59,7 +59,7 @@ const RELATIVE_REQUEST_IN_TEXT =
 // Span descriptions get a looser start-anchored variant: no verb required,
 // but the path must open the string, so a SQL description with a bare "?"
 // placeholder never matches. (coderabbit + maintainability)
-const RELATIVE_REQUEST_IN_DESCRIPTION = /^((?:[A-Z]+ )?\/[^\s?#]*)[?#]\S*/;
+const RELATIVE_REQUEST_IN_DESCRIPTION = /^((?:[A-Za-z]+ )?\/[^\s?#]*)[?#]\S*/;
 // Protocol-relative refs ("//host.tld/path?sig=…") carry signed queries too;
 // host must contain a dot so "// comment" prose is never eaten. Anchored at
 // start-of-string/whitespace, so it cannot backtrack across long runs.
@@ -135,10 +135,6 @@ export function stripUrlsInText(text: string): string {
         out[end] !== "#"
       ) {
         end += 1;
-      }
-      if (end === idx + 3) {
-        idx = out.indexOf("://", idx + 3);
-        continue;
       }
       let tailEnd = end;
       while (tailEnd < n && !isSpace(out[tailEnd] as string)) {
