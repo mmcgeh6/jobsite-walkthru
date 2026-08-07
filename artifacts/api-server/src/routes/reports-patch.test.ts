@@ -791,19 +791,44 @@ describe("the detail response orders findings by readiness", () => {
     // The frontend does that by replacing its cache with THIS response, so the
     // route answering with a stale order would break it even though the GET is
     // correct.
+    //
+    // The rows the response builder reads BACK have to carry the edit, or this
+    // proves nothing. Feeding it the pre-edit fixture would make the expected
+    // order identical to the GET test's, which is exactly the order a route
+    // that ignored the write would also return. Finding 12 is therefore
+    // COMPLETE here, matching what the re-read sees after the transaction
+    // commits, and it is asserted to have MOVED. Caught by codex review.
     returningResults = [[{ id: 5 }], [{ id: 12 }]];
-    queryResults = mixedReport();
+    queryResults = [
+      [
+        {
+          report: reportRow,
+          ownerName: "Garrett Harman",
+          projectName: "Perry's",
+        },
+      ],
+      [
+        row(11, 1, "COMPLETE", "hood cleared"),
+        row(12, 2, "COMPLETE", "slab undercut"),
+        row(13, 3, "PARTIALLY READY", "trim part-fitted"),
+        row(14, 4, "COMPLETE", "gas line signed off"),
+        row(15, 5, "NOT READY", "no handrail"),
+      ],
+    ];
 
     const res = await request(app)
       .patch("/5/findings/12")
       .send({ expected_revision: 2, status: "COMPLETE" });
 
     expect(res.status).toBe(200);
+    // "slab undercut" led the list before the edit and is now third in the
+    // COMPLETE group, behind "hood cleared" on finding_order. The only finding
+    // still NOT READY leads.
     expect(res.body.findings.map((f: { title: string }) => f.title)).toEqual([
-      "slab undercut",
       "no handrail",
       "trim part-fitted",
       "hood cleared",
+      "slab undercut",
       "gas line signed off",
     ]);
   });
