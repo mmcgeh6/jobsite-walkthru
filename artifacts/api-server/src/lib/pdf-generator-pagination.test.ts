@@ -177,6 +177,15 @@ const topDown = (pdfY: number) => PAGE_HEIGHT - pdfY;
 const FINDING_HEADING_X = 66;
 
 /**
+ * What a truncated heading ends with, as this file reads it back.
+ *
+ * pdfkit's `ellipsis: true` writes U+2026. The font is a WinAnsi standard
+ * font, where U+2026 is byte 0x85, and `pageStreams` decodes with latin1, where
+ * 0x85 is U+0085. So the marker arrives here as U+0085 and never as "...".
+ */
+const TRUNCATION_MARKER = "\u0085";
+
+/**
  * The dark bar behind each finding heading: `60 cardY 492 height re`.
  *
  * Rectangles are drawn under pdfkit's flipped transform, so unlike text these
@@ -868,8 +877,8 @@ describe("generatePdf finding headings that wrap", () => {
     ["U+000B vertical tab", "\v"],
     ["U+000C form feed", "\f"],
     ["U+0085 next line", "\u0085"],
-    ["U+2028 line separator", " "],
-    ["U+2029 paragraph separator", " "],
+    ["U+2028 line separator", "\u2028"],
+    ["U+2029 paragraph separator", "\u2029"],
   ])(
     "collapses %s in a title instead of laying it out",
     async (label, character) => {
@@ -899,6 +908,15 @@ describe("generatePdf finding headings that wrap", () => {
 
     // 16, not the 126 lines the raw string measures.
     expect(lines).toHaveLength(16);
+
+    // And the truncation is VISIBLE. This is the positive control for the
+    // marker assertion in the test below: without it, that assertion is a
+    // negative check on a string nothing was ever shown to produce.
+    const printed = textItems(pdf)
+      .filter((item) => item.x === FINDING_HEADING_X)
+      .map((item) => item.text)
+      .join("");
+    expect(printed).toContain(TRUNCATION_MARKER);
     // The ink is bounded to the same box, so nothing is drawn below the bar in
     // white on white. A bar that stopped while the text kept going would lose
     // the overflow silently instead of showing it truncated.
@@ -928,7 +946,14 @@ describe("generatePdf finding headings that wrap", () => {
       .map((item) => item.text)
       .join("");
     expect(printed).toContain("FFL".repeat(200));
-    expect(printed).not.toContain("...");
+    // The truncation marker is NOT "...". pdfkit's `ellipsis: true` emits
+    // U+2026, whose WinAnsi byte is 0x85, which the latin1 reader above decodes
+    // as U+0085. Asserting on three periods could never fire. Raised by
+    // CodeRabbit, and confirmed by rendering a title past the ceiling and
+    // reading the last code point back: U+0085. The companion assertion in the
+    // ceiling test proves this marker is detectable when truncation DOES
+    // happen, so this one is not a check that can only ever pass.
+    expect(printed).not.toContain(TRUNCATION_MARKER);
 
     // And the HEADROOM, which is the part a containment check cannot see. At a
     // ceiling of 8 this title measures exactly 8 lines: not truncated, so every
