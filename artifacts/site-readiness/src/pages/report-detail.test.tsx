@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { Finding, Report } from "@workspace/api-client-react";
 import { getGetReportQueryKey } from "@workspace/api-client-react";
 import { renderWithClient, stubFetch, jsonResponse } from "@/test/utils";
@@ -133,12 +134,11 @@ describe("ReportDetail findings order", () => {
     ]);
   });
 
-  it("reorders without a reload when the cache is replaced after an edit", async () => {
-    // AC3. A status edit reaches this page as a cache write: every mutation in
-    // report-editors.tsx calls setQueryData with the server's whole reordered
-    // response. This drives that write directly rather than through the edit
-    // dialog, because the dialog is report-editors.test.tsx's subject and what
-    // is under test here is only that the page follows the cache it is given.
+  it("follows the cache when it is replaced with a differently ordered report", async () => {
+    // The narrow half: given a new report object, the page re-renders in ITS
+    // order. Necessary but not sufficient, which is why the test below exists:
+    // this one writes the cache itself, so it cannot prove anything about the
+    // code that is supposed to do that writing.
     stubReport(report(GROUPED));
 
     const { queryClient } = renderWithClient(<ReportDetail />);
@@ -158,6 +158,66 @@ describe("ReportDetail findings order", () => {
       ]),
     );
 
+    await waitFor(async () => {
+      expect(await renderedTitles()).toEqual([
+        "Trim part-fitted",
+        "Hood cleared",
+        "Slab undercut",
+      ]);
+    });
+  });
+
+  it("moves a finding to its new group when a PM marks it COMPLETE, with no reload", async () => {
+    // AC3, driven the way a PM drives it.
+    //
+    // The version above sets the cache itself, and a review mutation proved
+    // that is not enough: deleting the setQueryData out of FindingEditor's
+    // onSuccess entirely left the whole frontend suite green, because nothing
+    // asserted that the EDITOR is what puts the server's reordered response
+    // into the cache. That is the half that actually delivers the reorder, and
+    // this test is the one that fails when it goes missing.
+    //
+    // The PATCH response is deliberately ordered differently from the request
+    // that produced it, so a component that merged findings in place, or
+    // refreshed each one's contents without taking the server's sequence, still
+    // fails here.
+    const user = userEvent.setup();
+    const reordered = report([
+      finding(13, 1, "PARTIALLY READY", "Trim part-fitted"),
+      finding(11, 2, "COMPLETE", "Hood cleared"),
+      finding(12, 3, "COMPLETE", "Slab undercut"),
+    ]);
+    const fetchStub = stubFetch((url, init) => {
+      if (init?.method === "PATCH") return jsonResponse(reordered);
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(report(GROUPED));
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderWithClient(<ReportDetail />);
+    expect(await renderedTitles()).toEqual([
+      "Slab undercut",
+      "Trim part-fitted",
+      "Hood cleared",
+    ]);
+
+    await user.click(
+      await screen.findByRole("button", { name: /edit finding 1, Slab/i }),
+    );
+    await user.click(screen.getByLabelText(/^status$/i));
+    await user.click(await screen.findByRole("option", { name: "COMPLETE" }));
+    await user.click(screen.getByRole("button", { name: /save finding/i }));
+
+    await waitFor(() =>
+      expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(
+        1,
+      ),
+    );
+
+    // No refetch of the report is required for this to pass, and none should
+    // happen: the reorder has to come from the PATCH response itself.
     await waitFor(async () => {
       expect(await renderedTitles()).toEqual([
         "Trim part-fitted",

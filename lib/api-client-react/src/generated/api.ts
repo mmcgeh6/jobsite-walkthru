@@ -1063,7 +1063,8 @@ export const getCreateFindingUrl = (reportId: number,) => {
 }
 
 /**
- * A PM photographs things on a jobsite that they never narrate, and until this existed there was no way to get them into the report. The finding is appended to the end of the report and renders identically to one Gemini wrote: the general contractor reading the PDF cannot tell them apart, and is not meant to.
+ * A PM photographs things on a jobsite that they never narrate, and until this existed there was no way to get them into the report. The finding renders identically to one Gemini wrote: the general contractor reading the PDF cannot tell them apart, and is not meant to.
+It takes the LAST walkthrough position (finding_order = max + 1), which since 0.7.0 is no longer the same thing as appearing last. The report is presented grouped by readiness, so a finding added as NOT READY on a report of completed work comes back FIRST. Where it lands, and what display_order it gets, follow from the status the PM picked.
 The photo is optional. A PM may want to record something they observed but did not photograph, and refusing that would be a worse product for no gain.
 multipart/form-data because of the photo. Every non-file field therefore arrives as a string on the wire, including expected_revision.
 The uploaded image is normalised on the server before it is stored: EXIF orientation is applied and stripped, the long edge is capped, and the result is re-encoded as JPEG. HEIC, which is what an iPhone shoots by default, is decoded on the way in. None of this is optional politeness. pdfkit embeds only JPEG and PNG and ignores EXIF entirely, so without it an iPhone photo is either dropped from the PDF with nothing but a log line, or printed on its side.

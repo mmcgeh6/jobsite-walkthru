@@ -821,9 +821,9 @@ describe("the detail response orders findings by readiness", () => {
       .send({ expected_revision: 2, status: "COMPLETE" });
 
     expect(res.status).toBe(200);
-    // "slab undercut" led the list before the edit and is now third in the
-    // COMPLETE group, behind "hood cleared" on finding_order. The only finding
-    // still NOT READY leads.
+    // "slab undercut" led the list before the edit and is now SECOND in the
+    // COMPLETE group (fourth overall), behind "hood cleared" on finding_order.
+    // The only finding still NOT READY leads.
     expect(res.body.findings.map((f: { title: string }) => f.title)).toEqual([
       "no handrail",
       "trim part-fitted",

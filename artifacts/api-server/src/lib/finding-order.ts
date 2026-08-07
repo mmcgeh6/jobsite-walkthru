@@ -1,4 +1,9 @@
-import { SITE_STATUSES, type SiteStatus } from "./status-vocabulary";
+// Type-only on purpose. Importing the SITE_STATUSES *value* here would create
+// exactly the coupling the comment on STATUS_DISPLAY_ORDER says was avoided.
+// The exhaustiveness test imports it instead, which is where that dependency
+// belongs. Nothing else catches this: `noUnusedLocals` is false and the repo
+// has no eslint config, so an unused value import typechecks clean forever.
+import type { SiteStatus } from "./status-vocabulary";
 
 /**
  * The order a general contractor reads a report in.

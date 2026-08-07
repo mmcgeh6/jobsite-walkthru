@@ -181,9 +181,11 @@ describe("orderFindingsForDisplay", () => {
   });
 
   it("does not reorder the caller's array", () => {
-    // Both callers hand over the array drizzle just returned and go on to use
-    // it. sort() mutates in place, so the copy inside the helper is load
-    // bearing rather than defensive.
+    // Defensive today, and pinned before it stops being. sort() mutates in
+    // place and both callers hand over the array drizzle just returned, but
+    // neither reads it again afterwards, so nothing currently depends on the
+    // copy. This test is what makes the second reader safe rather than the
+    // afternoon somebody spends finding out.
     const rows = [
       finding("complete", "COMPLETE", 1),
       finding("notready", "NOT READY", 2),

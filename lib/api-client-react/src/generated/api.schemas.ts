@@ -162,7 +162,7 @@ export const FindingCreateInputStatus = {
 /**
  * A finding a PM writes by hand. Unlike FindingUpdateInput, every content field is REQUIRED: this creates a row rather than correcting one, and a finding with no location or no description is not something a general contractor can act on.
 timestamp is absent and cannot be supplied. A manual finding has no moment in the video to point at, and letting a PM type one would invite a number that indexes nothing. The server stores null.
-display_order is absent for the same kind of reason: the finding is appended, and the server owns the position because it is the only party that knows what is already there.
+display_order is absent for the same kind of reason, and since 0.7.0 a stronger one: it is not where the row was inserted, it is a position derived from a readiness sort across the WHOLE report, so the server is the only party that can compute it at all.
  */
 export interface FindingCreateInput {
   /** An optional photo, JPEG, PNG or HEIC. Normalised server-side before storage; see the operation description for why that is not negotiable. */
