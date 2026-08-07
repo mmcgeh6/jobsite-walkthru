@@ -466,3 +466,21 @@ describe("v2.1 review round", () => {
     expect(initSentry()).toBe(false);
   });
 });
+
+describe("cross-review fixes", () => {
+  it("strips userinfo in protocol-relative refs, walks nested extra, scrubs transaction on error events", () => {
+    expect(stripUrlsInText("img //u:p@dl.host.com/m.jpg?sig=t x")).toBe(
+      "img //dl.host.com/m.jpg x",
+    );
+    const out = scrubEvent2({
+      transaction: "/reports?cursor=1",
+      extra: { nested: { deep: ["GET https://x/y?t=1 500"] } },
+    });
+    const raw = out as unknown as Record<string, unknown>;
+    expect(raw["transaction"]).toBe("/reports");
+    const nested = (raw["extra"] as Record<string, Record<string, unknown[]>>)[
+      "nested"
+    ];
+    expect(nested["deep"][0]).toBe("GET https://x/y 500");
+  });
+});

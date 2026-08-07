@@ -26,6 +26,14 @@ afterEach(() => {
 /** Mirrors the API's observability tests — one scrub contract across the
  * whole app. Written so each test fails if the scrub were absent. */
 
+// v2.1 returns `| null` (fail-closed); tests that assert on fields use this
+// non-null helper. (coderabbit)
+function scrubEvent2(event: unknown) {
+  const out = scrubEvent(event as never);
+  if (out === null) throw new Error("unexpected null from scrubEvent");
+  return out;
+}
+
 describe("scrubEvent", () => {
   it("strips request context and reduces URLs to their path", () => {
     const event = {
@@ -381,5 +389,23 @@ describe("v2.1 review round", () => {
     });
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
     expect(initSentry()).toBe(false);
+  });
+});
+
+describe("cross-review fixes", () => {
+  it("strips userinfo in protocol-relative refs, walks nested extra, scrubs transaction on error events", () => {
+    expect(stripUrlsInText("img //u:p@dl.host.com/m.jpg?sig=t x")).toBe(
+      "img //dl.host.com/m.jpg x",
+    );
+    const out = scrubEvent2({
+      transaction: "/reports?cursor=1",
+      extra: { nested: { deep: ["GET https://x/y?t=1 500"] } },
+    });
+    const raw = out as unknown as Record<string, unknown>;
+    expect(raw["transaction"]).toBe("/reports");
+    const nested = (raw["extra"] as Record<string, Record<string, unknown[]>>)[
+      "nested"
+    ];
+    expect(nested["deep"][0]).toBe("GET https://x/y 500");
   });
 });

@@ -154,7 +154,10 @@ export function stripUrlsInText(text: string): string {
     out = pieces.join("");
   }
   if (out.includes("//")) {
-    out = out.replace(PROTOCOL_RELATIVE_IN_TEXT, "$1$2");
+    out = out.replace(
+      PROTOCOL_RELATIVE_IN_TEXT,
+      (_m, pre: string, base: string) => pre + base.replace(USERINFO, "$1//"),
+    );
   }
   // "GET /jobs?token=abc" carries the query with no absolute URL in sight.
   // (coderabbit)
@@ -210,6 +213,25 @@ function scrubUrlData(data: Record<string, unknown> | undefined): void {
     if (typeof data[key] === "string") {
       data[key] = "";
     }
+  }
+}
+
+// Bounded deep walk for extra: captureException(err, { extra }) nests
+// objects/arrays the top-level string pass would skip. (coderabbit)
+function scrubStringsDeep(value: unknown, depth: number): void {
+  if (depth > 4 || !value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const v = value[i];
+      if (typeof v === "string") value[i] = stripUrlsInText(v);
+      else scrubStringsDeep(v, depth + 1);
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string")
+      (value as Record<string, unknown>)[k] = stripUrlsInText(v);
+    else scrubStringsDeep(v, depth + 1);
   }
 }
 
@@ -353,11 +375,7 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
         // Non-Error captures land their fully-serialized payload here as a
         // NESTED object the string pass would skip. (security specialist)
         delete event.extra["__serialized__"];
-        for (const [key, value] of Object.entries(event.extra)) {
-          if (typeof value === "string") {
-            event.extra[key] = stripUrlsInText(value);
-          }
-        }
+        scrubStringsDeep(event.extra, 0);
       }
     },
     (event) => delete event.extra,
@@ -392,6 +410,15 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
     (event) => delete event.exception,
   ],
   [
+    "transaction",
+    (event) => {
+      if (typeof event.transaction === "string") {
+        event.transaction = stripUrl(event.transaction);
+      }
+    },
+    (event) => delete event.transaction,
+  ],
+  [
     "trace-context",
     scrubTraceContext,
     (event) => {
@@ -404,15 +431,6 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
 
 const TRANSACTION_SCRUB_STEPS: ScrubStep[] = [
   ...EVENT_SCRUB_STEPS,
-  [
-    "transaction",
-    (event) => {
-      if (typeof event.transaction === "string") {
-        event.transaction = stripUrl(event.transaction);
-      }
-    },
-    (event) => delete event.transaction,
-  ],
   [
     "spans",
     (event) => {
