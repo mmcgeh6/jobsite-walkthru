@@ -456,6 +456,7 @@ function EditButton({
   label,
   buttonRef,
   saved,
+  savedLabel,
   stashed,
 }: {
   onClick: () => void;
@@ -463,11 +464,29 @@ function EditButton({
   buttonRef?: React.Ref<HTMLButtonElement>;
   /** True from a successful save until this editor is opened again. */
   saved?: boolean;
+  /**
+   * What the confirmation says, when "Saved" is not enough.
+   *
+   * Only the finding editor passes it, and only when the save MOVED the
+   * finding. Everything else keeps the one-word default.
+   */
+  savedLabel?: string;
   /** True when a draft from an earlier visit is waiting to be reopened. */
   stashed?: boolean;
 }) {
   return (
-    <span className="inline-flex items-center gap-2">
+    // flex-wrap and min-w-0 on the message, not decoration. This row held the
+    // single word "Saved" until the move announcement arrived, and the longest
+    // it can now be is "SAVED. MOVED TO PARTIALLY READY, NOW #12", 40
+    // characters of font-mono text-xs sharing a row with the Edit button.
+    //
+    // Estimated at roughly 290px from character metrics, against the ~350px a
+    // 390px phone leaves after the card's px-5, so it is close enough to the
+    // limit to matter and NOT measured in a real browser: jsdom implements no
+    // layout, so the vitest suite cannot prove this either way. The wrap is
+    // therefore the cheap defensive answer rather than a fix for a demonstrated
+    // overflow. scripts/mobile-gate.mjs is where a real measurement would go.
+    <span className="inline-flex flex-wrap items-center gap-2">
       <Button
         type="button"
         ref={buttonRef}
@@ -507,9 +526,9 @@ function EditButton({
       {saved && (
         <span
           role="status"
-          className="font-mono text-xs uppercase text-muted-foreground"
+          className="min-w-0 break-words font-mono text-xs uppercase text-muted-foreground"
         >
-          Saved
+          {savedLabel ?? "Saved"}
         </span>
       )}
       {/* Otherwise a restored draft is a surprise: the PM returns to a page that
@@ -978,10 +997,31 @@ export function FindingEditor({
 
   const queryClient = useQueryClient();
   const reload = () => reloadReport(queryClient, report.id);
+  /**
+   * Set when a save MOVED this finding, so the confirmation can say so.
+   *
+   * Since card 86bb8wwwz a status edit reorders the report under the PM: the
+   * card leaves its group, takes a new number, and the focus returning to the
+   * Edit button scrolls a 390px screen to wherever it landed. Announcing only
+   * "Saved" left both a screen reader user and a sighted one to work out what
+   * had happened to the thing they were just looking at, and the Edit button's
+   * own accessible name changes under the focus that just arrived on it.
+   * Raised by the review red team.
+   */
+  const [moveNote, setMoveNote] = useState<string | null>(null);
   const { mutate, isPending, isError, isSuccess, error, reset } =
     usePatchFinding({
       mutation: {
         onSuccess: (updated: Report) => {
+          // Read the move BEFORE writing the cache. `finding` is still the
+          // pre-save prop here; after setQueryData re-renders the parent it is
+          // the new one, and the comparison would always find them equal.
+          const moved = updated.findings.find((f) => f.id === finding.id);
+          setMoveNote(
+            moved && moved.status !== finding.status
+              ? `Saved. Moved to ${moved.status}, now #${moved.display_order}`
+              : null,
+          );
           queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
           setEditing(false);
         },
@@ -1016,10 +1056,14 @@ export function FindingEditor({
           <EditButton
             buttonRef={editButtonRef}
             saved={isSuccess}
+            savedLabel={moveNote ?? undefined}
             stashed={stash.stashed}
             onClick={() => {
               setDraft(stash.restore(findingDraftFrom(finding)));
               reset();
+              // Clears with the same click that clears `saved`, so reopening
+              // never shows a note about a move that happened two saves ago.
+              setMoveNote(null);
               setEditing(true);
             }}
             label={`finding ${finding.display_order}, ${finding.title}`}

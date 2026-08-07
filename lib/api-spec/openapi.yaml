@@ -30,11 +30,21 @@ info:
   # before this ships keeps serving the old video-sequence order and the old
   # "#N" numbering until its next edit. Measured at deploy time: 8 of 11
   # production reports have mixed statuses AND a cached PDF, so 8 documents
-  # disagree with the screen showing them. The repair is a one-off
-  # `UPDATE reports SET pdf_revision = NULL`, run AFTER this deploy rather than
-  # as a migration (Render applies migrations BEFORE the new image is live, so a
-  # download in that window rebuilds through the OLD code and re-stamps the row
-  # fresh, silently eating the repair). Tracked as card 86bb9bv7c.
+  # disagree with the screen showing them. The repair runs AFTER this deploy
+  # rather than as a migration: Render applies migrations BEFORE the new image
+  # is live, so a download in that window rebuilds through the OLD code and
+  # re-stamps the row fresh, silently eating the repair. Tracked as card
+  # 86bb9bv7c, and that card has one more decision to make than it looks:
+  #
+  #   `UPDATE reports SET pdf_revision = NULL` invalidates the file but moves
+  #   neither `revision` nor `updated_at`, so the rebuilt document prints the
+  #   SAME "Revision N | Updated <date>" line as the copy a general contractor
+  #   is already holding, with different content and different "#N" numbering
+  #   underneath. That line exists precisely to stop two copies of one report
+  #   being indistinguishable. `revision = revision + 1` invalidates through the
+  #   same check AND changes what the document says it is, at the cost of
+  #   reading as an edit nobody made. Neither is obviously right; picking one
+  #   silently is what is wrong.
   #
   # Rolling the API back alone: new JSON goes back to the old order and a new
   # bundle renders it faithfully, so the JSON path is honest. The PDF path is
@@ -42,6 +52,15 @@ info:
   # satisfies the freshness check, and keeps serving readiness order to a
   # rolled-back app showing video order. A rollback therefore has to invalidate
   # stored PDFs too, by the same statement above.
+  #
+  # One consequence worth stating because it reaches the client rather than the
+  # code: "#N" stops being durable. Before 0.7.0 display_order was finding_order,
+  # nothing ever changed it (createFinding appends at max+1, and there is no
+  # delete route), so a finding's printed number was permanent and a GC could
+  # quote "finding #3" in an email. Now the commonest edit there is, marking a
+  # finding COMPLETE, renumbers most of the report. #N is a position within one
+  # revision, not a reference. Whether that needs anything on the client side is
+  # a product question, not an API one.
   #
   # 0.6.0 is additive: createFinding is new, and Finding.timestamp becomes
   # nullable. A client that never adds a finding sees no change except that it

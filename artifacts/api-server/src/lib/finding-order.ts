@@ -20,6 +20,16 @@ import type { SiteStatus } from "./status-vocabulary";
  * unrelated reason silently reorders every client PDF. The exhaustiveness test
  * in finding-order.test.ts is what keeps them in step: adding a fourth status to
  * the vocabulary without deciding where it sorts turns the suite red.
+ *
+ * PAGE COUNTS: regrouping repaginates the PDF, and it was measured rather than
+ * assumed, because the reserve constants in pdf-generator.ts carry a documented
+ * price of about 5% more pages and the two could have compounded. They do not.
+ * Re-rendering all 11 production reports (123 findings) in both orders: 116
+ * pages to 115, with 3 reports moving by one page in either direction. The
+ * effect is permutation-neutral unless description length correlates with
+ * status, and the real correlation is weak (COMPLETE averages 9 words, NOT
+ * READY 16). Worst realistic case measured was one extra page across 11
+ * reports.
  */
 const STATUS_DISPLAY_ORDER: readonly SiteStatus[] = [
   "NOT READY",

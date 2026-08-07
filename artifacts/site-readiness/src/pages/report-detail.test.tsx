@@ -225,5 +225,46 @@ describe("ReportDetail findings order", () => {
         "Slab undercut",
       ]);
     });
+
+    // The move is announced, not just performed. The card left its group, took
+    // a new number, and the focus returning to the Edit button scrolls a phone
+    // to wherever it landed; "Saved" on its own leaves the PM to work out what
+    // happened to the thing they were looking at.
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /moved to COMPLETE, now #3/i,
+    );
+  });
+
+  it("still says just Saved when an edit does not move the finding", async () => {
+    // The other half, and the reason the announcement is conditional. A title
+    // fix must not claim a move, or the message becomes noise that a PM learns
+    // to ignore before the one time it matters.
+    const user = userEvent.setup();
+    const renamed = report([
+      finding(12, 1, "NOT READY", "Slab undercut at grid C4"),
+      finding(13, 2, "PARTIALLY READY", "Trim part-fitted"),
+      finding(11, 3, "COMPLETE", "Hood cleared"),
+    ]);
+    stubFetch((url, init) => {
+      if (init?.method === "PATCH") return jsonResponse(renamed);
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(report(GROUPED));
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderWithClient(<ReportDetail />);
+    await user.click(
+      await screen.findByRole("button", { name: /edit finding 1, Slab/i }),
+    );
+    const title = screen.getByLabelText(/^title$/i);
+    await user.clear(title);
+    await user.type(title, "Slab undercut at grid C4");
+    await user.click(screen.getByRole("button", { name: /save finding/i }));
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(/^saved$/i);
+    expect(status).not.toHaveTextContent(/moved/i);
   });
 });
