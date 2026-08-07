@@ -105,6 +105,17 @@ const FINDING_CARD_GAP = 8;
 const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18
 const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
 const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
+
+/**
+ * The dark bar behind a finding's heading.
+ *
+ * A tight fit around one line of 10pt Helvetica-Bold on purpose. `heightOfString`
+ * calls that line 11.9 because it counts leading, but the heading is uppercased
+ * by findingHeading and capitals have no descenders, so 12 covers every glyph
+ * actually drawn. Kept as the FLOOR rather than recomputed, so a heading that
+ * does not wrap renders exactly as it always has.
+ */
+const FINDING_CARD_BAR_HEIGHT = 12;
 /**
  * LOCATION and its value through the first line of the deficiency text.
  *
@@ -361,6 +372,51 @@ export async function generatePdf(
             ? finding.screenshotPath
             : null;
 
+        // How far this heading runs PAST its first line, and zero for every
+        // heading short enough not to wrap.
+        //
+        // The heading is drawn with a wrapping width, so a long title runs onto
+        // a second line, and three things downstream used to assume it never
+        // did: the bar drawn behind it, the advance to the status badge, and the
+        // reserve below. The badge is a filled rectangle painted after the
+        // heading, so it covered the wrapped line rather than sitting under it
+        // (card 86bb9wmw7).
+        //
+        // Expressed as the OVERFLOW rather than as the total height so that the
+        // fixed numbers above stay the answer whenever nothing wraps. A heading
+        // on one line therefore renders byte for byte as it did before this
+        // change, which is what makes it safe to ship against reports already in
+        // a client's hands.
+        //
+        // The price, measured over 216 shapes rendered on both renderers rather
+        // than argued: headings of 32, 48 and 75 characters, which is the entire
+        // range that exists in production, moved the page count on 0 of 162
+        // shapes. An 86 character heading, which wraps, moved 10 of 54, always
+        // upward, for 6.9% more pages across that group and 1.7% overall. That
+        // cost is paid only by a document that was previously printing its own
+        // title underneath its status badge.
+        //
+        // Both measurements go through the same call with the same options, so a
+        // pdfkit metric change moves them together and cancels, instead of
+        // turning a font update into a silent layout shift. The font has to be
+        // selected BEFORE measuring: heightOfString reads the CURRENT font.
+        //
+        // The Math.max is unreachable today and no test can kill it, which is
+        // recorded here rather than left as an unexplained mutation survivor:
+        // findingHeading always returns at least "#N  TITLE", and a non-empty
+        // string is never shorter than one line, so the subtraction cannot go
+        // negative. It stays because the cost is nothing and the failure it
+        // would prevent is silent: a negative overflow shrinks both the bar and
+        // the reserve, which is this bug again with the sign flipped.
+        const headingText = findingHeading(finding);
+        const headingWidth = pageWidth - 12;
+        doc.fontSize(10).font("Helvetica-Bold");
+        const headingOverflow = Math.max(
+          0,
+          doc.heightOfString(headingText, { width: headingWidth }) -
+            doc.heightOfString("X", { width: headingWidth }),
+        );
+
         // What this finding needs before its detail block has somewhere to go.
         // Compare against maxY, which is where pdfkit itself breaks, rather
         // than page.height. With these margins they are 732 and 792, so the old
@@ -369,8 +425,14 @@ export async function generatePdf(
         // compares against page.height. It is not a live overflow there, since
         // its guards fire at 632 and 712 against a maxY of 732, but it is the
         // discredited convention and should not be copied from.)
+        //
+        // headingOverflow is in here for the same reason it is in the draw: a
+        // wrapped heading pushes everything below it down, and a reserve that
+        // ignored that would put the detail block past the bottom of the page
+        // and reopen the stranded label that PR #46 closed.
         const blockReserve =
           FINDING_HEADER_HEIGHT +
+          headingOverflow +
           (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
           FINDING_BADGE_HEIGHT +
           FINDING_DETAIL_MIN_HEIGHT;
@@ -381,19 +443,21 @@ export async function generatePdf(
 
         const cardY = doc.y + FINDING_CARD_GAP;
 
-        // Card background
-        doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);
-
-        // Finding header
+        // Card background. Grows with the heading so a wrapped line still sits
+        // on the bar rather than on the white page below it.
         doc
-          .fontSize(10)
-          .fillColor("white")
-          .font("Helvetica-Bold")
-          .text(findingHeading(finding), 66, cardY + 2, {
-            width: pageWidth - 12,
-          });
+          .rect(60, cardY, pageWidth, FINDING_CARD_BAR_HEIGHT + headingOverflow)
+          .fill(primaryColor);
 
-        doc.y = cardY + 18;
+        // Finding header. fontSize and font are already set from the
+        // measurement above and are repeated for neither effect nor safety, so
+        // they are not repeated: the measurement and the draw MUST use one font,
+        // and re-stating it here is how they would come to differ.
+        doc.fillColor("white").text(headingText, 66, cardY + 2, {
+          width: headingWidth,
+        });
+
+        doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
         if (photoPath) {
