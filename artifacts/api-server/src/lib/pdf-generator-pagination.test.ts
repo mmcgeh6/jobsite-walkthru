@@ -4,7 +4,11 @@ import os from "os";
 import path from "path";
 import zlib from "zlib";
 import sharp from "sharp";
-import { generatePdf, drawnLabelY } from "./pdf-generator";
+import {
+  generatePdf,
+  drawnLabelY,
+  MAX_FINDING_HEADING_LINES,
+} from "./pdf-generator";
 import type { ReportDocument } from "./report-document";
 
 // Regression: ISSUE-001 - the page footer appended a blank page per page.
@@ -770,9 +774,16 @@ describe("generatePdf finding headings that wrap", () => {
         `title of ${title.length} chars must render on ${expectedLines} line(s)`,
       ).toHaveLength(expectedLines);
 
+      // BOTH edges. Checking only the bottom passes a heading drawn entirely
+      // ABOVE its bar, which is the same defect mirrored and just as invisible.
+      // Raised by the CodeRabbit CLI.
+      const lastLine = lines[lines.length - 1];
+      expect(
+        lines[0],
+        `title of ${title.length} chars: first heading line at ${lines[0]} sits above its bar starting at ${bar.y}`,
+      ).toBeGreaterThanOrEqual(bar.y);
       // The heading is uppercased and whitespace-collapsed, so the baseline is
       // the bottom of the ink for everything except descending punctuation.
-      const lastLine = lines[lines.length - 1];
       expect(
         lastLine,
         `title of ${title.length} chars: last heading line at ${lastLine} falls below its bar ending at ${bar.y + bar.height}`,
@@ -908,7 +919,27 @@ describe("generatePdf finding headings that wrap", () => {
     );
     const [lines] = headingBaselines(pdf);
 
-    expect(lines.length).toBeLessThan(16);
+    // The line count alone is not the guarantee: a renderer that ellipsized at
+    // fifteen lines would satisfy it while still dropping the client's text.
+    // Read the heading back and require every character of it. Raised by the
+    // CodeRabbit CLI.
+    const printed = textItems(pdf)
+      .filter((item) => item.x === FINDING_HEADING_X)
+      .map((item) => item.text)
+      .join("");
+    expect(printed).toContain("FFL".repeat(200));
+    expect(printed).not.toContain("...");
+
+    // And the HEADROOM, which is the part a containment check cannot see. At a
+    // ceiling of 8 this title measures exactly 8 lines: not truncated, so every
+    // assertion above passes, and one font-metric drift away from silently
+    // ellipsizing a title the API declares legal. That is the state red team
+    // found. Asserting the ceiling is at least double the measured worst case
+    // is what makes the slack a property rather than a coincidence.
+    expect(
+      lines.length * 2,
+      `the worst legal title renders on ${lines.length} lines, so MAX_FINDING_HEADING_LINES must be at least ${lines.length * 2}, not ${MAX_FINDING_HEADING_LINES}`,
+    ).toBeLessThanOrEqual(MAX_FINDING_HEADING_LINES);
   });
 
   // AC2, and it is asserted from SOURCE TEXT because rendered output cannot

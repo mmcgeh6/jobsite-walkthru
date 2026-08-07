@@ -191,7 +191,7 @@ const FINDING_CARD_BAR_HEIGHT = 12;
  * and not the other is what silently loses text: the bar would stop while
  * `text()` kept going, printing white on white below it.
  */
-const MAX_FINDING_HEADING_LINES = 16;
+export const MAX_FINDING_HEADING_LINES = 16;
 /**
  * LOCATION and its value through the first line of the deficiency text.
  *
