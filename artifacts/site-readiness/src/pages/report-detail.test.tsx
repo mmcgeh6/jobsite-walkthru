@@ -92,6 +92,13 @@ beforeEach(() => {
   // useRoute("/reports/:id") reads the real location, and wouter routes in
   // process, so setting the URL is all the routing this needs.
   window.history.pushState({}, "", "/reports/5");
+  // Same reason report-editors.test.tsx and add-finding.test.tsx do it: jsdom
+  // keeps sessionStorage for the whole FILE, and the draft stash lives there.
+  // A draft left by an earlier test renders a second role="status" ("Unsaved
+  // changes"), which turns the single-match findByRole queries below into an
+  // ambiguity failure that has nothing to do with what they test. Raised by
+  // the CodeRabbit CLI.
+  window.sessionStorage.clear();
 });
 
 describe("ReportDetail findings order", () => {
