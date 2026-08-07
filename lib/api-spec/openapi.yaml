@@ -2,6 +2,66 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.7.0 changes no field and no operation. What it changes is the ORDER the
+  # findings array comes back in, and therefore the values of display_order for
+  # the same unchanged rows: findings now group by readiness (NOT READY, then
+  # PARTIALLY READY, then COMPLETE) rather than by walkthrough sequence, which
+  # is only the tiebreak within a group now. Card 86bb8wwwz, from the client
+  # call of 2026-08-04: a general contractor reads the first pages of a long
+  # report, and a COMPLETE finding landing there reads as "the job is done".
+  #
+  # No schema diff, so the generated client and the compiler notice nothing.
+  # That is the whole hazard: a consumer that sorted the array itself, or that
+  # treated display_order as the video sequence, is now wrong and still
+  # typechecks. This project's own frontend renders the array as given and
+  # needed no change. Any other consumer has to be read rather than trusted.
+  #
+  # Not breaking on the WIRE, and the minor bump is right for pre-1.0, but note
+  # that 0.5.0 below is labelled BREAKING for the same class of change: the
+  # meaning of an integer field moving under an unchanged type. The difference
+  # is what the field addresses. Finding.id names a row, so a caller that PATCHes
+  # the wrong number edits the wrong finding; display_order names nothing and is
+  # only ever printed, so a caller holding a stale one shows a wrong label
+  # rather than corrupting data. That is why the two are graded differently.
+  #
+  # WHAT THIS DEPLOY DOES NOT DO: it does not touch any PDF already on disk.
+  # ensureFreshPdf treats a stored file as current when pdf_revision equals the
+  # row's revision, and a code change moves neither, so every report rendered
+  # before this ships keeps serving the old video-sequence order and the old
+  # "#N" numbering until its next edit. Measured at deploy time: 8 of 11
+  # production reports have mixed statuses AND a cached PDF, so 8 documents
+  # disagree with the screen showing them. The repair runs AFTER this deploy
+  # rather than as a migration: Render applies migrations BEFORE the new image
+  # is live, so a download in that window rebuilds through the OLD code and
+  # re-stamps the row fresh, silently eating the repair. Tracked as card
+  # 86bb9bv7c, and that card has one more decision to make than it looks:
+  #
+  #   `UPDATE reports SET pdf_revision = NULL` invalidates the file but moves
+  #   neither `revision` nor `updated_at`, so the rebuilt document prints the
+  #   SAME "Revision N | Updated <date>" line as the copy a general contractor
+  #   is already holding, with different content and different "#N" numbering
+  #   underneath. That line exists precisely to stop two copies of one report
+  #   being indistinguishable. `revision = revision + 1` invalidates through the
+  #   same check AND changes what the document says it is, at the cost of
+  #   reading as an edit nobody made. Neither is obviously right; picking one
+  #   silently is what is wrong.
+  #
+  # Rolling the API back alone: new JSON goes back to the old order and a new
+  # bundle renders it faithfully, so the JSON path is honest. The PDF path is
+  # not symmetric. Any PDF re-rendered while 0.7.0 was live stays on disk, still
+  # satisfies the freshness check, and keeps serving readiness order to a
+  # rolled-back app showing video order. A rollback therefore has to invalidate
+  # stored PDFs too, by the same statement above.
+  #
+  # One consequence worth stating because it reaches the client rather than the
+  # code: "#N" stops being durable. Before 0.7.0 display_order was finding_order,
+  # nothing ever changed it (createFinding appends at max+1, and there is no
+  # delete route), so a finding's printed number was permanent and a GC could
+  # quote "finding #3" in an email. Now the commonest edit there is, marking a
+  # finding COMPLETE, renumbers most of the report. #N is a position within one
+  # revision, not a reference. Whether that needs anything on the client side is
+  # a product question, not an API one.
+  #
   # 0.6.0 is additive: createFinding is new, and Finding.timestamp becomes
   # nullable. A client that never adds a finding sees no change except that it
   # must now handle a null timestamp, which only a manually added finding can
@@ -57,7 +117,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.6.0
+  version: 0.7.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -536,9 +596,14 @@ paths:
       description: >
         A PM photographs things on a jobsite that they never narrate, and until
         this existed there was no way to get them into the report. The finding
-        is appended to the end of the report and renders identically to one
-        Gemini wrote: the general contractor reading the PDF cannot tell them
-        apart, and is not meant to.
+        renders identically to one Gemini wrote: the general contractor reading
+        the PDF cannot tell them apart, and is not meant to.
+
+        It takes the LAST walkthrough position (finding_order = max + 1), which
+        since 0.7.0 is no longer the same thing as appearing last. The report is
+        presented grouped by readiness, so a finding added as NOT READY on a
+        report of completed work comes back FIRST. Where it lands, and what
+        display_order it gets, follow from the status the PM picked.
 
         The photo is optional. A PM may want to record something they observed
         but did not photograph, and refusing that would be a worse product for
@@ -572,11 +637,13 @@ paths:
       responses:
         "201":
           description: >
-            The parent report as it now stands, with the new finding last. The
-            whole report rather than the finding alone, matching both PATCH
-            operations: the caller needs the new revision, and rebuilding a
-            partial view from a fragment is how a client starts disagreeing with
-            the server about what it is showing.
+            The parent report as it now stands, with the new finding in the
+            position its readiness status gives it rather than at the end; see
+            Finding.display_order for the ordering rule. The whole report rather
+            than the finding alone, matching both PATCH operations: the caller
+            needs the new revision, and rebuilding a partial view from a
+            fragment is how a client starts disagreeing with the server about
+            what it is showing.
           content:
             application/json:
               schema:
@@ -986,9 +1053,10 @@ components:
         moment in the video to point at, and letting a PM type one would invite
         a number that indexes nothing. The server stores null.
 
-        display_order is absent for the same kind of reason: the finding is
-        appended, and the server owns the position because it is the only party
-        that knows what is already there.
+        display_order is absent for the same kind of reason, and since 0.7.0 a
+        stronger one: it is not where the row was inserted, it is a position
+        derived from a readiness sort across the WHOLE report, so the server is
+        the only party that can compute it at all.
       properties:
         photo:
           type: string
@@ -1095,7 +1163,19 @@ components:
           description: >-
             Position within the report, 1-based. This is the number the PDF
             prints as "#N" and the only one a reader ever sees. It is NOT an
-            identifier: inserting a finding renumbers everything below it.
+            identifier: inserting a finding renumbers everything below it, and
+            so does editing a finding's status.
+
+            The findings array is returned in this order, and that order is
+            grouped by readiness since 0.7.0: every NOT READY finding, then
+            every PARTIALLY READY one, then every COMPLETE one, with the
+            walkthrough sequence preserved inside each group. A client must
+            render the array as given rather than sorting it, or the app and the
+            downloaded PDF describe the same report in two different orders.
+
+            A status a client does not recognise sorts FIRST, above NOT READY,
+            deliberately: an unrecognised grade is a data problem, and burying
+            it under the completed work is how it stays unnoticed.
         timestamp:
           type: ["string", "null"]
           description: >-

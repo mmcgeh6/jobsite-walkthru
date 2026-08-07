@@ -669,3 +669,167 @@ describe("the detail response after the id change", () => {
     expect(res.body.findings[0].display_order).toBe(1);
   });
 });
+
+// Card 86bb8wwwz. The PDF reads findings through a DIFFERENT query
+// (loadReportDocument in lib/report-document.ts), so these expectations are
+// deliberately mirrored by "readiness ordering" in report-document.test.ts,
+// against the same fixture shape and the same expected sequence. If one path
+// drifts, one of the two goes red. That mirroring is the only thing standing
+// between this feature and a PDF that disagrees with the screen showing it.
+describe("the detail response orders findings by readiness", () => {
+  const row = (
+    id: number,
+    findingOrder: number,
+    status: string,
+    title: string,
+  ) => ({
+    id,
+    reportId: 5,
+    findingOrder,
+    timestamp: "00:42",
+    title,
+    location: "East bay",
+    description: "Undercut",
+    status,
+    trade: null,
+    screenshotPath: null,
+  });
+
+  const mixedReport = () => [
+    [
+      {
+        report: reportRow,
+        ownerName: "Garrett Harman",
+        projectName: "Perry's",
+      },
+    ],
+    // Video order, statuses interleaved, which is what a walkthrough produces.
+    [
+      row(11, 1, "COMPLETE", "hood cleared"),
+      row(12, 2, "NOT READY", "slab undercut"),
+      row(13, 3, "PARTIALLY READY", "trim part-fitted"),
+      row(14, 4, "COMPLETE", "gas line signed off"),
+      row(15, 5, "NOT READY", "no handrail"),
+    ],
+  ];
+
+  it("groups NOT READY, then PARTIALLY READY, then COMPLETE", async () => {
+    queryResults = mixedReport();
+
+    const res = await request(app).get("/5");
+
+    expect(res.status).toBe(200);
+    expect(res.body.findings.map((f: { title: string }) => f.title)).toEqual([
+      "slab undercut",
+      "no handrail",
+      "trim part-fitted",
+      "hood cleared",
+      "gas line signed off",
+    ]);
+  });
+
+  it("numbers display_order 1..n in the order the page renders", async () => {
+    queryResults = mixedReport();
+
+    const res = await request(app).get("/5");
+
+    // Pairs rather than bare numbers: a route that emitted 1..n against the
+    // wrong sequence would pass an assertion on the numbers alone.
+    expect(
+      res.body.findings.map((f: { display_order: number; title: string }) => [
+        f.display_order,
+        f.title,
+      ]),
+    ).toEqual([
+      [1, "slab undercut"],
+      [2, "no handrail"],
+      [3, "trim part-fitted"],
+      [4, "hood cleared"],
+      [5, "gas line signed off"],
+    ]);
+  });
+
+  it("keeps id as the row id while display_order moves", async () => {
+    queryResults = mixedReport();
+
+    const res = await request(app).get("/5");
+
+    // The distinction card 86bb0vk99 introduced, re-checked under the new
+    // ordering: id addresses a row and must not move, display_order describes a
+    // position and must. Finding 12 sits first now, and is still id 12.
+    expect(res.body.findings[0]).toMatchObject({ id: 12, display_order: 1 });
+    expect(res.body.findings[4]).toMatchObject({ id: 14, display_order: 5 });
+  });
+
+  it("puts a finding whose status drifted out of the vocabulary first", async () => {
+    queryResults = [
+      [
+        {
+          report: reportRow,
+          ownerName: "Garrett Harman",
+          projectName: "Perry's",
+        },
+      ],
+      [
+        row(11, 1, "COMPLETE", "hood cleared"),
+        row(12, 2, "NOT STARTED", "drifted"),
+        row(13, 3, "NOT READY", "slab undercut"),
+      ],
+    ];
+
+    const res = await request(app).get("/5");
+
+    expect(res.body.findings.map((f: { title: string }) => f.title)).toEqual([
+      "drifted",
+      "slab undercut",
+      "hood cleared",
+    ]);
+  });
+
+  it("returns the reordered list from the finding PATCH itself", async () => {
+    // AC3: a status edit moves the finding to its new group without a reload.
+    // The frontend does that by replacing its cache with THIS response, so the
+    // route answering with a stale order would break it even though the GET is
+    // correct.
+    //
+    // The rows the response builder reads BACK have to carry the edit, or this
+    // proves nothing. Feeding it the pre-edit fixture would make the expected
+    // order identical to the GET test's, which is exactly the order a route
+    // that ignored the write would also return. Finding 12 is therefore
+    // COMPLETE here, matching what the re-read sees after the transaction
+    // commits, and it is asserted to have MOVED. Caught by codex review.
+    returningResults = [[{ id: 5 }], [{ id: 12 }]];
+    queryResults = [
+      [
+        {
+          report: reportRow,
+          ownerName: "Garrett Harman",
+          projectName: "Perry's",
+        },
+      ],
+      [
+        row(11, 1, "COMPLETE", "hood cleared"),
+        row(12, 2, "COMPLETE", "slab undercut"),
+        row(13, 3, "PARTIALLY READY", "trim part-fitted"),
+        row(14, 4, "COMPLETE", "gas line signed off"),
+        row(15, 5, "NOT READY", "no handrail"),
+      ],
+    ];
+
+    const res = await request(app)
+      .patch("/5/findings/12")
+      .send({ expected_revision: 2, status: "COMPLETE" });
+
+    expect(res.status).toBe(200);
+    // "slab undercut" led the list before the edit and is now SECOND in the
+    // COMPLETE group (fourth overall), behind "hood cleared" on finding_order.
+    // The only finding still NOT READY leads.
+    expect(res.body.findings.map((f: { title: string }) => f.title)).toEqual([
+      "no handrail",
+      "trim part-fitted",
+      "hood cleared",
+      "slab undercut",
+      "gas line signed off",
+    ]);
+  });
+});

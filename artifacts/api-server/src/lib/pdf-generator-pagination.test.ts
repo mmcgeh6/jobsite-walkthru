@@ -479,3 +479,73 @@ describe("drawnLabelY", () => {
     );
   });
 });
+
+/**
+ * Card 86bb8wwwz put the readiness ordering in ONE place, orderFindingsForDisplay,
+ * which runs before the renderer ever sees the document. That only holds while
+ * the renderer prints the array it is handed, in the order it is handed, with
+ * the numbers it is handed.
+ *
+ * A sort added in here would look like a fix and would be a second
+ * implementation of the ordering, which is precisely what the card was written
+ * to avoid. It lives in this file rather than pdf-generator-text.test.ts because
+ * this is where the harness that reads bytes back out of a PDF is.
+ */
+describe("generatePdf does not reorder or renumber what it is given", () => {
+  it("prints the findings in array order, not in status order", async () => {
+    // Deliberately NOT grouped: COMPLETE first. If the renderer sorted by
+    // readiness on its own, it would flip these two and the assertion would
+    // fail, which is the whole point of the fixture being "wrong" this way.
+    const document: ReportDocument = {
+      ...baseDocument,
+      findings: [
+        {
+          ...baseDocument.findings[0],
+          displayOrder: 1,
+          title: "Hood cleared",
+          status: "COMPLETE",
+        },
+        {
+          ...baseDocument.findings[0],
+          displayOrder: 2,
+          title: "Slab undercut",
+          status: "NOT READY",
+        },
+      ],
+    };
+
+    const text = pageTexts(await render(document, "array-order.pdf")).join(
+      "\n",
+    );
+
+    expect(text).toContain("#1");
+    expect(text).toContain("HOOD CLEARED");
+    expect(text).toContain("#2");
+    expect(text).toContain("SLAB UNDERCUT");
+    // Position, not just presence. Both headings appear either way; only their
+    // order distinguishes a renderer that sorted from one that did not.
+    expect(text.indexOf("HOOD CLEARED")).toBeLessThan(
+      text.indexOf("SLAB UNDERCUT"),
+    );
+  });
+
+  it("prints the displayOrder it was given rather than recomputing one", async () => {
+    // The numbers are the caller's, and they are 4 and 7 here so that a
+    // renderer counting its own loop index would print 1 and 2 and fail.
+    const document: ReportDocument = {
+      ...baseDocument,
+      findings: [
+        { ...baseDocument.findings[0], displayOrder: 4, title: "Fourth" },
+        { ...baseDocument.findings[0], displayOrder: 7, title: "Seventh" },
+      ],
+    };
+
+    const text = pageTexts(await render(document, "given-numbers.pdf")).join(
+      "\n",
+    );
+
+    expect(text).toMatch(/#4\b/);
+    expect(text).toMatch(/#7\b/);
+    expect(text).not.toMatch(/#1\b/);
+  });
+});

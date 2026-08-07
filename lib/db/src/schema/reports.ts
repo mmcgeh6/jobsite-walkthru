@@ -141,6 +141,15 @@ export const findingsTable = pgTable(
     reportId: integer("report_id")
       .notNull()
       .references(() => reportsTable.id, { onDelete: "cascade" }),
+    // Where this finding fell in the walkthrough video, 1-based.
+    //
+    // NOT the "#N" the PDF prints, and not the order either surface renders in,
+    // since card 86bb8wwwz. Findings group by readiness status first and this is
+    // only the tiebreak inside a group; the number a reader sees is a position
+    // computed after that sort (see api-server's finding-order.ts). A status
+    // edit therefore moves a finding and changes its printed number while
+    // leaving this column alone, which is deliberate: it is the one stable
+    // sequence in the report and the unique index below depends on it.
     findingOrder: integer("finding_order").notNull(),
     // Where in the walkthrough video this finding was narrated, and NULL when
     // there is no such moment. Nullable since card 86bb0vk99, which lets a PM
@@ -186,10 +195,18 @@ export const findingsTable = pgTable(
     // that adds a feature: rolling this card back should not also have to
     // restore an index, and the write cost on a table this size is nothing.
     index("findings_report_id_idx").on(table.reportId),
-    // Two findings in one report cannot share a position. This is the "#N" the
-    // PDF prints and the order both the PDF and the detail page sort on, so a
-    // duplicate is not a tidiness problem: it makes the document's own numbering
-    // ambiguous and the sort non-deterministic between two identical requests.
+    // Two findings in one report cannot share a walkthrough position. A
+    // duplicate is not a tidiness problem: this column is the tiebreak both
+    // surfaces sort on inside a readiness group, so two rows sharing a value
+    // make that sort non-deterministic between two identical requests.
+    //
+    // This comment used to say the column was the "#N" the PDF prints and the
+    // order both surfaces sort on. Card 86bb8wwwz made both of those false; the
+    // printed number is now a position computed after a readiness sort. The
+    // migration that added this index (0009_manual_findings.sql) still carries
+    // the old wording and CANNOT be corrected, because a migration already on
+    // main is immutable here: editing it reaches only databases that never ran
+    // it. This is the copy to trust.
     //
     // Added with card 86bb0vk99, which introduces the first writer that computes
     // a position instead of enumerating one. The route computes

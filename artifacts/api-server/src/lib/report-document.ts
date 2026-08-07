@@ -1,6 +1,7 @@
 import { eq, asc } from "drizzle-orm";
 import { db, reportsTable, findingsTable, projectsTable } from "@workspace/db";
 import type { SiteStatus } from "./status-vocabulary";
+import { orderFindingsForDisplay } from "./finding-order";
 
 /**
  * Everything the PDF renderer needs, in a shape that owes nothing to where it
@@ -17,7 +18,14 @@ import type { SiteStatus } from "./status-vocabulary";
  * nullable it is because the column is.
  */
 export interface ReportDocumentFinding {
-  /** 1-based position within the report. This is the "#N" the PDF prints. */
+  /**
+   * 1-based position within the report. This is the "#N" the PDF prints.
+   *
+   * A computed position since card 86bb8wwwz, NOT `finding_order`, which it used
+   * to be straight through. Findings group by readiness status first (see
+   * finding-order.ts) and `finding_order` is only the sequence inside a group,
+   * so the two stopped agreeing the moment a report had mixed statuses.
+   */
   displayOrder: number;
   /**
    * MM:SS into the walkthrough video, or null when there is no such moment.
@@ -110,10 +118,18 @@ export async function loadReportDocument(
         .select()
         .from(findingsTable)
         .where(eq(findingsTable.reportId, reportId))
-        // Explicit asc, and ordered on the same column the detail route orders
-        // on. The PDF prints these numbers as "#N"; a document whose findings
-        // are in a different order from the web page showing the same report is
-        // the exact kind of quiet inconsistency this module exists to prevent.
+        // This is the WITHIN-GROUP sequence, not the order the document is read
+        // in. Since card 86bb8wwwz the findings group by readiness status first,
+        // and that ordering lives in orderFindingsForDisplay because the web
+        // app reads findings through a different query (buildReportResponse in
+        // routes/reports.ts) and the two have to agree. Do not add a status
+        // clause here without deleting the one there; a second implementation
+        // is the bug that function exists to prevent.
+        //
+        // Kept explicit rather than dropped: the helper does its own
+        // finding_order tiebreak, so this is not load bearing for correctness,
+        // but an unordered read makes every debugging session start by
+        // wondering whether the rows arrived in a stable order.
         .orderBy(asc(findingsTable.findingOrder));
 
       return buildDocument(report, projectName, findings);
@@ -139,15 +155,17 @@ function buildDocument(
     actionItemsForGc: report.actionItemsForGc,
     revision: report.revision,
     updatedAt: report.updatedAt,
-    findings: findings.map((f) => ({
-      displayOrder: f.findingOrder,
-      timestamp: f.timestamp,
-      title: f.title,
-      location: f.location,
-      description: f.description,
-      status: f.status as SiteStatus,
-      trade: f.trade,
-      screenshotPath: f.screenshotPath,
-    })),
+    findings: orderFindingsForDisplay(findings).map(
+      ({ row: f, displayOrder }) => ({
+        displayOrder,
+        timestamp: f.timestamp,
+        title: f.title,
+        location: f.location,
+        description: f.description,
+        status: f.status as SiteStatus,
+        trade: f.trade,
+        screenshotPath: f.screenshotPath,
+      }),
+    ),
   };
 }
