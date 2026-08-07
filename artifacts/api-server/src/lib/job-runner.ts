@@ -11,6 +11,7 @@ import {
 import { runReportPipeline } from "./report-pipeline";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
+import { captureJobError } from "./observability";
 
 /**
  * In-process background runner for report generation.
@@ -68,6 +69,10 @@ const GENERIC_FAILURE =
 const INTERRUPTED_FAILURE =
   "Processing was interrupted by a server restart more than once, so it was stopped. Please upload the video again.";
 
+// One Sentry event per drain-loop OUTAGE, not per 30s retry; cleared by the
+// next clean drain. See the capture in kickJobRunner.
+let drainCrashReported = false;
+
 /**
  * Ask the runner to look for work. Safe to call from a request handler: it never
  * throws and never blocks, it just makes sure a drain is in flight.
@@ -79,17 +84,29 @@ export function kickJobRunner(): void {
     wakeRequested = true;
     return;
   }
-  void drain().catch((err) => {
-    // drain() already handles per-job failures. Reaching here means the loop
-    // itself broke, a database blip on the claim query being the realistic
-    // cause.
-    logger.error({ err }, "job runner drain loop crashed");
-    // Nothing else retries. Without this, a job that was enqueued successfully
-    // sits queued until an unrelated upload happens to wake the runner, or the
-    // service restarts, and the PM watches a bar that never moves. unref'd so a
-    // pending retry can never hold the process open during a shutdown.
-    setTimeout(kickJobRunner, DRAIN_RETRY_MS).unref();
-  });
+  void drain()
+    .then(() => {
+      // A clean drain re-arms the capture below, so a NEW outage reports
+      // again while a sustained one doesn't emit an event every 30s retry
+      // (quota discipline; the events would group into one issue but each
+      // still counts). (review)
+      drainCrashReported = false;
+    })
+    .catch((err) => {
+      // drain() already handles per-job failures. Reaching here means the
+      // loop itself broke, a database blip on the claim query being the
+      // realistic cause.
+      logger.error({ err }, "job runner drain loop crashed");
+      if (!drainCrashReported) {
+        drainCrashReported = true;
+        captureJobError(err, "drain_loop");
+      }
+      // Nothing else retries. Without this, a job that was enqueued successfully
+      // sits queued until an unrelated upload happens to wake the runner, or the
+      // service restarts, and the PM watches a bar that never moves. unref'd so a
+      // pending retry can never hold the process open during a shutdown.
+      setTimeout(kickJobRunner, DRAIN_RETRY_MS).unref();
+    });
 }
 
 async function drain(): Promise<void> {
@@ -190,7 +207,10 @@ async function runJob(job: ReportJob): Promise<void> {
     outcome = { reportId };
   } catch (err) {
     // The real error goes to the server log; the PM gets a fixed sentence.
+    // Sentry gets the real error too — pino never forwards it, and this is
+    // the failure the PM actually feels in the field. (ClickUp 86bba0335)
     logger.error({ err, jobId: job.id }, "Report generation failed");
+    captureJobError(err, "report_generation", job.id);
     outcome = { error: GENERIC_FAILURE };
   }
 
@@ -210,6 +230,7 @@ async function runJob(job: ReportJob): Promise<void> {
       { err, jobId: job.id, videoPath: job.videoPath },
       "could not record the final state of a finished job; keeping its video for the boot reconcile",
     );
+    captureJobError(err, "job_finalize", job.id);
     return;
   }
 

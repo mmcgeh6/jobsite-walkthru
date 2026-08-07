@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+import { sentryVitePlugin } from "@sentry/vite-plugin";
 
 const rawPort = process.env.PORT;
 
@@ -45,11 +46,45 @@ export default defineConfig({
           ),
         ]
       : []),
+    // Sentry source-map upload (ClickUp 86bba0335). Upload happens ONLY when
+    // SENTRY_AUTH_TOKEN is present — the Render build env, with a token
+    // scoped to the tme-frontend project only. Local builds are unaffected.
+    // deleteFilesAfterUpload keeps the maps out of the deployed bundle, so
+    // readable stack traces exist in Sentry without shipping source publicly.
+    sentryVitePlugin({
+      org: "the-ai-consulting-lab",
+      project: "tme-frontend",
+      authToken: process.env.SENTRY_AUTH_TOKEN,
+      disable: !process.env.SENTRY_AUTH_TOKEN,
+      telemetry: false,
+      release: process.env.RENDER_GIT_COMMIT
+        ? { name: `tme-frontend@${process.env.RENDER_GIT_COMMIT}` }
+        : undefined,
+      sourcemaps: {
+        // Rooted on this file's dir, not process.cwd(): the build is invoked
+        // via pnpm --filter from the repo root on Render. (coderabbit)
+        filesToDeleteAfterUpload: [
+          path.resolve(import.meta.dirname, "dist/public/**/*.map"),
+        ],
+      },
+    }),
   ],
+  // The deploy commit, embedded so runtime events carry the same release the
+  // uploaded source maps were registered under. When Render's var is absent
+  // (local/dev builds) this inlines the literal `undefined`, and the typeof
+  // guard in lib/observability.ts falls back to "dev". (review)
+  define: {
+    __SENTRY_RELEASE__: JSON.stringify(process.env.RENDER_GIT_COMMIT),
+  },
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "src"),
-      "@assets": path.resolve(import.meta.dirname, "..", "..", "attached_assets"),
+      "@assets": path.resolve(
+        import.meta.dirname,
+        "..",
+        "..",
+        "attached_assets",
+      ),
     },
     dedupe: ["react", "react-dom"],
   },
@@ -57,6 +92,11 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true,
+    // Maps exist ONLY when the Sentry upload will consume (and then delete)
+    // them. "hidden" alone is not enough: with the plugin disabled (no
+    // token), filesToDeleteAfterUpload never runs and a static deploy would
+    // serve the .map files. (codex)
+    sourcemap: process.env.SENTRY_AUTH_TOKEN ? "hidden" : false,
   },
   server: {
     port,

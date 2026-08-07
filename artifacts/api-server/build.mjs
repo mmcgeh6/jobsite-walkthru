@@ -29,6 +29,13 @@ async function buildAll() {
     // - use path traversal to read files (e.g. @google-cloud/secret-manager loads sibling .proto files)
     external: [
       "*.node",
+      // Bundling @sentry/node emits top-level imports of its @opentelemetry/*
+      // transitive deps, which the existing @opentelemetry/* external below
+      // leaves unresolvable from dist/ under pnpm's isolated node_modules —
+      // the bundle then dies at link time, before any env guard runs. As a
+      // direct dependency it resolves fine at runtime. (red team, verified
+      // by booting the artifact both ways)
+      "@sentry/node",
       "sharp",
       "better-sqlite3",
       "sqlite3",
@@ -109,7 +116,7 @@ async function buildAll() {
     sourcemap: "linked",
     plugins: [
       // pino relies on workers to handle logging, instead of externalizing it we use a plugin to handle it
-      esbuildPluginPino({ transports: ["pino-pretty"] })
+      esbuildPluginPino({ transports: ["pino-pretty"] }),
     ],
     // Make sure packages that are cjs only (e.g. express) but are bundled continue to work in our esm output file
     banner: {
