@@ -44,6 +44,7 @@ import {
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
+import { orderFindingsForDisplay } from "../lib/finding-order";
 
 const router = Router();
 
@@ -545,6 +546,12 @@ async function buildReportResponse(reportId: number) {
         .select()
         .from(findingsTable)
         .where(eq(findingsTable.reportId, reportId))
+        // The WITHIN-GROUP sequence, not the order the page renders in. Since
+        // card 86bb8wwwz findings group by readiness status first, and that
+        // ordering lives in orderFindingsForDisplay because the PDF reads
+        // findings through a different query (report-document.ts) and the two
+        // have to agree. Do not add a status clause here without deleting the
+        // one there.
         .orderBy(asc(findingsTable.findingOrder));
 
       return { ...found, findings };
@@ -562,23 +569,28 @@ async function buildReportResponse(reportId: number) {
     walkthrough_date: report.walkthroughDate,
     summary: report.summary,
     overall_status: report.overallStatus,
-    findings: findings.map((f) => ({
-      // The row id, and NOT findingOrder, which is what this field used to
-      // carry. It is what patchFinding addresses, so it has to survive a
-      // neighbour being inserted or removed; a position does not. See the
-      // 0.5.0 note in openapi.yaml.
-      id: f.id,
-      display_order: f.findingOrder,
-      timestamp: f.timestamp,
-      title: f.title,
-      location: f.location,
-      description: f.description,
-      status: f.status,
-      trade: f.trade,
-      screenshot_url: f.screenshotPath
-        ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
-        : null,
-    })),
+    findings: orderFindingsForDisplay(findings).map(
+      ({ row: f, displayOrder }) => ({
+        // The row id, and NOT findingOrder, which is what this field used to
+        // carry. It is what patchFinding addresses, so it has to survive a
+        // neighbour being inserted or removed; a position does not. See the
+        // 0.5.0 note in openapi.yaml.
+        id: f.id,
+        // The computed position, and NOT findingOrder either, since card
+        // 86bb8wwwz. finding_order is now only the sequence within a status
+        // group; the number a reader sees is where the finding actually sits.
+        display_order: displayOrder,
+        timestamp: f.timestamp,
+        title: f.title,
+        location: f.location,
+        description: f.description,
+        status: f.status,
+        trade: f.trade,
+        screenshot_url: f.screenshotPath
+          ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
+          : null,
+      }),
+    ),
     action_items_for_gc: report.actionItemsForGc as string[],
     created_at: report.createdAt.toISOString(),
     // Unconditional since 0.5.0, and that is a fix rather than a tidy-up.

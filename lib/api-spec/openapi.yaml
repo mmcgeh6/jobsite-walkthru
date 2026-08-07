@@ -2,6 +2,24 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.7.0 changes no field and no operation. What it changes is the ORDER the
+  # findings array comes back in, and therefore the values of display_order for
+  # the same unchanged rows: findings now group by readiness (NOT READY, then
+  # PARTIALLY READY, then COMPLETE) rather than by walkthrough sequence, which
+  # is only the tiebreak within a group now. Card 86bb8wwwz, from the client
+  # call of 2026-08-04: a general contractor reads the first pages of a long
+  # report, and a COMPLETE finding landing there reads as "the job is done".
+  #
+  # No schema diff, so the generated client and the compiler notice nothing.
+  # That is the whole hazard: a consumer that sorted the array itself, or that
+  # treated display_order as the video sequence, is now wrong and still
+  # typechecks. This project's own frontend renders the array as given and
+  # needed no change. Any other consumer has to be read rather than trusted.
+  #
+  # Not breaking on the wire, and deliberately not additive-forward either:
+  # rolling the API back alone returns the old order to a new bundle, which
+  # renders it faithfully and is simply the old behaviour, so nothing lies.
+  #
   # 0.6.0 is additive: createFinding is new, and Finding.timestamp becomes
   # nullable. A client that never adds a finding sees no change except that it
   # must now handle a null timestamp, which only a manually added finding can
@@ -57,7 +75,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.6.0
+  version: 0.7.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1095,7 +1113,19 @@ components:
           description: >-
             Position within the report, 1-based. This is the number the PDF
             prints as "#N" and the only one a reader ever sees. It is NOT an
-            identifier: inserting a finding renumbers everything below it.
+            identifier: inserting a finding renumbers everything below it, and
+            so does editing a finding's status.
+
+            The findings array is returned in this order, and that order is
+            grouped by readiness since 0.7.0: every NOT READY finding, then
+            every PARTIALLY READY one, then every COMPLETE one, with the
+            walkthrough sequence preserved inside each group. A client must
+            render the array as given rather than sorting it, or the app and the
+            downloaded PDF describe the same report in two different orders.
+
+            A status a client does not recognise sorts FIRST, above NOT READY,
+            deliberately: an unrecognised grade is a data problem, and burying
+            it under the completed work is how it stays unnoticed.
         timestamp:
           type: ["string", "null"]
           description: >-

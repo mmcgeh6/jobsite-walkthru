@@ -3,14 +3,16 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.6.0
+ * OpenAPI spec version: 0.7.0
  */
 import type { FindingStatus } from './findingStatus';
 
 export interface Finding {
   /** The finding's own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for. */
   id: number;
-  /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it. */
+  /** Position within the report, 1-based. This is the number the PDF prints as "#N" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it, and so does editing a finding's status.
+  The findings array is returned in this order, and that order is grouped by readiness since 0.7.0: every NOT READY finding, then every PARTIALLY READY one, then every COMPLETE one, with the walkthrough sequence preserved inside each group. A client must render the array as given rather than sorting it, or the app and the downloaded PDF describe the same report in two different orders.
+  A status a client does not recognise sorts FIRST, above NOT READY, deliberately: an unrecognised grade is a data problem, and burying it under the completed work is how it stays unnoticed. */
   display_order: number;
   /**
      * Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and "N/A" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.

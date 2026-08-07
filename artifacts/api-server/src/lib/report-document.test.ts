@@ -162,13 +162,87 @@ describe("loadReportDocument", () => {
     });
   });
 
-  it("orders findings by position, ascending", async () => {
+  it("reads findings in finding_order, which is the within-group sequence", async () => {
     await loadReportDocument(5);
 
-    // Asserted rather than assumed: the PDF prints these as "#1, #2, #3", so a
-    // document ordered differently from the detail page describes the same
-    // findings in a different sequence with no error anywhere.
+    // Since card 86bb8wwwz this is no longer the order the document is read in:
+    // orderFindingsForDisplay groups by readiness status on top of it. It is
+    // still asserted because an unordered read makes the within-group sequence
+    // depend on whatever Postgres felt like returning.
     expect(builderCalls).toContain("orderBy:findings.findingOrder asc");
+  });
+
+  // Card 86bb8wwwz. The web app reads findings through a DIFFERENT query
+  // (buildReportResponse in routes/reports.ts), so these expectations are
+  // deliberately mirrored by "the detail response orders findings" in
+  // reports-patch.test.ts, against the same fixture shape and the same expected
+  // sequence. If one path drifts, one of the two goes red.
+  describe("readiness ordering", () => {
+    const row = (
+      id: number,
+      findingOrder: number,
+      status: string,
+      title: string,
+    ) => ({ ...finding, id, findingOrder, status, title });
+
+    beforeEach(() => {
+      // Deliberately arriving in video order with the statuses interleaved,
+      // which is what a real walkthrough produces.
+      findingRows = [
+        row(11, 1, "COMPLETE", "hood cleared"),
+        row(12, 2, "NOT READY", "slab undercut"),
+        row(13, 3, "PARTIALLY READY", "trim part-fitted"),
+        row(14, 4, "COMPLETE", "gas line signed off"),
+        row(15, 5, "NOT READY", "no handrail"),
+      ];
+    });
+
+    it("groups NOT READY, then PARTIALLY READY, then COMPLETE", async () => {
+      const document = await loadReportDocument(5);
+
+      expect(document?.findings.map((f) => f.title)).toEqual([
+        "slab undercut",
+        "no handrail",
+        "trim part-fitted",
+        "hood cleared",
+        "gas line signed off",
+      ]);
+    });
+
+    it("renumbers displayOrder to the position after the sort", async () => {
+      const document = await loadReportDocument(5);
+
+      // The whole point of the change: display_order used to be finding_order
+      // straight through, so these would read 2, 5, 3, 1, 4. Asserting the
+      // pairs rather than just the numbers means a mapper that produced 1..n in
+      // the WRONG order cannot pass.
+      expect(document?.findings.map((f) => [f.displayOrder, f.title])).toEqual([
+        [1, "slab undercut"],
+        [2, "no handrail"],
+        [3, "trim part-fitted"],
+        [4, "hood cleared"],
+        [5, "gas line signed off"],
+      ]);
+    });
+
+    it("puts a finding whose status drifted out of the vocabulary first", async () => {
+      findingRows = [
+        row(11, 1, "COMPLETE", "hood cleared"),
+        row(12, 2, "NOT STARTED", "drifted"),
+        row(13, 3, "NOT READY", "slab undercut"),
+      ];
+
+      const document = await loadReportDocument(5);
+
+      // Fail-safe, and the reason is in finding-order.ts: a drifted value that
+      // means the opposite of done must not sort below COMPLETE in a document a
+      // general contractor reads top down.
+      expect(document?.findings.map((f) => f.title)).toEqual([
+        "drifted",
+        "slab undercut",
+        "hood cleared",
+      ]);
+    });
   });
 
   it("reads both statements in ONE repeatable-read snapshot", async () => {
