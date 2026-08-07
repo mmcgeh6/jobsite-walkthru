@@ -51,11 +51,34 @@ export function revisionLine(
  * client deliverable: interpolating null gives `#3  null  |  TITLE`, a sentinel
  * like "N/A" invites the GC to ask what it means, and dropping only the value
  * leaves `#3    |  TITLE` with a stray pipe that reads as a rendering fault.
+ *
+ * Every run of whitespace in the title collapses to one space, and that is load
+ * bearing rather than tidiness. "One line" is this heading's whole contract, and
+ * the title behind it is free text: a PM types it, or a model returns it. Since
+ * card 86bb9wmw7 the heading's measured height drives the bar behind it, the
+ * advance to the status badge and the page-break reserve, so a title carrying
+ * line breaks stops being ugly and starts being wrong.
+ *
+ * Measured, not feared. A title of 200 newline characters passes the API's
+ * `maxLength: 200` untouched, and measured 2380 points: a dark bar three pages
+ * tall, and the finding's photograph drawn at y=2458 on a 792 point page, which
+ * is to say not on the deliverable at all.
+ *
+ * U+0085 is in the character class on purpose, and it is the whole reason this
+ * is a class rather than `\s`. pdfkit breaks on the UAX#14 mandatory set, and
+ * JavaScript's `\s` covers every member of it EXCEPT the next-line character:
+ * `/\s/.test("\u0085")` is false. Measured with 200 of each, collapsed and
+ * re-measured: LF, CR, VT, FF, U+2028 and U+2029 all come back as one line
+ * under `\s` alone, and U+0085 comes back as two hundred. Found by red team,
+ * after the `\s` version had already been reviewed and called correct.
  */
 export function findingHeading(
   finding: Pick<ReportDocumentFinding, "displayOrder" | "timestamp" | "title">,
 ): string {
-  const title = finding.title.toUpperCase();
+  const title = finding.title
+    .toUpperCase()
+    .replace(/[\s\u0085]+/g, " ")
+    .trim();
   if (!finding.timestamp) return `#${finding.displayOrder}  ${title}`;
   return `#${finding.displayOrder}  ${finding.timestamp}  |  ${title}`;
 }
@@ -98,13 +121,77 @@ const FINDING_CARD_GAP = 8;
  * production on 2026-08-06 carried at least one page whose whole content was
  * the word LOCATION.
  *
- * Keep each of these equal to the advance it names. They are a description of
- * the code below, not a tuning knob: raising the total until a symptom
- * disappears is what produces the next version of this bug.
+ * Keep each of these equal to the FIXED part of the advance it names. They are a
+ * description of the code below, not a tuning knob: raising the total until a
+ * symptom disappears is what produces the next version of this bug.
+ *
+ * The header is the one with a variable part. Since card 86bb9wmw7 a heading
+ * that wraps adds `headingOverflow` on top of the 18, at both the draw and the
+ * reserve, so the 234 quoted above is the one-line case and the floor.
  */
-const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18
+const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18 + headingOverflow
 const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
 const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
+
+/**
+ * The dark bar behind a finding's heading.
+ *
+ * A tight fit around one line of 10pt Helvetica-Bold on purpose, and the
+ * arithmetic is worth stating because 12 looks like it cannot hold a line that
+ * `heightOfString` calls 11.9. It can, because the two measure different things.
+ * The heading is inset 2 points into the bar, and the deepest ink a 10pt line
+ * can put on the page is ascender plus descender, 7.18 + 2.07 = 9.25 points at
+ * pdfkit 0.18.0's metrics. 2 + 9.25 = 11.25 sits inside 12 with 0.75 to spare.
+ * `heightOfString` returns 11.9 because it counts leading, which is space
+ * between lines rather than ink.
+ *
+ * That slack is thin and the inset is what spends it: an inset above 2.75 puts
+ * ink below the bar. This comment previously argued the fit from "the heading is
+ * uppercased so it has no descenders", which is not a property of the heading. A
+ * PM can type a title containing a comma, a semicolon or brackets, and
+ * `toUpperCase` leaves every one of them descending.
+ *
+ * Kept as the FLOOR rather than recomputed, so a heading that does not wrap
+ * renders exactly as it always has.
+ *
+ * Not to be confused with FINDING_HEADER_HEIGHT above, which is eleven lines
+ * away and describes the same visual element meaning something else: this is
+ * how tall the rectangle is PAINTED, that is how far the cursor ADVANCES past
+ * it. The two differ by the 6 points of white between the bar and the badge.
+ */
+const FINDING_CARD_BAR_HEIGHT = 12;
+
+/**
+ * The most a single heading is allowed to grow the layout.
+ *
+ * A ceiling rather than a length cap on the title, which card 86bb9wmw7 argued
+ * against and which this does not do: nothing is truncated until a heading is
+ * longer than every title the API will accept.
+ *
+ * It is here because the two writers of `findings.title` disagree about length.
+ * The PM-facing routes cap it at `maxLength: 200` in openapi.yaml; the Gemini
+ * path declares a plain string with no maximum, and the column is `text`.
+ * Without a ceiling, a model returning a 10,000 character title sizes a filled
+ * rectangle to 119,000 points.
+ *
+ * 16 is double the measured worst case, and the measurement is the point. This
+ * constant was 8 on the reasoning that "the worst title the API accepts measures
+ * four lines", which red team showed was wrong twice over. 200 characters of "W"
+ * is five lines, not four. And `maxLength` counts UTF-16 code units while
+ * `toUpperCase` can expand a code point 1:3, so 200 units of U+FB04 become 600
+ * characters and measure EXACTLY eight lines: a ceiling equal to its own worst
+ * case, reachable by paste from the PM route, held only by a floating point
+ * comparison of 95.19999999999999 against 95.20000000000005. Any font metric
+ * drift would have started ellipsizing titles the API declares legal.
+ *
+ * The reserve stays affordable at 16: overflow 178.5 gives a block reserve of
+ * 484.5 against the 664 a finding may claim on a fresh page.
+ *
+ * The DRAW is bounded to the same number, not just the arithmetic. Bounding one
+ * and not the other is what silently loses text: the bar would stop while
+ * `text()` kept going, printing white on white below it.
+ */
+export const MAX_FINDING_HEADING_LINES = 16;
 /**
  * LOCATION and its value through the first line of the deficiency text.
  *
@@ -361,6 +448,57 @@ export async function generatePdf(
             ? finding.screenshotPath
             : null;
 
+        // How far this heading runs PAST its first line, and zero for every
+        // heading short enough not to wrap.
+        //
+        // The heading is drawn with a wrapping width, so a long title runs onto
+        // a second line, and three things downstream used to assume it never
+        // did: the bar drawn behind it, the advance to the status badge, and the
+        // reserve below. The badge is a filled rectangle painted after the
+        // heading, so it covered the wrapped line rather than sitting under it
+        // (card 86bb9wmw7).
+        //
+        // Expressed as the OVERFLOW rather than as the total height so that the
+        // fixed numbers above stay the answer whenever nothing wraps. A heading
+        // on one line therefore renders byte for byte as it did before this
+        // change, which is what makes it safe to ship against reports already in
+        // a client's hands.
+        //
+        // The price, measured over 216 shapes rendered on both renderers rather
+        // than argued: headings of 32, 48 and 75 characters, which is the entire
+        // range that exists in production, moved the page count on 0 of 162
+        // shapes. An 86 character heading, which wraps, moved 10 of 54, always
+        // upward, for 6.9% more pages across that group and 1.7% overall. That
+        // cost is paid only by a document that was previously printing its own
+        // title underneath its status badge.
+        //
+        // Both measurements go through the same call with the same options, so a
+        // pdfkit metric change moves them together and cancels, instead of
+        // turning a font update into a silent layout shift. The font has to be
+        // selected BEFORE measuring: heightOfString reads the CURRENT font.
+        //
+        // The Math.max is unreachable today and no test can kill it, which is
+        // recorded here rather than left as an unexplained mutation survivor:
+        // findingHeading always returns at least "#N  TITLE", and a non-empty
+        // string is never shorter than one line, so the subtraction cannot go
+        // negative. It stays because the cost is nothing and the failure it
+        // would prevent is silent: a negative overflow shrinks both the bar and
+        // the reserve, which is this bug again with the sign flipped.
+        const headingText = findingHeading(finding);
+        const headingWidth = pageWidth - 12;
+        doc.fontSize(10).font("Helvetica-Bold");
+        const headingLineHeight = doc.heightOfString("X", {
+          width: headingWidth,
+        });
+        // Clamped to MAX_FINDING_HEADING_LINES, and the same `headingHeight` is
+        // handed to `text()` below so the ink and the arithmetic agree about
+        // where the heading ends.
+        const headingHeight = Math.min(
+          headingLineHeight * MAX_FINDING_HEADING_LINES,
+          doc.heightOfString(headingText, { width: headingWidth }),
+        );
+        const headingOverflow = Math.max(0, headingHeight - headingLineHeight);
+
         // What this finding needs before its detail block has somewhere to go.
         // Compare against maxY, which is where pdfkit itself breaks, rather
         // than page.height. With these margins they are 732 and 792, so the old
@@ -369,8 +507,14 @@ export async function generatePdf(
         // compares against page.height. It is not a live overflow there, since
         // its guards fire at 632 and 712 against a maxY of 732, but it is the
         // discredited convention and should not be copied from.)
+        //
+        // headingOverflow is in here for the same reason it is in the draw: a
+        // wrapped heading pushes everything below it down, and a reserve that
+        // ignored that would put the detail block past the bottom of the page
+        // and reopen the stranded label that PR #46 closed.
         const blockReserve =
           FINDING_HEADER_HEIGHT +
+          headingOverflow +
           (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
           FINDING_BADGE_HEIGHT +
           FINDING_DETAIL_MIN_HEIGHT;
@@ -381,19 +525,32 @@ export async function generatePdf(
 
         const cardY = doc.y + FINDING_CARD_GAP;
 
-        // Card background
-        doc.rect(60, cardY, pageWidth, 12).fill(primaryColor);
-
-        // Finding header
+        // Card background. Grows with the heading so a wrapped line still sits
+        // on the bar rather than on the white page below it.
         doc
-          .fontSize(10)
-          .fillColor("white")
-          .font("Helvetica-Bold")
-          .text(findingHeading(finding), 66, cardY + 2, {
-            width: pageWidth - 12,
-          });
+          .rect(60, cardY, pageWidth, FINDING_CARD_BAR_HEIGHT + headingOverflow)
+          .fill(primaryColor);
 
-        doc.y = cardY + 18;
+        // Finding header.
+        //
+        // fontSize and font are deliberately NOT restated here. The measurement
+        // above and this draw have to use one font, and restating it is exactly
+        // how the two would come to differ. Verified rather than assumed, in
+        // pdfkit 0.18.0: neither heightOfString, addPage, fill nor fillColor
+        // touches the current font, so Helvetica-Bold at 10 still holds here.
+        // The dependency is positional, so anything inserted between the two
+        // that selects a font breaks this silently.
+        //
+        // `height` bounds the ink to the same box the bar was sized for. Without
+        // it a heading past the ceiling keeps drawing below the bar, white on
+        // white, which loses text instead of showing it truncated.
+        doc.fillColor("white").text(headingText, 66, cardY + 2, {
+          width: headingWidth,
+          height: headingHeight,
+          ellipsis: true,
+        });
+
+        doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
         if (photoPath) {

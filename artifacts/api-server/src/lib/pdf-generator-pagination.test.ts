@@ -4,7 +4,11 @@ import os from "os";
 import path from "path";
 import zlib from "zlib";
 import sharp from "sharp";
-import { generatePdf, drawnLabelY } from "./pdf-generator";
+import {
+  generatePdf,
+  drawnLabelY,
+  MAX_FINDING_HEADING_LINES,
+} from "./pdf-generator";
 import type { ReportDocument } from "./report-document";
 
 // Regression: ISSUE-001 - the page footer appended a blank page per page.
@@ -122,6 +126,95 @@ function pageTexts(pdf: Buffer): string[] {
     }
     return text;
   });
+}
+
+/**
+ * Every drawn string with the coordinate it was drawn at, in draw order.
+ *
+ * pageTexts above recovers WHAT was printed and deliberately not WHERE, which is
+ * all its three callers need. Card 86bb9wmw7 is a bug about where: a wrapped
+ * heading and the badge painted over it produce exactly the same text.
+ *
+ * pdfkit emits `1 0 0 1 x y Tm` before each run, so tracking the most recent one
+ * and attributing the next `TJ` to it is the whole parser. The y is PDF space,
+ * which is bottom-up; `topDown` below converts.
+ */
+function textItems(pdf: Buffer): Array<{ x: number; y: number; text: string }> {
+  const items: Array<{ x: number; y: number; text: string }> = [];
+  for (const stream of pageStreams(pdf)) {
+    let x = NaN;
+    let y = NaN;
+    const token = /1 0 0 1 (-?[\d.]+) (-?[\d.]+) Tm|\[([^\]]*)\]\s*TJ/g;
+    let match: RegExpExecArray | null;
+    while ((match = token.exec(stream)) !== null) {
+      if (match[1] !== undefined) {
+        x = Number(match[1]);
+        y = Number(match[2]);
+        continue;
+      }
+      let text = "";
+      for (const hex of match[3].matchAll(/<([0-9a-fA-F]*)>/g)) {
+        text += Buffer.from(hex[1], "hex").toString("latin1");
+      }
+      if (text.trim()) items.push({ x, y, text });
+    }
+  }
+  return items;
+}
+
+/** Letter height, so a bottom-up PDF y reads as a distance from the top. */
+const PAGE_HEIGHT = 792;
+const topDown = (pdfY: number) => PAGE_HEIGHT - pdfY;
+
+/**
+ * The x the finding heading is drawn at, and nothing else is.
+ *
+ * The findings loop draws the heading at 66 and every other string in a finding
+ * at 60, 104 or 110. Selecting heading lines by x rather than by matching their
+ * text is what lets a WRAPPED heading be found, since its second line carries no
+ * `#N` and no timestamp to match on.
+ */
+const FINDING_HEADING_X = 66;
+
+/**
+ * What a truncated heading ends with, as this file reads it back.
+ *
+ * pdfkit's `ellipsis: true` writes U+2026. The font is a WinAnsi standard
+ * font, where U+2026 is byte 0x85, and `pageStreams` decodes with latin1, where
+ * 0x85 is U+0085. So the marker arrives here as U+0085 and never as "...".
+ */
+const TRUNCATION_MARKER = "\u0085";
+
+/**
+ * The dark bar behind each finding heading: `60 cardY 492 height re`.
+ *
+ * Rectangles are drawn under pdfkit's flipped transform, so unlike text these
+ * coordinates are already top-down and need no conversion.
+ */
+function findingBars(pdf: Buffer): Array<{ y: number; height: number }> {
+  const bars: Array<{ y: number; height: number }> = [];
+  for (const stream of pageStreams(pdf)) {
+    for (const rect of stream.matchAll(/60 (-?[\d.]+) 492 (-?[\d.]+) re/g)) {
+      bars.push({ y: Number(rect[1]), height: Number(rect[2]) });
+    }
+  }
+  return bars;
+}
+
+/**
+ * The heading lines of each finding, top-down, grouped per finding.
+ *
+ * A new group starts at every run beginning with `#`, which is how
+ * findingHeading opens and how a continuation line does not.
+ */
+function headingBaselines(pdf: Buffer): number[][] {
+  const groups: number[][] = [];
+  for (const item of textItems(pdf)) {
+    if (item.x !== FINDING_HEADING_X) continue;
+    if (item.text.startsWith("#")) groups.push([]);
+    groups[groups.length - 1]?.push(topDown(item.y));
+  }
+  return groups;
 }
 
 const baseDocument: ReportDocument = {
@@ -547,5 +640,411 @@ describe("generatePdf does not reorder or renumber what it is given", () => {
     expect(text).toMatch(/#4\b/);
     expect(text).toMatch(/#7\b/);
     expect(text).not.toMatch(/#1\b/);
+  });
+});
+
+// Regression: card 86bb9wmw7 - a finding title long enough to wrap was printed
+// under its own status badge.
+//
+// The heading is drawn with a wrapping width of 480 points, and the three things
+// that follow it all assumed it was exactly one line: the dark bar drawn behind
+// it, the advance to the badge, and the block reserve. The badge is a FILLED
+// rectangle painted after the heading, so a second heading line was covered
+// rather than pushed down.
+//
+// Latent when found: the longest heading in the 11 production reports is 75
+// characters and wraps after 8 more. The PM-facing routes cap the title at 200
+// characters; the Gemini path declares a plain string with no maximum and the
+// column is `text`, so it is a defect waiting for one long title.
+//
+// Assertions here are RELATIONSHIPS rather than coordinates, with one deliberate
+// exception: the non-regression test pins the bar at 12 and the gap at its
+// current value, because holding those two numbers fixed IS its guarantee.
+// Everywhere else a pinned coordinate would have to be edited by the next person
+// making a legitimate layout change, which is how a regression test becomes a
+// rubber stamp.
+describe("generatePdf finding headings that wrap", () => {
+  const SHORT = "Countertop material replacement";
+  const TWO_LINE =
+    "Countertop material replacement required across the entire main kitchen serving line before inspection";
+  const THREE_LINE =
+    "Countertop material replacement required across the entire main kitchen serving line before the health department inspection can be scheduled for this location";
+
+  /**
+   * How many lines each fixture is REQUIRED to occupy.
+   *
+   * This is the premise every assertion in the block rests on, and leaving it
+   * unasserted made the whole describe vacuous. Proven by mutation: widening
+   * `headingWidth` in pdf-generator.ts so nothing ever wraps left all 18 tests
+   * green, because with every heading on one line the gap test compares three
+   * identical gaps and the bar test finds every baseline inside a 12pt bar.
+   *
+   * Measured band edges for this heading shape ("#1  00:01:12  |  " + title):
+   * one line runs to 66 title characters, two lines is 67 to 143, three starts
+   * at 144. TWO_LINE sits at 102 and THREE_LINE at 159, both inside their band
+   * rather than on an edge a font metric could drift across.
+   */
+  const FIXTURES: ReadonlyArray<readonly [string, number]> = [
+    [SHORT, 1],
+    [TWO_LINE, 2],
+    [THREE_LINE, 3],
+  ];
+
+  /** One finding, one title, nothing else varying. */
+  function withTitle(title: string): ReportDocument {
+    return {
+      ...baseDocument,
+      findings: [{ ...baseDocument.findings[0], title }],
+    };
+  }
+
+  /**
+   * The vertical distance from the LAST line of the heading to the status badge.
+   *
+   * This is the whole bug in one number. It was 24.3 points for a heading of one
+   * line and 12.4 for a heading of two, because the advance to the badge was
+   * fixed while the heading was not.
+   */
+  function headingToBadgeGap(pdf: Buffer, nth = 0): number {
+    const items = textItems(pdf);
+    const headingIndices = items
+      .map((item, index) => ({ item, index }))
+      .filter(
+        ({ item }) => item.x === FINDING_HEADING_X && item.text.startsWith("#"),
+      )
+      .map(({ index }) => index);
+    expect(
+      headingIndices.length,
+      `no finding heading #${nth + 1} was drawn`,
+    ).toBeGreaterThan(nth);
+    const headingIndex = headingIndices[nth];
+
+    // The finding's own badge, found by taking the first status run drawn AFTER
+    // the heading. The report's OVERALL status badge is drawn further up the
+    // page and carries a different word in these fixtures, but relying on that
+    // would make the helper break the moment a fixture changed one of them.
+    const badgeOffset = items
+      .slice(headingIndex)
+      .findIndex((item) => item.text === "NOT READY");
+    expect(
+      badgeOffset,
+      "no status badge was drawn after the heading",
+    ).toBeGreaterThan(-1);
+    const badgeIndex = headingIndex + badgeOffset;
+
+    // Bounded by the badge rather than by the end of the document. Scanning to
+    // the end is correct only while every caller uses a one-finding fixture; on
+    // a multi-finding document it returns the LAST finding's heading line minus
+    // the FIRST finding's badge, which is silently meaningless rather than red.
+    const lines = items
+      .slice(headingIndex, badgeIndex)
+      .filter((item) => item.x === FINDING_HEADING_X);
+    const lastHeadingLine = topDown(lines[lines.length - 1].y);
+    return topDown(items[badgeIndex].y) - lastHeadingLine;
+  }
+
+  // AC1. Stated as an invariance rather than a threshold: whatever the layout
+  // below a heading looks like, it must look the same distance below the last
+  // line of it however many lines there are. A fixed advance cannot satisfy
+  // this, which is what makes the assertion equivalent to the fix.
+  it("keeps the badge the same distance below the heading, however many lines it has", async () => {
+    const gaps: number[] = [];
+    for (const [index, [title, expectedLines]] of FIXTURES.entries()) {
+      const pdf = await render(withTitle(title), `wrap-gap-${index}.pdf`);
+      // The premise, asserted rather than assumed. Without it a fixture that
+      // stopped wrapping makes the three gaps trivially equal.
+      expect(
+        headingBaselines(pdf)[0],
+        `title of ${title.length} chars must render on ${expectedLines} line(s)`,
+      ).toHaveLength(expectedLines);
+      gaps.push(headingToBadgeGap(pdf));
+    }
+
+    // Compared against the one-line case rather than a constant, so the
+    // assertion survives a deliberate change to the spacing itself.
+    expect(gaps[1]).toBeCloseTo(gaps[0], 1);
+    expect(gaps[2]).toBeCloseTo(gaps[0], 1);
+    // A positive control for the helper: a gap of zero would satisfy the two
+    // assertions above vacuously if textItems ever stopped finding the badge.
+    expect(gaps[0]).toBeGreaterThan(10);
+  });
+
+  // AC1, the second element that assumed one line and which the card did not
+  // mention. The bar is what makes the heading readable, since the text is
+  // white; a line that falls outside it is white on white and simply vanishes.
+  it("keeps every line of a wrapped heading inside its own bar", async () => {
+    for (const [index, [title, expectedLines]] of FIXTURES.entries()) {
+      const pdf = await render(withTitle(title), `wrap-bar-${index}.pdf`);
+      const [bar] = findingBars(pdf);
+      const [lines] = headingBaselines(pdf);
+
+      expect(
+        lines,
+        `title of ${title.length} chars must render on ${expectedLines} line(s)`,
+      ).toHaveLength(expectedLines);
+
+      // BOTH edges. Checking only the bottom passes a heading drawn entirely
+      // ABOVE its bar, which is the same defect mirrored and just as invisible.
+      // Raised by the CodeRabbit CLI.
+      const lastLine = lines[lines.length - 1];
+      expect(
+        lines[0],
+        `title of ${title.length} chars: first heading line at ${lines[0]} sits above its bar starting at ${bar.y}`,
+      ).toBeGreaterThanOrEqual(bar.y);
+      // The heading is uppercased and whitespace-collapsed, so the baseline is
+      // the bottom of the ink for everything except descending punctuation.
+      expect(
+        lastLine,
+        `title of ${title.length} chars: last heading line at ${lastLine} falls below its bar ending at ${bar.y + bar.height}`,
+      ).toBeLessThanOrEqual(bar.y + bar.height);
+    }
+  });
+
+  // Every other fixture in this block is a ONE-finding document, and that is a
+  // hole rather than a simplification: an implementation that measured the
+  // document's FIRST heading once and reused it for every finding passes all of
+  // them. Proven by mutation, measuring `findingHeading(document.findings[0])`
+  // inside the loop: 18/18 green, while on this document finding #2's bar stays
+  // at 12 points against a 35.8 point heading and the badge lands back on top of
+  // the title, which is card 86bb9wmw7 reproduced exactly.
+  it("measures each finding's own heading, not the first one's", async () => {
+    const document: ReportDocument = {
+      ...baseDocument,
+      findings: [
+        { ...baseDocument.findings[0], displayOrder: 1, title: SHORT },
+        { ...baseDocument.findings[0], displayOrder: 2, title: THREE_LINE },
+      ],
+    };
+    const pdf = await render(document, "wrap-mixed.pdf");
+    const bars = findingBars(pdf);
+    const groups = headingBaselines(pdf);
+
+    expect(groups.map((lines) => lines.length)).toEqual([1, 3]);
+    expect(bars).toHaveLength(2);
+
+    groups.forEach((lines, index) => {
+      const bar = bars[index];
+      const lastLine = lines[lines.length - 1];
+      expect(
+        lastLine,
+        `finding #${index + 1}: last heading line ${lastLine} falls below its bar ending at ${bar.y + bar.height}`,
+      ).toBeLessThanOrEqual(bar.y + bar.height);
+    });
+
+    // And each finding's badge keeps its distance from its OWN heading.
+    expect(headingToBadgeGap(pdf, 1)).toBeCloseTo(headingToBadgeGap(pdf, 0), 1);
+  });
+
+  // The non-regression half, and the reason the fix is written as an OVERFLOW
+  // added to the existing constants rather than as a recomputed total. Every
+  // report already in a client's hands has one-line headings, and this pins that
+  // they render exactly as they did.
+  //
+  // The two absolute numbers in this file live here, deliberately. The bar is
+  // still the literal 12 it has always been rather than 13.9 recomputed from a
+  // font metric, and the gap below the heading is unmoved. Without that second
+  // one, a flat `+ 6` added to the advance passes every other test in the block:
+  // the invariance test compares the three gaps only against each other, and a
+  // constant offset shifts all three equally.
+  it("does not change a heading that fits on one line", async () => {
+    const pdf = await render(withTitle(SHORT), "wrap-none.pdf");
+    const bars = findingBars(pdf);
+    const [lines] = headingBaselines(pdf);
+
+    expect(lines).toHaveLength(1);
+    expect(bars[0].height).toBe(12);
+    expect(headingToBadgeGap(pdf)).toBeCloseTo(24.28, 1);
+  });
+
+  // The heading's contract is that it is ONE line of display text. The title
+  // behind it is free text a PM types or a model returns, and a line break in it
+  // stopped being cosmetic the moment the heading's height started driving
+  // layout.
+  //
+  // Measured before the fix, on a title of 200 newlines, which passes the API's
+  // maxLength of 200 untouched: the heading measured 2380 points, the bar was
+  // drawn 2380 points tall across three sheets, and the finding's photograph was
+  // placed at y=2458 on a 792 point page, which is to say it left the document.
+  //
+  // Parameterised over the WHOLE mandatory-break set rather than over newlines,
+  // because testing one member is what let U+0085 through the first version of
+  // this fix: JavaScript's `\s` matches every one of these except that one, so a
+  // `\s`-only collapse passes a newline fixture and still lays out 200 lines.
+  // If pdfkit's break set ever grows, adding the member here is the edit.
+  it.each([
+    ["U+000A line feed", "\n"],
+    ["U+000D carriage return", "\r"],
+    ["U+000B vertical tab", "\v"],
+    ["U+000C form feed", "\f"],
+    ["U+0085 next line", "\u0085"],
+    ["U+2028 line separator", "\u2028"],
+    ["U+2029 paragraph separator", "\u2029"],
+  ])(
+    "collapses %s in a title instead of laying it out",
+    async (label, character) => {
+      const pdf = await render(
+        withTitle(character.repeat(200)),
+        `wrap-break-${label.slice(2, 6)}.pdf`,
+      );
+      const [lines] = headingBaselines(pdf);
+      const bars = findingBars(pdf);
+
+      expect(lines, `200 x ${label} must render on one line`).toHaveLength(1);
+      expect(bars[0].height).toBe(12);
+      expect(pageCount(pdf)).toBe(1);
+    },
+  );
+
+  // The ceiling exists because the two writers of `findings.title` disagree:
+  // the PM-facing routes cap it at 200 characters, the Gemini path declares a
+  // plain string with no maximum.
+  it("stops one heading from growing without bound", async () => {
+    const pdf = await render(
+      withTitle("kitchen ".repeat(1250).trim()),
+      "wrap-ceiling.pdf",
+    );
+    const [lines] = headingBaselines(pdf);
+    const bars = findingBars(pdf);
+
+    // 16, not the 126 lines the raw string measures.
+    expect(lines).toHaveLength(16);
+
+    // And the truncation is VISIBLE. This is the positive control for the
+    // marker assertion in the test below: without it, that assertion is a
+    // negative check on a string nothing was ever shown to produce.
+    const printed = textItems(pdf)
+      .filter((item) => item.x === FINDING_HEADING_X)
+      .map((item) => item.text)
+      .join("");
+    expect(printed).toContain(TRUNCATION_MARKER);
+    // The ink is bounded to the same box, so nothing is drawn below the bar in
+    // white on white. A bar that stopped while the text kept going would lose
+    // the overflow silently instead of showing it truncated.
+    expect(lines[lines.length - 1]).toBeLessThanOrEqual(
+      bars[0].y + bars[0].height,
+    );
+  });
+
+  // The worst title the PM route can actually accept must render WITHOUT being
+  // truncated, which is the property the ceiling has to leave intact. 200 is the
+  // `maxLength` in openapi.yaml, and it counts UTF-16 code units: U+FB04
+  // uppercases 1:3, so 200 legal units become 600 characters before measurement.
+  // The first ceiling chosen for this fix was exactly this number of lines.
+  it("does not truncate the longest title the API accepts", async () => {
+    const pdf = await render(
+      withTitle("ﬄ".repeat(200)),
+      "wrap-worst-legal.pdf",
+    );
+    const [lines] = headingBaselines(pdf);
+
+    // The line count alone is not the guarantee: a renderer that ellipsized at
+    // fifteen lines would satisfy it while still dropping the client's text.
+    // Read the heading back and require every character of it. Raised by the
+    // CodeRabbit CLI.
+    const printed = textItems(pdf)
+      .filter((item) => item.x === FINDING_HEADING_X)
+      .map((item) => item.text)
+      .join("");
+    expect(printed).toContain("FFL".repeat(200));
+    // The truncation marker is NOT "...". pdfkit's `ellipsis: true` emits
+    // U+2026, whose WinAnsi byte is 0x85, which the latin1 reader above decodes
+    // as U+0085. Asserting on three periods could never fire. Raised by
+    // CodeRabbit, and confirmed by rendering a title past the ceiling and
+    // reading the last code point back: U+0085. The companion assertion in the
+    // ceiling test proves this marker is detectable when truncation DOES
+    // happen, so this one is not a check that can only ever pass.
+    expect(printed).not.toContain(TRUNCATION_MARKER);
+
+    // And the HEADROOM, which is the part a containment check cannot see. At a
+    // ceiling of 8 this title measures exactly 8 lines: not truncated, so every
+    // assertion above passes, and one font-metric drift away from silently
+    // ellipsizing a title the API declares legal. That is the state red team
+    // found. Asserting the ceiling is at least double the measured worst case
+    // is what makes the slack a property rather than a coincidence.
+    expect(
+      lines.length * 2,
+      `the worst legal title renders on ${lines.length} lines, so MAX_FINDING_HEADING_LINES must be at least ${lines.length * 2}, not ${MAX_FINDING_HEADING_LINES}`,
+    ).toBeLessThanOrEqual(MAX_FINDING_HEADING_LINES);
+  });
+
+  // AC2, and it is asserted from SOURCE TEXT because rendered output cannot
+  // distinguish it. That is a measurement, not a shortcut.
+  //
+  // Removing `headingOverflow` from the reserve was swept across 768 shapes: 2
+  // to 8 heading lines, 2 to 9 findings, 1 to 24 description words, every one
+  // with a photo. Zero produced a violation. The sweep was proved alive on the
+  // same run by zeroing FINDING_DETAIL_MIN_HEIGHT, which reproduced on 208 of
+  // them. The reason is the one PR #46 recorded for FINDING_HEADER_HEIGHT and
+  // FINDING_BADGE_HEIGHT: FINDING_DETAIL_MIN_HEIGHT reserves 72 points where
+  // only about 24 are needed for the LOCATION line, so the slack absorbs a
+  // deficit far larger than a wrapped heading can create.
+  //
+  // The term stays in the reserve regardless. The rule stated at the top of
+  // those constants is that each equals the advance it names, and the advance
+  // now includes the overflow; dropping it would leave the reserve knowingly
+  // short and correct only because a different term happens to carry slack,
+  // which is the coupling that produced this class of bug twice already.
+  //
+  // Same technique and the same reason as the drawnLabelY call-site assertion
+  // below, and the fragment greps in scripts/dropbox-sync-sql-gate.mjs.
+  it("counts a wrapped heading in the page-break reserve", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "pdf-generator.ts"),
+      "utf8",
+    );
+    expect(source).toMatch(
+      /const blockReserve =\s*\n\s*FINDING_HEADER_HEIGHT \+\s*\n\s*headingOverflow \+/,
+    );
+  });
+
+  // What the reserve CAN still be held to through rendered output. This does
+  // not distinguish the mutation above, per the note on it, but it does catch a
+  // wrapped heading breaking the guarantees PR #46 established: no blank page,
+  // and no finding whose detail block left its own heading behind.
+  it("does not strand a detail block when headings wrap", async () => {
+    const document: ReportDocument = {
+      ...baseDocument,
+      findings: Array.from({ length: 5 }, (_, index) => ({
+        ...baseDocument.findings[0],
+        displayOrder: index + 1,
+        title: `${THREE_LINE} ${index + 1}`,
+        location: `Kitchen line ${index + 1}`,
+        description: "requirement ".repeat(12).trim(),
+        screenshotPath: photoPath,
+      })),
+    };
+    const pdf = await render(document, "wrap-reserve.pdf");
+
+    expectEveryPageHasContent(pdf);
+
+    // Same identity check as the orphan-label regression: a page carrying a
+    // heading must carry that finding's location, not merely some location.
+    //
+    // `seen` is the live-recorder half, and it is not decoration. Both sides of
+    // the per-page comparison come out of pageTexts, so a pageTexts that
+    // returned "" for every page would satisfy the loop with [] toEqual [] on
+    // every iteration. Proven by mutation: stubbing pageTexts to return empty
+    // strings fails six tests in this file, and without this line the one below
+    // is not among them. Its sibling at the orphan-label regression carries the
+    // same assertion for the same reason.
+    const texts = pageTexts(pdf);
+    const seen: string[] = [];
+    texts.forEach((text, index) => {
+      const headings = [...text.matchAll(/#(\d+)\s+00:01:12/g)].map(
+        (m) => m[1],
+      );
+      const locations = [...text.matchAll(/Kitchen line (\d+)/g)].map(
+        (m) => m[1],
+      );
+      seen.push(...headings);
+      expect(locations, `page ${index + 1} of ${texts.length}`).toEqual(
+        headings,
+      );
+    });
+
+    // The recorder is alive and read every finding back, so the per-page
+    // equality above means something. This also catches a finding dropped
+    // entirely, which the loop alone cannot see.
+    expect(seen).toEqual(["1", "2", "3", "4", "5"]);
   });
 });
