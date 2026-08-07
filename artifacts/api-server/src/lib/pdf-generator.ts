@@ -62,13 +62,23 @@ export function revisionLine(
  * Measured, not feared. A title of 200 newline characters passes the API's
  * `maxLength: 200` untouched, and measured 2380 points: a dark bar three pages
  * tall, and the finding's photograph drawn at y=2458 on a 792 point page, which
- * is to say not on the deliverable at all. `\s` covers CR, LF, tab, U+2028 and
- * U+2029, all of which pdfkit treats as a line break.
+ * is to say not on the deliverable at all.
+ *
+ * U+0085 is in the character class on purpose, and it is the whole reason this
+ * is a class rather than `\s`. pdfkit breaks on the UAX#14 mandatory set, and
+ * JavaScript's `\s` covers every member of it EXCEPT the next-line character:
+ * `/\s/.test("\u0085")` is false. Measured with 200 of each, collapsed and
+ * re-measured: LF, CR, VT, FF, U+2028 and U+2029 all come back as one line
+ * under `\s` alone, and U+0085 comes back as two hundred. Found by red team,
+ * after the `\s` version had already been reviewed and called correct.
  */
 export function findingHeading(
   finding: Pick<ReportDocumentFinding, "displayOrder" | "timestamp" | "title">,
 ): string {
-  const title = finding.title.toUpperCase().replace(/\s+/g, " ").trim();
+  const title = finding.title
+    .toUpperCase()
+    .replace(/[\s\u0085]+/g, " ")
+    .trim();
   if (!finding.timestamp) return `#${finding.displayOrder}  ${title}`;
   return `#${finding.displayOrder}  ${finding.timestamp}  |  ${title}`;
 }
@@ -160,17 +170,28 @@ const FINDING_CARD_BAR_HEIGHT = 12;
  *
  * It is here because the two writers of `findings.title` disagree about length.
  * The PM-facing routes cap it at `maxLength: 200` in openapi.yaml; the Gemini
- * path declares a plain string with no maximum, and the column is `text`. With
- * whitespace collapsed by findingHeading, the worst title the API accepts
- * measures four lines, so eight is double the reachable worst case and unhit by
- * anything a person can enter. Without a ceiling, a model returning a
- * 10,000 character title sizes a filled rectangle to 119,000 points.
+ * path declares a plain string with no maximum, and the column is `text`.
+ * Without a ceiling, a model returning a 10,000 character title sizes a filled
+ * rectangle to 119,000 points.
+ *
+ * 16 is double the measured worst case, and the measurement is the point. This
+ * constant was 8 on the reasoning that "the worst title the API accepts measures
+ * four lines", which red team showed was wrong twice over. 200 characters of "W"
+ * is five lines, not four. And `maxLength` counts UTF-16 code units while
+ * `toUpperCase` can expand a code point 1:3, so 200 units of U+FB04 become 600
+ * characters and measure EXACTLY eight lines: a ceiling equal to its own worst
+ * case, reachable by paste from the PM route, held only by a floating point
+ * comparison of 95.19999999999999 against 95.20000000000005. Any font metric
+ * drift would have started ellipsizing titles the API declares legal.
+ *
+ * The reserve stays affordable at 16: overflow 178.5 gives a block reserve of
+ * 484.5 against the 664 a finding may claim on a fresh page.
  *
  * The DRAW is bounded to the same number, not just the arithmetic. Bounding one
- * and not the other is what silently loses text: the bar would stop at eight
- * lines while `text()` kept going, printing white on white below it.
+ * and not the other is what silently loses text: the bar would stop while
+ * `text()` kept going, printing white on white below it.
  */
-const MAX_FINDING_HEADING_LINES = 8;
+const MAX_FINDING_HEADING_LINES = 16;
 /**
  * LOCATION and its value through the first line of the deficiency text.
  *

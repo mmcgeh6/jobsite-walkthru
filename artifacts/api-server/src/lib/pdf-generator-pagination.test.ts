@@ -845,19 +845,39 @@ describe("generatePdf finding headings that wrap", () => {
   // maxLength of 200 untouched: the heading measured 2380 points, the bar was
   // drawn 2380 points tall across three sheets, and the finding's photograph was
   // placed at y=2458 on a 792 point page, which is to say it left the document.
-  it("collapses line breaks in a title instead of laying them out", async () => {
-    const pdf = await render(withTitle("\n".repeat(200)), "wrap-newlines.pdf");
-    const [lines] = headingBaselines(pdf);
-    const bars = findingBars(pdf);
+  //
+  // Parameterised over the WHOLE mandatory-break set rather than over newlines,
+  // because testing one member is what let U+0085 through the first version of
+  // this fix: JavaScript's `\s` matches every one of these except that one, so a
+  // `\s`-only collapse passes a newline fixture and still lays out 200 lines.
+  // If pdfkit's break set ever grows, adding the member here is the edit.
+  it.each([
+    ["U+000A line feed", "\n"],
+    ["U+000D carriage return", "\r"],
+    ["U+000B vertical tab", "\v"],
+    ["U+000C form feed", "\f"],
+    ["U+0085 next line", "\u0085"],
+    ["U+2028 line separator", " "],
+    ["U+2029 paragraph separator", " "],
+  ])(
+    "collapses %s in a title instead of laying it out",
+    async (label, character) => {
+      const pdf = await render(
+        withTitle(character.repeat(200)),
+        `wrap-break-${label.slice(2, 6)}.pdf`,
+      );
+      const [lines] = headingBaselines(pdf);
+      const bars = findingBars(pdf);
 
-    expect(lines).toHaveLength(1);
-    expect(bars[0].height).toBe(12);
-    expect(pageCount(pdf)).toBe(1);
-  });
+      expect(lines, `200 x ${label} must render on one line`).toHaveLength(1);
+      expect(bars[0].height).toBe(12);
+      expect(pageCount(pdf)).toBe(1);
+    },
+  );
 
   // The ceiling exists because the two writers of `findings.title` disagree:
   // the PM-facing routes cap it at 200 characters, the Gemini path declares a
-  // plain string with no maximum. Nothing a person can type reaches this.
+  // plain string with no maximum.
   it("stops one heading from growing without bound", async () => {
     const pdf = await render(
       withTitle("kitchen ".repeat(1250).trim()),
@@ -866,15 +886,29 @@ describe("generatePdf finding headings that wrap", () => {
     const [lines] = headingBaselines(pdf);
     const bars = findingBars(pdf);
 
-    // 8 lines, not the 126 the raw string measures.
-    expect(lines).toHaveLength(8);
-    expect(bars[0].height).toBeLessThan(100);
+    // 16, not the 126 lines the raw string measures.
+    expect(lines).toHaveLength(16);
     // The ink is bounded to the same box, so nothing is drawn below the bar in
     // white on white. A bar that stopped while the text kept going would lose
     // the overflow silently instead of showing it truncated.
     expect(lines[lines.length - 1]).toBeLessThanOrEqual(
       bars[0].y + bars[0].height,
     );
+  });
+
+  // The worst title the PM route can actually accept must render WITHOUT being
+  // truncated, which is the property the ceiling has to leave intact. 200 is the
+  // `maxLength` in openapi.yaml, and it counts UTF-16 code units: U+FB04
+  // uppercases 1:3, so 200 legal units become 600 characters before measurement.
+  // The first ceiling chosen for this fix was exactly this number of lines.
+  it("does not truncate the longest title the API accepts", async () => {
+    const pdf = await render(
+      withTitle("ﬄ".repeat(200)),
+      "wrap-worst-legal.pdf",
+    );
+    const [lines] = headingBaselines(pdf);
+
+    expect(lines.length).toBeLessThan(16);
   });
 
   // AC2, and it is asserted from SOURCE TEXT because rendered output cannot
