@@ -1,6 +1,7 @@
 import { decideSyncEligibility } from "./dropbox-sync-eligibility";
 import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
+import { captureJobError } from "./observability";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
 /**
@@ -584,6 +585,13 @@ async function failPermanently(
     },
     "a report could not be pushed to Dropbox for a reason retrying will not fix",
   );
+  // A dead-lettered client deliverable is exactly "the failure the PM feels
+  // in the field" — pino never forwards it. (review)
+  captureJobError(
+    new Error(message),
+    "dropbox_permanent_failure",
+    candidate.reportId,
+  );
   return {
     kind: "failed",
     reportId: candidate.reportId,
@@ -691,6 +699,12 @@ export function startDropboxSyncPoller(
           { stalledForMs: stalledFor },
           "a Dropbox sync tick has not finished; no report has been pushed since it started",
         );
+        captureJobError(
+          new Error(
+            `Dropbox sync tick stalled for ${Math.round(stalledFor / 1000)}s; no report has been pushed since it started`,
+          ),
+          "dropbox_stall",
+        );
       }
       return;
     }
@@ -700,6 +714,7 @@ export function startDropboxSyncPoller(
     void runDropboxSyncTick(deps)
       .catch((err) => {
         logger.error({ err }, "the Dropbox sync tick crashed; will try again");
+        captureJobError(err, "dropbox_tick_crash");
       })
       .finally(() => {
         ticking = false;

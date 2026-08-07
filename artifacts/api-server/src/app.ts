@@ -1,9 +1,10 @@
+import * as Sentry from "@sentry/node";
 import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
-import { errorHandler } from "./middlewares/error-handler";
+import { errorHandler, isClientFaultError } from "./middlewares/error-handler";
 
 const app: Express = express();
 
@@ -37,6 +38,24 @@ app.use((_req, res, next) => {
 });
 
 app.use("/api", router);
+
+// Sentry's error hand-off sits between the routes and errorHandler: it
+// captures then forwards, so errorHandler still owns the response shape
+// (fixed generic 500, no detail across the network). No-op when the DSN env
+// var is absent. shouldHandleError mirrors errorHandler's own 400
+// classification — a MulterError carries no .status, so the SDK's default
+// would report every oversized-video upload as an unhandled 500, turning
+// everyday PM input into alerts and quota burn. (ClickUp 86bba0335; review)
+Sentry.setupExpressErrorHandler(app, {
+  shouldHandleError(err) {
+    if (isClientFaultError(err)) return false;
+    const status =
+      (err as { status?: number }).status ??
+      (err as { statusCode?: number }).statusCode ??
+      500;
+    return status >= 500;
+  },
+});
 
 // Last: turns errors that escape a route's try/catch into the documented JSON
 // ErrorResponse shape instead of Express's default HTML page. Must stay after

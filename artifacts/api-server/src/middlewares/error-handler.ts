@@ -9,6 +9,23 @@ import { MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 const NON_VIDEO_REJECTION_MESSAGE = "Only video files are accepted";
 
 /**
+ * The client-fault classification this handler answers 400 for, exported so
+ * Sentry's error hand-off (app.ts) skips exactly the same set — an oversized
+ * jobsite video or a malformed body is the PM's everyday input, not a server
+ * incident, and capturing each one would drown real errors and burn quota
+ * (the failure mode measured on FEP). Keep this and the branches below in
+ * lockstep: a case added there without updating this predicate starts
+ * alerting on user mistakes again. (review)
+ */
+export function isClientFaultError(err: unknown): boolean {
+  return (
+    err instanceof MulterError ||
+    (err instanceof Error && err.message === NON_VIDEO_REJECTION_MESSAGE) ||
+    isBodyParserError(err)
+  );
+}
+
+/**
  * Express 5 error-handling middleware. Converts errors that escape a route's own
  * try/catch into the documented ErrorResponse shape ({ error: string }) instead
  * of Express's default HTML page (which also leaks a stack trace outside prod).

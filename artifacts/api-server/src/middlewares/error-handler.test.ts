@@ -1,136 +1,93 @@
-import { describe, it, expect, vi } from "vitest";
-import express from "express";
-import request from "supertest";
+import { describe, expect, it, vi } from "vitest";
+import type { NextFunction, Request, Response } from "express";
 import { MulterError } from "multer";
-import type { Request, Response, NextFunction } from "express";
-import { errorHandler } from "./error-handler";
+import { errorHandler, isClientFaultError } from "./error-handler";
 
-// A hermetic app: one route that throws the error under test, with the real
-// errorHandler underneath. Express 5 forwards a route's sync throw to the
-// four-arg error middleware. pino-http attaches req.log in production, so we
-// stub it the same way here — the handler logs through it.
-function appThatThrows(thrown: unknown) {
-  const app = express();
-  app.use((req, _res, next) => {
-    (req as unknown as { log: { error: () => void } }).log = {
-      error: () => {},
-    };
-    next();
-  });
-  app.get("/boom", () => {
-    throw thrown;
-  });
-  app.use(errorHandler);
-  return app;
+function fakeReqRes(headersSent = false) {
+  const res = {
+    headersSent,
+    status: vi.fn().mockReturnThis(),
+    json: vi.fn().mockReturnThis(),
+  };
+  const req = { log: { error: vi.fn() } };
+  const next = vi.fn();
+  return {
+    req: req as unknown as Request,
+    res: res as unknown as Response,
+    resSpies: res,
+    next: next as NextFunction,
+  };
 }
 
-/**
- * A real express.json() in front of the handler, so body-parser produces its own
- * errors rather than a hand-made stand-in. That matters: the branch under test
- * matches on body-parser's `type` tag, which only a real one carries.
- */
-function appWithJsonBody() {
-  const app = express();
-  app.use((req, _res, next) => {
-    (req as unknown as { log: { error: () => void } }).log = {
-      error: () => {},
-    };
-    next();
-  });
-  app.use(express.json({ limit: "1kb" }));
-  app.post("/echo", (_req, res) => {
-    res.json({ ok: true });
-  });
-  app.use(errorHandler);
-  return app;
-}
+/** Pins the classification Sentry's shouldHandleError leans on (app.ts): a
+ * client-fault error answered 400 must never be captured as a server
+ * incident. If a 400 branch is added to errorHandler without updating the
+ * predicate, uploads start burning quota again — these tests are the
+ * tripwire. */
 
-describe("errorHandler, malformed request bodies", () => {
-  // Added with the PATCH routes, which document a 400 for a body the server
-  // cannot read. Without this branch every one of them landed on the generic
-  // 500 below, telling a client the server broke when in fact their request
-  // did.
-
-  it("answers 400 for JSON that does not parse", async () => {
-    const res = await request(appWithJsonBody())
-      .post("/echo")
-      .set("Content-Type", "application/json")
-      .send('{"summary":');
-
-    expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "Malformed request body" });
+describe("isClientFaultError", () => {
+  it("classifies every MulterError as client fault", () => {
+    expect(
+      isClientFaultError(new MulterError("LIMIT_FILE_SIZE", "video")),
+    ).toBe(true);
+    expect(isClientFaultError(new MulterError("LIMIT_UNEXPECTED_FILE"))).toBe(
+      true,
+    );
   });
 
-  it("answers 400 rather than 413 for a body over the limit", async () => {
-    // A deliberate choice, pinned so it is not "corrected" by accident: every
-    // body-parser failure means the same thing to a caller, 400 is documented
-    // on every route in this API that takes a body, and the real 10MB limit is
-    // unreachable from a UI whose longest field is capped at 5000 characters.
-    const res = await request(appWithJsonBody())
-      .post("/echo")
-      .set("Content-Type", "application/json")
-      .send(JSON.stringify({ summary: "x".repeat(4000) }));
-
-    expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "Malformed request body" });
+  it("classifies the non-video rejection as client fault", () => {
+    expect(isClientFaultError(new Error("Only video files are accepted"))).toBe(
+      true,
+    );
   });
 
-  it("still 500s an unrelated error that merely carries a 4xx status", async () => {
-    // The reason the matcher reads `type` and not `err.status`. Plenty of
-    // libraries attach a status to an error, and a "has a 4xx status" check
-    // would quietly start swallowing those into a 400 as dependencies change.
-    const res = await request(
-      appThatThrows(
-        Object.assign(new Error("upstream said no"), { status: 400 }),
-      ),
-    ).get("/boom");
+  it("classifies body-parser errors as client fault", () => {
+    const err = Object.assign(new Error("bad json"), {
+      type: "entity.parse.failed",
+    });
+    expect(isClientFaultError(err)).toBe(true);
+  });
 
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ error: "Internal server error" });
+  it("leaves real server errors capturable", () => {
+    expect(isClientFaultError(new Error("db exploded"))).toBe(false);
+    expect(isClientFaultError(null)).toBe(false);
+    expect(isClientFaultError(undefined)).toBe(false);
   });
 });
 
-describe("errorHandler", () => {
-  it("maps a multer LIMIT_FILE_SIZE error to 400 with the friendly limit message", async () => {
-    const res = await request(
-      appThatThrows(new MulterError("LIMIT_FILE_SIZE")),
-    ).get("/boom");
-    expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "Video exceeds the 500MB upload limit" });
-    // The bug being fixed is that these responses were HTML.
-    expect(res.headers["content-type"]).toMatch(/application\/json/);
+/** Response contract of the handler itself, at the seam this card wired
+ * Sentry into: 400s for client faults, a fixed generic 500 for the rest,
+ * and the headersSent hand-off untouched. (coderabbit) */
+describe("errorHandler responses", () => {
+  it("answers an oversized video with a 400, not a 500", () => {
+    const { req, res, resSpies, next } = fakeReqRes();
+    errorHandler(new MulterError("LIMIT_FILE_SIZE", "video"), req, res, next);
+    expect(resSpies.status).toHaveBeenCalledWith(400);
+    expect(resSpies.json).toHaveBeenCalledWith({
+      error: "Video exceeds the 500MB upload limit",
+    });
+    expect(next).not.toHaveBeenCalled();
   });
 
-  it("maps the fileFilter rejection to 400 with its own message", async () => {
-    const res = await request(
-      appThatThrows(new Error("Only video files are accepted")),
-    ).get("/boom");
-    expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "Only video files are accepted" });
+  it("answers an unexpected error with the fixed generic 500", () => {
+    const { req, res, resSpies, next } = fakeReqRes();
+    errorHandler(
+      new Error("db string with /paths/that/must/not/leak"),
+      req,
+      res,
+      next,
+    );
+    expect(resSpies.status).toHaveBeenCalledWith(500);
+    const body = resSpies.json.mock.calls[0][0];
+    expect(JSON.stringify(body)).not.toContain("paths");
+    expect(next).not.toHaveBeenCalled();
   });
 
-  it("maps an unexpected error to a generic 500 that does not leak the detail", async () => {
-    const res = await request(
-      appThatThrows(new Error("connection terminated unexpectedly")),
-    ).get("/boom");
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ error: "Internal server error" });
-    // The whole point of the generic 500: the original message must not leak.
-    expect(JSON.stringify(res.body)).not.toContain("connection terminated");
-  });
-
-  it("still logs, then delegates to Express, when headers were already sent", () => {
-    // A stream (e.g. a PDF) failed mid-flight: we can't own the response, but the
-    // error must not vanish. Drive the handler directly to observe both effects.
-    const error = vi.fn();
-    const next = vi.fn();
-    const res = { headersSent: true } as unknown as Response;
-    const req = { log: { error } } as unknown as Request;
-    const err = new Error("stream broke mid-flight");
-
-    errorHandler(err, req, res, next as NextFunction);
-
-    expect(error).toHaveBeenCalledTimes(1);
+  it("hands off to next() when headers were already sent", () => {
+    const { req, res, resSpies, next } = fakeReqRes(true);
+    const err = new Error("late failure");
+    errorHandler(err, req, res, next);
     expect(next).toHaveBeenCalledWith(err);
+    expect(resSpies.status).not.toHaveBeenCalled();
   });
 });

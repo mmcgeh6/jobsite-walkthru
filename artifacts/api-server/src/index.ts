@@ -1,5 +1,9 @@
+// Sentry first: ESM evaluates imports in order, and the SDK must exist
+// before express and the job runner load. (ClickUp 86bba0335)
+import "./instrument";
 import app from "./app";
 import { logger } from "./lib/logger";
+import { captureJobError } from "./lib/observability";
 import { checkFfmpegAvailability } from "./lib/frame-extractor";
 import {
   reconcileInterruptedJobs,
@@ -75,6 +79,7 @@ app.listen(port, (err) => {
         { err },
         "could not check the stored status vocabulary; a stale value would go unreported",
       );
+      captureJobError(err, "status_vocabulary_audit");
     });
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
@@ -106,9 +111,13 @@ app.listen(port, (err) => {
       });
     })
     .catch((err) => {
+      // The exact "job stuck forever, PM watches a frozen bar" scenario the
+      // job captures exist for — just at boot. pino never forwards it, and a
+      // handled rejection never reaches Sentry's global handlers. (review)
       logger.error(
         { err },
         "could not reconcile interrupted report jobs; any job left running will stay stuck",
       );
+      captureJobError(err, "boot_reconcile");
     });
 });
