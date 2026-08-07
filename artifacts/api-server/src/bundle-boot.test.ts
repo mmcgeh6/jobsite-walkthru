@@ -22,10 +22,37 @@ const artifactDir = path.resolve(
  * and the boot-path DB work (reconcile/sweep/audit) catches its own errors
  * after listen(). Booting to a listening socket is the contract. */
 
-function waitForPort(port: number, timeoutMs: number): Promise<void> {
+/** Reserve an ephemeral port the OS says is free, then release it for the
+ * child. A blind random pick can collide with a listener already on the
+ * machine, which would make the probe below a FALSE PASS. (coderabbit) */
+function reservePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address && typeof address === "object") {
+        const { port } = address;
+        server.close(() => resolve(port));
+      } else {
+        server.close(() => reject(new Error("no address from reserver")));
+      }
+    });
+    server.on("error", reject);
+  });
+}
+
+function waitForPort(
+  port: number,
+  timeoutMs: number,
+  stopped: { value: boolean },
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const attempt = () => {
+      // No further probes once the child died — the race below already
+      // rejected, and a retry loop outliving it could hit an unrelated
+      // process that grabbed the port. (coderabbit)
+      if (stopped.value) return;
       const socket = net.connect({ port, host: "127.0.0.1" }, () => {
         socket.end();
         resolve();
@@ -44,10 +71,12 @@ function waitForPort(port: number, timeoutMs: number): Promise<void> {
 }
 
 describe("bundle boot smoke", () => {
+  // Fits the repo's 20s test-timeout guideline: measured 4.8s end to end
+  // (build ~3s + boot ~1.5s); no raised timeout, no slow-test carve-out.
   it("builds and boots dist/index.mjs to a listening socket", async () => {
     await execFileAsync("node", ["build.mjs"], { cwd: artifactDir });
 
-    const port = 20000 + Math.floor(Math.random() * 20000);
+    const port = await reservePort();
     const child = spawn("node", ["dist/index.mjs"], {
       cwd: artifactDir,
       env: {
@@ -61,20 +90,23 @@ describe("bundle boot smoke", () => {
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    const stopped = { value: false };
     const died = new Promise<never>((_, reject) => {
-      child.on("exit", (code) =>
+      child.on("exit", (code) => {
+        stopped.value = true;
         reject(
           new Error(
             `bundle exited before listening (code ${code}):\n${output}`,
           ),
-        ),
-      );
+        );
+      });
     });
     try {
-      await Promise.race([waitForPort(port, 30000), died]);
+      await Promise.race([waitForPort(port, 15000, stopped), died]);
     } finally {
+      stopped.value = true;
       child.removeAllListeners("exit");
       child.kill("SIGKILL");
     }
-  }, 90000);
+  });
 });
