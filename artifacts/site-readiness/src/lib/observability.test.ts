@@ -9,7 +9,14 @@ const sentryMock = vi.hoisted(() => ({
 }));
 vi.mock("@sentry/react", () => sentryMock);
 
-import { initSentry, scrubBreadcrumb, scrubEvent } from "./observability";
+import {
+  initSentry,
+  scrubBreadcrumb,
+  scrubEvent,
+  scrubTransaction,
+  stripUrl,
+  stripUrlsInText,
+} from "./observability";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -47,13 +54,14 @@ describe("scrubEvent", () => {
 });
 
 describe("scrubBreadcrumb", () => {
-  it("leaves non-URL data alone", () => {
-    const breadcrumb = {
-      category: "console",
+  it("leaves non-URL breadcrumb data alone (literal post-state)", () => {
+    const out = scrubBreadcrumb({
+      category: "ui.click",
       message: "plain",
-      data: { arguments: ["a"] },
-    };
-    expect(scrubBreadcrumb(breadcrumb)).toEqual(breadcrumb);
+      data: { level: "info" },
+    });
+    expect(out.message).toBe("plain");
+    expect(out.data).toEqual({ level: "info" });
   });
 });
 
@@ -79,5 +87,299 @@ describe("initSentry", () => {
     expect(options.tracesSampleRate).toBe(0);
     expect(options.sendDefaultPii).toBe(false);
     expect(options.environment).toBe("test-env");
+  });
+});
+
+describe("v2 contract", () => {
+  it("scrubs message text and exception values", () => {
+    const event = {
+      message: "boom at https://app/reports?project=acme here",
+      exception: {
+        values: [
+          { type: "Error", value: "fetch https://api/x?token=t failed" },
+          null,
+        ],
+      },
+    } as unknown as SentryTypes.ErrorEvent;
+    const out = scrubEvent(event);
+    expect(out.message).toBe("boom at https://app/reports here");
+    expect(out.exception?.values?.[0]?.value).toBe(
+      "fetch https://api/x failed",
+    );
+  });
+
+  it("scrubs logentry and extra sections (parity with the API artifact)", () => {
+    const event = {
+      logentry: {
+        formatted: "job failed for https://api/x?token=t",
+        params: ["https://d/a?x=1", 3],
+      },
+      extra: { detail: "GET https://api/x?cursor=abc 500", count: 2 },
+    } as unknown as SentryTypes.ErrorEvent;
+    const out = scrubEvent(event) as unknown as Record<string, unknown>;
+    expect((out["logentry"] as Record<string, unknown>)["formatted"]).toBe(
+      "job failed for https://api/x",
+    );
+    expect((out["logentry"] as Record<string, unknown>)["params"]).toEqual([
+      "https://d/a",
+      3,
+    ]);
+    expect((out["extra"] as Record<string, unknown>)["detail"]).toBe(
+      "GET https://api/x 500",
+    );
+  });
+
+  it("drops console arguments and scrubs side query keys in breadcrumbs", () => {
+    const crumb = scrubBreadcrumb({
+      category: "console",
+      message: "log https://api/x?t=1 done",
+      data: {
+        arguments: ["raw"],
+        url: "/api/jobs?cursor=1",
+        "http.query": "cursor=1",
+      },
+    });
+    const data = crumb.data as Record<string, unknown>;
+    expect(data["arguments"]).toBeUndefined();
+    expect(data["url"]).toBe("/api/jobs");
+    expect(data["http.query"]).toBe("");
+    expect(crumb.message).toBe("log https://api/x done");
+  });
+
+  it("is scheme-agnostic, drops userinfo, keeps prose punctuation, stays linear", () => {
+    expect(stripUrlsInText("failed (https://api/x?token=t).")).toBe(
+      "failed (https://api/x).",
+    );
+    expect(stripUrlsInText('{"url":"https://api/x?q=1"}')).toBe(
+      '{"url":"https://api/x"}',
+    );
+    expect(stripUrlsInText("rt wss://x/socket?apikey=K down")).toBe(
+      "rt wss://x/socket down",
+    );
+    expect(stripUrlsInText("basic https://u:p@api/x?q=1 y")).toBe(
+      "basic https://api/x y",
+    );
+    // The v1 regex froze the main thread ~31s at 64k chars on this shape.
+    expect(stripUrlsInText("https://x?" + ".".repeat(262144) + "x")).toBe(
+      "https://x",
+    );
+  });
+
+  it("scrubs root-span trace context and transaction fields", () => {
+    const event = {
+      transaction: "/reports?project=acme",
+      contexts: {
+        trace: {
+          data: {
+            "url.full": "https://app/reports?project=acme",
+            "http.request.header.user_agent": "UA",
+          },
+        },
+      },
+      spans: [
+        { data: { "url.full": "https://api/t?q=1", "url.query": "q=1" } },
+        { description: "GET /api/jobs?cursor=abc" },
+      ],
+    } as unknown as Parameters<typeof scrubTransaction>[0];
+    const out = scrubTransaction(event) as unknown as Record<string, unknown>;
+    expect(out["transaction"]).toBe("/reports");
+    const trace = (out["contexts"] as Record<string, Record<string, unknown>>)[
+      "trace"
+    ]["data"] as Record<string, unknown>;
+    expect(trace["url.full"]).toBe("https://app/reports");
+    expect(trace["http.request.header.user_agent"]).toBeUndefined();
+    const spans = out["spans"] as Array<Record<string, unknown>>;
+    expect((spans[0]["data"] as Record<string, unknown>)["url.full"]).toBe(
+      "https://api/t",
+    );
+    expect((spans[0]["data"] as Record<string, unknown>)["url.query"]).toBe("");
+    expect(spans[1]["description"]).toBe("GET /api/jobs");
+  });
+
+  it("fail-open: a failing scrub step drops that section, later sections still scrub", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const event = {
+      get breadcrumbs() {
+        throw new Error("boom");
+      },
+      message: "later https://api/x?t=1 scrubbed",
+    } as unknown as SentryTypes.ErrorEvent;
+    const out = scrubEvent(event);
+    expect(out).toBe(event);
+    expect(out.breadcrumbs).toBeUndefined();
+    expect(out.message).toBe("later https://api/x scrubbed");
+    warn.mockRestore();
+  });
+
+  it("wires beforeSendTransaction at init", () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
+    expect(initSentry()).toBe(true);
+    const options = sentryMock.init.mock.calls[0][0];
+    expect(options.beforeSendTransaction).toBe(scrubTransaction);
+  });
+});
+
+describe("v2.1 review fixes", () => {
+  it("scrubs verb-anchored relative requests in text, leaves prose slashes alone", () => {
+    expect(stripUrlsInText("failed GET /jobs?token=abc now")).toBe(
+      "failed GET /jobs now",
+    );
+    expect(stripUrlsInText("what /then? nothing")).toBe("what /then? nothing");
+  });
+
+  it("keeps the opaque user id, drops user pii, and strips path //…@ safely", () => {
+    const event = {
+      user: {
+        id: "u1",
+        email: "a@b.c",
+        username: "ryan",
+        ip_address: "1.2.3.4",
+      },
+    } as unknown as SentryTypes.ErrorEvent;
+    const out = scrubEvent(event);
+    expect(out.user).toEqual({ id: "u1" });
+    // a "//…@" inside a PATH is not credentials
+    expect(stripUrlsInText("see https://h/p//user@host end")).toBe(
+      "see https://h/p//user@host end",
+    );
+  });
+
+  it("drops response headers from trace context too", () => {
+    const event = {
+      contexts: {
+        trace: { data: { "http.response.header.set_cookie": "sid=1" } },
+      },
+    } as unknown as SentryTypes.ErrorEvent;
+    const data = scrubEvent(event).contexts?.["trace"]?.["data"] as Record<
+      string,
+      unknown
+    >;
+    expect(data["http.response.header.set_cookie"]).toBeUndefined();
+  });
+});
+
+describe("v2.1 review round", () => {
+  it("strips userinfo through the structured request path (mutation guard)", () => {
+    const out = scrubEvent({
+      request: { url: "https://user:secret@api/x?q=1" },
+    } as never);
+    expect(out?.request?.url).toBe("https://api/x");
+    expect(stripUrl("//u:p@h/x?q=1")).toBe("//h/x");
+    // last-@ semantics: a raw @ inside the password cannot leak its tail
+    expect(stripUrl("https://user:p@ss@host.example/path?q=1")).toBe(
+      "https://host.example/path",
+    );
+  });
+
+  it("scrubs protocol-relative refs and lowercase verbs; leaves comments alone", () => {
+    expect(
+      stripUrlsInText("img //dl.dropbox.com/apitl/1/m.jpg?raw=1&sig=tok fails"),
+    ).toBe("img //dl.dropbox.com/apitl/1/m.jpg fails");
+    expect(stripUrlsInText("get /jobs?token=abc failed")).toBe(
+      "get /jobs failed",
+    );
+    expect(stripUrlsInText("see // comment here")).toBe("see // comment here");
+    expect(stripUrlsInText("GET /jobs#frag x")).toBe("GET /jobs x");
+  });
+
+  it("drops __serialized__ and body attributes; strips http.target and frames", () => {
+    const out = scrubEvent({
+      extra: { __serialized__: { url: "https://a/x?token=t" }, ok: "x" },
+      contexts: {
+        trace: {
+          data: {
+            "http.request.body.data": "payload",
+            "http.target": "/x?q=1",
+            "http.url": "https://api/x?q=1",
+            "http.fragment": "f",
+            "url.fragment": "f",
+          },
+        },
+      },
+      exception: {
+        values: [
+          {
+            type: "Error",
+            value: "boom",
+            stacktrace: {
+              frames: [
+                {
+                  filename: "https://app/cb?code=pkce",
+                  abs_path: "https://app/cb?x=1#f",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    } as never);
+    const raw = out as unknown as Record<string, Record<string, unknown>>;
+    expect(raw["extra"]["__serialized__"]).toBeUndefined();
+    const data = (raw["contexts"]["trace"] as Record<string, unknown>)[
+      "data"
+    ] as Record<string, unknown>;
+    expect(data["http.request.body.data"]).toBeUndefined();
+    expect(data["http.target"]).toBe("/x");
+    expect(data["http.url"]).toBe("https://api/x");
+    expect(data["http.fragment"]).toBe("");
+    expect(data["url.fragment"]).toBe("");
+    const frame = (
+      (raw["exception"]["values"] as Array<Record<string, unknown>>)[0][
+        "stacktrace"
+      ] as Record<string, unknown[]>
+    )["frames"][0] as Record<string, unknown>;
+    expect(frame["filename"]).toBe("https://app/cb");
+    expect(frame["abs_path"]).toBe("https://app/cb");
+  });
+
+  it("scrubs logentry.message as well as formatted", () => {
+    const out = scrubEvent({
+      logentry: {
+        message: "at https://a/x?t=1 %s",
+        formatted: "at https://a/x?t=1 v",
+      },
+    } as never) as unknown as Record<string, Record<string, unknown>>;
+    expect(out["logentry"]["message"]).toBe("at https://a/x %s");
+    expect(out["logentry"]["formatted"]).toBe("at https://a/x v");
+  });
+
+  it("stays linear on a token run next to a URL (scheme-prefix adversarial)", () => {
+    const big = "Failed to fetch blob:https://app/x: " + "A".repeat(262144);
+    expect(
+      stripUrlsInText(big).startsWith("Failed to fetch blob:https://app/x:"),
+    ).toBe(true);
+  });
+
+  it("fails CLOSED when a section can neither be scrubbed nor dropped", () => {
+    const event = Object.freeze({
+      request: Object.freeze({ url: "https://api/x?token=t" }),
+    }) as never;
+    expect(scrubEvent(event)).toBe(null);
+  });
+
+  it("fail-open on transaction steps: throwing spans getter drops spans only", () => {
+    const event = {
+      transaction: "/x?q=1",
+      get spans() {
+        throw new Error("boom");
+      },
+    } as never;
+    const out = scrubTransaction(event) as unknown as Record<string, unknown>;
+    expect(out["transaction"]).toBe("/x");
+    expect(out["spans"]).toBeUndefined();
+  });
+
+  it("null/undefined inputs pass through every scrubber unchanged", () => {
+    expect(scrubEvent(null as never)).toBe(null);
+    expect(scrubTransaction(null as never)).toBe(null);
+    expect(scrubBreadcrumb(null as never)).toBe(null);
+  });
+
+  it("init failure is fail-open: a throwing Sentry.init returns false", () => {
+    sentryMock.init.mockImplementationOnce(() => {
+      throw new Error("bad sdk");
+    });
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
+    expect(initSentry()).toBe(false);
   });
 });
