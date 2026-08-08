@@ -2,13 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 // What this file protects: the decision to rebuild a PDF on download rather
 // than on edit, and the three things that decision made load-bearing.
 //
-//  - Freshness. Three independent conditions decide it and none implies
+//  - Freshness. Four independent conditions decide it and none implies
 //    another. Getting any of them wrong hands a general contractor a document
-//    that disagrees with the app, with nothing raised anywhere.
+//    that disagrees with the app, with nothing raised anywhere. The fourth,
+//    the renderer's own version, was missing until card 86bbat1q6 and its
+//    absence had shipped four times.
 //  - Atomicity. pdfkit streams over seconds. Rendering onto the live path means
 //    a download during that window gets however many bytes have landed.
 //  - The stale fallback. Before this feature the download route served whatever
@@ -28,6 +31,7 @@ process.env.DATA_DIR = tempDir;
 interface Store {
   pdfPath: string | null;
   pdfRevision: number | null;
+  pdfLayoutVersion: string | null;
   revision: number;
   projectName: string;
 }
@@ -140,6 +144,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -158,6 +163,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -168,7 +174,11 @@ describe("deciding whether the stored file is still the right answer", () => {
     expect(result).toBe(storedPath);
     expect(generatePdf).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
-    expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 4 });
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 
   it("records the revision it RENDERED, not the one it read first", async () => {
@@ -187,6 +197,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -194,7 +205,87 @@ describe("deciding whether the stored file is still the right answer", () => {
 
     await ensureFreshPdf(5);
 
-    expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 5 });
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 5,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+  });
+
+  it("rebuilds when the renderer has changed since the file was written", async () => {
+    // The case the whole card exists for, and the one every other test in this
+    // file is blind to: nothing about this report has changed. The revision
+    // matches, the file is on disk, and it was drawn by a build that is no
+    // longer deployed. This is the exact state of ten of the eleven reports in
+    // production at the time of writing.
+    fs.writeFileSync(storedPath, "%PDF drawn by an older build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+  });
+
+  it("rebuilds a file rendered before the column existed", async () => {
+    // Null, not a mismatched value, and it needs its own test because null is
+    // what every row in production actually holds the moment this ships. A
+    // check written as `pdfLayoutVersion !== null && pdfLayoutVersion !==
+    // PDF_LAYOUT_VERSION` would pass the test above and leave the entire
+    // existing population serving its old rendering for ever, which is the
+    // failure this card was opened to end.
+    fs.writeFileSync(storedPath, "%PDF from before anyone recorded a build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates[0]?.pdfLayoutVersion).toBe(PDF_LAYOUT_VERSION);
+  });
+
+  it("does not re-render once the rebuilt file has been stamped", async () => {
+    // The repair has to be one render, not one per download. The stamp written
+    // by the rebuild above is what ends it, so this asserts the two halves meet:
+    // a second call against the state the first one left behind does nothing.
+    fs.writeFileSync(storedPath, "%PDF from before anyone recorded a build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    await ensureFreshPdf(5);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
   });
 
   it("rebuilds when the revisions match but the file is gone from disk", async () => {
@@ -204,6 +295,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -221,6 +313,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -248,6 +341,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -268,6 +362,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -287,6 +382,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -303,6 +399,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -323,6 +420,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -359,6 +457,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -392,7 +491,11 @@ describe("two people downloading the same stale report at once", () => {
     expect(generatePdf).toHaveBeenCalledTimes(2);
     // And what is recorded is the newer revision, so the file is not left
     // marked fresh at the older one.
-    expect(updates.at(-1)).toEqual({ pdfPath: storedPath, pdfRevision: 3 });
+    expect(updates.at(-1)).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 
   it("lets a later download render again rather than reusing a settled promise", async () => {
@@ -402,6 +505,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -413,7 +517,11 @@ describe("two people downloading the same stale report at once", () => {
     await ensureFreshPdf(5);
 
     expect(generatePdf).toHaveBeenCalledTimes(2);
-    expect(updates.at(-1)).toEqual({ pdfPath: storedPath, pdfRevision: 3 });
+    expect(updates.at(-1)).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 });
 
@@ -423,6 +531,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -440,6 +549,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -452,6 +562,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -481,6 +592,7 @@ describe("isRenderInFlight", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -515,6 +627,7 @@ describe("isRenderInFlight", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };

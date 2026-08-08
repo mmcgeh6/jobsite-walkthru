@@ -6,6 +6,7 @@ import { db, reportsTable, projectsTable } from "@workspace/db";
 import { generatePdf } from "./pdf-generator";
 import { loadReportDocument } from "./report-document";
 import { pdfStorageFilename } from "./report-filenames";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { PDFS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 
@@ -104,6 +105,7 @@ export function isRenderInFlight(): boolean {
 interface ReportPdfState {
   pdfPath: string | null;
   pdfRevision: number | null;
+  pdfLayoutVersion: string | null;
   revision: number;
   projectName: string;
 }
@@ -113,6 +115,7 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
     .select({
       pdfPath: reportsTable.pdfPath,
       pdfRevision: reportsTable.pdfRevision,
+      pdfLayoutVersion: reportsTable.pdfLayoutVersion,
       revision: reportsTable.revision,
       projectName: projectsTable.name,
     })
@@ -124,13 +127,26 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
 }
 
 /**
- * Is the file on disk the one the current rows would produce?
+ * Is the file on disk the one THIS BUILD would produce from the current rows?
  *
- * All three conditions matter and none implies another. pdfRevision matching
- * revision says the content has not changed since the render; pdfPath being set
- * says a render has happened at all; and existsSync says the file survived,
- * which it has not when a report was created before the mounted disk existed or
- * someone cleaned up by hand.
+ * All four conditions matter and none implies another. pdfPath being set says a
+ * render has happened at all; pdfRevision matching revision says the content
+ * has not changed since; pdfLayoutVersion matching says the renderer has not
+ * changed since; and existsSync says the file survived, which it has not when a
+ * report was created before the mounted disk existed or someone cleaned up by
+ * hand.
+ *
+ * The layout condition is the one that was missing, and its absence was not
+ * theoretical. Content and renderer are independent axes, so a report nobody
+ * has edited holds a matching pdfRevision across any number of deploys, and
+ * four releases in a row changed how a document is drawn without changing a
+ * single stored file. Each was repaired afterwards by hand.
+ *
+ * `!==` against the constant, never a comparison that treats null as a special
+ * case. A row rendered before this column existed is null, a row rendered by
+ * the old image during a deploy window is null, and both mean the same thing:
+ * built by a renderer this process cannot vouch for. Rebuilding is the only
+ * answer to that, and it costs one render.
  */
 function isFresh(state: ReportPdfState): state is ReportPdfState & {
   pdfPath: string;
@@ -138,6 +154,7 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
   return (
     state.pdfPath !== null &&
     state.pdfRevision === state.revision &&
+    state.pdfLayoutVersion === PDF_LAYOUT_VERSION &&
     fs.existsSync(state.pdfPath)
   );
 }
@@ -240,9 +257,20 @@ async function regenerate(
   // render would be recorded as though it had been rendered. Writing the
   // revision that actually went into the file leaves pdf_revision below
   // revision, which correctly marks it stale and rebuilds on the next request.
+  //
+  // PDF_LAYOUT_VERSION needs no equivalent care, and the difference is worth
+  // naming rather than leaving as an inconsistency. `revision` is a database
+  // value that another request can move while pdfkit is streaming; the layout
+  // version is a compile-time constant of the process that just did the
+  // drawing, so the file on disk was produced by this build by construction.
+  // The one deploy that could make it wrong replaces the process.
   await db
     .update(reportsTable)
-    .set({ pdfPath: targetPath, pdfRevision: document.revision })
+    .set({
+      pdfPath: targetPath,
+      pdfRevision: document.revision,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    })
     .where(eq(reportsTable.id, reportId));
 
   return targetPath;

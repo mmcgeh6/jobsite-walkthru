@@ -1,0 +1,43 @@
+-- Card 86bbat1q6: which build of the renderer produced the stored PDF.
+--
+-- One statement, and the interesting part is the statement that is NOT here.
+--
+-- Every stored PDF in production right now is stale in a way nothing detects:
+-- pdf_revision equals revision on 10 of the 11 reports, so the download route
+-- serves each file as-is, and those files were rendered before the dates work
+-- landed. They print a revision line dated in UTC rather than in the jobsite's
+-- timezone and carry none of the per-finding ADDED dates, while the app beside
+-- them shows both correctly.
+--
+-- The obvious repair is one line, and it must not be written here:
+--
+--   UPDATE "reports" SET "pdf_revision" = NULL;
+--
+-- Render applies migrations as a preDeploy step, BEFORE the new image is live,
+-- so for the few minutes that follow, the OLD code is still answering requests.
+-- Any download in that window finds a report the UPDATE just marked stale,
+-- re-renders it through the OLD renderer, and writes pdf_revision back. The
+-- repair is eaten by the very window it runs in, silently, for whichever
+-- reports someone happened to open. It is also a repair of one damaged
+-- population on one day, which is how the last four renderer changes were
+-- handled and why this card exists.
+--
+-- Adding the column empty does the same job and cannot be eaten. Existing rows
+-- are NULL, and NULL is not the constant the new code compares against, so
+-- every one of them is stale the moment the new image is live. A download
+-- during the deploy window is harmless: the old code does not know this column
+-- exists, so it leaves it NULL, and the row is still stale afterwards. The
+-- repair happens on next download, through the renderer that is actually
+-- deployed, with no statement for anyone to run.
+--
+-- ROLLBACK: do nothing. There is no schema step to undo. The old image ignores
+-- this column, and rolling back leaves a working system with one column nobody
+-- reads. Do not drop it as part of an image rollback: rolling forward again
+-- would then have to re-add it, and the intervening renders would be recorded
+-- as matching a renderer they were not produced by.
+--
+-- Text, not an integer. The value is a digest of the renderer's own source
+-- rather than a number a person increments; see api-server's
+-- pdf-layout-version.ts for why a hand-bumped counter would reproduce the
+-- forgetting this column exists to stop.
+ALTER TABLE "reports" ADD COLUMN "pdf_layout_version" text;
