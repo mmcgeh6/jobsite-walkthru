@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.7.0
+ * OpenAPI spec version: 0.8.0
  */
 import {
   useMutation,
@@ -28,6 +28,8 @@ import type {
   ListReportsParams,
   LoginInput,
   Project,
+  ProofreadInput,
+  ProofreadResult,
   Report,
   ReportGenerateInput,
   ReportJob,
@@ -1220,6 +1222,86 @@ export const usePatchFinding = <TError = ErrorType<ErrorResponse | UnauthorizedR
         TContext
       > => {
       return useMutation(getPatchFindingMutationOptions(options));
+    }
+
+export const getProofreadTextUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/proofread`
+}
+
+/**
+ * A PM writes a finding on a phone, often by voice, and it reaches a general contractor with nothing in between. "prose" for "propose" is the case that matters: both are real words, so a browser's spellcheck cannot see it. Card 86bb0vkb3; scope decided by the client on 2026-08-05 as NEW text only, with the PM confirming every change before it saves.
+THIS OPERATION WRITES NOTHING. It does not create a finding, does not touch the report, and does not move its revision. That is why there is no expected_revision in the body: there is no write to guard, and demanding one would make a read-only check fail whenever somebody else was editing.
+It is addressed under a report rather than standing alone so that the caller must be able to reach that report to use it. reportId is looked up and a missing report is a 404, so the path parameter is not decorative.
+NOTE for whoever sizes the action-items follow-up: reusing this operation for hand-added action items is NOT one enum value. Action items are an ARRAY, so an edit needs an item index as well as a field name, while ProofreadInput is a flat object of four scalar strings and the server's SubmittedText is Partial<Record<field, string>>, which cannot hold a list. The real cost is a new array-valued property on the input, an index on ProofreadEdit, and a guard that loops per item. An earlier draft of this description claimed the one-enum-value version; it was wrong, and sizing a card from it would have been wrong too.
+What comes back is a list of SUBSTITUTIONS, never rewritten prose. Each one names a short span the PM actually typed and what to put in its place. The server verifies every span against the submitted text and drops anything it cannot find, so the model cannot attribute to a PM words the PM did not write. That is a guarantee about what reaches the screen; the client applies accepted edits itself and posts ordinary text to createFinding, which knows nothing about this operation.
+Offsets are computed by this server, never by the model. Models are unreliable at character arithmetic, and a wrong index would be rejected by the very check that makes this safe, silently losing a real correction.
+Failure is not the caller's problem to solve. A client that gets a 5xx, a timeout, or no answer at all is expected to carry on and save the text as typed. The check is an improvement on the text, never a gate on recording what somebody saw on a jobsite.
+
+ * @summary Check text a PM typed for spelling and grammar, without saving anything
+ */
+export const proofreadText = async (reportId: number,
+    proofreadInput: ProofreadInput, options?: RequestInit): Promise<ProofreadResult> => {
+
+  return customFetch<ProofreadResult>(getProofreadTextUrl(reportId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      proofreadInput,)
+  }
+);}
+
+
+
+
+export const getProofreadTextMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof proofreadText>>, TError,{reportId: number;data: BodyType<ProofreadInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof proofreadText>>, TError,{reportId: number;data: BodyType<ProofreadInput>}, TContext> => {
+
+const mutationKey = ['proofreadText'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof proofreadText>>, {reportId: number;data: BodyType<ProofreadInput>}> = (props) => {
+          const {reportId,data} = props ?? {};
+
+          return  proofreadText(reportId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ProofreadTextMutationResult = NonNullable<Awaited<ReturnType<typeof proofreadText>>>
+    export type ProofreadTextMutationBody = BodyType<ProofreadInput>
+    export type ProofreadTextMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Check text a PM typed for spelling and grammar, without saving anything
+ */
+export const useProofreadText = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof proofreadText>>, TError,{reportId: number;data: BodyType<ProofreadInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof proofreadText>>,
+        TError,
+        {reportId: number;data: BodyType<ProofreadInput>},
+        TContext
+      > => {
+      return useMutation(getProofreadTextMutationOptions(options));
     }
 
 export const getDownloadReportPdfUrl = (reportId: number,) => {

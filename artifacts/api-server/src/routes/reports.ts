@@ -26,6 +26,8 @@ import {
   ListReportsQueryParams,
   PatchReportBody,
   PatchFindingBody,
+  ProofreadTextBody,
+  ProofreadTextResponse,
 } from "@workspace/api-zod";
 import {
   validateQuery,
@@ -43,6 +45,9 @@ import {
   manualPhotoDir,
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
+import * as Sentry from "@sentry/node";
+import { overProofreadBudget } from "../lib/proofread-throttle";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
@@ -1159,6 +1164,127 @@ router.patch(
       req.log.error({ err }, "Failed to update finding");
       res.status(500).json({ error: "Failed to update finding" });
     }
+  },
+);
+
+/**
+ * Check text a PM typed, without saving any of it. Card 86bb0vkb3.
+ *
+ * No controlKeys on validateBody, unlike the two PATCH routes: this body has no
+ * expected_revision, because nothing is written and there is therefore nothing
+ * to guard. The emptiness check inside validateBody still earns its place, and
+ * for the usual reason: it runs against the PARSED body, so a request naming
+ * only fields this operation does not know about is a 400 rather than a
+ * cheerful 200 with no suggestions.
+ */
+router.post(
+  "/:reportId/proofread",
+  validateBody(ProofreadTextBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    const submitted = readValidatedBody(req, ProofreadTextBody);
+
+    // Counted before the report lookup and before Gemini, so a caller cannot
+    // spend the quota by hammering ids that do not exist. 429 rather than 503:
+    // the client's fail-open path treats both the same and saves the text as
+    // typed, but only one of them is honest about why.
+    // requireAuth guards this router, so in production req.user is always set.
+    // It stays optional because the type says so and because the route tests
+    // mount the router bare. The log is the point, and it is the same reasoning
+    // as the unowned-report fallback above: without it, remounting this router
+    // outside the gate would leave a paid-model endpoint with NO budget at all
+    // and nothing anywhere would say so.
+    if (!req.user) {
+      req.log.error(
+        "proofread reached without a session; the per-user budget is not being applied",
+      );
+    } else if (overProofreadBudget(req.user.id)) {
+      res.status(429).json({ error: "Too many checks. Try again shortly." });
+      return;
+    }
+
+    // The report is looked up rather than trusted from the path, so a caller
+    // cannot proofread against a report that does not exist. It is also the
+    // only reason this operation is addressed under a report at all: the check
+    // itself needs nothing but the text.
+    const [report] = await db
+      .select({ id: reportsTable.id })
+      .from(reportsTable)
+      .where(eq(reportsTable.id, reportId))
+      .limit(1);
+    if (!report) {
+      res.status(404).json({ error: "Report not found" });
+      return;
+    }
+
+    // A slow or unavailable model is an EXPECTED condition here, not a defect,
+    // so it answers 503 rather than falling through to the 500 handler. Two
+    // reasons, and the second is the one that matters. A 500 would report a
+    // routine cellular-day timeout as a server fault and bury real bugs in that
+    // noise. And the client MUST be able to tell "checked, nothing wrong" from
+    // "could not check", because it has to tell the PM which one happened; an
+    // empty edits array for both would make the failure silent, which on this
+    // card is the one outcome worse than the typo.
+    let result;
+    try {
+      result = await proofreadText(
+        submitted,
+        AbortSignal.timeout(PROOFREAD_TIMEOUT_MS),
+      );
+    } catch (err) {
+      req.log.warn(
+        { errorName: err instanceof Error ? err.name : typeof err, reportId },
+        "Proofread unavailable; client will save the text as typed",
+      );
+      res.status(503).json({ error: "Could not check the text" });
+      return;
+    }
+
+    // Parsed on the way OUT, the way health.ts does. The generated zod carries
+    // the structural bounds from openapi.yaml (the array cap, the length caps,
+    // the field enum), so this is the spec enforcing itself rather than a
+    // second hand-written copy of the same numbers. The rules the guard
+    // implements cannot live here, because every one of them compares the
+    // response against the REQUEST.
+    //
+    // safeParse, and a 503 rather than a throw, and this is not defensive
+    // padding. The first version used .parse() OUTSIDE the try/catch above, so
+    // a single non-conforming edit fell through to the 500 handler: it lost the
+    // other thirty-nine good corrections with it, reported routine model
+    // behaviour as a server fault, and burned a Sentry event doing it. The
+    // guard now enforces these bounds itself, so reaching this branch means a
+    // real defect. It is still not the PM's problem, and they still get the
+    // same fail-open path they get for any other outage.
+    const outgoing = ProofreadTextResponse.safeParse(result);
+    if (!outgoing.success) {
+      // req.log, not the module logger, so this carries the request id like
+      // every other log line in this file.
+      //
+      // captureException as well as logging, because this branch returns rather
+      // than throws and Sentry only sees what reaches the express error
+      // handler. Without it, a guardEdits defect that made every response
+      // contract-violating would leave the feature completely dead in
+      // production, every PM told the check did not run, and no alert
+      // anywhere. That alerting is what the old 500 provided by accident and
+      // what answering 503 correctly would otherwise have thrown away. The
+      // Gemini-outage 503 above stays unreported: that one is not a defect.
+      req.log.error(
+        { issues: outgoing.error.issues, reportId },
+        "Proofread produced a response that violates its own contract",
+      );
+      Sentry.captureException(
+        new Error("Proofread response violated its own contract"),
+        { extra: { issues: outgoing.error.issues, reportId } },
+      );
+      res.status(503).json({ error: "Could not check the text" });
+      return;
+    }
+    res.json(outgoing.data);
   },
 );
 

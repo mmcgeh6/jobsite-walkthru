@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.7.0
+ * OpenAPI spec version: 0.8.0
  */
 export interface HealthStatus {
   status: string;
@@ -236,6 +236,103 @@ export interface FindingUpdateInput {
      * @nullable
      */
   trade?: string | null;
+}
+
+/**
+ * The text to check, carrying only the fields the PM actually filled in. Every field is optional and the limits match FindingCreateInput exactly, because this checks text on its way into that operation.
+No expected_revision, unlike every other body in this API. Nothing is written, so there is nothing to guard.
+ */
+export interface ProofreadInput {
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  title?: string;
+  /**
+     * @minLength 1
+     * @maxLength 200
+     */
+  location?: string;
+  /**
+     * @minLength 1
+     * @maxLength 5000
+     */
+  description?: string;
+  /**
+     * @minLength 1
+     * @maxLength 100
+     */
+  trade?: string;
+}
+
+/**
+ * Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered.
+Adding a value here is a BREAKING change for any already-shipped bundle: the client's applyEdits iterates its own list of known fields, so an edit naming a new one matches nothing and is silently not applied. It is reported as dropped rather than swallowed, which is the honest degradation, but a new value still needs a client release alongside it.
+ */
+export type ProofreadEditField = typeof ProofreadEditField[keyof typeof ProofreadEditField];
+
+
+export const ProofreadEditField = {
+  title: 'title',
+  location: 'location',
+  description: 'description',
+  trade: 'trade',
+} as const;
+
+/**
+ * One substitution: replace `before` at `offset` in `field` with `after`.
+A single suggestion from the model can produce SEVERAL of these, one per place the span occurs, each separately addressable. That is deliberate: a PM who typed the same misspelling three times gets three decisions, not one that silently rewrites all three.
+ */
+export interface ProofreadEdit {
+  /** Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered.
+  Adding a value here is a BREAKING change for any already-shipped bundle: the client's applyEdits iterates its own list of known fields, so an edit naming a new one matches nothing and is silently not applied. It is reported as dropped rather than swallowed, which is the honest degradation, but a new value still needs a client release alongside it. */
+  field: ProofreadEditField;
+  /**
+     * The exact span as the PM typed it. The server has verified this appears at `offset`; a client applying it should verify again, because the PM may have edited the field since.
+     * @minLength 1
+     * @maxLength 120
+     */
+  before: string;
+  /**
+     * @minLength 1
+     * @maxLength 120
+     */
+  after: string;
+  /**
+     * Index into the submitted value of `field`, computed by the server. Apply edits within a field from the highest offset down, or every offset after the first splice is wrong.
+  UTF-16 CODE UNITS, not code points, because that is what JavaScript string indexing means and both ends of this contract are JavaScript today. An emoji counts as two. Said explicitly so that a consumer in another language does not index by code point and corrupt the text it is trying to correct.
+     * @minimum 0
+     */
+  offset: number;
+  /**
+     * Up to 40 characters immediately preceding the span.
+  Split into two fields rather than returned as one window with the span somewhere inside it, and that is not a cosmetic choice. A single window does NOT make repeats distinguishable: `title` and `location` cap at 200 characters, so a 40-character window either side usually covers the whole field, and every occurrence comes back with an identical string. Rendering `context_before`, then the change, then `context_after` distinguishes them by construction, because the span sits in a different place in each.
+  It also means a client never slices this text itself, so it cannot reintroduce the surrogate bug described on `offset`.
+     * @maxLength 40
+     */
+  context_before: string;
+  /**
+     * Up to 40 characters immediately following the span. Cut on CODE POINT boundaries, as is context_before: these windows end at an arbitrary distance from the span, so unlike `offset` they can land mid-surrogate, which puts a lone surrogate on the wire and a replacement character on a PM's screen. PMs dictate on phones, so emoji in a description is not exotic.
+     * @maxLength 40
+     */
+  context_after: string;
+  /**
+     * A short label such as "spelling". Model-written prose, so it is rendered as text and never as markup, and it is capped here rather than trusted.
+     * @maxLength 80
+     */
+  reason?: string;
+}
+
+/**
+ * Two layers enforce this, and knowing which does what matters when editing it.
+The STRUCTURAL bounds here (maxItems, the length caps, the enum) are real: orval carries them into the generated zod, including `.max()` on the array, and the route parses its own response through ProofreadTextResponse before sending it, the way health.ts already does. So changing a number here does change runtime behaviour.
+What generated zod CANNOT express is every rule that makes this operation safe, because each one compares the response against the REQUEST: that `before` actually occurs in the submitted text, that occurrences do not overlap, that a span is addressable rather than appearing hundreds of times. Those live in proofread.ts and each has a test.
+ */
+export interface ProofreadResult {
+  /** @maxItems 40 */
+  edits: ProofreadEdit[];
+  /** True when the model produced more edits than the cap and the lowest offsets were kept. A span like a double space can legitimately occur hundreds of times, and silently showing 50 of 300 would read as "we found 50 problems" rather than "we stopped counting". */
+  truncated: boolean;
 }
 
 export type FindingStatus = typeof FindingStatus[keyof typeof FindingStatus];

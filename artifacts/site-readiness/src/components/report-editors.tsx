@@ -4,12 +4,14 @@ import {
   usePatchReport,
   usePatchFinding,
   useCreateFinding,
+  proofreadText,
   getGetReportQueryKey,
   getListReportsQueryKey,
   getGetReportStatsQueryKey,
   type Finding,
   type FindingStatus,
   type FindingUpdateInput,
+  type ProofreadEdit,
   type Report,
 } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
@@ -44,6 +46,8 @@ import {
   emptyNewFindingDraft,
   newFindingIsDirty,
   newFindingSaveState,
+  applyEdits,
+  proofreadableText,
   type FindingDraft,
   type NewFindingDraft,
   type ReportDetailsDraft,
@@ -1224,6 +1228,191 @@ export function FindingEditor({
  * no their-version of a row that does not exist yet, so the conflict copy tells
  * the PM to reload and try again and the draft is kept either way.
  */
+/**
+ * How long the browser waits for the check before saving the text as typed.
+ *
+ * Ten seconds against the server's seven, not eight. The two budgets do not
+ * measure the same thing: the server's starts after the report lookup and
+ * covers only the Gemini call, while this one starts at the tap and covers TLS,
+ * the uplink, the database read, the guard, serialisation and the downlink. At
+ * roughly 1 Mbps down and 200ms of round trip, which is an ordinary jobsite
+ * connection, that is about a second of network on its own. With only a second
+ * of slack, every check that actually used the server's full budget would be
+ * aborted here and reported to the PM as "the check did not run", when the
+ * server had in fact checked their text.
+ */
+export const PROOFREAD_CLIENT_TIMEOUT_MS = 10_000;
+
+type ProofreadPhase =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "reviewing"; edits: ProofreadEdit[]; truncated: boolean }
+  /**
+   * A change the PM confirmed no longer matched their text, because they
+   * carried on typing. Its own state rather than a silent drop: on a card whose
+   * premise is the PM confirming every change, quietly not making a confirmed
+   * change is worse than the typo it was fixing.
+   */
+  | { kind: "stale"; count: number }
+  /** The check could not run. The finding saves as typed and the PM is told. */
+  | { kind: "unavailable" };
+
+/**
+ * The spelling check around the Add finding form. Card 86bb0vkb3.
+ *
+ * This owns the CHECK and nothing else. The draft stays in the component, which
+ * is a boundary rather than a preference: useDraftStash takes the draft by value
+ * on every render and serialises it, so moving it in here would mean handing
+ * `setDraft` back out, which is not encapsulation, it is a function with the
+ * same dependencies and a longer name.
+ */
+function useProofreadFlow(reportId: number) {
+  const [phase, setPhase] = useState<ProofreadPhase>({ kind: "idle" });
+  const [accepted, setAccepted] = useState<ReadonlySet<number>>(new Set());
+  const abort = useRef<AbortController | null>(null);
+
+  const reset = () => {
+    abort.current?.abort();
+    abort.current = null;
+    setPhase({ kind: "idle" });
+    setAccepted(new Set());
+  };
+
+  useEffect(() => () => abort.current?.abort(), []);
+
+  /**
+   * Returns true when the caller should go straight to saving: either there was
+   * nothing to suggest, or the check could not run. Both mean "save the text as
+   * typed", and collapsing them here keeps the decision out of the click
+   * handler, which already has enough to do.
+   */
+  const run = async (
+    draft: NewFindingDraft,
+    latest: () => NewFindingDraft,
+  ): Promise<boolean> => {
+    const controller = new AbortController();
+    abort.current = controller;
+    // The signal is created HERE, not in a hook's options object. The generated
+    // hooks take `request` at construction time and evaluate it during render,
+    // so an AbortSignal.timeout() written there starts counting from a render
+    // rather than from this tap, and a PM who spent thirty seconds typing would
+    // get an instantly aborted check every time.
+    const timeout = setTimeout(
+      () => controller.abort(),
+      PROOFREAD_CLIENT_TIMEOUT_MS,
+    );
+    const sent = proofreadableText(draft);
+    setPhase({ kind: "checking" });
+    try {
+      const result = await proofreadText(reportId, sent, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return false;
+      // The PM can keep typing while this is in flight, deliberately, so the
+      // text may have moved underneath the answer. Offsets computed against the
+      // old string are meaningless against the new one, and showing suggestions
+      // to text somebody has already rewritten is worse than showing none.
+      // applyEdits would re-verify and drop them, but silently, one tap later.
+      if (
+        JSON.stringify(proofreadableText(latest())) !== JSON.stringify(sent)
+      ) {
+        setPhase({ kind: "idle" });
+        return true;
+      }
+      if (result.edits.length === 0) {
+        setPhase({ kind: "idle" });
+        return true;
+      }
+      setPhase({
+        kind: "reviewing",
+        edits: result.edits,
+        truncated: result.truncated,
+      });
+      setAccepted(new Set());
+      return false;
+    } catch {
+      // Every failure is the same failure from here: the finding still saves.
+      // A spellchecker never stops a PM recording what they saw on a site.
+      if (controller.signal.aborted && abort.current !== controller) {
+        return false;
+      }
+      setPhase({ kind: "unavailable" });
+      return true;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  const toggle = (index: number) =>
+    setAccepted((current) => {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+
+  return { phase, accepted, run, reset, toggle, setPhase } as const;
+}
+
+/**
+ * One suggestion, shown as what the PM wrote and what it would become.
+ *
+ * `context_before` and `context_after` come from the server already split
+ * around the span, so nothing here slices text. That matters for more than
+ * tidiness: slicing at a fixed distance can cut an emoji in half, and a PM
+ * dictating on a phone produces those.
+ */
+function ProofreadSuggestion({
+  edit,
+  checked,
+  disabledReason,
+  onToggle,
+}: {
+  edit: ProofreadEdit;
+  checked: boolean;
+  disabledReason: string | null;
+  onToggle: () => void;
+}) {
+  const reasonId = useId();
+  return (
+    <li className="border-2 border-border p-3 space-y-2">
+      <p className="font-mono text-[11px] uppercase text-muted-foreground">
+        {edit.field}
+        {edit.reason ? ` · ${edit.reason}` : ""}
+      </p>
+      {/* del/ins rather than styled spans, and the sr-only words rather than
+        nothing. Strikethrough and bold carry the whole before/after meaning
+        visually, so a screen reader otherwise reads "outlet outlets" with
+        nothing saying which one is the change or which direction it goes. The
+        one control a PM uses to approve words going to a customer should not be
+        the one they cannot hear. */}
+      <p className="text-sm break-words">
+        <span className="text-muted-foreground">{edit.context_before}</span>
+        <span className="sr-only">Replace </span>
+        <del>{edit.before}</del> <span className="sr-only">with </span>
+        <ins className="font-bold no-underline">{edit.after}</ins>
+        <span className="text-muted-foreground">{edit.context_after}</span>
+      </p>
+      <Button
+        type="button"
+        variant={checked ? "default" : "outline"}
+        onClick={onToggle}
+        disabled={disabledReason !== null}
+        aria-pressed={checked}
+        aria-describedby={disabledReason ? reasonId : undefined}
+        className="rounded-none min-h-11 touch-manipulation w-full sm:w-auto text-xs uppercase tracking-wider"
+      >
+        {checked ? "Using the change" : "Use this change"}
+      </Button>
+      {disabledReason && (
+        <p id={reasonId} className="text-xs text-muted-foreground">
+          {disabledReason}
+        </p>
+      )}
+    </li>
+  );
+}
+
 export function AddFindingSection({ report }: { report: Report }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<NewFindingDraft>(emptyNewFindingDraft);
@@ -1237,6 +1426,9 @@ export function AddFindingSection({ report }: { report: Report }) {
   const photoLabelId = useId();
   const sectionLabelId = useId();
   const reasonId = useId();
+  const proofreadLabelId = useId();
+  const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const staleNoticeRef = useRef<HTMLDivElement | null>(null);
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const dirty = newFindingIsDirty(draft);
@@ -1250,20 +1442,121 @@ export function AddFindingSection({ report }: { report: Report }) {
   });
   useUnsavedChangesWarning(editing && dirty);
 
+  const proof = useProofreadFlow(report.id);
+  // The draft as of the latest render, readable from inside a promise callback
+  // that was created several renders ago. The check is asynchronous and the
+  // form stays editable while it runs, so every decision taken after it
+  // resolves has to read this rather than the captured `draft`.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
   const { mutate, isPending, isError, error, reset } = useCreateFinding({
     mutation: {
       onSuccess: (updated: Report) => {
         applyReportUpdate(queryClient, report.id, updated);
         stash.forget();
         setDraft(emptyNewFindingDraft());
+        // Deliberately NOT proof.reset(). The form collapses on success, and
+        // the "check did not run" notice has to outlive it: a PM who saved on
+        // the fail-open path would otherwise be told nothing at all, because
+        // the only thing that said so was inside the form that just closed.
+        // Opening the form again clears it.
         setEditing(false);
       },
     },
   });
 
   const save = newFindingSaveState(report, draft);
-  const set = (patch: Partial<NewFindingDraft>) =>
+  const checking = proof.phase.kind === "checking";
+
+  // Move focus to the panel when it appears. It is inserted between the form
+  // and the buttons, so without this a PM on a screen reader taps Add finding,
+  // hears nothing new, taps it again and saves without ever meeting the
+  // suggestions the tap existed to produce.
+  const reviewing = proof.phase.kind === "reviewing";
+  useEffect(() => {
+    if (reviewing) proofreadHeadingRef.current?.focus();
+  }, [reviewing]);
+
+  // Same reasoning for the stale notice. It appears in response to a tap that
+  // did NOT save, so a PM who cannot see it is left believing their finding
+  // went in. role="status" announces it, but focus is what puts them at the
+  // thing they now have to act on.
+  const stale = proof.phase.kind === "stale";
+  useEffect(() => {
+    if (stale) staleNoticeRef.current?.focus();
+  }, [stale]);
+
+  /** The edits the PM has switched on, optionally plus one being considered. */
+  const acceptedEdits = (extra?: number): ProofreadEdit[] =>
+    proof.phase.kind === "reviewing"
+      ? proof.phase.edits.filter((_, i) => proof.accepted.has(i) || i === extra)
+      : [];
+
+  /**
+   * Why this suggestion cannot be switched on, or null.
+   *
+   * The cumulative length rule lives here rather than on the server, and it has
+   * to: five accepted edits adding four characters each to a 4990 character
+   * description each pass a per-edit check and together produce 5010. Checking
+   * the APPLIED result on every toggle is the only way the refusal names the
+   * acceptance that caused it, which is what every other disabled control in
+   * this file already does.
+   */
+  const suggestionBlockedReason = (index: number): string | null => {
+    if (proof.accepted.has(index)) return null;
+    const candidate = applyEdits(draft, acceptedEdits(index)).draft;
+    const state = newFindingSaveState(report, candidate);
+    return state.kind === "blocked" ? state.reason : null;
+  };
+
+  /**
+   * The second tap: apply what the PM accepted, then save THAT.
+   *
+   * The obvious version is wrong in a way no test that stubs fetch and asserts
+   * a 201 would catch. `save` is computed at render time from the pre-apply
+   * draft and setDraft is asynchronous, so `setDraft(applied)` followed by
+   * `mutate(save.patch)` posts the text the PM just corrected. The patch has to
+   * be recomputed from the applied draft, here, before the call.
+   */
+  const applyAndSave = () => {
+    if (proof.phase.kind !== "reviewing") return;
+    const { draft: applied, dropped } = applyEdits(draft, acceptedEdits());
+    setDraft(applied);
+    if (dropped.length > 0) {
+      proof.setPhase({ kind: "stale", count: dropped.length });
+      return;
+    }
+    const next = newFindingSaveState(report, applied);
+    if (next.kind !== "ready") return;
+    // Leave the reviewing phase BEFORE the write, not in onSuccess after it.
+    //
+    // The accepted edits have just been folded into the draft, so keeping them
+    // addressable is what makes applying them a second time possible. If the
+    // create then fails, the panel is still up, and the PM follows this form's
+    // own "you can try again" advice: the retry re-runs applyEdits over
+    // already-corrected text. For any correction whose replacement starts with
+    // what it replaced, which is every plural and suffix fix (outlet to
+    // outlets, wal to wall), the re-verify passes a SECOND time and the finding
+    // saves doubly corrected: "Three outletss missing here." That is text the
+    // PM never typed and never confirmed, which is the one thing this whole
+    // card exists to prevent. For other corrections the same tap instead
+    // reports "no longer matched your text", which is false, and saves nothing
+    // at all, so the retry is a dead tap.
+    proof.setPhase({ kind: "idle" });
+    mutate({ reportId: report.id, data: next.patch });
+  };
+  const set = (patch: Partial<NewFindingDraft>) => {
+    // Editing anything throws the suggestions away. They point at offsets in
+    // the text as it was when the check ran, and a panel showing changes to
+    // text the PM has since rewritten is worse than no panel. applyEdits
+    // re-verifies as well, but that is the backstop; this is the honest half,
+    // because it is the one the PM can see.
+    if (proof.phase.kind !== "idle" && proof.phase.kind !== "checking") {
+      proof.reset();
+    }
     setDraft((d) => ({ ...d, ...patch }));
+  };
 
   if (!editing) {
     return (
@@ -1274,6 +1567,7 @@ export function AddFindingSection({ report }: { report: Report }) {
           variant="outline"
           onClick={() => {
             reset();
+            proof.reset();
             // Restores everything except the photo, which sessionStorage
             // cannot hold. See the stash comment above.
             setDraft({
@@ -1291,6 +1585,17 @@ export function AddFindingSection({ report }: { report: Report }) {
           <p className="mt-2 text-xs font-mono uppercase text-muted-foreground">
             You have an unsaved finding here.
           </p>
+        )}
+        {proof.phase.kind === "unavailable" && (
+          <div
+            role="status"
+            className="mt-2 border-2 border-border p-3 text-sm"
+          >
+            <p>
+              The spelling check did not run, so your finding was saved exactly
+              as you typed it.
+            </p>
+          </div>
         )}
       </div>
     );
@@ -1507,29 +1812,115 @@ export function AddFindingSection({ report }: { report: Report }) {
             )}
           </div>
         )}
+        {proof.phase.kind === "reviewing" && (
+          <section
+            aria-labelledby={proofreadLabelId}
+            className="border-2 border-border p-3 space-y-3"
+          >
+            <h4
+              id={proofreadLabelId}
+              ref={proofreadHeadingRef}
+              tabIndex={-1}
+              className="font-mono text-xs uppercase text-muted-foreground"
+            >
+              Suggested corrections
+            </h4>
+            <p className="text-xs text-muted-foreground">
+              Nothing is changed unless you say so. Add finding saves what you
+              chose.
+            </p>
+            <ul className="space-y-2">
+              {proof.phase.edits.map((edit, index) => (
+                <ProofreadSuggestion
+                  key={`${edit.field}-${edit.offset}-${edit.after}`}
+                  edit={edit}
+                  checked={proof.accepted.has(index)}
+                  disabledReason={suggestionBlockedReason(index)}
+                  onToggle={() => proof.toggle(index)}
+                />
+              ))}
+            </ul>
+            {proof.phase.truncated && (
+              <p className="text-xs text-muted-foreground">
+                There were more than we can show at once. Change any field and
+                press Add finding to check the rest.
+              </p>
+            )}
+          </section>
+        )}
+        {proof.phase.kind === "stale" && (
+          <div
+            role="status"
+            ref={staleNoticeRef}
+            tabIndex={-1}
+            className="border-2 border-border p-3 text-sm"
+          >
+            <p>
+              {proof.phase.count === 1
+                ? "One change you chose no longer matched your text, so it was not made."
+                : `${proof.phase.count} changes you chose no longer matched your text, so they were not made.`}{" "}
+              Everything else was applied. Press Add finding to check again.
+            </p>
+          </div>
+        )}
+        {proof.phase.kind === "unavailable" && (
+          <div role="status" className="border-2 border-border p-3 text-sm">
+            <p>
+              The spelling check did not run, so your finding was saved exactly
+              as you typed it.
+            </p>
+          </div>
+        )}
         <div className="flex flex-col sm:flex-row gap-2">
           <Button
             type="button"
             onClick={() => {
-              if (save.kind !== "ready") return;
-              mutate({ reportId: report.id, data: save.patch });
+              if (save.kind !== "ready" || isPending || checking) return;
+              if (proof.phase.kind === "reviewing") {
+                applyAndSave();
+                return;
+              }
+              // Nothing to suggest, or the check could not run. Both mean save
+              // the text as typed, which is why run() collapses them.
+              void proof
+                .run(draft, () => draftRef.current)
+                .then((saveNow) => {
+                  if (!saveNow) return;
+                  // Recomputed from the CURRENT draft, never from the `save`
+                  // closed over at the tap. The fields stay editable during the
+                  // check on purpose, so a PM who keeps typing while it runs
+                  // would otherwise have their new text silently replaced by
+                  // what they had a few seconds earlier. Found by codex.
+                  const now = newFindingSaveState(report, draftRef.current);
+                  if (now.kind !== "ready") return;
+                  mutate({ reportId: report.id, data: now.patch });
+                });
             }}
-            disabled={save.kind !== "ready" || isPending}
+            disabled={save.kind !== "ready" || isPending || checking}
             aria-describedby={save.kind === "blocked" ? reasonId : undefined}
             className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
           >
-            {isPending && (
+            {(isPending || checking) && (
               <Loader2
                 className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
             )}
-            {isPending ? "Adding…" : "Add finding"}
+            {/* The label does NOT change while suggestions are showing. The
+              second tap does the same thing the first one promised, and
+              renaming it to something like "Save with changes" would suggest a
+              different action and make "keep what I typed" look like a
+              different button somewhere else. */}
+            {checking ? "Checking…" : isPending ? "Adding…" : "Add finding"}
           </Button>
           <Button
             type="button"
             variant="outline"
             onClick={() => {
+              // Live during the check, and it aborts it. Disabling this for up
+              // to eight seconds would leave a PM who changed their mind unable
+              // to back out of a form they are standing in a warehouse holding.
+              proof.reset();
               stash.forget();
               setDraft(emptyNewFindingDraft());
               setEditing(false);

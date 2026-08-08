@@ -5,6 +5,7 @@ import { fileURLToPath } from "url";
 import type { Finding, Report } from "@workspace/api-client-react";
 import {
   actionItemsSaveState,
+  applyEdits,
   emptyNewFindingDraft,
   FIELD_LIMITS,
   findingDraftFrom,
@@ -12,6 +13,7 @@ import {
   MAX_ACTION_ITEMS,
   MAX_PHOTO_BYTES,
   newFindingSaveState,
+  proofreadableText,
   reportDetailsSaveState,
   summarySaveState,
   type NewFindingDraft,
@@ -568,5 +570,115 @@ describe("newFindingSaveState", () => {
     // server would have taken and accepting one it will not.
     const photo = { size: MAX_PHOTO_BYTES, name: "ok.jpg" } as File;
     expect(newFindingSaveState(report, draft({ photo })).kind).toBe("ready");
+  });
+});
+
+describe("proofreadableText", () => {
+  it("sends the untrimmed values, because offsets are measured against them", () => {
+    const draft = { ...emptyNewFindingDraft(), title: "  teh panel  " };
+    // newFindingSaveState trims, and it is the trimmed value that saves. If the
+    // CHECK were sent the trimmed string, every offset would be measured from a
+    // string the client no longer holds and applyEdits would drop them all at
+    // its re-verify. This test is the only thing standing between here and that.
+    expect(proofreadableText(draft).title).toBe("  teh panel  ");
+  });
+
+  it("omits fields the PM left blank rather than sending empty strings", () => {
+    const draft = { ...emptyNewFindingDraft(), title: "teh panel" };
+    expect(proofreadableText(draft)).toEqual({ title: "teh panel" });
+  });
+});
+
+describe("applyEdits", () => {
+  const at = (
+    field: "title" | "location" | "description" | "trade",
+    offset: number,
+    before: string,
+    after: string,
+  ) => ({
+    field,
+    offset,
+    before,
+    after,
+    context_before: "",
+    context_after: "",
+  });
+
+  it("applies a single accepted edit", () => {
+    const draft = { ...emptyNewFindingDraft(), title: "teh panel" };
+    const { draft: next, dropped } = applyEdits(draft, [
+      at("title", 0, "teh", "the"),
+    ]);
+    expect(next.title).toBe("the panel");
+    expect(dropped).toEqual([]);
+  });
+
+  it("applies several edits in one field without invalidating later offsets", () => {
+    // Ascending application would break this: replacing "teh" (3 chars) with
+    // "the" is length-neutral, but "aa" to "bbbb" is not, and every offset after
+    // it would then be two characters out.
+    const draft = {
+      ...emptyNewFindingDraft(),
+      description: "aa middle teh end",
+    };
+    const { draft: next, dropped } = applyEdits(draft, [
+      at("description", 0, "aa", "bbbb"),
+      at("description", 10, "teh", "the"),
+    ]);
+    expect(next.description).toBe("bbbb middle the end");
+    expect(dropped).toEqual([]);
+  });
+
+  it("does not interleave edits belonging to different fields", () => {
+    // A single descending sort across fields would order these 12, 6, 0 and
+    // splice each at a position computed against a different string.
+    const draft = {
+      ...emptyNewFindingDraft(),
+      title: "teh panel",
+      description: "aa bb teh cc",
+    };
+    const { draft: next } = applyEdits(draft, [
+      at("title", 0, "teh", "the"),
+      at("description", 6, "teh", "the"),
+      at("description", 0, "aa", "AA"),
+    ]);
+    expect(next.title).toBe("the panel");
+    expect(next.description).toBe("AA bb the cc");
+  });
+
+  it("drops, and REPORTS, an edit whose text the PM has since changed", () => {
+    // The stale-offset case. The check ran against "teh panel"; the PM then
+    // fixed it themselves. Splicing at the recorded offset would corrupt the
+    // text, and silently doing nothing would leave the PM believing a change
+    // they confirmed was made.
+    const draft = { ...emptyNewFindingDraft(), title: "the panel" };
+    const edit = at("title", 0, "teh", "the");
+    const { draft: next, dropped } = applyEdits(draft, [edit]);
+    expect(next.title).toBe("the panel");
+    expect(dropped).toEqual([edit]);
+  });
+
+  it("still applies the edits that do fit when one is stale", () => {
+    const draft = {
+      ...emptyNewFindingDraft(),
+      description: "changed teh end",
+    };
+    const stale = at("description", 0, "original", "corrected");
+    const { draft: next, dropped } = applyEdits(draft, [
+      stale,
+      at("description", 8, "teh", "the"),
+    ]);
+    expect(next.description).toBe("changed the end");
+    expect(dropped).toEqual([stale]);
+  });
+
+  it("leaves a field with no accepted edits byte for byte alone", () => {
+    const draft = {
+      ...emptyNewFindingDraft(),
+      title: "teh panel",
+      description: "  spaced  out  ",
+    };
+    const { draft: next } = applyEdits(draft, [at("title", 0, "teh", "the")]);
+    expect(next.description).toBe("  spaced  out  ");
   });
 });

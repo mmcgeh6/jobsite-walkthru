@@ -8,7 +8,11 @@ if (!GEMINI_API_KEY) {
   throw new Error("GEMINI_API_KEY environment variable is required");
 }
 
-const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+// Exported so proofread.ts shares this client rather than constructing a second
+// one. Two clients would work, being stateless wrappers over HTTP, but they
+// would also mean two copies of the API-key check above, and a second place to
+// forget when it changes.
+export const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
 // The finished report goes to the general contractor as the list of what has to
 // happen before equipment can be installed. A PM narrating a walkthrough also
