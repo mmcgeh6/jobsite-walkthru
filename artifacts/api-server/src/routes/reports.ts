@@ -26,6 +26,8 @@ import {
   ListReportsQueryParams,
   PatchReportBody,
   PatchFindingBody,
+  ProofreadTextBody,
+  ProofreadTextResponse,
 } from "@workspace/api-zod";
 import {
   validateQuery,
@@ -43,6 +45,8 @@ import {
   manualPhotoDir,
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
+import { logger } from "../lib/logger";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
@@ -1167,6 +1171,75 @@ router.patch(
 // This is where a PDF is brought up to date, not the PATCH routes. See
 // ensure-fresh-pdf.ts for why the work sits on the download rather than on the
 // edit.
+/**
+ * Check text a PM typed, without saving any of it. Card 86bb0vkb3.
+ *
+ * No controlKeys on validateBody, unlike the two PATCH routes: this body has no
+ * expected_revision, because nothing is written and there is therefore nothing
+ * to guard. The emptiness check inside validateBody still earns its place, and
+ * for the usual reason: it runs against the PARSED body, so a request naming
+ * only fields this operation does not know about is a 400 rather than a
+ * cheerful 200 with no suggestions.
+ */
+router.post(
+  "/:reportId/proofread",
+  validateBody(ProofreadTextBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    const submitted = readValidatedBody(req, ProofreadTextBody);
+
+    // The report is looked up rather than trusted from the path, so a caller
+    // cannot proofread against a report that does not exist. It is also the
+    // only reason this operation is addressed under a report at all: the check
+    // itself needs nothing but the text.
+    const [report] = await db
+      .select({ id: reportsTable.id })
+      .from(reportsTable)
+      .where(eq(reportsTable.id, reportId))
+      .limit(1);
+    if (!report) {
+      res.status(404).json({ error: "Report not found" });
+      return;
+    }
+
+    // A slow or unavailable model is an EXPECTED condition here, not a defect,
+    // so it answers 503 rather than falling through to the 500 handler. Two
+    // reasons, and the second is the one that matters. A 500 would report a
+    // routine cellular-day timeout as a server fault and bury real bugs in that
+    // noise. And the client MUST be able to tell "checked, nothing wrong" from
+    // "could not check", because it has to tell the PM which one happened; an
+    // empty edits array for both would make the failure silent, which on this
+    // card is the one outcome worse than the typo.
+    let result;
+    try {
+      result = await proofreadText(
+        submitted,
+        AbortSignal.timeout(PROOFREAD_TIMEOUT_MS),
+      );
+    } catch (err) {
+      logger.warn(
+        { err, reportId },
+        "Proofread unavailable; client will save the text as typed",
+      );
+      res.status(503).json({ error: "Could not check the text" });
+      return;
+    }
+
+    // Parsed on the way OUT, the way health.ts does. The generated zod carries
+    // the structural bounds from openapi.yaml (the 50 cap on the array, the
+    // length caps, the field enum), so this is the spec enforcing itself rather
+    // than a second hand-written copy of the same numbers. The rules the guard
+    // implements cannot live here, because every one of them compares the
+    // response against the REQUEST.
+    res.json(ProofreadTextResponse.parse(result));
+  },
+);
+
 router.get("/:reportId/pdf", async (req: Request, res: Response) => {
   const reportId = parsePathId(req.params.reportId);
   if (reportId === null) {

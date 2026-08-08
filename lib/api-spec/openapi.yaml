@@ -835,6 +835,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: >
+            The check could not run: the model was slow, unavailable, or
+            answered with something unusable. This is an EXPECTED condition
+            rather than a defect, which is why it is not a 500. A PM on jobsite
+            cellular will meet it, and the server budget is 7 seconds.
+
+            A client that gets this must carry on and save the text exactly as
+            typed, and must tell the person that the check did not run. Treating
+            it as an empty result would be worse than not having the feature:
+            the PM would believe their text had been checked when it had not.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /reports/{reportId}/pdf:
     get:
@@ -1312,22 +1327,33 @@ components:
             another language does not index by code point and corrupt the text
             it is trying to correct.
           format: int32
-        context:
+        context_before:
           type: string
           description: >-
-            Up to 40 characters of the surrounding text on each side, so that
-            repeated spans are distinguishable on screen. Without it, three
-            edits for the same word render as three identical rows and the
-            promise that they are separately addressable is not one a person can
-            act on.
+            Up to 40 characters immediately preceding the span.
 
-            The window is cut on CODE POINT boundaries, unlike `offset`, which
-            is a code-unit index. `offset` can only land where a whole substring
-            matched, so it can never split a surrogate pair; this window is cut
-            at an arbitrary distance either side and would, which puts a lone
-            surrogate on the wire and a replacement character on a PM's screen.
-            PMs dictate on phones, so emoji in a description is not exotic.
-          maxLength: 200
+            Split into two fields rather than returned as one window with the
+            span somewhere inside it, and that is not a cosmetic choice. A
+            single window does NOT make repeats distinguishable: `title` and
+            `location` cap at 200 characters, so a 40-character window either
+            side usually covers the whole field, and every occurrence comes back
+            with an identical string. Rendering `context_before`, then the
+            change, then `context_after` distinguishes them by construction,
+            because the span sits in a different place in each.
+
+            It also means a client never slices this text itself, so it cannot
+            reintroduce the surrogate bug described on `offset`.
+          maxLength: 40
+        context_after:
+          type: string
+          description: >-
+            Up to 40 characters immediately following the span. Cut on CODE
+            POINT boundaries, as is context_before: these windows end at an
+            arbitrary distance from the span, so unlike `offset` they can land
+            mid-surrogate, which puts a lone surrogate on the wire and a
+            replacement character on a PM's screen. PMs dictate on phones, so
+            emoji in a description is not exotic.
+          maxLength: 40
         reason:
           type: string
           description: >-
@@ -1340,7 +1366,8 @@ components:
         - before
         - after
         - offset
-        - context
+        - context_before
+        - context_after
       additionalProperties: false
 
     ProofreadResult:

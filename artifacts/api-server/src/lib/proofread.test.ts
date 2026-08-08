@@ -1,0 +1,331 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+  guardEdits,
+  proofreadText,
+  MAX_EDITS_PER_FIELD,
+  MAX_OCCURRENCES_PER_SUGGESTION,
+  PROOFREAD_FIELDS,
+  type ModelEdit,
+} from "./proofread";
+
+// The Gemini SDK, stubbed for the whole file. Copied deliberately from
+// gemini.test.ts rather than invented: one mocking style for one dependency.
+const genai = vi.hoisted(() => ({
+  generateContent: vi.fn(),
+}));
+
+vi.mock("@google/genai", () => ({
+  GoogleGenAI: vi.fn(() => ({
+    files: { upload: vi.fn(), get: vi.fn(), delete: vi.fn() },
+    models: { generateContent: genai.generateContent },
+  })),
+}));
+
+beforeEach(() => {
+  genai.generateContent.mockReset();
+});
+
+/** Shorthand for what the model hands back, before the guard sees it. */
+const edit = (
+  field: (typeof PROOFREAD_FIELDS)[number],
+  before: string,
+  after: string,
+): ModelEdit => ({ field, before, after, reason: null });
+
+const modelAnswers = (edits: unknown) =>
+  genai.generateContent.mockResolvedValue({
+    text: JSON.stringify({ edits }),
+  });
+
+describe("guardEdits, the guarantee", () => {
+  it("drops a suggestion whose before text the PM never wrote", () => {
+    const { edits } = guardEdits({ title: "Panel not tied in" }, [
+      edit("title", "Panel not tied in", "Panel is not connected to the main"),
+      edit("title", "Sprinklers missing", "Sprinklers are missing"),
+    ]);
+
+    // The first is a reword of real text and IS allowed through: it names a
+    // span that exists. The second names text that appears nowhere, which is
+    // the model putting words in a PM's mouth, and is the case this exists for.
+    expect(edits).toHaveLength(1);
+    expect(edits[0].before).toBe("Panel not tied in");
+  });
+
+  it("keeps nothing at all when the model answers about a different report", () => {
+    const { edits } = guardEdits({ description: "Floor not poured" }, [
+      edit("description", "Roof leaking badly", "Roof is leaking badly"),
+    ]);
+    expect(edits).toEqual([]);
+  });
+
+  it("ignores an edit for a field the request did not carry", () => {
+    // The model is told the field names, so it can name one that was not sent.
+    // Indexing into an absent field would throw or, worse, silently treat
+    // undefined as "".
+    const { edits } = guardEdits({ title: "prose the change" }, [
+      edit("description", "prose", "propose"),
+    ]);
+    expect(edits).toEqual([]);
+  });
+
+  it("drops an empty before instead of matching at every index", () => {
+    const description = "x".repeat(500);
+    const { edits } = guardEdits({ description }, [
+      edit("description", "", "something"),
+    ]);
+    // indexOf("") matches everywhere, so without the check this is 501 edits.
+    expect(edits).toEqual([]);
+  });
+
+  it("drops a no-op edit", () => {
+    const { edits } = guardEdits({ title: "Panel" }, [
+      edit("title", "Panel", "Panel"),
+    ]);
+    expect(edits).toEqual([]);
+  });
+});
+
+describe("guardEdits, counting occurrences", () => {
+  it("does not report overlapping matches of the same span", () => {
+    // "aa" in "aaaa" is two things a PM could accept, at 0 and 2. Scanning by
+    // one character would offer three, the middle of which overlaps both.
+    const { edits } = guardEdits({ title: "aaaa" }, [edit("title", "aa", "bb")]);
+    expect(edits.map((e) => e.offset)).toEqual([0, 2]);
+  });
+
+  it("keeps a suggestion occurring exactly at the addressability limit", () => {
+    const description = Array(MAX_OCCURRENCES_PER_SUGGESTION)
+      .fill("teh")
+      .join(" ");
+    const { edits } = guardEdits({ description }, [
+      edit("description", "teh", "the"),
+    ]);
+    expect(edits).toHaveLength(MAX_OCCURRENCES_PER_SUGGESTION);
+  });
+
+  it("drops a suggestion that occurs too often to be addressable", () => {
+    // The realistic bad case: the model decides every "e" should be "é". Legal,
+    // survives every other check, and would hand a PM fifty single-letter
+    // toggles on a phone.
+    const description = Array(MAX_OCCURRENCES_PER_SUGGESTION + 1)
+      .fill("teh")
+      .join(" ");
+    const { edits } = guardEdits({ description }, [
+      edit("description", "teh", "the"),
+    ]);
+    expect(edits).toEqual([]);
+  });
+});
+
+describe("guardEdits, overlap resolution", () => {
+  it("keeps a later edit that a pairwise rule would lose to a dropped one", () => {
+    // The chain case, and the reason this sweeps rather than comparing pairs.
+    // A spans 0-10, B spans 5-15, C spans 12-20. B loses to A. C overlaps B but
+    // NOT A, so C must survive. A rule that drops "the later of any overlapping
+    // pair" kills C via B before B is itself dropped.
+    const title = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const { edits } = guardEdits({ title }, [
+      edit("title", title.slice(0, 10), "a"),
+      edit("title", title.slice(5, 15), "b"),
+      edit("title", title.slice(12, 20), "c"),
+    ]);
+
+    expect(edits.map((e) => e.offset)).toEqual([0, 12]);
+    expect(edits.map((e) => e.after)).toEqual(["a", "c"]);
+  });
+
+  it("is deterministic when the model proposes two replacements for one span", () => {
+    const forward = guardEdits({ title: "teh" }, [
+      edit("title", "teh", "the"),
+      edit("title", "teh", "then"),
+    ]);
+    const reversed = guardEdits({ title: "teh" }, [
+      edit("title", "teh", "then"),
+      edit("title", "teh", "the"),
+    ]);
+    // Array.sort is stable, so without a final tiebreak on `after` the answer
+    // would depend on the order the model happened to emit them.
+    expect(forward.edits).toEqual(reversed.edits);
+    expect(forward.edits).toHaveLength(1);
+  });
+});
+
+describe("guardEdits, fields are independent", () => {
+  it("does not treat equal offsets in different fields as overlapping", () => {
+    // Offsets from different fields are not comparable. A merged sweep would
+    // see two edits at offset 0 and drop one of them.
+    const { edits } = guardEdits(
+      { title: "teh panel", location: "teh roof" },
+      [edit("title", "teh", "the"), edit("location", "teh", "the")],
+    );
+
+    expect(edits).toHaveLength(2);
+    expect(edits.map((e) => e.field).sort()).toEqual(["location", "title"]);
+    expect(edits.every((e) => e.offset === 0)).toBe(true);
+  });
+
+  it("caps per field, so a long description cannot starve a short title", () => {
+    // Six distinct suggestions, ten occurrences each, is sixty in one field.
+    const tokens = ["aa", "bb", "cc", "dd", "ee", "ff"];
+    const description = tokens
+      .flatMap((t) => Array(MAX_OCCURRENCES_PER_SUGGESTION).fill(t))
+      .join(" ");
+    const { edits, truncated } = guardEdits(
+      { description, title: "teh" },
+      [
+        ...tokens.map((t) => edit("description", t, t.toUpperCase())),
+        edit("title", "teh", "the"),
+      ],
+    );
+
+    const byField = (f: string) => edits.filter((e) => e.field === f);
+    expect(byField("description")).toHaveLength(MAX_EDITS_PER_FIELD);
+    expect(truncated).toBe(true);
+    // The title's single edit survives. Under a global cap that kept the lowest
+    // offsets, description's offsets 0..60 would have consumed the whole
+    // budget and this would be 0.
+    expect(byField("title")).toHaveLength(1);
+  });
+
+  it("reports truncated false when nothing was dropped for space", () => {
+    const { truncated } = guardEdits({ title: "teh" }, [
+      edit("title", "teh", "the"),
+    ]);
+    expect(truncated).toBe(false);
+  });
+});
+
+describe("guardEdits, context", () => {
+  it("distinguishes repeats even when both windows cover the whole field", () => {
+    // This is the case that broke the first implementation, and it is not
+    // exotic: at 43 characters this description is shorter than most real ones.
+    // A single 40-character window either side spans the entire field for BOTH
+    // occurrences, so one combined context string is byte-identical for the two
+    // and the PM sees two rows they cannot tell apart.
+    const description = "Panel teh east wall. Conduit teh west wall.";
+    const { edits } = guardEdits({ description }, [
+      edit("description", "teh", "the"),
+    ]);
+
+    expect(edits).toHaveLength(2);
+    expect(edits[0].context_before).toBe("Panel ");
+    expect(edits[1].context_before).toBe("Panel teh east wall. Conduit ");
+    // The pair, not either half, is what makes them different.
+    expect([edits[0].context_before, edits[0].context_after]).not.toEqual([
+      edits[1].context_before,
+      edits[1].context_after,
+    ]);
+  });
+
+  it("excludes the span itself from both sides", () => {
+    // The client renders context_before + the change + context_after. If the
+    // span were included in either window it would be printed twice.
+    const { edits } = guardEdits({ title: "a teh b" }, [
+      edit("title", "teh", "the"),
+    ]);
+    expect(edits[0].context_before).toBe("a ");
+    expect(edits[0].context_after).toBe(" b");
+  });
+
+  it("never cuts an emoji in half", () => {
+    // A PM dictating on a phone. The emoji occupies indices 0 and 1, and the
+    // window for a span at 41 starts at index 1, which is the LOW half. Slicing
+    // there puts a lone surrogate on the wire and a replacement character on
+    // the PM's screen.
+    const description = "\u{1F600}" + "a".repeat(39) + "prose it";
+    const { edits } = guardEdits({ description }, [
+      edit("description", "prose", "propose"),
+    ]);
+
+    expect(edits).toHaveLength(1);
+    expect(edits[0].context_before.isWellFormed()).toBe(true);
+    expect(edits[0].context_after.isWellFormed()).toBe(true);
+    // The emoji is dropped from the window rather than half-included.
+    expect(edits[0].context_before.startsWith("a")).toBe(true);
+    // And the guard's own index is untouched by any of that.
+    expect(description.slice(edits[0].offset, edits[0].offset + 5)).toBe(
+      "prose",
+    );
+  });
+});
+
+describe("proofreadText", () => {
+  it("POSITIVE CONTROL: the SDK mock is actually intercepting", async () => {
+    // Every "the model's answer did not get through" assertion in this file is
+    // also what a DEAD mock produces. This test fails if the interception stops
+    // working, which is the only thing that makes the others mean anything.
+    // gemini.test.ts shipped an unfalsifiable negative assertion for exactly
+    // this reason; see its fsReads comment.
+    modelAnswers([{ field: "title", before: "teh", after: "the" }]);
+
+    const result = await proofreadText({ title: "teh panel" });
+
+    expect(genai.generateContent).toHaveBeenCalledTimes(1);
+    expect(result.edits).toHaveLength(1);
+    expect(result.edits[0].after).toBe("the");
+  });
+
+  it("asks for no thinking, because the client gives up after 8 seconds", async () => {
+    modelAnswers([]);
+    await proofreadText({ title: "fine" });
+
+    const config = genai.generateContent.mock.calls[0][0].config;
+    // With default thinking a structured call over a long description routinely
+    // exceeds the budget, which would make fail-open the normal path and the
+    // feature would silently do nothing.
+    expect(config.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(config.responseMimeType).toBe("application/json");
+  });
+
+  it("passes an abort signal through to the SDK when given one", async () => {
+    modelAnswers([]);
+    const controller = new AbortController();
+    await proofreadText({ title: "fine" }, controller.signal);
+
+    expect(genai.generateContent.mock.calls[0][0].config.abortSignal).toBe(
+      controller.signal,
+    );
+  });
+
+  it("applies the guard to what the model returned", async () => {
+    modelAnswers([
+      { field: "title", before: "teh", after: "the" },
+      { field: "title", before: "never written", after: "anything" },
+    ]);
+
+    const result = await proofreadText({ title: "teh panel" });
+
+    expect(result.edits).toHaveLength(1);
+    expect(result.edits[0].before).toBe("teh");
+  });
+
+  it("throws rather than leaking raw model output when the JSON is malformed", async () => {
+    genai.generateContent.mockResolvedValue({ text: "{not json" });
+
+    // The message must not carry the model's text: a JSON.parse SyntaxError
+    // embeds a snippet of its input, and that input derives from what a PM
+    // typed about a client's jobsite.
+    await expect(proofreadText({ title: "x" })).rejects.toThrow(
+      "Gemini returned a malformed response",
+    );
+    await expect(proofreadText({ title: "x" })).rejects.not.toThrow("not json");
+  });
+
+  it("throws when the model answers in an unexpected shape", async () => {
+    genai.generateContent.mockResolvedValue({
+      text: JSON.stringify({ edits: [{ field: "title", before: 7 }] }),
+    });
+    await expect(proofreadText({ title: "x" })).rejects.toThrow(
+      "unexpected shape",
+    );
+  });
+
+  it("throws on an empty response rather than reporting no suggestions", async () => {
+    genai.generateContent.mockResolvedValue({ text: "" });
+    // "Nothing came back" and "nothing is wrong" must not collapse into the
+    // same answer: the client has to tell the PM which one happened.
+    await expect(proofreadText({ title: "x" })).rejects.toThrow(
+      "Empty response",
+    );
+  });
+});

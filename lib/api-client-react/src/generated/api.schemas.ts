@@ -303,11 +303,17 @@ export interface ProofreadEdit {
      */
   offset: number;
   /**
-     * Up to 40 characters of the surrounding text on each side, so that repeated spans are distinguishable on screen. Without it, three edits for the same word render as three identical rows and the promise that they are separately addressable is not one a person can act on.
-  The window is cut on CODE POINT boundaries, unlike `offset`, which is a code-unit index. `offset` can only land where a whole substring matched, so it can never split a surrogate pair; this window is cut at an arbitrary distance either side and would, which puts a lone surrogate on the wire and a replacement character on a PM's screen. PMs dictate on phones, so emoji in a description is not exotic.
-     * @maxLength 200
+     * Up to 40 characters immediately preceding the span.
+  Split into two fields rather than returned as one window with the span somewhere inside it, and that is not a cosmetic choice. A single window does NOT make repeats distinguishable: `title` and `location` cap at 200 characters, so a 40-character window either side usually covers the whole field, and every occurrence comes back with an identical string. Rendering `context_before`, then the change, then `context_after` distinguishes them by construction, because the span sits in a different place in each.
+  It also means a client never slices this text itself, so it cannot reintroduce the surrogate bug described on `offset`.
+     * @maxLength 40
      */
-  context: string;
+  context_before: string;
+  /**
+     * Up to 40 characters immediately following the span. Cut on CODE POINT boundaries, as is context_before: these windows end at an arbitrary distance from the span, so unlike `offset` they can land mid-surrogate, which puts a lone surrogate on the wire and a replacement character on a PM's screen. PMs dictate on phones, so emoji in a description is not exotic.
+     * @maxLength 40
+     */
+  context_after: string;
   /**
      * A short label such as "spelling". Model-written prose, so it is rendered as text and never as markup, and it is capped here rather than trusted.
      * @maxLength 80
