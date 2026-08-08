@@ -110,7 +110,14 @@
   --accent: 210 10% 90%;
   --accent-foreground: 0 0% 9%;
 
-  --destructive: 0 84% 60%;
+  /* Darkened from 0 84% 60% on 2026-08-08. That value measured 3.79:1 against
+     the card for `text-destructive`, and 3.63:1 the other way for
+     `--destructive-foreground` on top of it. Both are below the 4.5:1 floor,
+     and the text that uses it is 12px bold, which is not large text, so the
+     floor applies. It is the light theme that a project manager reads on a
+     jobsite in daylight. The dark block below keeps the brighter value, which
+     measures about 4.95:1 against the dark surface and is fine. */
+  --destructive: 0 72% 42%;
   --destructive-foreground: 0 0% 98%;
 
   --border: 210 5% 85%;

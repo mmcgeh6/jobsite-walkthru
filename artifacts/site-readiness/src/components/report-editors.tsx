@@ -1140,7 +1140,7 @@ function DeleteFindingButton({
   const failure = isError ? (
     <p
       role="alert"
-      className="text-sm font-medium text-red-700 dark:text-red-400"
+      className="text-sm font-medium text-destructive"
     >
       {isConflict(error)
         ? "Somebody else edited this report while you had it open, so nothing was deleted. Reload the report and try again."
@@ -1193,14 +1193,14 @@ function DeleteFindingButton({
           // to explain why the control stopped responding. The spinner and the
           // word carry the signal instead; the background tint carries the dim.
           //
-          // The red itself is darkened here rather than left on the shared
-          // token: `text-destructive` is 3.79:1 on the card in the light theme
-          // and this text is 12px bold, so 4.5:1 applies and the token fails.
-          // Fixing the token repo-wide would also move the existing Discard
-          // button and every other destructive surface, which is a bigger
-          // change than this card; it is written up as a follow-up instead.
-          className={`rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation text-red-700 hover:text-red-800 hover:bg-red-50 dark:text-red-400 dark:hover:text-red-300 dark:hover:bg-red-950/40 ${
-            isPending ? "bg-red-50 dark:bg-red-950/40 pointer-events-none" : ""
+          // The shared token, not a one-off red. An earlier version of this
+          // control hard-coded red-700 because `--destructive` was 3.79:1
+          // against the card and failed AA; the token itself has since been
+          // darkened for the light theme, so the reason to diverge is gone and
+          // two ways to say "destructive" in one file is drift. The gate
+          // measures the ratio in a real browser rather than trusting either.
+          className={`rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation text-destructive hover:text-destructive hover:bg-destructive/10 ${
+            isPending ? "bg-destructive/10 pointer-events-none" : ""
           }`}
           // The finding is named here and not only in the confirmation, because
           // this is the label a screen reader reads when tabbing the list.
@@ -1239,7 +1239,7 @@ function DeleteFindingButton({
         nothing takes focus. */}
       <p
         id={messageId}
-        className="text-sm font-medium border-2 border-red-700 bg-red-50 dark:border-red-400 dark:bg-red-950/40 p-3"
+        className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3"
       >
         Delete finding #{finding.display_order}, {finding.title}? This cannot be
         undone.

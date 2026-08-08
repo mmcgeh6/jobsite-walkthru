@@ -377,6 +377,29 @@ describe("PATCH /:reportId", () => {
     expect(builderCalls).toHaveLength(0);
   });
 
+  it("rejects a non-integer expected_revision as a 400, not a 500", async () => {
+    // orval drops `type: integer` when it generates the body schema, so 3.5
+    // validates, reaches an int4 column and makes Postgres raise. That error is
+    // not a RollbackWith, so it escapes to the route's catch and is answered as
+    // a 500: a malformed request recorded as a server fault. Found by review on
+    // the delete route and fixed on all four writes that carry a revision.
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 3.5, summary: "corrected" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls.some((call) => call.startsWith("tx:"))).toBe(false);
+  });
+
+  it("rejects an expected_revision above int4, also as a 400", async () => {
+    const res = await request(app)
+      .patch("/5")
+      .send({ expected_revision: 2147483648, summary: "corrected" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls.some((call) => call.startsWith("tx:"))).toBe(false);
+  });
+
   it("rejects a report id that only starts with digits", async () => {
     // parseInt("5abc") is 5. On a read route that meant serving report 5 for a
     // URL that does not exist; on this one it would mean EDITING report 5.
@@ -390,6 +413,15 @@ describe("PATCH /:reportId", () => {
 });
 
 describe("PATCH /:reportId/findings/:findingId", () => {
+  it("rejects a non-integer expected_revision as a 400, not a 500", async () => {
+    const res = await request(app)
+      .patch("/5/findings/91")
+      .send({ expected_revision: 3.5, title: "corrected" });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls.some((call) => call.startsWith("tx:"))).toBe(false);
+  });
+
   it("matches the finding on its own id AND its report", async () => {
     // Two returning() calls now, in write order: the guarded parent bump, then
     // the finding itself.

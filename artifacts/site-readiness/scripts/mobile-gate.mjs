@@ -623,6 +623,190 @@ check(
 );
 
 // -----------------------------------------------------------------------
+// Removing a finding, and filtering the list (cards 86bb8wx7f, 86bb8wx19).
+//
+// Everything here is a claim jsdom can state and cannot check. `min-h-11` in a
+// class name is not a measurement. Neither is "hard to hit by accident", which
+// is the acceptance criterion behind the two step confirmation and is really a
+// statement about how far apart two boxes are on a 390px screen. The contrast
+// check is here for the same reason: the busy state exists to explain why the
+// control stopped responding, and an earlier version of it rendered at roughly
+// 1.98:1, which is legible in a component test and invisible in daylight.
+// -----------------------------------------------------------------------
+
+/** WCAG relative luminance, then the contrast ratio between two sRGB colours. */
+const contrastRatio = async (fgSelector, bgSelector) =>
+  page.evaluate(
+    ([fgSel, bgSel]) => {
+      const parse = (value) =>
+        (value.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => {
+        const f = (c) => {
+          const v = c / 255;
+          return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const fgEl = document.querySelector(fgSel);
+      const bgEl = document.querySelector(bgSel);
+      if (!fgEl || !bgEl) return null;
+      const fg = lum(parse(getComputedStyle(fgEl).color));
+      // Walk up for the first non-transparent background, because the button
+      // itself usually has none and the ratio that matters is against whatever
+      // is actually painted behind it.
+      let node = bgEl;
+      let bgColor = "rgba(0, 0, 0, 0)";
+      while (node) {
+        const c = getComputedStyle(node).backgroundColor;
+        if (c && !/rgba\(0, 0, 0, 0\)|transparent/.test(c)) {
+          bgColor = c;
+          break;
+        }
+        node = node.parentElement;
+      }
+      const bg = lum(parse(bgColor));
+      const [hi, lo] = fg > bg ? [fg, bg] : [bg, fg];
+      return (hi + 0.05) / (lo + 0.05);
+    },
+    [fgSelector, bgSelector],
+  );
+
+const filterGroup = page.getByRole("group", {
+  name: /filter findings by readiness/i,
+});
+check(
+  "the readiness filter is on the page and grouped for a screen reader",
+  await filterGroup.isVisible(),
+);
+
+for (const label of ["All", "Not Ready", "Partially Ready", "Complete"]) {
+  const box = await filterGroup
+    .getByRole("button", { name: new RegExp(`^${label}$`) })
+    .boundingBox();
+  const ok =
+    box &&
+    box.height >= MIN_TOUCH_TARGET_PX &&
+    box.x >= 0 &&
+    box.x + box.width <= VIEWPORT.width;
+  check(
+    `filter "${label}" >= ${MIN_TOUCH_TARGET_PX}px and inside the viewport`,
+    Boolean(ok),
+    box
+      ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+      : "(not found)",
+  );
+}
+
+// Four buttons in a wrapping row must not push the page sideways.
+check(
+  "the filter row does not introduce horizontal overflow",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
+const deleteButton = page
+  .getByRole("button", { name: /^delete finding \d+, /i })
+  .first();
+const deleteBox = await deleteButton.boundingBox();
+check(
+  "the Delete control is a real touch target",
+  Boolean(
+    deleteBox &&
+    deleteBox.height >= MIN_TOUCH_TARGET_PX &&
+    deleteBox.x >= 0 &&
+    deleteBox.x + deleteBox.width <= VIEWPORT.width,
+  ),
+  deleteBox
+    ? `(${deleteBox.width.toFixed(0)}x${deleteBox.height.toFixed(0)} at x=${deleteBox.x.toFixed(0)})`
+    : "(not found)",
+);
+
+// The mis-tap acceptance criterion, measured. Edit is the control a PM taps
+// constantly and Delete is the one that cannot be undone, so what matters is
+// the gap between them, not that each is 44px on its own.
+const editBox = await page
+  .getByRole("button", { name: /^edit finding \d+, /i })
+  .first()
+  .boundingBox();
+const gap =
+  editBox && deleteBox ? deleteBox.x - (editBox.x + editBox.width) : null;
+check(
+  "Delete is not adjacent to Edit, so a mis-tap needs real travel",
+  Boolean(gap !== null && gap >= MIN_TOUCH_TARGET_PX),
+  gap === null ? "(not measured)" : `(${gap.toFixed(0)}px apart)`,
+);
+
+const restingContrast = await contrastRatio(
+  '[aria-label^="Delete finding"]',
+  '[aria-label^="Delete finding"]',
+);
+check(
+  "the Delete label meets 4.5:1 against what is painted behind it",
+  Boolean(restingContrast && restingContrast >= 4.5),
+  restingContrast ? `(${restingContrast.toFixed(2)}:1)` : "(not measured)",
+);
+
+// Prime the confirmation, measure it, and cancel. Deliberately NOT confirmed:
+// this gate runs against a report, and the point here is the geometry of the
+// two step control rather than the write behind it, which the suite covers.
+await deleteButton.click();
+await page.waitForTimeout(200);
+await page.screenshot({ path: `${OUT}/11-delete-confirm.png` });
+
+for (const [label, locator] of [
+  ["confirmation Cancel", page.getByRole("button", { name: /^cancel$/i })],
+  [
+    "confirmation Delete finding",
+    page.getByRole("button", { name: /^delete finding$/i }),
+  ],
+]) {
+  const box = await locator.boundingBox();
+  const ok =
+    box &&
+    box.height >= MIN_TOUCH_TARGET_PX &&
+    box.x >= 0 &&
+    box.x + box.width <= VIEWPORT.width;
+  check(
+    `${label} >= ${MIN_TOUCH_TARGET_PX}px and fully inside the viewport`,
+    Boolean(ok),
+    box
+      ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+      : "(not found)",
+  );
+}
+
+// The card is overflow-hidden, so a confirmation row that is too wide is
+// CLIPPED rather than scrolled: silent, and only visible in a real browser.
+check(
+  "the primed confirmation does not push the page sideways",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
+check(
+  "the confirmation names the finding it is about to remove",
+  await page
+    .getByText(/delete finding #\d+, .+\? this cannot be undone\./i)
+    .isVisible(),
+);
+
+await page.getByRole("button", { name: /^cancel$/i }).click();
+await page.waitForTimeout(200);
+check(
+  "cancelling returns focus to the Delete button rather than the document",
+  await page.evaluate(() => {
+    const active = document.activeElement;
+    return Boolean(
+      active &&
+      active !== document.body &&
+      (active.getAttribute("aria-label") || "").startsWith("Delete finding"),
+    );
+  }),
+);
+
+// -----------------------------------------------------------------------
 // Adding a finding by hand (card 86bb0vk99).
 //
 // jsdom proves the form renders and sends the right multipart body. It cannot
