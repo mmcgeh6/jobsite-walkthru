@@ -7,7 +7,8 @@
  */
 
 /**
- * Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered. Hand-added action items would add one value here rather than a new operation.
+ * Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered.
+Adding a value here is a BREAKING change for any already-shipped bundle: the client's applyEdits iterates its own list of known fields, so an edit naming a new one matches nothing and is silently not applied. It is reported as dropped rather than swallowed, which is the honest degradation, but a new value still needs a client release alongside it.
  */
 export type ProofreadEditField = typeof ProofreadEditField[keyof typeof ProofreadEditField];
 

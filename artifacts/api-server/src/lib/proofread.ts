@@ -1,4 +1,9 @@
 import { z } from "zod/v4";
+import {
+  proofreadTextResponseEditsItemBeforeMax,
+  proofreadTextResponseEditsItemAfterMax,
+  proofreadTextResponseEditsItemReasonMax,
+} from "@workspace/api-zod";
 import { ai } from "./gemini";
 import { logger } from "./logger";
 
@@ -43,8 +48,20 @@ export type SubmittedText = Partial<Record<ProofreadField, string>>;
  * Per FIELD, not per response. A global cap that kept the lowest offsets would
  * systematically starve `description`, whose offsets run to 5000, in favour of
  * the three fields whose offsets cannot exceed 200.
+ *
+ * Ten, not fifty, and the number is a product decision rather than a technical
+ * one. Fifty per field is two hundred suggestion cards, each with its own
+ * toggle, on a 390px screen, which is not a confirmation flow anybody completes
+ * standing on a jobsite. It also made the worst-case response 99KB over
+ * cellular. The `truncated` flag and its "save these and check again" copy
+ * already carry the rest, so the cost of stopping earlier is one more round
+ * trip in a case that should be vanishingly rare.
+ *
+ * openapi.yaml's maxItems MUST be at least this times PROOFREAD_FIELDS.length,
+ * and proofread.test.ts asserts exactly that: the response schema and this
+ * constant disagreeing is what already produced one 500 on a legal result.
  */
-export const MAX_EDITS_PER_FIELD = 50;
+export const MAX_EDITS_PER_FIELD = 10;
 
 /**
  * A suggestion occurring more often than this in one field is dropped whole.
@@ -244,6 +261,34 @@ export function guardEdits(
       // edits, each proposing to insert something at a different place.
       if (edit.before === "" || edit.before === edit.after) continue;
 
+      // Step 2b. THE BOUNDS THE RESPONSE CONTRACT DECLARES, enforced here
+      // because this is the only place that can.
+      //
+      // openapi.yaml caps `before` and `after` at 120 and requires both to be
+      // non-empty, and the route parses its own response against that. Nothing
+      // between the model and here checked any of it, so three shapes of
+      // ORDINARY model output turned a set of good corrections into a 500 that
+      // lost all of them: a `before` longer than 120 (easy on a 5000 character
+      // description), an `after` longer than 120, and `after: ""`, which is
+      // how a model naturally encodes "delete this duplicated word".
+      //
+      // Deliberately dropped rather than accepted: a deletion is a real
+      // proofreading correction, but it is not what this card scoped, and the
+      // panel renders `before` struck through followed by `after`, which for an
+      // empty `after` shows a change to nothing. Worth its own card rather than
+      // arriving as a side effect of a bounds check.
+      //
+      // The limits come from the generated constants rather than being retyped,
+      // so openapi.yaml stays the single source and a spec change cannot leave
+      // this behind.
+      if (edit.after === "") continue;
+      if (
+        edit.before.length > proofreadTextResponseEditsItemBeforeMax ||
+        edit.after.length > proofreadTextResponseEditsItemAfterMax
+      ) {
+        continue;
+      }
+
       // Step 3. Zero occurrences means the model produced text the PM did not
       // write. THIS IS THE GUARD; everything else here is hygiene.
       //
@@ -267,7 +312,20 @@ export function guardEdits(
           offset,
           context_before: context.before,
           context_after: context.after,
-          ...(edit.reason !== null ? { reason: edit.reason } : {}),
+          // Truncated rather than dropped, unlike the spans above. `reason` is
+          // a label beside the change, so losing a real correction because the
+          // model was chatty about it would be the wrong trade. Nothing in the
+          // prompt or the response schema tells the model this field is short,
+          // so a whole explanatory sentence is the expected answer rather than
+          // an aberration.
+          ...(edit.reason !== null
+            ? {
+                reason: edit.reason.slice(
+                  0,
+                  proofreadTextResponseEditsItemReasonMax,
+                ),
+              }
+            : {}),
         });
       }
     }

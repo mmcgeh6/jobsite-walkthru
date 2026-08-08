@@ -396,6 +396,21 @@ export function applyEdits(
   const dropped: ProofreadEdit[] = [];
 
   const fields = ["title", "location", "description", "trade"] as const;
+
+  // An edit naming a field this bundle does not know is DROPPED, loudly.
+  //
+  // The day openapi.yaml gains a fifth value for hand-added action items,
+  // every already-deployed bundle meets edits it cannot place. Iterating only
+  // the known fields would match none of them, splice nothing, and never
+  // report it, which is exactly the silent no-op this function exists to
+  // prevent: a PM confirms a change and it quietly does not happen. Reporting
+  // it means the flow shows its "no longer matched your text" message instead,
+  // which is honest about the outcome even though it names the wrong cause.
+  const known = new Set<string>(fields);
+  for (const edit of edits) {
+    if (!known.has(edit.field)) dropped.push(edit);
+  }
+
   for (const field of fields) {
     const forField = edits
       .filter((e) => e.field === field)

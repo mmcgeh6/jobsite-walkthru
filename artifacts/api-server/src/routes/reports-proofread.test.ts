@@ -15,6 +15,9 @@ import request from "supertest";
 // answer is the whole technique, and going through the real module would make
 // every test here also a test of the guard.
 
+import { MAX_EDITS_PER_FIELD, PROOFREAD_FIELDS } from "../lib/proofread";
+import { MAX_CALLS, resetProofreadBudget } from "../lib/proofread-throttle";
+
 const proofread = vi.hoisted(() => ({ proofreadText: vi.fn() }));
 
 vi.mock("../lib/proofread", async (importOriginal) => {
@@ -105,6 +108,9 @@ beforeEach(() => {
   proofread.proofreadText.mockReset();
   selectRows = [{ id: 7 }];
   writeCalls.length = 0;
+  // Module state outlives a test file, so without this the second throttle test
+  // inherits the first one's counter and 429s on its first request.
+  resetProofreadBudget();
 });
 
 describe("POST /reports/:reportId/proofread", () => {
@@ -199,9 +205,17 @@ describe("POST /reports/:reportId/proofread", () => {
   });
 
   it("refuses to send a response that breaks its own contract", async () => {
-    // The generated zod caps `before` at 120. This proves the outgoing parse is
-    // LIVE: delete the .parse() in the route and this test goes green while the
-    // server happily sends something openapi.yaml says it never sends.
+    // The generated zod caps `before` at 120. Removing the outgoing parse from
+    // the route makes this test go RED, because the server would then happily
+    // send something openapi.yaml says it never sends.
+    //
+    // 503, not 500, and that is the point of the test rather than a detail. The
+    // first version let the parse throw outside the try/catch, so ONE
+    // non-conforming edit answered 500 and took the other good corrections with
+    // it, reported routine model behaviour as a server fault, and burned an
+    // error-tracking event. The guard now drops over-long spans itself, so
+    // reaching here means a real defect; it still is not the PM's problem, and
+    // they still get the fail-open path.
     proofread.proofreadText.mockResolvedValue({
       edits: [{ ...validEdit, before: "x".repeat(121) }],
       truncated: false,
@@ -211,30 +225,70 @@ describe("POST /reports/:reportId/proofread", () => {
       .post("/reports/7/proofread")
       .send({ title: "teh panel" });
 
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(503);
     expect(res.body.edits).toBeUndefined();
   });
-  it("accepts a full per-field result without tripping its own array cap", async () => {
-    // The guard caps at 50 PER FIELD, so four fields can legitimately produce
-    // 200 edits. A response schema capped at 50 made this exact shape throw in
-    // the outgoing parse and answer 500, while the per-field-cap unit test
-    // stayed green because it calls guardEdits directly and never comes here.
-    const many = (field: "title" | "description", n: number) =>
-      Array.from({ length: n }, (_, i) => ({
+
+  it("throttles a caller who is burning the shared Gemini quota", async () => {
+    // The endpoint shares an API key, a model and therefore a quota with report
+    // generation, so an unbounded caller here stops the core product working.
+    // Being allowed to write a finding is not the same authority as being
+    // allowed to spend unbounded model calls, which is where the card's
+    // "a hostile client is out of scope" reasoning does not reach.
+    proofread.proofreadText.mockResolvedValue({ edits: [], truncated: false });
+
+    let last = 200;
+    for (let i = 0; i < MAX_CALLS + 1; i++) {
+      const res = await request(app)
+        .post("/reports/7/proofread")
+        .send({ title: "fine" });
+      last = res.status;
+    }
+
+    expect(last).toBe(429);
+    // Counted before the model call, so a throttled request costs nothing.
+    expect(proofread.proofreadText).toHaveBeenCalledTimes(MAX_CALLS);
+  });
+
+  it("counts a failed check against the budget too", async () => {
+    // A call that ends in a Gemini timeout still cost a request to a metered
+    // API. Counting only successes would give a caller whose calls always fail
+    // an unlimited supply of them.
+    proofread.proofreadText.mockRejectedValue(new Error("aborted"));
+
+    for (let i = 0; i < MAX_CALLS; i++) {
+      await request(app).post("/reports/7/proofread").send({ title: "fine" });
+    }
+    const res = await request(app)
+      .post("/reports/7/proofread")
+      .send({ title: "fine" });
+
+    expect(res.status).toBe(429);
+  });
+  it("accepts the guard's worst case without tripping its own array cap", async () => {
+    // EVERY field at the per-field cap, not two of them: the guard's real
+    // ceiling is MAX_EDITS_PER_FIELD x PROOFREAD_FIELDS.length, and a fixture
+    // below that ceiling leaves the schema free to be set too low. The earlier
+    // version used 100 over two fields, and lowering the generated cap to 100
+    // kept every test in this file green while a genuine full-capacity result
+    // 500d in the outgoing parse: the exact bug the test was written for,
+    // re-shipped.
+    const edits = PROOFREAD_FIELDS.flatMap((field, f) =>
+      Array.from({ length: MAX_EDITS_PER_FIELD }, (_, i) => ({
         ...validEdit,
         field,
-        offset: i * 4,
-      }));
-    proofread.proofreadText.mockResolvedValue({
-      edits: [...many("description", 50), ...many("title", 50)],
-      truncated: true,
-    });
+        offset: f * 1000 + i * 4,
+      })),
+    );
+    proofread.proofreadText.mockResolvedValue({ edits, truncated: true });
 
     const res = await request(app)
       .post("/reports/7/proofread")
       .send({ title: "teh", description: "teh" });
 
     expect(res.status).toBe(200);
-    expect(res.body.edits).toHaveLength(100);
+    expect(res.body.edits).toHaveLength(
+      MAX_EDITS_PER_FIELD * PROOFREAD_FIELDS.length,
+    );
   });
 });

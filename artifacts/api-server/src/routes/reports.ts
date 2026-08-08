@@ -46,6 +46,7 @@ import {
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
+import { overProofreadBudget } from "../lib/proofread-throttle";
 import { logger } from "../lib/logger";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
@@ -1193,6 +1194,15 @@ router.post(
 
     const submitted = readValidatedBody(req, ProofreadTextBody);
 
+    // Counted before the report lookup and before Gemini, so a caller cannot
+    // spend the quota by hammering ids that do not exist. 429 rather than 503:
+    // the client's fail-open path treats both the same and saves the text as
+    // typed, but only one of them is honest about why.
+    if (req.user && overProofreadBudget(req.user.id)) {
+      res.status(429).json({ error: "Too many checks. Try again shortly." });
+      return;
+    }
+
     // The report is looked up rather than trusted from the path, so a caller
     // cannot proofread against a report that does not exist. It is also the
     // only reason this operation is addressed under a report at all: the check
@@ -1231,12 +1241,30 @@ router.post(
     }
 
     // Parsed on the way OUT, the way health.ts does. The generated zod carries
-    // the structural bounds from openapi.yaml (the 50 cap on the array, the
-    // length caps, the field enum), so this is the spec enforcing itself rather
-    // than a second hand-written copy of the same numbers. The rules the guard
+    // the structural bounds from openapi.yaml (the array cap, the length caps,
+    // the field enum), so this is the spec enforcing itself rather than a
+    // second hand-written copy of the same numbers. The rules the guard
     // implements cannot live here, because every one of them compares the
     // response against the REQUEST.
-    res.json(ProofreadTextResponse.parse(result));
+    //
+    // safeParse, and a 503 rather than a throw, and this is not defensive
+    // padding. The first version used .parse() OUTSIDE the try/catch above, so
+    // a single non-conforming edit fell through to the 500 handler: it lost the
+    // other thirty-nine good corrections with it, reported routine model
+    // behaviour as a server fault, and burned a Sentry event doing it. The
+    // guard now enforces these bounds itself, so reaching this branch means a
+    // real defect. It is still not the PM's problem, and they still get the
+    // same fail-open path they get for any other outage.
+    const outgoing = ProofreadTextResponse.safeParse(result);
+    if (!outgoing.success) {
+      logger.error(
+        { issues: outgoing.error.issues, reportId },
+        "Proofread produced a response that violates its own contract",
+      );
+      res.status(503).json({ error: "Could not check the text" });
+      return;
+    }
+    res.json(outgoing.data);
   },
 );
 

@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  ProofreadTextResponse,
+  proofreadTextResponseEditsMax,
+  proofreadTextResponseEditsItemBeforeMax,
+  proofreadTextResponseEditsItemAfterMax,
+  proofreadTextResponseEditsItemReasonMax,
+} from "@workspace/api-zod";
+import {
   guardEdits,
   proofreadText,
   MAX_EDITS_PER_FIELD,
@@ -349,5 +356,96 @@ describe("proofreadText", () => {
     await expect(proofreadText({ title: "x" })).rejects.toThrow(
       "Empty response",
     );
+  });
+});
+
+// The guard and the contract it has to satisfy, checked against each other.
+//
+// This block exists because nothing did. guardEdits enforced none of the bounds
+// openapi.yaml declares, so three shapes of ORDINARY model output produced a
+// result the route's own outgoing parse rejected: the request 500d and every
+// good correction in it was lost. The unit tests passed throughout, because
+// they call the guard directly and never meet the schema.
+describe("guardEdits respects the response contract", () => {
+  const reasoned = (
+    field: (typeof PROOFREAD_FIELDS)[number],
+    before: string,
+    after: string,
+    reason: string | null,
+  ): ModelEdit => ({ field, before, after, reason });
+
+  it("keeps its own cap below what the schema will accept", () => {
+    // The coupling that already caused one 500. Adding a fifth field, or
+    // raising the per-field cap, goes red here instead of in production.
+    expect(MAX_EDITS_PER_FIELD * PROOFREAD_FIELDS.length).toBeLessThanOrEqual(
+      proofreadTextResponseEditsMax,
+    );
+  });
+
+  it("drops a span longer than the schema allows", () => {
+    // Easy on a 5000 character description: a model correcting a long run-on
+    // returns a `before` that occurs exactly once and survives every other step.
+    const long = "x".repeat(proofreadTextResponseEditsItemBeforeMax + 1);
+    const { edits } = guardEdits({ description: `a ${long} b` }, [
+      reasoned("description", long, "short", null),
+    ]);
+    expect(edits).toEqual([]);
+  });
+
+  it("drops a replacement longer than the schema allows", () => {
+    const long = "y".repeat(proofreadTextResponseEditsItemAfterMax + 1);
+    const { edits } = guardEdits({ title: "teh" }, [
+      reasoned("title", "teh", long, null),
+    ]);
+    expect(edits).toEqual([]);
+  });
+
+  it("drops a deletion rather than emitting an empty replacement", () => {
+    // `after: ""` is how a model naturally encodes "remove this duplicated
+    // word". A real correction, but not one this card scoped, and the schema
+    // requires a non-empty replacement.
+    const { edits } = guardEdits({ description: "the the panel" }, [
+      reasoned("description", "the ", "", null),
+    ]);
+    expect(edits).toEqual([]);
+  });
+
+  it("truncates a chatty reason instead of losing the correction", () => {
+    // Nothing tells the model this field is short, so a whole sentence is the
+    // expected answer. Dropping the edit over its label would be the wrong trade.
+    const essay = "z".repeat(proofreadTextResponseEditsItemReasonMax + 40);
+    const { edits } = guardEdits({ title: "teh" }, [
+      reasoned("title", "teh", "the", essay),
+    ]);
+    expect(edits).toHaveLength(1);
+    expect(edits[0].reason).toHaveLength(
+      proofreadTextResponseEditsItemReasonMax,
+    );
+  });
+
+  it("produces output the response schema accepts, even at full capacity", () => {
+    // The end-to-end version of all of the above, and the assertion that would
+    // have caught every one of them: whatever the guard emits must survive the
+    // parse the route performs on it.
+    const token = (i: number) => `w${i}`;
+    const text = Array.from({ length: 40 }, (_, i) => token(i)).join(" ");
+    const submitted = {
+      title: text,
+      location: text,
+      description: text,
+      trade: text,
+    };
+    const modelEdits = PROOFREAD_FIELDS.flatMap((field) =>
+      Array.from({ length: 20 }, (_, i) =>
+        reasoned(field, token(i), token(i).toUpperCase(), "spelling"),
+      ),
+    );
+
+    const guarded = guardEdits(submitted, modelEdits);
+    expect(guarded.truncated).toBe(true);
+    expect(guarded.edits.length).toBe(
+      MAX_EDITS_PER_FIELD * PROOFREAD_FIELDS.length,
+    );
+    expect(() => ProofreadTextResponse.parse(guarded)).not.toThrow();
   });
 });

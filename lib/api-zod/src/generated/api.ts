@@ -363,7 +363,8 @@ export const PatchFindingResponse = zod.object({
 /**
  * A PM writes a finding on a phone, often by voice, and it reaches a general contractor with nothing in between. "prose" for "propose" is the case that matters: both are real words, so a browser's spellcheck cannot see it. Card 86bb0vkb3; scope decided by the client on 2026-08-05 as NEW text only, with the PM confirming every change before it saves.
 THIS OPERATION WRITES NOTHING. It does not create a finding, does not touch the report, and does not move its revision. That is why there is no expected_revision in the body: there is no write to guard, and demanding one would make a read-only check fail whenever somebody else was editing.
-It is addressed under a report rather than standing alone so that the caller must be able to reach that report to use it, and so that the hand-added action items on patchReport can use the same operation later by adding one value to ProofreadEdit.field. reportId is looked up and a missing report is a 404, so the path parameter is not decorative.
+It is addressed under a report rather than standing alone so that the caller must be able to reach that report to use it. reportId is looked up and a missing report is a 404, so the path parameter is not decorative.
+NOTE for whoever sizes the action-items follow-up: reusing this operation for hand-added action items is NOT one enum value. Action items are an ARRAY, so an edit needs an item index as well as a field name, while ProofreadInput is a flat object of four scalar strings and the server's SubmittedText is Partial<Record<field, string>>, which cannot hold a list. The real cost is a new array-valued property on the input, an index on ProofreadEdit, and a guard that loops per item. An earlier draft of this description claimed the one-enum-value version; it was wrong, and sizing a card from it would have been wrong too.
 What comes back is a list of SUBSTITUTIONS, never rewritten prose. Each one names a short span the PM actually typed and what to put in its place. The server verifies every span against the submitted text and drops anything it cannot find, so the model cannot attribute to a PM words the PM did not write. That is a guarantee about what reaches the screen; the client applies accepted edits itself and posts ordinary text to createFinding, which knows nothing about this operation.
 Offsets are computed by this server, never by the model. Models are unreliable at character arithmetic, and a wrong index would be rejected by the very check that makes this safe, silently losing a real correction.
 Failure is not the caller's problem to solve. A client that gets a 5xx, a timeout, or no answer at all is expected to carry on and save the text as typed. The check is an improvement on the text, never a gate on recording what somebody saw on a jobsite.
@@ -403,13 +404,13 @@ export const proofreadTextResponseEditsItemContextAfterMax = 40;
 
 export const proofreadTextResponseEditsItemReasonMax = 80;
 
-export const proofreadTextResponseEditsMax = 200;
+export const proofreadTextResponseEditsMax = 40;
 
 
 
 export const ProofreadTextResponse = zod.object({
   "edits": zod.array(zod.object({
-  "field": zod.enum(['title', 'location', 'description', 'trade']).describe('Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered. Hand-added action items would add one value here rather than a new operation.'),
+  "field": zod.enum(['title', 'location', 'description', 'trade']).describe('Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered.\nAdding a value here is a BREAKING change for any already-shipped bundle: the client\'s applyEdits iterates its own list of known fields, so an edit naming a new one matches nothing and is silently not applied. It is reported as dropped rather than swallowed, which is the honest degradation, but a new value still needs a client release alongside it.'),
   "before": zod.string().min(1).max(proofreadTextResponseEditsItemBeforeMax).describe('The exact span as the PM typed it. The server has verified this appears at `offset`; a client applying it should verify again, because the PM may have edited the field since.'),
   "after": zod.string().min(1).max(proofreadTextResponseEditsItemAfterMax),
   "offset": zod.number().min(proofreadTextResponseEditsItemOffsetMin).describe('Index into the submitted value of `field`, computed by the server. Apply edits within a field from the highest offset down, or every offset after the first splice is wrong.\nUTF-16 CODE UNITS, not code points, because that is what JavaScript string indexing means and both ends of this contract are JavaScript today. An emoji counts as two. Said explicitly so that a consumer in another language does not index by code point and corrupt the text it is trying to correct.'),

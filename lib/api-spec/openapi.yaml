@@ -774,10 +774,19 @@ paths:
         one would make a read-only check fail whenever somebody else was editing.
 
         It is addressed under a report rather than standing alone so that the
-        caller must be able to reach that report to use it, and so that the
-        hand-added action items on patchReport can use the same operation later
-        by adding one value to ProofreadEdit.field. reportId is looked up and a
-        missing report is a 404, so the path parameter is not decorative.
+        caller must be able to reach that report to use it. reportId is looked
+        up and a missing report is a 404, so the path parameter is not
+        decorative.
+
+        NOTE for whoever sizes the action-items follow-up: reusing this
+        operation for hand-added action items is NOT one enum value. Action
+        items are an ARRAY, so an edit needs an item index as well as a field
+        name, while ProofreadInput is a flat object of four scalar strings and
+        the server's SubmittedText is Partial<Record<field, string>>, which
+        cannot hold a list. The real cost is a new array-valued property on the
+        input, an index on ProofreadEdit, and a guard that loops per item. An
+        earlier draft of this description claimed the one-enum-value version;
+        it was wrong, and sizing a card from it would have been wrong too.
 
         What comes back is a list of SUBSTITUTIONS, never rewritten prose. Each
         one names a short span the PM actually typed and what to put in its
@@ -831,6 +840,29 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: No such report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: >
+            The caller has used their proofread budget for now. The endpoint
+            shares an API key, a model and therefore a quota with report
+            generation, so an unbounded caller here can stop the core product
+            working; being allowed to write a finding is not the same authority
+            as being allowed to spend unbounded model calls.
+
+            A client treats this exactly like a 503: save the text as typed and
+            say the check did not run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: >
+            An unexpected server fault, matching every other operation here. It
+            is NOT how a slow or unavailable model is reported; that is the 503
+            below, and keeping the two apart is the point of having both.
           content:
             application/json:
               schema:
@@ -1298,8 +1330,13 @@ components:
           description: >-
             Which submitted field this edit applies to. An enum rather than a
             free string so a value the request did not carry cannot be rendered.
-            Hand-added action items would add one value here rather than a new
-            operation.
+
+            Adding a value here is a BREAKING change for any already-shipped
+            bundle: the client's applyEdits iterates its own list of known
+            fields, so an edit naming a new one matches nothing and is silently
+            not applied. It is reported as dropped rather than swallowed, which
+            is the honest degradation, but a new value still needs a client
+            release alongside it.
           enum: [title, location, description, trade]
         before:
           type: string
@@ -1391,13 +1428,16 @@ components:
       properties:
         edits:
           type: array
-          # 50 per field times the four fields. NOT 50: the guard's cap is PER
-          # FIELD, so 50 description edits plus one title edit is a legitimate
-          # answer, and a global 50 here made the route's own outgoing parse
-          # throw and answer 500 on a result the guard had deliberately
-          # accepted. The per-field-cap unit test passed the whole time,
-          # because it calls the guard directly and never crosses the route.
-          maxItems: 200
+          # MAX_EDITS_PER_FIELD (10) times the four fields. NOT a flat 50:
+          # the guard's cap is PER FIELD, so ten description edits plus one
+          # title edit is a legitimate answer, and a global 50 here made the
+          # route's own outgoing parse throw and answer 500 on a result the
+          # guard had deliberately accepted. The per-field-cap unit test passed
+          # the whole time, because it calls the guard directly and never
+          # crosses the route. proofread.test.ts now asserts the two numbers
+          # against each other, so adding a fifth field goes red here rather
+          # than 500ing in production.
+          maxItems: 40
           items:
             $ref: "#/components/schemas/ProofreadEdit"
         truncated:

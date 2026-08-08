@@ -1228,8 +1228,20 @@ export function FindingEditor({
  * no their-version of a row that does not exist yet, so the conflict copy tells
  * the PM to reload and try again and the draft is kept either way.
  */
-/** How long the browser waits for the check before saving the text as typed. */
-export const PROOFREAD_CLIENT_TIMEOUT_MS = 8_000;
+/**
+ * How long the browser waits for the check before saving the text as typed.
+ *
+ * Ten seconds against the server's seven, not eight. The two budgets do not
+ * measure the same thing: the server's starts after the report lookup and
+ * covers only the Gemini call, while this one starts at the tap and covers TLS,
+ * the uplink, the database read, the guard, serialisation and the downlink. At
+ * roughly 1 Mbps down and 200ms of round trip, which is an ordinary jobsite
+ * connection, that is about a second of network on its own. With only a second
+ * of slack, every check that actually used the server's full budget would be
+ * aborted here and reported to the PM as "the check did not run", when the
+ * server had in fact checked their text.
+ */
+export const PROOFREAD_CLIENT_TIMEOUT_MS = 10_000;
 
 type ProofreadPhase =
   | { kind: "idle" }

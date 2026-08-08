@@ -3,6 +3,7 @@ import { screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Report } from "@workspace/api-client-react";
 import { AddFindingSection, FindingEditor } from "./report-editors";
+import { FIELD_LIMITS } from "@/lib/report-editing";
 import {
   renderWithClient,
   stubFetch,
@@ -878,5 +879,60 @@ describe("AddFindingSection, spelling check", () => {
 
     await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
     expect(postCall(fetchStub)!.form?.title).toBe("Missing handrail east");
+  });
+
+  it("refuses a second suggestion that only busts the limit once the first is accepted", async () => {
+    // The cumulative rule, which is the stated reason this check lives on the
+    // client at all. Each edit fits on its own; together they do not. A
+    // per-edit check satisfies the single-suggestion test above just as well,
+    // so without this one that whole justification is unasserted.
+    // 4990 characters total: "aaaaa bbbbb " is 12. Either edit adds 6 (a
+    // 5-character span becomes 11), so one lands on 4996 and both on 5002.
+    const filler = "c".repeat(FIELD_LIMITS.description - 22);
+    const description = `aaaaa bbbbb ${filler}`;
+    const grow = (before: string, offset: number) => ({
+      field: "description",
+      before,
+      after: before[0].repeat(11),
+      offset,
+      context_before: "",
+      context_after: "",
+    });
+    const fetchStub = arrange(
+      () => jsonResponse({ ...report, revision: 8 }),
+      () =>
+        jsonResponse({
+          edits: [grow("aaaaa", 0), grow("bbbbb", 6)],
+          truncated: false,
+        }),
+    );
+    const user = await openForm();
+    await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
+    await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+    fireEvent.change(screen.getByLabelText(/deficiency/i), {
+      target: { value: description },
+    });
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+
+    // Matches both labels: accepting one flips its text to "Using the change",
+    // so a query for only the unaccepted wording silently returns a shorter
+    // array and the second assertion would read undefined.
+    const toggles = () =>
+      screen.getAllByRole("button", { name: /(use|using) (this|the) change/i });
+
+    // Either one alone fits.
+    expect(toggles()[0]).not.toBeDisabled();
+    expect(toggles()[1]).not.toBeDisabled();
+
+    await user.click(toggles()[0]);
+
+    // Now the second would push the field over, so it is refused WITH a reason.
+    await waitFor(() => expect(toggles()[1]).toBeDisabled());
+    expect(screen.getByText(/the limit is 5000/i)).toBeInTheDocument();
+    expect(postCall(fetchStub)).toBeUndefined();
   });
 });
