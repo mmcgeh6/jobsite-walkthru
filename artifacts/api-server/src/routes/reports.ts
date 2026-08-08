@@ -1343,17 +1343,20 @@ router.delete(
           { err, reportId, findingId },
           "deleted a finding but could not read the report back",
         );
-        // 200 with no body. The delete succeeded, which is what the status has
-        // to say; the client refetches to find out what the report looks like
-        // now. Answering 500 here would be a lie about a destructive write.
-        res.status(200).end();
+        // 204, not a 200 with an empty body and not a 500. The delete
+        // succeeded, which is what the status has to say, and 204 says
+        // "succeeded, nothing to send" in the language of the protocol rather
+        // than leaving a client to discover an absent body. Answering 500 here
+        // would be a lie about a destructive write. Raised by the CodeRabbit
+        // CLI against the first version, which used a bodyless 200.
+        res.status(204).end();
         return;
       }
       if (!report) {
         // The report vanished between the commit and this read. Nothing sane
         // produces that today, and it still must not read as "the delete
         // failed".
-        res.status(200).end();
+        res.status(204).end();
         return;
       }
       res.json(report);

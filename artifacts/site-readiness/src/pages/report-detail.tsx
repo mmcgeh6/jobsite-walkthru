@@ -190,6 +190,19 @@ export function ReportDetail() {
       : report.findings.filter((finding) => finding.status === statusFilter);
   const hiddenCount = report.findings.length - visibleFindings.length;
 
+  // Reset a filter that has outlived its control.
+  //
+  // The filter row only renders while the report HAS findings, so deleting the
+  // last one takes the control off screen with statusFilter still set. The next
+  // finding the PM adds by hand then lands in a list filtered by something they
+  // can no longer see, and it simply does not appear. Rendering-phase state
+  // update rather than an effect: React re-renders immediately with the new
+  // value and nothing intermediate is painted. Raised by the CodeRabbit CLI and
+  // by the review's testing specialist independently.
+  if (report.findings.length === 0 && statusFilter !== "ALL") {
+    setStatusFilter("ALL");
+  }
+
   return (
     <Layout>
       <div className="bg-primary text-primary-foreground border-b border-border">
@@ -481,7 +494,8 @@ export function ReportDetail() {
                 onClick={() => setStatusFilter("ALL")}
                 className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
               >
-                Show all {report.findings.length} findings
+                Show all {report.findings.length}{" "}
+                {report.findings.length === 1 ? "finding" : "findings"}
               </Button>
             </div>
           ) : (

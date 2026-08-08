@@ -1245,9 +1245,9 @@ Retaining it is still the right call: no other operation in this API deletes sto
  */
 export const deleteFinding = async (reportId: number,
     findingId: number,
-    findingDeleteInput: FindingDeleteInput, options?: RequestInit): Promise<Report> => {
+    findingDeleteInput: FindingDeleteInput, options?: RequestInit): Promise<Report | void> => {
 
-  return customFetch<Report>(getDeleteFindingUrl(reportId,findingId),
+  return customFetch<Report | void>(getDeleteFindingUrl(reportId,findingId),
   {
     ...options,
     method: 'DELETE',

@@ -1032,7 +1032,11 @@ function DeleteFindingButton({
 
   const { mutate, isPending, isError, error, reset } = useDeleteFinding({
     mutation: {
-      onSuccess: (updated: Report | null) => {
+      // `Report | void`, not `Report`, and the type comes straight from the
+      // contract: deleteFinding declares a 204 for the case where the delete
+      // committed but the report could not be read back, so orval widens the
+      // success type. The compiler now forces the branch below to exist.
+      onSuccess: (updated: Report | void) => {
         // Announce through the parent, not from here: this component is about
         // to unmount with the card it lives in, so anything it rendered as
         // feedback would disappear in the same commit. A sighted PM sees the

@@ -305,7 +305,15 @@ describe("deleting a finding", () => {
     ).not.toBeInTheDocument();
     expect(fetchStub.callsTo("/api/reports/5/findings/12")).toHaveLength(1);
 
+    // Settle before the test ends. Otherwise the mutation resolves after the
+    // body returns, so onSuccess runs setQueryData and invalidateQueries
+    // outside act and possibly during the next test's setup. The stub answers
+    // with the UNCHANGED report here, so the list is not a settle signal; the
+    // button returning to its unprimed name is.
     release?.();
+    await waitFor(() => {
+      expect(deleteButtonFor("Slab undercut")).toBeInTheDocument();
+    });
   });
 
   it("returns focus to the Delete button when the confirmation is cancelled", async () => {

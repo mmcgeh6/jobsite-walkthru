@@ -902,17 +902,28 @@ paths:
             client's cache honest in one round trip: the revision moved, the
             positions moved, and a 204 would leave the caller to guess at both.
 
-            The body may be ABSENT on an otherwise successful 200, and a client
-            must handle that by refetching rather than by treating it as
-            failure. The delete commits before the report is read back, so a
-            read that fails afterwards is a failure to DESCRIBE a delete that
-            happened. Answering an error there would tell the operator the
-            opposite of the truth about the one irreversible action in this API,
-            and would leave the deleted finding on their screen.
+            See the 204 below for the case where the delete succeeds and this
+            body cannot be produced.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Report"
+        "204":
+          description: >
+            The delete succeeded and the report could not be read back.
+
+            The delete commits BEFORE the report is read, so a read that fails
+            afterwards is a failure to describe something that already
+            happened. Answering an error there would tell the operator the
+            opposite of the truth about the one irreversible action in this
+            API, and would leave the deleted finding sitting on their screen,
+            where the retry sends a now-stale revision and earns a 409 that
+            says it again in different words.
+
+            A client must treat this as success and refetch. It is rare enough
+            that no test drives it against a real database, and specified
+            anyway because the alternative was a 200 with an absent body, which
+            makes every client discover the case at runtime.
         "400":
           description: >
             A path id that is not a plain integer, or a body that was missing,
