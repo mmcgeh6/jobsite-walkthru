@@ -57,6 +57,9 @@ const describeCondition = (condition: unknown): string => {
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(),
+  // Returns null: "the file carried no date", which is the pre-card
+  // behaviour and keeps these tests asserting what they were written for.
+  getVideoCreationDate: vi.fn(async () => null),
   extractFrame: vi.fn(),
 }));
 vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
@@ -655,6 +658,7 @@ describe("the detail response after the id change", () => {
           status: "NOT READY",
           trade: null,
           screenshotPath: null,
+          createdAt: new Date("2026-01-16T01:30:00Z"),
         },
       ],
     ];
@@ -667,6 +671,49 @@ describe("the detail response after the id change", () => {
     // 91 and 1 deliberately.
     expect(res.body.findings[0].id).toBe(91);
     expect(res.body.findings[0].display_order).toBe(1);
+  });
+
+  it("sends added_on as the JOBSITE's calendar day, not an instant", async () => {
+    // Card 86bb8wxbu. created_at is 2026-01-16T01:30Z, which is 7:30pm on the
+    // 15th in Houston. Two things are asserted and both matter:
+    //
+    //  - the DAY is resolved here, on the server, so the app and the PDF
+    //    cannot disagree about it. Sending the instant instead is the
+    //    conventional REST shape and would make every client pick a timezone.
+    //  - the day is the 15th. A server that formatted in UTC, which is what
+    //    production runs, would send the 16th and be wrong by a day for every
+    //    finding recorded after 6pm Central.
+    queryResults = [
+      [
+        {
+          report: reportRow,
+          ownerName: "Garrett Harman",
+          projectName: "Perry's",
+        },
+      ],
+      [
+        {
+          id: 91,
+          reportId: 5,
+          findingOrder: 1,
+          timestamp: "00:42",
+          title: "Slab edge",
+          location: "East bay",
+          description: "Undercut",
+          status: "NOT READY",
+          trade: null,
+          screenshotPath: null,
+          createdAt: new Date("2026-01-16T01:30:00Z"),
+        },
+      ],
+    ];
+
+    const res = await request(app).get("/5");
+
+    expect(res.status).toBe(200);
+    expect(res.body.findings[0].added_on).toBe("2026-01-15");
+    // A day, not a timestamp: no time component can leak into it.
+    expect(res.body.findings[0].added_on).not.toContain("T");
   });
 });
 
@@ -693,6 +740,9 @@ describe("the detail response orders findings by readiness", () => {
     status,
     trade: null,
     screenshotPath: null,
+    // 01:30Z is the previous evening in Houston, so added_on is 01-15 and a
+    // route reading this column in UTC would return 01-16.
+    createdAt: new Date("2026-01-16T01:30:00Z"),
   });
 
   const mixedReport = () => [

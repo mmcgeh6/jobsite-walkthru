@@ -234,6 +234,7 @@ const baseDocument: ReportDocument = {
       status: "NOT READY",
       trade: "Millwork",
       screenshotPath: null,
+      addedOn: "2026-07-27",
     },
   ],
   revision: 1,
@@ -262,7 +263,7 @@ function manyFindings(count: number): ReportDocument {
  * A page whose entire content is one of these is the second defect this file
  * protects against; see the "one word page" test below.
  */
-const SECTION_LABELS = ["LOCATION", "TRADE", "DEFICIENCY"];
+const SECTION_LABELS = ["LOCATION", "TRADE", "DEFICIENCY", "ADDED"];
 
 /**
  * A finding's photo is load-bearing for the orphan, so this fixture is the one
@@ -1046,5 +1047,91 @@ describe("generatePdf finding headings that wrap", () => {
     // equality above means something. This also catches a finding dropped
     // entirely, which the loop alone cannot see.
     expect(seen).toEqual(["1", "2", "3", "4", "5"]);
+  });
+});
+
+// Card 86bb8wxbu. The ADDED line, asserted where it actually lands rather than
+// only that the string is present: the two labels above it render differently,
+// and copying the wrong one is a silent two-line block.
+describe("the ADDED line", () => {
+  it("prints the finding's added date, formatted for a reader", async () => {
+    const pdf = await render(baseDocument, "added-present.pdf");
+    const text = pageTexts(pdf).join("\n");
+
+    expect(text).toContain("ADDED");
+    // The formatted form, not the stored YYYY-MM-DD. A GC reads this page.
+    expect(text).toContain("July 27, 2026");
+
+    // Scoped to the ADDED value rather than asserting the raw form is absent
+    // from the whole document, which it is not: this fixture's walkthrough
+    // date is the string "2026-07-27" and the header prints it verbatim,
+    // because that column is free text. A document-wide negative here passes
+    // or fails on an unrelated field.
+    const items = textItems(pdf);
+    const labelIndex = items.findIndex((item) => item.text.includes("ADDED"));
+    expect(labelIndex).toBeGreaterThanOrEqual(0);
+    expect(items[labelIndex + 1]?.text).toBe("July 27, 2026");
+  });
+
+  it("puts the date on the SAME line as its label, like LOCATION", async () => {
+    // The whole reason this test exists. LOCATION captures its y and hands the
+    // same one to label and value, so it is one line. TRADE draws its label at
+    // doc.y + 4 and its value at the POST-ADVANCE doc.y, so its value sits
+    // 10.71pt lower. Copying TRADE would give a two-line ADDED, cost a line of
+    // vertical space on every finding in every report, and nothing else in
+    // this suite would notice.
+    const pdf = await render(baseDocument, "added-same-line.pdf");
+    const items = textItems(pdf);
+
+    const label = items.find((item) => item.text.includes("ADDED"));
+    const value = items.find((item) => item.text.includes("July 27, 2026"));
+
+    expect(label).toBeDefined();
+    expect(value).toBeDefined();
+    expect(value!.y).toBeCloseTo(label!.y, 1);
+    // And beside it, not on top of it: the value is indented to the same
+    // column TRADE and LOCATION use.
+    expect(value!.x).toBeGreaterThan(label!.x);
+  });
+
+  it("renders for a finding with no trade, where the block is shortest", async () => {
+    // FINDING_DETAIL_MIN_HEIGHT is a MINIMUM and trade is conditional, so the
+    // no-trade path is the one the reserve is measured against. It is also the
+    // shape a PM-added finding takes.
+    const noTrade: ReportDocument = {
+      ...baseDocument,
+      findings: [{ ...baseDocument.findings[0], trade: null }],
+    };
+    const text = pageTexts(await render(noTrade, "added-no-trade.pdf")).join(
+      "\n",
+    );
+
+    expect(text).toContain("ADDED");
+    expect(text).toContain("July 27, 2026");
+    expect(text).not.toContain("TRADE");
+  });
+
+  it("dates each finding independently, not from the report", async () => {
+    // The case Julie made on the call: a finding a PM adds days later must
+    // carry its own date. Rendering the report's date on every finding is the
+    // free implementation and is already wrong in production, because manual
+    // findings shipped with card 86bb0vk99.
+    const mixed: ReportDocument = {
+      ...baseDocument,
+      findings: [
+        { ...baseDocument.findings[0], displayOrder: 1, addedOn: "2026-07-27" },
+        {
+          ...baseDocument.findings[0],
+          displayOrder: 2,
+          title: "Handrail missing",
+          timestamp: null,
+          addedOn: "2026-08-03",
+        },
+      ],
+    };
+    const text = pageTexts(await render(mixed, "added-mixed.pdf")).join("\n");
+
+    expect(text).toContain("July 27, 2026");
+    expect(text).toContain("August 3, 2026");
   });
 });

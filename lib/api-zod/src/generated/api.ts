@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.8.0
+ * OpenAPI spec version: 0.9.0
  */
 import * as zod from 'zod';
 
@@ -174,6 +174,9 @@ export const GetReportParams = zod.object({
   "reportId": zod.coerce.number()
 })
 
+export const getReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+
+
 export const GetReportResponse = zod.object({
   "id": zod.number(),
   "project_id": zod.number(),
@@ -190,7 +193,8 @@ export const GetReportResponse = zod.object({
   "description": zod.string(),
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
-  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "added_on": zod.string().regex(getReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
@@ -233,6 +237,9 @@ export const PatchReportBody = zod.object({
   "walkthrough_date": zod.string().max(patchReportBodyWalkthroughDateMax).nullish().describe('Free text as the model transcribed it, not a date type. Null clears it, which is the honest value when the PM never said a date.')
 }).describe('Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.')
 
+export const patchReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+
+
 export const PatchReportResponse = zod.object({
   "id": zod.number(),
   "project_id": zod.number(),
@@ -249,7 +256,8 @@ export const PatchReportResponse = zod.object({
   "description": zod.string(),
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
-  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "added_on": zod.string().regex(patchReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
@@ -330,6 +338,9 @@ export const PatchFindingBody = zod.object({
   "trade": zod.string().max(patchFindingBodyTradeMax).nullish()
 }).describe('Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.')
 
+export const patchFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+
+
 export const PatchFindingResponse = zod.object({
   "id": zod.number(),
   "project_id": zod.number(),
@@ -346,7 +357,8 @@ export const PatchFindingResponse = zod.object({
   "description": zod.string(),
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
-  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot')
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "added_on": zod.string().regex(patchFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),

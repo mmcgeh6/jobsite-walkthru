@@ -3,6 +3,7 @@ import fs from "fs";
 import { logger } from "./logger";
 import type { ReportDocument, ReportDocumentFinding } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
+import { calendarDayAt, formatCalendarDay } from "./report-dates";
 
 /**
  * The line a general contractor reads to tell two copies of one report apart.
@@ -20,15 +21,29 @@ import type { SiteStatus } from "./status-vocabulary";
  *  - Take the date from updatedAt, never from `new Date()`. Rendering is lazy
  *    and happens on download, which can be months after the edit, so the render
  *    clock would date the document by when somebody last clicked a button.
+ *  - Decide WHICH DAY that instant belongs to in the jobsite's timezone, not
+ *    the server's. This used to call `toLocaleDateString` with no `timeZone`,
+ *    which uses the process clock, and the Dockerfile sets no `TZ`: production
+ *    is UTC. A report generated at 7pm in Houston is already tomorrow in UTC,
+ *    so this line has been printing the wrong day on every report generated in
+ *    a Texas evening. Fixed with cards 86bb8wxjp/86bb8wxbu rather than on its
+ *    own, because those add two more dates to this same header and three
+ *    independent answers to "what day is it" on one page is the real defect.
+ *
+ * Changing a date already printed on delivered documents is narrower than it
+ * sounds, and the enumeration is worth keeping: `ensureFreshPdf` re-renders only
+ * when no PDF exists, when the revision moved, or when the file vanished. The
+ * first has no copy in a GC's hands; the second was already changing "Revision 1
+ * | Generated X" into "Revision 2 | Updated Y"; the third is a rebuild from
+ * nothing. So no unchanged revision silently changes its date. The one thing
+ * that would break that is card 86bb9bv7c invalidating stored PDFs with
+ * `pdf_revision = NULL`, which re-renders everything with the revision standing
+ * still. That card has been told.
  */
 export function revisionLine(
   document: Pick<ReportDocument, "revision" | "updatedAt">,
 ): string {
-  const stamped = document.updatedAt.toLocaleDateString("en-US", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
+  const stamped = formatCalendarDay(calendarDayAt(document.updatedAt));
   return document.revision > 1
     ? `Revision ${document.revision}  |  Updated ${stamped}`
     : `Revision 1  |  Generated ${stamped}`;
@@ -225,7 +240,36 @@ export const MAX_FINDING_HEADING_LINES = 16;
  * complaining about page counts should have this number lowered, not the
  * orphan fix reverted.
  */
-const FINDING_DETAIL_MIN_HEIGHT = 72;
+const FINDING_DETAIL_MIN_HEIGHT = 87;
+
+/*
+ * 72 -> 87 with card 86bb8wxbu, which adds an unconditional ADDED line to the
+ * block this reserves.
+ *
+ * Measured, not tuned, by the method the comment above documents: instrument
+ * pdfkit and read the advances. Deliberately measured on the NO-TRADE path,
+ * because this is a MINIMUM and `trade` is conditional; instrumenting the
+ * repo's own `findingsWithPhotos` fixture would have baked a TRADE line into a
+ * constant that has to hold without one, over-reserving on every finding that
+ * has no trade and paying the page cost the comment above warns about.
+ *
+ *   detailStart -> first line of the deficiency text, trade absent:
+ *     without ADDED   41.89
+ *     with ADDED      56.29   (delta 14.40)
+ *
+ * 72 + 14.40 = 86.4, rounded up. That preserves the margin the 72 already
+ * carried rather than spending it, which matters because the slack is what
+ * absorbs a wrapped LOCATION value.
+ *
+ * NOT COVERED BY A TEST, and said plainly so "measured, not tuned" above does
+ * not read as "guarded". Reverting this to 72 leaves all 32 pagination tests
+ * passing: the reserve test catches gross drift (zeroing the constant goes red
+ * on the 5-finding shape) but not a 15pt shortfall. A boundary fixture that
+ * pinned the exact value would break on any legitimate layout change, which is
+ * why there isn't one. What a wrong reserve produces here is not a crash but a
+ * finding card silently split across two sheets, so if this number is ever
+ * changed, re-measure rather than trusting the suite.
+ */
 
 /**
  * The y a label was actually drawn at, which is not always the y it was asked
@@ -626,6 +670,47 @@ export async function generatePdf(
             .font("Helvetica")
             .text(finding.trade, 110, doc.y);
         }
+
+        // ADDED: the day this finding entered the report. Card 86bb8wxbu.
+        //
+        // Labelled, and never printed bare, because this card already shows a
+        // second time value: `#3  00:01:23  |  TITLE` is a position in the
+        // video. Unlabelled dates and unlabelled timestamps on one card is how
+        // "11:03" starts reading as a time of day.
+        //
+        // Copies LOCATION's shape, NOT TRADE's fifteen lines above, and the two
+        // differ in a way that is easy to miss. Measured on pdfkit 0.18.0:
+        // TRADE draws its label at `doc.y + 4`, `text()` then advances doc.y by
+        // 10.71, and the value drawn at the new `doc.y` lands on the NEXT line.
+        // LOCATION captures its y first and hands the same one to both, so it
+        // is a single line. This is a single line.
+        //
+        // Which is exactly why it needs drawnLabelY. The rule is structural,
+        // not positional: ANY pair that draws its value at a captured y rather
+        // than the live doc.y has to route that y through drawnLabelY. Reading
+        // it as "LOCATION is first so only LOCATION can hit a page break" is
+        // wrong, because FINDING_DETAIL_MIN_HEIGHT reserves only the block's
+        // opening lines and a wrapped location or a long trade can still push
+        // this past maxY. Then text() breaks the page for the label, the value
+        // drawn at the stale captured y breaks a SECOND time, and ADDED is left
+        // alone on a page of its own: the defect PR #46 closed, reopened by a
+        // new label.
+        const addedY = doc.y + 4;
+        const pageBeforeAdded = doc.page;
+        doc
+          .fontSize(9)
+          .fillColor([80, 80, 80])
+          .font("Helvetica-Bold")
+          .text("ADDED", 60, addedY);
+        doc
+          .fontSize(9)
+          .fillColor([50, 50, 50])
+          .font("Helvetica")
+          .text(
+            formatCalendarDay(finding.addedOn),
+            110,
+            drawnLabelY(addedY, pageBeforeAdded, doc.page),
+          );
 
         doc
           .fontSize(9)

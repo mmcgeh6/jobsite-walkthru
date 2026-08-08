@@ -1,4 +1,14 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeAll,
+  beforeEach,
+  afterAll,
+} from "vitest";
+import { getVideoCreationDate } from "../lib/frame-extractor";
+import { analyzeVideo } from "../lib/gemini";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -46,6 +56,8 @@ vi.mock("../lib/gemini", () => ({
 
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(async () => 600),
+  // null = "the file carried no on-site date", the pre-card behaviour.
+  getVideoCreationDate: vi.fn(async () => null),
   extractFrame: vi.fn(
     async (_video: string, timestamp: string, outputPath: string) => {
       inFlight += 1;
@@ -100,20 +112,22 @@ vi.mock("../lib/report-document", () => ({
 // the factory runs once.
 let failTransaction = false;
 
+// Every object handed to .values(), in order. The report row is the one this
+// file's on-site-date test reads: the mock chain returns itself from every
+// method, so without recording here the values the pipeline persists are
+// invisible and a test can only assert that the pipeline did not throw.
+const insertedValues = vi.hoisted(() => [] as unknown[]);
+
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
   const c = chain as { [k: string]: (...args: unknown[]) => unknown };
-  for (const m of [
-    "insert",
-    "values",
-    "set",
-    "where",
-    "update",
-    "select",
-    "from",
-  ]) {
+  for (const m of ["insert", "set", "where", "update", "select", "from"]) {
     c[m] = () => c;
   }
+  c.values = (v: unknown) => {
+    insertedValues.push(v);
+    return c;
+  };
   // Two insert shapes reach .returning(): the project created for the request's
   // new_project_name, then the report. createdAt is real, because the response
   // mapper calls .toISOString() on it.
@@ -230,5 +244,139 @@ describe("the report pipeline — screenshot directory on failure", () => {
     } finally {
       failTransaction = false;
     }
+  });
+});
+
+// Card 86bb8wxjp. The headline acceptance criterion is that the video file's
+// date beats the date the PM narrated, and until this test it was asserted
+// only as a pure function. The single call site that makes it real was
+// unasserted: replacing `filmedOn` with `null` in report-pipeline.ts left all
+// 673 api-server tests passing, so the feature could be fully disconnected and
+// CI could not tell. Every route suite that DRIVES THE PIPELINE stubs
+// getVideoCreationDate to null (seven of the eleven route suites mock
+// frame-extractor at all), which preserves the pre-card behaviour and covers
+// none of the new path. Found by the testing specialist, by disconnection.
+describe("the on-site date the pipeline persists", () => {
+  // findLast, NOT find. `insertedValues` is a file-global that every describe
+  // in this file pushes into, and the reset below only runs for this one, so
+  // `.find()` returned the FIRST report row recorded in the whole file. That
+  // made "falls back to nothing" pass on an earlier describe's row rather than
+  // on its own pipeline run: measured by deleting the reset line, which reds
+  // the other two tests here and leaves that one GREEN. A test written to close
+  // a hollow-test finding was itself hollow. Found by red team.
+  // Written as a reverse loop rather than `findLast`, which is ES2023 and
+  // above this package's `lib`. Bumping that workspace-wide to save three
+  // lines in a test is the wrong trade; the same trap bit `isWellFormed` on
+  // the previous card.
+  const persistedReport = (): { walkthroughDate: string | null } | undefined => {
+    for (let i = insertedValues.length - 1; i >= 0; i -= 1) {
+      const v = insertedValues[i];
+      if (typeof v === "object" && v !== null && "walkthroughDate" in v) {
+        return v as { walkthroughDate: string | null };
+      }
+    }
+    return undefined;
+  };
+
+  /** This file's shared Gemini result, so an override changes only the date. */
+  const narratedBase = () =>
+    analyzeVideo({
+      videoPath: "unused",
+      mimeType: "video/mp4",
+      displayName: "unused",
+    });
+
+  beforeEach(() => {
+    insertedValues.length = 0;
+    vi.mocked(getVideoCreationDate).mockResolvedValue(null);
+  });
+
+  it("prefers the video file's day over the narrated one", async () => {
+    // Both sources present and DIFFERENT, which is what makes this a
+    // precedence test. This file's shared Gemini mock narrates null, so
+    // without overriding it the assertion only proved the file's date
+    // persists, not that it wins. Found by CodeRabbit.
+    //
+    // The formatted display form is what gets stored, because the column is
+    // free text printed verbatim onto the PDF.
+    vi.mocked(analyzeVideo).mockResolvedValueOnce({
+      ...(await narratedBase()),
+      walkthrough_date: "July 25, 2026",
+    });
+    vi.mocked(getVideoCreationDate).mockResolvedValue("2026-07-30");
+
+    await runReportPipeline({
+      videoPath: path.join(tempDataDir, "video.mp4"),
+      mimeType: "video/mp4",
+      originalFilename: "walkthrough.mp4",
+      projectId: null,
+      newProjectName: "Test Site",
+      createdBy: null,
+    });
+
+    expect(persistedReport()?.walkthroughDate).toBe("July 30, 2026");
+    // The loser is named, so a swap of the two arguments fails here rather
+    // than passing on a coincidence.
+    expect(persistedReport()?.walkthroughDate).not.toBe("July 25, 2026");
+  });
+
+  it("uses the narrated date when the file carries none", async () => {
+    vi.mocked(analyzeVideo).mockResolvedValueOnce({
+      ...(await narratedBase()),
+      walkthrough_date: "July 25, 2026",
+    });
+    vi.mocked(getVideoCreationDate).mockResolvedValue(null);
+
+    await runReportPipeline({
+      videoPath: path.join(tempDataDir, "video.mp4"),
+      mimeType: "video/mp4",
+      originalFilename: "walkthrough.mp4",
+      projectId: null,
+      newProjectName: "Test Site",
+      createdBy: null,
+    });
+
+    expect(persistedReport()?.walkthroughDate).toBe("July 25, 2026");
+  });
+
+  it("falls back to nothing when the file carries no date", async () => {
+    // The pre-card behaviour, preserved. This file's Gemini mock narrates
+    // null, so null is the honest answer. NEVER the upload date.
+    vi.mocked(getVideoCreationDate).mockResolvedValue(null);
+
+    await runReportPipeline({
+      videoPath: path.join(tempDataDir, "video.mp4"),
+      mimeType: "video/mp4",
+      originalFilename: "walkthrough.mp4",
+      projectId: null,
+      newProjectName: "Test Site",
+      createdBy: null,
+    });
+
+    expect(persistedReport()?.walkthroughDate).toBeNull();
+  });
+
+  it("probes the video OUTSIDE the transaction", async () => {
+    // The transaction opens only after Gemini and ffmpeg are done and lasts
+    // milliseconds; that short window is the whole orphan argument in
+    // report-pipeline.ts. Awaiting a 15-second-timeout subprocess while
+    // holding its row locks would throw that away. Asserted by ordering: the
+    // probe must have resolved before anything was inserted.
+    let probedBeforeInsert = false;
+    vi.mocked(getVideoCreationDate).mockImplementation(async () => {
+      probedBeforeInsert = insertedValues.length === 0;
+      return "2026-07-30";
+    });
+
+    await runReportPipeline({
+      videoPath: path.join(tempDataDir, "video.mp4"),
+      mimeType: "video/mp4",
+      originalFilename: "walkthrough.mp4",
+      projectId: null,
+      newProjectName: "Test Site",
+      createdBy: null,
+    });
+
+    expect(probedBeforeInsert).toBe(true);
   });
 });

@@ -14,6 +14,7 @@ import {
   MapPin,
   Calendar,
   HardHat,
+  CalendarDays,
   FileText,
   CheckSquare,
   Wrench,
@@ -29,6 +30,44 @@ import {
   SummaryEditor,
 } from "@/components/report-editors";
 import { format } from "date-fns";
+import { formatCalendarDay } from "@/lib/calendar-day";
+
+/**
+ * The day a finding entered the report. Card 86bb8wxbu.
+ *
+ * A component rather than inline JSX so `formatCalendarDay` is called ONCE.
+ * Inline it was called twice per finding per render, once as the guard and
+ * once for the text, which is not a performance problem at eleven findings but
+ * is the shape where a later edit changes one and not the other and the guard
+ * silently stops matching what is rendered.
+ *
+ * `<time dateTime>` because this is a machine-readable date and the raw value
+ * is guaranteed `YYYY-MM-DD` by the API contract. It changes nothing for a
+ * screen reader (`<time>` is not announced specially); the win is semantic.
+ *
+ * The word "Added" is load bearing rather than decoration. This card already
+ * shows "00:42", a position in the walkthrough video, and two bare numbers
+ * beside each other is how a reader takes a timestamp for a time of day. The
+ * icon reinforces it: CalendarDays here against Clock on the timestamp.
+ *
+ * Renders nothing when the day is unusable. `added_on` is required and
+ * non-null in the contract, so that branch only fires if the contract broke,
+ * and a PM on a jobsite cannot act on "the server sent a malformed date". The
+ * finding itself still reads fine, and the neighbouring trade chip is
+ * legitimately optional, so an absent chip reads as absent metadata rather
+ * than as breakage. (The repo rule that absent states need visible reasons is
+ * about disabled interactive affordances; these chips are not interactive.)
+ */
+function AddedOnChip({ added_on }: { added_on: string }) {
+  const addedOn = formatCalendarDay(added_on);
+  if (!addedOn) return null;
+  return (
+    <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
+      <CalendarDays className="w-3 h-3 mr-1.5" />
+      Added&nbsp;<time dateTime={added_on}>{addedOn}</time>
+    </div>
+  );
+}
 
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
@@ -377,6 +416,18 @@ export function ReportDetail() {
                                 {finding.trade}
                               </div>
                             )}
+                            {/*
+                              The day this finding entered the report, so a GC
+                              re-reading an updated copy can see which items are
+                              new. Card 86bb8wxbu.
+
+                              The word "Added" is not decoration. This card can
+                              already show a video timestamp, and two bare
+                              numbers next to each other is how "11:03" starts
+                              being read as a time of day. The label is what
+                              keeps the two apart.
+                            */}
+                            <AddedOnChip added_on={finding.added_on} />
                           </div>
 
                           <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">

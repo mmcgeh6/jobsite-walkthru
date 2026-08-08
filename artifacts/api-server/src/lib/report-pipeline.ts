@@ -11,7 +11,12 @@ import {
   type ReportJobStage,
 } from "@workspace/db";
 import { analyzeVideo } from "./gemini";
-import { getVideoDuration, extractFrame } from "./frame-extractor";
+import {
+  getVideoDuration,
+  getVideoCreationDate,
+  extractFrame,
+} from "./frame-extractor";
+import { resolveWalkthroughDate } from "./report-dates";
 import { ensureFreshPdf } from "./ensure-fresh-pdf";
 import { SCREENSHOTS_DIR } from "./storage-paths";
 import { logger } from "./logger";
@@ -85,6 +90,13 @@ export async function runReportPipeline(
     });
 
     const videoDuration = await getVideoDuration(input.videoPath);
+
+    // Probed HERE, beside the duration, and emphatically not inside the
+    // transaction below. That transaction opens only after Gemini and ffmpeg
+    // have finished so it lasts milliseconds, and that short window is the
+    // whole orphan argument (see its comment). Awaiting a subprocess with a
+    // 15 second timeout while holding its row locks would throw that away.
+    const filmedOn = await getVideoCreationDate(input.videoPath);
 
     await input.onStage?.("extracting");
 
@@ -189,7 +201,22 @@ export async function runReportPipeline(
           .insert(reportsTable)
           .values({
             projectId,
-            walkthroughDate: geminiResult.walkthrough_date,
+            // The file first, then the narration, then nothing. Card 86bb8wxjp.
+            //
+            // The video's own metadata beats what the PM said out loud because
+            // it is there whether or not anybody remembered to say a date, and
+            // a walkthrough is filmed days before it is uploaded. When the file
+            // does not carry one this is exactly the behaviour that shipped
+            // before: whatever Gemini transcribed, and null when it heard
+            // nothing. Never the upload date, which is the one wrong answer
+            // that looks right.
+            //
+            // Written in display form because the column is free text printed
+            // verbatim onto the PDF, and a narrated date reads that way too.
+            walkthroughDate: resolveWalkthroughDate(
+              filmedOn,
+              geminiResult.walkthrough_date,
+            ),
             summary: geminiResult.summary,
             overallStatus: geminiResult.overall_status,
             actionItemsForGc: geminiResult.action_items_for_gc,

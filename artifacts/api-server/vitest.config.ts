@@ -56,6 +56,26 @@ export default defineConfig({
       GEMINI_API_KEY: "test-placeholder-not-a-real-key",
       LOG_LEVEL: "silent",
       NODE_ENV: "production",
+      // Pinned, and it is a GUARD rather than tidiness.
+      //
+      // Every date this product prints has to be the jobsite's day, and the
+      // way that breaks is code formatting with the PROCESS clock instead of
+      // an explicit timeZone. Under TZ=UTC those two agree, so a test written
+      // to catch it passes anyway. CI runs ubuntu-latest, which is UTC, so the
+      // guard was dead in the only place it had to work: measured, a
+      // regression of formatCalendarDay to `toLocaleDateString` with no
+      // timeZone passed 37 of 37 under UTC and fails here.
+      //
+      // America/Chicago and not some arbitrary offset: it is where the client
+      // is, so a test that only passes under it is telling the truth about
+      // production rather than about a fixture.
+      //
+      // This is safe for the rest of the suite because the code that must not
+      // care about the process clock passes an explicit timeZone to Intl, and
+      // the code that reads naive timestamps goes through drizzle, which
+      // anchors them to UTC. If a test starts failing because of this line,
+      // that test found a real timezone dependency.
+      TZ: "America/Chicago",
     },
   },
 });

@@ -185,6 +185,28 @@ export const findingsTable = pgTable(
     // be classified afterwards, which is why it lands with the feature rather
     // than when something first needs it.
     source: text("source"),
+    // The day this finding entered the report, which is NOT the same time value
+    // as `timestamp` above and must never be merged with it. `timestamp` is a
+    // position in the walkthrough video; this is when the item appeared in the
+    // document a general contractor reads. Card 86bb8wxbu, from Julie on the
+    // 2026-08-04 call: "we should have a date on them, only because that video
+    // could be from a week ago." It is what tells a GC which items are new
+    // since the copy they already have.
+    //
+    // A real column rather than rendering the parent report's date on every
+    // finding. That cheaper version is already wrong: 86bb0vk99 shipped, so
+    // findings a PM added by hand days after generation exist in production,
+    // and every one of them would display the generation date.
+    //
+    // Backfilled from the parent report in migration 0011, not defaulted to the
+    // migration's own clock, which would stamp every historical finding with
+    // the deploy date.
+    //
+    // Read through drizzle, never through `db.execute()`. This is a naive
+    // `timestamp`, and node-postgres parses that using the PROCESS timezone
+    // while drizzle anchors it to UTC; a raw read would hand `calendarDayAt` an
+    // instant that is wrong by the offset. See dropbox-sync-store.ts's header.
+    createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (table) => [
     // Findings are always queried and grouped by report_id (see reports.ts routes),
