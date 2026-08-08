@@ -32,6 +32,29 @@ const edit = (
   after: string,
 ): ModelEdit => ({ field, before, after, reason: null });
 
+/**
+ * True when the string contains half of a surrogate pair on its own, which is
+ * what slicing a string mid-emoji produces.
+ *
+ * Spelled out rather than using String.prototype.isWellFormed: that is ES2024
+ * and this package's `lib` predates it, so the version using it PASSED at
+ * runtime under Node 22 and failed `pnpm run typecheck`. Writing it out also
+ * says what the test means by well formed, which the method name does not.
+ */
+const hasLoneSurrogate = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const modelAnswers = (edits: unknown) =>
   genai.generateContent.mockResolvedValue({
     text: JSON.stringify({ edits }),
@@ -89,7 +112,9 @@ describe("guardEdits, counting occurrences", () => {
   it("does not report overlapping matches of the same span", () => {
     // "aa" in "aaaa" is two things a PM could accept, at 0 and 2. Scanning by
     // one character would offer three, the middle of which overlaps both.
-    const { edits } = guardEdits({ title: "aaaa" }, [edit("title", "aa", "bb")]);
+    const { edits } = guardEdits({ title: "aaaa" }, [
+      edit("title", "aa", "bb"),
+    ]);
     expect(edits.map((e) => e.offset)).toEqual([0, 2]);
   });
 
@@ -154,10 +179,10 @@ describe("guardEdits, fields are independent", () => {
   it("does not treat equal offsets in different fields as overlapping", () => {
     // Offsets from different fields are not comparable. A merged sweep would
     // see two edits at offset 0 and drop one of them.
-    const { edits } = guardEdits(
-      { title: "teh panel", location: "teh roof" },
-      [edit("title", "teh", "the"), edit("location", "teh", "the")],
-    );
+    const { edits } = guardEdits({ title: "teh panel", location: "teh roof" }, [
+      edit("title", "teh", "the"),
+      edit("location", "teh", "the"),
+    ]);
 
     expect(edits).toHaveLength(2);
     expect(edits.map((e) => e.field).sort()).toEqual(["location", "title"]);
@@ -170,13 +195,10 @@ describe("guardEdits, fields are independent", () => {
     const description = tokens
       .flatMap((t) => Array(MAX_OCCURRENCES_PER_SUGGESTION).fill(t))
       .join(" ");
-    const { edits, truncated } = guardEdits(
-      { description, title: "teh" },
-      [
-        ...tokens.map((t) => edit("description", t, t.toUpperCase())),
-        edit("title", "teh", "the"),
-      ],
-    );
+    const { edits, truncated } = guardEdits({ description, title: "teh" }, [
+      ...tokens.map((t) => edit("description", t, t.toUpperCase())),
+      edit("title", "teh", "the"),
+    ]);
 
     const byField = (f: string) => edits.filter((e) => e.field === f);
     expect(byField("description")).toHaveLength(MAX_EDITS_PER_FIELD);
@@ -238,8 +260,8 @@ describe("guardEdits, context", () => {
     ]);
 
     expect(edits).toHaveLength(1);
-    expect(edits[0].context_before.isWellFormed()).toBe(true);
-    expect(edits[0].context_after.isWellFormed()).toBe(true);
+    expect(hasLoneSurrogate(edits[0].context_before)).toBe(false);
+    expect(hasLoneSurrogate(edits[0].context_after)).toBe(false);
     // The emoji is dropped from the window rather than half-included.
     expect(edits[0].context_before.startsWith("a")).toBe(true);
     // And the guard's own index is untouched by any of that.

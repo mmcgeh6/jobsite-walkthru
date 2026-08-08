@@ -246,6 +246,14 @@ export function guardEdits(
 
       // Step 3. Zero occurrences means the model produced text the PM did not
       // write. THIS IS THE GUARD; everything else here is hygiene.
+      //
+      // The guarantee lives in `occurrences` returning an empty list and the
+      // loop below iterating zero times, NOT in the early continue: mutation
+      // testing showed deleting that line changes no behaviour and no test,
+      // because an empty list pushes nothing either way. It is kept for
+      // readability. What DOES break three tests is making `occurrences`
+      // answer with a position it did not find, which is the real failure this
+      // exists to stop.
       const at = occurrences(text, edit.before);
       if (at.length === 0) continue;
       if (at.length > MAX_OCCURRENCES_PER_SUGGESTION) continue;

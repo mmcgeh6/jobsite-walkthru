@@ -2,6 +2,7 @@ import type {
   Finding,
   FindingStatus,
   FindingUpdateInput,
+  ProofreadEdit,
   Report,
   ReportUpdateInput,
 } from "@workspace/api-client-react";
@@ -328,6 +329,98 @@ export function newFindingSaveState(
       photo: draft.photo ?? undefined,
     },
   };
+}
+
+/**
+ * Text the proofread check can look at. A subset of the draft: `status` is a
+ * dropdown and `photo` is a file, so neither is text to correct.
+ */
+export function proofreadableText(draft: NewFindingDraft): {
+  title?: string;
+  location?: string;
+  description?: string;
+  trade?: string;
+} {
+  // The UNTRIMMED values, and that is load bearing rather than lazy.
+  // newFindingSaveState trims, and it is the trimmed value that saves, so
+  // sending the trimmed text is the obvious wrong choice: every offset the
+  // server computes would then be measured from a string the client no longer
+  // holds, a single leading newline would shift all of them, and applyEdits
+  // would silently drop the lot at its re-verify. Trimming happens after the
+  // edits are applied, never before the check.
+  const fields = {
+    title: draft.title,
+    location: draft.location,
+    description: draft.description,
+    trade: draft.trade,
+  };
+  return Object.fromEntries(
+    Object.entries(fields).filter(([, value]) => value !== ""),
+  );
+}
+
+export interface ApplyEditsResult {
+  draft: NewFindingDraft;
+  /**
+   * Edits the PM accepted that could NOT be applied, because the text they
+   * point at is no longer there.
+   *
+   * Returned rather than swallowed. On a card whose whole premise is the PM
+   * confirming every change, quietly not making a confirmed change is worse
+   * than the typo it was fixing, so the caller has to be able to say so.
+   */
+  dropped: ProofreadEdit[];
+}
+
+/**
+ * Apply the edits a PM accepted, and report any that no longer fit.
+ *
+ * Two properties matter and both are easy to get wrong:
+ *
+ * **Grouped by field.** "Apply from the highest offset down" is only correct
+ * WITHIN one string. A single descending sort across edits belonging to four
+ * different fields interleaves them, and the splices land at positions computed
+ * against a different string.
+ *
+ * **Re-verified at the point of splicing.** The offsets were computed by the
+ * server against a snapshot of what the PM had typed. They may have kept
+ * typing. Descending order means everything before the current offset is still
+ * untouched, so comparing the span in place is a real check rather than a
+ * formality.
+ */
+export function applyEdits(
+  draft: NewFindingDraft,
+  edits: readonly ProofreadEdit[],
+): ApplyEditsResult {
+  const next: NewFindingDraft = { ...draft };
+  const dropped: ProofreadEdit[] = [];
+
+  const fields = ["title", "location", "description", "trade"] as const;
+  for (const field of fields) {
+    const forField = edits
+      .filter((e) => e.field === field)
+      .slice()
+      .sort((a, b) => b.offset - a.offset);
+    if (forField.length === 0) continue;
+
+    let text = next[field];
+    for (const edit of forField) {
+      if (
+        text.slice(edit.offset, edit.offset + edit.before.length) !==
+        edit.before
+      ) {
+        dropped.push(edit);
+        continue;
+      }
+      text =
+        text.slice(0, edit.offset) +
+        edit.after +
+        text.slice(edit.offset + edit.before.length);
+    }
+    next[field] = text;
+  }
+
+  return { draft: next, dropped };
 }
 
 export function findingDraftFrom(finding: Finding): FindingDraft {

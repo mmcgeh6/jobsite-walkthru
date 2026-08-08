@@ -50,7 +50,9 @@ vi.mock("@workspace/db", () => {
       // rather than a crash that could be mistaken for something else.
       update: () => {
         writeCalls.push("update");
-        return { set: () => ({ where: () => ({ returning: async () => [] }) }) };
+        return {
+          set: () => ({ where: () => ({ returning: async () => [] }) }),
+        };
       },
       insert: () => {
         writeCalls.push("insert");
@@ -183,7 +185,9 @@ describe("POST /reports/:reportId/proofread", () => {
 
   it("does not leak the upstream failure to the caller", async () => {
     proofread.proofreadText.mockRejectedValue(
-      new Error("api key sk-live-xyz rejected by generativelanguage.googleapis"),
+      new Error(
+        "api key sk-live-xyz rejected by generativelanguage.googleapis",
+      ),
     );
 
     const res = await request(app)

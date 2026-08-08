@@ -57,11 +57,29 @@ const photoFile = (
   bytes = 2048,
 ) => new File([new Uint8Array(bytes)], name, { type });
 
+// Since card 86bb0vkb3 the form makes TWO POSTs: the spelling check first, then
+// the create. `arrange` answers the check with "nothing to suggest" so every
+// test written before it existed still describes the same journey, and
+// `postCall` skips it so those assertions still read the create.
+//
+// A default of "no suggestions" rather than "unavailable" is deliberate: the
+// unavailable path renders an extra status line, so defaulting to it would put
+// text on screen in tests that are not about it.
+const noSuggestions = () => jsonResponse({ edits: [], truncated: false });
+
+const isProofread = (url: string) => url.includes("/proofread");
+
+// Both take `Response | Promise<Response>` so a never-settling stub can be
+// passed for either leg, which is how the in-flight states are reached.
 const arrange = (
-  respond: () => Response = () => jsonResponse({ ...report, revision: 8 }),
+  respond: () => Response | Promise<Response> = () =>
+    jsonResponse({ ...report, revision: 8 }),
+  proofread: () => Response | Promise<Response> = noSuggestions,
 ): FetchStub =>
   stubFetch((url, init) => {
-    if ((init?.method ?? "GET") === "POST") return respond();
+    if ((init?.method ?? "GET") === "POST") {
+      return isProofread(url) ? proofread() : respond();
+    }
     return jsonResponse(report);
   });
 
@@ -81,8 +99,12 @@ const fillRequired = async (user: ReturnType<typeof userEvent.setup>) => {
   );
 };
 
+/** The CREATE, never the spelling check that now precedes it. */
 const postCall = (fetchStub: FetchStub) =>
-  fetchStub.calls.find((c) => c.method === "POST");
+  fetchStub.calls.find((c) => c.method === "POST" && !isProofread(c.url));
+
+const proofreadCall = (fetchStub: FetchStub) =>
+  fetchStub.calls.find((c) => c.method === "POST" && isProofread(c.url));
 
 describe("AddFindingSection", () => {
   it("starts collapsed, so it does not push the findings off a phone screen", () => {
@@ -400,11 +422,13 @@ describe("AddFindingSection", () => {
   it("disables the controls while the add is in flight and says so", async () => {
     // Never settles, so the pending state is one the component actually reaches
     // rather than a prop set by a mock.
-    stubFetch((_url, init) =>
-      (init?.method ?? "GET") === "POST"
-        ? pendingForever()
-        : jsonResponse(report),
-    );
+    // The spelling check answers, the CREATE is what never settles. Without
+    // routing them apart this hangs on "Checking…" and never reaches the state
+    // the test is about.
+    stubFetch((url, init) => {
+      if ((init?.method ?? "GET") !== "POST") return jsonResponse(report);
+      return isProofread(url) ? noSuggestions() : pendingForever();
+    });
     const user = await openForm();
     await fillRequired(user);
 
@@ -563,5 +587,268 @@ describe("AddFindingSection, a photo the browser cannot decode", () => {
     expect(postCall(fetchStub)!.form?.photo).toMatchObject({
       filename: "IMG_4471.HEIC",
     });
+  });
+});
+
+// The spelling check on a hand-written finding. Card 86bb0vkb3, scope decided
+// by the client as NEW text only with the PM confirming every change.
+//
+// The assertions here read the body of the CREATE, not just that a POST
+// happened, for the same reason the photo tests do. "A suggestion was accepted"
+// and "the accepted suggestion reached the server" are different claims, and
+// only the second one is the feature.
+
+const suggestion = (over: Partial<Record<string, unknown>> = {}) => ({
+  field: "title",
+  before: "prose",
+  after: "propose",
+  offset: 0,
+  context_before: "",
+  context_after: " new handrail",
+  reason: "spelling",
+  ...over,
+});
+
+const withSuggestions = (...edits: unknown[]) =>
+  arrange(
+    () => jsonResponse({ ...report, revision: 8 }),
+    () => jsonResponse({ edits, truncated: false }),
+  );
+
+const fillTitle = async (
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+) => {
+  await user.clear(screen.getByLabelText(/^title$/i));
+  await user.type(screen.getByLabelText(/^title$/i), title);
+  await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+  await user.type(screen.getByLabelText(/deficiency/i), "No handrail.");
+};
+
+describe("AddFindingSection, spelling check", () => {
+  it("saves in one tap when there is nothing to suggest", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    // The common case must not cost a second tap. The check happened AND the
+    // create happened, from one press.
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(proofreadCall(fetchStub)).toBeDefined();
+    expect(
+      screen.queryByText(/suggested corrections/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("sends the text the PM typed, and only the fields they filled in", async () => {
+    const fetchStub = arrange();
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(proofreadCall(fetchStub)).toBeDefined());
+    const body = JSON.parse(String(proofreadCall(fetchStub)!.body));
+    expect(body).toEqual({
+      title: "Missing handrail",
+      location: "Mezzanine stair",
+      description: "No handrail on the east stair.",
+    });
+    // `trade` was left blank, so it is absent rather than an empty string the
+    // server would have to special-case.
+    expect(body).not.toHaveProperty("trade");
+  });
+
+  it("does not save on the tap that produces suggestions", async () => {
+    const fetchStub = withSuggestions(suggestion());
+    const user = await openForm();
+    await fillTitle(user, "prose new handrail");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    expect(
+      await screen.findByText(/suggested corrections/i),
+    ).toBeInTheDocument();
+    // Nothing is written until the PM has decided. This is the whole of Option 1.
+    expect(postCall(fetchStub)).toBeUndefined();
+  });
+
+  it("saves the ORIGINAL text when the PM does not accept the suggestion", async () => {
+    const fetchStub = withSuggestions(suggestion());
+    const user = await openForm();
+    await fillTitle(user, "prose new handrail");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    // Byte for byte as typed. A default of "accept" would make this "propose".
+    expect(postCall(fetchStub)!.form?.title).toBe("prose new handrail");
+  });
+
+  it("saves the CORRECTED text when the PM accepts it", async () => {
+    const fetchStub = withSuggestions(suggestion());
+    const user = await openForm();
+    await fillTitle(user, "prose new handrail");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+    await user.click(screen.getByRole("button", { name: /use this change/i }));
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    // THE ordering test. setDraft is asynchronous, so a handler that called
+    // setDraft(applied) and then mutate(save.patch) would post "prose new
+    // handrail" here and every other assertion in this file would still pass.
+    expect(postCall(fetchStub)!.form?.title).toBe("propose new handrail");
+  });
+
+  it("applies only the suggestions that were accepted", async () => {
+    const fetchStub = withSuggestions(
+      suggestion(),
+      suggestion({
+        field: "location",
+        before: "Mezanine",
+        after: "Mezzanine",
+        context_before: "",
+        context_after: " stair",
+      }),
+    );
+    const user = await openForm();
+    await user.type(screen.getByLabelText(/^title$/i), "prose new handrail");
+    await user.type(screen.getByLabelText(/^location$/i), "Mezanine stair");
+    await user.type(screen.getByLabelText(/deficiency/i), "No handrail.");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+    // Accept the second only.
+    await user.click(
+      screen.getAllByRole("button", { name: /use this change/i })[1],
+    );
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.form?.title).toBe("prose new handrail");
+    expect(postCall(fetchStub)!.form?.location).toBe("Mezzanine stair");
+  });
+
+  it("saves as typed and says so when the check is unavailable", async () => {
+    const fetchStub = arrange(
+      () => jsonResponse({ ...report, revision: 8 }),
+      () => errorResponse(503, "Could not check the text"),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    // Fail open: the finding is recorded. A spellchecker never stops a PM
+    // writing down what they saw on a site.
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.form?.title).toBe("Missing handrail");
+    // And the PM is TOLD, because "checked, nothing wrong" and "not checked"
+    // must not look identical.
+    expect(
+      await screen.findByText(/spelling check did not run/i),
+    ).toBeInTheDocument();
+  });
+
+  it("throws the suggestions away when the PM edits the text", async () => {
+    withSuggestions(suggestion());
+    const user = await openForm();
+    await fillTitle(user, "prose new handrail");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+
+    await user.type(screen.getByLabelText(/^location$/i), " east");
+
+    // Asserted on the PANEL BEING GONE, not on a later request body. The
+    // apply-time re-verify would also drop these edits, so an assertion on the
+    // request passes even when this discard is broken, and the PM would be
+    // looking at changes to text they had already rewritten.
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/suggested corrections/i),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the fields editable and Cancel live while the check runs", async () => {
+    arrange(
+      () => jsonResponse({ ...report, revision: 8 }),
+      () => pendingForever(),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    expect(await screen.findByText(/checking…/i)).toBeInTheDocument();
+    // A PM standing in a warehouse who spots a wrong location must be able to
+    // fix it, and to back out. Freezing the form for up to eight seconds to
+    // protect an offset is the wrong trade; discard-on-change covers it.
+    expect(screen.getByLabelText(/^location$/i)).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /cancel/i })).not.toBeDisabled();
+  });
+
+  it("refuses a suggestion that would push the field over its limit", async () => {
+    const long = "x".repeat(195);
+    const fetchStub = arrange(
+      () => jsonResponse({ ...report, revision: 8 }),
+      () =>
+        jsonResponse({
+          edits: [
+            {
+              field: "title",
+              before: "xxxxx",
+              after: "y".repeat(20),
+              offset: 0,
+              context_before: "",
+              context_after: "",
+            },
+          ],
+          truncated: false,
+        }),
+    );
+    const user = await openForm();
+    await fillTitle(user, long);
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+
+    const use = screen.getByRole("button", { name: /use this change/i });
+    expect(use).toBeDisabled();
+    // Disabled is not enough on its own. Every disabled control in this file
+    // states why, because otherwise a PM taps it twice and retypes the field.
+    expect(screen.getByText(/the limit is 200/i)).toBeInTheDocument();
+    expect(postCall(fetchStub)).toBeUndefined();
   });
 });
