@@ -123,27 +123,43 @@ export function calendarDayAt(
  * quietly.
  */
 export function formatCalendarDay(day: string): string {
+  if (!isRealCalendarDay(day)) {
+    throw new Error(`Not a real calendar day: ${day}`);
+  }
+  const match = CALENDAR_DAY.exec(day)!;
+  const month = Number(match[2]);
+  return `${MONTH_NAMES[month - 1]} ${Number(match[3])}, ${Number(match[1])}`;
+}
+
+/**
+ * Is this a day that exists, rather than a string shaped like one?
+ *
+ * `CALENDAR_DAY` is a shape test and happily accepts `2026-13-01` and
+ * `2026-02-30`. That gap was not academic: the plausibility guard used the
+ * shape test alone, so a video tag reading February 30th passed it, reached
+ * `formatCalendarDay`, and threw INSIDE the generation pipeline. One malformed
+ * metadata tag would have failed the whole report rather than falling back to
+ * an empty on-site date, turning an optional feature into an outage. Found by
+ * cross-model review.
+ *
+ * Round-tripping through Date is what catches February 30 without a table of
+ * month lengths: Date normalises it to March 2, so the day it reads back
+ * differs from the one asked for.
+ */
+export function isRealCalendarDay(day: string): boolean {
   const match = CALENDAR_DAY.exec(day);
-  if (!match) throw new Error(`Not a YYYY-MM-DD calendar day: ${day}`);
+  if (!match) return false;
 
   const year = Number(match[1]);
   const month = Number(match[2]);
   const dayOfMonth = Number(match[3]);
 
-  // The shape test above accepts 2026-13-01 and 2026-02-30, so the values have
-  // to be checked too. Round-tripping through Date is what catches February 30
-  // without a table of month lengths: Date normalises it to March 2, so the day
-  // it reads back differs from the one asked for.
   const probe = new Date(Date.UTC(year, month - 1, dayOfMonth));
-  if (
-    probe.getUTCFullYear() !== year ||
-    probe.getUTCMonth() !== month - 1 ||
-    probe.getUTCDate() !== dayOfMonth
-  ) {
-    throw new Error(`Not a real calendar day: ${day}`);
-  }
-
-  return `${MONTH_NAMES[month - 1]} ${dayOfMonth}, ${year}`;
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === dayOfMonth
+  );
 }
 
 /**
@@ -188,7 +204,11 @@ export function resolveWalkthroughDate(
  * can separate them. It is a known limit, recorded rather than papered over.
  */
 export function isPlausibleCaptureDay(day: string, now: Date): boolean {
-  if (!CALENDAR_DAY.test(day)) return false;
+  // isRealCalendarDay, NOT the shape test. This guard is the last thing between
+  // a video's metadata and `formatCalendarDay`, which throws, and that throw
+  // happens inside report generation. A shape-only check let February 30th
+  // through and turned a bad tag into a failed report.
+  if (!isRealCalendarDay(day)) return false;
   // Measured at the jobsite, not in UTC: at 01:30Z the Houston day is still
   // yesterday, and a tolerance computed in UTC would be a day too generous.
   const latest = calendarDayAt(new Date(now.getTime() + FUTURE_TOLERANCE_MS));

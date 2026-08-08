@@ -27,8 +27,21 @@ const APPLE_TAG = "com.apple.quicktime.creationdate";
 /** The container-level tag every muxer writes, always normalised to UTC. */
 const UTC_TAG = "creation_time";
 
-/** The leading `YYYY-MM-DD` of an ISO 8601 timestamp. */
-const ISO_DAY_PREFIX = /^(\d{4}-\d{2}-\d{2})T/;
+/**
+ * A WHOLE ISO 8601 timestamp, captured down to its date part.
+ *
+ * Anchored at both ends on purpose. This used to be `/^(\d{4}-\d{2}-\d{2})T/`,
+ * matching only the prefix, which accepted `2026-07-30Tgarbage` as a date and
+ * returned it in preference to a perfectly good `creation_time` sitting in the
+ * same output. Half a timestamp is not evidence that the other half is a date.
+ * Found by cross-model review.
+ *
+ * The offset is optional because ffprobe's rendering of it varies (`-0500`,
+ * `-05:00`, `Z`), and Apple's tag is useful either way: its date part is the
+ * local calendar day at the camera whether or not the offset survived.
+ */
+const ISO_STAMP =
+  /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/;
 
 /**
  * Parse `ffprobe -show_entries format_tags=... -of default=noprint_wrappers=1`
@@ -94,7 +107,7 @@ function parseTags(stdout: string): Map<string, string> {
 /** The literal local day out of a stamp that carries its own offset. */
 function dayFromOffsetStamp(value: string | undefined): string | null {
   if (!value) return null;
-  return ISO_DAY_PREFIX.exec(value)?.[1] ?? null;
+  return ISO_STAMP.exec(value.trim())?.[1] ?? null;
 }
 
 /** The jobsite day of a UTC stamp. */

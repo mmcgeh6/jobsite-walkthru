@@ -154,6 +154,48 @@ describe("isPlausibleCaptureDay", () => {
     expect(isPlausibleCaptureDay("not-a-day", now)).toBe(false);
     expect(isPlausibleCaptureDay("", now)).toBe(false);
   });
+
+  it("rejects a day that is shaped right but does not exist", () => {
+    // The guard used a SHAPE test, so February 30th passed it, reached
+    // formatCalendarDay, and threw inside report generation. One malformed
+    // video tag would have failed the whole report instead of falling back to
+    // an empty on-site date: an optional feature taking down the core product.
+    // Found by cross-model review, not by any test here.
+    expect(isPlausibleCaptureDay("2026-02-30", now)).toBe(false);
+    expect(isPlausibleCaptureDay("2026-13-01", now)).toBe(false);
+    expect(isPlausibleCaptureDay("2026-04-31", now)).toBe(false);
+    expect(isPlausibleCaptureDay("2026-00-10", now)).toBe(false);
+  });
+
+  it("still accepts a real leap day", () => {
+    // The obvious over-correction is a rule that also rejects Feb 29. 2028 is
+    // a leap year; 2026 is not.
+    expect(
+      isPlausibleCaptureDay("2028-02-29", new Date("2028-06-01T12:00:00Z")),
+    ).toBe(true);
+    expect(isPlausibleCaptureDay("2026-02-29", now)).toBe(false);
+  });
+
+  it("never hands formatCalendarDay something it will throw on", () => {
+    // The invariant the two functions have to keep together, asserted directly
+    // rather than inferred: anything the guard accepts must format.
+    const candidates = [
+      "2026-02-30",
+      "2026-13-01",
+      "2026-04-31",
+      "2026-00-10",
+      "2026-02-28",
+      "2028-02-29",
+      "2026-12-31",
+      "2026-01-01",
+      "1999-12-31",
+    ];
+    for (const day of candidates) {
+      if (isPlausibleCaptureDay(day, now)) {
+        expect(() => formatCalendarDay(day)).not.toThrow();
+      }
+    }
+  });
 });
 
 describe("resolveWalkthroughDate", () => {

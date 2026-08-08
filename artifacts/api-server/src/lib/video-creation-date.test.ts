@@ -151,3 +151,59 @@ describe("resolveCreationDay", () => {
     ).toBe("2026-07-30");
   });
 });
+
+describe("resolveCreationDay, malformed Apple tags", () => {
+  const NOW2 = new Date("2026-08-08T14:00:00Z");
+
+  it("does not accept half a timestamp as a date", () => {
+    // The Apple branch matched only the `YYYY-MM-DDT` prefix, so this was
+    // treated as a date AND preferred over the perfectly good creation_time
+    // beside it. Half a timestamp is not evidence the rest is a date.
+    expect(
+      resolveCreationDay(
+        "TAG:com.apple.quicktime.creationdate=2026-07-30Tgarbage\n" +
+          "TAG:creation_time=2026-07-25T15:12:33Z\n",
+        NOW2,
+      ),
+    ).toBe("2026-07-25");
+  });
+
+  it("rejects a date that does not exist rather than failing generation", () => {
+    // February 30th passed the shape-only plausibility guard and then threw in
+    // formatCalendarDay, inside the report pipeline. A bad tag must cost the
+    // on-site date, never the report.
+    expect(
+      resolveCreationDay(
+        "TAG:com.apple.quicktime.creationdate=2026-02-30T20:12:33-0500\n",
+        NOW2,
+      ),
+    ).toBeNull();
+  });
+
+  it("falls back to creation_time when the Apple day does not exist", () => {
+    expect(
+      resolveCreationDay(
+        "TAG:com.apple.quicktime.creationdate=2026-02-30T20:12:33-0500\n" +
+          "TAG:creation_time=2026-07-25T15:12:33Z\n",
+        NOW2,
+      ),
+    ).toBe("2026-07-25");
+  });
+
+  it("accepts the offset spellings ffprobe actually emits", () => {
+    for (const stamp of [
+      "2026-07-30T20:12:33-0500",
+      "2026-07-30T20:12:33-05:00",
+      "2026-07-30T20:12:33Z",
+      "2026-07-30T20:12:33.500000-0500",
+      "2026-07-30T20:12:33",
+    ]) {
+      expect(
+        resolveCreationDay(
+          `TAG:com.apple.quicktime.creationdate=${stamp}\n`,
+          NOW2,
+        ),
+      ).toBe("2026-07-30");
+    }
+  });
+});
