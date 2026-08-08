@@ -26,6 +26,7 @@ import {
   ListReportsQueryParams,
   PatchReportBody,
   PatchFindingBody,
+  DeleteFindingBody,
   ProofreadTextBody,
   ProofreadTextResponse,
 } from "@workspace/api-zod";
@@ -1169,6 +1170,199 @@ router.patch(
     } catch (err) {
       req.log.error({ err }, "Failed to update finding");
       res.status(500).json({ error: "Failed to update finding" });
+    }
+  },
+);
+
+/**
+ * Remove one finding from a report. Card 86bb8wx7f.
+ *
+ * Deliberately a near copy of the PATCH above rather than a shared abstraction.
+ * The guarded bump now appears four times in this file and the four carry
+ * slightly different semantics; extracting a helper means picking a seam while
+ * the shape is still moving. Read the PATCH's comments for why each step is
+ * where it is, since they apply here unchanged.
+ *
+ * NO controlKeys, unlike both PATCH routes, and that is the one real difference
+ * in the contract. A patch body carrying only expected_revision asks for no
+ * change and has to be a 400. Here it is the entire request: the path names what
+ * is being removed and the body only says which revision the caller was looking
+ * at. DeleteFindingBody's minProperties is 1 for the same reason.
+ *
+ * The finding's extracted frame is left on disk on purpose. It is the only
+ * artifact proving what the PM saw, there is no undo, and nothing else in this
+ * API deletes stored media. Orphaned bytes on the 10GB volume are the cheaper
+ * wrong answer than destroying evidence on a mistaken tap.
+ */
+router.delete(
+  "/:reportId/findings/:findingId",
+  validateBody(DeleteFindingBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, DeleteFindingBody);
+
+      // The same argument parsePathId makes for the ids in the URL, applied to
+      // the one guard this destructive route has. orval drops `type: integer`
+      // when it generates the body schema, so DeleteFindingBody is
+      // `zod.number().min(1)` with no `.int()`: 3.5, 1e30 and 2147483648 all
+      // validate. Each of them then reaches `eq(reports.revision, value)`
+      // against an int4 column, Postgres raises rather than returning no rows,
+      // and because that is not a RollbackWith it escapes to the outer catch
+      // and is answered as a 500 with an error-level log. A malformed request
+      // would be recorded as a server fault, on the one route in this product
+      // that cannot be undone.
+      //
+      // Guarded here rather than in the spec because orval will keep dropping
+      // the constraint on every regeneration. The two PATCH bodies carry the
+      // same defect and are NOT fixed here; that is a follow-up card rather
+      // than scope creep into two more routes.
+      if (
+        !Number.isInteger(body.expected_revision) ||
+        body.expected_revision > 2147483647
+      ) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
+      const outcome = await db
+        .transaction(async (tx) => {
+          const [bumped] = await tx
+            .update(reportsTable)
+            .set({
+              revision: sql`${reportsTable.revision} + 1`,
+              updatedAt: sql`now()`,
+              updatedBy: req.user?.id ?? null,
+            })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, body.expected_revision),
+              ),
+            )
+            .returning({ id: reportsTable.id });
+
+          if (!bumped) throw new RollbackWith("conflict");
+
+          const [deletedFinding] = await tx
+            .delete(findingsTable)
+            // Both ids, matched together, for the reason the PATCH gives: without
+            // the report_id term any report's URL could delete any finding, and
+            // a delete landing on a document nobody meant to touch cannot be
+            // undone the way a wrong edit can.
+            .where(
+              and(
+                eq(findingsTable.id, findingId),
+                eq(findingsTable.reportId, reportId),
+              ),
+            )
+            // More than the id, and the extra columns are the whole point: this
+            // is the only irreversible write in the product and nothing else
+            // records what was destroyed. `reports.updated_by` is overwritten by
+            // the very next edit, and pino-http's serializer logs no user, so
+            // without this "who removed finding 91, and what did it say" stops
+            // being answerable one edit later. Returned from the DELETE rather
+            // than read back separately, because after the statement runs there
+            // is nothing left to read.
+            .returning({
+              id: findingsTable.id,
+              title: findingsTable.title,
+              status: findingsTable.status,
+              screenshotPath: findingsTable.screenshotPath,
+            });
+
+          // Rolls the parent bump back with it, exactly as the PATCH does. It
+          // matters more here: a PM who taps Delete twice out of doubt would
+          // otherwise bump the revision on the second tap, invalidating the
+          // stored PDF of a report that did not change and handing the general
+          // contractor a document whose revision moved for nothing.
+          if (!deletedFinding) throw new RollbackWith("not-found");
+
+          return deletedFinding;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      if (outcome === "conflict") {
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
+        return;
+      }
+
+      if (outcome === "not-found") {
+        // Also the answer for a finding that was already deleted, which is the
+        // common case rather than an edge one: two taps on a slow connection.
+        // Telling that apart from "no such report" would confirm the existence
+        // of a finding under a report id the caller guessed at.
+        res.status(404).json({ error: "Finding not found" });
+        return;
+      }
+
+      // The audit line, written the moment the transaction commits and BEFORE
+      // anything that can still fail. It is the only record of what was
+      // destroyed.
+      req.log.info(
+        {
+          reportId,
+          findingId,
+          deletedBy: req.user?.id ?? null,
+          deletedTitle: outcome.title,
+          deletedStatus: outcome.status,
+          orphanedScreenshot: outcome.screenshotPath,
+        },
+        "deleted a finding",
+      );
+
+      // The whole report, not a 204. The revision moved and every position after
+      // the deleted finding shifted up by one, so a 204 would leave the client
+      // guessing at both. display_order is computed on read, so the renumbering
+      // costs nothing here.
+      //
+      // Its own try, and this is the part that is easy to get wrong. The
+      // transaction has ALREADY COMMITTED by the time this runs, so a failure
+      // here is a failure to describe a delete that happened, not a failed
+      // delete. Letting it fall into the outer catch answers 500, the client
+      // renders "Nothing was deleted", and the PM is told the opposite of the
+      // truth on the one action with no undo. Worse, the finding stays on
+      // screen, so the retry sends a now-stale revision and earns a 409 that
+      // says it again in different words. Raised by review.
+      let report;
+      try {
+        report = await buildReportResponse(reportId);
+      } catch (err) {
+        req.log.error(
+          { err, reportId, findingId },
+          "deleted a finding but could not read the report back",
+        );
+        // 204, not a 200 with an empty body and not a 500. The delete
+        // succeeded, which is what the status has to say, and 204 says
+        // "succeeded, nothing to send" in the language of the protocol rather
+        // than leaving a client to discover an absent body. Answering 500 here
+        // would be a lie about a destructive write. Raised by the CodeRabbit
+        // CLI against the first version, which used a bodyless 200.
+        res.status(204).end();
+        return;
+      }
+      if (!report) {
+        // The report vanished between the commit and this read. Nothing sane
+        // produces that today, and it still must not read as "the delete
+        // failed".
+        res.status(204).end();
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to delete finding");
+      res.status(500).json({ error: "Failed to delete finding" });
     }
   },
 );

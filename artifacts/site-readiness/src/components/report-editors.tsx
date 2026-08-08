@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   usePatchReport,
   usePatchFinding,
+  useDeleteFinding,
   useCreateFinding,
   proofreadText,
   getGetReportQueryKey,
@@ -202,6 +203,22 @@ function isConflict(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     (error as { status?: unknown }).status === 409
+  );
+}
+
+/**
+ * Did this fail because the thing is not there?
+ *
+ * Read structurally for the same reason isConflict is. A 404 on a delete is not
+ * a fault the PM caused and not a connection problem: either the finding is
+ * already gone, or this bundle is newer than the API it reached. Both need
+ * "reload", not "check your connection".
+ */
+function isNotFound(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { status?: unknown }).status === 404
   );
 }
 
@@ -978,15 +995,323 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   );
 }
 
+/**
+ * Remove one finding, in two taps. Card 86bb8wx7f.
+ *
+ * A two-step button rather than a modal, following the precedent `cancel()` set
+ * further up this file for discarding a dirty draft: a dialog on a phone is
+ * heavier, easier to dismiss by reflex, and untestable in jsdom. `alert-dialog`
+ * is vendored in this repo and has no call sites, and introducing one here
+ * would leave two confirmation patterns for a PM to learn.
+ *
+ * The primed state clears BEFORE the mutation, never in onSuccess. That
+ * ordering is the whole point: a delete that fails must fall back to needing
+ * two taps again, because a primed button surviving a failure turns the retry
+ * tap into a delete the PM never confirmed. Measured on card 86bb0vkb3, where
+ * confirmation state left standing through a failed write compounded on retry.
+ *
+ * It also clears whenever the finding object is replaced, which is every
+ * successful save of any other section on the page. A confirmation reading
+ * "Delete FOOTING REBAR?" about a title somebody has since corrected is asking
+ * the PM to confirm something that is no longer on screen.
+ */
+function DeleteFindingButton({
+  report,
+  finding,
+  onDeleted,
+}: {
+  report: Report;
+  finding: Finding;
+  onDeleted?: (finding: Finding) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
+  const queryClient = useQueryClient();
+  const messageId = useId();
+
+  const { mutate, isPending, isError, error, reset } = useDeleteFinding({
+    mutation: {
+      // `Report | void`, not `Report`, and the type comes straight from the
+      // contract: deleteFinding declares a 204 for the case where the delete
+      // committed but the report could not be read back, so orval widens the
+      // success type. The compiler now forces the branch below to exist.
+      onSuccess: (updated: Report | void) => {
+        // Announce through the parent, not from here: this component is about
+        // to unmount with the card it lives in, so anything it rendered as
+        // feedback would disappear in the same commit. A sighted PM sees the
+        // card go; without this a screen reader user gets nothing at all.
+        onDeleted?.(finding);
+        // A 200 can arrive with no body. The server commits the delete before
+        // it reads the report back, so a read that fails afterwards still
+        // answers 200 rather than lying about a destructive write, and there is
+        // nothing to put in the cache. Refetch instead of writing null, which
+        // would blank the page. Documented on the 200 of deleteFinding.
+        if (updated) {
+          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+        } else {
+          queryClient.invalidateQueries({
+            queryKey: getGetReportQueryKey(report.id),
+          });
+        }
+        // The report now has one finding fewer, so the counts on the list and
+        // the dashboard are stale. Neither is on screen, which is exactly why
+        // this is easy to forget.
+        queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        queryClient.invalidateQueries({
+          queryKey: getGetReportStatsQueryKey(),
+        });
+      },
+    },
+  });
+
+  // Drop a primed confirmation when THIS finding changes underneath it.
+  //
+  // The dependency is the finding OBJECT, and React Query's structural sharing
+  // is what makes that the right signal rather than a blunt one. Every save on
+  // this page replaces the whole report in the cache, but structural sharing
+  // deep-compares the new data and reuses the old object for any row that did
+  // not change. So editing a different finding's description leaves this one
+  // identical and this effect correctly does nothing, while a save that moves
+  // this finding to another readiness group, or renumbers it, produces a new
+  // object and clears the confirmation.
+  //
+  // That distinction is the whole point. The confirmation names the finding by
+  // position and title ("Delete finding #2, Trim part-fitted?"), and since card
+  // 86bb8wwwz the most ordinary edit there is, marking something Complete,
+  // reorders the report and renumbers most of it. A confirmation left standing
+  // through that would name a number now pointing at a different finding.
+  //
+  // Verified by instrumenting the effect rather than by reading the docs: a
+  // title edit on a neighbour fired it for that neighbour alone.
+  useEffect(() => {
+    setConfirming(false);
+    reset();
+  }, [finding, reset]);
+
+  // Catch focus on the confirm button. Priming replaces the button that was
+  // tapped, and without this focus falls back to <body> and strands a keyboard
+  // or screen reader user at the top of the document. Same failure
+  // useSectionFocus exists to prevent when an editor opens.
+  useEffect(() => {
+    if (confirming) confirmRef.current?.focus();
+  }, [confirming]);
+
+  // Catch focus AGAIN when the request starts, and this one is easy to miss.
+  //
+  // Confirming is cleared before the write, so the confirm button that the tap
+  // landed on unmounts in the same commit that starts the request. Focus would
+  // otherwise fall to <body> exactly as it would on priming, and the fix has to
+  // be here rather than in the effect above because `confirming` is already
+  // false by then. Raised by cross-model review, which also pointed out the
+  // consequence that made it visible: an earlier version rendered its pending
+  // state inside the confirming branch, where it could never be reached.
+  useEffect(() => {
+    if (isPending) deleteRef.current?.focus();
+  }, [isPending]);
+
+  // And a THIRD catch, for the way back. Cancel, and the effect above that
+  // clears a primed confirmation when the finding is renumbered, both take
+  // `confirming` from true to false without a request starting. React swaps the
+  // confirming branch for the unprimed one, the focused Cancel button is
+  // destroyed, and neither of the two effects above fires: one is gated on
+  // `confirming` being true, the other on `isPending`. Focus lands on <body>.
+  //
+  // Tracked through a ref rather than by watching `confirming` alone, because
+  // the effect has to tell "went from primed back to unprimed" apart from the
+  // first render, where confirming is also false and focus belongs wherever the
+  // PM left it. Found by the design specialist; the same pattern already exists
+  // in this file for showTheirs.
+  const wasConfirming = useRef(false);
+  useEffect(() => {
+    if (wasConfirming.current && !confirming && !isPending) {
+      deleteRef.current?.focus();
+    }
+    wasConfirming.current = confirming;
+  }, [confirming, isPending]);
+
+  // The failure notice belongs to the ACTION, not to the confirmation step, so
+  // it is rendered outside the branch below. Putting it inside the confirming
+  // branch is the obvious shape and it is wrong: `confirming` is cleared before
+  // the request goes out, so by the time a failure arrives that branch is gone
+  // and the PM is told nothing at all. Caught by the test that asserts a failed
+  // delete costs two taps again, which is the same test that proves the
+  // clear-before-write ordering.
+  const failure = isError ? (
+    <p
+      role="alert"
+      className="text-sm font-medium text-red-700 dark:text-red-400"
+    >
+      {isConflict(error)
+        ? "Somebody else edited this report while you had it open, so nothing was deleted. Reload the report and try again."
+        : isNotFound(error)
+          ? // 404 has two real causes and one sentence covers both honestly:
+            // the finding is already gone (a second tap, or somebody else
+            // removed it), or this bundle is newer than the API it is talking
+            // to and the route does not exist there yet. In both cases the
+            // report on screen is not what the server has. Without this branch
+            // a 404 fell through to "check your connection", which tells a PM
+            // on a perfectly good connection to go and fix their signal.
+            "That finding is already gone. Reload the report to see the current version."
+          : "That did not save. Nothing was deleted. Check your connection and try again."}
+    </p>
+  ) : null;
+
+  if (!confirming) {
+    // This branch renders during the request too, not only before it, because
+    // the primed state is cleared before the write. So the in-flight state
+    // lives HERE. It has to say what it is doing: the repo rule is that a
+    // disabled control always states why it is disabled, and a Delete that
+    // greys out with no explanation reads as broken on a jobsite connection.
+    return (
+      <div className="space-y-2">
+        {failure}
+        <Button
+          type="button"
+          ref={deleteRef}
+          variant="ghost"
+          onClick={() => {
+            // The guard, because this button is aria-disabled rather than
+            // disabled and therefore still clickable. Without it a second tap
+            // during the request would re-prime a confirmation for a finding
+            // that is already being removed.
+            if (isPending) return;
+            reset();
+            setConfirming(true);
+          }}
+          // aria-disabled, NOT disabled, and this is the load-bearing part of
+          // the fix rather than a stylistic preference. A `disabled` button
+          // cannot take focus at all, so the effect above would call focus() on
+          // it and silently do nothing, leaving focus on <body>: the exact bug
+          // the effect exists to prevent, reintroduced by the attribute meant
+          // to express "busy". aria-disabled keeps it focusable and still
+          // announces the state.
+          aria-disabled={isPending}
+          // No opacity on the busy state, deliberately. `opacity-50` on this
+          // red measured about 1.98:1 against the card, which is invisible on a
+          // sunlit jobsite phone, and it dims the one state whose entire job is
+          // to explain why the control stopped responding. The spinner and the
+          // word carry the signal instead; the background tint carries the dim.
+          //
+          // The red itself is darkened here rather than left on the shared
+          // token: `text-destructive` is 3.79:1 on the card in the light theme
+          // and this text is 12px bold, so 4.5:1 applies and the token fails.
+          // Fixing the token repo-wide would also move the existing Discard
+          // button and every other destructive surface, which is a bigger
+          // change than this card; it is written up as a follow-up instead.
+          className={`rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation text-red-700 hover:text-red-800 hover:bg-red-50 dark:text-red-400 dark:hover:text-red-300 dark:hover:bg-red-950/40 ${
+            isPending ? "bg-red-50 dark:bg-red-950/40 pointer-events-none" : ""
+          }`}
+          // The finding is named here and not only in the confirmation, because
+          // this is the label a screen reader reads when tabbing the list.
+          // "Delete" eleven times over says nothing about which one is going.
+          aria-label={
+            isPending
+              ? `Deleting finding ${finding.display_order}, ${finding.title}`
+              : `Delete finding ${finding.display_order}, ${finding.title}`
+          }
+        >
+          {isPending ? (
+            <Loader2
+              className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+          ) : (
+            <Trash2 className="w-4 h-4 mr-2" />
+          )}
+          {isPending ? "Deleting" : "Delete"}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      {/* role=alert, not a passive region. A destructive confirmation appearing
+        is the one thing on this card worth interrupting for, and the tap that
+        produced it moved focus in here. */}
+      {/* No role="alert" here, and that is a correction rather than an
+        omission. Focus is moved into the confirm button in the same commit,
+        and that button's aria-describedby already points at this paragraph, so
+        an assertive region would either speak the sentence twice or be
+        cancelled by the focus move. aria-describedby is the channel that
+        actually fires. role="alert" stays on the failure notice above, where
+        nothing takes focus. */}
+      <p
+        id={messageId}
+        className="text-sm font-medium border-2 border-red-700 bg-red-50 dark:border-red-400 dark:bg-red-950/40 p-3"
+      >
+        Delete finding #{finding.display_order}, {finding.title}? This cannot be
+        undone.
+      </p>
+      {failure}
+      {/* flex-wrap, matching the pattern EditorActions already uses further up
+        this file. At 390px the card leaves roughly 314px of content box, Edit
+        takes about 82px of it, and CANCEL plus DELETE FINDING at text-xs bold
+        uppercase measure close enough to the remainder that a clip is real
+        rather than theoretical. The Card is overflow-hidden, so a clip would
+        be silent. Measured properly by the mobile gate, not by jsdom. */}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => {
+            setConfirming(false);
+            reset();
+          }}
+          disabled={isPending}
+          className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+        >
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          ref={confirmRef}
+          variant="destructive"
+          aria-describedby={messageId}
+          onClick={() => {
+            // Cleared BEFORE the write, never in onSuccess. A failure has to
+            // cost two taps again: a primed button that survives a failure
+            // turns the retry tap into a delete nobody confirmed.
+            setConfirming(false);
+            mutate({
+              reportId: report.id,
+              findingId: finding.id,
+              data: { expected_revision: report.revision },
+            });
+          }}
+          className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+        >
+          {/* No pending state on this button, deliberately, and no `disabled`
+            either. Both would be dead code: the click clears `confirming`
+            before it calls mutate, so this whole branch unmounts in the same
+            commit the request starts in and `isPending` is never true while it
+            is on screen. The in-flight state lives in the unprimed branch
+            above, which is what is actually rendered during the write. An
+            earlier version had the spinner here and it could not be reached;
+            cross-model review found it. */}
+          Delete finding
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function FindingEditor({
   report,
   finding,
   children,
+  onDeleted,
 }: {
   report: Report;
   finding: Finding;
   /** The read-only rendering, shown whenever this finding is not being edited. */
   children: ReactNode;
+  /**
+   * Called after this finding is removed, so the page can announce it. This
+   * component unmounts with the card, so it cannot announce for itself.
+   */
+  onDeleted?: (finding: Finding) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<FindingDraft>(() =>
@@ -1056,7 +1381,12 @@ export function FindingEditor({
     return (
       <>
         {children}
-        <div className="px-5 md:px-6 pb-5">
+        {/* Delete sits at the far end of the row from Edit, not beside it. On a
+          390px screen these are the only two controls on the card and a
+          destructive one adjacent to the one a PM taps constantly is the mis-tap
+          this card's acceptance criteria rule out. justify-between puts the
+          width of the card between them. */}
+        <div className="px-5 md:px-6 pb-5 flex items-start justify-between gap-4">
           <EditButton
             buttonRef={editButtonRef}
             saved={isSuccess}
@@ -1071,6 +1401,11 @@ export function FindingEditor({
               setEditing(true);
             }}
             label={`finding ${finding.display_order}, ${finding.title}`}
+          />
+          <DeleteFindingButton
+            report={report}
+            finding={finding}
+            onDeleted={onDeleted}
           />
         </div>
       </>

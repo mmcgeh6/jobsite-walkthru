@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -5,6 +6,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
   getGetReportQueryKey,
+  type Finding,
+  type FindingStatus,
 } from "@workspace/api-client-react";
 import {
   Loader2,
@@ -69,6 +72,23 @@ function AddedOnChip({ added_on }: { added_on: string }) {
   );
 }
 
+/**
+ * The readiness filter's four choices. Card 86bb8wx19.
+ *
+ * "ALL" is a sentinel rather than a FindingStatus, which is why this is not
+ * just `FindingStatus | "ALL"` inline: the whole point of the control is that
+ * one of its options is the absence of a filter, and giving that a name keeps
+ * `statusFilter === "ALL"` readable at the two places that branch on it.
+ */
+type FindingFilter = FindingStatus | "ALL";
+
+const FILTER_OPTIONS: ReadonlyArray<{ value: FindingFilter; label: string }> = [
+  { value: "ALL", label: "All" },
+  { value: "NOT READY", label: "Not Ready" },
+  { value: "PARTIALLY READY", label: "Partially Ready" },
+  { value: "COMPLETE", label: "Complete" },
+];
+
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
   // Strict, matching parsePathId on the server. parseInt("5abc") is 5, so
@@ -88,6 +108,36 @@ export function ReportDetail() {
       queryKey: getGetReportQueryKey(reportId),
     },
   });
+
+  // View state only. It never reaches the server and never reaches the PDF,
+  // which is rendered from the rows by report-document.ts on the way out of the
+  // download route. A filtered PDF would be a filtered client deliverable.
+  const [statusFilter, setStatusFilter] = useState<FindingFilter>("ALL");
+
+  /**
+   * What was just deleted, for a screen reader.
+   *
+   * The card and its Delete button unmount together, so the component that did
+   * the work cannot announce it. A sighted PM sees the card go; without this a
+   * screen reader user gets silence and a list that is one item shorter.
+   */
+  const [deletedNote, setDeletedNote] = useState<string | null>(null);
+
+  /**
+   * Where focus goes when a finding is removed.
+   *
+   * The card that was deleted unmounts with the button that was focused inside
+   * it, so without somewhere to send focus it falls to <body> and a keyboard or
+   * screen reader user is dropped at the top of the document, on the one action
+   * in the product that cannot be undone. The findings heading is the nearest
+   * ancestor that always survives a delete.
+   *
+   * Focusing here rather than on a neighbouring finding's Delete button is
+   * deliberate: landing focus on another DESTRUCTIVE control, immediately after
+   * a destructive action, is how a second delete happens by reflex.
+   */
+  const findingsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const deletedCount = useRef(0);
 
   if (isLoading) {
     return (
@@ -124,6 +174,33 @@ export function ReportDetail() {
         </div>
       </Layout>
     );
+  }
+
+  // Derived on every render rather than held in state. A second copy of the
+  // list would go stale the moment a save replaces the report in the cache, and
+  // the symptom would be a filtered view still showing a finding at its old
+  // status. Eleven findings makes the cost of recomputing irrelevant.
+  //
+  // The ORDER is whatever the server sent, untouched. Since card 86bb8wwwz that
+  // order is grouped by readiness, computed once on the server and shared by the
+  // app and the PDF. Re-sorting here would be a second implementation of it.
+  const visibleFindings: Finding[] =
+    statusFilter === "ALL"
+      ? report.findings
+      : report.findings.filter((finding) => finding.status === statusFilter);
+  const hiddenCount = report.findings.length - visibleFindings.length;
+
+  // Reset a filter that has outlived its control.
+  //
+  // The filter row only renders while the report HAS findings, so deleting the
+  // last one takes the control off screen with statusFilter still set. The next
+  // finding the PM adds by hand then lands in a list filtered by something they
+  // can no longer see, and it simply does not appear. Rendering-phase state
+  // update rather than an effect: React re-renders immediately with the new
+  // value and nothing intermediate is painted. Raised by the CodeRabbit CLI and
+  // by the review's testing specialist independently.
+  if (report.findings.length === 0 && statusFilter !== "ALL") {
+    setStatusFilter("ALL");
   }
 
   return (
@@ -312,7 +389,14 @@ export function ReportDetail() {
         {/* Findings Log */}
         <section>
           <div className="flex items-center mb-6 border-b-2 border-primary pb-2">
-            <h2 className="text-xl font-bold tracking-tight uppercase flex items-center">
+            {/* tabIndex -1 so a delete can hand focus here. Not reachable by
+              tabbing, which is what -1 buys: it is a focus TARGET, not a stop
+              on the way through the page. */}
+            <h2
+              ref={findingsHeadingRef}
+              tabIndex={-1}
+              className="text-xl font-bold tracking-tight uppercase flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
               <Wrench className="w-5 h-5 mr-3" />
               Inspection Log & Findings
             </h2>
@@ -325,15 +409,98 @@ export function ReportDetail() {
             case where adding one by hand matters most. */}
           <AddFindingSection report={report} />
 
+          {/* Announcements for changes a screen reader would otherwise miss
+            entirely: a card disappearing, and the list shrinking under a filter.
+            polite rather than assertive, because neither interrupts anything the
+            PM is in the middle of. */}
+          <p aria-live="polite" className="sr-only">
+            {deletedNote}
+          </p>
+
+          {report.findings.length > 0 && (
+            <div className="mb-6 flex flex-col gap-2">
+              <div
+                role="group"
+                aria-label="Filter findings by readiness"
+                className="flex flex-wrap gap-2"
+              >
+                {FILTER_OPTIONS.map((option) => {
+                  const active = statusFilter === option.value;
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      variant={active ? "default" : "outline"}
+                      // aria-pressed, not aria-selected: these are toggle
+                      // buttons in a group, not tabs and not listbox options,
+                      // and a screen reader has no other way to tell which one
+                      // is on. The visual answer is a filled background, which
+                      // announces nothing.
+                      aria-pressed={active}
+                      onClick={() => setStatusFilter(option.value)}
+                      className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+                    >
+                      {option.label}
+                    </Button>
+                  );
+                })}
+              </div>
+              {/* Always mounted, with the TEXT conditional rather than the
+                element. A live region is registered when it enters the
+                accessibility tree and only announces later mutations, so a
+                region that appears already populated announces nothing on the
+                transition that matters: the first time a filter is applied.
+                Switching back to All would likewise remove the region instead
+                of saying the filter cleared. The deletedNote region above gets
+                this right and this one did not. Found by the design specialist. */}
+              <p
+                aria-live="polite"
+                className="font-mono text-xs uppercase text-muted-foreground min-h-4"
+              >
+                {hiddenCount > 0
+                  ? `Showing ${visibleFindings.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
+                  : ""}
+              </p>
+            </div>
+          )}
+
           {report.findings.length === 0 ? (
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
               <p className="font-mono uppercase text-muted-foreground">
                 No specific findings documented.
               </p>
             </div>
+          ) : visibleFindings.length === 0 ? (
+            // A different sentence from the one above, deliberately. This report
+            // HAS findings; the filter is hiding all of them. Reusing "no
+            // findings documented" here reads as data loss, and it is the state
+            // a PM lands in by deleting the last finding matching an active
+            // filter.
+            <div className="text-center p-12 border border-dashed border-border bg-secondary/10 space-y-4">
+              {/* Phrased around the filter rather than the predicate. The
+                obvious wording, "No findings are {status}", reads as "No
+                findings are not ready" for the most-used filter of the three,
+                which is a double negative a PM has to read twice. Using the
+                control's own label also keeps the server's enum casing out of
+                the copy. */}
+              <p className="font-mono uppercase text-muted-foreground">
+                No findings match the{" "}
+                {FILTER_OPTIONS.find((o) => o.value === statusFilter)?.label}{" "}
+                filter.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setStatusFilter("ALL")}
+                className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+              >
+                Show all {report.findings.length}{" "}
+                {report.findings.length === 1 ? "finding" : "findings"}
+              </Button>
+            </div>
           ) : (
             <div className="space-y-6">
-              {report.findings.map((finding) => (
+              {visibleFindings.map((finding) => (
                 // key on finding.id, which is now the database row id rather
                 // than the position. Keying on a position meant every finding
                 // below an edited one got a new key whenever the list shifted.
@@ -341,7 +508,25 @@ export function ReportDetail() {
                   key={finding.id}
                   className="rounded-none border-2 shadow-none overflow-hidden group"
                 >
-                  <FindingEditor report={report} finding={finding}>
+                  <FindingEditor
+                    report={report}
+                    finding={finding}
+                    onDeleted={(removed) => {
+                      // The counter is not decoration. display_order is
+                      // renumbered after every delete and model-written titles
+                      // repeat, so two deletions can produce the exact same
+                      // sentence. React does not touch the text node when the
+                      // string is unchanged, no mutation is observed, and the
+                      // second deletion announces nothing. The count is
+                      // sr-only-adjacent noise that nobody reads visually and
+                      // makes each announcement a real change.
+                      deletedCount.current += 1;
+                      setDeletedNote(
+                        `Deleted finding ${removed.display_order}, ${removed.title}. (${deletedCount.current})`,
+                      );
+                      findingsHeadingRef.current?.focus();
+                    }}
+                  >
                     <div className="flex flex-col md:flex-row">
                       {/* Image Area */}
                       {finding.screenshot_url ? (

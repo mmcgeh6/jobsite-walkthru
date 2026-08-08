@@ -2,6 +2,50 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.10.0 adds ONE operation, deleteFinding, and one input schema. Nothing
+  # existing changes shape, so it is additive in both directions: an old bundle
+  # never calls it, and a new bundle against an old API gets a 404 on the delete,
+  # which the UI already has to render because 404 is a documented answer of that
+  # operation. Card 86bb8wx7f.
+  #
+  # It is the first destructive operation on report CONTENT. Not the first
+  # destructive operation outright, which an earlier draft of this note claimed:
+  # dismissReportJob has always hard-deleted a report_jobs row. The difference
+  # that matters is what the row is. A dismissed job is a failed attempt nobody
+  # outside this team ever reads; a finding is a line in a document a general
+  # contractor is holding.
+  #
+  # That difference is also why the two DELETEs answer differently and the API
+  # now has two shapes. dismissReportJob answers 204 with no body and takes no
+  # guard, because there is nothing to say and nothing to race. This one answers
+  # 200 with the whole parent report, because a delete moves the revision AND
+  # renumbers every position after it, and it requires expected_revision because
+  # two PMs can hold the same report open.
+  #
+  # Three more things follow, none of them obvious from the path.
+  #
+  # The body. DELETE carries one, which is unusual, and it carries the same
+  # expected_revision every other write in this API carries. The alternative was
+  # a query parameter, and it was rejected on the failure mode rather than on
+  # taste: an intermediary that strips a DELETE body leaves validateBody
+  # answering 400, so the delete does not happen. A dropped query parameter would
+  # have to be defaulted or made optional, and the failure there is a delete that
+  # proceeds with no guard at all. Loud beats silent when the operation is
+  # irreversible.
+  #
+  # minProperties is 1 here and 2 on FindingUpdateInput, and that is not a slip.
+  # A patch body carrying only expected_revision asks for nothing to change and
+  # is a 400. A delete body carrying only expected_revision is the whole request.
+  # For the same reason the route registers NO controlKeys, unlike the two PATCH
+  # routes.
+  #
+  # The #N a reader sees beside a finding CLOSES UP after a delete, rather than
+  # leaving a gap. That is safe to do because of what the client said on card
+  # 86bba0vug, asked precisely because PR #47 had made the number a position
+  # rather than an identity: nobody quotes the numbers, they describe the item.
+  # If that ever stops being true, this is one of the two places that has to
+  # change.
+  #
   # 0.9.0 adds ONE field, Finding.added_on, and it is required on the way OUT
   # only: the server always sends it and no request body gains anything, so an
   # old bundle ignores a field it does not read and a new bundle against an old
@@ -174,7 +218,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.9.0
+  version: 0.10.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -802,6 +846,137 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+    delete:
+      operationId: deleteFinding
+      tags: [reports]
+      summary: Remove one finding from a report
+      description: >
+        The AI sometimes emits a finding that is not a finding, and a PM can add
+        one by mistake. Before this operation the only way out was to blank the
+        text, which left an empty card in the general contractor's report.
+
+        Hard delete. The row is gone and there is no undo anywhere in the
+        product, which is why the client is expected to confirm first.
+
+        Like patchFinding, this increments the parent report's revision and
+        leaves the PDF to be rebuilt on the next download. Unlike patchFinding it
+        also changes how many findings the report has, so every position after
+        the deleted one shifts up by one. See the 0.10.0 note at the top for why
+        that is safe.
+
+        The finding's extracted frame is deliberately LEFT on the server's disk,
+        and it stops being reachable through this API at the same moment. The
+        screenshot route authorizes by matching a request against the stored
+        screenshot_path of the report's findings, so once the row is gone there
+        is no owner and the file answers 404. It survives on the volume for out
+        of band recovery, nothing more. An earlier draft called it the only
+        artifact proving what the PM saw, which a reader would reasonably take
+        to mean the image can still be fetched.
+
+        Retaining it is still the right call: no other operation in this API
+        deletes stored media either, and orphaned bytes are the cheaper wrong
+        answer than destroying the frame on a mistaken tap that has no undo.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FindingDeleteInput"
+      responses:
+        "200":
+          description: >
+            The delete succeeded. The body is the parent report as it now
+            stands, without the deleted finding and with the remaining findings
+            renumbered. Returning the whole report rather than 204 keeps the
+            client's cache honest in one round trip: the revision moved, the
+            positions moved, and a 204 would leave the caller to guess at both.
+
+            See the 204 below for the case where the delete succeeds and this
+            body cannot be produced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "204":
+          description: >
+            The delete succeeded and the report could not be read back.
+
+            The delete commits BEFORE the report is read, so a read that fails
+            afterwards is a failure to describe something that already
+            happened. Answering an error there would tell the operator the
+            opposite of the truth about the one irreversible action in this
+            API, and would leave the deleted finding sitting on their screen,
+            where the retry sends a now-stale revision and earns a 409 that
+            says it again in different words.
+
+            A client must treat this as success and refetch. It is rare enough
+            that no test drives it against a real database, and specified
+            anyway because the alternative was a 200 with an absent body, which
+            makes every client discover the case at runtime.
+        "400":
+          description: >
+            A path id that is not a plain integer, or a body that was missing,
+            malformed, or named a field this operation does not take. The path
+            ids are checked first, before the body is read at all.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            That finding does not belong to that report, or it was already
+            deleted. The two are deliberately the same answer, for the reason
+            patchFinding gives.
+
+            A report that does not exist is NOT in this list, and that is the
+            correction rather than an omission: the guarded revision bump runs
+            first and a missing reportId matches zero rows exactly as a stale
+            revision does, so it answers 409. See the 409 below.
+
+            Note which rejection wins when both apply, because the ORDER is not
+            obvious and two earlier versions of this text got it wrong. The
+            revision guard runs first, so a caller holding a stale revision gets
+            409 even when the finding it names is also gone. The
+            404-for-an-already-deleted-finding case is therefore reachable only
+            once the caller has refetched: at that point the report's revision
+            matches, the bump succeeds, and the delete finds nothing.
+
+            The parent's revision bump is rolled back with the failed delete, so
+            a request naming a finding that does not exist leaves the report and
+            its stored PDF untouched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            Somebody else edited this report after the caller loaded it, so
+            expected_revision no longer matches. Nothing was deleted. The client
+            should refetch and let the person decide.
+
+            A reportId that does not exist ALSO answers 409, for the same reason
+            patchFinding gives about its own guard: the bump matches zero rows
+            either way, and telling the two apart would need a second query on a
+            path that has already rolled back, to say something the caller learns
+            by refetching anyway.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/{reportId}/proofread:
     post:
       operationId: proofreadText
@@ -1328,6 +1503,32 @@ components:
         trade:
           type: ["string", "null"]
           maxLength: 100
+      required:
+        - expected_revision
+      additionalProperties: false
+
+    FindingDeleteInput:
+      type: object
+      minProperties: 1
+      description: >-
+        Everything a delete needs, which is only the guard.
+
+        minProperties is 1, not 2 as on FindingUpdateInput, and the route that
+        reads this registers no controlKeys. On a patch, a body carrying nothing
+        but expected_revision asks for no change and is a 400. On a delete it is
+        the entire request: the finding named in the path is what is being
+        removed, and the revision is what says the caller was looking at the
+        report as it stands.
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The revision the caller was looking at when they chose to delete.
+            REQUIRED. The delete is refused with 409 if the PARENT REPORT has
+            moved on since, so a finding somebody else just edited, or one that
+            shifted position under an edit the caller never saw, cannot be
+            removed by a stale screen.
       required:
         - expected_revision
       additionalProperties: false
