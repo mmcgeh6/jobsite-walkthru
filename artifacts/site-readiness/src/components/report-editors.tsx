@@ -1274,7 +1274,10 @@ function useProofreadFlow(reportId: number) {
    * typed", and collapsing them here keeps the decision out of the click
    * handler, which already has enough to do.
    */
-  const run = async (draft: NewFindingDraft): Promise<boolean> => {
+  const run = async (
+    draft: NewFindingDraft,
+    latest: () => NewFindingDraft,
+  ): Promise<boolean> => {
     const controller = new AbortController();
     abort.current = controller;
     // The signal is created HERE, not in a hook's options object. The generated
@@ -1286,12 +1289,24 @@ function useProofreadFlow(reportId: number) {
       () => controller.abort(),
       PROOFREAD_CLIENT_TIMEOUT_MS,
     );
+    const sent = proofreadableText(draft);
     setPhase({ kind: "checking" });
     try {
-      const result = await proofreadText(reportId, proofreadableText(draft), {
+      const result = await proofreadText(reportId, sent, {
         signal: controller.signal,
       });
       if (controller.signal.aborted) return false;
+      // The PM can keep typing while this is in flight, deliberately, so the
+      // text may have moved underneath the answer. Offsets computed against the
+      // old string are meaningless against the new one, and showing suggestions
+      // to text somebody has already rewritten is worse than showing none.
+      // applyEdits would re-verify and drop them, but silently, one tap later.
+      if (
+        JSON.stringify(proofreadableText(latest())) !== JSON.stringify(sent)
+      ) {
+        setPhase({ kind: "idle" });
+        return true;
+      }
       if (result.edits.length === 0) {
         setPhase({ kind: "idle" });
         return true;
@@ -1408,6 +1423,12 @@ export function AddFindingSection({ report }: { report: Report }) {
   useUnsavedChangesWarning(editing && dirty);
 
   const proof = useProofreadFlow(report.id);
+  // The draft as of the latest render, readable from inside a promise callback
+  // that was created several renders ago. The check is asynchronous and the
+  // form stays editable while it runs, so every decision taken after it
+  // resolves has to read this rather than the captured `draft`.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   const { mutate, isPending, isError, error, reset } = useCreateFinding({
     mutation: {
@@ -1812,9 +1833,19 @@ export function AddFindingSection({ report }: { report: Report }) {
               }
               // Nothing to suggest, or the check could not run. Both mean save
               // the text as typed, which is why run() collapses them.
-              void proof.run(draft).then((saveNow) => {
-                if (saveNow) mutate({ reportId: report.id, data: save.patch });
-              });
+              void proof
+                .run(draft, () => draftRef.current)
+                .then((saveNow) => {
+                  if (!saveNow) return;
+                  // Recomputed from the CURRENT draft, never from the `save`
+                  // closed over at the tap. The fields stay editable during the
+                  // check on purpose, so a PM who keeps typing while it runs
+                  // would otherwise have their new text silently replaced by
+                  // what they had a few seconds earlier. Found by codex.
+                  const now = newFindingSaveState(report, draftRef.current);
+                  if (now.kind !== "ready") return;
+                  mutate({ reportId: report.id, data: now.patch });
+                });
             }}
             disabled={save.kind !== "ready" || isPending || checking}
             aria-describedby={save.kind === "blocked" ? reasonId : undefined}

@@ -403,7 +403,7 @@ export const proofreadTextResponseEditsItemContextAfterMax = 40;
 
 export const proofreadTextResponseEditsItemReasonMax = 80;
 
-export const proofreadTextResponseEditsMax = 50;
+export const proofreadTextResponseEditsMax = 200;
 
 
 

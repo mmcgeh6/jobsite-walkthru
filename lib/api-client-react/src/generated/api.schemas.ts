@@ -327,7 +327,7 @@ The STRUCTURAL bounds here (maxItems, the length caps, the enum) are real: orval
 What generated zod CANNOT express is every rule that makes this operation safe, because each one compares the response against the REQUEST: that `before` actually occurs in the submitted text, that occurrences do not overlap, that a span is addressable rather than appearing hundreds of times. Those live in proofread.ts and each has a test.
  */
 export interface ProofreadResult {
-  /** @maxItems 50 */
+  /** @maxItems 200 */
   edits: ProofreadEdit[];
   /** True when the model produced more edits than the cap and the lowest offsets were kept. A span like a double space can legitimately occur hundreds of times, and silently showing 50 of 300 would read as "we found 50 problems" rather than "we stopped counting". */
   truncated: boolean;

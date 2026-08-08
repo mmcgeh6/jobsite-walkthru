@@ -214,4 +214,27 @@ describe("POST /reports/:reportId/proofread", () => {
     expect(res.status).toBe(500);
     expect(res.body.edits).toBeUndefined();
   });
+  it("accepts a full per-field result without tripping its own array cap", async () => {
+    // The guard caps at 50 PER FIELD, so four fields can legitimately produce
+    // 200 edits. A response schema capped at 50 made this exact shape throw in
+    // the outgoing parse and answer 500, while the per-field-cap unit test
+    // stayed green because it calls guardEdits directly and never comes here.
+    const many = (field: "title" | "description", n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        ...validEdit,
+        field,
+        offset: i * 4,
+      }));
+    proofread.proofreadText.mockResolvedValue({
+      edits: [...many("description", 50), ...many("title", 50)],
+      truncated: true,
+    });
+
+    const res = await request(app)
+      .post("/reports/7/proofread")
+      .send({ title: "teh", description: "teh" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.edits).toHaveLength(100);
+  });
 });

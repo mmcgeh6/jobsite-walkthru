@@ -1391,7 +1391,13 @@ components:
       properties:
         edits:
           type: array
-          maxItems: 50
+          # 50 per field times the four fields. NOT 50: the guard's cap is PER
+          # FIELD, so 50 description edits plus one title edit is a legitimate
+          # answer, and a global 50 here made the route's own outgoing parse
+          # throw and answer 500 on a result the guard had deliberately
+          # accepted. The per-field-cap unit test passed the whole time,
+          # because it calls the guard directly and never crosses the route.
+          maxItems: 200
           items:
             $ref: "#/components/schemas/ProofreadEdit"
         truncated:

@@ -851,4 +851,32 @@ describe("AddFindingSection, spelling check", () => {
     expect(screen.getByText(/the limit is 200/i)).toBeInTheDocument();
     expect(postCall(fetchStub)).toBeUndefined();
   });
+  it("saves what the PM typed DURING the check, not what they had at the tap", async () => {
+    // The fields stay editable while the check runs, on purpose, so the draft
+    // can move underneath an in-flight request. A handler that posts the
+    // `save.patch` captured at the tap silently replaces the PM's newest text
+    // with what they had a few seconds earlier. Found by codex, not by any of
+    // the tests above, because none of them types during the check.
+    let release!: (r: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fetchStub = arrange(
+      () => jsonResponse({ ...report, revision: 8 }),
+      () => held,
+    );
+    const user = await openForm();
+    await fillRequired(user);
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/checking…/i);
+
+    await user.type(screen.getByLabelText(/^title$/i), " east");
+    release(jsonResponse({ edits: [], truncated: false }));
+
+    await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+    expect(postCall(fetchStub)!.form?.title).toBe("Missing handrail east");
+  });
 });
