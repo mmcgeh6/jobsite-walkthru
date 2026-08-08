@@ -12,11 +12,26 @@
 -- report is a lie. The four statements below add the column empty, backfill it
 -- from the finding's own report, and only then tighten.
 --
--- ROLLBACK: `ALTER TABLE "findings" DROP COLUMN "created_at";`. Render's
--- rollback button does not revert schema, so this is the manual undo. It
--- destroys the recorded add-dates for any finding created after this deploy;
--- everything older is reconstructible from the parent report, which is where
--- the backfill took it from.
+-- ROLLBACK: do nothing. There is no schema step to undo.
+--
+-- Render's rollback button does not revert schema, and it does not need to
+-- here: the old image does not know this column exists, and the DEFAULT below
+-- fills it on every insert the old code makes. Rolling the image back leaves a
+-- working system with one column nobody reads.
+--
+-- An earlier version of this comment told the operator to run
+--   ALTER TABLE "findings" DROP COLUMN "created_at";
+-- which is gratuitously destructive and was caught in review. Running it during
+-- an image rollback destroys the recorded add-date of every finding created
+-- since this deploy, and those are the only ones whose true date is NOT
+-- reconstructible: the backfill can recover a pre-existing finding's date from
+-- its parent report, but a finding added by a PM three days after the report
+-- was generated has no other record of when it appeared. The instruction would
+-- have destroyed data to undo a change that does not need undoing.
+--
+-- If the feature is ever permanently reverted, dropping the column is a
+-- separate, deliberate decision that should carry its own migration and its own
+-- conversation about whether those dates are worth keeping.
 --
 -- The tightening to NOT NULL ships in the SAME migration as the expand, against
 -- this repo's usual expand/contract preference, and that is safe for a specific

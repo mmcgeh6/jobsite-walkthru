@@ -54,7 +54,31 @@ export function formatCalendarDay(
   const year = Number(match[1]);
   const month = Number(match[2]);
   const dayOfMonth = Number(match[3]);
-  if (month < 1 || month > 12 || dayOfMonth < 1 || dayOfMonth > 31) return null;
+
+  // A real day, not a plausible-looking one. `dayOfMonth > 31` accepts
+  // 2026-02-31 and 2026-04-31, and this function does not throw, so the finding
+  // would simply render "February 31, 2026" on screen and read as a data
+  // problem in the report rather than a bug here.
+  //
+  // Round-tripped through Date rather than a table of month lengths, which is
+  // the same technique `report-dates.ts` uses on the server: Date normalises
+  // February 31 to March 3, so the day it reads back differs from the one asked
+  // for, and leap years come free. One technique in both places is deliberate,
+  // because a month-length table here and a round-trip there is two things to
+  // verify instead of one.
+  //
+  // `Date.UTC` and the UTC getters: a local-time constructor would be affected
+  // by the viewer's timezone, which is the whole class of bug this file exists
+  // to avoid. Found by CodeRabbit, after the identical hole had already been
+  // found and fixed on the server side by codex. Same defect, two surfaces.
+  const probe = new Date(Date.UTC(year, month - 1, dayOfMonth));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== dayOfMonth
+  ) {
+    return null;
+  }
 
   return `${MONTH_NAMES[month - 1]} ${dayOfMonth}, ${year}`;
 }
