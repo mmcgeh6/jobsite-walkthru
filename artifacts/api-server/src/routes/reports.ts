@@ -26,6 +26,7 @@ import {
   ListReportsQueryParams,
   PatchReportBody,
   PatchFindingBody,
+  DeleteFindingBody,
   ProofreadTextBody,
   ProofreadTextResponse,
 } from "@workspace/api-zod";
@@ -1169,6 +1170,120 @@ router.patch(
     } catch (err) {
       req.log.error({ err }, "Failed to update finding");
       res.status(500).json({ error: "Failed to update finding" });
+    }
+  },
+);
+
+/**
+ * Remove one finding from a report. Card 86bb8wx7f.
+ *
+ * Deliberately a near copy of the PATCH above rather than a shared abstraction.
+ * The guarded bump now appears four times in this file and the four carry
+ * slightly different semantics; extracting a helper means picking a seam while
+ * the shape is still moving. Read the PATCH's comments for why each step is
+ * where it is, since they apply here unchanged.
+ *
+ * NO controlKeys, unlike both PATCH routes, and that is the one real difference
+ * in the contract. A patch body carrying only expected_revision asks for no
+ * change and has to be a 400. Here it is the entire request: the path names what
+ * is being removed and the body only says which revision the caller was looking
+ * at. DeleteFindingBody's minProperties is 1 for the same reason.
+ *
+ * The finding's extracted frame is left on disk on purpose. It is the only
+ * artifact proving what the PM saw, there is no undo, and nothing else in this
+ * API deletes stored media. Orphaned bytes on the 10GB volume are the cheaper
+ * wrong answer than destroying evidence on a mistaken tap.
+ */
+router.delete(
+  "/:reportId/findings/:findingId",
+  validateBody(DeleteFindingBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, DeleteFindingBody);
+
+      const outcome = await db
+        .transaction(async (tx) => {
+          const [bumped] = await tx
+            .update(reportsTable)
+            .set({
+              revision: sql`${reportsTable.revision} + 1`,
+              updatedAt: sql`now()`,
+              updatedBy: req.user?.id ?? null,
+            })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, body.expected_revision),
+              ),
+            )
+            .returning({ id: reportsTable.id });
+
+          if (!bumped) throw new RollbackWith("conflict");
+
+          const [deletedFinding] = await tx
+            .delete(findingsTable)
+            // Both ids, matched together, for the reason the PATCH gives: without
+            // the report_id term any report's URL could delete any finding, and
+            // a delete landing on a document nobody meant to touch cannot be
+            // undone the way a wrong edit can.
+            .where(
+              and(
+                eq(findingsTable.id, findingId),
+                eq(findingsTable.reportId, reportId),
+              ),
+            )
+            .returning({ id: findingsTable.id });
+
+          // Rolls the parent bump back with it, exactly as the PATCH does. It
+          // matters more here: a PM who taps Delete twice out of doubt would
+          // otherwise bump the revision on the second tap, invalidating the
+          // stored PDF of a report that did not change and handing the general
+          // contractor a document whose revision moved for nothing.
+          if (!deletedFinding) throw new RollbackWith("not-found");
+
+          return "ok" as const;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      if (outcome === "conflict") {
+        res.status(409).json({
+          error: "This report changed while you were editing it",
+        });
+        return;
+      }
+
+      if (outcome === "not-found") {
+        // Also the answer for a finding that was already deleted, which is the
+        // common case rather than an edge one: two taps on a slow connection.
+        // Telling that apart from "no such report" would confirm the existence
+        // of a finding under a report id the caller guessed at.
+        res.status(404).json({ error: "Finding not found" });
+        return;
+      }
+
+      // The whole report, not a 204. The revision moved and every position after
+      // the deleted finding shifted up by one, so a 204 would leave the client
+      // guessing at both. display_order is computed on read, so the renumbering
+      // costs nothing here.
+      const report = await buildReportResponse(reportId);
+      if (!report) {
+        res.status(404).json({ error: "Finding not found" });
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to delete finding");
+      res.status(500).json({ error: "Failed to delete finding" });
     }
   },
 );

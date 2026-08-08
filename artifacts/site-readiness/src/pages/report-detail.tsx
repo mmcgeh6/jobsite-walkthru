@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -5,6 +6,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
   getGetReportQueryKey,
+  type Finding,
+  type FindingStatus,
 } from "@workspace/api-client-react";
 import {
   Loader2,
@@ -69,6 +72,23 @@ function AddedOnChip({ added_on }: { added_on: string }) {
   );
 }
 
+/**
+ * The readiness filter's four choices. Card 86bb8wx19.
+ *
+ * "ALL" is a sentinel rather than a FindingStatus, which is why this is not
+ * just `FindingStatus | "ALL"` inline: the whole point of the control is that
+ * one of its options is the absence of a filter, and giving that a name keeps
+ * `statusFilter === "ALL"` readable at the two places that branch on it.
+ */
+type FindingFilter = FindingStatus | "ALL";
+
+const FILTER_OPTIONS: ReadonlyArray<{ value: FindingFilter; label: string }> = [
+  { value: "ALL", label: "All" },
+  { value: "NOT READY", label: "Not Ready" },
+  { value: "PARTIALLY READY", label: "Partially Ready" },
+  { value: "COMPLETE", label: "Complete" },
+];
+
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
   // Strict, matching parsePathId on the server. parseInt("5abc") is 5, so
@@ -88,6 +108,20 @@ export function ReportDetail() {
       queryKey: getGetReportQueryKey(reportId),
     },
   });
+
+  // View state only. It never reaches the server and never reaches the PDF,
+  // which is rendered from the rows by report-document.ts on the way out of the
+  // download route. A filtered PDF would be a filtered client deliverable.
+  const [statusFilter, setStatusFilter] = useState<FindingFilter>("ALL");
+
+  /**
+   * What was just deleted, for a screen reader.
+   *
+   * The card and its Delete button unmount together, so the component that did
+   * the work cannot announce it. A sighted PM sees the card go; without this a
+   * screen reader user gets silence and a list that is one item shorter.
+   */
+  const [deletedNote, setDeletedNote] = useState<string | null>(null);
 
   if (isLoading) {
     return (
@@ -125,6 +159,20 @@ export function ReportDetail() {
       </Layout>
     );
   }
+
+  // Derived on every render rather than held in state. A second copy of the
+  // list would go stale the moment a save replaces the report in the cache, and
+  // the symptom would be a filtered view still showing a finding at its old
+  // status. Eleven findings makes the cost of recomputing irrelevant.
+  //
+  // The ORDER is whatever the server sent, untouched. Since card 86bb8wwwz that
+  // order is grouped by readiness, computed once on the server and shared by the
+  // app and the PDF. Re-sorting here would be a second implementation of it.
+  const visibleFindings: Finding[] =
+    statusFilter === "ALL"
+      ? report.findings
+      : report.findings.filter((finding) => finding.status === statusFilter);
+  const hiddenCount = report.findings.length - visibleFindings.length;
 
   return (
     <Layout>
@@ -325,15 +373,86 @@ export function ReportDetail() {
             case where adding one by hand matters most. */}
           <AddFindingSection report={report} />
 
+          {/* Announcements for changes a screen reader would otherwise miss
+            entirely: a card disappearing, and the list shrinking under a filter.
+            polite rather than assertive, because neither interrupts anything the
+            PM is in the middle of. */}
+          <p aria-live="polite" className="sr-only">
+            {deletedNote}
+          </p>
+
+          {report.findings.length > 0 && (
+            <div className="mb-6 flex flex-col gap-2">
+              <div
+                role="group"
+                aria-label="Filter findings by readiness"
+                className="flex flex-wrap gap-2"
+              >
+                {FILTER_OPTIONS.map((option) => {
+                  const active = statusFilter === option.value;
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      variant={active ? "default" : "outline"}
+                      // aria-pressed, not aria-selected: these are toggle
+                      // buttons in a group, not tabs and not listbox options,
+                      // and a screen reader has no other way to tell which one
+                      // is on. The visual answer is a filled background, which
+                      // announces nothing.
+                      aria-pressed={active}
+                      onClick={() => setStatusFilter(option.value)}
+                      className="rounded-none font-bold uppercase text-xs min-h-11"
+                    >
+                      {option.label}
+                    </Button>
+                  );
+                })}
+              </div>
+              {hiddenCount > 0 && (
+                // Visible, not sr-only. A PM who filtered three screens ago and
+                // scrolled back has no other way to tell a short report from a
+                // filtered one, and "where did my findings go" is the support
+                // question this line exists to prevent.
+                <p
+                  aria-live="polite"
+                  className="font-mono text-xs uppercase text-muted-foreground"
+                >
+                  Showing {visibleFindings.length} of {report.findings.length}.{" "}
+                  {hiddenCount} hidden by this filter.
+                </p>
+              )}
+            </div>
+          )}
+
           {report.findings.length === 0 ? (
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
               <p className="font-mono uppercase text-muted-foreground">
                 No specific findings documented.
               </p>
             </div>
+          ) : visibleFindings.length === 0 ? (
+            // A different sentence from the one above, deliberately. This report
+            // HAS findings; the filter is hiding all of them. Reusing "no
+            // findings documented" here reads as data loss, and it is the state
+            // a PM lands in by deleting the last finding matching an active
+            // filter.
+            <div className="text-center p-12 border border-dashed border-border bg-secondary/10 space-y-4">
+              <p className="font-mono uppercase text-muted-foreground">
+                No findings are {statusFilter.toLowerCase()}.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setStatusFilter("ALL")}
+                className="rounded-none font-bold uppercase text-xs min-h-11"
+              >
+                Show all {report.findings.length} findings
+              </Button>
+            </div>
           ) : (
             <div className="space-y-6">
-              {report.findings.map((finding) => (
+              {visibleFindings.map((finding) => (
                 // key on finding.id, which is now the database row id rather
                 // than the position. Keying on a position meant every finding
                 // below an edited one got a new key whenever the list shifted.
@@ -341,7 +460,15 @@ export function ReportDetail() {
                   key={finding.id}
                   className="rounded-none border-2 shadow-none overflow-hidden group"
                 >
-                  <FindingEditor report={report} finding={finding}>
+                  <FindingEditor
+                    report={report}
+                    finding={finding}
+                    onDeleted={(removed) =>
+                      setDeletedNote(
+                        `Deleted finding ${removed.display_order}, ${removed.title}.`,
+                      )
+                    }
+                  >
                     <div className="flex flex-col md:flex-row">
                       {/* Image Area */}
                       {finding.screenshot_url ? (

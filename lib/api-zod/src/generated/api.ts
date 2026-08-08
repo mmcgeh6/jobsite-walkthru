@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.9.0
+ * OpenAPI spec version: 0.10.0
  */
 import * as zod from 'zod';
 
@@ -359,6 +359,60 @@ export const PatchFindingResponse = zod.object({
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
   "added_on": zod.string().regex(patchFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
+})),
+  "action_items_for_gc": zod.array(zod.string()),
+  "created_at": zod.string(),
+  "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
+})
+
+
+/**
+ * The AI sometimes emits a finding that is not a finding, and a PM can add one by mistake. Before this operation the only way out was to blank the text, which left an empty card in the general contractor's report.
+Hard delete. The row is gone and there is no undo anywhere in the product, which is why the client is expected to confirm first.
+Like patchFinding, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download. Unlike patchFinding it also changes how many findings the report has, so every position after the deleted one shifts up by one. See the 0.10.0 note at the top for why that is safe.
+The finding's extracted frame is deliberately LEFT on the server's disk. It is the only artifact proving what the PM saw, the action has no undo, and no other operation in this API deletes stored media either. Orphaned bytes are the cheaper wrong answer.
+
+ * @summary Remove one finding from a report
+ */
+export const DeleteFindingParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number()
+})
+
+
+
+
+export const DeleteFindingBody = zod.object({
+  "expected_revision": zod.number().min(1).describe('The revision the caller was looking at when they chose to delete. REQUIRED. The delete is refused with 409 if the PARENT REPORT has moved on since, so a finding somebody else just edited, or one that shifted position under an edit the caller never saw, cannot be removed by a stale screen.')
+}).describe('Everything a delete needs, which is only the guard.\nminProperties is 1, not 2 as on FindingUpdateInput, and the route that reads this registers no controlKeys. On a patch, a body carrying nothing but expected_revision asks for no change and is a 400. On a delete it is the entire request: the finding named in the path is what is being removed, and the revision is what says the caller was looking at the report as it stands.')
+
+export const deleteFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+
+
+export const DeleteFindingResponse = zod.object({
+  "id": zod.number(),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
+  "walkthrough_date": zod.string().nullish(),
+  "summary": zod.string(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "findings": zod.array(zod.object({
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it, and so does editing a finding\'s status.\nThe findings array is returned in this order, and that order is grouped by readiness since 0.7.0: every NOT READY finding, then every PARTIALLY READY one, then every COMPLETE one, with the walkthrough sequence preserved inside each group. A client must render the array as given rather than sorting it, or the app and the downloaded PDF describe the same report in two different orders.\nA status a client does not recognise sorts FIRST, above NOT READY, deliberately: an unrecognised grade is a data problem, and burying it under the completed work is how it stays unnoticed.'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
+  "title": zod.string(),
+  "location": zod.string(),
+  "description": zod.string(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().nullish(),
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "added_on": zod.string().regex(deleteFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),

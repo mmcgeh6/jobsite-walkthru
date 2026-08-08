@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.9.0
+ * OpenAPI spec version: 0.10.0
  */
 
 export * from './authUser';
@@ -13,6 +13,7 @@ export * from './errorResponseCode';
 export * from './finding';
 export * from './findingCreateInput';
 export * from './findingCreateInputStatus';
+export * from './findingDeleteInput';
 export * from './findingStatus';
 export * from './findingUpdateInput';
 export * from './findingUpdateInputStatus';

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.9.0
+ * OpenAPI spec version: 0.10.0
  */
 import {
   useMutation,
@@ -23,6 +23,7 @@ import type {
   AuthUserResponse,
   ErrorResponse,
   FindingCreateInput,
+  FindingDeleteInput,
   FindingUpdateInput,
   HealthStatus,
   ListReportsParams,
@@ -1222,6 +1223,85 @@ export const usePatchFinding = <TError = ErrorType<ErrorResponse | UnauthorizedR
         TContext
       > => {
       return useMutation(getPatchFindingMutationOptions(options));
+    }
+
+export const getDeleteFindingUrl = (reportId: number,
+    findingId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}`
+}
+
+/**
+ * The AI sometimes emits a finding that is not a finding, and a PM can add one by mistake. Before this operation the only way out was to blank the text, which left an empty card in the general contractor's report.
+Hard delete. The row is gone and there is no undo anywhere in the product, which is why the client is expected to confirm first.
+Like patchFinding, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download. Unlike patchFinding it also changes how many findings the report has, so every position after the deleted one shifts up by one. See the 0.10.0 note at the top for why that is safe.
+The finding's extracted frame is deliberately LEFT on the server's disk. It is the only artifact proving what the PM saw, the action has no undo, and no other operation in this API deletes stored media either. Orphaned bytes are the cheaper wrong answer.
+
+ * @summary Remove one finding from a report
+ */
+export const deleteFinding = async (reportId: number,
+    findingId: number,
+    findingDeleteInput: FindingDeleteInput, options?: RequestInit): Promise<Report> => {
+
+  return customFetch<Report>(getDeleteFindingUrl(reportId,findingId),
+  {
+    ...options,
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      findingDeleteInput,)
+  }
+);}
+
+
+
+
+export const getDeleteFindingMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingDeleteInput>}, TContext> => {
+
+const mutationKey = ['deleteFinding'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteFinding>>, {reportId: number;findingId: number;data: BodyType<FindingDeleteInput>}> = (props) => {
+          const {reportId,findingId,data} = props ?? {};
+
+          return  deleteFinding(reportId,findingId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteFindingMutationResult = NonNullable<Awaited<ReturnType<typeof deleteFinding>>>
+    export type DeleteFindingMutationBody = BodyType<FindingDeleteInput>
+    export type DeleteFindingMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Remove one finding from a report
+ */
+export const useDeleteFinding = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteFinding>>, TError,{reportId: number;findingId: number;data: BodyType<FindingDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof deleteFinding>>,
+        TError,
+        {reportId: number;findingId: number;data: BodyType<FindingDeleteInput>},
+        TContext
+      > => {
+      return useMutation(getDeleteFindingMutationOptions(options));
     }
 
 export const getProofreadTextUrl = (reportId: number,) => {
