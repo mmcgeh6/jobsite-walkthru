@@ -8,8 +8,21 @@ info:
   # which the UI already has to render because 404 is a documented answer of that
   # operation. Card 86bb8wx7f.
   #
-  # It is the first DESTRUCTIVE operation in this API. Three things follow from
-  # that and none of them is obvious from the path.
+  # It is the first destructive operation on report CONTENT. Not the first
+  # destructive operation outright, which an earlier draft of this note claimed:
+  # dismissReportJob has always hard-deleted a report_jobs row. The difference
+  # that matters is what the row is. A dismissed job is a failed attempt nobody
+  # outside this team ever reads; a finding is a line in a document a general
+  # contractor is holding.
+  #
+  # That difference is also why the two DELETEs answer differently and the API
+  # now has two shapes. dismissReportJob answers 204 with no body and takes no
+  # guard, because there is nothing to say and nothing to race. This one answers
+  # 200 with the whole parent report, because a delete moves the revision AND
+  # renumbers every position after it, and it requires expected_revision because
+  # two PMs can hold the same report open.
+  #
+  # Three more things follow, none of them obvious from the path.
   #
   # The body. DELETE carries one, which is unusual, and it carries the same
   # expected_revision every other write in this API carries. The alternative was
@@ -851,10 +864,18 @@ paths:
         the deleted one shifts up by one. See the 0.10.0 note at the top for why
         that is safe.
 
-        The finding's extracted frame is deliberately LEFT on the server's disk.
-        It is the only artifact proving what the PM saw, the action has no undo,
-        and no other operation in this API deletes stored media either. Orphaned
-        bytes are the cheaper wrong answer.
+        The finding's extracted frame is deliberately LEFT on the server's disk,
+        and it stops being reachable through this API at the same moment. The
+        screenshot route authorizes by matching a request against the stored
+        screenshot_path of the report's findings, so once the row is gone there
+        is no owner and the file answers 404. It survives on the volume for out
+        of band recovery, nothing more. An earlier draft called it the only
+        artifact proving what the PM saw, which a reader would reasonably take
+        to mean the image can still be fetched.
+
+        Retaining it is still the right call: no other operation in this API
+        deletes stored media either, and orphaned bytes are the cheaper wrong
+        answer than destroying the frame on a mistaken tap that has no undo.
       parameters:
         - name: reportId
           in: path
@@ -875,17 +896,28 @@ paths:
       responses:
         "200":
           description: >
-            The parent report as it now stands, without the deleted finding and
-            with the remaining findings renumbered. Returning the whole report
-            rather than 204 keeps the client's cache honest in one round trip:
-            the revision moved, the positions moved, and a 204 would leave the
-            caller to guess at both.
+            The delete succeeded. The body is the parent report as it now
+            stands, without the deleted finding and with the remaining findings
+            renumbered. Returning the whole report rather than 204 keeps the
+            client's cache honest in one round trip: the revision moved, the
+            positions moved, and a 204 would leave the caller to guess at both.
+
+            The body may be ABSENT on an otherwise successful 200, and a client
+            must handle that by refetching rather than by treating it as
+            failure. The delete commits before the report is read back, so a
+            read that fails afterwards is a failure to DESCRIBE a delete that
+            happened. Answering an error there would tell the operator the
+            opposite of the truth about the one irreversible action in this API,
+            and would leave the deleted finding on their screen.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Report"
         "400":
-          description: The body was missing, malformed, or named a field this operation does not take
+          description: >
+            A path id that is not a plain integer, or a body that was missing,
+            malformed, or named a field this operation does not take. The path
+            ids are checked first, before the body is read at all.
           content:
             application/json:
               schema:
@@ -894,12 +926,22 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: >
-            No such report, or that finding does not belong to that report, or it
-            was already deleted. All three are deliberately the same answer, for
-            the reason patchFinding gives, plus one specific to delete: a second
-            delete of the same finding is a 404 rather than a 409, so a PM whose
-            first tap succeeded and who taps again out of doubt is told the thing
-            is gone rather than that somebody else edited the report.
+            That finding does not belong to that report, or it was already
+            deleted. The two are deliberately the same answer, for the reason
+            patchFinding gives.
+
+            A report that does not exist is NOT in this list, and that is the
+            correction rather than an omission: the guarded revision bump runs
+            first and a missing reportId matches zero rows exactly as a stale
+            revision does, so it answers 409. See the 409 below.
+
+            Note which rejection wins when both apply, because the ORDER is not
+            obvious and two earlier versions of this text got it wrong. The
+            revision guard runs first, so a caller holding a stale revision gets
+            409 even when the finding it names is also gone. The
+            404-for-an-already-deleted-finding case is therefore reachable only
+            once the caller has refetched: at that point the report's revision
+            matches, the bump succeeds, and the delete finds nothing.
 
             The parent's revision bump is rolled back with the failed delete, so
             a request naming a finding that does not exist leaves the report and
@@ -913,6 +955,12 @@ paths:
             Somebody else edited this report after the caller loaded it, so
             expected_revision no longer matches. Nothing was deleted. The client
             should refetch and let the person decide.
+
+            A reportId that does not exist ALSO answers 409, for the same reason
+            patchFinding gives about its own guard: the bump matches zero rows
+            either way, and telling the two apart would need a second query on a
+            path that has already rolled back, to say something the caller learns
+            by refetching anyway.
           content:
             application/json:
               schema:

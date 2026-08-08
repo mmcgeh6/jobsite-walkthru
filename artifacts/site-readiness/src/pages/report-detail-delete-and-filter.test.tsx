@@ -204,8 +204,214 @@ describe("deleting a finding", () => {
     // silence and a list that is one shorter than it was.
     await waitFor(() => {
       const live = container.querySelector('[aria-live="polite"].sr-only');
-      expect(live?.textContent).toBe("Deleted finding 1, Slab undercut.");
+      // The trailing count makes each announcement a distinct string. Two
+      // deletions can otherwise produce identical text, which React leaves as
+      // the same text node, so the live region observes no change and the
+      // second one is silent.
+      expect(live?.textContent).toBe("Deleted finding 1, Slab undercut. (1)");
     });
+  });
+
+  it("says it is deleting while the request is in flight, and keeps focus", async () => {
+    const user = userEvent.setup();
+    let release: (() => void) | undefined;
+    const remaining = report([
+      finding(13, 1, "PARTIALLY READY", "Trim part-fitted"),
+      finding(11, 2, "COMPLETE", "Hood cleared"),
+    ]);
+    stubFetch(async (url, init) => {
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      if (
+        url.startsWith("/api/reports/5/findings/") &&
+        init?.method === "DELETE"
+      ) {
+        // Hold the response open so the in-flight state is observable. Real
+        // timers, no fake ones: fake timers freeze the promise the generated
+        // hook's fetch depends on and the component never re-renders.
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return jsonResponse(remaining);
+      }
+      if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
+      return jsonResponse({ total_reports: 1 });
+    });
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Delete finding" }));
+
+    // The in-flight state lives in the UNPRIMED branch, because the primed one
+    // is cleared before the write. An earlier version put the spinner in the
+    // primed branch, where it was unreachable, and cross-model review found it.
+    const pending = await screen.findByRole("button", {
+      name: /^Deleting finding 1, Slab undercut$/,
+    });
+    // aria-disabled rather than disabled: a `disabled` button cannot take
+    // focus, so the focus catch below would silently do nothing.
+    expect(pending).toHaveAttribute("aria-disabled", "true");
+    // And focus is on it rather than on <body>. The button the tap landed on
+    // unmounted in the same commit that started the request, so without a
+    // second focus catch a keyboard or screen reader user is stranded at the
+    // top of the document.
+    expect(pending).toHaveFocus();
+
+    release?.();
+    await waitFor(async () => {
+      expect(await renderedTitles()).toEqual([
+        "Trim part-fitted",
+        "Hood cleared",
+      ]);
+    });
+  });
+
+  it("refuses a keyboard activation while the delete is in flight", async () => {
+    const user = userEvent.setup();
+    let release: (() => void) | undefined;
+    const fetchStub = stubFetch(async (url, init) => {
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      if (
+        url.startsWith("/api/reports/5/findings/") &&
+        init?.method === "DELETE"
+      ) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return jsonResponse(report(THREE));
+      }
+      if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
+      return jsonResponse({ total_reports: 1 });
+    });
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Delete finding" }));
+    const pending = await screen.findByRole("button", {
+      name: /^Deleting finding 1, Slab undercut$/,
+    });
+
+    // The button is aria-disabled rather than disabled, precisely so it can
+    // hold focus, and pointer-events: none does nothing to the keyboard. So the
+    // in-flight guard is reachable: without it, Enter here re-primes a
+    // confirmation for a finding that is already being removed.
+    await user.type(pending, "{Enter}");
+
+    expect(
+      screen.queryByText(/Delete finding #1, Slab undercut\?/),
+    ).not.toBeInTheDocument();
+    expect(fetchStub.callsTo("/api/reports/5/findings/12")).toHaveLength(1);
+
+    release?.();
+  });
+
+  it("returns focus to the Delete button when the confirmation is cancelled", async () => {
+    const user = userEvent.setup();
+    stubReportWithDelete(report(THREE));
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // Cancel destroys the button focus was on. Neither the priming effect nor
+    // the in-flight effect covers that transition, so without a third catch
+    // focus falls to <body> and a keyboard user is dropped at the top of the
+    // document.
+    expect(deleteButtonFor("Slab undercut")).toHaveFocus();
+  });
+
+  it("moves focus to a surviving element when the card is deleted out from under it", async () => {
+    const user = userEvent.setup();
+    const remaining = report([
+      finding(13, 1, "PARTIALLY READY", "Trim part-fitted"),
+      finding(11, 2, "COMPLETE", "Hood cleared"),
+    ]);
+    stubReportWithDelete(report(THREE), remaining);
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Delete finding" }));
+
+    await waitFor(async () => {
+      expect(await renderedTitles()).toEqual([
+        "Trim part-fitted",
+        "Hood cleared",
+      ]);
+    });
+    // The card unmounted with the focused button inside it. Landing on <body>
+    // strands a keyboard or screen reader user at the top of the document,
+    // right after the one action the product cannot undo.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(
+      screen.getByRole("heading", { name: /Inspection Log & Findings/i }),
+    ).toHaveFocus();
+  });
+
+  it("does not blame the connection for a 404", async () => {
+    const user = userEvent.setup();
+    stubFetch((url, init) => {
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      if (
+        url.startsWith("/api/reports/5/findings/") &&
+        init?.method === "DELETE"
+      )
+        return jsonResponse({ error: "Finding not found" }, { status: 404 });
+      if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
+      return jsonResponse({ total_reports: 1 });
+    });
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Delete finding" }));
+
+    // A 404 means the finding is already gone, or this bundle is newer than the
+    // API it reached. Neither is a connection problem, and telling a PM on good
+    // signal to check their signal is the wrong instruction.
+    expect(
+      await screen.findByText(
+        /That finding is already gone\. Reload the report to see the current version\./,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Check your connection/)).not.toBeInTheDocument();
+  });
+
+  it("uses generic wording for a failure that is neither a conflict nor a 404", async () => {
+    const user = userEvent.setup();
+    stubFetch((url, init) => {
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      if (
+        url.startsWith("/api/reports/5/findings/") &&
+        init?.method === "DELETE"
+      )
+        return jsonResponse(
+          { error: "Failed to delete finding" },
+          { status: 500 },
+        );
+      if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
+      return jsonResponse({ total_reports: 1 });
+    });
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    await user.click(deleteButtonFor("Slab undercut"));
+    await user.click(screen.getByRole("button", { name: "Delete finding" }));
+
+    // The branch a jobsite connection actually reaches, and the one no test
+    // covered until review pointed it out. A mutant that renders the conflict
+    // sentence for every failure used to survive.
+    expect(
+      await screen.findByText(
+        /That did not save\. Nothing was deleted\. Check your connection and try again\./,
+      ),
+    ).toBeInTheDocument();
   });
 
   it("cancels back to a single Delete button without sending anything", async () => {
@@ -332,6 +538,19 @@ describe("deleting a finding", () => {
 });
 
 describe("filtering findings by readiness", () => {
+  it("groups the filter controls so a screen reader knows what they are", async () => {
+    stubReportWithDelete(report(THREE));
+    renderWithClient(<ReportDetail />);
+    await renderedTitles();
+
+    // The positive half of the query the empty-report test uses negatively.
+    // Without this, deleting role="group" or renaming its label leaves that
+    // test green while the filter loses its only grouping.
+    expect(
+      screen.getByRole("group", { name: "Filter findings by readiness" }),
+    ).toBeInTheDocument();
+  });
+
   it("narrows the list to the chosen status", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
@@ -438,7 +657,9 @@ describe("filtering findings by readiness", () => {
     // the report genuinely has none. Reusing that sentence here reads as data
     // loss, and it is the state a PM lands in by deleting the last finding
     // matching an active filter.
-    expect(screen.getByText(/No findings are complete\./)).toBeInTheDocument();
+    expect(
+      screen.getByText(/No findings match the Complete filter\./),
+    ).toBeInTheDocument();
     expect(
       screen.queryByText(/No specific findings documented/),
     ).not.toBeInTheDocument();
@@ -489,8 +710,10 @@ describe("delete and filter together", () => {
     await user.click(screen.getByRole("button", { name: "Delete finding" }));
 
     await waitFor(() => {
+      // Phrased around the filter, not the predicate: "No findings are not
+      // ready" is a double negative on the most-used filter of the three.
       expect(
-        screen.getByText(/No findings are not ready\./),
+        screen.getByText(/No findings match the Not Ready filter\./),
       ).toBeInTheDocument();
     });
     // The two remaining findings are still there, and the PM is told so rather

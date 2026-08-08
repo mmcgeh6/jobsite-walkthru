@@ -1208,6 +1208,29 @@ router.delete(
     try {
       const body = readValidatedBody(req, DeleteFindingBody);
 
+      // The same argument parsePathId makes for the ids in the URL, applied to
+      // the one guard this destructive route has. orval drops `type: integer`
+      // when it generates the body schema, so DeleteFindingBody is
+      // `zod.number().min(1)` with no `.int()`: 3.5, 1e30 and 2147483648 all
+      // validate. Each of them then reaches `eq(reports.revision, value)`
+      // against an int4 column, Postgres raises rather than returning no rows,
+      // and because that is not a RollbackWith it escapes to the outer catch
+      // and is answered as a 500 with an error-level log. A malformed request
+      // would be recorded as a server fault, on the one route in this product
+      // that cannot be undone.
+      //
+      // Guarded here rather than in the spec because orval will keep dropping
+      // the constraint on every regeneration. The two PATCH bodies carry the
+      // same defect and are NOT fixed here; that is a follow-up card rather
+      // than scope creep into two more routes.
+      if (
+        !Number.isInteger(body.expected_revision) ||
+        body.expected_revision > 2147483647
+      ) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
       const outcome = await db
         .transaction(async (tx) => {
           const [bumped] = await tx
@@ -1239,7 +1262,20 @@ router.delete(
                 eq(findingsTable.reportId, reportId),
               ),
             )
-            .returning({ id: findingsTable.id });
+            // More than the id, and the extra columns are the whole point: this
+            // is the only irreversible write in the product and nothing else
+            // records what was destroyed. `reports.updated_by` is overwritten by
+            // the very next edit, and pino-http's serializer logs no user, so
+            // without this "who removed finding 91, and what did it say" stops
+            // being answerable one edit later. Returned from the DELETE rather
+            // than read back separately, because after the statement runs there
+            // is nothing left to read.
+            .returning({
+              id: findingsTable.id,
+              title: findingsTable.title,
+              status: findingsTable.status,
+              screenshotPath: findingsTable.screenshotPath,
+            });
 
           // Rolls the parent bump back with it, exactly as the PATCH does. It
           // matters more here: a PM who taps Delete twice out of doubt would
@@ -1248,7 +1284,7 @@ router.delete(
           // contractor a document whose revision moved for nothing.
           if (!deletedFinding) throw new RollbackWith("not-found");
 
-          return "ok" as const;
+          return deletedFinding;
         })
         .catch((err: unknown) => {
           if (err instanceof RollbackWith) return err.outcome;
@@ -1271,13 +1307,53 @@ router.delete(
         return;
       }
 
+      // The audit line, written the moment the transaction commits and BEFORE
+      // anything that can still fail. It is the only record of what was
+      // destroyed.
+      req.log.info(
+        {
+          reportId,
+          findingId,
+          deletedBy: req.user?.id ?? null,
+          deletedTitle: outcome.title,
+          deletedStatus: outcome.status,
+          orphanedScreenshot: outcome.screenshotPath,
+        },
+        "deleted a finding",
+      );
+
       // The whole report, not a 204. The revision moved and every position after
       // the deleted finding shifted up by one, so a 204 would leave the client
       // guessing at both. display_order is computed on read, so the renumbering
       // costs nothing here.
-      const report = await buildReportResponse(reportId);
+      //
+      // Its own try, and this is the part that is easy to get wrong. The
+      // transaction has ALREADY COMMITTED by the time this runs, so a failure
+      // here is a failure to describe a delete that happened, not a failed
+      // delete. Letting it fall into the outer catch answers 500, the client
+      // renders "Nothing was deleted", and the PM is told the opposite of the
+      // truth on the one action with no undo. Worse, the finding stays on
+      // screen, so the retry sends a now-stale revision and earns a 409 that
+      // says it again in different words. Raised by review.
+      let report;
+      try {
+        report = await buildReportResponse(reportId);
+      } catch (err) {
+        req.log.error(
+          { err, reportId, findingId },
+          "deleted a finding but could not read the report back",
+        );
+        // 200 with no body. The delete succeeded, which is what the status has
+        // to say; the client refetches to find out what the report looks like
+        // now. Answering 500 here would be a lie about a destructive write.
+        res.status(200).end();
+        return;
+      }
       if (!report) {
-        res.status(404).json({ error: "Finding not found" });
+        // The report vanished between the commit and this read. Nothing sane
+        // produces that today, and it still must not read as "the delete
+        // failed".
+        res.status(200).end();
         return;
       }
       res.json(report);

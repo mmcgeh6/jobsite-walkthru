@@ -90,6 +90,9 @@ vi.mock("@workspace/db", () => {
     "id",
     "reportId",
     "findingOrder",
+    "title",
+    "status",
+    "screenshotPath",
   ]);
   const usersTable = fakeTable("users", ["id", "name"]);
   const projectsTable = fakeTable("projects", ["id", "name"]);
@@ -225,7 +228,17 @@ const responseRows = () => [
 ];
 
 /** Both writes succeeded: the parent bump, then the finding delete. */
-const bothWritesSucceed = () => [[{ id: 5 }], [{ id: 91 }]];
+const bothWritesSucceed = () => [
+  [{ id: 5 }],
+  [
+    {
+      id: 91,
+      title: "Slab undercut",
+      status: "NOT READY",
+      screenshotPath: null,
+    },
+  ],
+];
 
 const setOn = (chain: string) =>
   setValues.find((entry) => entry.chain === chain)?.values;
@@ -469,18 +482,113 @@ describe("DELETE /:reportId/findings/:findingId", () => {
   });
 
   it("does not delete the finding's screenshot from disk", async () => {
-    returningResults = bothWritesSucceed();
-    queryResults = responseRows();
-
-    // A real file standing in for an extracted frame. The route must not touch
-    // it: it is the only artifact proving what the PM saw, and the delete has
-    // no undo. Asserted rather than assumed, because "we did not write the
-    // code" is not a guarantee that survives the next refactor.
+    // The fixture is LINKED to the row under test, through the same
+    // screenshotPath the route now reads back from the DELETE. An earlier
+    // version of this test wrote a file at a path nothing in the request could
+    // reach, so an implementation that unlinked the frame would have left that
+    // file alone and this test would have stayed green while failing to
+    // protect anything. Found by the review's testing specialist, and it is
+    // the same hollow shape this repo has hit before.
     const frame = path.join(tempDataDir, "frame_1.jpg");
     fs.writeFileSync(frame, "jpeg bytes");
+    returningResults = [
+      [{ id: 5 }],
+      [
+        {
+          id: 91,
+          title: "Slab undercut",
+          status: "NOT READY",
+          screenshotPath: frame,
+        },
+      ],
+    ];
+    queryResults = responseRows();
 
     await request(app).delete("/5/findings/91").send({ expected_revision: 2 });
 
+    // The frame survives on purpose. It is not reachable through the API any
+    // more (the screenshot route authorizes against a finding row that is now
+    // gone), but destroying it on a mistaken tap that has no undo is the more
+    // expensive wrong answer.
     expect(fs.existsSync(frame)).toBe(true);
+  });
+
+  it("proves that assertion can fail, so the negative above means something", () => {
+    // A negative assertion needs a live recorder. This is the control: the same
+    // existsSync check, against a file something DID unlink. Without it,
+    // "the frame survives" is indistinguishable from "the test looked at the
+    // wrong path", which is exactly how the earlier version passed.
+    const control = path.join(tempDataDir, "control_frame.jpg");
+    fs.writeFileSync(control, "jpeg bytes");
+    expect(fs.existsSync(control)).toBe(true);
+    fs.unlinkSync(control);
+    expect(fs.existsSync(control)).toBe(false);
+  });
+
+  it("records what was destroyed, because nothing else will", async () => {
+    const frame = path.join(tempDataDir, "frame_9.jpg");
+    returningResults = [
+      [{ id: 5 }],
+      [
+        {
+          id: 91,
+          title: "Slab undercut",
+          status: "NOT READY",
+          screenshotPath: frame,
+        },
+      ],
+    ];
+    queryResults = responseRows();
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app2 = express();
+    app2.use(express.json());
+    app2.use((req, _res, next) => {
+      (req as unknown as { log: Record<string, unknown> }).log = {
+        info: (obj: Record<string, unknown>) => logged.push(obj),
+        warn: () => {},
+        error: () => {},
+        debug: () => {},
+      };
+      next();
+    });
+    app2.use((await import("./reports")).default);
+
+    await request(app2).delete("/5/findings/91").send({ expected_revision: 2 });
+
+    // reports.updated_by is overwritten by the next edit and the request
+    // serializer carries no user, so this line is the only lasting record of
+    // an irreversible write on a client jobsite record.
+    const audit = logged.find((entry) => entry.findingId === 91);
+    expect(audit).toMatchObject({
+      reportId: 5,
+      findingId: 91,
+      deletedTitle: "Slab undercut",
+      deletedStatus: "NOT READY",
+      orphanedScreenshot: frame,
+    });
+  });
+
+  it("rejects a non-integer expected_revision as a 400, not a 500", async () => {
+    // orval drops `type: integer`, so the generated body schema is
+    // zod.number().min(1) and 3.5 validates. It would then reach the int4
+    // column, Postgres would raise rather than match no rows, and a malformed
+    // request would be recorded as a server fault on the one route that cannot
+    // be undone. Same argument parsePathId already makes for the URL ids.
+    const res = await request(app)
+      .delete("/5/findings/91")
+      .send({ expected_revision: 3.5 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls.some((call) => call.startsWith("tx:"))).toBe(false);
+  });
+
+  it("rejects an expected_revision above int4, also as a 400", async () => {
+    const res = await request(app)
+      .delete("/5/findings/91")
+      .send({ expected_revision: 2147483648 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls.some((call) => call.startsWith("tx:"))).toBe(false);
   });
 });

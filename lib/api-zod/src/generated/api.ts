@@ -376,7 +376,8 @@ export const PatchFindingResponse = zod.object({
  * The AI sometimes emits a finding that is not a finding, and a PM can add one by mistake. Before this operation the only way out was to blank the text, which left an empty card in the general contractor's report.
 Hard delete. The row is gone and there is no undo anywhere in the product, which is why the client is expected to confirm first.
 Like patchFinding, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download. Unlike patchFinding it also changes how many findings the report has, so every position after the deleted one shifts up by one. See the 0.10.0 note at the top for why that is safe.
-The finding's extracted frame is deliberately LEFT on the server's disk. It is the only artifact proving what the PM saw, the action has no undo, and no other operation in this API deletes stored media either. Orphaned bytes are the cheaper wrong answer.
+The finding's extracted frame is deliberately LEFT on the server's disk, and it stops being reachable through this API at the same moment. The screenshot route authorizes by matching a request against the stored screenshot_path of the report's findings, so once the row is gone there is no owner and the file answers 404. It survives on the volume for out of band recovery, nothing more. An earlier draft called it the only artifact proving what the PM saw, which a reader would reasonably take to mean the image can still be fetched.
+Retaining it is still the right call: no other operation in this API deletes stored media either, and orphaned bytes are the cheaper wrong answer than destroying the frame on a mistaken tap that has no undo.
 
  * @summary Remove one finding from a report
  */

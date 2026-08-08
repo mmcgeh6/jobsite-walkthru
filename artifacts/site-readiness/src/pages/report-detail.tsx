@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -122,6 +122,22 @@ export function ReportDetail() {
    * screen reader user gets silence and a list that is one item shorter.
    */
   const [deletedNote, setDeletedNote] = useState<string | null>(null);
+
+  /**
+   * Where focus goes when a finding is removed.
+   *
+   * The card that was deleted unmounts with the button that was focused inside
+   * it, so without somewhere to send focus it falls to <body> and a keyboard or
+   * screen reader user is dropped at the top of the document, on the one action
+   * in the product that cannot be undone. The findings heading is the nearest
+   * ancestor that always survives a delete.
+   *
+   * Focusing here rather than on a neighbouring finding's Delete button is
+   * deliberate: landing focus on another DESTRUCTIVE control, immediately after
+   * a destructive action, is how a second delete happens by reflex.
+   */
+  const findingsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const deletedCount = useRef(0);
 
   if (isLoading) {
     return (
@@ -360,7 +376,14 @@ export function ReportDetail() {
         {/* Findings Log */}
         <section>
           <div className="flex items-center mb-6 border-b-2 border-primary pb-2">
-            <h2 className="text-xl font-bold tracking-tight uppercase flex items-center">
+            {/* tabIndex -1 so a delete can hand focus here. Not reachable by
+              tabbing, which is what -1 buys: it is a focus TARGET, not a stop
+              on the way through the page. */}
+            <h2
+              ref={findingsHeadingRef}
+              tabIndex={-1}
+              className="text-xl font-bold tracking-tight uppercase flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
               <Wrench className="w-5 h-5 mr-3" />
               Inspection Log & Findings
             </h2>
@@ -402,26 +425,29 @@ export function ReportDetail() {
                       // announces nothing.
                       aria-pressed={active}
                       onClick={() => setStatusFilter(option.value)}
-                      className="rounded-none font-bold uppercase text-xs min-h-11"
+                      className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
                     >
                       {option.label}
                     </Button>
                   );
                 })}
               </div>
-              {hiddenCount > 0 && (
-                // Visible, not sr-only. A PM who filtered three screens ago and
-                // scrolled back has no other way to tell a short report from a
-                // filtered one, and "where did my findings go" is the support
-                // question this line exists to prevent.
-                <p
-                  aria-live="polite"
-                  className="font-mono text-xs uppercase text-muted-foreground"
-                >
-                  Showing {visibleFindings.length} of {report.findings.length}.{" "}
-                  {hiddenCount} hidden by this filter.
-                </p>
-              )}
+              {/* Always mounted, with the TEXT conditional rather than the
+                element. A live region is registered when it enters the
+                accessibility tree and only announces later mutations, so a
+                region that appears already populated announces nothing on the
+                transition that matters: the first time a filter is applied.
+                Switching back to All would likewise remove the region instead
+                of saying the filter cleared. The deletedNote region above gets
+                this right and this one did not. Found by the design specialist. */}
+              <p
+                aria-live="polite"
+                className="font-mono text-xs uppercase text-muted-foreground min-h-4"
+              >
+                {hiddenCount > 0
+                  ? `Showing ${visibleFindings.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
+                  : ""}
+              </p>
             </div>
           )}
 
@@ -438,14 +464,22 @@ export function ReportDetail() {
             // a PM lands in by deleting the last finding matching an active
             // filter.
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10 space-y-4">
+              {/* Phrased around the filter rather than the predicate. The
+                obvious wording, "No findings are {status}", reads as "No
+                findings are not ready" for the most-used filter of the three,
+                which is a double negative a PM has to read twice. Using the
+                control's own label also keeps the server's enum casing out of
+                the copy. */}
               <p className="font-mono uppercase text-muted-foreground">
-                No findings are {statusFilter.toLowerCase()}.
+                No findings match the{" "}
+                {FILTER_OPTIONS.find((o) => o.value === statusFilter)?.label}{" "}
+                filter.
               </p>
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => setStatusFilter("ALL")}
-                className="rounded-none font-bold uppercase text-xs min-h-11"
+                className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
               >
                 Show all {report.findings.length} findings
               </Button>
@@ -463,11 +497,21 @@ export function ReportDetail() {
                   <FindingEditor
                     report={report}
                     finding={finding}
-                    onDeleted={(removed) =>
+                    onDeleted={(removed) => {
+                      // The counter is not decoration. display_order is
+                      // renumbered after every delete and model-written titles
+                      // repeat, so two deletions can produce the exact same
+                      // sentence. React does not touch the text node when the
+                      // string is unchanged, no mutation is observed, and the
+                      // second deletion announces nothing. The count is
+                      // sr-only-adjacent noise that nobody reads visually and
+                      // makes each announcement a real change.
+                      deletedCount.current += 1;
                       setDeletedNote(
-                        `Deleted finding ${removed.display_order}, ${removed.title}.`,
-                      )
-                    }
+                        `Deleted finding ${removed.display_order}, ${removed.title}. (${deletedCount.current})`,
+                      );
+                      findingsHeadingRef.current?.focus();
+                    }}
                   >
                     <div className="flex flex-col md:flex-row">
                       {/* Image Area */}
