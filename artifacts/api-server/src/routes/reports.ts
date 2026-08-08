@@ -652,6 +652,23 @@ const editorsTable = alias(usersTable, "editors");
  * report would gain a revision, every stored PDF of it would be marked stale,
  * and nothing would actually have changed.
  */
+/**
+ * Is this a revision an int4 column can actually hold?
+ *
+ * orval generates `zod.number()` with no `.int()` for a field declared
+ * `type: integer`, so 3.5, 1e30 and 2147483648 all pass validation, reach
+ * `eq(reports.revision, value)`, and make Postgres raise rather than match zero
+ * rows. That error is not a RollbackWith, so it escapes to the route's catch and
+ * is answered as a 500: a malformed request recorded as a server fault.
+ *
+ * The same argument parsePathId already makes for the ids in the URL, applied to
+ * the guard every write in this API carries. Guarded here rather than in the
+ * spec because regeneration keeps dropping the constraint.
+ */
+function isUsableRevision(value: number): boolean {
+  return Number.isInteger(value) && value <= 2147483647;
+}
+
 class RollbackWith extends Error {
   constructor(readonly outcome: "conflict" | "not-found") {
     super(outcome);
@@ -745,6 +762,11 @@ router.patch(
 
     try {
       const patch = readValidatedBody(req, PatchReportBody);
+
+      if (!isUsableRevision(patch.expected_revision)) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
 
       // Built key by key rather than spread, because absent and null mean
       // different things here and a spread flattens them together.
@@ -906,6 +928,11 @@ router.post(
       }
       const body = parsed.data;
 
+      if (!isUsableRevision(body.expected_revision)) {
+        reject(400, "Invalid expected_revision");
+        return;
+      }
+
       // Normalised BEFORE the transaction, deliberately. Decoding a 12MP HEIC
       // in pure JavaScript takes seconds, and the transaction below holds a row
       // lock on the report for exactly as long as it runs. Doing this inside it
@@ -1060,6 +1087,11 @@ router.patch(
     try {
       const patch = readValidatedBody(req, PatchFindingBody);
 
+      if (!isUsableRevision(patch.expected_revision)) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
       const updates: {
         title?: string;
         location?: string;
@@ -1208,25 +1240,7 @@ router.delete(
     try {
       const body = readValidatedBody(req, DeleteFindingBody);
 
-      // The same argument parsePathId makes for the ids in the URL, applied to
-      // the one guard this destructive route has. orval drops `type: integer`
-      // when it generates the body schema, so DeleteFindingBody is
-      // `zod.number().min(1)` with no `.int()`: 3.5, 1e30 and 2147483648 all
-      // validate. Each of them then reaches `eq(reports.revision, value)`
-      // against an int4 column, Postgres raises rather than returning no rows,
-      // and because that is not a RollbackWith it escapes to the outer catch
-      // and is answered as a 500 with an error-level log. A malformed request
-      // would be recorded as a server fault, on the one route in this product
-      // that cannot be undone.
-      //
-      // Guarded here rather than in the spec because orval will keep dropping
-      // the constraint on every regeneration. The two PATCH bodies carry the
-      // same defect and are NOT fixed here; that is a follow-up card rather
-      // than scope creep into two more routes.
-      if (
-        !Number.isInteger(body.expected_revision) ||
-        body.expected_revision > 2147483647
-      ) {
+      if (!isUsableRevision(body.expected_revision)) {
         res.status(400).json({ error: "Invalid expected_revision" });
         return;
       }
