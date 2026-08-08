@@ -46,6 +46,7 @@ import {
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
+import { calendarDayAt } from "../lib/report-dates";
 import * as Sentry from "@sentry/node";
 import { overProofreadBudget } from "../lib/proofread-throttle";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
@@ -594,6 +595,11 @@ async function buildReportResponse(reportId: number) {
         screenshot_url: f.screenshotPath
           ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
           : null,
+        // A calendar DAY, resolved here so no client ever has to pick a
+        // timezone for it. Sending `f.createdAt.toISOString()` instead is the
+        // conventional shape and is what makes the app and the PDF able to
+        // name different days for the same finding. See report-dates.ts.
+        added_on: calendarDayAt(f.createdAt),
       }),
     ),
     action_items_for_gc: report.actionItemsForGc as string[],

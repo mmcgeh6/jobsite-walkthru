@@ -14,6 +14,7 @@ import {
   MapPin,
   Calendar,
   HardHat,
+  CalendarDays,
   FileText,
   CheckSquare,
   Wrench,
@@ -29,6 +30,7 @@ import {
   SummaryEditor,
 } from "@/components/report-editors";
 import { format } from "date-fns";
+import { formatCalendarDay } from "@/lib/calendar-day";
 
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
@@ -375,6 +377,23 @@ export function ReportDetail() {
                               <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
                                 <HardHat className="w-3 h-3 mr-1.5" />
                                 {finding.trade}
+                              </div>
+                            )}
+                            {/*
+                              The day this finding entered the report, so a GC
+                              re-reading an updated copy can see which items are
+                              new. Card 86bb8wxbu.
+
+                              The word "Added" is not decoration. This card can
+                              already show a video timestamp, and two bare
+                              numbers next to each other is how "11:03" starts
+                              being read as a time of day. The label is what
+                              keeps the two apart.
+                            */}
+                            {formatCalendarDay(finding.added_on) && (
+                              <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
+                                <CalendarDays className="w-3 h-3 mr-1.5" />
+                                Added {formatCalendarDay(finding.added_on)}
                               </div>
                             )}
                           </div>

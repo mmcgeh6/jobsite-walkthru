@@ -2,6 +2,7 @@ import { eq, asc } from "drizzle-orm";
 import { db, reportsTable, findingsTable, projectsTable } from "@workspace/db";
 import type { SiteStatus } from "./status-vocabulary";
 import { orderFindingsForDisplay } from "./finding-order";
+import { calendarDayAt } from "./report-dates";
 
 /**
  * Everything the PDF renderer needs, in a shape that owes nothing to where it
@@ -44,6 +45,21 @@ export interface ReportDocumentFinding {
   trade: string | null;
   /** Absolute path on the mounted disk, or null when extraction failed. */
   screenshotPath: string | null;
+  /**
+   * The `YYYY-MM-DD` calendar day this finding entered the report, already
+   * resolved in the jobsite's timezone.
+   *
+   * A day and not the raw `created_at`, so the renderer never gets to decide
+   * which day an instant belongs to. That decision is made once, in
+   * `report-dates.ts`, and the route serialising `added_on` makes the same call
+   * on the same column, which is what stops the PDF and the app naming
+   * different days for one finding.
+   *
+   * Required rather than optional on purpose: the compiler is what makes every
+   * fixture and every future caller supply it, and a `?` here would let a
+   * renderer silently print nothing.
+   */
+  addedOn: string;
 }
 
 export interface ReportDocument {
@@ -165,6 +181,7 @@ function buildDocument(
         status: f.status as SiteStatus,
         trade: f.trade,
         screenshotPath: f.screenshotPath,
+        addedOn: calendarDayAt(f.createdAt),
       }),
     ),
   };

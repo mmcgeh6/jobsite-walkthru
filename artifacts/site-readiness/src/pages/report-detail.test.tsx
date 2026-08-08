@@ -34,6 +34,7 @@ const finding = (
   status,
   trade: "Concrete",
   screenshot_url: null,
+  added_on: "2026-08-07",
 });
 
 const report = (findings: Finding[]): Report => ({

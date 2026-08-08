@@ -80,6 +80,8 @@ vi.mock("../lib/gemini", () => ({
 
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(async () => 600),
+  // null = "the file carried no on-site date", the pre-card behaviour.
+  getVideoCreationDate: vi.fn(async () => null),
   extractFrame: vi.fn(async () => ({ success: true })),
 }));
 

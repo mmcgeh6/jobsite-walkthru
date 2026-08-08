@@ -492,6 +492,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
       status: "NOT READY" as const,
       trade: null,
       screenshot_url: null,
+      added_on: "2026-08-07",
     };
     arrange();
     const user = userEvent.setup();
@@ -524,6 +525,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
       status: "NOT READY" as const,
       trade: null,
       screenshot_url: null,
+      added_on: "2026-08-07",
     };
     arrange();
     const user = userEvent.setup();

@@ -56,6 +56,32 @@ describe("revisionLine", () => {
     expect(line).not.toContain(String(new Date().getFullYear()));
   });
 
+  it("dates the document by the JOBSITE's day, not the server's", () => {
+    // Cards 86bb8wxjp/86bb8wxbu. 2026-08-08T01:30Z is 8:30pm on the 7th in
+    // Houston. This line used to call toLocaleDateString with no timeZone,
+    // which reads the process clock, and the Dockerfile sets no TZ: production
+    // is UTC. So every report generated in a Texas evening printed tomorrow's
+    // date, on a document a general contractor reads as "when was this looked
+    // at". Shipped for months; found by reading the code, not by a report.
+    expect(
+      revisionLine({
+        revision: 1,
+        updatedAt: new Date("2026-08-08T01:30:00Z"),
+      }),
+    ).toBe("Revision 1  |  Generated August 7, 2026");
+  });
+
+  it("crosses new year with the jobsite rather than with UTC", () => {
+    // 6:30pm on New Year's Eve in Houston is already January 1st in UTC, so a
+    // regression here misfiles the report by a YEAR, not just a day.
+    expect(
+      revisionLine({
+        revision: 2,
+        updatedAt: new Date("2027-01-01T00:30:00Z"),
+      }),
+    ).toBe("Revision 2  |  Updated December 31, 2026");
+  });
+
   it("distinguishes two revisions of one report on the same day", () => {
     // The entire reason this line exists. The old header printed "Report
     // Generated: <date>", which is the same string on both.

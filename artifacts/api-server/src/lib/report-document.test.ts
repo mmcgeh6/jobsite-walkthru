@@ -117,6 +117,10 @@ const finding = {
   status: "NOT READY",
   trade: "Concrete",
   screenshotPath: "/data/frame_1.jpg",
+  // 01:30Z is 8:30pm the PREVIOUS day in Houston. Chosen so the assertion
+  // below fails against a mapper that reads this column in UTC, which is what
+  // the process timezone is in production.
+  createdAt: new Date("2026-01-16T01:30:00Z"),
 };
 
 beforeEach(() => {
@@ -159,6 +163,7 @@ describe("loadReportDocument", () => {
       status: "NOT READY",
       trade: "Concrete",
       screenshotPath: "/data/frame_1.jpg",
+      addedOn: "2026-01-15",
     });
   });
 

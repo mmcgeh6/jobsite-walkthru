@@ -1,0 +1,196 @@
+/**
+ * The one place a timezone is applied to a date on a report. Cards 86bb8wxjp
+ * and 86bb8wxbu.
+ *
+ * A report shows a general contractor three dates: when the walkthrough was
+ * filmed, when each finding was added, and when the document was generated. A
+ * database stores an instant, not a day, so turning one into "August 7" means
+ * choosing a timezone, and until this module the code never chose. `revisionLine`
+ * called `toLocaleDateString("en-US", ...)` with no `timeZone`, which uses the
+ * process clock; the Dockerfile sets no `TZ`, so production is UTC. A jobsite
+ * filmed at 7pm in Houston is 00:00 the next day in UTC, so every report
+ * generated in a Texas evening has been printing the wrong day.
+ *
+ * What must agree between the PDF and the app is the DAY, not the presentation.
+ * The day is decided here, once, on the server, and travels as a `YYYY-MM-DD`
+ * string. Each surface is then free to render "August 7, 2026" or "Aug 7"
+ * without that being a disagreement.
+ *
+ * **Do not "fix" any of this by setting `TZ` in the Dockerfile.** That is the
+ * tempting reading of the problem and it breaks something else: node-postgres
+ * parses a naive `timestamp` using the process timezone, and the Dropbox
+ * sweeper's arithmetic depends on that being UTC (see the header of
+ * `dropbox-sync-store.ts`). The timezone belongs to the RENDERING of a report,
+ * not to the process.
+ */
+
+/**
+ * The timezone every date on a report is measured in.
+ *
+ * Texas Metal Equipment is in Houston and every jobsite is in Texas, so one
+ * constant is the honest model. A per-project column was considered and
+ * rejected: nothing could populate it. A PM will not type a timezone during an
+ * upload, so the column would default to Central anyway and only add a new way
+ * to be wrong.
+ */
+export const REPORT_TIME_ZONE = "America/Chicago";
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/** The earliest day a walkthrough could plausibly have been filmed. */
+const EARLIEST_PLAUSIBLE_DAY = "2000-01-01";
+
+/** How far a camera clock may run ahead of ours before we stop believing it. */
+const FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+
+const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * The `YYYY-MM-DD` calendar day an instant fell on at the jobsite.
+ *
+ * `formatToParts` and an explicitly assembled string, rather than a locale that
+ * happens to emit ISO order. `en-CA` would return "2026-08-07" today and that is
+ * a property of a locale database, not a contract.
+ *
+ * `2-digit` on both month and day is load bearing. With `numeric` the month
+ * comes back as "8", which produces "2026-8-07": still truthy, still a string,
+ * and it silently breaks both `formatCalendarDay` and the lexicographic
+ * comparison in `isPlausibleCaptureDay`.
+ *
+ * Throws on an invalid Date, via `formatToParts`. That is the right failure:
+ * every caller reads from a column drizzle has already parsed, or has validated
+ * the value first, so an invalid instant here is a bug and a loud one beats a
+ * plausible wrong day on a client deliverable.
+ *
+ * @param timeZone FOR TESTS ONLY. It is not groundwork for per-project
+ * timezones; that design was considered and rejected (see REPORT_TIME_ZONE).
+ */
+export function calendarDayAt(
+  instant: Date,
+  timeZone: string = REPORT_TIME_ZONE,
+): string {
+  // `formatToParts()` called with undefined formats THE CURRENT INSTANT, and
+  // that is not a hypothetical: a fixture missing this field produced today's
+  // date and the assertion it broke had nothing to do with dates. A caller who
+  // loses the value gets a date that is silently, plausibly wrong on a client's
+  // PDF, which is the whole defect class this module exists to close. The type
+  // says `Date`, and a type is not a runtime guarantee at a database boundary.
+  if (!(instant instanceof Date)) {
+    throw new TypeError(`calendarDayAt needs a Date, got ${typeof instant}`);
+  }
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(instant);
+
+  const value = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((part) => part.type === type)?.value ?? "";
+
+  const day = `${value("year")}-${value("month")}-${value("day")}`;
+  if (!CALENDAR_DAY.test(day)) {
+    throw new Error(`calendarDayAt produced a non-ISO day: ${day}`);
+  }
+  return day;
+}
+
+/**
+ * "2026-08-07" -> "August 7, 2026".
+ *
+ * Deliberately never constructs a Date. `new Date("2026-08-07")` is UTC
+ * midnight, and formatting that back in any negative-offset zone returns
+ * August 6, which is this module's own bug reintroduced one layer down. Parsing
+ * the three numbers out and indexing a month name cannot do that.
+ *
+ * Throws on anything that is not a real calendar day. The input is always
+ * either `calendarDayAt` output or a value the API validated, so a malformed
+ * one means a bug upstream, and a client's PDF is the wrong place to absorb it
+ * quietly.
+ */
+export function formatCalendarDay(day: string): string {
+  const match = CALENDAR_DAY.exec(day);
+  if (!match) throw new Error(`Not a YYYY-MM-DD calendar day: ${day}`);
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const dayOfMonth = Number(match[3]);
+
+  // The shape test above accepts 2026-13-01 and 2026-02-30, so the values have
+  // to be checked too. Round-tripping through Date is what catches February 30
+  // without a table of month lengths: Date normalises it to March 2, so the day
+  // it reads back differs from the one asked for.
+  const probe = new Date(Date.UTC(year, month - 1, dayOfMonth));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== dayOfMonth
+  ) {
+    throw new Error(`Not a real calendar day: ${day}`);
+  }
+
+  return `${MONTH_NAMES[month - 1]} ${dayOfMonth}, ${year}`;
+}
+
+/**
+ * Which on-site date a new report gets: the file's, then the narration's, then
+ * none. Card 86bb8wxjp.
+ *
+ * Exported and pure for the same reason `revisionLine` and `findingHeading`
+ * are: it is the acceptance criterion of a card, and the alternative is
+ * asserting it through a pipeline harness that mocks Gemini, ffmpeg, the PDF
+ * renderer and the database, where a passing test proves very little.
+ *
+ * The file beats the narration because it is there whether or not anyone
+ * remembered to say a date out loud, and because a walkthrough is filmed days
+ * before it is uploaded. Neither source means NULL, never the upload date: a
+ * blank prompts the PM to fill it in and a wrong date does not.
+ *
+ * Returns the DISPLAY form, because `reports.walkthrough_date` is free text
+ * that the PDF prints verbatim, and a narrated date reads that way too.
+ */
+export function resolveWalkthroughDate(
+  filmedOn: string | null,
+  narrated: string | null,
+): string | null {
+  if (filmedOn) return formatCalendarDay(filmedOn);
+  return narrated;
+}
+
+/**
+ * Could a walkthrough plausibly have been filmed on this day?
+ *
+ * Video metadata is not trustworthy input. An empty container tag decodes to
+ * the epoch, and a camera with a dead battery-backed clock reports 1970 or
+ * worse. Writing either onto a client report is worse than writing nothing,
+ * because nothing prompts the PM to fill it in and a wrong date does not.
+ *
+ * Both bounds are compared as strings, which is exact for zero-padded ISO days
+ * and is the reason `calendarDayAt` pads.
+ *
+ * What this deliberately does NOT catch: an iOS re-encode that rewrites
+ * `creation_time` to the transcode moment, which is roughly the upload moment.
+ * That is indistinguishable from a genuine same-day walkthrough, so no guard
+ * can separate them. It is a known limit, recorded rather than papered over.
+ */
+export function isPlausibleCaptureDay(day: string, now: Date): boolean {
+  if (!CALENDAR_DAY.test(day)) return false;
+  // Measured at the jobsite, not in UTC: at 01:30Z the Houston day is still
+  // yesterday, and a tolerance computed in UTC would be a day too generous.
+  const latest = calendarDayAt(new Date(now.getTime() + FUTURE_TOLERANCE_MS));
+  return day >= EARLIEST_PLAUSIBLE_DAY && day <= latest;
+}

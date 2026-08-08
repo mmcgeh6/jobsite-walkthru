@@ -4,6 +4,7 @@ import path from "path";
 import fs from "fs";
 import ffmpegStatic from "ffmpeg-static";
 import { logger } from "./logger";
+import { resolveCreationDay } from "./video-creation-date";
 
 // execFile, not spawn: neither call here streams anything. ffprobe prints one
 // short number and ffmpeg writes its frame to a file, so there is no output to
@@ -124,11 +125,60 @@ export async function getVideoDuration(videoPath: string): Promise<number> {
   }
 }
 
+/**
+ * The calendar day the walkthrough was filmed, read from the video container,
+ * or null when the file does not say. Card 86bb8wxjp.
+ *
+ * Shares the shape of `getVideoDuration` above deliberately: same
+ * `execFileAsync`, same `FFPROBE_TIMEOUT_MS`, same warn-and-carry-on rather
+ * than throw, because a report that generates without an on-site date is far
+ * better than one that does not generate. It differs in two ways worth naming:
+ * it keeps the tag KEYS (`getVideoDuration` uses `nokey=1` because it wants one
+ * bare number, this needs to tell two tags apart), and it returns null rather
+ * than 0 for "unknown", since 0 is a real duration but there is no day that
+ * means "no day".
+ *
+ * All of the parsing lives in `video-creation-date.ts`, where it is tested
+ * without a subprocess. This function is only the part that cannot be tested on
+ * a machine with no ffprobe, and it is deliberately as thin as that split
+ * allows.
+ */
+export async function getVideoCreationDate(
+  videoPath: string,
+  now: Date = new Date(),
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      FFPROBE_BIN,
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        `format_tags=creation_time,com.apple.quicktime.creationdate`,
+        "-of",
+        "default=noprint_wrappers=1",
+        videoPath,
+      ],
+      { encoding: "utf8", timeout: FFPROBE_TIMEOUT_MS },
+    );
+    return resolveCreationDay(stdout, now);
+  } catch (err) {
+    // Not silent, and not fatal. Without ffprobe the on-site date falls back to
+    // whatever the PM said in the narration, which is exactly the behaviour
+    // that existed before this function.
+    logger.warn(
+      { err, videoPath },
+      "ffprobe failed; on-site date will fall back to the narrated date",
+    );
+    return null;
+  }
+}
+
 export async function extractFrame(
   videoPath: string,
   timestamp: string,
   outputPath: string,
-  videoDuration: number
+  videoDuration: number,
 ): Promise<{ success: boolean; note?: string }> {
   const seconds = timestampToSeconds(timestamp);
 
@@ -191,6 +241,9 @@ export async function extractFrame(
       );
     }
 
-    return { success: false, note: `Frame extraction failed for timestamp ${timestamp}` };
+    return {
+      success: false,
+      note: `Frame extraction failed for timestamp ${timestamp}`,
+    };
   }
 }

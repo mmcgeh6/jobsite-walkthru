@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.8.0
+ * OpenAPI spec version: 0.9.0
  */
 export interface HealthStatus {
   status: string;
@@ -367,6 +367,14 @@ export interface Finding {
      * @nullable
      */
   screenshot_url?: string | null;
+  /**
+     * The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.
+  A DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite's timezone (America/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.
+  NOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or "11:03" reads as a time of day.
+  Findings that predate this field carry their report's creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.
+     * @pattern ^\d{4}-\d{2}-\d{2}$
+     */
+  added_on: string;
 }
 
 export type ReportOverallStatus = typeof ReportOverallStatus[keyof typeof ReportOverallStatus];

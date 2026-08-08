@@ -2,6 +2,34 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.9.0 adds ONE field, Finding.added_on, and it is required on the way OUT
+  # only: the server always sends it and no request body gains anything, so an
+  # old bundle ignores a field it does not read and a new bundle against an old
+  # API renders nothing where the date would go. Additive in both directions.
+  # Cards 86bb8wxbu and 86bb8wxjp.
+  #
+  # It is a `format: date` calendar day, NOT an instant, and that is the point
+  # of the release rather than an implementation detail. The server decides
+  # which day an instant belongs to, once, in the jobsite's timezone
+  # (America/Chicago), and every surface renders the day it is given. Sending an
+  # instant instead would make each client choose a timezone, and two clients
+  # choosing differently is how the app and the PDF come to name different days
+  # for the same finding.
+  #
+  # This release also CHANGES A DATE ALREADY PRINTED. The revision line took its
+  # day from the process clock, and the Dockerfile sets no TZ, so production
+  # rendered it in UTC: a report generated at 7pm in Houston printed the next
+  # day. It now renders in America/Chicago like everything else. No schema diff,
+  # so nothing typechecks differently.
+  #
+  # WHAT THIS DEPLOY DOES NOT DO: it does not touch any PDF already on disk.
+  # ensureFreshPdf treats a stored file as current when pdf_revision equals the
+  # row's revision, and a code change moves neither, so every report rendered
+  # before this ships keeps serving the UTC date and no ADDED line until its
+  # next edit. Same mechanism, and the same measurement, as the 0.7.0 note
+  # below. Tracked as card 86bb9bv7c, which owns the repair for all of them; a
+  # migration cannot do it, for the reason that note gives.
+  #
   # 0.8.0 adds ONE operation, proofreadText, and three schemas. Nothing existing
   # changes shape, so it is additive in both directions: an old bundle never
   # calls it, and a new bundle against an old API gets a 404 on the check and is
@@ -128,7 +156,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.8.0
+  version: 0.9.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1507,6 +1535,38 @@ components:
         screenshot_url:
           type: ["string", "null"]
           description: URL to the extracted frame screenshot
+        added_on:
+          type: string
+          # `pattern` and NOT `format: date`, which is the obvious choice and is
+          # actively wrong here. orval turns `format: date` into
+          # `zod.coerce.date()`, and coercing "2026-08-07" gives midnight UTC;
+          # rendering that Date back in any negative-offset zone returns
+          # August 6. That is the exact defect this field exists to remove,
+          # reintroduced by the code generator. A pattern keeps it a string all
+          # the way to the renderer and validates the shape on the way past.
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: >-
+            The calendar day this finding entered the report, YYYY-MM-DD. What
+            tells a general contractor which items are new since the copy they
+            already have.
+
+            A DAY, not an instant, and that is deliberate. The server converts
+            the stored timestamp once, in the jobsite's timezone
+            (America/Chicago), so every surface renders the day it was given. If
+            this were an instant each client would pick its own timezone, and
+            two clients picking differently is how the app and the PDF come to
+            name different days for the same finding.
+
+            NOT the same time value as `timestamp` above, and the two must never
+            be merged or substituted. `timestamp` is a position in the
+            walkthrough video, which TME uses to scrub back to the moment in the
+            footage; this is when the item appeared in the document. A finding a
+            PM added by hand has this and has no `timestamp`. Any renderer
+            showing both must label them, or "11:03" reads as a time of day.
+
+            Findings that predate this field carry their report's creation date,
+            backfilled in migration 0011. That is the closest true answer
+            available, not a guess.
       required:
         - id
         - display_order
@@ -1515,6 +1575,7 @@ components:
         - location
         - description
         - status
+        - added_on
 
     Report:
       type: object

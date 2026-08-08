@@ -77,6 +77,9 @@ vi.mock("@workspace/db", () => {
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn(), ai: {} }));
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(),
+  // Returns null: "the file carried no date", which is the pre-card
+  // behaviour and keeps these tests asserting what they were written for.
+  getVideoCreationDate: vi.fn(async () => null),
   extractFrame: vi.fn(),
 }));
 vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
