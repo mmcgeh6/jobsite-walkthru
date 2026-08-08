@@ -8,10 +8,18 @@ info:
   # API renders nothing where the date would go. Additive in both directions.
   # Cards 86bb8wxbu and 86bb8wxjp.
   #
-  # It is a `format: date` calendar day, NOT an instant, and that is the point
-  # of the release rather than an implementation detail. The server decides
-  # which day an instant belongs to, once, in the jobsite's timezone
-  # (America/Chicago), and every surface renders the day it is given. Sending an
+  # It is a calendar DAY, not an instant, and that is the point of the release
+  # rather than an implementation detail. (Deliberately not naming the OpenAPI
+  # keyword that spells that: the field's own comment forbids it, because orval
+  # turns it into a date coercion that reintroduces the bug. The schema comment
+  # is the only place it should appear, and there only as the thing not to do.)
+  #
+  # The server decides which day an instant belongs to, once, in the jobsite's
+  # timezone (America/Chicago), and both renderers of THIS FIELD print the day
+  # they are given. (Narrower than "every surface": the app still formats
+  # report.created_at and report.updated_at from raw instants in the viewer's
+  # timezone, which predates this rule and is a follow-up, not a claim made
+  # here.) Sending an
   # instant instead would make each client choose a timezone, and two clients
   # choosing differently is how the app and the PDF come to name different days
   # for the same finding.
@@ -21,6 +29,16 @@ info:
   # rendered it in UTC: a report generated at 7pm in Houston printed the next
   # day. It now renders in America/Chicago like everything else. No schema diff,
   # so nothing typechecks differently.
+  #
+  # It also changes the PROVENANCE of an existing field without changing its
+  # type, which is the hazard the 0.7.0 note below calls out: Report.walkthrough_date
+  # is now the day the video file says it was filmed, when the container carries
+  # one and it is believable, falling back to the date the model transcribed
+  # from the narration and then to null. Never the upload date. So a report can
+  # now carry an on-site date even when the PM never said one out loud, and the
+  # value a client reads back is often not what any model transcribed. Still
+  # free text, still printed verbatim. No schema diff, so nothing typechecks
+  # differently. Card 86bb8wxjp.
   #
   # WHAT THIS DEPLOY DOES NOT DO: it does not touch any PDF already on disk.
   # ensureFreshPdf treats a stored file as current when pdf_revision equals the

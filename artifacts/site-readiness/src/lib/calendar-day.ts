@@ -10,6 +10,19 @@
  * to name different days for the same finding.
  *
  * So there is deliberately no timezone logic here, and there must never be any.
+ *
+ * **The server twin is `artifacts/api-server/src/lib/report-dates.ts`.** They
+ * share a contract (the YYYY-MM-DD day) and deliberately NOT a failure mode:
+ * that one throws, because it feeds a client PDF where a wrong date is worse
+ * than a failed render; this one returns null, because it feeds one chip on a
+ * card that still reads fine without it. They are duplicated on purpose. There
+ * is no workspace package that could hold this: `api-zod` and
+ * `api-client-react` are generated and must not be hand-edited, `api-spec` has
+ * no runtime code, and `db` pulls in `pg`, which does not belong in a browser
+ * bundle. A new package for twenty-five lines with opposite failure contracts
+ * costs more than the copy. Presentation may also legitimately differ per
+ * surface ("August 7, 2026" against "Aug 7"); only the DAY has to agree, and
+ * the server is what decides that.
  */
 
 const MONTH_NAMES = [

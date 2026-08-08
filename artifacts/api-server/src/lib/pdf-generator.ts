@@ -260,6 +260,15 @@ const FINDING_DETAIL_MIN_HEIGHT = 87;
  * 72 + 14.40 = 86.4, rounded up. That preserves the margin the 72 already
  * carried rather than spending it, which matters because the slack is what
  * absorbs a wrapped LOCATION value.
+ *
+ * NOT COVERED BY A TEST, and said plainly so "measured, not tuned" above does
+ * not read as "guarded". Reverting this to 72 leaves all 32 pagination tests
+ * passing: the reserve test catches gross drift (zeroing the constant goes red
+ * on the 5-finding shape) but not a 15pt shortfall. A boundary fixture that
+ * pinned the exact value would break on any legitimate layout change, which is
+ * why there isn't one. What a wrong reserve produces here is not a crash but a
+ * finding card silently split across two sheets, so if this number is ever
+ * changed, re-measure rather than trusting the suite.
  */
 
 /**

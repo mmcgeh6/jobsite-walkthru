@@ -276,3 +276,63 @@ describe("ReportDetail findings order", () => {
     expect(status).not.toHaveTextContent(/moved/i);
   });
 });
+
+// Card 86bb8wxbu. The chip is the only user-visible output of that card, and it
+// shipped with no test at all: deleting the whole JSX block left 256 of 256
+// frontend tests passing. `formatCalendarDay` was unit tested and the WIRING
+// was not, so the chip could be dropped, mislabelled, or fed the wrong field
+// and the suite stayed green. Found by the testing specialist, by deletion.
+describe("ReportDetail finding added date", () => {
+  it("shows the day the finding was added, labelled", async () => {
+    stubReport(report([finding(11, 1, "NOT READY", "Slab undercut")]));
+
+    renderWithClient(<ReportDetail />);
+
+    // Asserted through the <time> element rather than as one string, because
+    // the label and the date are deliberately separate nodes: the date is
+    // machine-readable and carries its raw value in dateTime.
+    const when = await screen.findByText("August 7, 2026");
+    expect(when.tagName).toBe("TIME");
+    expect(when).toHaveAttribute("dateTime", "2026-08-07");
+
+    // The label is load bearing, not decoration. This card already shows
+    // "00:42", a position in the video, and two unlabelled numbers on one card
+    // is how a GC reads a timestamp as a time of day. Asserted on the chip's
+    // whole text so a dropped label fails here.
+    expect(when.parentElement?.textContent?.replace(/\u00a0/g, " ")).toContain(
+      "Added August 7, 2026",
+    );
+  });
+
+  it("renders the formatted day, never the raw stored value", async () => {
+    stubReport(report([finding(11, 1, "NOT READY", "Slab undercut")]));
+
+    renderWithClient(<ReportDetail />);
+
+    await screen.findByText("August 7, 2026");
+    // The raw day is allowed in the dateTime ATTRIBUTE, and must not be the
+    // visible text: a GC reads this page.
+    expect(screen.queryByText("2026-08-07")).not.toBeInTheDocument();
+  });
+
+  it("omits the chip rather than printing a day that does not exist", async () => {
+    // The API contract says added_on is required and well formed, so this is
+    // the contract-broke branch. It must cost the PM one chip, not the page.
+    stubReport(
+      report([
+        {
+          ...finding(11, 1, "NOT READY", "Slab undercut"),
+          added_on: "2026-02-31",
+        },
+      ]),
+    );
+
+    renderWithClient(<ReportDetail />);
+
+    // The card still renders.
+    expect(await screen.findByText(/Slab undercut/i)).toBeInTheDocument();
+    // The chip does not.
+    expect(screen.queryByText(/February 31/)).not.toBeInTheDocument();
+    expect(document.querySelector("time")).toBeNull();
+  });
+});

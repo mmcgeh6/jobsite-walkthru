@@ -190,11 +190,19 @@ describe("isPlausibleCaptureDay", () => {
       "2026-01-01",
       "1999-12-31",
     ];
+    // The counter is the live recorder. Without it, an
+    // isPlausibleCaptureDay that rejected EVERYTHING would satisfy this test
+    // with zero assertions executed, and a green vacuous test is worse than no
+    // test: it reads as coverage. Only 2 of the 9 candidates reach the
+    // assertion under this `now`, so the loop was already close to empty.
+    let accepted = 0;
     for (const day of candidates) {
       if (isPlausibleCaptureDay(day, now)) {
+        accepted += 1;
         expect(() => formatCalendarDay(day)).not.toThrow();
       }
     }
+    expect(accepted).toBeGreaterThan(0);
   });
 });
 

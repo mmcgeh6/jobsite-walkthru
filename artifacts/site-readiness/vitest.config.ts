@@ -77,5 +77,26 @@ export default defineConfig({
     // relies on this, so a test that forgets to clean up cannot leak its
     // stub into the next one.
     unstubGlobals: true,
+    env: {
+      // Pinned as a GUARD, matching artifacts/api-server/vitest.config.ts.
+      //
+      // Every date this product shows has to be the jobsite's day, and the way
+      // that breaks is formatting with the process clock rather than an
+      // explicit rule. Under UTC those two agree, so a test written to catch
+      // it passes anyway. CI runs ubuntu-latest, which is UTC, so the guard was
+      // dead in the only place it has to work.
+      //
+      // Measured on this branch: with calendar-day.ts reverted to
+      // `format(new Date(day), ...)` — the exact implementation its header
+      // forbids — the suite passed 9 of 9 under UTC. That implementation
+      // renders August 6 for August 7 for every user of this tool, all of whom
+      // are in Central time.
+      //
+      // America/Chicago rather than an arbitrary negative offset: it is where
+      // the client is, so a test that depends on it is telling the truth about
+      // production. If a test starts failing because of this line, it has
+      // found a real timezone dependency.
+      TZ: "America/Chicago",
+    },
   },
 });

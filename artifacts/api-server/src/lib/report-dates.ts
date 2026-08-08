@@ -16,6 +16,11 @@
  * string. Each surface is then free to render "August 7, 2026" or "Aug 7"
  * without that being a disagreement.
  *
+ * **The browser twin is `artifacts/site-readiness/src/lib/calendar-day.ts`**,
+ * which renders the day this module resolves. It duplicates the formatting and
+ * deliberately returns null where this one throws; see its header for why the
+ * copy is correct rather than lazy.
+ *
  * **Do not "fix" any of this by setting `TZ` in the Dockerfile.** That is the
  * tempting reading of the problem and it breaks something else: node-postgres
  * parses a naive `timestamp` using the process timezone, and the Dropbox
@@ -145,8 +150,20 @@ export function formatCalendarDay(day: string): string {
  * Round-tripping through Date is what catches February 30 without a table of
  * month lengths: Date normalises it to March 2, so the day it reads back
  * differs from the one asked for.
+ *
+ * Not exported: its only callers are the two functions above, and widening the
+ * module surface for an implementation detail is what turns a date module into
+ * a grab bag.
+ *
+ * One documented quirk, unreachable today and recorded so nobody "fixes" one
+ * copy of this predicate and not the other: `Date.UTC` maps years 0-99 to
+ * 1900-1999, so days in years 0001-0099 read back as not real. Nothing can
+ * produce one — `calendarDayAt` cannot emit a 2-digit year past the 4-digit
+ * CALENDAR_DAY regex, and isPlausibleCaptureDay floors at 2000-01-01 — but if
+ * that floor is ever relaxed, the server THROWS here where the frontend twin
+ * returns null.
  */
-export function isRealCalendarDay(day: string): boolean {
+function isRealCalendarDay(day: string): boolean {
   const match = CALENDAR_DAY.exec(day);
   if (!match) return false;
 

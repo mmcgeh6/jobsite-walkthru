@@ -21,6 +21,36 @@ const execFileAsync = promisify(execFile);
 const FFMPEG_TIMEOUT_MS = 30_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
 
+/**
+ * How much ffprobe output we are willing to hold in memory, per call.
+ *
+ * execFile defaults to 1MB, and that default is not free here: when the child
+ * fails, Node attaches everything it captured to the error as `err.stdout`, and
+ * pino serialises the whole error object. Since these probes now read TAG
+ * VALUES out of a file a PM uploaded, a crafted container with an oversized
+ * creation_time tag writes up to a megabyte of arbitrary bytes into production
+ * logs, once per upload. Both halves were measured by the security specialist:
+ * `err.stdout` came back at exactly 1,048,576 characters, and this repo's pino
+ * config put all of it on one line.
+ *
+ * 64KB is far above anything real (a duration is a number; the two date tags
+ * are about 25 characters each) and far below a useful log-flooding primitive.
+ * Overflow raises ERR_CHILD_PROCESS_STDIO_MAXBUFFER, which both callers already
+ * treat as "unknown", which is the correct outcome.
+ *
+ * KNOWN TRADEOFF, stated because the number above was sized against stdout and
+ * this is the stream that actually varies: maxBuffer bounds stdout and stderr
+ * SEPARATELY, and `-v error` still lets a corrupt container emit decoder errors
+ * on stderr. 64KB is roughly 800 such lines where the old 1MB default was
+ * roughly 13,000, so a badly truncated phone upload that used to yield a
+ * duration can now overflow instead. The consequence is degradation, not
+ * breakage: getVideoDuration returns 0 and the beyond-duration bounds check is
+ * skipped, exactly as it does when ffprobe is missing entirely. Accepted,
+ * because the alternative is a megabyte of attacker-chosen bytes per upload
+ * reaching the logs. Raised by red team.
+ */
+const FFPROBE_MAX_BUFFER = 64 * 1024;
+
 function isRunnable(bin: string): boolean {
   try {
     // execFileSync (no shell) + a finite timeout: this runs at module load and
@@ -84,6 +114,36 @@ export function checkFfmpegAvailability(): FfmpegAvailability {
   };
 }
 
+/**
+ * The one field of a failed probe that is safe to log.
+ *
+ * Never the error itself, and never `err.message` for an exec failure either:
+ * Node builds that message from the command line and can append captured
+ * stderr. A code carries none of the child's bytes and says what an operator
+ * needs.
+ *
+ * The timeout case is special and is why this is a function rather than a
+ * property read. **Async `execFile` does NOT set `code: "ETIMEDOUT"`** — that
+ * is `execFileSync`. On timeout it kills the child and produces
+ * `code: null, killed: true, signal: "SIGTERM"`, so a naive `String(err.code)`
+ * logs the literal string "null" for the single failure this probe's 15 second
+ * bound exists to surface. Measured on Node 22, and it was exactly what the
+ * first version of this helper did: the repair that stopped logging the raw
+ * error also threw away the only evidence that a binary was wedged, on a path
+ * that can cost 30 seconds per upload across the two probes.
+ *
+ * `signal` is an enum Node chooses, never attacker-influenced, so it is safe
+ * to surface alongside.
+ */
+function probeErrorCode(err: unknown): string {
+  if (!err || typeof err !== "object") return "unknown";
+  const e = err as { code?: unknown; killed?: unknown; signal?: unknown };
+  // Checked BEFORE `code`, because on a timeout `code` is null and would win.
+  if (e.killed === true) return `timeout:${String(e.signal ?? "unknown")}`;
+  if ("code" in e && e.code != null) return String(e.code);
+  return "unknown";
+}
+
 export function timestampToSeconds(ts: string): number {
   const parts = ts.split(":").map(Number);
   if (parts.length === 2) {
@@ -107,7 +167,11 @@ export async function getVideoDuration(videoPath: string): Promise<number> {
         "default=noprint_wrappers=1:nokey=1",
         videoPath,
       ],
-      { encoding: "utf8", timeout: FFPROBE_TIMEOUT_MS },
+      {
+        encoding: "utf8",
+        timeout: FFPROBE_TIMEOUT_MS,
+        maxBuffer: FFPROBE_MAX_BUFFER,
+      },
     );
     const output = stdout.trim();
     const duration = parseFloat(output);
@@ -117,8 +181,13 @@ export async function getVideoDuration(videoPath: string): Promise<number> {
   } catch (err) {
     // Not silent: without ffprobe the duration is unknown, the timestamp bounds
     // check is skipped, and extraction still runs. Worth a warning, not a throw.
+    // The code ONLY: never the error object, and never `err.message` either.
+    // Node attaches the captured child output to the error as `err.stdout`,
+    // and that output is now attacker-influenced (see FFPROBE_MAX_BUFFER).
+    // maxBuffer bounds how much of it there can be; this is what keeps it out
+    // of the logs entirely.
     logger.warn(
-      { err, videoPath },
+      { code: probeErrorCode(err), videoPath },
       "ffprobe failed; video duration unknown, timestamp bounds check will be skipped",
     );
     return 0;
@@ -159,7 +228,11 @@ export async function getVideoCreationDate(
         "default=noprint_wrappers=1",
         videoPath,
       ],
-      { encoding: "utf8", timeout: FFPROBE_TIMEOUT_MS },
+      {
+        encoding: "utf8",
+        timeout: FFPROBE_TIMEOUT_MS,
+        maxBuffer: FFPROBE_MAX_BUFFER,
+      },
     );
     return resolveCreationDay(stdout, now);
   } catch (err) {
@@ -167,7 +240,7 @@ export async function getVideoCreationDate(
     // whatever the PM said in the narration, which is exactly the behaviour
     // that existed before this function.
     logger.warn(
-      { err, videoPath },
+      { code: probeErrorCode(err), videoPath },
       "ffprobe failed; on-site date will fall back to the narrated date",
     );
     return null;
