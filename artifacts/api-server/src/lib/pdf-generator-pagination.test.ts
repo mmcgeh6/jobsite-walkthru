@@ -11,9 +11,9 @@ import {
 } from "./pdf-generator";
 import type { ReportDocument } from "./report-document";
 
-// Regression: ISSUE-001 - the page footer appended a blank page per page.
-// Found by /qa on 2026-08-05.
-// Report: .gstack/qa-reports/qa-report-127-0-0-1-2026-08-05.md
+// Regression: the page footer appended a blank page per page. Found on
+// 2026-08-05 by driving the running app in a browser, which is the only place
+// it was visible: every unit test here passed against the doubled output.
 //
 // What this file protects: how many pages the general contractor's deliverable
 // has, that none of them is blank, and that the footer is on the page whose
