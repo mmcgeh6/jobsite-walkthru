@@ -135,17 +135,23 @@ describe("guardEdits, counting occurrences", () => {
     expect(edits).toHaveLength(MAX_OCCURRENCES_PER_SUGGESTION);
   });
 
-  it("drops a suggestion that occurs too often to be addressable", () => {
+  it("caps a suggestion that occurs too often, rather than dropping it", () => {
     // The realistic bad case: the model decides every "e" should be "é". Legal,
-    // survives every other check, and would hand a PM fifty single-letter
-    // toggles on a phone.
+    // survives every other check, and would hand a PM a screenful of
+    // single-letter toggles on a phone.
+    //
+    // Capped and FLAGGED, not dropped. An earlier version dropped the whole
+    // suggestion, which the client reads as "checked, nothing wrong" and saves
+    // silently; see the repair test at the bottom of this file for what that
+    // cost. Keeping the first few is the version a PM can act on.
     const description = Array(MAX_OCCURRENCES_PER_SUGGESTION + 1)
       .fill("teh")
       .join(" ");
-    const { edits } = guardEdits({ description }, [
+    const { edits, truncated } = guardEdits({ description }, [
       edit("description", "teh", "the"),
     ]);
-    expect(edits).toEqual([]);
+    expect(edits).toHaveLength(MAX_OCCURRENCES_PER_SUGGESTION);
+    expect(truncated).toBe(true);
   });
 });
 
@@ -447,5 +453,55 @@ describe("guardEdits respects the response contract", () => {
       MAX_EDITS_PER_FIELD * PROOFREAD_FIELDS.length,
     );
     expect(() => ProofreadTextResponse.parse(guarded)).not.toThrow();
+  });
+});
+
+describe("guardEdits, defects found in the repairs themselves", () => {
+  const reasoned = (reason: string): ModelEdit => ({
+    field: "title",
+    before: "teh",
+    after: "the",
+    reason,
+  });
+
+  it("does not cut a chatty reason in the middle of a character", () => {
+    // A plain slice(0, 80) is the same bug toCodePointBoundary exists to
+    // prevent a hundred lines up, and it slips past the outgoing zod too: half
+    // an emoji is still one unit long, so .max(80) accepts it and a
+    // replacement character reaches the PM. The earlier test used only
+    // "z".repeat(), which is pure ASCII and can never catch this.
+    const essay =
+      "z".repeat(proofreadTextResponseEditsItemReasonMax - 1) + "\u{1F600}";
+    const { edits } = guardEdits({ title: "teh" }, [reasoned(essay)]);
+
+    expect(edits).toHaveLength(1);
+    expect(hasLoneSurrogate(edits[0].reason ?? "")).toBe(false);
+    expect((edits[0].reason ?? "").length).toBeLessThanOrEqual(
+      proofreadTextResponseEditsItemReasonMax,
+    );
+  });
+
+  it("says it stopped counting rather than dropping a very common typo", () => {
+    // MAX_OCCURRENCES_PER_SUGGESTION and MAX_EDITS_PER_FIELD are both 10, and
+    // the first version dropped the whole suggestion past the occurrence cap.
+    // The client reads an empty edits array as "checked, nothing wrong" and
+    // saves without a word, so a PM who made the same typo ELEVEN times
+    // instead of ten got a silent save with eleven misspellings.
+    const once = Array(MAX_OCCURRENCES_PER_SUGGESTION).fill("teh").join(" ");
+    const again = Array(MAX_OCCURRENCES_PER_SUGGESTION + 1)
+      .fill("teh")
+      .join(" ");
+    const model: ModelEdit[] = [
+      { field: "description", before: "teh", after: "the", reason: null },
+    ];
+
+    const atCap = guardEdits({ description: once }, model);
+    const overCap = guardEdits({ description: again }, model);
+
+    expect(atCap.edits).toHaveLength(MAX_OCCURRENCES_PER_SUGGESTION);
+    expect(atCap.truncated).toBe(false);
+    // One more occurrence must not invert the outcome into silence.
+    expect(overCap.edits.length).toBeGreaterThan(0);
+    expect(overCap.truncated).toBe(true);
   });
 });

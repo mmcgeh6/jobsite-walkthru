@@ -194,6 +194,30 @@ function toCodePointBoundary(
  * Splitting also means the client never slices this text, so it cannot
  * reintroduce the surrogate problem below.
  */
+/**
+ * Cut model prose to the length the response contract allows, without splitting
+ * a character in half.
+ *
+ * A plain `.slice(80)` is the same bug `toCodePointBoundary` exists to prevent
+ * a hundred lines above, and it slips past the outgoing zod as well: a string
+ * ending in half an emoji is still 80 units long, so `.max(80)` passes it and a
+ * replacement character reaches the PM's screen. Spread first so the cut lands
+ * on code points, then re-check the length, because a code point can be two
+ * units and the spread alone can still leave the string over the cap.
+ */
+function truncateReason(reason: string): string {
+  if (reason.length <= proofreadTextResponseEditsItemReasonMax) return reason;
+  const points = [...reason];
+  let out = "";
+  for (const point of points) {
+    if (out.length + point.length > proofreadTextResponseEditsItemReasonMax) {
+      break;
+    }
+    out += point;
+  }
+  return out;
+}
+
 function contextAround(
   text: string,
   offset: number,
@@ -301,9 +325,16 @@ export function guardEdits(
       // exists to stop.
       const at = occurrences(text, edit.before);
       if (at.length === 0) continue;
-      if (at.length > MAX_OCCURRENCES_PER_SUGGESTION) continue;
+      // Too common to be addressable one at a time. Keep the first few and SAY
+      // SO rather than dropping the suggestion whole: silently returning no
+      // edits makes the client read "checked, nothing wrong" and save without a
+      // word, so a PM who made the same typo eleven times instead of ten got a
+      // silent save with eleven misspellings. A silent drop is the one outcome
+      // this card treats as worse than the typo.
+      const capped = at.slice(0, MAX_OCCURRENCES_PER_SUGGESTION);
+      if (capped.length < at.length) truncated = true;
 
-      for (const offset of at) {
+      for (const offset of capped) {
         const context = contextAround(text, offset, edit.before.length);
         forField.push({
           field,
@@ -320,10 +351,7 @@ export function guardEdits(
           // an aberration.
           ...(edit.reason !== null
             ? {
-                reason: edit.reason.slice(
-                  0,
-                  proofreadTextResponseEditsItemReasonMax,
-                ),
+                reason: truncateReason(edit.reason),
               }
             : {}),
         });

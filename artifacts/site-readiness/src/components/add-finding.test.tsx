@@ -935,4 +935,74 @@ describe("AddFindingSection, spelling check", () => {
     expect(screen.getByText(/the limit is 5000/i)).toBeInTheDocument();
     expect(postCall(fetchStub)).toBeUndefined();
   });
+
+  it("does not apply an accepted change twice when the first save fails", async () => {
+    // The retry path. A failed create used to leave the panel in `reviewing`,
+    // so the PM following this form's own "you can try again" advice re-ran
+    // applyEdits over text that already carried the correction. For any
+    // replacement that starts with what it replaced, which is every plural and
+    // suffix fix, the re-verify passes a SECOND time and the finding saves
+    // doubly corrected with text the PM never typed.
+    let attempt = 0;
+    let checks = 0;
+    const fetchStub = arrange(
+      () => {
+        attempt += 1;
+        return attempt === 1
+          ? errorResponse(500, "boom")
+          : jsonResponse({ ...report, revision: 8 });
+      },
+      () => {
+        // Suggestions on the FIRST check only. The re-check after the failed
+        // save sees already-corrected text, which is what a real model would
+        // find nothing wrong with.
+        checks += 1;
+        return checks === 1
+          ? jsonResponse({
+              edits: [
+                {
+                  field: "title",
+                  before: "outlet",
+                  after: "outlets",
+                  offset: 6,
+                  context_before: "Three ",
+                  context_after: " missing",
+                },
+              ],
+              truncated: false,
+            })
+          : noSuggestions();
+      },
+    );
+    const user = await openForm();
+    await user.type(screen.getByLabelText(/^title$/i), "Three outlet missing");
+    await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
+    await user.type(screen.getByLabelText(/deficiency/i), "No handrail.");
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    await screen.findByText(/suggested corrections/i);
+    await user.click(screen.getByRole("button", { name: /use this change/i }));
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    // First create fails. The panel must be gone, so the retry is a plain save.
+    await screen.findByText(/did not save/i);
+    expect(
+      screen.queryByText(/suggested corrections/i),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(attempt).toBe(2));
+    const bodies = fetchStub.calls
+      .filter((c) => c.method === "POST" && !isProofread(c.url))
+      .map((c) => c.form?.title);
+    // Never "outletss".
+    expect(bodies).toEqual(["Three outlets missing", "Three outlets missing"]);
+  });
 });

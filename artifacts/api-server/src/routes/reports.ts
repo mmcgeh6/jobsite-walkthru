@@ -46,8 +46,8 @@ import {
 } from "../lib/storage-paths";
 import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
 import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
+import * as Sentry from "@sentry/node";
 import { overProofreadBudget } from "../lib/proofread-throttle";
-import { logger } from "../lib/logger";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
@@ -1167,11 +1167,6 @@ router.patch(
   },
 );
 
-// GET /api/reports/:reportId/pdf
-//
-// This is where a PDF is brought up to date, not the PATCH routes. See
-// ensure-fresh-pdf.ts for why the work sits on the download rather than on the
-// edit.
 /**
  * Check text a PM typed, without saving any of it. Card 86bb0vkb3.
  *
@@ -1198,7 +1193,17 @@ router.post(
     // spend the quota by hammering ids that do not exist. 429 rather than 503:
     // the client's fail-open path treats both the same and saves the text as
     // typed, but only one of them is honest about why.
-    if (req.user && overProofreadBudget(req.user.id)) {
+    // requireAuth guards this router, so in production req.user is always set.
+    // It stays optional because the type says so and because the route tests
+    // mount the router bare. The log is the point, and it is the same reasoning
+    // as the unowned-report fallback above: without it, remounting this router
+    // outside the gate would leave a paid-model endpoint with NO budget at all
+    // and nothing anywhere would say so.
+    if (!req.user) {
+      req.log.error(
+        "proofread reached without a session; the per-user budget is not being applied",
+      );
+    } else if (overProofreadBudget(req.user.id)) {
       res.status(429).json({ error: "Too many checks. Try again shortly." });
       return;
     }
@@ -1232,8 +1237,8 @@ router.post(
         AbortSignal.timeout(PROOFREAD_TIMEOUT_MS),
       );
     } catch (err) {
-      logger.warn(
-        { err, reportId },
+      req.log.warn(
+        { errorName: err instanceof Error ? err.name : typeof err, reportId },
         "Proofread unavailable; client will save the text as typed",
       );
       res.status(503).json({ error: "Could not check the text" });
@@ -1257,9 +1262,24 @@ router.post(
     // same fail-open path they get for any other outage.
     const outgoing = ProofreadTextResponse.safeParse(result);
     if (!outgoing.success) {
-      logger.error(
+      // req.log, not the module logger, so this carries the request id like
+      // every other log line in this file.
+      //
+      // captureException as well as logging, because this branch returns rather
+      // than throws and Sentry only sees what reaches the express error
+      // handler. Without it, a guardEdits defect that made every response
+      // contract-violating would leave the feature completely dead in
+      // production, every PM told the check did not run, and no alert
+      // anywhere. That alerting is what the old 500 provided by accident and
+      // what answering 503 correctly would otherwise have thrown away. The
+      // Gemini-outage 503 above stays unreported: that one is not a defect.
+      req.log.error(
         { issues: outgoing.error.issues, reportId },
         "Proofread produced a response that violates its own contract",
+      );
+      Sentry.captureException(
+        new Error("Proofread response violated its own contract"),
+        { extra: { issues: outgoing.error.issues, reportId } },
       );
       res.status(503).json({ error: "Could not check the text" });
       return;
@@ -1268,6 +1288,11 @@ router.post(
   },
 );
 
+// GET /api/reports/:reportId/pdf
+//
+// This is where a PDF is brought up to date, not the PATCH routes. See
+// ensure-fresh-pdf.ts for why the work sits on the download rather than on the
+// edit.
 router.get("/:reportId/pdf", async (req: Request, res: Response) => {
   const reportId = parsePathId(req.params.reportId);
   if (reportId === null) {

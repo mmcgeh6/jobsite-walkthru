@@ -1512,6 +1512,21 @@ export function AddFindingSection({ report }: { report: Report }) {
     }
     const next = newFindingSaveState(report, applied);
     if (next.kind !== "ready") return;
+    // Leave the reviewing phase BEFORE the write, not in onSuccess after it.
+    //
+    // The accepted edits have just been folded into the draft, so keeping them
+    // addressable is what makes applying them a second time possible. If the
+    // create then fails, the panel is still up, and the PM follows this form's
+    // own "you can try again" advice: the retry re-runs applyEdits over
+    // already-corrected text. For any correction whose replacement starts with
+    // what it replaced, which is every plural and suffix fix (outlet to
+    // outlets, wal to wall), the re-verify passes a SECOND time and the finding
+    // saves doubly corrected: "Three outletss missing here." That is text the
+    // PM never typed and never confirmed, which is the one thing this whole
+    // card exists to prevent. For other corrections the same tap instead
+    // reports "no longer matched your text", which is false, and saves nothing
+    // at all, so the retry is a dead tap.
+    proof.setPhase({ kind: "idle" });
     mutate({ reportId: report.id, data: next.patch });
   };
   const set = (patch: Partial<NewFindingDraft>) => {
@@ -1810,8 +1825,8 @@ export function AddFindingSection({ report }: { report: Report }) {
             </ul>
             {proof.phase.truncated && (
               <p className="text-xs text-muted-foreground">
-                There were more than we can show at once. Save these and check
-                again.
+                There were more than we can show at once. Change any field and
+                press Add finding to check the rest.
               </p>
             )}
           </section>

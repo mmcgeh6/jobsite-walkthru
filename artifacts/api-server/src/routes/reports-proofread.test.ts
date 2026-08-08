@@ -91,6 +91,16 @@ const app = express();
 app.use(express.json());
 app.use((req, _res, next) => {
   (req as unknown as { user: unknown }).user = { id: 1, email: "pm@tme.test" };
+  // pino-http supplies req.log in app.ts, and every route in reports.ts uses
+  // it. Without a stand-in here the route throws on its own logging before it
+  // can answer, and a 503 arrives as a 500 for a reason that has nothing to do
+  // with the code under test.
+  (req as unknown as { log: unknown }).log = {
+    error: () => {},
+    warn: () => {},
+    info: () => {},
+    debug: () => {},
+  };
   next();
 });
 app.use("/reports", reportsRouter);
