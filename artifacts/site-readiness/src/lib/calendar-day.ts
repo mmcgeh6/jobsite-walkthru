@@ -25,6 +25,26 @@
  * the server is what decides that.
  */
 
+/**
+ * Checked against the Vercel Web Interface Guidelines and deliberately kept.
+ *
+ * That checklist lists "hardcoded date/number formats (use `Intl.*`)" as an
+ * anti-pattern, and `Intl.DateTimeFormat("en-US", { timeZone: "UTC", ... })`
+ * on the probe Date below was verified byte-identical here across ordinary,
+ * year-boundary, 30-day and leap-day cases. It is still not the right change,
+ * for a reason specific to this product rather than a preference:
+ *
+ * This string has a TWIN. The same day is printed on the PDF a general
+ * contractor reads, by `formatCalendarDay` in the api-server package, and the
+ * two must never name the day differently. A shared table is a thing two
+ * copies can be diffed on; two calls into locale data are not, and CLDR month
+ * names are versioned data that can move under a runtime upgrade on one side
+ * and not the other. The guideline exists for internationalisation, and this
+ * is a single-locale tool for one company in Texas.
+ *
+ * The guideline's real target is the timezone bug, and that is closed here by
+ * construction: no Date is used for FORMATTING at all.
+ */
 const MONTH_NAMES = [
   "January",
   "February",
