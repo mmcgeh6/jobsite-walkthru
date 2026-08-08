@@ -110,8 +110,16 @@ vi.mock("./pdf-generator", () => ({
   }),
 }));
 
+// Mocked so the fallback's diagnosis can be asserted. A layout-stale fallback
+// is invisible on the page it serves (the revision line matches perfectly), so
+// this log line is the only place the operator can learn which axis was stale.
+vi.mock("./logger", () => ({
+  logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
 const { ensureFreshPdf, isRenderInFlight } = await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
+const { logger } = await import("./logger");
 
 // Inside PDFS_DIR, because ensure-fresh-pdf now refuses to write anywhere else.
 // The previous fixture put it at the root of tempDir, which the containment
@@ -127,6 +135,7 @@ beforeEach(() => {
   documentRevision = 1;
   documentExists = true;
   vi.mocked(generatePdf).mockClear();
+  vi.mocked(logger.error).mockClear();
   fs.mkdirSync(pdfsDir, { recursive: true });
   for (const entry of fs.readdirSync(pdfsDir)) {
     const full = path.join(pdfsDir, entry);
@@ -392,6 +401,33 @@ describe("never writing onto the file someone might be downloading", () => {
 
     expect(fs.readdirSync(pdfsDir).filter((f) => f.endsWith(".tmp"))).toEqual(
       [],
+    );
+  });
+
+  it("says WHICH kind of staleness it is serving when it falls back", async () => {
+    // A content-stale fallback announces itself on the page: the revision line
+    // is lower than the one the app shows. A layout-stale fallback prints a
+    // revision line that matches perfectly and was drawn by a renderer that no
+    // longer exists, so nothing on the document gives it away. Raised by the
+    // cross-model review, which is right that the fallback got quieter the
+    // moment a second staleness axis existed.
+    fs.writeFileSync(storedPath, "%PDF drawn by an older build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    renderBehaviour = "throw";
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ layoutStale: true, revisionStale: false }),
+      expect.stringContaining("serving the stale file"),
     );
   });
 

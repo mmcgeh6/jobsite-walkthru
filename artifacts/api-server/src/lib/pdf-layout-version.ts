@@ -39,12 +39,12 @@
  * WHAT IT DOES NOT COVER, stated because a guarantee nobody has bounded is
  * worth nothing:
  *
- *  - A pdfkit upgrade INSIDE the declared range. The digest covers the range in
- *    package.json, so `^0.18.0` to `^0.19.0` moves it, but a lockfile-only bump
- *    from 0.18.0 to 0.18.1 does not. What stands in for that is review of the
- *    lockfile diff and `minimumReleaseAge`.
- *  - The fonts pdfkit resolves at runtime, which are shipped inside that
- *    package and move only with it.
+ *  - Any drawing dependency other than pdfkit. pdfkit's INSTALLED version is in
+ *    the digest, including a patch bump, so its own fonts move with it. Nothing
+ *    else is: `sharp` and `heic-convert` normalise a photo long before the
+ *    render, and the file they produced is already on disk by then.
+ *  - The node and pdfkit runtime behaving differently on a different platform.
+ *    The digest describes the code, not the machine.
  *  - Anything that changes a report's rendering by changing its DATA rather
  *    than the renderer. That is what pdf_revision is for, and it is only
  *    correct because every writer of report content bumps `revision` in the
@@ -57,4 +57,4 @@
  * cost of a missed one is a general contractor acting on a document that this
  * system reports as current.
  */
-export const PDF_LAYOUT_VERSION = "17d53978cc47775d";
+export const PDF_LAYOUT_VERSION = "5eab64605884079b";

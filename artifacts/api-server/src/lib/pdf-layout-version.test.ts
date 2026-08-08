@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
+import { createRequire } from "module";
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 // The forcing function behind pdf_layout_version.
@@ -21,7 +22,22 @@ import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENTRY = "pdf-generator.ts";
-const API_SERVER_PACKAGE_JSON = path.join(HERE, "..", "..", "package.json");
+
+/**
+ * Every relative specifier in one file's source.
+ *
+ * Separate from the walk so it can be tested against source text this repo does
+ * not currently contain. All three quote styles are accepted on purpose: the
+ * cross-model review pointed out that a double-quote-only match would silently
+ * drop a single-quoted import, and the digest would then keep passing while
+ * covering less than it claims. Prettier normalises quotes here, but
+ * `format:check` is not a CI gate, so nothing structurally stops one landing.
+ */
+export function relativeSpecifiersIn(source: string): string[] {
+  return [
+    ...source.matchAll(/(?:from|import)\s*\(?\s*(['"`])(\.[^'"`]+)\1/g),
+  ].map((match) => match[2]);
+}
 
 /**
  * Everything the renderer pulls in, transitively, within this directory.
@@ -50,11 +66,7 @@ function rendererClosure(): Map<string, string> {
 
     // `from "./x"`, `export … from "./x"` and `import("./x")` all reach the
     // same module and all have to be followed.
-    const specifiers = [
-      ...source.matchAll(/(?:from|import)\s*\(?\s*"(\.[^"]+)"/g),
-    ].map((match) => match[1]);
-
-    for (const specifier of specifiers) {
+    for (const specifier of relativeSpecifiersIn(source)) {
       queue.push(resolveWithin(relative, specifier));
     }
   }
@@ -100,7 +112,7 @@ function resolveWithin(fromFile: string, specifier: string): string {
  * digest test that only ever hashes the real tree cannot tell a working hash
  * from a constant.
  */
-function digestOf(files: Map<string, string>, pdfkitRange: string): string {
+function digestOf(files: Map<string, string>, pdfkitVersion: string): string {
   const hash = crypto.createHash("sha256");
 
   for (const relative of [...files.keys()].sort()) {
@@ -111,30 +123,46 @@ function digestOf(files: Map<string, string>, pdfkitRange: string): string {
   }
 
   // pdfkit draws every glyph and box in the document, so its version is part of
-  // the renderer whether or not it lives in this repo. Only the declared range
-  // is covered; see the module's own comment for what that leaves open.
-  hash.update(`pdfkit@${pdfkitRange}`);
+  // the renderer whether or not it lives in this repo.
+  hash.update(`pdfkit@${pdfkitVersion}`);
 
   return hash.digest("hex").slice(0, 16);
 }
 
-function declaredPdfkitRange(): string {
-  const manifest = JSON.parse(
-    fs.readFileSync(API_SERVER_PACKAGE_JSON, "utf8"),
-  ) as { dependencies?: Record<string, string> };
-  const range = manifest.dependencies?.pdfkit;
-  if (!range) {
+/**
+ * The pdfkit that is actually installed, not the range in package.json.
+ *
+ * The range was the first version of this and it left a real hole, raised by
+ * the cross-model review: `^0.18.0` covers 0.18.1, so a lockfile-only bump
+ * could change how a page is drawn while the digest stood still. That is not
+ * caught downstream either, because `.coderabbit.yaml` excludes the lockfile
+ * from review.
+ *
+ * Reading the installed manifest is the same technique `gemini.test.ts` uses to
+ * pin the upload path, and it carries the same known cost: a developer whose
+ * node_modules is behind the lockfile computes a digest nobody else does. That
+ * is loud rather than silent, CI installs `--frozen-lockfile` and is the
+ * arbiter, and the failure message says to install first.
+ */
+function installedPdfkitVersion(): string {
+  const manifestPath = createRequire(import.meta.url).resolve(
+    "pdfkit/package.json",
+  );
+  const version = (
+    JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { version?: string }
+  ).version;
+  if (!version) {
     throw new Error(
-      "pdfkit is no longer a declared dependency of @workspace/api-server; " +
-        "the PDF layout digest was covering its version and now covers nothing.",
+      `${manifestPath} has no version; the PDF layout digest was covering ` +
+        "pdfkit's version and now covers nothing.",
     );
   }
-  return range;
+  return version;
 }
 
 describe("PDF_LAYOUT_VERSION", () => {
   it("matches the renderer as it stands right now", () => {
-    const expected = digestOf(rendererClosure(), declaredPdfkitRange());
+    const expected = digestOf(rendererClosure(), installedPdfkitVersion());
 
     // The message is the whole point of this test. Someone reads it while
     // holding a change to page geometry, months after the last time anyone
@@ -153,6 +181,10 @@ describe("PDF_LAYOUT_VERSION", () => {
         "",
         "That single edit is the whole fix: it marks every stored PDF as built by",
         "an older renderer, and each rebuilds itself on the next download.",
+        "",
+        "If you changed nothing in the renderer, your node_modules is behind the",
+        "lockfile: the installed pdfkit version is part of this digest. Run",
+        "pnpm install and try again before pasting anything.",
         "",
       ].join("\n"),
     ).toBe(expected);
@@ -183,31 +215,64 @@ describe("PDF_LAYOUT_VERSION", () => {
   // ignored its input, every other assertion in this file would be theatre.
   it("changes when any covered file changes", () => {
     const files = rendererClosure();
-    const range = declaredPdfkitRange();
-    const before = digestOf(files, range);
+    const pdfkitVersion = installedPdfkitVersion();
+    const before = digestOf(files, pdfkitVersion);
 
     const mutated = new Map(files);
     mutated.set(ENTRY, `${mutated.get(ENTRY) as string}\n// one more line\n`);
 
-    expect(digestOf(mutated, range)).not.toBe(before);
+    expect(digestOf(mutated, pdfkitVersion)).not.toBe(before);
   });
 
-  it("changes when the pdfkit range changes", () => {
+  it("changes when the installed pdfkit changes, including a patch bump", () => {
     const files = rendererClosure();
 
-    expect(digestOf(files, "^0.18.0")).not.toBe(digestOf(files, "^0.19.0"));
+    expect(digestOf(files, "0.18.0")).not.toBe(digestOf(files, "0.18.1"));
+  });
+
+  // The walk's own unit. These forms do not all appear in this repo today,
+  // which is exactly why they are asserted here rather than left to the closure
+  // test: the day one lands, it has to be covered on arrival rather than
+  // silently dropped while the digest keeps reporting success.
+  describe("the import forms the walk has to recognise", () => {
+    const cases: Array<[string, string]> = [
+      ['import { a } from "./double";', "./double"],
+      ["import { a } from './single';", "./single"],
+      ["import { a } from `./backtick`;", "./backtick"],
+      ['import type { A } from "./type-only";', "./type-only"],
+      ['export { a } from "./re-export";', "./re-export"],
+      ['const m = await import("./dynamic");', "./dynamic"],
+      ['import "./side-effect";', "./side-effect"],
+      ['import { a } from "./nested/deep";', "./nested/deep"],
+    ];
+
+    for (const [source, expected] of cases) {
+      it(source, () => {
+        expect(relativeSpecifiersIn(source)).toEqual([expected]);
+      });
+    }
+
+    it("leaves package specifiers alone", () => {
+      expect(
+        relativeSpecifiersIn(
+          'import PDFDocument from "pdfkit";\nimport { db } from "@workspace/db";',
+        ),
+      ).toEqual([]);
+    });
   });
 
   // Renaming a file inside the graph changes what runs; the digest has to
   // notice even when the bytes are identical.
   it("changes when a covered file moves", () => {
-    const range = declaredPdfkitRange();
+    const pdfkitVersion = installedPdfkitVersion();
     const files = rendererClosure();
     const moved = new Map(files);
     const body = moved.get("report-dates.ts") as string;
     moved.delete("report-dates.ts");
     moved.set("dates/report-dates.ts", body);
 
-    expect(digestOf(moved, range)).not.toBe(digestOf(files, range));
+    expect(digestOf(moved, pdfkitVersion)).not.toBe(
+      digestOf(files, pdfkitVersion),
+    );
   });
 });

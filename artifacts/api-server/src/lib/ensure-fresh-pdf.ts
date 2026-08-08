@@ -29,6 +29,36 @@ import { logger } from "./logger";
  * partially written file. If you are here because you just scaled out, that is
  * the property you are relying on, and a Postgres advisory lock keyed on the
  * report id is the fix.
+ *
+ * TWO PROCESSES ALSO EXIST FOR A FEW MINUTES OF EVERY DEPLOY, and that window
+ * has one consequence worth stating because `pdf_layout_version` is a claim
+ * about which build drew the file. Raised by the cross-model review.
+ *
+ * The old image does not know the column exists, so its render writes
+ * `pdf_path` and `pdf_revision` and leaves the layout version whatever the new
+ * image last wrote. If the two renders of ONE report overlap and the old one
+ * renames last, the bytes on disk are the old rendering while the row says
+ * otherwise, and `isFresh` will keep serving it.
+ *
+ * Narrower than it first reads, and worth knowing the size of:
+ *
+ *  - The old image only renders a report it considers stale, which after this
+ *    migration means one whose CONTENT moved and which nobody has downloaded
+ *    since. The new column is null for every row, and the old code does not
+ *    look at it, so the freshly invalidated population is invisible to the old
+ *    image rather than a queue of work for it.
+ *  - Both processes have to be asked for the SAME report inside the overlap,
+ *    with the old render finishing second.
+ *  - The result is one report serving the previous rendering, which is the
+ *    state every report was already in before this card. It self-heals on that
+ *    report's next content edit, and on the next renderer change after that.
+ *
+ * Closing it properly means checking the FILE rather than the row: a digest of
+ * the rendered bytes, re-read on every download. That is a per-download hash of
+ * a multi-megabyte deliverable to defend a few minutes per deploy against an
+ * outcome that repairs itself, so it is deliberately not done here. Revisit it
+ * if this ever runs on more than one instance, where the window stops being a
+ * deploy and becomes always.
  */
 const inFlight = new Map<number, Promise<string | null>>();
 
@@ -305,8 +335,22 @@ async function renderOnce(reportId: number): Promise<string | null> {
     //
     // Logged at error, not warn: a report that cannot be rendered is something
     // to go and look at, even though the request succeeds.
+    //
+    // Which AXIS was stale is in the log because the two are not equally
+    // visible to the person holding the file, and the review is right that this
+    // matters more since the layout version exists. A content-stale fallback
+    // announces itself: the revision line on the page is lower than the one the
+    // app shows. A layout-stale fallback prints a revision line that matches
+    // perfectly and is drawn by a renderer that has been replaced, so there is
+    // nothing on the page to notice. This line is the only place it surfaces.
     logger.error(
-      { err, reportId, storedPath: current.pdfPath },
+      {
+        err,
+        reportId,
+        storedPath: current.pdfPath,
+        revisionStale: current.pdfRevision !== current.revision,
+        layoutStale: current.pdfLayoutVersion !== PDF_LAYOUT_VERSION,
+      },
       "could not regenerate report PDF; serving the stale file if one exists",
     );
     if (current.pdfPath && fs.existsSync(current.pdfPath)) {

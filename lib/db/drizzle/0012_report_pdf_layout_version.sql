@@ -24,11 +24,19 @@
 --
 -- Adding the column empty does the same job and cannot be eaten. Existing rows
 -- are NULL, and NULL is not the constant the new code compares against, so
--- every one of them is stale the moment the new image is live. A download
--- during the deploy window is harmless: the old code does not know this column
--- exists, so it leaves it NULL, and the row is still stale afterwards. The
--- repair happens on next download, through the renderer that is actually
--- deployed, with no statement for anyone to run.
+-- every one of them is stale the moment the new image is live. The repair
+-- happens on next download, through the renderer that is actually deployed,
+-- with no statement for anyone to run.
+--
+-- A download during the deploy window does not consume the repair either: the
+-- old code does not look at this column, so the whole invalidated population is
+-- invisible to it, and any row it does re-render is left NULL and stale. What
+-- the window is NOT is completely inert, and the cross-model review was right
+-- to push on the word "harmless" that used to be here. The residual is one
+-- report whose old-image render lands after a new-image render of the same
+-- report, leaving old bytes under a new stamp. See the header of
+-- api-server's ensure-fresh-pdf.ts for the size of that and why it is accepted
+-- rather than closed.
 --
 -- ROLLBACK: do nothing. There is no schema step to undo. The old image ignores
 -- this column, and rolling back leaves a working system with one column nobody
