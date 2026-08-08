@@ -1380,10 +1380,17 @@ function ProofreadSuggestion({
         {edit.field}
         {edit.reason ? ` · ${edit.reason}` : ""}
       </p>
+      {/* del/ins rather than styled spans, and the sr-only words rather than
+        nothing. Strikethrough and bold carry the whole before/after meaning
+        visually, so a screen reader otherwise reads "outlet outlets" with
+        nothing saying which one is the change or which direction it goes. The
+        one control a PM uses to approve words going to a customer should not be
+        the one they cannot hear. */}
       <p className="text-sm break-words">
         <span className="text-muted-foreground">{edit.context_before}</span>
-        <span className="line-through">{edit.before}</span>{" "}
-        <span className="font-bold">{edit.after}</span>
+        <span className="sr-only">Replace </span>
+        <del>{edit.before}</del> <span className="sr-only">with </span>
+        <ins className="font-bold no-underline">{edit.after}</ins>
         <span className="text-muted-foreground">{edit.context_after}</span>
       </p>
       <Button
@@ -1421,6 +1428,7 @@ export function AddFindingSection({ report }: { report: Report }) {
   const reasonId = useId();
   const proofreadLabelId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const staleNoticeRef = useRef<HTMLDivElement | null>(null);
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const dirty = newFindingIsDirty(draft);
@@ -1469,6 +1477,15 @@ export function AddFindingSection({ report }: { report: Report }) {
   useEffect(() => {
     if (reviewing) proofreadHeadingRef.current?.focus();
   }, [reviewing]);
+
+  // Same reasoning for the stale notice. It appears in response to a tap that
+  // did NOT save, so a PM who cannot see it is left believing their finding
+  // went in. role="status" announces it, but focus is what puts them at the
+  // thing they now have to act on.
+  const stale = proof.phase.kind === "stale";
+  useEffect(() => {
+    if (stale) staleNoticeRef.current?.focus();
+  }, [stale]);
 
   /** The edits the PM has switched on, optionally plus one being considered. */
   const acceptedEdits = (extra?: number): ProofreadEdit[] =>
@@ -1832,7 +1849,12 @@ export function AddFindingSection({ report }: { report: Report }) {
           </section>
         )}
         {proof.phase.kind === "stale" && (
-          <div role="status" className="border-2 border-border p-3 text-sm">
+          <div
+            role="status"
+            ref={staleNoticeRef}
+            tabIndex={-1}
+            className="border-2 border-border p-3 text-sm"
+          >
             <p>
               {proof.phase.count === 1
                 ? "One change you chose no longer matched your text, so it was not made."
