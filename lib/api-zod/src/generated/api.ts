@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.7.0
+ * OpenAPI spec version: 0.8.0
  */
 import * as zod from 'zod';
 
@@ -358,6 +358,64 @@ export const PatchFindingResponse = zod.object({
   "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
   "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
 })
+
+
+/**
+ * A PM writes a finding on a phone, often by voice, and it reaches a general contractor with nothing in between. "prose" for "propose" is the case that matters: both are real words, so a browser's spellcheck cannot see it. Card 86bb0vkb3; scope decided by the client on 2026-08-05 as NEW text only, with the PM confirming every change before it saves.
+THIS OPERATION WRITES NOTHING. It does not create a finding, does not touch the report, and does not move its revision. That is why there is no expected_revision in the body: there is no write to guard, and demanding one would make a read-only check fail whenever somebody else was editing.
+It is addressed under a report rather than standing alone so that the caller must be able to reach that report to use it, and so that the hand-added action items on patchReport can use the same operation later by adding one value to ProofreadEdit.field. reportId is looked up and a missing report is a 404, so the path parameter is not decorative.
+What comes back is a list of SUBSTITUTIONS, never rewritten prose. Each one names a short span the PM actually typed and what to put in its place. The server verifies every span against the submitted text and drops anything it cannot find, so the model cannot attribute to a PM words the PM did not write. That is a guarantee about what reaches the screen; the client applies accepted edits itself and posts ordinary text to createFinding, which knows nothing about this operation.
+Offsets are computed by this server, never by the model. Models are unreliable at character arithmetic, and a wrong index would be rejected by the very check that makes this safe, silently losing a real correction.
+Failure is not the caller's problem to solve. A client that gets a 5xx, a timeout, or no answer at all is expected to carry on and save the text as typed. The check is an improvement on the text, never a gate on recording what somebody saw on a jobsite.
+
+ * @summary Check text a PM typed for spelling and grammar, without saving anything
+ */
+export const ProofreadTextParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+export const proofreadTextBodyTitleMax = 200;
+
+export const proofreadTextBodyLocationMax = 200;
+
+export const proofreadTextBodyDescriptionMax = 5000;
+
+export const proofreadTextBodyTradeMax = 100;
+
+
+
+export const ProofreadTextBody = zod.object({
+  "title": zod.string().min(1).max(proofreadTextBodyTitleMax).optional(),
+  "location": zod.string().min(1).max(proofreadTextBodyLocationMax).optional(),
+  "description": zod.string().min(1).max(proofreadTextBodyDescriptionMax).optional(),
+  "trade": zod.string().min(1).max(proofreadTextBodyTradeMax).optional()
+}).describe('The text to check, carrying only the fields the PM actually filled in. Every field is optional and the limits match FindingCreateInput exactly, because this checks text on its way into that operation.\nNo expected_revision, unlike every other body in this API. Nothing is written, so there is nothing to guard.')
+
+export const proofreadTextResponseEditsItemBeforeMax = 120;
+
+export const proofreadTextResponseEditsItemAfterMax = 120;
+
+export const proofreadTextResponseEditsItemOffsetMin = 0;
+
+export const proofreadTextResponseEditsItemContextMax = 200;
+
+export const proofreadTextResponseEditsItemReasonMax = 80;
+
+export const proofreadTextResponseEditsMax = 50;
+
+
+
+export const ProofreadTextResponse = zod.object({
+  "edits": zod.array(zod.object({
+  "field": zod.enum(['title', 'location', 'description', 'trade']).describe('Which submitted field this edit applies to. An enum rather than a free string so a value the request did not carry cannot be rendered. Hand-added action items would add one value here rather than a new operation.'),
+  "before": zod.string().min(1).max(proofreadTextResponseEditsItemBeforeMax).describe('The exact span as the PM typed it. The server has verified this appears at `offset`; a client applying it should verify again, because the PM may have edited the field since.'),
+  "after": zod.string().min(1).max(proofreadTextResponseEditsItemAfterMax),
+  "offset": zod.number().min(proofreadTextResponseEditsItemOffsetMin).describe('Index into the submitted value of `field`, computed by the server. Apply edits within a field from the highest offset down, or every offset after the first splice is wrong.\nUTF-16 CODE UNITS, not code points, because that is what JavaScript string indexing means and both ends of this contract are JavaScript today. An emoji counts as two. Said explicitly so that a consumer in another language does not index by code point and corrupt the text it is trying to correct.'),
+  "context": zod.string().max(proofreadTextResponseEditsItemContextMax).describe('Up to 40 characters of the surrounding text on each side, so that repeated spans are distinguishable on screen. Without it, three edits for the same word render as three identical rows and the promise that they are separately addressable is not one a person can act on.\nThe window is cut on CODE POINT boundaries, unlike `offset`, which is a code-unit index. `offset` can only land where a whole substring matched, so it can never split a surrogate pair; this window is cut at an arbitrary distance either side and would, which puts a lone surrogate on the wire and a replacement character on a PM\'s screen. PMs dictate on phones, so emoji in a description is not exotic.'),
+  "reason": zod.string().max(proofreadTextResponseEditsItemReasonMax).optional().describe('A short label such as \"spelling\". Model-written prose, so it is rendered as text and never as markup, and it is capped here rather than trusted.')
+}).describe('One substitution: replace `before` at `offset` in `field` with `after`.\nA single suggestion from the model can produce SEVERAL of these, one per place the span occurs, each separately addressable. That is deliberate: a PM who typed the same misspelling three times gets three decisions, not one that silently rewrites all three.')).max(proofreadTextResponseEditsMax),
+  "truncated": zod.boolean().describe('True when the model produced more edits than the cap and the lowest offsets were kept. A span like a double space can legitimately occur hundreds of times, and silently showing 50 of 300 would read as \"we found 50 problems\" rather than \"we stopped counting\".')
+}).describe('Two layers enforce this, and knowing which does what matters when editing it.\nThe STRUCTURAL bounds here (maxItems, the length caps, the enum) are real: orval carries them into the generated zod, including `.max()` on the array, and the route parses its own response through ProofreadTextResponse before sending it, the way health.ts already does. So changing a number here does change runtime behaviour.\nWhat generated zod CANNOT express is every rule that makes this operation safe, because each one compares the response against the REQUEST: that `before` actually occurs in the submitted text, that occurrences do not overlap, that a span is addressable rather than appearing hundreds of times. Those live in proofread.ts and each has a test.')
 
 
 /**
