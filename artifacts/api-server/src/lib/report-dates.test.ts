@@ -150,6 +150,28 @@ describe("isPlausibleCaptureDay", () => {
     expect(isPlausibleCaptureDay("2026-08-09", HOUSTON_EVENING)).toBe(false);
   });
 
+  it("keeps its one-day tolerance across the DST fall-back", () => {
+    // 2026-11-01 is the US fall-back, so that jobsite day is 25 hours long.
+    // The tolerance used to be 24 hours of ELAPSED TIME, which at 05:30Z still
+    // lands on 2026-11-01 in Chicago, so 2026-11-02 was rejected even though it
+    // is genuinely one calendar day ahead. Once a year a camera clock running
+    // slightly fast would silently lose its date. Found by CodeRabbit.
+    const fallBack = new Date("2026-11-01T05:30:00Z");
+    expect(calendarDayAt(fallBack)).toBe("2026-11-01");
+    expect(isPlausibleCaptureDay("2026-11-02", fallBack)).toBe(true);
+    expect(isPlausibleCaptureDay("2026-11-03", fallBack)).toBe(false);
+  });
+
+  it("carries the tolerance over a month and a year boundary", () => {
+    const eom = new Date("2026-01-31T18:00:00Z");
+    expect(isPlausibleCaptureDay("2026-02-01", eom)).toBe(true);
+    expect(isPlausibleCaptureDay("2026-02-02", eom)).toBe(false);
+
+    const eoy = new Date("2026-12-31T18:00:00Z");
+    expect(isPlausibleCaptureDay("2027-01-01", eoy)).toBe(true);
+    expect(isPlausibleCaptureDay("2027-01-02", eoy)).toBe(false);
+  });
+
   it("rejects a malformed day rather than treating it as plausible", () => {
     expect(isPlausibleCaptureDay("not-a-day", now)).toBe(false);
     expect(isPlausibleCaptureDay("", now)).toBe(false);

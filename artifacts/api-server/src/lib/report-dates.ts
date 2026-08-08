@@ -58,8 +58,9 @@ const MONTH_NAMES = [
 /** The earliest day a walkthrough could plausibly have been filmed. */
 const EARLIEST_PLAUSIBLE_DAY = "2000-01-01";
 
-/** How far a camera clock may run ahead of ours before we stop believing it. */
-const FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+/** How far a camera clock may run ahead of ours before we stop believing it,
+ * counted in CALENDAR DAYS rather than hours. */
+const FUTURE_TOLERANCE_DAYS = 1;
 
 const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -180,6 +181,28 @@ function isRealCalendarDay(day: string): boolean {
 }
 
 /**
+ * A calendar day plus N days, as pure arithmetic on the date parts.
+ *
+ * Deliberately not `new Date(instant + n * 86400000)`: a day is not always
+ * 86400 seconds long where this product runs. `Date.UTC` is used only as a
+ * calendar calculator here, with no timezone meaning attached to the result,
+ * which is why reading it back with the UTC getters is correct.
+ */
+function addCalendarDays(day: string, days: number): string {
+  const match = CALENDAR_DAY.exec(day);
+  if (!match) throw new Error(`Not a YYYY-MM-DD calendar day: ${day}`);
+  const shifted = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + days),
+  );
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return [
+    shifted.getUTCFullYear(),
+    pad(shifted.getUTCMonth() + 1),
+    pad(shifted.getUTCDate()),
+  ].join("-");
+}
+
+/**
  * Which on-site date a new report gets: the file's, then the narration's, then
  * none. Card 86bb8wxjp.
  *
@@ -226,8 +249,16 @@ export function isPlausibleCaptureDay(day: string, now: Date): boolean {
   // happens inside report generation. A shape-only check let February 30th
   // through and turned a bad tag into a failed report.
   if (!isRealCalendarDay(day)) return false;
+  // The tolerance is added to the DAY, not to the instant, and that is not a
+  // style choice. `now.getTime() + 24h` is 24 hours of elapsed time, and on the
+  // DST fall-back a jobsite day is 25 hours long: at 2026-11-01T05:30Z, adding
+  // 24h still lands on 2026-11-01 in Chicago, so the guard rejected
+  // 2026-11-02 even though it is genuinely one calendar day ahead. Once a year,
+  // a camera clock running slightly fast would silently lose its date. Found by
+  // CodeRabbit.
+  //
   // Measured at the jobsite, not in UTC: at 01:30Z the Houston day is still
   // yesterday, and a tolerance computed in UTC would be a day too generous.
-  const latest = calendarDayAt(new Date(now.getTime() + FUTURE_TOLERANCE_MS));
+  const latest = addCalendarDays(calendarDayAt(now), FUTURE_TOLERANCE_DAYS);
   return day >= EARLIEST_PLAUSIBLE_DAY && day <= latest;
 }

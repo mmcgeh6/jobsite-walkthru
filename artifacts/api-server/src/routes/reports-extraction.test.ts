@@ -8,6 +8,7 @@ import {
   afterAll,
 } from "vitest";
 import { getVideoCreationDate } from "../lib/frame-extractor";
+import { analyzeVideo } from "../lib/gemini";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -277,15 +278,31 @@ describe("the on-site date the pipeline persists", () => {
     return undefined;
   };
 
+  /** This file's shared Gemini result, so an override changes only the date. */
+  const narratedBase = () =>
+    analyzeVideo({
+      videoPath: "unused",
+      mimeType: "video/mp4",
+      displayName: "unused",
+    });
+
   beforeEach(() => {
     insertedValues.length = 0;
     vi.mocked(getVideoCreationDate).mockResolvedValue(null);
   });
 
   it("prefers the video file's day over the narrated one", async () => {
-    // Gemini narrates nothing in this file's mock, so the file's day is the
-    // only source. The formatted display form is what gets stored, because the
-    // column is free text printed verbatim onto the PDF.
+    // Both sources present and DIFFERENT, which is what makes this a
+    // precedence test. This file's shared Gemini mock narrates null, so
+    // without overriding it the assertion only proved the file's date
+    // persists, not that it wins. Found by CodeRabbit.
+    //
+    // The formatted display form is what gets stored, because the column is
+    // free text printed verbatim onto the PDF.
+    vi.mocked(analyzeVideo).mockResolvedValueOnce({
+      ...(await narratedBase()),
+      walkthrough_date: "July 25, 2026",
+    });
     vi.mocked(getVideoCreationDate).mockResolvedValue("2026-07-30");
 
     await runReportPipeline({
@@ -298,6 +315,28 @@ describe("the on-site date the pipeline persists", () => {
     });
 
     expect(persistedReport()?.walkthroughDate).toBe("July 30, 2026");
+    // The loser is named, so a swap of the two arguments fails here rather
+    // than passing on a coincidence.
+    expect(persistedReport()?.walkthroughDate).not.toBe("July 25, 2026");
+  });
+
+  it("uses the narrated date when the file carries none", async () => {
+    vi.mocked(analyzeVideo).mockResolvedValueOnce({
+      ...(await narratedBase()),
+      walkthrough_date: "July 25, 2026",
+    });
+    vi.mocked(getVideoCreationDate).mockResolvedValue(null);
+
+    await runReportPipeline({
+      videoPath: path.join(tempDataDir, "video.mp4"),
+      mimeType: "video/mp4",
+      originalFilename: "walkthrough.mp4",
+      projectId: null,
+      newProjectName: "Test Site",
+      createdBy: null,
+    });
+
+    expect(persistedReport()?.walkthroughDate).toBe("July 25, 2026");
   });
 
   it("falls back to nothing when the file carries no date", async () => {
