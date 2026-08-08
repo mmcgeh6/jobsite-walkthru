@@ -30,35 +30,46 @@ import { logger } from "./logger";
  * the property you are relying on, and a Postgres advisory lock keyed on the
  * report id is the fix.
  *
- * TWO PROCESSES ALSO EXIST FOR A FEW MINUTES OF EVERY DEPLOY, and that window
- * has one consequence worth stating because `pdf_layout_version` is a claim
- * about which build drew the file. Raised by the cross-model review.
+ * TWO PROCESSES ALSO EXIST FOR A FEW MINUTES OF EVERY DEPLOY, and both reviews
+ * of card 86bbat1q6 raised the same question about it, because
+ * `pdf_layout_version` is a claim about which build drew the file. The answer
+ * is worth writing down, because it is not the answer either review assumed.
  *
- * The old image does not know the column exists, so its render writes
- * `pdf_path` and `pdf_revision` and leaves the layout version whatever the new
- * image last wrote. If the two renders of ONE report overlap and the old one
- * renames last, the bytes on disk are the old rendering while the row says
- * otherwise, and `isFresh` will keep serving it.
+ * TWO BUILDS THAT BOTH KNOW THE COLUMN CANNOT PRODUCE AN INCONSISTENT ROW, and
+ * that is every deploy from this one onwards. Each render stamps the digest of
+ * the build that did the drawing, in the same statement as the path, so
+ * whichever of the two renames last also writes the digest matching the bytes it
+ * left behind. The row stays truthful; the loser's work is wasted, which is the
+ * cost already described above, and `isFresh` correctly rebuilds afterwards if
+ * the surviving digest is not this build's.
  *
- * Narrower than it first reads, and worth knowing the size of:
+ * The exception is exactly ONE transition in each direction: this deploy, where
+ * the outgoing image predates the column, and a rollback back across it. That
+ * image writes `pdf_path` and `pdf_revision` and leaves the layout version
+ * whatever the newer image last wrote, so an old render landing after a new one
+ * leaves old bytes under a new stamp, which `isFresh` then trusts.
  *
- *  - The old image only renders a report it considers stale, which after this
- *    migration means one whose CONTENT moved and which nobody has downloaded
- *    since. The new column is null for every row, and the old code does not
- *    look at it, so the freshly invalidated population is invisible to the old
- *    image rather than a queue of work for it.
+ * Its size, in that one window:
+ *
+ *  - The pre-column image renders only a report IT considers stale, which is
+ *    one whose CONTENT moved and which nobody has downloaded since. The freshly
+ *    invalidated population is invisible to it, so this is not a queue of work.
  *  - Both processes have to be asked for the SAME report inside the overlap,
  *    with the old render finishing second.
- *  - The result is one report serving the previous rendering, which is the
- *    state every report was already in before this card. It self-heals on that
- *    report's next content edit, and on the next renderer change after that.
+ *  - The result is one report serving the previous rendering, which is the state
+ *    every report was already in before this card. It clears on that report's
+ *    next content edit, or on the next renderer change after that.
  *
- * Closing it properly means checking the FILE rather than the row: a digest of
- * the rendered bytes, re-read on every download. That is a per-download hash of
- * a multi-megabyte deliverable to defend a few minutes per deploy against an
- * outcome that repairs itself, so it is deliberately not done here. Revisit it
- * if this ever runs on more than one instance, where the window stops being a
- * deploy and becomes always.
+ * So the guard a reviewer reaches for here, a conditional commit that refuses a
+ * late write, would be machinery aimed at a case that stops existing the moment
+ * this ships, and it cannot help during the one window that matters because the
+ * damaging writer is the image that predates it. Closing THAT window properly
+ * means checking the FILE rather than the row: a digest of the rendered bytes,
+ * re-read on every download of a multi-megabyte deliverable. Not worth it for
+ * one deploy of exposure to an outcome that clears itself.
+ *
+ * Revisit all of this if the API ever runs on more than one instance, where the
+ * wasted-render case stops being a deploy window and becomes always.
  */
 const inFlight = new Map<number, Promise<string | null>>();
 

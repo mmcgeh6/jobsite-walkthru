@@ -31,12 +31,14 @@
 -- A download during the deploy window does not consume the repair either: the
 -- old code does not look at this column, so the whole invalidated population is
 -- invisible to it, and any row it does re-render is left NULL and stale. What
--- the window is NOT is completely inert, and the cross-model review was right
--- to push on the word "harmless" that used to be here. The residual is one
--- report whose old-image render lands after a new-image render of the same
--- report, leaving old bytes under a new stamp. See the header of
--- api-server's ensure-fresh-pdf.ts for the size of that and why it is accepted
--- rather than closed.
+-- the window is NOT is completely inert, and both reviews were right to push on
+-- the word "harmless" that used to be here. The residual is one report whose
+-- old-image render lands after a new-image render of the same report, leaving
+-- old bytes under a new stamp. It exists for THIS deploy and a rollback across
+-- it, and for no deploy after, because from here on both images stamp their own
+-- digest in the same statement as the path. See the header of api-server's
+-- ensure-fresh-pdf.ts for the size of it and why it is accepted rather than
+-- closed.
 --
 -- ROLLBACK: do nothing. There is no schema step to undo. The old image ignores
 -- this column, and rolling back leaves a working system with one column nobody
