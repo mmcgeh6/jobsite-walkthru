@@ -50,11 +50,24 @@
  *    correct because every writer of report content bumps `revision` in the
  *    same statement.
  *
- * The digest is deliberately blunt in the other direction: a comment-only edit
- * anywhere in the graph moves it and re-renders every report on next download.
- * That is the safe direction. The cost of an unnecessary re-render is a couple
- * of seconds of pdfkit on a request that was already downloading a PDF; the
- * cost of a missed one is a general contractor acting on a document that this
- * system reports as current.
+ * THE DIGEST IS BLUNT IN THE OTHER DIRECTION, and the cost of that is not free.
+ * A comment-only edit anywhere in the graph moves it, and `logger.ts` is in the
+ * graph purely because the renderer logs a failed image embed, so a change to a
+ * log level would rewrite every delivered PDF. An unnecessary re-render is not
+ * merely a couple of seconds of pdfkit: it rewrites a document a general
+ * contractor may already be holding, under an unchanged revision line. The red
+ * team was right that an earlier version of this paragraph called that free.
+ *
+ * It is still the direction to err in. A re-render produces the document the
+ * app is showing; a MISSED invalidation leaves a GC acting on a document this
+ * system reports as current and knows is not. The rebuild is also no longer
+ * destructive in the one case where it used to be: `ensure-fresh-pdf.ts`
+ * declines a renderer-only rebuild whose screenshots have gone missing, rather
+ * than renaming a poorer document over a better one.
+ *
+ * An exclusion list for modules that "obviously do not draw" was considered and
+ * rejected. It is a place for the next person to add `report-document.ts, it is
+ * only types`, which is exactly the module PR #47 changed the rendering
+ * through.
  */
-export const PDF_LAYOUT_VERSION = "5eab64605884079b";
+export const PDF_LAYOUT_VERSION = "4a94e5743043c6fa";

@@ -74,13 +74,15 @@ const documentFor = (revision: number) => ({
   summary: "summary",
   overallStatus: "NOT READY" as const,
   actionItemsForGc: [],
-  findings: [],
+  findings: documentFindings,
   revision,
   updatedAt: new Date("2026-02-01T00:00:00Z"),
 });
 
 let documentRevision = 1;
 let documentExists = true;
+/** Only the field regenerate's missing-screenshot check reads. */
+let documentFindings: Array<{ screenshotPath: string | null }> = [];
 
 vi.mock("./report-document", () => ({
   loadReportDocument: vi.fn(async () =>
@@ -134,6 +136,7 @@ beforeEach(() => {
   renderGate = null;
   documentRevision = 1;
   documentExists = true;
+  documentFindings = [];
   vi.mocked(generatePdf).mockClear();
   vi.mocked(logger.error).mockClear();
   fs.mkdirSync(pdfsDir, { recursive: true });
@@ -428,6 +431,150 @@ describe("never writing onto the file someone might be downloading", () => {
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({ layoutStale: true, revisionStale: false }),
       expect.stringContaining("serving the stale file"),
+    );
+  });
+
+  it("reports a CONTENT-stale fallback as content-stale, not layout-stale", async () => {
+    // The pair to the test above, and it is not decoration. With only one
+    // combination asserted, an implementation that hardcodes
+    // `revisionStale: false, layoutStale: true` passes the whole suite, so the
+    // diagnosis would be a constant rather than a diagnosis. Found by the
+    // testing specialist's mutation run, which is also how the LAST hollow test
+    // in this file was found.
+    fs.writeFileSync(storedPath, "%PDF stale but drawn by this build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+    renderBehaviour = "throw";
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ revisionStale: true, layoutStale: false }),
+      expect.stringContaining("serving the stale file"),
+    );
+  });
+
+  it("refuses to render onto a stored path outside the PDF directory", async () => {
+    // assertInsidePdfsDir is the arbitrary-file-write guard on pdf_path, which
+    // is a database value used directly as a rename target. It had no test
+    // anywhere: the security specialist proved that commenting out the call
+    // left all 730 tests green.
+    //
+    // This card is why it now matters. Before, the guard was reached only when
+    // a report's CONTENT changed; every report is layout-stale after a renderer
+    // change, so this is the path every report takes.
+    const outsidePath = path.join(tempDir, "escape.pdf");
+    fs.writeFileSync(outsidePath, "%PDF do not touch");
+    store = {
+      pdfPath: outsidePath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe("%PDF do not touch");
+    // And NOT served either. Refusing only the write would turn the same bad
+    // column value from an arbitrary file write into an arbitrary file read
+    // streamed to any signed-in user, because the fallback below hands back
+    // whatever path the row holds. The red team caught that an earlier version
+    // of this test asserted the path came back, which enshrined it.
+    expect(result).toBeNull();
+  });
+
+  it("declines a renderer-only rebuild that would drop screenshots", async () => {
+    // 0007's reason 1, arriving at a new door. That migration killed a mass
+    // invalidation because a re-render of a report whose frames were cleaned up
+    // succeeds with the images missing, and the rename destroys the copy that
+    // still had them. This card invalidates the same population by another
+    // mechanism, so every report takes this path after a renderer change rather
+    // than only the edited ones. Found by the red team.
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    // Left stale on purpose: nothing is lost, and the report rebuilds the
+    // moment the frames come back or a PM edits it. Stamping it here would
+    // record the old rendering as current and close that door for good.
+    expect(updates).toHaveLength(0);
+  });
+
+  it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {
+    // The other half of the same decision, and the reason the refusal above is
+    // conditional rather than blanket. A content change means the new document
+    // says something the old one does not; a missing photograph is the smaller
+    // loss. Without this, an edit could never reach the PDF of a report whose
+    // frames were cleaned up.
+    fs.writeFileSync(storedPath, "%PDF the old one");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
+  });
+
+  it("says so when it renders a report whose screenshots have vanished", async () => {
+    // The one branch of regenerate that the stale-file fallback cannot cover,
+    // because nothing throws: generatePdf silently omits an image whose file is
+    // gone, so the render SUCCEEDS and the rename then destroys a document that
+    // had more pictures in it than the new one. Only the log says so.
+    //
+    // Untested until now for want of an observable logger, which this file
+    // gained for the fallback diagnosis above.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+    documentFindings = [
+      { screenshotPath: path.join(pdfsDir, "gone.jpg") },
+      { screenshotPath: null },
+    ];
+
+    await ensureFreshPdf(5);
+
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ missingScreenshots: 1, totalFindings: 2 }),
+      expect.stringContaining("without screenshots"),
     );
   });
 

@@ -30,15 +30,23 @@ import { calendarDayAt, formatCalendarDay } from "./report-dates";
  *    own, because those add two more dates to this same header and three
  *    independent answers to "what day is it" on one page is the real defect.
  *
- * Changing a date already printed on delivered documents is narrower than it
- * sounds, and the enumeration is worth keeping: `ensureFreshPdf` re-renders only
- * when no PDF exists, when the revision moved, or when the file vanished. The
- * first has no copy in a GC's hands; the second was already changing "Revision 1
- * | Generated X" into "Revision 2 | Updated Y"; the third is a rebuild from
- * nothing. So no unchanged revision silently changes its date. The one thing
- * that would break that is card 86bb9bv7c invalidating stored PDFs with
- * `pdf_revision = NULL`, which re-renders everything with the revision standing
- * still. That card has been told.
+ * THIS LINE NOW MOVES UNDER AN UNCHANGED REVISION, and if you are reading this
+ * before changing how a page is drawn, that is the sentence that matters.
+ *
+ * The enumeration here used to end "so no unchanged revision silently changes
+ * its date", and named card 86bb9bv7c as the one thing that would break it.
+ * Card 86bbat1q6 is what actually did: `ensureFreshPdf` re-renders on a fourth
+ * condition now, when the RENDERER changed, which is by definition a rebuild
+ * with `revision` standing still. A general contractor holding a copy can
+ * re-download and get different pagination, different "#N" numbering and a
+ * different date under the same "Revision 1".
+ *
+ * That is deliberate and the reasoning is on the migration
+ * (0012_report_pdf_layout_version.sql): leaving them stale means the GC acts on
+ * a document this system knows is wrong, which is worse. It is stated here
+ * rather than only there because this file is what someone edits when they
+ * change the drawing, and the old wording actively reassured them the hazard
+ * was somebody else's card.
  */
 export function revisionLine(
   document: Pick<ReportDocument, "revision" | "updatedAt">,

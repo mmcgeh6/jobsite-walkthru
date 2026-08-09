@@ -34,20 +34,60 @@
 -- the window is NOT is completely inert, and both reviews were right to push on
 -- the word "harmless" that used to be here. The residual is one report whose
 -- old-image render lands after a new-image render of the same report, leaving
--- old bytes under a new stamp. It exists for THIS deploy and a rollback across
--- it, and for no deploy after, because from here on both images stamp their own
--- digest in the same statement as the path. See the header of api-server's
--- ensure-fresh-pdf.ts for the size of it and why it is accepted rather than
--- closed.
+-- old bytes under a new stamp. A rollback across this migration reopens the same
+-- window. See the header of api-server's ensure-fresh-pdf.ts for the size of it,
+-- for the narrower version that survives on every later renderer deploy, and for
+-- why it is accepted rather than closed.
 --
 -- ROLLBACK: do nothing. There is no schema step to undo. The old image ignores
 -- this column, and rolling back leaves a working system with one column nobody
--- reads. Do not drop it as part of an image rollback: rolling forward again
--- would then have to re-add it, and the intervening renders would be recorded
--- as matching a renderer they were not produced by.
+-- reads.
+--
+-- DO NOT DROP IT AS PART OF AN IMAGE ROLLBACK, and the reason is worse than the
+-- one this comment used to give. It said the intervening renders would be
+-- recorded against the wrong renderer, which is not even reachable: a re-added
+-- column is NULL everywhere, NULL never equals the constant, so every row would
+-- simply rebuild. The real consequence is that dropping it is not reversible by
+-- redeploying. This migration's `when` is already recorded in
+-- __drizzle_migrations, and a DROP does not remove that ledger row, so drizzle
+-- will never offer this file again: its timestamp sits at the high-water mark.
+-- The column stays gone while drizzle believes it applied, and every SELECT in
+-- ensure-fresh-pdf.ts still names it, so the download route, the generation
+-- pipeline's closing render and the Dropbox sweeper all throw. Getting back
+-- needs a new migration or hand-written SQL against production.
 --
 -- Text, not an integer. The value is a digest of the renderer's own source
 -- rather than a number a person increments; see api-server's
 -- pdf-layout-version.ts for why a hand-bumped counter would reproduce the
 -- forgetting this column exists to stop.
+--
+-- THE DECISION openapi.yaml SAID MUST NOT BE MADE SILENTLY, made here.
+--
+-- The 0.7.0 note in openapi.yaml left this open, in these words: invalidating a
+-- stored PDF without moving `revision` means the rebuilt document prints the
+-- SAME "Revision N | Updated <date>" line as the copy the general contractor is
+-- already holding, with different content underneath, and "that line exists
+-- precisely to stop two copies of one report being indistinguishable. Neither
+-- is obviously right; picking one silently is what is wrong." Migration 0007
+-- gave the same reason when it killed an earlier mass invalidation. This column
+-- performs that invalidation by another mechanism, so the decision is due.
+--
+-- Taken: a renderer change rebuilds the document and does NOT move `revision`.
+--
+--   * Bumping `revision` was rejected outright, and not on taste. That column
+--     is the optimistic-locking token every edit compares against, it is what
+--     the Dropbox sweeper reads to decide a report is behind, and it means "a
+--     person changed what this report says". Moving it from a GET would make
+--     every download look like an edit nobody made, and would hand the client a
+--     "Revision 2" for a correction to our own typesetting.
+--   * Leaving the files stale is what this card exists to end. Ten of the
+--     eleven reports in production currently print a date in the wrong timezone
+--     and omit the per-finding ADDED dates. A GC acting on a document the app
+--     contradicts is the worse outcome, and it is the one already happening.
+--   * What is NOT decided here is whether a re-rendered copy should be visibly
+--     distinguishable, for example a short rendering marker beside the revision
+--     line. That changes what the client reads, so it belongs on a call rather
+--     than in a migration. It is also cheap to add later precisely because of
+--     this column: adding the marker is a renderer change, so it invalidates
+--     and rebuilds everything by itself.
 ALTER TABLE "reports" ADD COLUMN "pdf_layout_version" text;

@@ -35,41 +35,50 @@ import { logger } from "./logger";
  * `pdf_layout_version` is a claim about which build drew the file. The answer
  * is worth writing down, because it is not the answer either review assumed.
  *
- * TWO BUILDS THAT BOTH KNOW THE COLUMN CANNOT PRODUCE AN INCONSISTENT ROW, and
- * that is every deploy from this one onwards. Each render stamps the digest of
- * the build that did the drawing, in the same statement as the path, so
- * whichever of the two renames last also writes the digest matching the bytes it
- * left behind. The row stays truthful; the loser's work is wasted, which is the
- * cost already described above, and `isFresh` correctly rebuilds afterwards if
- * the surviving digest is not this build's.
+ * Two processes of the SAME build are harmless here. Both stamp the same digest
+ * for the same revision, so whichever renames last and whichever updates last,
+ * the row describes the bytes on disk. The loser's work is wasted, which is the
+ * cost already described above, and nothing lies.
  *
- * The exception is exactly ONE transition in each direction: this deploy, where
- * the outgoing image predates the column, and a rollback back across it. That
- * image writes `pdf_path` and `pdf_revision` and leaves the layout version
- * whatever the newer image last wrote, so an old render landing after a new one
- * leaves old bytes under a new stamp, which `isFresh` then trusts.
+ * TWO DIFFERENT BUILDS CAN LEAVE A ROW THAT LIES, and the reason is that
+ * `regenerate` renames the file and updates the row in two separate awaits. The
+ * two orderings are independent, so with builds X and Y both rendering one
+ * report: X renames, Y renames, Y updates, X updates. Disk holds Y's bytes, the
+ * row claims X's digest. If X is the build that survives the deploy, `isFresh`
+ * reads its own digest and never rebuilds.
  *
- * Its size, in that one window:
+ * An earlier version of this comment claimed two column-aware builds could not
+ * produce that, and used the claim to dismiss a conditional-commit guard. It was
+ * wrong, and the review caught it. What is true is narrower: the row can only
+ * lie while two DIFFERENT builds are rendering the same report at the same
+ * moment, which is a deploy overlap, and only one that changes the digest.
  *
- *  - The pre-column image renders only a report IT considers stale, which is
- *    one whose CONTENT moved and which nobody has downloaded since. The freshly
- *    invalidated population is invisible to it, so this is not a queue of work.
- *  - Both processes have to be asked for the SAME report inside the overlap,
- *    with the old render finishing second.
+ * The pre-column case, which is this deploy and a rollback across it, is the
+ * same shape with one extra edge: the outgoing image does not write the column
+ * at all, so it leaves whatever the newer image last wrote rather than its own
+ * value. It also renders far less than one might fear, since it only considers a
+ * report stale when the CONTENT moved, and the freshly invalidated population is
+ * invisible to it.
+ *
+ * Its size, and why it is accepted rather than closed:
+ *
+ *  - It needs the SAME report rendered by two builds inside a window measured in
+ *    minutes, a handful of times a week, and only on a renderer change.
  *  - The result is one report serving the previous rendering, which is the state
  *    every report was already in before this card. It clears on that report's
  *    next content edit, or on the next renderer change after that.
+ *  - A conditional commit does not fix it. The damaging write is a legitimate
+ *    render by a legitimate build; there is no stale value for it to lose to,
+ *    and during the pre-column window the damaging writer is an image this
+ *    branch cannot change.
+ *  - What WOULD fix it is checking the FILE rather than the row: a digest of the
+ *    rendered bytes, re-read on every download of a multi-megabyte deliverable.
+ *    That is a permanent per-download cost to defend a few minutes per deploy
+ *    against an outcome that clears itself.
  *
- * So the guard a reviewer reaches for here, a conditional commit that refuses a
- * late write, would be machinery aimed at a case that stops existing the moment
- * this ships, and it cannot help during the one window that matters because the
- * damaging writer is the image that predates it. Closing THAT window properly
- * means checking the FILE rather than the row: a digest of the rendered bytes,
- * re-read on every download of a multi-megabyte deliverable. Not worth it for
- * one deploy of exposure to an outcome that clears itself.
- *
- * Revisit all of this if the API ever runs on more than one instance, where the
- * wasted-render case stops being a deploy window and becomes always.
+ * Revisit if the API ever runs on more than one instance. The wasted-render case
+ * becomes constant there, and a Postgres advisory lock held across the render,
+ * the rename AND the update is the fix for both problems at once.
  */
 const inFlight = new Map<number, Promise<string | null>>();
 
@@ -92,8 +101,22 @@ const MAX_RENDER_ATTEMPTS = 3;
  * The single-flight map above collapses duplicate work for one report and does
  * nothing across reports. pdfkit is synchronous CPU work on the same event loop
  * that serves health checks, so an authenticated user asking for twenty stale
- * reports at once would start twenty renders and stall everything else. Two at
- * a time keeps the loop responsive while still overlapping the file I/O.
+ * reports at once would start twenty renders and stall everything else.
+ *
+ * WHAT THE CAP ACTUALLY BOUNDS IS QUEUE DEPTH, not how long the loop is blocked.
+ * This used to say two at a time "keeps the loop responsive", and the
+ * performance review measured that it does not: one render is a single
+ * uninterrupted synchronous block, so two of them serialise rather than
+ * interleave, and each freezes `/healthz` for its whole duration. Measured on
+ * this machine at 88ms for a ten-finding report and 184ms with twenty-five
+ * findings and photographs, which is why nothing is wrong today.
+ *
+ * The reason it still matters: invalidation is lazy, so a renderer change costs
+ * one render per report on that report's next download, spread across whenever
+ * people download. There is no caller that renders in a batch. If one ever
+ * lands, a "download everything" endpoint or a sweeper doing more than one
+ * report per tick, lowering this number will not save the event loop. Moving
+ * the render onto a worker thread is what would.
  */
 const MAX_CONCURRENT_RENDERS = 2;
 let activeRenders = 0;
@@ -196,7 +219,7 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
     state.pdfPath !== null &&
     state.pdfRevision === state.revision &&
     state.pdfLayoutVersion === PDF_LAYOUT_VERSION &&
-    fs.existsSync(state.pdfPath)
+    servableStoredFile(state.pdfPath) !== null
   );
 }
 
@@ -215,12 +238,43 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
  * import, a backfill, the Dropbox sync in Epic 6) inherits the guarantee only
  * if something here checks. Raised by the security review.
  */
-function assertInsidePdfsDir(candidate: string): void {
+function isInsidePdfsDir(candidate: string): boolean {
   const resolved = path.resolve(candidate);
   const root = path.resolve(PDFS_DIR);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    throw new Error(`refusing to write a report PDF outside ${root}`);
+  return resolved !== root && resolved.startsWith(root + path.sep);
+}
+
+function assertInsidePdfsDir(candidate: string): void {
+  if (!isInsidePdfsDir(candidate)) {
+    throw new Error(
+      `refusing to write a report PDF outside ${path.resolve(PDFS_DIR)}`,
+    );
   }
+}
+
+/**
+ * The stored file, if it is one this server is willing to hand out.
+ *
+ * Containment is checked on the way OUT as well as on the way in, and the red
+ * team is why. Refusing only the write turns the same bad column value from an
+ * arbitrary file write into an arbitrary file READ streamed to any signed-in
+ * user: the write throws, the catch below falls back to the stored path, and
+ * the download route streams whatever is there. One guard on a value used in
+ * both directions is not a guard.
+ *
+ * Nothing can produce such a row today. This is for the next writer of the
+ * column, which is the same audience assertInsidePdfsDir was added for.
+ */
+function servableStoredFile(pdfPath: string | null): string | null {
+  if (pdfPath === null) return null;
+  if (!isInsidePdfsDir(pdfPath)) {
+    logger.error(
+      { storedPath: pdfPath, pdfsDir: path.resolve(PDFS_DIR) },
+      "refusing to serve a stored report PDF from outside the PDF directory",
+    );
+    return null;
+  }
+  return fs.existsSync(pdfPath) ? pdfPath : null;
 }
 
 async function regenerate(
@@ -247,14 +301,47 @@ async function regenerate(
   // the rename below then destroys. The stale-file fallback in ensureFreshPdf
   // only fires on a throw, so nothing would notice. Found by the migration
   // review, which is also why 0007 no longer marks every existing PDF stale.
-  //
-  // Logged rather than refused: refusing would mean an edit could never reach
-  // the PDF of a report whose frames were cleaned up, which is a worse failure
-  // than a document missing an image it cannot get back either way.
   const missingScreenshots = document.findings.filter(
     (finding) =>
       finding.screenshotPath !== null && !fs.existsSync(finding.screenshotPath),
   );
+
+  // Refused outright when nothing about the report has changed and a good file
+  // already exists. Logged and carried on with when the CONTENT moved.
+  //
+  // The distinction is the whole point, and it is 0007's reason 1 arriving at a
+  // new door. That migration killed an earlier mass invalidation because "a
+  // re-render can be WORSE than the file it replaces... the rename destroys the
+  // copy that still had them", and this card performs the same population-wide
+  // invalidation by a different mechanism: after a renderer change, EVERY report
+  // takes this path, not just the edited ones. The red team caught that the
+  // 63-line rationale on 0012 never revisited the reason 0007 gave.
+  //
+  // When the content moved, the new document is needed regardless: it says
+  // something the old one does not, and a missing photograph is a smaller loss
+  // than a report that contradicts the app. When only the RENDERER moved, the
+  // stored file is the better deliverable, full stop. Nothing is lost by
+  // declining, because the row stays stale and the report rebuilds the moment
+  // the frames come back or a PM edits it.
+  const contentUnchanged = state.pdfRevision === state.revision;
+  if (
+    missingScreenshots.length > 0 &&
+    contentUnchanged &&
+    state.pdfPath !== null &&
+    fs.existsSync(state.pdfPath)
+  ) {
+    logger.warn(
+      {
+        reportId,
+        missingScreenshots: missingScreenshots.length,
+        totalFindings: document.findings.length,
+        storedPath: state.pdfPath,
+      },
+      "declined to re-render a report for a renderer change alone; its screenshot files are missing, so the rebuild would drop images the stored file still has",
+    );
+    return state.pdfPath;
+  }
+
   if (missingScreenshots.length > 0) {
     logger.error(
       {
@@ -364,10 +451,7 @@ async function renderOnce(reportId: number): Promise<string | null> {
       },
       "could not regenerate report PDF; serving the stale file if one exists",
     );
-    if (current.pdfPath && fs.existsSync(current.pdfPath)) {
-      return current.pdfPath;
-    }
-    return null;
+    return servableStoredFile(current.pdfPath);
   }
 }
 
@@ -440,12 +524,12 @@ export async function ensureFreshPdf(reportId: number): Promise<string | null> {
   // labelled with its own revision, which is exactly the case that line exists
   // for.
   const settled = await readPdfState(reportId);
-  if (settled?.pdfPath && fs.existsSync(settled.pdfPath)) {
+  const servable = servableStoredFile(settled?.pdfPath ?? null);
+  if (servable) {
     logger.warn(
       { reportId, attempts: MAX_RENDER_ATTEMPTS },
       "gave up re-rendering a report that keeps being edited; serving the last rendered file",
     );
-    return settled.pdfPath;
   }
-  return null;
+  return servable;
 }

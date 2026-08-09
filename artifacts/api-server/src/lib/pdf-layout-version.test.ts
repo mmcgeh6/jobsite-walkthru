@@ -32,6 +32,15 @@ const ENTRY = "pdf-generator.ts";
  * drop a single-quoted import, and the digest would then keep passing while
  * covering less than it claims. Prettier normalises quotes here, but
  * `format:check` is not a CI gate, so nothing structurally stops one landing.
+ *
+ * A regex over raw source, not a parser, so a specifier written inside a COMMENT
+ * or a string counts. This repo writes long comments that quote module paths,
+ * and the doc comment on `rendererClosure` below contains `from "./x"` already.
+ * The two outcomes are not equally bad and neither is silent: a prose path that
+ * exists widens the digest, which is the safe direction, and a prose path that
+ * does not exist fails `resolveWithin` loudly with the offending text in the
+ * message. Stripping comments first would mean a second parser that can be
+ * wrong in its own way, for a hazard that announces itself.
  */
 export function relativeSpecifiersIn(source: string): string[] {
   return [
@@ -82,7 +91,7 @@ function rendererClosure(): Map<string, string> {
  * the test would still pass, and it would be covering a shrinking set of files
  * with nothing to say so.
  */
-function resolveWithin(fromFile: string, specifier: string): string {
+export function resolveWithin(fromFile: string, specifier: string): string {
   const base = path
     .join(path.dirname(fromFile), specifier)
     .replace(/\.js$/, "");
@@ -116,7 +125,11 @@ function digestOf(files: Map<string, string>, pdfkitVersion: string): string {
   const hash = crypto.createHash("sha256");
 
   for (const relative of [...files.keys()].sort()) {
-    hash.update(relative);
+    // Separators normalised for the same reason line endings are: a checkout on
+    // Windows would otherwise hash `dates\report-dates.ts` and invalidate every
+    // stored PDF for identical code. Latent while the graph is flat, which is
+    // exactly why it would land as a mystery the first time it is not.
+    hash.update(relative.split(path.sep).join("/"));
     hash.update("\0");
     hash.update((files.get(relative) as string).replace(/\r\n/g, "\n"));
     hash.update("\0");
@@ -192,37 +205,123 @@ describe("PDF_LAYOUT_VERSION", () => {
 
   // Without this the previous test could become unsatisfiable in a way that
   // reads as a hash bug: writing the new constant would change the bytes being
-  // hashed, which would change the value the test demands, for ever.
+  // hashed, which would change the value the test demands, for ever. The
+  // message matters as much as the assertion, because the test that fails FIRST
+  // is the one above, and it confidently tells the reader to paste a value that
+  // will not stick.
   it("is declared outside the graph it digests", () => {
-    expect([...rendererClosure().keys()]).not.toContain(
-      "pdf-layout-version.ts",
-    );
+    expect(
+      [...rendererClosure().keys()],
+      [
+        "",
+        "Something in the renderer now imports pdf-layout-version.ts.",
+        "",
+        "That makes the digest depend on the constant it is compared against, so",
+        "every value you paste in produces a new required value and the check can",
+        "never be satisfied. If you just watched PDF_LAYOUT_VERSION refuse to",
+        "settle, this is why. Remove the import; the constant is meant to be read",
+        "by ensure-fresh-pdf.ts and nothing the renderer pulls in.",
+        "",
+      ].join("\n"),
+    ).not.toContain("pdf-layout-version.ts");
   });
 
-  // The walk is the part that can silently cover less than it claims. These are
-  // the two files that reach the renderer only through a TYPE import, which is
-  // the edge a reasonable-looking simplification would drop.
-  it("covers the modules that decide order and dates, not just the drawing", () => {
-    const covered = [...rendererClosure().keys()];
+  // The exact membership, not a spot check of four names.
+  //
+  // The walk is the part that can silently cover less than it claims, and it
+  // only follows RELATIVE specifiers. A drawing module that moves behind
+  // `@workspace/...` or a path alias leaves the digest with nothing to say so,
+  // and a spot check of the files someone thought of at the time cannot notice.
+  // Pinning the set means any file entering or leaving is a deliberate decision
+  // somebody had to write down.
+  //
+  // report-document.ts and finding-order.ts are the load-bearing entries: they
+  // reach the renderer only through a TYPE import, and they are what PR #47
+  // changed when it reordered findings without touching the drawing code.
+  it("digests exactly the modules the renderer reaches", () => {
+    expect([...rendererClosure().keys()].sort()).toEqual([
+      "finding-order.ts",
+      "logger.ts",
+      "pdf-generator.ts",
+      "report-dates.ts",
+      "report-document.ts",
+      "status-vocabulary.ts",
+    ]);
+  });
 
-    expect(covered).toContain("pdf-generator.ts");
-    expect(covered).toContain("report-document.ts");
-    expect(covered).toContain("finding-order.ts");
-    expect(covered).toContain("report-dates.ts");
+  // Membership pins what LEAVES the graph. This pins what can ARRIVE without
+  // being digested: the walk follows relative specifiers only, so a drawing
+  // dependency imported as `@workspace/...` or through a path alias escapes it
+  // entirely, and the membership assertion above would not notice because the
+  // set of relative files is unchanged. The digest would move once, for
+  // pdf-generator.ts's own new import line, and then never again for anything
+  // that module does.
+  it("pins the non-relative dependencies the renderer is allowed to reach", () => {
+    // Stricter matching than the relative walk, and deliberately so. A relative
+    // specifier quoted in prose is harmless (it widens the digest or fails
+    // loudly), but this repo's comments quote identifiers in backticks
+    // constantly, and every one of them looks like a package name. Backticks
+    // are excluded and the value has to be shaped like a module specifier;
+    // without both, this collected `new Date()` and a two-line sentence.
+    const MODULE_SPECIFIER = /^[@a-zA-Z][\w@/.-]*$/;
+    const external = new Set<string>();
+
+    for (const source of rendererClosure().values()) {
+      for (const match of source.matchAll(
+        /(?:from|import)\s*\(?\s*(['"])([^.'"][^'"]*)\1/g,
+      )) {
+        if (MODULE_SPECIFIER.test(match[2])) external.add(match[2]);
+      }
+    }
+
+    // Adding to this list is a decision that the new dependency cannot change
+    // how a page is drawn, or that its version has to join the digest the way
+    // pdfkit's did.
+    expect([...external].sort()).toEqual([
+      "@workspace/db",
+      "drizzle-orm",
+      "fs",
+      "pdfkit",
+      "pino",
+    ]);
+  });
+
+  // The resolver's throw is the guarantee the walk rests on, and it is
+  // invisible in the real tree because every specifier there resolves.
+  // Returning a plausible-looking path instead would shrink the digested graph
+  // while every other test in this file stayed green.
+  it("refuses a specifier it cannot resolve, rather than dropping it", () => {
+    expect(() => resolveWithin("pdf-generator.ts", "./no-such-module")).toThrow(
+      /cannot resolve/,
+    );
   });
 
   // A control for the digest itself. If this passed against a function that
   // ignored its input, every other assertion in this file would be theatre.
-  it("changes when any covered file changes", () => {
-    const files = rendererClosure();
-    const pdfkitVersion = installedPdfkitVersion();
-    const before = digestOf(files, pdfkitVersion);
+  //
+  // EVERY member, not just the entry, and the red team proved why. A digestOf
+  // that hashed every path but only the ENTRY's content passed all sixteen
+  // tests in this file: the constant test printed a new value to paste, pasting
+  // it went green, and a PR #47-shaped edit to finding-order.ts then moved
+  // nothing. The two modules the design leans on hardest are exactly the ones
+  // reached transitively, so a control that only mutates the entry is testing
+  // the one file that needed it least.
+  it.each([...rendererClosure().keys()].sort())(
+    "changes when %s changes",
+    (target) => {
+      const files = rendererClosure();
+      const pdfkitVersion = installedPdfkitVersion();
+      const before = digestOf(files, pdfkitVersion);
 
-    const mutated = new Map(files);
-    mutated.set(ENTRY, `${mutated.get(ENTRY) as string}\n// one more line\n`);
+      const mutated = new Map(files);
+      mutated.set(
+        target,
+        `${mutated.get(target) as string}\n// one more line\n`,
+      );
 
-    expect(digestOf(mutated, pdfkitVersion)).not.toBe(before);
-  });
+      expect(digestOf(mutated, pdfkitVersion)).not.toBe(before);
+    },
+  );
 
   it("changes when the installed pdfkit changes, including a patch bump", () => {
     const files = rendererClosure();
