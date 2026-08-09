@@ -88,9 +88,9 @@ describe("frameWindow", () => {
   // somebody re-centres it, these two assertions are what should stop them:
   // the lead has to be the larger share, and the timestamp has to stay inside.
   it("takes more video before the timestamp than after", () => {
-    const { start, seconds } = frameWindow(10, 60);
+    const { start, duration } = frameWindow(10, 60);
     const before = 10 - start;
-    const after = start + seconds - 10;
+    const after = start + duration - 10;
     expect(before).toBeGreaterThan(after);
     expect(before).toBeCloseTo(1.5);
     expect(after).toBeCloseTo(0.5);
@@ -98,9 +98,9 @@ describe("frameWindow", () => {
 
   it("keeps the narrated timestamp inside the window", () => {
     for (const t of [0, 0.2, 1, 5, 59.9]) {
-      const { start, seconds } = frameWindow(t, 60);
+      const { start, duration } = frameWindow(t, 60);
       expect(start).toBeLessThanOrEqual(t);
-      expect(start + seconds).toBeGreaterThanOrEqual(t);
+      expect(start + duration).toBeGreaterThanOrEqual(t);
     }
   });
 
@@ -111,13 +111,13 @@ describe("frameWindow", () => {
   });
 
   it("does not run past the end of a video of known duration", () => {
-    const { start, seconds } = frameWindow(59.9, 60);
-    expect(start + seconds).toBeLessThanOrEqual(60);
+    const { start, duration } = frameWindow(59.9, 60);
+    expect(start + duration).toBeLessThanOrEqual(60);
   });
 
   it("still yields a usable window for a timestamp on the final frame", () => {
-    const { seconds } = frameWindow(60, 60);
-    expect(seconds).toBeGreaterThan(0);
+    const { duration } = frameWindow(60, 60);
+    expect(duration).toBeGreaterThan(0);
   });
 
   it("never asks for a window too short to contain a single frame", () => {
@@ -128,8 +128,8 @@ describe("frameWindow", () => {
     // 0.2s window, and asking ffmpeg for -t 0.2 at 4fps can yield no frames at
     // all, which is a finding that silently loses its screenshot.
     const oneFrame = 1 / 4;
-    expect(frameWindow(0.1, 0.2).seconds).toBeGreaterThanOrEqual(oneFrame);
-    expect(frameWindow(0.05, 0.1).seconds).toBeGreaterThanOrEqual(oneFrame);
+    expect(frameWindow(0.1, 0.2).duration).toBeGreaterThanOrEqual(oneFrame);
+    expect(frameWindow(0.05, 0.1).duration).toBeGreaterThanOrEqual(oneFrame);
   });
 
   it("leaves the far end unclamped when the duration is unknown", () => {
@@ -138,7 +138,7 @@ describe("frameWindow", () => {
     const known = frameWindow(30, 100);
     const unknown = frameWindow(30, 0);
     expect(unknown.start).toBe(known.start);
-    expect(unknown.seconds).toBeCloseTo(2.0);
+    expect(unknown.duration).toBeCloseTo(2.0);
   });
 });
 
@@ -227,6 +227,53 @@ describe("sharpnessScore", () => {
   it("rejects a file that is not an image rather than scoring it", async () => {
     fs.writeFileSync(file("not-an-image.jpg"), "this is not a JPEG");
     await expect(sharpnessScore(file("not-an-image.jpg"))).rejects.toThrow();
+  });
+
+  // The Laplacian needs a 3x3 neighbourhood, so a frame smaller than that has
+  // no interior pixels at all and the running mean divides by zero. Returning
+  // NaN would be far worse than it sounds: NaN loses every comparison, so
+  // `b.score > a.score` is false against it and the selection reduce silently
+  // keeps the FIRST candidate while reporting a score of NaN. No error, no log,
+  // just the wrong frame. Zero makes such a frame lose honestly instead.
+  // The scorer downscales to 960 wide before measuring, which is a pure speed
+  // choice (measured: 1.7x faster on a 4K frame, where the full decode is most
+  // of the cost). Removing it changes no output, so no test can kill it, and
+  // pretending otherwise would be theatre. What IS worth pinning is the risk it
+  // carries: a downscale is itself a blur, so it could flatten the very
+  // difference the metric exists to measure. These fixtures are wider than the
+  // resize target, so they actually go through it.
+  it("still separates sharp from blurred on a frame larger than the resize target", async () => {
+    const w = 1920;
+    const h = 1080;
+    const px = Buffer.alloc(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) px[y * w + x] = ((x * 7) ^ (y * 13)) & 0xff;
+    }
+    const big = sharp(px, { raw: { width: w, height: h, channels: 1 } });
+    await big.clone().jpeg({ quality: 95 }).toFile(file("big-sharp.jpg"));
+    await big
+      .clone()
+      .blur(6)
+      .jpeg({ quality: 95 })
+      .toFile(file("big-blur.jpg"));
+
+    const crisp = await sharpnessScore(file("big-sharp.jpg"));
+    const blurred = await sharpnessScore(file("big-blur.jpg"));
+    // The bar is the roughly 2x swing scene content alone produces across a
+    // window. Anything near that and the metric cannot pick a frame.
+    expect(crisp / blurred).toBeGreaterThan(5);
+  });
+
+  it("scores a frame too small to have a neighbourhood as zero, never NaN", async () => {
+    await sharp(Buffer.alloc(2 * 2, 200), {
+      raw: { width: 2, height: 2, channels: 1 },
+    })
+      .png()
+      .toFile(file("tiny.png"));
+
+    const score = await sharpnessScore(file("tiny.png"));
+    expect(Number.isNaN(score)).toBe(false);
+    expect(score).toBe(0);
   });
 });
 
@@ -325,12 +372,19 @@ describe("extractFrame - guards that never reach a binary", () => {
   // a throw here would abort the whole report instead. This was a real
   // regression during implementation, when the mkdir ran before the try block.
   //
-  // The path puts a FILE where a directory has to be, so creating the candidate
+  // The path puts a FILE where a directory has to be, so creating the output
   // directory inside it fails with ENOTDIR. That is deterministic on every
   // platform and for every user, which a permission-based fixture is not: run
   // the suite as root and a chmod 0500 directory is still writable, so the test
   // would pass without ever reaching the branch it names.
-  it("resolves rather than rejecting when the candidate directory cannot be made", async () => {
+  //
+  // The path is <blocker>/sub/out.jpg rather than <blocker>/out.jpg on purpose,
+  // and the difference is the whole test. With the shorter path, `dir` IS the
+  // blocker file, existsSync(dir) returns true for a file, and the mkdirSync
+  // branch is skipped entirely, so only mkdtemp threw and hoisting the mkdir
+  // back out of the try would go unnoticed. The extra segment makes `dir` a
+  // path that does not exist, so mkdirSync itself is what raises.
+  it("resolves rather than rejecting when the output directory cannot be made", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "blocked-"));
     const blocker = path.join(dir, "i-am-a-file");
     fs.writeFileSync(blocker, "not a directory");
@@ -339,7 +393,7 @@ describe("extractFrame - guards that never reach a binary", () => {
       const result = await extractFrame(
         "/nonexistent/video.mov",
         "00:00:10",
-        path.join(blocker, "out.jpg"),
+        path.join(blocker, "sub", "out.jpg"),
         120,
       );
 
@@ -383,17 +437,36 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     });
   }
 
+  // What the producer was ASKED for, captured so the window contract can be
+  // asserted. Without this the fake ignored every argument except `dir`, and
+  // three mutants lived through the entire suite: seeking at the raw narrated
+  // timestamp (which destroys the backwards bias that is the point of this
+  // card), asking for a 999 second window, and passing the wrong video path.
+  type Ask = {
+    videoPath: string;
+    dir: string;
+    start: number;
+    duration: number;
+  };
+  let lastAsk: Ask | null = null;
+
   // Writes `blurs.length` candidates; the one with blur 0 is the sharp one.
+  // `order` controls the order they are WRITTEN, which must not be the order
+  // they are scored in: the code sorts the listing, and nothing pinned that.
   const producerWriting =
-    (blurs: number[]) => async (args: { dir: string }) => {
-      for (const [i, amount] of blurs.entries()) {
+    (blurs: number[], order: "forward" | "reverse" = "forward") =>
+    async (args: Ask) => {
+      lastAsk = args;
+      const indexes = blurs.map((_, i) => i);
+      for (const i of order === "reverse" ? indexes.reverse() : indexes) {
         const name = `cand_${String(i + 1).padStart(3, "0")}.jpg`;
-        const img = amount === 0 ? detailed() : detailed().blur(amount);
+        const img = blurs[i] === 0 ? detailed() : detailed().blur(blurs[i]);
         await img.jpeg({ quality: 95 }).toFile(path.join(args.dir, name));
       }
     };
 
   beforeEach(() => {
+    lastAsk = null;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "select-"));
     out = path.join(dir, "frame_1.jpg");
   });
@@ -427,6 +500,115 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     expect(chosen[0].score).toBe(
       Math.max(...result.candidates.map((c) => c.score)),
     );
+  });
+
+  // THE CARD'S HEADLINE GUARANTEE, and nothing asserted it until this test.
+  // Every other assertion here is about the REPORTED candidate list, which is
+  // self-referential: it proves the winner holds the highest of the scores we
+  // ourselves reported. Renaming a DIFFERENT candidate onto frame_N.jpg while
+  // still reporting the sharp one as chosen passed the entire suite, verified
+  // by mutation. The client's PDF gets the file, not the metadata.
+  it("puts the WINNER'S BYTES at the output path, not just its metadata", async () => {
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      producerWriting([8, 4, 0, 5]),
+    );
+    const chosen = result.candidates.find((c) => c.chosen);
+
+    // The winner is MOVED, so re-scoring the delivered file reproduces its
+    // score exactly. Any other candidate here differs by more than 5x, so a
+    // near miss cannot pass either.
+    expect(await sharpnessScore(out)).toBeCloseTo(chosen?.score ?? -1, 5);
+  });
+
+  // The window IS the design of this card, and the injected producer is the
+  // only thing that can check it where there is no ffmpeg. Asserting the
+  // reported candidate offsets does not cover this: those are recomputed from
+  // windowStart independently of what the producer was actually told.
+  it("asks the producer for a backwards-biased window at the right offset", async () => {
+    await extractFrame("video.mov", "00:10", out, 120, producerWriting([0, 4]));
+
+    expect(lastAsk).not.toBeNull();
+    expect(lastAsk?.videoPath).toBe("video.mov");
+    // 1.5s before the narrated 10s, 2.0s long. Seeking at 10.0 (no bias) and
+    // asking for a 999s window both fail here.
+    expect(lastAsk?.start).toBeCloseTo(8.5);
+    expect(lastAsk?.duration).toBeCloseTo(2.0);
+    // Candidates must never be written into the served directory itself.
+    expect(lastAsk?.dir).not.toBe(dir);
+    expect(path.basename(lastAsk?.dir ?? "")).toMatch(/^\.cand-/);
+    expect(path.dirname(lastAsk?.dir ?? "")).toBe(dir);
+  });
+
+  it("is not affected by the order the producer writes candidates in", async () => {
+    // cand_004 is written first and cand_001 last.
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      producerWriting([0, 6, 6, 6], "reverse"),
+    );
+
+    expect(result.candidates).toHaveLength(4);
+    // cand_001 is the sharp one, so the winner sits at the window start.
+    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(8.5);
+  });
+
+  it("times each candidate by its filename index, not its position in the listing", async () => {
+    // A GAP in the sequence is what separates the two approaches. Only cand_003
+    // and cand_005 exist, so a position-based mapping calls them offsets 0 and
+    // 1 (8.5s and 8.75s) while the filename says 2 and 4 (9.0s and 9.5s).
+    //
+    // The gap also stands in for something this filesystem will not reproduce:
+    // readdir order is not guaranteed (ext4 htree returns hash order), so a
+    // position-based mapping is correct here and wrong elsewhere. Reading the
+    // index removes the dependency rather than testing around it.
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async ({ dir: workDir }) => {
+        await detailed()
+          .blur(6)
+          .jpeg()
+          .toFile(path.join(workDir, "cand_003.jpg"));
+        await detailed().jpeg().toFile(path.join(workDir, "cand_005.jpg"));
+      },
+    );
+
+    expect(result.candidates.map((c) => Number(c.seconds.toFixed(2)))).toEqual([
+      9.0, 9.5,
+    ]);
+    // cand_005 is the sharp one.
+    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(9.5);
+  });
+
+  it("ignores a file in the candidate directory that is not a candidate", async () => {
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async ({ dir: workDir }) => {
+        await detailed().jpeg().toFile(path.join(workDir, "cand_001.jpg"));
+        // Anything not matching the candidate pattern stays out of scoring,
+        // which matters because this directory is a sibling of files that ARE
+        // served under exactly the frame_N.jpg name written here.
+        fs.writeFileSync(path.join(workDir, "notes.txt"), "not a frame");
+        await detailed()
+          .blur(9)
+          .jpeg()
+          .toFile(path.join(workDir, "frame_9.jpg"));
+      },
+    );
+
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0].seconds).toBeCloseTo(8.5);
   });
 
   it("deletes every losing candidate on the success path", async () => {
@@ -497,6 +679,11 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     expect(result.success).toBe(true);
     expect(result.candidates).toHaveLength(1);
     expect(fs.existsSync(out)).toBe(true);
+    // AND the survivor keeps its own offset. cand_001 is the garbage one, so
+    // the survivor is file index 1, at window start + one frame. Deriving the
+    // offset from the position in the SCORED list instead of the file list is
+    // identical in every other test, and wrong only here.
+    expect(result.candidates[0].seconds).toBeCloseTo(8.75);
   });
 
   it("fails without destroying an existing screenshot", async () => {

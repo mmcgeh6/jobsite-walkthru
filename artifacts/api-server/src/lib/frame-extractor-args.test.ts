@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
 
 /**
  * What ffprobe is actually ASKED for, which is half a contract nothing else
@@ -42,11 +45,20 @@ vi.mock("child_process", () => ({
 }));
 
 const warnMock = vi.hoisted(() => vi.fn());
-vi.mock("./logger", () => ({ logger: { warn: warnMock, info: vi.fn(), error: vi.fn() } }));
+vi.mock("./logger", () => ({
+  logger: {
+    warn: warnMock,
+    info: vi.fn(),
+    error: vi.fn(),
+    // extractFrame's diagnostic paths use debug. Omitting it here made every
+    // ffmpeg-argv case fail with "logger.debug is not a function", and the
+    // outer catch then failed the same way while reporting the failure.
+    debug: vi.fn(),
+  },
+}));
 
-const { getVideoCreationDate, getVideoDuration } = await import(
-  "./frame-extractor"
-);
+const { getVideoCreationDate, getVideoDuration, extractFrame } =
+  await import("./frame-extractor");
 
 /** The object handed to logger.warn by whatever `run` does. */
 async function captureWarn(
@@ -186,5 +198,105 @@ describe("what a failed probe reports", () => {
     expect(JSON.stringify(logged)).not.toContain("SECRET-CHILD");
     expect(logged).not.toHaveProperty("err");
     expect(logged?.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+  });
+});
+
+/**
+ * What ffmpeg is actually ASKED for, which became invisible to CI the moment
+ * the candidate producer was made injectable.
+ *
+ * The window IS the feature: seek 1.5s before the narrated timestamp, take 2
+ * seconds, sample at 4fps. Every test that exercises selection passes a FAKE
+ * producer, so none of them constrain the real argv, and the end-to-end block
+ * that does is `describe.skipIf(!ffmpegBin)` and skips wherever there is no
+ * binary, which includes CI and this dev box.
+ *
+ * Measured with mutation: handing the producer the raw narrated timestamp
+ * instead of the window start, and asking for a 999 second window, both passed
+ * the entire suite. Same technique as the ffprobe block above, same reason.
+ */
+describe("the ffmpeg argv", () => {
+  beforeEach(() => execFileMock.mockClear());
+
+  async function argvForExtraction(timestamp: string, duration: number) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "argv-"));
+    try {
+      // The mocked execFile resolves without writing anything, so extraction
+      // reports "no frames". The argv is captured all the same, which is the
+      // only thing under test here.
+      await extractFrame(
+        "/uploads/videos/walkthrough.mov",
+        timestamp,
+        path.join(dir, "frame_1.jpg"),
+        duration,
+      );
+      const call = execFileMock.mock.calls.at(-1);
+      return { argv: argvOf(call as unknown[]), bin: (call as unknown[])[0] };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("seeks BEFORE the narrated timestamp, not at it", async () => {
+    const { argv } = await argvForExtraction("00:10", 120);
+    // -ss must carry the window start (8.5), never the narrated 10.
+    expect(argv[argv.indexOf("-ss") + 1]).toBe("8.5");
+  });
+
+  it("asks for the window duration, not the rest of the video", async () => {
+    const { argv } = await argvForExtraction("00:10", 120);
+    expect(argv).toContain("-t");
+    expect(argv[argv.indexOf("-t") + 1]).toBe("2");
+  });
+
+  it("samples the window rather than taking a single frame", async () => {
+    const { argv } = await argvForExtraction("00:10", 120);
+    expect(argv[argv.indexOf("-vf") + 1]).toBe("fps=4");
+    // -frames:v 1 is the old single-frame behaviour and must not come back.
+    expect(argv).not.toContain("-frames:v");
+  });
+
+  it("writes a numbered sequence into the candidate directory, not beside the winner", async () => {
+    const { argv } = await argvForExtraction("00:10", 120);
+    const output = argv.find((a) => a.endsWith(".jpg")) as string;
+
+    expect(path.basename(output)).toBe("cand_%03d.jpg");
+    // The parent must be a mkdtemp candidate directory. Writing the sequence
+    // straight into the report's screenshots directory would put files next to
+    // the served frame_N.jpg, and `frame_12.jpg` for finding 1 candidate 2 both
+    // matches the serving route's pattern and collides with finding 12.
+    expect(path.basename(path.dirname(output))).toMatch(/^\.cand-/);
+  });
+
+  it("clamps the seek to zero for a finding near the start of the video", async () => {
+    const { argv } = await argvForExtraction("00:01", 120);
+    expect(argv[argv.indexOf("-ss") + 1]).toBe("0");
+  });
+
+  it("passes the video path as an argument, never through a shell", async () => {
+    const { argv, bin } = await argvForExtraction("00:10", 120);
+    expect(argv).toContain("/uploads/videos/walkthrough.mov");
+    expect(String(bin)).not.toContain(" ");
+    expect(argv.join(" ")).not.toContain("&&");
+  });
+
+  it("bounds how much child output it will hold", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "argv-"));
+    try {
+      await extractFrame(
+        "/uploads/videos/walkthrough.mov",
+        "00:10",
+        path.join(dir, "frame_1.jpg"),
+        120,
+      );
+      const options = execFileMock.mock.calls.at(-1)?.[2] as {
+        maxBuffer?: number;
+      };
+      // An unbounded child buffer is a log-flooding primitive: node attaches
+      // whatever it captured to the error, and these are a PM's uploaded bytes.
+      expect(options.maxBuffer).toBeLessThanOrEqual(64 * 1024);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
