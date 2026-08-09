@@ -122,6 +122,34 @@ export const reportsTable = pgTable(
     // Null means no PDF has been rendered yet, which is the same condition
     // pdfPath being null describes; both are set together.
     pdfRevision: integer("pdf_revision"),
+    // Which BUILD of the renderer produced the file at pdfPath, as opposed to
+    // pdfRevision, which is which version of the CONTENT went into it. Both are
+    // needed and neither implies the other: a report nobody has edited since the
+    // last render has a matching pdfRevision for ever, including across a deploy
+    // that changes how the document is drawn.
+    //
+    // That gap is why this column exists, and it is not hypothetical. Four
+    // renderer changes shipped in a row (page duplication, an orphaned LOCATION
+    // label, readiness ordering, and the timezone of the dates) and every one of
+    // them left the previously rendered PDFs untouched while the app showed the
+    // corrected data. Each was repaired by hand with an UPDATE after the deploy,
+    // and the day someone forgets, a general contractor holds a document this
+    // system believes is current.
+    //
+    // A DIGEST of the renderer's source rather than a number someone bumps. The
+    // failure being fixed is people forgetting, so a counter that has to be
+    // incremented by hand reproduces it exactly one release later. See
+    // api-server's pdf-layout-version.ts: the constant is verified against the
+    // renderer's actual bytes by a test, so the only way to make that test pass
+    // is to write in the value that also invalidates every stored PDF.
+    //
+    // Nullable permanently, and NOT a transitional state. Every row predating
+    // this column is null, which reads as "rendered by an unknown build" and is
+    // exactly right: those files were produced before anything recorded it, and
+    // inventing a value would claim they match a renderer they have never seen.
+    // Null never equals the constant, so each repairs itself on next download.
+    // Rows rendered by the old image during a deploy window land here too.
+    pdfLayoutVersion: text("pdf_layout_version"),
   },
   // "My reports" (card 86bb0vk3r) filters the list on created_by, and both
   // "move reports between projects" (86bb0vkvw) and the project filter in

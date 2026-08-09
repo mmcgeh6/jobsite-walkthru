@@ -2,13 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 // What this file protects: the decision to rebuild a PDF on download rather
 // than on edit, and the three things that decision made load-bearing.
 //
-//  - Freshness. Three independent conditions decide it and none implies
+//  - Freshness. Four independent conditions decide it and none implies
 //    another. Getting any of them wrong hands a general contractor a document
-//    that disagrees with the app, with nothing raised anywhere.
+//    that disagrees with the app, with nothing raised anywhere. The fourth,
+//    the renderer's own version, was missing until card 86bbat1q6 and its
+//    absence had shipped four times.
 //  - Atomicity. pdfkit streams over seconds. Rendering onto the live path means
 //    a download during that window gets however many bytes have landed.
 //  - The stale fallback. Before this feature the download route served whatever
@@ -28,6 +31,7 @@ process.env.DATA_DIR = tempDir;
 interface Store {
   pdfPath: string | null;
   pdfRevision: number | null;
+  pdfLayoutVersion: string | null;
   revision: number;
   projectName: string;
 }
@@ -70,13 +74,15 @@ const documentFor = (revision: number) => ({
   summary: "summary",
   overallStatus: "NOT READY" as const,
   actionItemsForGc: [],
-  findings: [],
+  findings: documentFindings,
   revision,
   updatedAt: new Date("2026-02-01T00:00:00Z"),
 });
 
 let documentRevision = 1;
 let documentExists = true;
+/** Only the field regenerate's missing-screenshot check reads. */
+let documentFindings: Array<{ screenshotPath: string | null }> = [];
 
 vi.mock("./report-document", () => ({
   loadReportDocument: vi.fn(async () =>
@@ -106,8 +112,16 @@ vi.mock("./pdf-generator", () => ({
   }),
 }));
 
+// Mocked so the fallback's diagnosis can be asserted. A layout-stale fallback
+// is invisible on the page it serves (the revision line matches perfectly), so
+// this log line is the only place the operator can learn which axis was stale.
+vi.mock("./logger", () => ({
+  logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
 const { ensureFreshPdf, isRenderInFlight } = await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
+const { logger } = await import("./logger");
 
 // Inside PDFS_DIR, because ensure-fresh-pdf now refuses to write anywhere else.
 // The previous fixture put it at the root of tempDir, which the containment
@@ -122,7 +136,9 @@ beforeEach(() => {
   renderGate = null;
   documentRevision = 1;
   documentExists = true;
+  documentFindings = [];
   vi.mocked(generatePdf).mockClear();
+  vi.mocked(logger.error).mockClear();
   fs.mkdirSync(pdfsDir, { recursive: true });
   for (const entry of fs.readdirSync(pdfsDir)) {
     const full = path.join(pdfsDir, entry);
@@ -140,6 +156,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -158,6 +175,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -168,7 +186,11 @@ describe("deciding whether the stored file is still the right answer", () => {
     expect(result).toBe(storedPath);
     expect(generatePdf).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
-    expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 4 });
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 
   it("records the revision it RENDERED, not the one it read first", async () => {
@@ -187,6 +209,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -194,7 +217,87 @@ describe("deciding whether the stored file is still the right answer", () => {
 
     await ensureFreshPdf(5);
 
-    expect(updates[0]).toEqual({ pdfPath: storedPath, pdfRevision: 5 });
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 5,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+  });
+
+  it("rebuilds when the renderer has changed since the file was written", async () => {
+    // The case the whole card exists for, and the one every other test in this
+    // file is blind to: nothing about this report has changed. The revision
+    // matches, the file is on disk, and it was drawn by a build that is no
+    // longer deployed. This is the exact state of ten of the eleven reports in
+    // production at the time of writing.
+    fs.writeFileSync(storedPath, "%PDF drawn by an older build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+  });
+
+  it("rebuilds a file rendered before the column existed", async () => {
+    // Null, not a mismatched value, and it needs its own test because null is
+    // what every row in production actually holds the moment this ships. A
+    // check written as `pdfLayoutVersion !== null && pdfLayoutVersion !==
+    // PDF_LAYOUT_VERSION` would pass the test above and leave the entire
+    // existing population serving its old rendering for ever, which is the
+    // failure this card was opened to end.
+    fs.writeFileSync(storedPath, "%PDF from before anyone recorded a build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates[0]?.pdfLayoutVersion).toBe(PDF_LAYOUT_VERSION);
+  });
+
+  it("does not re-render once the rebuilt file has been stamped", async () => {
+    // The repair has to be one render, not one per download. The stamp written
+    // by the rebuild above is what ends it, so this asserts the two halves meet:
+    // a second call against the state the first one left behind does nothing.
+    fs.writeFileSync(storedPath, "%PDF from before anyone recorded a build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+      revision: 3,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 3;
+
+    await ensureFreshPdf(5);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
   });
 
   it("rebuilds when the revisions match but the file is gone from disk", async () => {
@@ -204,6 +307,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -221,6 +325,7 @@ describe("deciding whether the stored file is still the right answer", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -248,6 +353,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -268,6 +374,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -287,6 +394,7 @@ describe("never writing onto the file someone might be downloading", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -299,10 +407,182 @@ describe("never writing onto the file someone might be downloading", () => {
     );
   });
 
+  it("says WHICH kind of staleness it is serving when it falls back", async () => {
+    // A content-stale fallback announces itself on the page: the revision line
+    // is lower than the one the app shows. A layout-stale fallback prints a
+    // revision line that matches perfectly and was drawn by a renderer that no
+    // longer exists, so nothing on the document gives it away. Raised by the
+    // cross-model review, which is right that the fallback got quieter the
+    // moment a second staleness axis existed.
+    fs.writeFileSync(storedPath, "%PDF drawn by an older build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    renderBehaviour = "throw";
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ layoutStale: true, revisionStale: false }),
+      expect.stringContaining("serving the stale file"),
+    );
+  });
+
+  it("reports a CONTENT-stale fallback as content-stale, not layout-stale", async () => {
+    // The pair to the test above, and it is not decoration. With only one
+    // combination asserted, an implementation that hardcodes
+    // `revisionStale: false, layoutStale: true` passes the whole suite, so the
+    // diagnosis would be a constant rather than a diagnosis. Found by the
+    // testing specialist's mutation run, which is also how the LAST hollow test
+    // in this file was found.
+    fs.writeFileSync(storedPath, "%PDF stale but drawn by this build");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+    renderBehaviour = "throw";
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ revisionStale: true, layoutStale: false }),
+      expect.stringContaining("serving the stale file"),
+    );
+  });
+
+  it("refuses to render onto a stored path outside the PDF directory", async () => {
+    // assertInsidePdfsDir is the arbitrary-file-write guard on pdf_path, which
+    // is a database value used directly as a rename target. It had no test
+    // anywhere: the security specialist proved that commenting out the call
+    // left all 730 tests green.
+    //
+    // This card is why it now matters. Before, the guard was reached only when
+    // a report's CONTENT changed; every report is layout-stale after a renderer
+    // change, so this is the path every report takes.
+    const outsidePath = path.join(tempDir, "escape.pdf");
+    fs.writeFileSync(outsidePath, "%PDF do not touch");
+    store = {
+      pdfPath: outsidePath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe("%PDF do not touch");
+    // And NOT served either. Refusing only the write would turn the same bad
+    // column value from an arbitrary file write into an arbitrary file read
+    // streamed to any signed-in user, because the fallback below hands back
+    // whatever path the row holds. The red team caught that an earlier version
+    // of this test asserted the path came back, which enshrined it.
+    expect(result).toBeNull();
+  });
+
+  it("declines a renderer-only rebuild that would drop screenshots", async () => {
+    // 0007's reason 1, arriving at a new door. That migration killed a mass
+    // invalidation because a re-render of a report whose frames were cleaned up
+    // succeeds with the images missing, and the rename destroys the copy that
+    // still had them. This card invalidates the same population by another
+    // mechanism, so every report takes this path after a renderer change rather
+    // than only the edited ones. Found by the red team.
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "a99999999999999e",
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    // Left stale on purpose: nothing is lost, and the report rebuilds the
+    // moment the frames come back or a PM edits it. Stamping it here would
+    // record the old rendering as current and close that door for good.
+    expect(updates).toHaveLength(0);
+  });
+
+  it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {
+    // The other half of the same decision, and the reason the refusal above is
+    // conditional rather than blanket. A content change means the new document
+    // says something the old one does not; a missing photograph is the smaller
+    // loss. Without this, an edit could never reach the PDF of a report whose
+    // frames were cleaned up.
+    fs.writeFileSync(storedPath, "%PDF the old one");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveLength(1);
+  });
+
+  it("says so when it renders a report whose screenshots have vanished", async () => {
+    // The one branch of regenerate that the stale-file fallback cannot cover,
+    // because nothing throws: generatePdf silently omits an image whose file is
+    // gone, so the render SUCCEEDS and the rename then destroys a document that
+    // had more pictures in it than the new one. Only the log says so.
+    //
+    // Untested until now for want of an observable logger, which this file
+    // gained for the fallback diagnosis above.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+    documentFindings = [
+      { screenshotPath: path.join(pdfsDir, "gone.jpg") },
+      { screenshotPath: null },
+    ];
+
+    await ensureFreshPdf(5);
+
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ missingScreenshots: 1, totalFindings: 2 }),
+      expect.stringContaining("without screenshots"),
+    );
+  });
+
   it("records the new revision only after the rename, never before", async () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -323,6 +603,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -359,6 +640,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -392,7 +674,11 @@ describe("two people downloading the same stale report at once", () => {
     expect(generatePdf).toHaveBeenCalledTimes(2);
     // And what is recorded is the newer revision, so the file is not left
     // marked fresh at the older one.
-    expect(updates.at(-1)).toEqual({ pdfPath: storedPath, pdfRevision: 3 });
+    expect(updates.at(-1)).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 
   it("lets a later download render again rather than reusing a settled promise", async () => {
@@ -402,6 +688,7 @@ describe("two people downloading the same stale report at once", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -413,7 +700,11 @@ describe("two people downloading the same stale report at once", () => {
     await ensureFreshPdf(5);
 
     expect(generatePdf).toHaveBeenCalledTimes(2);
-    expect(updates.at(-1)).toEqual({ pdfPath: storedPath, pdfRevision: 3 });
+    expect(updates.at(-1)).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
   });
 });
 
@@ -423,6 +714,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: storedPath,
       pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -440,6 +732,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -452,6 +745,7 @@ describe("when the render cannot be done at all", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -481,6 +775,7 @@ describe("isRenderInFlight", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -515,6 +810,7 @@ describe("isRenderInFlight", () => {
     store = {
       pdfPath: null,
       pdfRevision: null,
+      pdfLayoutVersion: null,
       revision: 1,
       projectName: "Perry's - Katy",
     };

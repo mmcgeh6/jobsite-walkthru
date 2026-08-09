@@ -164,6 +164,22 @@ export interface DropboxSyncStore {
  * `artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`, which also asserts
  * that the unguarded version reproduces the bug. `pnpm run test` cannot reach
  * any of this.
+ *
+ * KNOWN GAP, and deliberately left open. "Behind" here means the CONTENT has
+ * moved since the last push, and says nothing about the RENDERER. Since card
+ * 86bbat1q6 a download rebuilds a PDF when the drawing code has changed even
+ * though `revision` stood still (see ensure-fresh-pdf's isFresh), and this
+ * statement will not notice: a report already delivered at revision 4 stays
+ * `synced_revision = 4`, so the improved rendering reaches the app and the
+ * download route and never reaches the client's Dropbox folder.
+ *
+ * Not fixed here because the fix is a second column on this table plus the same
+ * comparison in three statements plus fifteen more fragments in the gate, and
+ * this sweeper is not wired into `index.ts` yet, so today the gap has no
+ * consequence. The card that turns the sweeper on owns closing it, and closing
+ * it means recording the layout version alongside `synced_revision` and
+ * comparing both. Stated here rather than in a card alone because this comment
+ * is what the person writing that statement will actually be reading.
  */
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`

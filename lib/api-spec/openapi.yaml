@@ -2,6 +2,34 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.11.0 changes no field and no operation. It changes when GET
+  # /reports/{reportId}/pdf hands back the stored file rather than building a
+  # new one, which is why it is here at all: the freshness rule was written down
+  # in these notes twice, and both statements are now false.
+  #
+  # The rule was "ensureFreshPdf treats a stored file as current when
+  # pdf_revision equals the row's revision, and a code change moves neither".
+  # There is a fourth condition now. `reports.pdf_layout_version` records which
+  # BUILD of the renderer produced the stored file, and a mismatch rebuilds it.
+  # So a deploy that changes only how a page is drawn now reaches documents
+  # already on disk, which is what the two "WHAT THIS DEPLOY DOES NOT DO"
+  # paragraphs below say cannot happen. They describe their own releases
+  # correctly and are left as the record of what was true then. Card 86bbat1q6.
+  #
+  # THIS SUPERSEDES THE OPEN DECISION IN THE 0.7.0 NOTE. That note said
+  # invalidating a stored PDF without moving `revision` leaves two copies of one
+  # report indistinguishable, that `revision = revision + 1` reads as an edit
+  # nobody made, and that "neither is obviously right; picking one silently is
+  # what is wrong". It is decided now, in the open, on
+  # 0012_report_pdf_layout_version.sql: the document rebuilds and `revision`
+  # does NOT move, because that column is the optimistic-locking token and the
+  # sweeper's behind-check, and moving it from a GET would make a download look
+  # like an edit. Whether a re-rendered copy should carry a visible marker so a
+  # general contractor can tell two copies apart is a question for the client
+  # call, not for this file. Do not run the `UPDATE reports SET pdf_revision =
+  # NULL` that the 0.7.0 note describes; it is superseded and, run during a
+  # deploy window, it is eaten by the old image.
+  #
   # 0.10.0 adds ONE operation, deleteFinding, and one input schema. Nothing
   # existing changes shape, so it is additive in both directions: an old bundle
   # never calls it, and a new bundle against an old API gets a 404 on the delete,
@@ -218,7 +246,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.10.0
+  version: 0.11.0
   description: Site Readiness Report API
 servers:
   - url: /api

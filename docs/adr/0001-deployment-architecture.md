@@ -146,7 +146,7 @@ controllable.
   Pro ($25) for Render Postgres ($10.5 all-in) nets ~$14/mo, removes the Supabase-Free-pause
   failure mode, and collapses the stack to a single vendor and bill.
 
-## Consequences / risks (from the gstack adversarial review)
+## Consequences / risks (from adversarial review of this design)
 
 - **R1 — sync/blocking execution:** today one report blocks the event loop
   (`execSync` ffmpeg, `readFileSync` video), starving even `/healthz` → Render restarts

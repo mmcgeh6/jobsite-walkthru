@@ -1,0 +1,93 @@
+-- Card 86bbat1q6: which build of the renderer produced the stored PDF.
+--
+-- One statement, and the interesting part is the statement that is NOT here.
+--
+-- Every stored PDF in production right now is stale in a way nothing detects:
+-- pdf_revision equals revision on 10 of the 11 reports, so the download route
+-- serves each file as-is, and those files were rendered before the dates work
+-- landed. They print a revision line dated in UTC rather than in the jobsite's
+-- timezone and carry none of the per-finding ADDED dates, while the app beside
+-- them shows both correctly.
+--
+-- The obvious repair is one line, and it must not be written here:
+--
+--   UPDATE "reports" SET "pdf_revision" = NULL;
+--
+-- Render applies migrations as a preDeploy step, BEFORE the new image is live,
+-- so for the few minutes that follow, the OLD code is still answering requests.
+-- Any download in that window finds a report the UPDATE just marked stale,
+-- re-renders it through the OLD renderer, and writes pdf_revision back. The
+-- repair is eaten by the very window it runs in, silently, for whichever
+-- reports someone happened to open. It is also a repair of one damaged
+-- population on one day, which is how the last four renderer changes were
+-- handled and why this card exists.
+--
+-- Adding the column empty does the same job and cannot be eaten. Existing rows
+-- are NULL, and NULL is not the constant the new code compares against, so
+-- every one of them is stale the moment the new image is live. The repair
+-- happens on next download, through the renderer that is actually deployed,
+-- with no statement for anyone to run.
+--
+-- A download during the deploy window does not consume the repair either: the
+-- old code does not look at this column, so the whole invalidated population is
+-- invisible to it, and any row it does re-render is left NULL and stale. What
+-- the window is NOT is completely inert, and both reviews were right to push on
+-- the word "harmless" that used to be here. The residual is one report whose
+-- old-image render lands after a new-image render of the same report, leaving
+-- old bytes under a new stamp. A rollback across this migration reopens the same
+-- window. See the header of api-server's ensure-fresh-pdf.ts for the size of it,
+-- for the narrower version that survives on every later renderer deploy, and for
+-- why it is accepted rather than closed.
+--
+-- ROLLBACK: do nothing. There is no schema step to undo. The old image ignores
+-- this column, and rolling back leaves a working system with one column nobody
+-- reads.
+--
+-- DO NOT DROP IT AS PART OF AN IMAGE ROLLBACK, and the reason is worse than the
+-- one this comment used to give. It said the intervening renders would be
+-- recorded against the wrong renderer, which is not even reachable: a re-added
+-- column is NULL everywhere, NULL never equals the constant, so every row would
+-- simply rebuild. The real consequence is that dropping it is not reversible by
+-- redeploying. This migration's `when` is already recorded in
+-- __drizzle_migrations, and a DROP does not remove that ledger row, so drizzle
+-- will never offer this file again: its timestamp sits at the high-water mark.
+-- The column stays gone while drizzle believes it applied, and every SELECT in
+-- ensure-fresh-pdf.ts still names it, so the download route, the generation
+-- pipeline's closing render and the Dropbox sweeper all throw. Getting back
+-- needs a new migration or hand-written SQL against production.
+--
+-- Text, not an integer. The value is a digest of the renderer's own source
+-- rather than a number a person increments; see api-server's
+-- pdf-layout-version.ts for why a hand-bumped counter would reproduce the
+-- forgetting this column exists to stop.
+--
+-- THE DECISION openapi.yaml SAID MUST NOT BE MADE SILENTLY, made here.
+--
+-- The 0.7.0 note in openapi.yaml left this open, in these words: invalidating a
+-- stored PDF without moving `revision` means the rebuilt document prints the
+-- SAME "Revision N | Updated <date>" line as the copy the general contractor is
+-- already holding, with different content underneath, and "that line exists
+-- precisely to stop two copies of one report being indistinguishable. Neither
+-- is obviously right; picking one silently is what is wrong." Migration 0007
+-- gave the same reason when it killed an earlier mass invalidation. This column
+-- performs that invalidation by another mechanism, so the decision is due.
+--
+-- Taken: a renderer change rebuilds the document and does NOT move `revision`.
+--
+--   * Bumping `revision` was rejected outright, and not on taste. That column
+--     is the optimistic-locking token every edit compares against, it is what
+--     the Dropbox sweeper reads to decide a report is behind, and it means "a
+--     person changed what this report says". Moving it from a GET would make
+--     every download look like an edit nobody made, and would hand the client a
+--     "Revision 2" for a correction to our own typesetting.
+--   * Leaving the files stale is what this card exists to end. Ten of the
+--     eleven reports in production currently print a date in the wrong timezone
+--     and omit the per-finding ADDED dates. A GC acting on a document the app
+--     contradicts is the worse outcome, and it is the one already happening.
+--   * What is NOT decided here is whether a re-rendered copy should be visibly
+--     distinguishable, for example a short rendering marker beside the revision
+--     line. That changes what the client reads, so it belongs on a call rather
+--     than in a migration. It is also cheap to add later precisely because of
+--     this column: adding the marker is a renderer change, so it invalidates
+--     and rebuilds everything by itself.
+ALTER TABLE "reports" ADD COLUMN "pdf_layout_version" text;
