@@ -261,13 +261,18 @@ describe("extractFrame - guards that never reach a binary", () => {
     expect(result.note).toContain("not a valid time");
   });
 
-  // A negative timestamp is the dangerous malformed case, not the loud one. It
-  // passes the beyond-duration guard (it is not greater than the duration) and
-  // the window clamps to the first quarter-second of the video, so without this
-  // the finding gets a confident screenshot of the wrong moment instead of no
-  // screenshot at all.
-  it.each(["-1:30", "-0:05"])(
-    "refuses the negative timestamp %s rather than showing the first frame",
+  // Every one of these parses to a number that sails through a numeric-only
+  // guard and lands on second 0 or thereabouts, so the finding would get a
+  // confident screenshot of the start of the walkthrough instead of no
+  // screenshot at all. That is strictly worse than a visible gap: the PM has no
+  // signal that anything went wrong.
+  //
+  //   "7", "", "1:2:3:4"  -> 0, because the parser returns 0 for any string
+  //                          that does not split into two or three parts
+  //   "-1:30"             -> -30, sign applied to the minutes only
+  //   "-0:05"             -> POSITIVE 5, because Number("-0") * 60 is -0
+  it.each(["-1:30", "-0:05", "7", "", "1:2:3:4", "abc", "12:", ":30"])(
+    "refuses the malformed timestamp %j rather than screenshotting the start",
     async (timestamp) => {
       const result = await extractFrame(
         "/nonexistent/video.mov",
@@ -279,6 +284,24 @@ describe("extractFrame - guards that never reach a binary", () => {
       expect(result.success).toBe(false);
       expect(result.note).toContain("not a valid time");
       expect(result.candidates).toEqual([]);
+    },
+  );
+
+  // The guard must not become so strict that it eats real timestamps. These are
+  // the shapes the pipeline actually sees, including the fractional seconds the
+  // end-to-end test below relies on and a walkthrough longer than 99 minutes.
+  it.each(["00:30", "02:05", "01:02:03", "00:05.5", "120:30", "01:02:03.25"])(
+    "accepts the well-formed timestamp %j",
+    async (timestamp) => {
+      const result = await extractFrame(
+        "/nonexistent/video.mov",
+        timestamp,
+        "/nonexistent/out.jpg",
+        0,
+      );
+
+      // It fails for want of a video, NOT for want of a valid timestamp.
+      expect(result.note).not.toContain("not a valid time");
     },
   );
 
@@ -559,7 +582,11 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
         "yuv420p",
         video,
       ],
-      { timeout: 120_000 },
+      // Must stay under this package's 20s hookTimeout. A larger budget here is
+      // unreachable: vitest fails the hook first, and because execFileSync
+      // blocks the worker thread vitest cannot interrupt it, so a wedged ffmpeg
+      // surfaces as an opaque hook timeout instead of naming itself.
+      { timeout: 15_000 },
     );
   });
 

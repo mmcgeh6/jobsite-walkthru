@@ -184,6 +184,19 @@ function probeErrorCode(err: unknown): string {
   return "unknown";
 }
 
+/**
+ * `MM:SS` or `HH:MM:SS`, with optional fractional seconds.
+ *
+ * Deliberately NOT `\d{1,2}` on the leading component: a walkthrough over 99
+ * minutes narrated as "120:30" is well formed, and rejecting it would cost a
+ * real screenshot to catch nothing. The trailing fraction is attached outside
+ * the optional third group so that it applies to whichever component is last,
+ * which is what makes "00:05.5" valid as well as "01:02:03.5". The obvious
+ * version of this pattern puts the fraction inside the third group and silently
+ * rejects the two-part form.
+ */
+const WELL_FORMED_TIMESTAMP = /^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d+)?$/;
+
 export function timestampToSeconds(ts: string): number {
   const parts = ts.split(":").map(Number);
   if (parts.length === 2) {
@@ -504,14 +517,25 @@ export async function extractFrame(
   // [0, one frame], so the finding would silently receive a picture of the
   // first moment of the walkthrough. A missing screenshot is a visible gap; a
   // confident picture of the wrong thing is not.
-  // The raw string is checked as well as the parsed number, and that is not
-  // belt-and-braces. timestampToSeconds applies the sign to the MINUTES
-  // component only, so "-1:30" parses to -30 rather than -90, and "-0:05"
-  // parses to POSITIVE 5, because Number("-0") * 60 is negative zero. A numeric
-  // check alone therefore lets "-0:05" through as a perfectly ordinary five
-  // seconds. No well-formed MM:SS or HH:MM:SS contains a minus, so rejecting
-  // the string is both simpler and stricter than trying to interpret one.
-  if (!Number.isFinite(seconds) || seconds < 0 || timestamp.includes("-")) {
+  // THE SHAPE OF THE STRING IS CHECKED, not just the number it parsed to, and
+  // that is the only version of this guard that works.
+  //
+  // timestampToSeconds is forgiving in two directions that both end in the same
+  // place: a confident screenshot of the first moment of the walkthrough,
+  // attached to a finding about something else. It returns 0 for anything that
+  // does not split into two or three parts, so "7", "" and "1:2:3:4" all become
+  // second zero. And it applies a sign to the MINUTES component only, so
+  // "-1:30" is -30 rather than -90, while "-0:05" is POSITIVE 5, because
+  // Number("-0") * 60 is negative zero. Checking the number alone catches
+  // neither family.
+  //
+  // A missing screenshot is a visible gap the PM can act on. A plausible
+  // picture of the wrong wall is not.
+  if (
+    !WELL_FORMED_TIMESTAMP.test(timestamp.trim()) ||
+    !Number.isFinite(seconds) ||
+    seconds < 0
+  ) {
     const note = `Timestamp ${timestamp} is not a valid time — frame skipped`;
     logger.warn({ timestamp }, note);
     return { success: false, note, candidates: [] };
