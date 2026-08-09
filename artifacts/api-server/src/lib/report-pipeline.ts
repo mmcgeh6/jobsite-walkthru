@@ -126,6 +126,16 @@ export async function runReportPipeline(
         reportScreenshotsDir,
         screenshotFilename,
       );
+      // extractFrame now pulls a short window around the timestamp and keeps
+      // the sharpest frame in it, so this one call is doing more work than the
+      // name suggests. It still writes to the same path and still answers the
+      // same success/failure question, which is why nothing here changed.
+      //
+      // `result.candidates` carries the scored list and is DELIBERATELY
+      // discarded. A frame gallery or picker is the feature that would want it,
+      // and what that feature adds is a retention policy rather than a new
+      // extraction path: stop deleting the losers, write a row per candidate.
+      // Reading it here today would only invent a column nobody displays.
       const result = await extractFrame(
         input.videoPath,
         finding.timestamp,

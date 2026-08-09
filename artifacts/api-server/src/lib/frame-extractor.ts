@@ -3,6 +3,7 @@ import { promisify } from "util";
 import path from "path";
 import fs from "fs";
 import ffmpegStatic from "ffmpeg-static";
+import sharp from "sharp";
 import { logger } from "./logger";
 import { resolveCreationDay } from "./video-creation-date";
 
@@ -15,11 +16,73 @@ import { resolveCreationDay } from "./video-creation-date";
 // used execFileSync for the same reason; this is its async counterpart.
 const execFileAsync = promisify(execFile);
 
-// A wedged binary must not hold a request open until Express gives up at 15
-// minutes. Extraction measures ~1.5s per frame in production, so 30s is far
-// past normal while still failing fast enough to be reported.
+/**
+ * How long one windowed extraction may run before the child is killed.
+ *
+ * THE OLD JUSTIFICATION FOR THIS NUMBER WAS STALE and is worth replacing rather
+ * than restating. It read "a wedged binary must not hold a request open until
+ * Express gives up at 15 minutes". Extraction no longer runs inside a request:
+ * `report-pipeline.ts` is called from `job-runner.ts`, so nothing is holding a
+ * socket open and Express's timeout is not the bound.
+ *
+ * The real bound is worse, because there is no job-level deadline above this
+ * one. A wedged ffmpeg costs this timeout PER FINDING, sequentially, so a
+ * 30-finding report burns 30 x 30s = 15 minutes of a worker before the last
+ * finding reports failure. That is the number to size against, and it is the
+ * argument for keeping the timeout tight rather than generous.
+ *
+ * 30s survives the move to a window. The window decodes ~2s of video and writes
+ * up to 8 JPEGs where this used to write one, but the cost here has always been
+ * dominated by process startup and seek rather than decode: measured locally at
+ * 169-248ms for a 16-candidate window against 43-89ms for a single frame, and
+ * ~1467ms for a single frame in production on the Standard plan. 30s stays an
+ * order of magnitude past normal.
+ */
 const FFMPEG_TIMEOUT_MS = 30_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
+
+/**
+ * The window pulled around each finding's timestamp, and how densely.
+ *
+ * BIASED BACKWARDS on purpose. Gemini timestamps the narration, and narration
+ * lags the visual: the PM points the camera at the thing, then says what it is.
+ * Centring the window on the timestamp spends half the candidates on footage
+ * shot after the PM has already started turning away.
+ *
+ * 1.5s before + 0.5s after at 4fps is up to 8 candidates. The bias is reasoned
+ * from how narration works rather than measured on job-site footage, which is
+ * why these are named constants and why card 86bb0vkrm (field testing with
+ * Garrett's video) owns tuning them. Widening the window is not free in the way
+ * it looks: a longer window is more likely to cross the moment the PM turns to
+ * a different wall, and a crisp photo of the wrong wall is worse than a soft
+ * photo of the right one.
+ */
+const LEAD_SECONDS = 1.5;
+const TRAIL_SECONDS = 0.5;
+const CANDIDATE_FPS = 4;
+
+/**
+ * What a candidate file is called, and the capture group that says WHEN it is.
+ *
+ * ffmpeg's `%03d` output pattern writes `cand_001.jpg` upward, 1-based. The
+ * number is read rather than the file's position in the directory listing, so
+ * the offsets do not depend on readdir order or on the sequence having no gaps.
+ *
+ * It also keeps anything that is not a candidate out of the scoring loop, which
+ * matters because this directory is a sibling of files that ARE served.
+ */
+const CANDIDATE_FILENAME = /^cand_(\d+)\.jpg$/;
+
+/**
+ * The ceiling on a narrated timestamp, in seconds.
+ *
+ * 24 hours. This is a sanity bound rather than a product rule: the real bound
+ * is the video's duration, and this only does work when ffprobe could not tell
+ * us that (missing binary, unparseable container, or the output overflowing
+ * FFPROBE_MAX_BUFFER). Without it a well-formed but absurd timestamp reaches
+ * ffmpeg's -ss.
+ */
+const MAX_PLAUSIBLE_VIDEO_SECONDS = 24 * 60 * 60;
 
 /**
  * How much ffprobe output we are willing to hold in memory, per call.
@@ -50,6 +113,23 @@ const FFPROBE_TIMEOUT_MS = 15_000;
  * reaching the logs. Raised by red team.
  */
 const FFPROBE_MAX_BUFFER = 64 * 1024;
+
+/**
+ * The same cap, for the same reason, on the ffmpeg side.
+ *
+ * This call used to carry a bare `1024 * 1024`, which left two subprocess calls
+ * in one file running opposite policies with nothing reconciling them. The
+ * rationale above applies here in full and slightly harder: `-loglevel error`
+ * still lets a corrupt container emit one decoder error per frame, and the
+ * window decodes roughly two seconds of video where the single-frame version
+ * stopped at the first output frame, so there are far more frames to complain
+ * about. Node attaches whatever it captured to the error, and that is a
+ * PM-uploaded file's bytes.
+ *
+ * Overflow raises ERR_CHILD_PROCESS_STDIO_MAXBUFFER, which the catch below
+ * already degrades into one missing screenshot rather than a failed report.
+ */
+const FFMPEG_MAX_BUFFER = 64 * 1024;
 
 function isRunnable(bin: string): boolean {
   try {
@@ -143,6 +223,19 @@ function probeErrorCode(err: unknown): string {
   if ("code" in e && e.code != null) return String(e.code);
   return "unknown";
 }
+
+/**
+ * `MM:SS` or `HH:MM:SS`, with optional fractional seconds.
+ *
+ * Deliberately NOT `\d{1,2}` on the leading component: a walkthrough over 99
+ * minutes narrated as "120:30" is well formed, and rejecting it would cost a
+ * real screenshot to catch nothing. The trailing fraction is attached outside
+ * the optional third group so that it applies to whichever component is last,
+ * which is what makes "00:05.5" valid as well as "01:02:03.5". The obvious
+ * version of this pattern puts the fraction inside the third group and silently
+ * rejects the two-part form.
+ */
+const WELL_FORMED_TIMESTAMP = /^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d+)?$/;
 
 export function timestampToSeconds(ts: string): number {
   const parts = ts.split(":").map(Number);
@@ -247,76 +340,557 @@ export async function getVideoCreationDate(
   }
 }
 
+/**
+ * The slice of video to pull candidates from, for a finding at `seconds`.
+ *
+ * Exported so the clamping can be asserted directly. It is the part of this
+ * module that is pure arithmetic, and it is the part most likely to be quietly
+ * wrong at the edges (a timestamp at 0, a timestamp on the final frame, an
+ * unknown duration), where a mistake shows up as a missing screenshot rather
+ * than as an error anybody sees.
+ */
+export function frameWindow(
+  seconds: number,
+  videoDuration: number,
+): { start: number; duration: number } {
+  const start = Math.max(0, seconds - LEAD_SECONDS);
+  // When the duration is unknown (0, meaning ffprobe is missing or printed
+  // N/A) the far end is left unclamped and ffmpeg simply stops at EOF. That is
+  // the same "carry on without the bounds check" posture getVideoDuration
+  // takes, rather than inventing a limit from a number that means "no idea".
+  const end =
+    videoDuration > 0
+      ? Math.min(videoDuration, seconds + TRAIL_SECONDS)
+      : seconds + TRAIL_SECONDS;
+  return {
+    start,
+    // Named `duration`, not `seconds`, because `seconds` means an OFFSET
+    // everywhere else in this module (the parameter above, FrameCandidate) and
+    // reusing it for a length made the call site rename it on arrival.
+    //
+    // Never ask for a window so short it yields no frames, which is reachable
+    // for a timestamp sitting on the last moment of the video.
+    duration: Math.max(1 / CANDIDATE_FPS, end - start),
+  };
+}
+
+/** One frame considered for a finding's screenshot. */
+export interface FrameCandidate {
+  /** Offset into the video this candidate was taken from, in seconds. */
+  seconds: number;
+  /**
+   * Variance of the Laplacian. Higher is sharper. Comparable only WITHIN one
+   * window: the absolute value tracks how much detail the scene holds, so a
+   * busy wall of conduit scores higher than a bare stud at equal focus.
+   */
+  score: number;
+  /** Whether this candidate became the finding's screenshot. */
+  chosen: boolean;
+}
+
+export interface FrameExtraction {
+  success: boolean;
+  note?: string;
+  /**
+   * Every candidate that was scored, in window order, including the winner.
+   *
+   * The pipeline discards this today. It exists so that a frame gallery or
+   * picker is an increment rather than a rewrite: what such a feature adds is a
+   * RETENTION policy (stop deleting the losers, write a row per candidate), and
+   * the identity it needs for those rows is already here. Paths deliberately
+   * are not, because the losing files are gone by the time this returns.
+   */
+  candidates: FrameCandidate[];
+}
+
+/**
+ * Sharpness of a single frame: the variance of its Laplacian.
+ *
+ * WHY THIS METRIC, measured rather than assumed. The card proposed ranking by
+ * JPEG file size at a fixed quality, on the theory that a sharper frame holds
+ * more high-frequency detail and so compresses worse. That was tested against
+ * generated footage with ground-truth blur labels, and it is too weak to use:
+ *
+ *  - Against motion blur with sensor noise present, file size separates sharp
+ *    from blurred by only 1.22x, and ffmpeg's `blurdetect` by 1.48x, while this
+ *    metric separates them by 5.5x. Without noise the gap widens to 17x.
+ *  - The confound those margins have to beat is not small. Candidates in one
+ *    window show DIFFERENT scene content, because the camera is moving, and
+ *    content density alone swings all of these scores by 2x or more. A 1.22x
+ *    signal loses to a 2x confound, which is exactly what was observed: ranking
+ *    by file size picked a visibly blurred frame in four of four windowed
+ *    motion-blur tests.
+ *  - Worse, file size only works at all when the footage carries sensor noise,
+ *    because the effect it measures is blur AVERAGING NOISE AWAY rather than
+ *    blur destroying detail. Phones denoise aggressively in-camera and the
+ *    upload is H.264-compressed, both of which strip the very signal it leans
+ *    on.
+ *
+ * `blurdetect` was rejected for the 1.48x margin and for needing a filter that
+ * may not be compiled into Render's ffmpeg (Debian bookworm's apt build, not
+ * the static build a developer machine is likely to have). `sharp` is already a
+ * dependency here for photo normalisation, so this adds no package.
+ *
+ * THE DOWNSCALE, and the earlier rule here that said not to add one.
+ *
+ * This comment used to say "do NOT add a downscale, resizing made scoring
+ * SLOWER". That was measured at 960x540, which is a resolution production never
+ * sees, and it inverts on real phone footage. Re-measured on the same machine,
+ * per candidate, full decode against resize-to-960:
+ *
+ *   960x540   10.4ms vs 10.6ms   full wins (the old measurement, reproduced)
+ *   1080p     34.4ms vs 40.6ms   full wins, by 6ms
+ *   4K       127.8ms vs 74.0ms   RESIZE wins, by 54ms
+ *
+ * The crossover is above 1080p because libjpeg scales during the DCT: going
+ * 3840 to 960 is an exact quarter, so the full 8.3 megapixel plane is never
+ * materialised at all. Resizing unconditionally is still the right call even
+ * though it costs 6ms at 1080p, because the sizes are not symmetric: across a
+ * 30-finding report at 8 candidates each, 4K saves about 13 seconds and 1080p
+ * loses about 1.4, and a PM's phone shooting 4K is the case that hurts.
+ *
+ * Accuracy survives the resize with room to spare. Sharp against heavily
+ * blurred separates 3363x at full 4K and 115x at 960, against the roughly 2x
+ * swing that scene content alone produces across a window, which is the bar
+ * this metric has to clear. Do not push the target below 960 without
+ * re-measuring that separation; it falls off faster than the timing improves.
+ *
+ * `limitInputPixels` is a refusal, not a resize. Frame dimensions come from
+ * whoever uploaded the video, and sharp's default ceiling is 268 megapixels,
+ * which would be a 268MB buffer. 40 megapixels is about five times a 4K frame,
+ * and anything above it throws, which the caller already handles by skipping
+ * that one candidate.
+ */
+export async function sharpnessScore(file: string): Promise<number> {
+  const { data, info } = await sharp(file, { limitInputPixels: 40_000_000 })
+    .greyscale()
+    .resize({ width: 960, withoutEnlargement: true })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const { width, height, channels } = info;
+  if (width < 3 || height < 3) return 0;
+
+  // greyscale() should give one channel, but stride by the reported count
+  // rather than trusting it: a wrong assumption here would read colour bytes as
+  // luminance and score noise instead of edges.
+  let sum = 0;
+  let sumSquares = 0;
+  let n = 0;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = (y * width + x) * channels;
+      // 4-neighbour Laplacian: [0 1 0; 1 -4 1; 0 1 0]
+      const v =
+        data[i - width * channels] +
+        data[i + width * channels] +
+        data[i - channels] +
+        data[i + channels] -
+        4 * data[i];
+      sum += v;
+      sumSquares += v * v;
+      n++;
+    }
+  }
+  const mean = sum / n;
+  return sumSquares / n - mean * mean;
+}
+
+/**
+ * Writes candidate JPEGs into `dir`, one every 1/CANDIDATE_FPS from `start`.
+ *
+ * Injected rather than called directly so that the half of extractFrame worth
+ * protecting can be tested where no ffmpeg exists, which includes CI. Same
+ * reasoning as `dropbox-sync-runner.ts`: the rules were put behind injected
+ * dependencies precisely because the suite cannot reach the real thing.
+ *
+ * The split is honest rather than convenient. Producing frames needs a binary
+ * and is untestable here; CHOOSING between them and cleaning up after is pure
+ * file and image work, and that is where every guarantee this card makes lives
+ * (pick the sharpest, delete the losers on every path, never destroy an
+ * existing screenshot). A fake producer writes real JPEGs with real blur, so
+ * the scoring under test is the production scoring.
+ */
+export type CandidateProducer = (args: {
+  videoPath: string;
+  dir: string;
+  /** Offset into the video to seek to, in seconds. */
+  start: number;
+  /** How much video to pull from `start`, in seconds. */
+  duration: number;
+}) => Promise<void>;
+
+const ffmpegCandidateProducer: CandidateProducer = async ({
+  videoPath,
+  dir,
+  start,
+  duration,
+}) => {
+  // -loglevel error keeps ffmpeg's banner and progress chatter out of stderr,
+  // so the buffer execFile allocates stays small and the debug log carries the
+  // actual failure rather than pages of build flags.
+  //
+  // -ss BEFORE -i seeks instead of decoding from zero. Modern ffmpeg is
+  // frame-accurate there, verified against footage with blur at known
+  // timestamps: the frames that came back blurred were exactly the ones
+  // constructed to be.
+  await execFileAsync(
+    FFMPEG_BIN,
+    [
+      "-loglevel",
+      "error",
+      "-ss",
+      // toFixed, never String(). `String()` emits exponential notation outside
+      // a narrow range, and both ends are reachable: a timestamp of
+      // "0:01.5000001" makes the window start 1.0000000005838672e-7, and with
+      // the duration unknown a nonsense timestamp can make it 6e+22. ffmpeg
+      // would either reject the argument, costing a screenshot, or parse the
+      // mantissa and seek to second 1 or second 6, which is a confident picture
+      // of the wrong moment. Millisecond precision is far finer than a 4fps
+      // window can use.
+      start.toFixed(3),
+      "-i",
+      videoPath,
+      "-t",
+      duration.toFixed(3),
+      "-vf",
+      `fps=${CANDIDATE_FPS}`,
+      "-q:v",
+      "2",
+      path.join(dir, "cand_%03d.jpg"),
+      "-y",
+    ],
+    { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: FFMPEG_MAX_BUFFER },
+  );
+};
+
+/**
+ * Extract the sharpest frame from a short window around a finding's timestamp.
+ *
+ * ONE ffmpeg invocation, not one per candidate, because the expensive part is
+ * process startup and seek rather than decode.
+ *
+ * Stated with the same-machine numbers, because an earlier version of this
+ * comment compared a PRODUCTION figure against a LOCAL one to claim a window
+ * costs "close to" a single frame, which the measurements do not support.
+ * Locally: 43-89ms for one frame, 169-248ms for a whole 16-candidate window. So
+ * a window costs roughly 3x one frame, not 16x, which is the real result and a
+ * good enough reason on its own. The windowed cost in production has NOT been
+ * measured; the ~1467ms figure quoted elsewhere in this file is the old
+ * single-frame path. That is why the producer is now timed and the elapsed ms
+ * reach the debug log below.
+ *
+ * The first four parameters are unchanged from the single-frame version, so the
+ * call site and its mocks keep working. A fifth, defaulted parameter was added
+ * as a test seam, and the return type grew.
+ */
 export async function extractFrame(
   videoPath: string,
   timestamp: string,
   outputPath: string,
   videoDuration: number,
-): Promise<{ success: boolean; note?: string }> {
+  produceCandidates: CandidateProducer = ffmpegCandidateProducer,
+): Promise<FrameExtraction> {
   const seconds = timestampToSeconds(timestamp);
+
+  // timestampToSeconds returns NaN for a non-numeric timestamp, and a NEGATIVE
+  // number for one like "-1:30", both of which the model can produce. Refusing
+  // here rather than passing them on keeps a malformed timestamp from costing a
+  // process spawn, and makes this branch reachable in tests on a machine with
+  // no ffmpeg.
+  //
+  // Negative is the more dangerous of the two and is why this is not just an
+  // isFinite check. A negative timestamp survives the beyond-duration guard
+  // below (it is not greater than the duration), and the window clamps to
+  // [0, one frame], so the finding would silently receive a picture of the
+  // first moment of the walkthrough. A missing screenshot is a visible gap; a
+  // confident picture of the wrong thing is not.
+  // THE SHAPE OF THE STRING IS CHECKED, not just the number it parsed to.
+  //
+  // timestampToSeconds is forgiving in two directions that end in the same
+  // place: a confident screenshot of the first moment of the walkthrough,
+  // attached to a finding about something else. It returns 0 for anything that
+  // does not split into two or three parts, so "7", "" and "1:2:3:4" all become
+  // second zero. And it applies a sign to the MINUTES component only, so
+  // "-1:30" is -30 rather than -90, while "-0:05" is POSITIVE 5, because
+  // Number("-0") * 60 is negative zero. Checking the number alone catches
+  // neither family. A missing screenshot is a visible gap the PM can act on; a
+  // plausible picture of the wrong wall is not.
+  //
+  // WHICH CLAUSE DOES THE WORK, since only one of the three usually can. The
+  // pattern is the load-bearing one: it admits digits and colons only, so it
+  // rejects every malformed case above, and no test can distinguish removing
+  // `seconds < 0` because a string that passes the pattern cannot parse
+  // negative. `Number.isFinite` is still reachable, but only via a component
+  // long enough to overflow to Infinity. Both remaining clauses are defence
+  // against a future loosening of the pattern; do not delete the pattern and
+  // keep them, which is the mistake this note exists to prevent.
+  if (
+    !WELL_FORMED_TIMESTAMP.test(timestamp.trim()) ||
+    !Number.isFinite(seconds) ||
+    seconds < 0 ||
+    // The pattern constrains SHAPE but not MAGNITUDE, and the beyond-duration
+    // guard below only helps when ffprobe told us the duration. With it
+    // unknown, "999999999999999999999:00" is well formed and would be seeked
+    // to. A walkthrough is a phone video of a job site; a day is already far
+    // past anything real.
+    seconds > MAX_PLAUSIBLE_VIDEO_SECONDS
+  ) {
+    const note = `Timestamp ${timestamp} is not a valid time — frame skipped`;
+    logger.warn({ timestamp }, note);
+    return { success: false, note, candidates: [] };
+  }
 
   if (videoDuration > 0 && seconds > videoDuration) {
     const note = `Timestamp ${timestamp} is beyond video duration (${videoDuration.toFixed(0)}s) — frame skipped`;
     logger.warn({ timestamp, videoDuration }, note);
-    return { success: false, note };
+    return { success: false, note, candidates: [] };
   }
 
+  const { start: windowStart, duration: windowDuration } = frameWindow(
+    seconds,
+    videoDuration,
+  );
+
+  // Timed so the real windowed cost shows up in production logs rather than
+  // being inferred from a local measurement. The only production number this
+  // module has (~1467ms per frame) measures the OLD single-frame path.
+  let producerMs = 0;
+
+  const dir = path.dirname(outputPath);
+
+  // Candidates land in a temporary directory rather than beside the winner, for
+  // two reasons.
+  //
+  // The first is a trap. `reports.ts` gates screenshot serving on the filename
+  // pattern /^(?:frame_\d+|photo_[0-9a-f]{32})\.jpg$/. The obvious name for
+  // finding 1's second candidate is `frame_12.jpg`, which passes that gate AND
+  // collides with finding 12's real screenshot. Not writing into the served
+  // directory at all is the version of "pick a safe name" that cannot be got
+  // wrong later.
+  //
+  // The second is cleanup. The card requires losers to be deleted on the
+  // success path and on every failure path; one recursive remove in a `finally`
+  // is the form of that which cannot be partially correct, where N individual
+  // unlinks have to be right on every throw.
+  //
+  // It has to be a sibling of the output, not os.tmpdir(): the winner is moved
+  // into place with a rename, and rename across filesystems raises EXDEV. The
+  // uploads directory is a mounted disk on Render.
+  //
+  // Both the mkdir and the mkdtemp go INSIDE the try, and that placement is
+  // load-bearing rather than tidy. `mkdirSync(recursive)` on the parent of an
+  // unwritable path throws, and an earlier draft of this function ran it before
+  // the try: extractFrame then REJECTED instead of returning
+  // `{ success: false }`, which would have turned one bad output path into a
+  // failed report instead of one missing screenshot. Every caller of this
+  // function treats a rejection and a false very differently.
+  let workDir: string | null = null;
+
   try {
-    const dir = path.dirname(outputPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
+    workDir = fs.mkdtempSync(path.join(dir, ".cand-"));
 
-    // -loglevel error keeps ffmpeg's banner and progress chatter out of stderr,
-    // so the buffer execFile allocates stays small and the debug log below
-    // carries the actual failure rather than pages of build flags.
-    await execFileAsync(
-      FFMPEG_BIN,
-      [
-        "-loglevel",
-        "error",
-        "-ss",
-        String(seconds),
-        "-i",
-        videoPath,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-        outputPath,
-        "-y",
-      ],
-      { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+    const producerStartedAt = Date.now();
+    await produceCandidates({
+      videoPath,
+      dir: workDir,
+      start: windowStart,
+      duration: windowDuration,
+    });
+    producerMs = Date.now() - producerStartedAt;
+
+    // Each candidate's offset comes from the NUMBER IN ITS FILENAME, not from
+    // its position in this listing, and that is a deliberate change of
+    // approach. Position works only while two things hold: readdir returns
+    // sorted order, which is not guaranteed (ext4 htree returns hash order), and
+    // the sequence has no gaps. Sorting fixes the first and nothing fixes the
+    // second. Reading the index removes the dependency on both, and it cannot
+    // be tested into safety on a machine whose filesystem happens to be
+    // friendly, which is what a sort-plus-position version relies on.
+    //
+    // This makes the producer's naming part of its contract: `cand_<n>.jpg`,
+    // 1-based, which is what ffmpeg's `%03d` output pattern writes.
+    const files = fs
+      .readdirSync(workDir)
+      .filter((f) => CANDIDATE_FILENAME.test(f))
+      .sort();
+
+    if (files.length === 0) {
+      // Logged rather than silent, because this pair of returns means ffmpeg RAN
+      // and produced nothing usable, which is the failure most likely to be a
+      // real decoding problem rather than a bad timestamp. Without a line here
+      // an operator sees only the pipeline's aggregate count.
+      logger.debug(
+        { timestamp, windowStart, windowDuration, producerMs },
+        "frame extraction produced no candidates",
+      );
+      return {
+        success: false,
+        note: `Frame extraction produced no frames for timestamp ${timestamp}`,
+        candidates: [],
+      };
+    }
+
+    // Candidates are timed by their POSITION in the sorted listing, not by the
+    // number in the filename, which nothing here reads. That is correct because
+    // the fps filter emits one frame every 1/CANDIDATE_FPS from the seek point
+    // and the producer writes them as a contiguous sequence. A gap in that
+    // sequence would shift every later candidate's reported time.
+    const scored: Array<FrameCandidate & { file: string }> = [];
+    const scoringStartedAt = Date.now();
+    for (const file of files) {
+      const full = path.join(workDir, file);
+      // 1-based in the filename, 0-based as an offset from the seek point.
+      const index = Number(CANDIDATE_FILENAME.exec(file)?.[1]) - 1;
+      try {
+        scored.push({
+          file: full,
+          seconds: windowStart + index / CANDIDATE_FPS,
+          score: await sharpnessScore(full),
+          chosen: false,
+        });
+      } catch (scoreErr) {
+        // One unreadable candidate must not lose the whole window. ffmpeg can
+        // leave the last file truncated if it was killed mid-write.
+        logger.debug(
+          { scoreErr, file },
+          "could not score a frame candidate; skipping it",
+        );
+      }
+    }
+
+    if (scored.length === 0) {
+      logger.debug(
+        { timestamp, files: files.length, producerMs },
+        "no frame candidate could be scored",
+      );
+      return {
+        success: false,
+        note: `No frame candidate could be scored for timestamp ${timestamp}`,
+        candidates: [],
+      };
+    }
+
+    // Window order, which the returned type documents as a guarantee. Sorting
+    // the FILENAMES above is not enough to deliver it: that relies on readdir
+    // returning something sensible and on the names being zero-padded, neither
+    // of which this module controls once the producer is injectable. Sorting by
+    // the offset each candidate actually carries is the guarantee itself rather
+    // than a proxy for it.
+    scored.sort((a, b) => a.seconds - b.seconds);
+
+    const winner = scored.reduce((a, b) => (b.score > a.score ? b : a));
+    winner.chosen = true;
+
+    // Rename, not copy: same filesystem, so it costs no bytes and is atomic.
+    //
+    // Honest about the atomicity, because mutation testing showed copyFileSync
+    // passes every test here: it is DEFENSIVE rather than currently
+    // load-bearing. Nothing can serve this path mid-write today, because the
+    // findings rows that reference it are inserted after the extraction loop
+    // finishes, so there is no reader yet. The rename is still the right call
+    // (it is free, and it stays correct if that ordering ever changes) but it
+    // is not holding up a guarantee anything relies on right now.
+    fs.renameSync(winner.file, outputPath);
+
+    // The spread is what says whether the window held anything worth choosing
+    // between. A flat spread means every candidate was equally soft, which is a
+    // wrong-timestamp or a wholly blurred stretch rather than a scoring
+    // failure, and that distinction is what card 86bb0vkrm has to measure.
+    logger.debug(
+      {
+        timestamp,
+        candidates: scored.length,
+        chosenSeconds: winner.seconds,
+        bestScore: winner.score,
+        worstScore: scored.reduce((a, b) => (b.score < a.score ? b : a)).score,
+        // The only production measurement of the windowed path. Everything this
+        // file says about what a window costs on Render is otherwise
+        // extrapolated from a local box that runs a single frame 16 to 34 times
+        // faster, and a timeout here fails silently per finding.
+        //
+        // BOTH halves, because timing only the ffmpeg call answers half the
+        // question it was added for. Scoring is the half that scales with the
+        // PM's phone resolution: roughly 74ms per 4K candidate, so about 590ms
+        // per finding on top of the extraction, and the 30s timeout does not
+        // bound it because it runs after ffmpeg returns.
+        producerMs,
+        scoringMs: Date.now() - scoringStartedAt,
+      },
+      "chose the sharpest frame in the window",
     );
 
-    return { success: fs.existsSync(outputPath) };
+    return {
+      success: true,
+      candidates: scored.map(({ seconds: s, score, chosen }) => ({
+        seconds: s,
+        score,
+        chosen,
+      })),
+    };
   } catch (err) {
     // Debug, not warn: a missing ffmpeg would fire this once per finding (30+
     // lines for one report). The route logs a single aggregate warn with the
     // failure count; this keeps the per-timestamp detail for deep debugging
     // without burying the logs.
-    logger.debug({ err, timestamp }, "ffmpeg frame extraction failed");
+    //
+    // The CODE only, never the error object, matching what the ffprobe helpers
+    // above already do. Measured: a non-zero-exit child comes back with its
+    // captured stderr attached, and this repo's pino puts the whole thing on one
+    // line, so logging `err` here published up to a megabyte of bytes derived
+    // from a PM's uploaded file. Dormant at the default level and live exactly
+    // when an operator raises it to investigate failing extractions, which is
+    // the worst possible timing. FFMPEG_MAX_BUFFER bounds it; this keeps it out
+    // of the logs entirely.
+    logger.debug(
+      { code: probeErrorCode(err), timestamp },
+      "ffmpeg frame extraction failed",
+    );
 
-    // ffmpeg writes straight to the final filename, so a timeout or a mid-write
-    // crash can leave a truncated JPEG behind. The report records
-    // screenshotPath: null for this finding, which means nothing ever serves
-    // that file — it just sits on the mounted disk forever, one orphan per
-    // failure. Removing it here keeps the failure path from accumulating
-    // garbage on a 10GB volume. rmSync with force ignores the common case where
-    // ffmpeg never created the file at all.
-    try {
-      fs.rmSync(outputPath, { force: true });
-    } catch (cleanupErr) {
-      // Never let cleanup mask the extraction failure the caller needs to hear.
-      logger.debug(
-        { cleanupErr, outputPath },
-        "could not remove partial frame",
-      );
-    }
-
+    // NOTE: outputPath is deliberately NOT removed here, and that is a change
+    // from the single-frame version. That version had ffmpeg write straight to
+    // the final filename, so a timeout mid-write left a truncated JPEG that had
+    // to be cleaned up. Nothing partial can reach outputPath now: candidates are
+    // written elsewhere and the winner arrives by atomic rename. Deleting it on
+    // failure would only ever destroy a good file that was already there.
     return {
       success: false,
       note: `Frame extraction failed for timestamp ${timestamp}`,
+      candidates: [],
     };
+  } finally {
+    // Every IN-PROCESS exit from the try above passes through here: success,
+    // the no-frames and no-scores returns, and any throw.
+    //
+    // KNOWN GAP, stated because a `finally` reads like a guarantee. A SIGKILL,
+    // an OOM kill or a Render container replacement mid-extraction skips this
+    // entirely and strands one `.cand-XXXXXX` directory of up to 8 JPEGs inside
+    // the report's screenshots directory. Nothing reclaims it: job-runner's boot
+    // sweep covers VIDEOS_DIR only, and a retry mints a fresh report_<uuid>
+    // rather than reusing the old one. It is not servable (the filenames fail
+    // the route's pattern) and it is the same class of leak the single-frame
+    // version had with its partial JPEG, just up to 8 files instead of 1. The
+    // `.cand-` prefix is a clean sweep key if it ever becomes worth doing.
+    //
+    // The null check is tidiness, NOT the safety property, and saying so here
+    // because mutation testing proved it: deleting this `if` changes nothing a
+    // caller can observe, because the inner catch below already swallows the
+    // ERR_INVALID_ARG_TYPE that rmSync(null) raises. What actually guarantees
+    // that cleanup cannot turn a returned failure into a thrown one is that
+    // catch. Do not remove THAT.
+    if (workDir !== null) {
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      } catch (cleanupErr) {
+        // Never let cleanup mask the outcome the caller needs to hear.
+        logger.debug(
+          { cleanupErr, workDir },
+          "could not remove frame candidate directory",
+        );
+      }
+    }
   }
 }
