@@ -74,6 +74,17 @@ const CANDIDATE_FPS = 4;
 const CANDIDATE_FILENAME = /^cand_(\d+)\.jpg$/;
 
 /**
+ * The ceiling on a narrated timestamp, in seconds.
+ *
+ * 24 hours. This is a sanity bound rather than a product rule: the real bound
+ * is the video's duration, and this only does work when ffprobe could not tell
+ * us that (missing binary, unparseable container, or the output overflowing
+ * FFPROBE_MAX_BUFFER). Without it a well-formed but absurd timestamp reaches
+ * ffmpeg's -ss.
+ */
+const MAX_PLAUSIBLE_VIDEO_SECONDS = 24 * 60 * 60;
+
+/**
  * How much ffprobe output we are willing to hold in memory, per call.
  *
  * execFile defaults to 1MB, and that default is not free here: when the child
@@ -529,11 +540,19 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       "-loglevel",
       "error",
       "-ss",
-      String(start),
+      // toFixed, never String(). `String()` emits exponential notation outside
+      // a narrow range, and both ends are reachable: a timestamp of
+      // "0:01.5000001" makes the window start 1.0000000005838672e-7, and with
+      // the duration unknown a nonsense timestamp can make it 6e+22. ffmpeg
+      // would either reject the argument, costing a screenshot, or parse the
+      // mantissa and seek to second 1 or second 6, which is a confident picture
+      // of the wrong moment. Millisecond precision is far finer than a 4fps
+      // window can use.
+      start.toFixed(3),
       "-i",
       videoPath,
       "-t",
-      String(duration),
+      duration.toFixed(3),
       "-vf",
       `fps=${CANDIDATE_FPS}`,
       "-q:v",
@@ -609,7 +628,13 @@ export async function extractFrame(
   if (
     !WELL_FORMED_TIMESTAMP.test(timestamp.trim()) ||
     !Number.isFinite(seconds) ||
-    seconds < 0
+    seconds < 0 ||
+    // The pattern constrains SHAPE but not MAGNITUDE, and the beyond-duration
+    // guard below only helps when ffprobe told us the duration. With it
+    // unknown, "999999999999999999999:00" is well formed and would be seeked
+    // to. A walkthrough is a phone video of a job site; a day is already far
+    // past anything real.
+    seconds > MAX_PLAUSIBLE_VIDEO_SECONDS
   ) {
     const note = `Timestamp ${timestamp} is not a valid time — frame skipped`;
     logger.warn({ timestamp }, note);
@@ -715,6 +740,7 @@ export async function extractFrame(
     // and the producer writes them as a contiguous sequence. A gap in that
     // sequence would shift every later candidate's reported time.
     const scored: Array<FrameCandidate & { file: string }> = [];
+    const scoringStartedAt = Date.now();
     for (const file of files) {
       const full = path.join(workDir, file);
       // 1-based in the filename, 0-based as an offset from the seek point.
@@ -748,6 +774,14 @@ export async function extractFrame(
       };
     }
 
+    // Window order, which the returned type documents as a guarantee. Sorting
+    // the FILENAMES above is not enough to deliver it: that relies on readdir
+    // returning something sensible and on the names being zero-padded, neither
+    // of which this module controls once the producer is injectable. Sorting by
+    // the offset each candidate actually carries is the guarantee itself rather
+    // than a proxy for it.
+    scored.sort((a, b) => a.seconds - b.seconds);
+
     const winner = scored.reduce((a, b) => (b.score > a.score ? b : a));
     winner.chosen = true;
 
@@ -773,11 +807,18 @@ export async function extractFrame(
         chosenSeconds: winner.seconds,
         bestScore: winner.score,
         worstScore: scored.reduce((a, b) => (b.score < a.score ? b : a)).score,
-        // The one production measurement of the windowed path. Everything this
+        // The only production measurement of the windowed path. Everything this
         // file says about what a window costs on Render is otherwise
         // extrapolated from a local box that runs a single frame 16 to 34 times
         // faster, and a timeout here fails silently per finding.
+        //
+        // BOTH halves, because timing only the ffmpeg call answers half the
+        // question it was added for. Scoring is the half that scales with the
+        // PM's phone resolution: roughly 74ms per 4K candidate, so about 590ms
+        // per finding on top of the extraction, and the 30s timeout does not
+        // bound it because it runs after ffmpeg returns.
         producerMs,
+        scoringMs: Date.now() - scoringStartedAt,
       },
       "chose the sharpest frame in the window",
     );

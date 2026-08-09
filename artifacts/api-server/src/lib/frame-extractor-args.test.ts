@@ -240,13 +240,13 @@ describe("the ffmpeg argv", () => {
   it("seeks BEFORE the narrated timestamp, not at it", async () => {
     const { argv } = await argvForExtraction("00:10", 120);
     // -ss must carry the window start (8.5), never the narrated 10.
-    expect(argv[argv.indexOf("-ss") + 1]).toBe("8.5");
+    expect(argv[argv.indexOf("-ss") + 1]).toBe("8.500");
   });
 
   it("asks for the window duration, not the rest of the video", async () => {
     const { argv } = await argvForExtraction("00:10", 120);
     expect(argv).toContain("-t");
-    expect(argv[argv.indexOf("-t") + 1]).toBe("2");
+    expect(argv[argv.indexOf("-t") + 1]).toBe("2.000");
   });
 
   it("samples the window rather than taking a single frame", async () => {
@@ -270,7 +270,7 @@ describe("the ffmpeg argv", () => {
 
   it("clamps the seek to zero for a finding near the start of the video", async () => {
     const { argv } = await argvForExtraction("00:01", 120);
-    expect(argv[argv.indexOf("-ss") + 1]).toBe("0");
+    expect(argv[argv.indexOf("-ss") + 1]).toBe("0.000");
   });
 
   it("passes the video path as an argument, never through a shell", async () => {
@@ -298,5 +298,52 @@ describe("the ffmpeg argv", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+/**
+ * The wire format of the two numeric arguments.
+ *
+ * `String(n)` emits exponential notation outside a narrow range and both ends
+ * are reachable from a well-formed timestamp, so this is about what ffmpeg is
+ * handed rather than about arithmetic. If av_parse_time rejects "1e-7" the cost
+ * is a wasted spawn and a missing screenshot; if it stops at the mantissa it
+ * seeks to second 1, which is a confident picture of the wrong moment. Found by
+ * red team.
+ */
+describe("the ffmpeg numeric arguments", () => {
+  beforeEach(() => execFileMock.mockClear());
+
+  async function seekArgFor(timestamp: string, duration: number) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "argv-num-"));
+    try {
+      await extractFrame(
+        "/uploads/videos/walkthrough.mov",
+        timestamp,
+        path.join(dir, "frame_1.jpg"),
+        duration,
+      );
+      const argv = argvOf(execFileMock.mock.calls.at(-1) as unknown[]);
+      return {
+        ss: argv[argv.indexOf("-ss") + 1],
+        t: argv[argv.indexOf("-t") + 1],
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("never hands ffmpeg an exponential seek for a tiny window start", async () => {
+    // 1.5000001 - 1.5 is 1.0000000005838672e-7 in floating point, and
+    // String() of that is "1e-7".
+    const { ss } = await seekArgFor("0:01.5000001", 120);
+    expect(ss).not.toMatch(/e/i);
+    expect(Number(ss)).toBeCloseTo(0, 2);
+  });
+
+  it("keeps both numeric arguments in plain decimal", async () => {
+    const { ss, t } = await seekArgFor("00:10", 120);
+    expect(ss).toBe("8.500");
+    expect(t).toBe("2.000");
   });
 });

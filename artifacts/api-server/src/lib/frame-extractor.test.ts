@@ -243,11 +243,27 @@ describe("sharpnessScore", () => {
   // difference the metric exists to measure. These fixtures are wider than the
   // resize target, so they actually go through it.
   it("still separates sharp from blurred on a frame larger than the resize target", async () => {
+    // PHOTO-LIKE, not the XOR pattern used above, and the difference is the
+    // whole value of this test. The XOR fixture is maximum-entropy noise, which
+    // survives aggressive downscaling far better than a real scene does:
+    // measured at 1920x1080, sharp against blur(6), the XOR pattern separates
+    // 692x at a 960 target and still 10.7x at 120, while photo-like content
+    // separates 59.8x at 960 and collapses to 1.6x at 120. Using the XOR
+    // fixture here overstated robustness by about 11x, and the resize target
+    // could be cut to an eighth with every test still green.
+    //
+    // A job site wall is mostly smooth surfaces with a few hard edges, which is
+    // what this builds: a low-frequency gradient plus a handful of lines.
     const w = 1920;
     const h = 1080;
     const px = Buffer.alloc(w * h);
     for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) px[y * w + x] = ((x * 7) ^ (y * 13)) & 0xff;
+      for (let x = 0; x < w; x++) {
+        const gradient = ((x * 255) / w + (y * 120) / h) / 2;
+        // A few studs and a conduit run: hard edges on a soft background.
+        const edge = x % 320 < 6 || y % 240 < 4 ? 90 : 0;
+        px[y * w + x] = Math.min(255, Math.round(gradient + edge));
+      }
     }
     const big = sharp(px, { raw: { width: w, height: h, channels: 1 } });
     await big.clone().jpeg({ quality: 95 }).toFile(file("big-sharp.jpg"));
@@ -260,7 +276,9 @@ describe("sharpnessScore", () => {
     const crisp = await sharpnessScore(file("big-sharp.jpg"));
     const blurred = await sharpnessScore(file("big-blur.jpg"));
     // The bar is the roughly 2x swing scene content alone produces across a
-    // window. Anything near that and the metric cannot pick a frame.
+    // window. Anything near that and the metric cannot pick a frame. This is
+    // what enforces the "do not push the target below 960" rule in the
+    // scorer's own comment, which nothing enforced before.
     expect(crisp / blurred).toBeGreaterThan(5);
   });
 
@@ -333,6 +351,22 @@ describe("extractFrame - guards that never reach a binary", () => {
       expect(result.candidates).toEqual([]);
     },
   );
+
+  it("refuses an absurd timestamp even when the duration is unknown", async () => {
+    // videoDuration 0 means ffprobe could not tell us, so the beyond-duration
+    // guard below is skipped and nothing else bounds the magnitude: the pattern
+    // constrains the SHAPE of a timestamp, and "999999999999999999999:00" is
+    // perfectly well shaped. Without the ceiling this reaches ffmpeg's -ss.
+    const result = await extractFrame(
+      "/nonexistent/video.mov",
+      "999999999999999999999:00",
+      "/nonexistent/out.jpg",
+      0,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.note).toContain("not a valid time");
+  });
 
   // The guard must not become so strict that it eats real timestamps. These are
   // the shapes the pipeline actually sees, including the fractional seconds the
@@ -586,6 +620,39 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     ]);
     // cand_005 is the sharp one.
     expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(9.5);
+  });
+
+  it("returns candidates in window order whatever order they arrive in", async () => {
+    // The returned type documents window order as a guarantee, and a future
+    // gallery would inherit it. Sorting the filenames is only a proxy for it:
+    // it leans on readdir returning something sensible and on the producer
+    // zero-padding, neither of which this module controls once the producer is
+    // injectable. Here the names sort the WRONG way on purpose (cand_10 sorts
+    // before cand_9 as a string), so only sorting by the real offset passes.
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async ({ dir: workDir }) => {
+        await detailed().jpeg().toFile(path.join(workDir, "cand_10.jpg"));
+        await detailed()
+          .blur(4)
+          .jpeg()
+          .toFile(path.join(workDir, "cand_9.jpg"));
+        await detailed()
+          .blur(8)
+          .jpeg()
+          .toFile(path.join(workDir, "cand_1.jpg"));
+      },
+    );
+
+    const offsets = result.candidates.map((c) => c.seconds);
+    expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
+    // cand_1 -> 8.5, cand_9 -> 10.5, cand_10 -> 10.75
+    expect(offsets.map((s) => Number(s.toFixed(2)))).toEqual([
+      8.5, 10.5, 10.75,
+    ]);
   });
 
   it("ignores a file in the candidate directory that is not a candidate", async () => {
