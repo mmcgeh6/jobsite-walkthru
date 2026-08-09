@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  afterEach,
+} from "vitest";
 import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
@@ -44,6 +52,18 @@ describe("timestampToSeconds", () => {
   // today, not what it arguably should do.
   it("returns NaN for non-numeric parts (current behavior)", () => {
     expect(timestampToSeconds("aa:bb")).toBeNaN();
+  });
+
+  // Characterization, and the reason extractFrame screens the raw string as
+  // well as the parsed number. The sign only ever reaches the minutes
+  // component, so a negative timestamp does not parse to the negative of the
+  // time it looks like, and "-0:05" does not parse negative AT ALL: Number("-0")
+  // is negative zero, times 60 is still zero, plus five is a perfectly ordinary
+  // five seconds. Pinned rather than fixed, because every caller now refuses a
+  // timestamp containing a minus before this result is used.
+  it("mishandles signs, applying them to the minutes only (current behavior)", () => {
+    expect(timestampToSeconds("-1:30")).toBe(-30);
+    expect(timestampToSeconds("-0:05")).toBe(5);
   });
 });
 
@@ -238,8 +258,29 @@ describe("extractFrame - guards that never reach a binary", () => {
     );
 
     expect(result.success).toBe(false);
-    expect(result.note).toContain("not a time");
+    expect(result.note).toContain("not a valid time");
   });
+
+  // A negative timestamp is the dangerous malformed case, not the loud one. It
+  // passes the beyond-duration guard (it is not greater than the duration) and
+  // the window clamps to the first quarter-second of the video, so without this
+  // the finding gets a confident screenshot of the wrong moment instead of no
+  // screenshot at all.
+  it.each(["-1:30", "-0:05"])(
+    "refuses the negative timestamp %s rather than showing the first frame",
+    async (timestamp) => {
+      const result = await extractFrame(
+        "/nonexistent/video.mov",
+        timestamp,
+        "/nonexistent/out.jpg",
+        120,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.note).toContain("not a valid time");
+      expect(result.candidates).toEqual([]);
+    },
+  );
 
   it("does not apply the duration guard when the duration is unknown (0)", async () => {
     // getVideoDuration returns 0 when ffprobe is missing or prints "N/A". That
@@ -286,6 +327,194 @@ describe("extractFrame - guards that never reach a binary", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// Selection and cleanup with a fake candidate producer.
+//
+// This block exists because the end-to-end tests below are skipped wherever
+// ffmpeg is absent, which includes CI, and the guarantees this card actually
+// makes all live on THIS side of the split: pick the sharpest, delete the
+// losers on every path, never destroy an existing screenshot. Leaving those
+// unprotected in CI would mean a broken implementation could go green.
+//
+// The producer is faked; the JPEGs it writes are real, made with sharp and
+// genuinely differing in blur, so the scoring exercised here is the production
+// scoring rather than a stand-in for it.
+describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
+  let dir: string;
+  let out: string;
+
+  const WIDTH = 200;
+  const HEIGHT = 150;
+
+  function detailed(): ReturnType<typeof sharp> {
+    const pixels = Buffer.alloc(WIDTH * HEIGHT);
+    for (let y = 0; y < HEIGHT; y++) {
+      for (let x = 0; x < WIDTH; x++) {
+        pixels[y * WIDTH + x] = ((x * 7) ^ (y * 13)) & 0xff;
+      }
+    }
+    return sharp(pixels, {
+      raw: { width: WIDTH, height: HEIGHT, channels: 1 },
+    });
+  }
+
+  // Writes `blurs.length` candidates; the one with blur 0 is the sharp one.
+  const producerWriting =
+    (blurs: number[]) => async (args: { dir: string }) => {
+      for (const [i, amount] of blurs.entries()) {
+        const name = `cand_${String(i + 1).padStart(3, "0")}.jpg`;
+        const img = amount === 0 ? detailed() : detailed().blur(amount);
+        await img.jpeg({ quality: 95 }).toFile(path.join(args.dir, name));
+      }
+    };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "select-"));
+    out = path.join(dir, "frame_1.jpg");
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const candDirs = () =>
+    fs.readdirSync(dir).filter((e) => e.startsWith(".cand-"));
+
+  it("keeps the sharpest candidate and reports where it came from", async () => {
+    // Third candidate is the sharp one, so "picked the first" and "picked the
+    // last" both fail this.
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      producerWriting([8, 4, 0, 5]),
+    );
+
+    expect(result.success).toBe(true);
+    expect(fs.existsSync(out)).toBe(true);
+    expect(result.candidates).toHaveLength(4);
+
+    const chosen = result.candidates.filter((c) => c.chosen);
+    expect(chosen).toHaveLength(1);
+    // Window for a finding at 10s is [8.5, 10.5] at 4fps, so index 2 is 9.0s.
+    expect(chosen[0].seconds).toBeCloseTo(9.0);
+    expect(chosen[0].score).toBe(
+      Math.max(...result.candidates.map((c) => c.score)),
+    );
+  });
+
+  it("deletes every losing candidate on the success path", async () => {
+    await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      producerWriting([8, 0, 4]),
+    );
+
+    expect(candDirs()).toEqual([]);
+    // Only the winner survives, under its real name.
+    expect(fs.readdirSync(dir)).toEqual(["frame_1.jpg"]);
+  });
+
+  it("deletes the candidates when the producer throws", async () => {
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async ({ dir: workDir }) => {
+        // Write some candidates first, THEN fail. A producer that fails before
+        // writing anything would not prove cleanup happens.
+        await detailed().jpeg().toFile(path.join(workDir, "cand_001.jpg"));
+        await detailed().jpeg().toFile(path.join(workDir, "cand_002.jpg"));
+        throw new Error("ffmpeg died halfway");
+      },
+    );
+
+    expect(result.success).toBe(false);
+    expect(candDirs()).toEqual([]);
+    expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it("reports failure, and cleans up, when the producer writes nothing", async () => {
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async () => {},
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.note).toContain("no frames");
+    expect(candDirs()).toEqual([]);
+  });
+
+  it("skips a candidate it cannot decode rather than losing the window", async () => {
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async ({ dir: workDir }) => {
+        fs.writeFileSync(
+          path.join(workDir, "cand_001.jpg"),
+          "truncated garbage",
+        );
+        await detailed().jpeg().toFile(path.join(workDir, "cand_002.jpg"));
+      },
+    );
+
+    // ffmpeg can leave the last file truncated when it is killed mid-write. One
+    // bad candidate must cost one candidate, not the whole screenshot.
+    expect(result.success).toBe(true);
+    expect(result.candidates).toHaveLength(1);
+    expect(fs.existsSync(out)).toBe(true);
+  });
+
+  it("fails without destroying an existing screenshot", async () => {
+    fs.writeFileSync(out, "an earlier, perfectly good screenshot");
+
+    const result = await extractFrame(
+      "video.mov",
+      "00:10",
+      out,
+      120,
+      async () => {
+        throw new Error("ffmpeg died");
+      },
+    );
+
+    expect(result.success).toBe(false);
+    expect(fs.readFileSync(out, "utf8")).toBe(
+      "an earlier, perfectly good screenshot",
+    );
+  });
+
+  it("gives each concurrent extraction its own candidate directory", async () => {
+    // Two findings of the same report extract into the SAME directory. If the
+    // candidate directory were a fixed name rather than mkdtemp, the two runs
+    // would write cand_001.jpg over each other and one would take the other's
+    // frame or delete it mid-scoring.
+    const outA = path.join(dir, "frame_1.jpg");
+    const outB = path.join(dir, "frame_2.jpg");
+
+    const [a, b] = await Promise.all([
+      extractFrame("video.mov", "00:10", outA, 120, producerWriting([9, 0])),
+      extractFrame("video.mov", "00:20", outB, 120, producerWriting([0, 9])),
+    ]);
+
+    expect(a.success).toBe(true);
+    expect(b.success).toBe(true);
+    expect(candDirs()).toEqual([]);
+    expect(fs.readdirSync(dir).sort()).toEqual(["frame_1.jpg", "frame_2.jpg"]);
+    // Each picked the sharp one from its OWN set, at its own offset.
+    expect(a.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(8.75);
+    expect(b.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(18.5);
   });
 });
 

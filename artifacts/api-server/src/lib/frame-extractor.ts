@@ -413,6 +413,64 @@ export async function sharpnessScore(file: string): Promise<number> {
 }
 
 /**
+ * Writes candidate JPEGs into `dir`, one every 1/CANDIDATE_FPS from `start`.
+ *
+ * Injected rather than called directly so that the half of extractFrame worth
+ * protecting can be tested where no ffmpeg exists, which includes CI. Same
+ * reasoning as `dropbox-sync-runner.ts`: the rules were put behind injected
+ * dependencies precisely because the suite cannot reach the real thing.
+ *
+ * The split is honest rather than convenient. Producing frames needs a binary
+ * and is untestable here; CHOOSING between them and cleaning up after is pure
+ * file and image work, and that is where every guarantee this card makes lives
+ * (pick the sharpest, delete the losers on every path, never destroy an
+ * existing screenshot). A fake producer writes real JPEGs with real blur, so
+ * the scoring under test is the production scoring.
+ */
+export type CandidateProducer = (args: {
+  videoPath: string;
+  dir: string;
+  start: number;
+  seconds: number;
+}) => Promise<void>;
+
+const ffmpegCandidateProducer: CandidateProducer = async ({
+  videoPath,
+  dir,
+  start,
+  seconds,
+}) => {
+  // -loglevel error keeps ffmpeg's banner and progress chatter out of stderr,
+  // so the buffer execFile allocates stays small and the debug log carries the
+  // actual failure rather than pages of build flags.
+  //
+  // -ss BEFORE -i seeks instead of decoding from zero. Modern ffmpeg is
+  // frame-accurate there, verified against footage with blur at known
+  // timestamps: the frames that came back blurred were exactly the ones
+  // constructed to be.
+  await execFileAsync(
+    FFMPEG_BIN,
+    [
+      "-loglevel",
+      "error",
+      "-ss",
+      String(start),
+      "-i",
+      videoPath,
+      "-t",
+      String(seconds),
+      "-vf",
+      `fps=${CANDIDATE_FPS}`,
+      "-q:v",
+      "2",
+      path.join(dir, "cand_%03d.jpg"),
+      "-y",
+    ],
+    { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+  );
+};
+
+/**
  * Extract the sharpest frame from a short window around a finding's timestamp.
  *
  * ONE ffmpeg invocation, not one per candidate. The cost of pulling a frame is
@@ -430,15 +488,31 @@ export async function extractFrame(
   timestamp: string,
   outputPath: string,
   videoDuration: number,
+  produceCandidates: CandidateProducer = ffmpegCandidateProducer,
 ): Promise<FrameExtraction> {
   const seconds = timestampToSeconds(timestamp);
 
-  // timestampToSeconds returns NaN for a non-numeric timestamp, which the model
-  // can produce. Refusing here rather than passing "NaN" to -ss keeps a
-  // malformed timestamp from costing a process spawn, and makes this branch
-  // reachable in tests on a machine with no ffmpeg.
-  if (!Number.isFinite(seconds)) {
-    const note = `Timestamp ${timestamp} is not a time — frame skipped`;
+  // timestampToSeconds returns NaN for a non-numeric timestamp, and a NEGATIVE
+  // number for one like "-1:30", both of which the model can produce. Refusing
+  // here rather than passing them on keeps a malformed timestamp from costing a
+  // process spawn, and makes this branch reachable in tests on a machine with
+  // no ffmpeg.
+  //
+  // Negative is the more dangerous of the two and is why this is not just an
+  // isFinite check. A negative timestamp survives the beyond-duration guard
+  // below (it is not greater than the duration), and the window clamps to
+  // [0, one frame], so the finding would silently receive a picture of the
+  // first moment of the walkthrough. A missing screenshot is a visible gap; a
+  // confident picture of the wrong thing is not.
+  // The raw string is checked as well as the parsed number, and that is not
+  // belt-and-braces. timestampToSeconds applies the sign to the MINUTES
+  // component only, so "-1:30" parses to -30 rather than -90, and "-0:05"
+  // parses to POSITIVE 5, because Number("-0") * 60 is negative zero. A numeric
+  // check alone therefore lets "-0:05" through as a perfectly ordinary five
+  // seconds. No well-formed MM:SS or HH:MM:SS contains a minus, so rejecting
+  // the string is both simpler and stricter than trying to interpret one.
+  if (!Number.isFinite(seconds) || seconds < 0 || timestamp.includes("-")) {
+    const note = `Timestamp ${timestamp} is not a valid time — frame skipped`;
     logger.warn({ timestamp }, note);
     return { success: false, note, candidates: [] };
   }
@@ -490,34 +564,12 @@ export async function extractFrame(
     }
     workDir = fs.mkdtempSync(path.join(dir, ".cand-"));
 
-    // -loglevel error keeps ffmpeg's banner and progress chatter out of stderr,
-    // so the buffer execFile allocates stays small and the debug log below
-    // carries the actual failure rather than pages of build flags.
-    //
-    // -ss BEFORE -i seeks instead of decoding from zero. Modern ffmpeg is
-    // frame-accurate there, verified against footage with blur at known
-    // timestamps: the frames that came back blurred were exactly the ones
-    // constructed to be.
-    await execFileAsync(
-      FFMPEG_BIN,
-      [
-        "-loglevel",
-        "error",
-        "-ss",
-        String(windowStart),
-        "-i",
-        videoPath,
-        "-t",
-        String(windowSeconds),
-        "-vf",
-        `fps=${CANDIDATE_FPS}`,
-        "-q:v",
-        "2",
-        path.join(workDir, "cand_%03d.jpg"),
-        "-y",
-      ],
-      { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
-    );
+    await produceCandidates({
+      videoPath,
+      dir: workDir,
+      start: windowStart,
+      seconds: windowSeconds,
+    });
 
     const files = fs
       .readdirSync(workDir)
@@ -565,8 +617,15 @@ export async function extractFrame(
     const winner = scored.reduce((a, b) => (b.score > a.score ? b : a));
     winner.chosen = true;
 
-    // Rename, not copy: same filesystem, so it is atomic and no half-written
-    // screenshot is ever visible at the served path.
+    // Rename, not copy: same filesystem, so it costs no bytes and is atomic.
+    //
+    // Honest about the atomicity, because mutation testing showed copyFileSync
+    // passes every test here: it is DEFENSIVE rather than currently
+    // load-bearing. Nothing can serve this path mid-write today, because the
+    // findings rows that reference it are inserted after the extraction loop
+    // finishes, so there is no reader yet. The rename is still the right call
+    // (it is free, and it stays correct if that ordering ever changes) but it
+    // is not holding up a guarantee anything relies on right now.
     fs.renameSync(winner.file, outputPath);
 
     // The spread is what says whether the window held anything worth choosing
