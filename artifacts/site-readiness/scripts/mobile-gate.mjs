@@ -11,13 +11,17 @@
 // NOT part of `pnpm test` and NOT run in CI, deliberately: playwright is not a
 // dependency of this repo and adding it would put a browser download in every
 // install for a check that runs a handful of times per card. It resolves a
-// playwright that is already on the machine (the gstack install ships one) and
-// skips with a clear message when there is none.
+// playwright that is already installed somewhere on the machine and skips with
+// a clear message when there is none.
 //
 // USAGE:
 //   PORT=5000 BASE_PATH=/ pnpm --filter @workspace/site-readiness run build
 //   node artifacts/site-readiness/scripts/mobile-gate.mjs
 //   TARGET_BASE=https://tme-site-visit-web.onrender.com node .../mobile-gate.mjs
+//
+// If playwright is not installed in this repo (it deliberately is not) point
+// PLAYWRIGHT_PACKAGE_ROOT at the directory holding the package that has it:
+//   PLAYWRIGHT_PACKAGE_ROOT=/path/to/somewhere node .../mobile-gate.mjs
 //
 // The TARGET_BASE form points the same assertions at the DEPLOYED bundle, which
 // is how production was verified without needing the QA account's password.
@@ -25,6 +29,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
+import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
 
@@ -44,9 +49,12 @@ const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
  */
 function resolvePlaywright() {
   const candidates = [
-    path.join(os.homedir(), ".claude/skills/gstack/package.json"),
+    process.env.PLAYWRIGHT_PACKAGE_ROOT
+      ? path.join(process.env.PLAYWRIGHT_PACKAGE_ROOT, "package.json")
+      : null,
     path.join(process.cwd(), "package.json"),
-  ];
+    path.join(import.meta.dirname, "..", "package.json"),
+  ].filter(Boolean);
   for (const from of candidates) {
     try {
       return createRequire(from)("playwright");
@@ -72,18 +80,15 @@ function resolveChromium(pw) {
     const exe = pw.chromium.executablePath();
     if (exe && fs.existsSync(exe)) return exe;
   } catch {
-    // Fall through to the manual scan below.
+    // Skipping loudly is the correct outcome, see below.
   }
-  const root = path.join(os.homedir(), ".cache/ms-playwright");
-  if (!fs.existsSync(root)) return null;
-  for (const build of fs
-    .readdirSync(root)
-    .filter((n) => n.startsWith("chromium-"))) {
-    for (const dir of ["chrome-linux64", "chrome-linux"]) {
-      const exe = path.join(root, build, dir, "chrome");
-      if (fs.existsSync(exe)) return exe;
-    }
-  }
+  // There used to be a fallback here that scanned ~/.cache/ms-playwright and
+  // took the first chromium build it found. It was removed because it defeats
+  // the reason executablePath() is used at all: this machine holds several
+  // builds, the newest belongs to a different playwright version, and launching
+  // a mismatched one exits with SIGSEGV. A fallback that reintroduces the exact
+  // failure the primary path exists to avoid is worse than no fallback, because
+  // the segfault reads as a broken script rather than a missing install.
   return null;
 }
 
@@ -91,9 +96,10 @@ const playwright = resolvePlaywright();
 const executablePath = playwright ? resolveChromium(playwright) : null;
 if (!playwright || !executablePath) {
   console.log(
-    "SKIPPED: no playwright/chromium on this machine.\n" +
-      "  This is a manual gate, not a CI check. Install playwright somewhere\n" +
-      "  reachable (the gstack skills install ships one) and re-run.",
+    "SKIPPED: no playwright/chromium found.\n" +
+      "  This is a manual gate, not a CI check. Install playwright anywhere on\n" +
+      "  this machine and point PLAYWRIGHT_PACKAGE_ROOT at the directory that\n" +
+      "  holds its package.json, then re-run.",
   );
   process.exit(0);
 }
@@ -1007,6 +1013,324 @@ check(
   errors.length === 0,
   errors.length ? JSON.stringify(errors) : "",
 );
+
+// -----------------------------------------------------------------------
+// Interaction feedback: hover and press, measured in pixels
+// -----------------------------------------------------------------------
+//
+// `src/components/interaction-feedback.test.ts` asserts the stylesheet still
+// SAYS the right thing, and runs in CI. It cannot assert that anything is
+// visible: jsdom has no layout and no cascade. This section is the other half.
+//
+// It reads real pixels rather than computed styles on purpose. The rejected
+// first design for this card was a black overlay at 8%, which on the near-black
+// primary button computes rgb(23,23,23) -> rgb(21,21,21). A computed-style
+// assertion would have called that a pass; it is a two-step change in 255 and
+// nobody can see it. So the assertion is a contrast ratio between states.
+//
+// Two contexts, and the pairing is the point. Asserting only "hover does
+// nothing on a phone" passes identically if the utility was never written, was
+// written wrong, or was deleted: it is a negative with no live recorder. The
+// desktop context asserts the tint IS there, which is what makes the mobile
+// assertion mean something.
+console.log("\n-- interaction feedback (hover / press) --");
+
+// The theme's own numbers, restated here so a drift in either place shows up as
+// a failure rather than as two files quietly agreeing on the wrong thing.
+const PRESS_FLOOR = 1.2;
+const LABEL_FLOOR = 4.5;
+// Deliberately lower than the press floor. Hover is a pointer-device hint and
+// does not exist on a phone, which is the device this product is used on. It is
+// still a real number rather than "greater than 1", so a tint that rounds to
+// nothing fails instead of passing on a technicality.
+const HOVER_FLOOR = 1.08;
+
+const VARIANT_CLASSES = {
+  default: "bg-primary text-primary-foreground border border-primary-border",
+  destructive:
+    "bg-destructive text-destructive-foreground shadow-sm border border-destructive-border",
+  outline:
+    "border [border-color:var(--button-outline)] shadow-xs active:shadow-none",
+  secondary:
+    "border bg-secondary text-secondary-foreground border border-secondary-border",
+  ghost: "border border-transparent",
+  link: "text-primary underline-offset-4 hover:underline [--elevate-1:0] [--elevate-2:0]",
+};
+
+// A harness page rather than the app itself. Two of the six variants are not
+// reachable by driving the UI: `secondary` has no call site at all and
+// `default` only implicit ones, so "walk the app and tap things" cannot cover
+// the table. The harness loads the BUILT stylesheet, so it is testing what
+// ships, not a hand-written copy of it.
+const cssHref = await page.evaluate(() =>
+  [...document.querySelectorAll('link[rel="stylesheet"]')]
+    .map((l) => l.getAttribute("href"))
+    .find((h) => h && h.endsWith(".css")),
+);
+// Guarded, not just described. `.find` returns undefined when the page ships no
+// stylesheet link (inlined CSS, a different extension, a TARGET_BASE build that
+// does it another way), and `new URL(undefined, base)` cheerfully resolves the
+// literal string "undefined" into a 404. The harness then renders unstyled and
+// every contrast below reads 1.000, which is indistinguishable from the feature
+// being broken. Stopping here is the only outcome that tells the truth.
+if (!cssHref) {
+  throw new Error(
+    "could not find a stylesheet link on the page, so the interaction " +
+      "harness would render unstyled and report every state as unchanged.",
+  );
+}
+
+// Absolute, not the relative href the app uses. `setContent` leaves the page on
+// about:blank, so a relative stylesheet resolves against nothing and the page
+// renders unstyled. That failure is quiet in the worst way: every contrast reads
+// 1.000, which looks exactly like "the feature is broken" rather than "the test
+// harness never loaded any CSS".
+const harness = `<!doctype html><html><head>
+<link rel="stylesheet" href="${new URL(cssHref, base).href}"></head>
+<body style="margin:0;background:hsl(210 10% 96%)">
+<div style="padding:16px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+${Object.entries(VARIANT_CLASSES)
+  .map(
+    ([name, cls]) =>
+      // Kept token for token in step with button.tsx's cva base. The test at
+      // src/components/interaction-feedback.test.ts asserts every one of these
+      // against buttonVariants(), because a harness that drifts measures a
+      // button that no longer exists and reports a pass for it. It had already
+      // lost `touch-manipulation` once, and the guard is what found it.
+      `<button id="v-${name}" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 hover-elevate active-elevate-2 ${cls} min-h-9 px-4 py-2">Generate Report</button>`,
+  )
+  .join("\n")}
+<button id="v-disabled" disabled class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-9 px-4 py-2">Disabled</button>
+<button id="v-aria" aria-disabled="true" class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-9 px-4 py-2">Busy</button>
+</div></body></html>`;
+
+/**
+ * One pixel out of a real screenshot, decoded with node builtins.
+ *
+ * No image library: a 1x1 PNG is one IDAT chunk holding one filter byte and one
+ * pixel, so zlib is the whole decoder. The alternative was reaching into
+ * `@workspace/api-server`'s `sharp`, which resolves today but couples a
+ * frontend script to another package's private dependency for one number. Same
+ * reasoning as reading a PDF's page count without a PDF parser elsewhere in
+ * this repo.
+ */
+async function pixelAt(target, selector, xFrac, yFrac) {
+  const box = await target.locator(selector).boundingBox();
+  // A zero-size or clipped element yields the identical pixel for every forced
+  // state, and every `ratio(...) === 1` negative below then passes for entirely
+  // the wrong reason. Three elements here (link, disabled, aria) are asserted
+  // ONLY negatively, so without this nothing in the run proves they rendered at
+  // all. Same dead-recorder shape the desktop context exists to close.
+  if (!box || box.width < 8 || box.height < 8) {
+    throw new Error(
+      `${selector} measured ${JSON.stringify(box)}; too small to sample, so ` +
+        "any 'nothing changed' result from it would be meaningless.",
+    );
+  }
+  const png = await target.screenshot({
+    // `scale: "css"` matters. The mobile context runs at deviceScaleFactor 2, so
+    // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
+    // being the single-pixel case the decoder below is written for.
+    scale: "css",
+    clip: {
+      x: box.x + box.width * xFrac,
+      y: box.y + box.height * yFrac,
+      width: 1,
+      height: 1,
+    },
+  });
+  let at = 8;
+  const chunks = [];
+  let header = null;
+  while (at < png.length) {
+    const len = png.readUInt32BE(at);
+    const type = png.toString("ascii", at + 4, at + 8);
+    if (type === "IHDR") {
+      header = {
+        width: png.readUInt32BE(at + 8),
+        height: png.readUInt32BE(at + 12),
+        bitDepth: png[at + 16],
+        colourType: png[at + 17],
+        interlace: png[at + 20],
+      };
+    }
+    if (type === "IDAT") chunks.push(png.subarray(at + 8, at + 8 + len));
+    if (type === "IEND") break;
+    at += 12 + len;
+  }
+  // Checked rather than assumed. This decoder is 8 lines because it only has to
+  // handle one shape; if Chromium ever hands back a different one, the right
+  // outcome is a loud stop, not three plausible numbers read out of the wrong
+  // offsets. A silently wrong pixel here would move a contrast ratio and the
+  // failure would look like a styling regression.
+  if (
+    !header ||
+    header.width !== 1 ||
+    header.height !== 1 ||
+    header.bitDepth !== 8 ||
+    header.interlace !== 0 ||
+    ![2, 6].includes(header.colourType)
+  ) {
+    throw new Error(
+      `unexpected PNG shape from the screenshot: ${JSON.stringify(header)}. ` +
+        "The one-pixel decoder in this file handles 8-bit RGB/RGBA only.",
+    );
+  }
+  const raw = zlib.inflateSync(Buffer.concat(chunks));
+  // Byte 0 is the scanline's filter type. With one pixel there is no left or
+  // upper neighbour, so every filter reduces to the identity and the byte is
+  // skipped rather than applied. R, G and B are the first three channels under
+  // both colour type 2 and colour type 6.
+  return [raw[1], raw[2], raw[3]];
+}
+
+const relLum = ([r, g, b]) => {
+  const f = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+};
+const ratio = (a, b) => {
+  const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+/** Fill colour, sampled off the label; and the label's own darkest pixel. */
+async function readButton(target, cdp, root, id, pseudos) {
+  const selector = `#v-${id}`;
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector,
+  });
+  await cdp.send("CSS.forcePseudoState", {
+    nodeId,
+    forcedPseudoClasses: pseudos,
+  });
+  // The fill is sampled in the LEFT PADDING at mid height, not above the text.
+  // `px-4` is 16px of padding on a button around 150px wide, so 6% across is
+  // clear of the glyphs; and mid height is the furthest point from the 1px
+  // border and its antialiased edge. Sampling near the top edge instead cost
+  // `destructive` 0.15 of measured contrast and would have set the floor from
+  // an artifact.
+  const fill = await pixelAt(target, selector, 0.06, 0.5);
+  const label = await pixelAt(target, selector, 0.5, 0.5);
+  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+  return { fill, label };
+}
+
+async function measureAll(target, label) {
+  const cdp = await target.context().newCDPSession(target);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
+  const { root } = await cdp.send("DOM.getDocument");
+  const out = {};
+  for (const id of [...Object.keys(VARIANT_CLASSES), "disabled", "aria"]) {
+    out[id] = {
+      rest: await readButton(target, cdp, root, id, []),
+      hover: await readButton(target, cdp, root, id, ["hover"]),
+      // Forced TOGETHER, because a mouse press is both at once. Forcing
+      // :active alone measures a state no pointer user is ever in, and it is
+      // the state where the two utilities disagree.
+      press: await readButton(target, cdp, root, id, ["hover", "active"]),
+    };
+  }
+  await cdp.detach();
+  console.log(`  [${label}]`);
+  return out;
+}
+
+await page.setContent(harness, { waitUntil: "networkidle" });
+const onPhone = await measureAll(page, "touch, hover: none");
+
+const tinted = Object.keys(VARIANT_CLASSES).filter((v) => v !== "link");
+
+for (const v of tinted) {
+  const m = onPhone[v];
+  check(
+    `press is visible on ${v}`,
+    ratio(m.rest.fill, m.press.fill) >= PRESS_FLOOR,
+    `contrast ${ratio(m.rest.fill, m.press.fill).toFixed(3)} (floor ${PRESS_FLOOR})`,
+  );
+  check(
+    `label stays readable while ${v} is pressed`,
+    ratio(m.press.fill, m.press.label) >= LABEL_FLOOR,
+    `contrast ${ratio(m.press.fill, m.press.label).toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+  check(
+    `hover does nothing on ${v} on a touch screen`,
+    ratio(m.rest.fill, m.hover.fill) === 1,
+    `contrast ${ratio(m.rest.fill, m.hover.fill).toFixed(3)}`,
+  );
+}
+
+check(
+  "the link variant keeps its background",
+  ratio(onPhone.link.rest.fill, onPhone.link.press.fill) === 1,
+);
+for (const id of ["disabled", "aria"]) {
+  check(
+    `a ${id === "aria" ? "busy (aria-disabled)" : "disabled"} button does not respond to a press`,
+    ratio(onPhone[id].rest.fill, onPhone[id].press.fill) === 1,
+  );
+}
+
+// The positive half. Without it every "does nothing" above is satisfied by a
+// stylesheet with the utilities deleted.
+const desktopCtx = await browser.newContext({
+  viewport: { width: 1280, height: 800 },
+});
+const desktop = await desktopCtx.newPage();
+await desktop.setContent(harness, { waitUntil: "networkidle" });
+const onDesktop = await measureAll(desktop, "pointer, hover: hover");
+
+for (const v of tinted) {
+  const m = onDesktop[v];
+  check(
+    `hover is visible on ${v} on a pointer device`,
+    ratio(m.rest.fill, m.hover.fill) >= HOVER_FLOOR,
+    `contrast ${ratio(m.rest.fill, m.hover.fill).toFixed(3)} (floor ${HOVER_FLOOR})`,
+  );
+  // If this ever fails, the cause is almost certainly the emission order: both
+  // utilities write the same property at the same specificity and Tailwind
+  // sorts them alphabetically, so hover is emitted last and wins a press unless
+  // it carries :not(:active).
+  check(
+    `a press is stronger than a hover on ${v}`,
+    ratio(m.rest.fill, m.press.fill) > ratio(m.rest.fill, m.hover.fill),
+    `press ${ratio(m.rest.fill, m.press.fill).toFixed(3)} vs hover ${ratio(m.rest.fill, m.hover.fill).toFixed(3)}`,
+  );
+}
+
+// The box-model half of the card, measured rather than asserted as a class
+// string. The vitest side can only check that `destructive` carries a `border`
+// token; this is the check that the 36px-next-to-38px it was added to fix is
+// actually gone.
+const heights = Object.fromEntries(
+  await Promise.all(
+    ["destructive", "outline", "secondary", "default"].map(async (v) => [
+      v,
+      (await desktop.locator(`#v-${v}`).boundingBox()).height,
+    ]),
+  ),
+);
+check(
+  "every filled and outlined variant shares one height",
+  new Set(Object.values(heights)).size === 1,
+  JSON.stringify(heights),
+);
+
+check(
+  "the primary button no longer wears the accidental near-white rim",
+  await desktop
+    .evaluate(
+      () =>
+        getComputedStyle(document.querySelector("#v-default")).borderTopColor,
+    )
+    .then((c) => c === "rgba(0, 0, 0, 0)"),
+);
+
+await desktopCtx.close();
 
 await ctx.close();
 await browser.close();
