@@ -162,5 +162,7 @@ databases:
     # and the next sync would attempt a shrink that Render rejects. That is one
     # way a blueprint lands back in the error state. Autoscaling is currently
     # off; if that changes, this line has to change with it.
+    # Quoted because Render's schema declares this a STRING from a fixed set.
+    # An unquoted 18 is a YAML number, and looks entirely correct in the file.
     diskSizeGB: 15
-    postgresMajorVersion: 18
+    postgresMajorVersion: "18"

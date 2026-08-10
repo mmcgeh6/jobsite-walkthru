@@ -17,28 +17,42 @@
  * `dropbox-sync-runner.ts` holds the rules that a test can reach and
  * `dropbox-sync-store.ts` holds the SQL that only a manual gate can execute.
  *
- * Five checks, each guarding a failure that is silent rather than loud:
+ * TWO INVARIANTS THIS FILE HOLDS ITSELF TO, both of which it got wrong first:
  *
- *   1. CATCH-ALL-LAST   the `/*` route stays below every more specific route
- *   2. UNOWNED-VALUE    no variable carries a literal value unless this repo
+ *   FAIL CLOSED. A shape this does not understand is a violation, never a
+ *   silent skip. The first version coerced anything unexpected to an empty
+ *   array, so `services:` written as a mapping instead of a list skipped every
+ *   check and reported green. That is the exact failure this gate exists to
+ *   prevent, reproduced inside the gate.
+ *
+ *   NEVER PRINT FILE CONTENT. This program reads a file that neighbours
+ *   secrets, and its output lands in a CI log that is public to anyone with
+ *   repository access and is kept for ever. It prints keys, positions and
+ *   values drawn from a fixed safe set. It never prints a parser message,
+ *   because YAML parse errors quote the source line.
+ *
+ * Checks, each guarding a failure that is silent rather than loud:
+ *
+ *   1. SHAPE            the document is the shape the rest of this file assumes
+ *   2. CATCH-ALL-LAST   the `/*` route stays below every more specific route
+ *   3. UNOWNED-VALUE    no variable carries a literal value unless this repo
  *                       genuinely owns it
- *   3. DEPLOY-TRIGGER   every service states its deploy trigger rather than
+ *   4. DEPLOY-TRIGGER   every service states its deploy trigger rather than
  *                       inheriting Render's default
- *   4. AMBIGUOUS-SCALAR no `off`/`on`/`yes`/`no` left unquoted, because YAML
+ *   5. AMBIGUOUS-SCALAR no `off`/`on`/`yes`/`no` left unquoted, because YAML
  *                       1.1 and 1.2 disagree about what those mean
- *   5. DANGLING-REF     every `fromDatabase` names a database this file declares
- *
- * Plus one shape check: a database must declare `postgresMajorVersion`, which
- * cannot be changed after creation and must not be left to a default.
+ *   6. DANGLING-REF     every `fromDatabase` names a database this file declares
+ *   7. IMMUTABLE-FIELD  a database states the version it can never change later
  */
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse } from "yaml";
+import { isPair, isScalar, parseDocument, Scalar } from "yaml";
 
 export interface Violation {
   check:
+    | "shape"
     | "catch-all-last"
     | "unowned-value"
     | "deploy-trigger"
@@ -56,9 +70,6 @@ export interface Violation {
  * secret whose shape nobody predicted, and the whole point is that this file is
  * committed and shipped to the client. Adding a key here is a deliberate claim
  * that the value is ours, is not secret, and belongs in version control.
- *
- * Everything absent from this list must declare `sync: false` (the value lives
- * in the Render dashboard) or `fromDatabase` (Render resolves it).
  */
 export const REPO_OWNED_VALUES: ReadonlySet<string> = new Set([
   "NODE_ENV",
@@ -69,17 +80,97 @@ export const REPO_OWNED_VALUES: ReadonlySet<string> = new Set([
   "VITE_SENTRY_ENVIRONMENT",
 ]);
 
-interface EnvVar {
-  key?: unknown;
-  value?: unknown;
-  sync?: unknown;
-  fromDatabase?: unknown;
+/**
+ * Every field in Render's `envVarFromKeyValue` that puts a literal into the
+ * file. `previewValue` is the one that is easy to miss and it is why this is a
+ * list rather than a single string: a variable can declare `sync: false` and
+ * still commit a secret through `previewValue`, which looked correct to the
+ * first version of this gate.
+ *
+ * `generateValue` is deliberately absent. Render generates that value itself,
+ * so nothing is committed.
+ */
+export const LITERAL_VALUE_FIELDS = ["value", "previewValue"] as const;
+
+/**
+ * The ways a variable can declare that its value comes from somewhere other
+ * than this file. From Render's schema: `envVarFromDatabase`,
+ * `envVarFromService`, `envVarFromGroup`, plus `sync: false` and
+ * `generateValue` on `envVarFromKeyValue`.
+ */
+const NON_LITERAL_SOURCES = [
+  "fromDatabase",
+  "fromService",
+  "fromGroup",
+  "generateValue",
+] as const;
+
+/** Render's supported major versions, from https://render.com/schema/render.yaml.json */
+export const POSTGRES_MAJOR_VERSIONS: ReadonlySet<string> = new Set([
+  "10",
+  "11",
+  "12",
+  "13",
+  "14",
+  "15",
+  "16",
+  "17",
+  "18",
+]);
+
+/**
+ * The only values this program will ever echo out of the file, beyond keys and
+ * positions. Everything else is described by its type.
+ *
+ * This is what makes "never prints a secret" a property of the program rather
+ * than a property of each message someone remembers to write carefully. A
+ * future message that interpolates a parsed value gets a type name, not the
+ * value, unless the value is in this set.
+ */
+const ECHOABLE = new Set([
+  "off",
+  "on",
+  "yes",
+  "no",
+  "true",
+  "false",
+  "commit",
+  "checksPass",
+]);
+
+/**
+ * Renders a parsed value for a message. Safe by construction: anything not in
+ * ECHOABLE is reduced to its type.
+ */
+export function safeEcho(value: unknown): string {
+  if (value === undefined) return "nothing";
+  if (value === null) return "null";
+  if (typeof value === "string" && ECHOABLE.has(value)) return `"${value}"`;
+  if (typeof value === "boolean") return String(value);
+  if (typeof value === "number") return "a number";
+  if (typeof value === "string") return "a string";
+  if (Array.isArray(value)) return "a list";
+  if (typeof value === "object") return "a mapping";
+  return `a ${typeof value}`;
 }
 
-interface Route {
-  source?: unknown;
-  type?: unknown;
-  destination?: unknown;
+/**
+ * A resource name is a Render identifier, not user content, so echoing one is
+ * safe when it looks like one. A `fromDatabase.name` that does not is described
+ * rather than printed, because a file malformed enough to put something else
+ * there is a file whose contents are not to be trusted into a log.
+ */
+function safeName(value: unknown): string {
+  return typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(value)
+    ? `'${value}'`
+    : safeEcho(value);
+}
+
+interface EnvVar {
+  key?: unknown;
+  sync?: unknown;
+  [field: string]: unknown;
 }
 
 interface Service {
@@ -97,55 +188,154 @@ interface Database {
 export interface Blueprint {
   services?: unknown;
   databases?: unknown;
+  envVarGroups?: unknown;
 }
 
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function serviceLabel(service: Service, index: number): string {
-  return typeof service.name === "string" ? service.name : `services[${index}]`;
+function label(
+  named: { name?: unknown },
+  collection: string,
+  index: number,
+): string {
+  return typeof named.name === "string"
+    ? named.name
+    : `${collection}[${index}]`;
 }
 
 /**
- * Render assigns route priority by the order routes appear in this file, and
- * matches in that order rather than by specificity. So a `/*` catch-all placed
- * above the `/api/*` rewrite swallows every API call and answers it with
- * index.html.
+ * Runs first, and everything after it may assume the shapes it accepted. Its
+ * whole job is to refuse to guess: a key that is present but the wrong shape is
+ * reported, not coerced away.
+ */
+export function checkShape(doc: Blueprint): Violation[] {
+  const violations: Violation[] = [];
+
+  const requireList = (value: unknown, where: string): unknown[] | null => {
+    if (value === undefined) return null;
+    if (Array.isArray(value)) return value;
+    violations.push({
+      check: "shape",
+      message:
+        `${where} is ${safeEcho(value)}, but Render's blueprint schema declares it as a list.\n` +
+        `  Every check that reads ${where} would otherwise find nothing to look at and report no\n` +
+        `  problems, which is worse than reporting this one.\n` +
+        `  Fix: write it as a YAML sequence, with a '- ' before each entry.`,
+    });
+    return null;
+  };
+
+  const requireMappings = (
+    list: unknown[] | null,
+    where: string,
+  ): Record<string, unknown>[] => {
+    if (list === null) return [];
+    const ok: Record<string, unknown>[] = [];
+    list.forEach((entry, index) => {
+      if (isMapping(entry)) {
+        ok.push(entry);
+        return;
+      }
+      violations.push({
+        check: "shape",
+        message:
+          `${where}[${index}] is ${safeEcho(entry)}, but every entry there must be a mapping.\n` +
+          `  Fix: give it the keys Render expects, starting with 'name'.`,
+      });
+    });
+    return ok;
+  };
+
+  const services = requireMappings(
+    requireList(doc.services, "services"),
+    "services",
+  );
+  requireMappings(requireList(doc.databases, "databases"), "databases");
+  requireMappings(
+    requireList(doc.envVarGroups, "envVarGroups"),
+    "envVarGroups",
+  );
+
+  services.forEach((service, index) => {
+    const name = label(service, "services", index);
+    requireList(service.envVars, `${name}.envVars`);
+    requireList(service.routes, `${name}.routes`);
+  });
+
+  return violations;
+}
+
+/** Collects every env var declaration in the document, wherever it lives. */
+function collectEnvVars(doc: Blueprint): { owner: string; envVar: EnvVar }[] {
+  const collected: { owner: string; envVar: EnvVar }[] = [];
+
+  const take = (owner: string, list: unknown) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((entry, index) => {
+      if (!isMapping(entry)) return;
+      collected.push({
+        owner:
+          typeof entry.key === "string"
+            ? `${owner} '${entry.key}'`
+            : `${owner} envVars[${index}]`,
+        envVar: entry as EnvVar,
+      });
+    });
+  };
+
+  if (Array.isArray(doc.services)) {
+    doc.services.forEach((raw, index) => {
+      if (!isMapping(raw)) return;
+      take(label(raw as Service, "services", index), (raw as Service).envVars);
+    });
+  }
+  // Render also allows envVarGroups at the top level, and a group is just as
+  // committed as a service's own list. Missing this was how `previewValue`
+  // could have walked in through a second door after the first was shut.
+  if (Array.isArray(doc.envVarGroups)) {
+    doc.envVarGroups.forEach((raw, index) => {
+      if (!isMapping(raw)) return;
+      take(label(raw, "envVarGroups", index), raw.envVars);
+    });
+  }
+
+  return collected;
+}
+
+/**
+ * Render matches routes in the order they are written here, not by specificity,
+ * so a `/*` catch-all placed above the `/api/*` rewrite swallows every API call
+ * and answers it with index.html.
  *
- * The reason this is worth a check rather than a comment is the failure shape.
- * It is not a 500 or a blank page. Every request returns 200 with valid HTML,
- * the front end loads, and the API simply appears to return nonsense. There is
- * nothing in a log to find.
+ * Worth a check rather than a comment because of the failure shape. It is not a
+ * 500 or a blank page. Every request returns 200 with valid HTML, the front end
+ * loads, and the API simply appears to return nonsense.
  */
 export function checkCatchAllLast(services: unknown): Violation[] {
   const violations: Violation[] = [];
+  if (!Array.isArray(services)) return violations;
 
-  asArray(services).forEach((rawService, index) => {
-    const service = asRecord(rawService) as Service;
-    const routes = asArray(service.routes) as Route[];
-    const label = serviceLabel(service, index);
+  services.forEach((rawService, index) => {
+    if (!isMapping(rawService)) return;
+    const routes = (rawService as Service).routes;
+    if (!Array.isArray(routes)) return;
+    const name = label(rawService as Service, "services", index);
 
     routes.forEach((route, routeIndex) => {
-      const source = asRecord(route).source;
-      if (source !== "/*") return;
+      if (!isMapping(route) || route.source !== "/*") return;
       if (routeIndex === routes.length - 1) return;
 
       const shadowed = routes
         .slice(routeIndex + 1)
-        .map((r) => asRecord(r).source)
+        .map((r) => (isMapping(r) ? r.source : undefined))
         .filter((s): s is string => typeof s === "string");
 
       violations.push({
         check: "catch-all-last",
         message:
-          `${label} declares the catch-all route '/*' at position ${routeIndex + 1} of ${routes.length}, ` +
+          `${name} declares the catch-all route '/*' at position ${routeIndex + 1} of ${routes.length}, ` +
           `above ${shadowed.map((s) => `'${s}'`).join(", ")}.\n` +
           `  Render matches routes in the order they are written here, not by specificity, so every\n` +
           `  request to those routes would be answered by the catch-all instead.\n` +
@@ -160,57 +350,50 @@ export function checkCatchAllLast(services: unknown): Violation[] {
 }
 
 /**
- * Closed by default. A variable may carry a literal `value` only if it is named
- * in REPO_OWNED_VALUES; otherwise it must say `sync: false` or `fromDatabase`.
+ * Closed by default. A variable may carry a literal only if it is named in
+ * REPO_OWNED_VALUES; otherwise it must declare where the value comes from.
  *
- * This is the check that stops a secret being committed, and it also catches
- * the quieter failure: a variable declared with neither a value nor `sync:
- * false` is not a secret kept safe, it is a variable Render will try to set to
- * nothing.
+ * "A literal" means any of LITERAL_VALUE_FIELDS, not just `value`. The first
+ * version of this check looked at `value` alone, which left `previewValue` as
+ * an open door for exactly the thing the check exists to stop.
  */
-export function checkUnownedValues(services: unknown): Violation[] {
+export function checkUnownedValues(doc: Blueprint): Violation[] {
   const violations: Violation[] = [];
 
-  asArray(services).forEach((rawService, index) => {
-    const service = asRecord(rawService) as Service;
-    const label = serviceLabel(service, index);
+  for (const { owner, envVar } of collectEnvVars(doc)) {
+    const key = typeof envVar.key === "string" ? envVar.key : null;
+    const literals = LITERAL_VALUE_FIELDS.filter((field) => field in envVar);
+    const sources = NON_LITERAL_SOURCES.filter((field) => field in envVar);
+    const declaresUnowned = envVar.sync === false;
 
-    (asArray(service.envVars) as EnvVar[]).forEach((rawVar, varIndex) => {
-      const envVar = asRecord(rawVar) as EnvVar;
-      const key =
-        typeof envVar.key === "string" ? envVar.key : `envVars[${varIndex}]`;
+    if (literals.length > 0 && (key === null || !REPO_OWNED_VALUES.has(key))) {
+      violations.push({
+        check: "unowned-value",
+        message:
+          `${owner} sets ${literals.map((f) => `'${f}'`).join(" and ")}, but that key is not in ` +
+          `REPO_OWNED_VALUES.\n` +
+          `  This file is committed and is delivered to the client, so a literal here is published for\n` +
+          `  ever, and git history keeps it after any later edit.\n` +
+          `  Fix: if the value is a secret, or is the client's to change, declare 'sync: false' and keep\n` +
+          `  the value in the Render dashboard. If this repository genuinely owns it, add the key to\n` +
+          `  REPO_OWNED_VALUES in scripts/src/check-render-config.ts and say why in the comment.`,
+      });
+      continue;
+    }
 
-      const hasValue = "value" in envVar;
-      const declaresUnowned = envVar.sync === false;
-      const fromDatabase = "fromDatabase" in envVar;
-
-      if (hasValue && !REPO_OWNED_VALUES.has(key)) {
-        violations.push({
-          check: "unowned-value",
-          message:
-            `${label} gives '${key}' a literal value, but '${key}' is not in REPO_OWNED_VALUES.\n` +
-            `  This file is committed and is delivered to the client, so a value here is a value\n` +
-            `  published for ever, and git history keeps it after any later edit.\n` +
-            `  Fix: if the value is a secret, or is the client's to change, declare 'sync: false' and\n` +
-            `  keep the value in the Render dashboard. If this repository genuinely owns it, add '${key}'\n` +
-            `  to REPO_OWNED_VALUES in scripts/src/check-render-config.ts and say why in the comment.`,
-        });
-        return;
-      }
-
-      if (!hasValue && !declaresUnowned && !fromDatabase) {
-        violations.push({
-          check: "unowned-value",
-          message:
-            `${label} declares '${key}' with no value, no 'sync: false' and no 'fromDatabase'.\n` +
-            `  That is not a secret being kept out of the repository, it is a variable with nothing\n` +
-            `  behind it. Applying the blueprint would set it to an empty value in production.\n` +
-            `  Fix: add 'sync: false' if the value lives in the dashboard, or give it a value if this\n` +
-            `  repository owns it (and add the key to REPO_OWNED_VALUES).`,
-        });
-      }
-    });
-  });
+    if (literals.length === 0 && sources.length === 0 && !declaresUnowned) {
+      violations.push({
+        check: "unowned-value",
+        message:
+          `${owner} declares no value, no 'sync: false', and no source such as ` +
+          `${NON_LITERAL_SOURCES.map((f) => `'${f}'`).join(", ")}.\n` +
+          `  That is not a secret being kept out of the repository, it is a variable with nothing\n` +
+          `  behind it. Applying the blueprint would set it to an empty value in production.\n` +
+          `  Fix: add 'sync: false' if the value lives in the dashboard, or give it a value if this\n` +
+          `  repository owns it (and add the key to REPO_OWNED_VALUES).`,
+      });
+    }
+  }
 
   return violations;
 }
@@ -226,21 +409,23 @@ export function checkUnownedValues(services: unknown): Violation[] {
  */
 export function checkDeployTrigger(services: unknown): Violation[] {
   const violations: Violation[] = [];
+  if (!Array.isArray(services)) return violations;
 
-  asArray(services).forEach((rawService, index) => {
-    const service = asRecord(rawService) as Service;
-    const label = serviceLabel(service, index);
+  services.forEach((rawService, index) => {
+    if (!isMapping(rawService)) return;
+    const service = rawService as Service;
+    const name = label(service, "services", index);
 
     if (service.autoDeployTrigger === undefined) {
       violations.push({
         check: "deploy-trigger",
         message:
-          `${label} does not declare 'autoDeployTrigger'.\n` +
+          `${name} does not declare 'autoDeployTrigger'.\n` +
           `  Render defaults a new service to deploying on every commit. Deploy ordering is owned by\n` +
           `  .github/workflows/deploy.yml, which sends the API first because its deploy carries the\n` +
           `  schema migration, so a service deploying on its own races it and can put a new front end\n` +
           `  in front of an old server. That has happened here before.\n` +
-          `  Fix: add 'autoDeployTrigger: "off"' to ${label}.`,
+          `  Fix: add 'autoDeployTrigger: "off"' to ${name}.`,
       });
       return;
     }
@@ -249,7 +434,7 @@ export function checkDeployTrigger(services: unknown): Violation[] {
       violations.push({
         check: "deploy-trigger",
         message:
-          `${label} sets autoDeployTrigger to ${JSON.stringify(service.autoDeployTrigger)}.\n` +
+          `${name} sets autoDeployTrigger to ${safeEcho(service.autoDeployTrigger)}.\n` +
           `  Every service in this blueprint is deployed by .github/workflows/deploy.yml, in an order\n` +
           `  Render cannot express. Any value other than "off" hands that decision back to Render.\n` +
           `  Fix: set 'autoDeployTrigger: "off"', or change the deploy workflow first and then this.`,
@@ -266,28 +451,57 @@ export function checkDeployTrigger(services: unknown): Violation[] {
  * means a different thing depending on who reads it, and `autoDeployTrigger`
  * takes the STRING "off". Quoting removes the ambiguity entirely.
  *
- * This is the one check that reads the raw text rather than the parsed
- * document, and it has to: by the time the document is parsed the ambiguity has
- * already been resolved, one way or the other, and the evidence is gone.
+ * Reads the document's syntax tree rather than the text. A line-oriented regex
+ * was tried first and was wrong in both directions: it missed quoted keys, flow
+ * mappings and sequence entries, and it flagged the same words appearing inside
+ * a block scalar, where they are ordinary string content. The tree knows which
+ * scalars were written plain, which is exactly the question being asked.
  */
 export function checkAmbiguousScalars(text: string): Violation[] {
   const violations: Violation[] = [];
-  const ambiguous = /^\s*([A-Za-z][\w-]*)\s*:\s*(off|on|yes|no)\s*(?:#.*)?$/i;
+  const doc = parseDocument(text, { keepSourceTokens: true });
+  const ambiguous = /^(off|on|yes|no)$/i;
 
-  text.split("\n").forEach((line, index) => {
-    const match = ambiguous.exec(line);
-    if (!match) return;
+  const lineOf = (offset: number): number =>
+    text.slice(0, offset).split("\n").length;
 
+  const inspect = (node: unknown, describe: string) => {
+    if (!isScalar(node)) return;
+    if (node.type !== Scalar.PLAIN) return;
+    const source = typeof node.source === "string" ? node.source : "";
+    if (!ambiguous.test(source)) return;
+
+    const offset = Array.isArray(node.range) ? node.range[0] : 0;
     violations.push({
       check: "ambiguous-scalar",
       message:
-        `render.yaml line ${index + 1} sets '${match[1]}' to the unquoted scalar '${match[2]}'.\n` +
+        `render.yaml line ${lineOf(offset)} sets ${describe} to the unquoted scalar '${source}'.\n` +
         `  YAML 1.1 reads that as a boolean and YAML 1.2 reads it as a string, so its meaning depends\n` +
         `  on which parser opens the file. Render's is not ours to inspect.\n` +
-        `  Fix: quote it, for example '${match[1]}: "${match[2]}"'.`,
+        `  Fix: quote it, for example '${source}' becomes '"${source}"'.`,
     });
-  });
+  };
 
+  // Walks pairs rather than every scalar so that a KEY spelled `off:` is not
+  // reported as an ambiguous value, and so the message can name the key.
+  const walk = (node: unknown): void => {
+    if (isPair(node)) {
+      const key = isScalar(node.key) ? String(node.key.value) : "a key";
+      inspect(node.value, `'${key}'`);
+      walk(node.value);
+      return;
+    }
+    if (node && typeof node === "object" && "items" in node) {
+      const items = (node as { items: unknown[] }).items;
+      if (!Array.isArray(items)) return;
+      for (const item of items) {
+        inspect(item, "a list entry");
+        walk(item);
+      }
+    }
+  };
+
+  walk(doc.contents);
   return violations;
 }
 
@@ -297,99 +511,119 @@ export function checkAmbiguousScalars(text: string): Violation[] {
  * one that matters here is DATABASE_URL: the API starts, every query fails, and
  * the health check is the only thing that says so.
  */
-export function checkDanglingRefs(
-  services: unknown,
-  databases: unknown,
-): Violation[] {
+export function checkDanglingRefs(doc: Blueprint): Violation[] {
   const declared = new Set(
-    asArray(databases)
-      .map((db) => asRecord(db).name)
+    (Array.isArray(doc.databases) ? doc.databases : [])
+      .map((db) => (isMapping(db) ? db.name : undefined))
       .filter((name): name is string => typeof name === "string"),
   );
 
   const violations: Violation[] = [];
 
-  asArray(services).forEach((rawService, index) => {
-    const service = asRecord(rawService) as Service;
-    const label = serviceLabel(service, index);
+  for (const { owner, envVar } of collectEnvVars(doc)) {
+    if (!("fromDatabase" in envVar)) continue;
+    const from = envVar.fromDatabase;
+    const target = isMapping(from) ? from.name : undefined;
 
-    (asArray(service.envVars) as EnvVar[]).forEach((rawVar, varIndex) => {
-      const envVar = asRecord(rawVar) as EnvVar;
-      if (!("fromDatabase" in envVar)) return;
+    if (typeof target !== "string" || !declared.has(target)) {
+      violations.push({
+        check: "dangling-ref",
+        message:
+          `${owner} resolves from database ${safeName(target)}, which this file does not declare.\n` +
+          `  Declared databases: ${declared.size > 0 ? [...declared].map((d) => `'${d}'`).join(", ") : "none"}.\n` +
+          `  Render cannot resolve the reference, so the variable arrives empty. For DATABASE_URL that\n` +
+          `  means the service starts and every query fails.\n` +
+          `  Fix: correct the name, or declare the database under the top-level 'databases:' key.`,
+      });
+    }
+  }
 
-      const key =
-        typeof envVar.key === "string" ? envVar.key : `envVars[${varIndex}]`;
-      const target = asRecord(envVar.fromDatabase).name;
+  return violations;
+}
 
-      if (typeof target !== "string" || !declared.has(target)) {
-        violations.push({
-          check: "dangling-ref",
-          message:
-            `${label} resolves '${key}' from database ${JSON.stringify(target)}, which this file does ` +
-            `not declare.\n` +
-            `  Declared databases: ${declared.size > 0 ? [...declared].map((d) => `'${d}'`).join(", ") : "none"}.\n` +
-            `  Render cannot resolve the reference, so the variable arrives empty. For DATABASE_URL that\n` +
-            `  means the service starts and every query fails.\n` +
-            `  Fix: correct the name, or declare the database under the top-level 'databases:' key.`,
-        });
-      }
-    });
+/**
+ * `postgresMajorVersion` cannot be changed after the database is created, so a
+ * blueprint that omits it declares whatever Render defaulted to on the day it
+ * ran, which is not something this file can claim to be the source of truth for.
+ *
+ * It is checked for TYPE as well as presence. Render's schema declares it a
+ * string with an enum, and YAML turns an unquoted 18 into a number, which is a
+ * mistake that looks completely correct in the file.
+ */
+export function checkImmutableFields(databases: unknown): Violation[] {
+  const violations: Violation[] = [];
+  if (!Array.isArray(databases)) return violations;
+
+  databases.forEach((rawDatabase, index) => {
+    if (!isMapping(rawDatabase)) return;
+    const database = rawDatabase as Database;
+    const name = label(database, "databases", index);
+    const version = database.postgresMajorVersion;
+
+    if (version === undefined) {
+      violations.push({
+        check: "immutable-field",
+        message:
+          `${name} does not declare 'postgresMajorVersion'.\n` +
+          `  That value cannot be changed after the database is created, so leaving it out means this\n` +
+          `  file does not state something it can never fix later.\n` +
+          `  Fix: read the live value and declare it as a quoted string. It is in the Render dashboard,\n` +
+          `  or via 'GET /v1/postgres/{id}' as the 'version' field.`,
+      });
+      return;
+    }
+
+    if (typeof version !== "string" || !POSTGRES_MAJOR_VERSIONS.has(version)) {
+      violations.push({
+        check: "immutable-field",
+        message:
+          `${name} declares 'postgresMajorVersion' as ${safeEcho(version)}.\n` +
+          `  Render's schema declares that field a STRING from a fixed set, so an unquoted 18 is a\n` +
+          `  number and not the value Render accepts. It looks entirely correct in the file.\n` +
+          `  Fix: quote it. Supported: ${[...POSTGRES_MAJOR_VERSIONS].join(", ")}.`,
+      });
+    }
   });
 
   return violations;
 }
 
 /**
- * `postgresMajorVersion` cannot be changed after the database is created. A
- * blueprint that omits it is one whose declared version is whatever Render
- * happened to default to on the day it ran, which is not a thing this file can
- * claim to be the source of truth for.
- */
-export function checkImmutableFields(databases: unknown): Violation[] {
-  return asArray(databases)
-    .map((rawDatabase, index): Violation | null => {
-      const database = asRecord(rawDatabase) as Database;
-      const label =
-        typeof database.name === "string"
-          ? database.name
-          : `databases[${index}]`;
-
-      if (database.postgresMajorVersion !== undefined) return null;
-
-      return {
-        check: "immutable-field",
-        message:
-          `${label} does not declare 'postgresMajorVersion'.\n` +
-          `  That value cannot be changed after the database is created, so leaving it out means this\n` +
-          `  file does not state something it can never fix later.\n` +
-          `  Fix: read the live value and declare it. It is in the Render dashboard, or via\n` +
-          `  'GET /v1/postgres/{id}' as the 'version' field.`,
-      };
-    })
-    .filter((v): v is Violation => v !== null);
-}
-
-/**
  * Runs every check and returns all violations rather than the first, so one run
  * reports everything that is wrong instead of one thing per push.
  *
- * Takes the raw text as well as the parsed document because one check has to
- * see the text, and because parsing here rather than in `main` is what lets the
- * tests drive the whole thing from a string.
+ * Shape is checked first and its result does not short-circuit the rest: a file
+ * with one malformed service should still hear about the other five things
+ * wrong with it.
  */
 export function checkRenderConfig(text: string): Violation[] {
-  const parsed = parse(text) as Blueprint | null;
+  const doc = parseDocument(text);
 
-  if (parsed === null || typeof parsed !== "object") {
+  if (doc.errors.length > 0) {
+    // The parser's own message quotes the offending source line, and this file
+    // sits next to secrets, so the message never leaves this process. Position
+    // is enough to find it.
+    const first = doc.errors[0]!;
+    const pos = first.linePos?.[0];
+    throw new Error(
+      pos
+        ? `render.yaml is not valid YAML (line ${pos.line}, column ${pos.col})`
+        : "render.yaml is not valid YAML",
+    );
+  }
+
+  const parsed = doc.toJS() as Blueprint | null;
+  if (!isMapping(parsed)) {
     throw new Error("render.yaml did not parse to a mapping");
   }
 
   return [
+    ...checkShape(parsed),
     ...checkCatchAllLast(parsed.services),
-    ...checkUnownedValues(parsed.services),
+    ...checkUnownedValues(parsed),
     ...checkDeployTrigger(parsed.services),
     ...checkAmbiguousScalars(text),
-    ...checkDanglingRefs(parsed.services, parsed.databases),
+    ...checkDanglingRefs(parsed),
     ...checkImmutableFields(parsed.databases),
   ];
 }
@@ -405,14 +639,14 @@ function main(): void {
   let text: string;
   try {
     text = readFileSync(path.join(repoRoot, RENDER_YAML_PATH), "utf8");
-  } catch (error) {
+  } catch {
     // Exit 2, not 1, and not 0. This is "nothing was checked", which is a
     // different outcome from "checked and found problems" and must never be
-    // mistaken for "checked and found none".
+    // mistaken for "checked and found none". The error object is not printed:
+    // it carries a filesystem path, and nothing here needs one.
     console.error(
-      `check-render-config: could not read ${RENDER_YAML_PATH} at ${repoRoot}.\n` +
-        `  NOTHING was checked. This is not a pass.\n` +
-        `  ${error instanceof Error ? error.message : String(error)}`,
+      `check-render-config: could not read ${RENDER_YAML_PATH}.\n` +
+        `  NOTHING was checked. This is not a pass.`,
     );
     process.exit(2);
   }
@@ -422,16 +656,16 @@ function main(): void {
     violations = checkRenderConfig(text);
   } catch (error) {
     console.error(
-      `check-render-config: ${RENDER_YAML_PATH} could not be parsed, so NOTHING was checked.\n` +
-        `  ${error instanceof Error ? error.message : String(error)}`,
+      `check-render-config: NOTHING was checked.\n` +
+        `  ${error instanceof Error ? error.message : "render.yaml could not be read as a blueprint"}`,
     );
     process.exit(2);
   }
 
   if (violations.length === 0) {
     console.log(
-      "check-render-config: routes, value ownership, deploy triggers, scalar quoting, database " +
-        "references and immutable fields all OK.\n" +
+      "check-render-config: shape, routes, value ownership, deploy triggers, scalar quoting, " +
+        "database references and immutable fields all OK.\n" +
         "  This checked the FILE only. It did not compare anything against the live Render services,\n" +
         "  which needs a credential CI does not have. A green run here is not proof that production\n" +
         "  matches this file.",
