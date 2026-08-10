@@ -9,10 +9,10 @@ your first pull request.
 This is a **pnpm workspace**. The root `preinstall` script hard-fails any other
 package manager — `npm install` and `yarn` will not work, by design.
 
-| Tool | Version | Notes |
-|------|---------|-------|
-| Node | 22.18+ | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The Replit runtime pins Node 24 (`.replit`); local dev and the forthcoming CI target the 22.x line. |
-| pnpm | 10.x | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0). |
+| Tool | Version | Notes                                                                                                                                                                                                                                                                      |
+| ---- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node | 22.18+  | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The Replit runtime pins Node 24 (`.replit`); local dev and the forthcoming CI target the 22.x line. |
+| pnpm | 10.x    | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0).                                                                                                                 |
 
 ```bash
 corepack enable          # makes the pnpm shim available on PATH
@@ -48,14 +48,14 @@ directly.
 
 Run from the repo root:
 
-| Purpose | Command |
-|---------|---------|
-| Typecheck everything | `pnpm run typecheck` |
-| Typecheck the shared libs only | `pnpm run typecheck:libs` |
-| Build (typecheck + per-package build) | `pnpm run build` |
-| Run the API in dev | `pnpm --filter @workspace/api-server run dev` |
-| Run the web app in dev | `pnpm --filter @workspace/site-readiness run dev` |
-| Push the Drizzle schema to a database | `pnpm --filter @workspace/db run push` |
+| Purpose                               | Command                                           |
+| ------------------------------------- | ------------------------------------------------- |
+| Typecheck everything                  | `pnpm run typecheck`                              |
+| Typecheck the shared libs only        | `pnpm run typecheck:libs`                         |
+| Build (typecheck + per-package build) | `pnpm run build`                                  |
+| Run the API in dev                    | `pnpm --filter @workspace/api-server run dev`     |
+| Run the web app in dev                | `pnpm --filter @workspace/site-readiness run dev` |
+| Push the Drizzle schema to a database | `pnpm --filter @workspace/db run push`            |
 
 If your checkout has the `scripts/` helper wrappers (`dev-api.sh`, `dev-web.sh`,
 `db-push.sh`), they run the same commands and additionally load variables from
@@ -86,7 +86,7 @@ run the typecheck yourself before asking for a merge.
 3. Open a pull request against `main` and fill in the template.
 4. `main` is protected: no direct pushes, no force-pushes, no deletion. Every
    change goes through a PR.
-5. **Merges are squash-only.** The pull request *title* becomes the single
+5. **Merges are squash-only.** The pull request _title_ becomes the single
    commit message on `main`, so write the PR title as a Conventional Commit
    (`fix(api-server): preserve video MIME type sent to Gemini`). This keeps
    `main`'s history linear and machine-readable for future release automation.
@@ -94,7 +94,7 @@ run the typecheck yourself before asking for a merge.
 
 ### Do not merge your own work without a human check
 
-Even though the current protection does not *require* a second approver (the
+Even though the current protection does not _require_ a second approver (the
 team is small), **nobody merges unreviewed**. The checks must be green (a local
 `pnpm run typecheck` today, automated CI once Epic 0 lands) and a human must read
 the diff before the merge button is pressed. Automation never merges on its own.
