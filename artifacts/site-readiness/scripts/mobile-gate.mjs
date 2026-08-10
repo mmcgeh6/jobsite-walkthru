@@ -1067,6 +1067,18 @@ const cssHref = await page.evaluate(() =>
     .map((l) => l.getAttribute("href"))
     .find((h) => h && h.endsWith(".css")),
 );
+// Guarded, not just described. `.find` returns undefined when the page ships no
+// stylesheet link (inlined CSS, a different extension, a TARGET_BASE build that
+// does it another way), and `new URL(undefined, base)` cheerfully resolves the
+// literal string "undefined" into a 404. The harness then renders unstyled and
+// every contrast below reads 1.000, which is indistinguishable from the feature
+// being broken. Stopping here is the only outcome that tells the truth.
+if (!cssHref) {
+  throw new Error(
+    "could not find a stylesheet link on the page, so the interaction " +
+      "harness would render unstyled and report every state as unchanged.",
+  );
+}
 
 // Absolute, not the relative href the app uses. `setContent` leaves the page on
 // about:blank, so a relative stylesheet resolves against nothing and the page
