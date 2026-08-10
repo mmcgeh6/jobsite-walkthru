@@ -111,7 +111,10 @@ beforeAll(async () => {
   ]);
   hover = ruleBody(css, ".hover-elevate");
   active = ruleBody(css, ".active-elevate-2");
-}, 30_000);
+  // No timeout override. The package's 20s hook budget is the ceiling on
+  // purpose, and this compile takes well under two seconds; raising it would
+  // turn a hung compile into a slow one nobody notices.
+});
 
 describe("the tint utilities are actually emitted", () => {
   it("emits both rules", () => {

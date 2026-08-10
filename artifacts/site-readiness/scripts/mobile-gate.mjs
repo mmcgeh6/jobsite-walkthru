@@ -80,18 +80,15 @@ function resolveChromium(pw) {
     const exe = pw.chromium.executablePath();
     if (exe && fs.existsSync(exe)) return exe;
   } catch {
-    // Fall through to the manual scan below.
+    // Skipping loudly is the correct outcome, see below.
   }
-  const root = path.join(os.homedir(), ".cache/ms-playwright");
-  if (!fs.existsSync(root)) return null;
-  for (const build of fs
-    .readdirSync(root)
-    .filter((n) => n.startsWith("chromium-"))) {
-    for (const dir of ["chrome-linux64", "chrome-linux"]) {
-      const exe = path.join(root, build, dir, "chrome");
-      if (fs.existsSync(exe)) return exe;
-    }
-  }
+  // There used to be a fallback here that scanned ~/.cache/ms-playwright and
+  // took the first chromium build it found. It was removed because it defeats
+  // the reason executablePath() is used at all: this machine holds several
+  // builds, the newest belongs to a different playwright version, and launching
+  // a mismatched one exits with SIGSEGV. A fallback that reintroduces the exact
+  // failure the primary path exists to avoid is worse than no fallback, because
+  // the segfault reads as a broken script rather than a missing install.
   return null;
 }
 
