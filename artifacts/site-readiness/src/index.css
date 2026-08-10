@@ -132,6 +132,23 @@
    * what consumed that variable. It is left in place as the record of the rule
    * and is not read by anything.
    *
+   * THREE of these seven repaint something; four do not. Only
+   * --primary-border, --destructive-border and --secondary-border have a
+   * consumer (button.tsx). --muted-border, --accent-border and the two sidebar
+   * entries have zero consumers anywhere in src, and Tailwind emits nothing for
+   * an unused theme key, so they change no pixel. They are defined anyway
+   * because the @theme mapping above already exists for them: leaving them
+   * undefined leaves the same currentColor landmine armed for whoever first
+   * writes `border-accent-border`.
+   *
+   * WATCH THE FORM. These are complete hsl() calls because @theme inline maps
+   * them unwrapped. Their neighbours a few lines down (--card-border, --border,
+   * --sidebar-border) are BARE TRIPLES, because @theme wraps those in hsl()
+   * itself. Same suffix, opposite convention, decided by which line @theme
+   * happens to wrap. Getting it backwards reproduces exactly the bug this block
+   * fixes: an invalid border-color is invalid at computed-value time, falls
+   * back to currentColor, and nothing errors.
+   *
    * Out of scope and worth knowing: a border strong enough for WCAG 1.4.11
    * non-text contrast would need roughly 3.0 against the page, about a 34 point
    * shift. The theme's own --border token measures 1.30 and fails the same
@@ -302,6 +319,14 @@
     opacity: 0;
     /* Without this the overlay is the topmost box and eats the tap. */
     pointer-events: none;
+    /* `inset: 0` resolves against the PADDING box, not the border box, so on a
+     * bordered variant the border itself stays untinted. Accepted rather than
+     * overlooked: the border is transparent on the filled variants and is the
+     * control's own edge on `outline`. It does mean `border-radius: inherit`
+     * hands a border-box radius to a padding-box-sized element, which would
+     * over-round the corners by the border width. Invisible today because
+     * --radius is 0rem, so every control in this theme is square. If corners
+     * come back, this line needs revisiting rather than trusting. */
     border-radius: inherit;
   }
 
@@ -321,7 +346,11 @@
    * custom utilities alphabetically, so active-elevate-2 is emitted BEFORE
    * hover-elevate and the weaker hover value would win the press. Remove this
    * and a desktop press silently drops to the hover strength. */
-  @media (hover: hover) {
+  /* `not (forced-colors: active)`: the design rests on currentColor over
+   * currentColor leaving the label untouched. Windows High Contrast repaints
+   * backgrounds with a system colour, so the overlay stops being
+   * self-cancelling and becomes a wash sitting over the text. */
+  @media (hover: hover) and (not (forced-colors: active)) {
     &:hover:not(:active):not(:disabled):not([aria-disabled="true"])::after {
       opacity: var(--elevate-1);
     }
@@ -338,6 +367,14 @@
     background-color: currentColor;
     opacity: 0;
     pointer-events: none;
+    /* `inset: 0` resolves against the PADDING box, not the border box, so on a
+     * bordered variant the border itself stays untinted. Accepted rather than
+     * overlooked: the border is transparent on the filled variants and is the
+     * control's own edge on `outline`. It does mean `border-radius: inherit`
+     * hands a border-box radius to a padding-box-sized element, which would
+     * over-round the corners by the border width. Invisible today because
+     * --radius is 0rem, so every control in this theme is square. If corners
+     * come back, this line needs revisiting rather than trusting. */
     border-radius: inherit;
   }
 
@@ -349,7 +386,9 @@
    * focusable, and `disabled:pointer-events-none` from the cva base does not
    * cover that spelling. Without this clause a button that is refusing to do
    * anything would still light up under the finger. */
-  &:active:not(:disabled):not([aria-disabled="true"])::after {
-    opacity: var(--elevate-2);
+  @media not (forced-colors: active) {
+    &:active:not(:disabled):not([aria-disabled="true"])::after {
+      opacity: var(--elevate-2);
+    }
   }
 }
