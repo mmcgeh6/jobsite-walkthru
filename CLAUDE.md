@@ -224,10 +224,48 @@ check:migrations` catches all of this and runs in CI.
   fits on screen. Build first, then `node
 artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   the same assertions at the deployed bundle. It is not in `pnpm test` and not
-  in CI because playwright is not a repo dependency; it resolves one already on
-  the machine and skips loudly when there is none. Let playwright choose its own
+  in CI because playwright is not a repo dependency; point
+  `PLAYWRIGHT_PACKAGE_ROOT` at a directory whose `package.json` can resolve one,
+  and the gate skips loudly when it finds none. Let playwright choose its own
   browser via `chromium.executablePath()` rather than globbing the cache: this
   machine holds several builds and launching a mismatched one segfaults.
+
+  Its interaction-feedback section reads **pixels**, not computed styles, and
+  that is the point: the rejected first design for that feature changed the
+  computed style by two steps in 255, which a `!==` assertion calls a pass and
+  no human can see. It decodes a 1x1 PNG with `zlib` rather than adding an image
+  library. It also runs a **second, non-mobile context**, because "hover does
+  nothing on a touch screen" passes identically when the styles were never
+  written; the desktop context asserting hover _is_ there is what gives the
+  mobile assertion meaning.
+
+- **The hover/press feedback on `Button` is a `@utility` in `src/index.css`, and
+  four things about it are load-bearing.** `src/components/interaction-feedback.test.ts`
+  compiles the real stylesheet in process and fails if any of them is undone.
+  - `--elevate-1`/`--elevate-2` are **opacities, not colours**, despite arriving
+    from Replit's fork as `rgba()`. Fed to `opacity` a colour is invalid and the
+    overlay silently stays at zero. Their values are pinned by measurement, not
+    taste: `destructive` is the weakest case on two floors at once (the press
+    must reach 1.20 contrast, the label must stay above 4.50), and the gate
+    prints both. Changing either number without re-running the gate is how one
+    of those floors gets crossed quietly.
+  - The tint is `currentColor`, so it lightens a dark control and darkens a
+    light one with no per-variant colours. A fixed colour cannot work here: this
+    theme's primary button is near-black **in the light theme**, and black at
+    any opacity is invisible on it.
+  - **Do not write it as `color-mix(in srgb, currentColor …)`.** That cannot be
+    resolved at build time, so the CSS pipeline emits a runtime fallback, and
+    the fallback it generates is `linear-gradient(currentColor, currentColor)`
+    at full opacity: a browser without `color-mix` paints the whole button in
+    its own text colour and the label vanishes. Declaring a safe fallback first
+    does not help, it gets replaced. Invisible in source, only present after a
+    build, and asserted against in both directions.
+  - **Tailwind sorts custom utilities alphabetically**, so `active-elevate-2` is
+    emitted before `hover-elevate`. Both write the same property on the same
+    pseudo-element at the same specificity, and a mouse press matches `:hover`
+    and `:active` at once, so hover wins a press unless it carries
+    `:not(:active)`. Any probe that hand-writes the two rules will order them
+    the way its author thought of them and miss this.
 
 - **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing
   that executes the Dropbox sweeper's SQL, and it is manual for the same reason

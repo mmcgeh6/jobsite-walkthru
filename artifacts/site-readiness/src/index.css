@@ -74,8 +74,65 @@
 
   --opaque-button-border-intensity: -8;
 
-  --elevate-1: rgba(0, 0, 0, 0.03);
-  --elevate-2: rgba(0, 0, 0, 0.08);
+  /* Opacities for the hover/press tint, NOT colours.
+   *
+   * These shipped from Replit's fork as rgba(0,0,0,.03) and rgba(0,0,0,.08) and
+   * nothing ever consumed them, because the two utilities that were supposed to
+   * were lost in vendoring. Restoring those literal values would have restored
+   * nothing visible: black at 8% over this theme's near-black primary button
+   * (`rgb(23,23,23)`) computes to `rgb(21,21,21)`, a contrast ratio of 1.019.
+   * The values were authored for a palette whose surfaces are light. This one's
+   * primary surface is black in the LIGHT theme.
+   *
+   * So the tint is `currentColor` at these opacities instead. currentColor is
+   * by construction the readable foreground on whatever the surface is, so it
+   * lightens a dark control and darkens a light one, with no per-variant colour
+   * decisions and no theme awareness. It also stays correct where a call site
+   * overrides the background (report-detail.tsx renders the PDF button as
+   * near-white with dark text, and the tint inverts with it).
+   *
+   * The numbers are measured, not chosen, and the constraint that fixes them is
+   * `destructive`, which is the weakest case on both axes at once: tinting a
+   * saturated red toward white both moves it least and closes the gap to its
+   * own white label. Measured by the browser gate against the built stylesheet:
+   *
+   *              press contrast   label contrast while pressed
+   *   0.12            1.184                5.20     press too weak
+   *   0.15            1.242                4.95     <- both clear
+   *   0.18            1.313                4.73     label margin thinning
+   *
+   * Floors are 1.20 for the press and 4.50 for the label, so 0.15 is the value
+   * with margin on both. Changing either number without re-running
+   * `scripts/mobile-gate.mjs` is how one of these floors gets crossed quietly.
+   *
+   * Hover stays much lighter than the press on purpose. It is a pointer-device
+   * hint, and it does not exist on the device this product is actually used on;
+   * the press is the acknowledgement. */
+  --elevate-1: 0.07;
+  --elevate-2: 0.15;
+
+  /* Referenced by @theme inline above and, until now, defined nowhere. An empty
+   * custom property makes `border-color: var(--primary-border)` invalid at
+   * computed-value time, which resolves to `unset`, which for a non-inherited
+   * property is `initial`, which for border-color is `currentColor`. The
+   * measured result on main: primary buttons wear a 1px rgb(250,250,250) halo
+   * and secondary buttons a 1px rgb(23,23,23) rim that pulls more attention
+   * than the primary control beside it. Nobody chose either.
+   *
+   * Filled variants get `transparent`: a fill at 16.4 contrast against the page
+   * does not need a rim to define its edge, and `transparent` still occupies
+   * its 1px so every variant keeps one box model. The rest follow
+   * --opaque-button-border-intensity, the button's own colour with its
+   * lightness shifted 8 points down, which is where a border does real work:
+   * secondary's fill is only 1.15 against the page, so its edge is the thing
+   * that makes it read as a control at all. */
+  --primary-border: transparent;
+  --destructive-border: transparent;
+  --secondary-border: hsl(210 10% 82%);
+  --muted-border: hsl(210 10% 84%);
+  --accent-border: hsl(210 10% 82%);
+  --sidebar-primary-border: transparent;
+  --sidebar-accent-border: hsl(210 10% 88%);
 
   /* Industrial silver and black theme */
   --background: 210 10% 96%; /* Very light grey */
@@ -175,6 +232,22 @@
   --border: 0 0% 15%;
   --input: 0 0% 15%;
   --ring: 0 0% 98%;
+
+  /* Same rule as the light block, mirrored: --opaque-button-border-intensity is
+   * +9 here rather than -8, because on a dark surface the edge reads by being
+   * lighter. No --elevate-* entries: the tint is currentColor, so it inverts
+   * with the theme on its own and a second copy here could only drift.
+   *
+   * Dark mode is not reachable in the product today (nothing mounts a theme
+   * provider and nothing toggles the .dark class), so this is the block staying
+   * internally consistent, not a feature. */
+  --primary-border: transparent;
+  --destructive-border: transparent;
+  --secondary-border: hsl(0 0% 24%);
+  --muted-border: hsl(0 0% 24%);
+  --accent-border: hsl(0 0% 24%);
+  --sidebar-primary-border: transparent;
+  --sidebar-accent-border: hsl(0 0% 24%);
 }
 
 @layer base {
@@ -183,5 +256,89 @@
   }
   body {
     @apply font-sans antialiased bg-background text-foreground selection:bg-primary selection:text-primary-foreground;
+  }
+}
+
+/* The hover and press feedback for Button and anything else that opts in.
+ *
+ * button.tsx and badge.tsx were vendored from Replit's shadcn fork, which
+ * strips Tailwind's own hover classes in favour of these two utilities (the
+ * `// @replit: no hover` comments in those files say so). The strip shipped and
+ * the utilities did not, so every Button variant except `link` acknowledged a
+ * tap in no way at all. Measured on main in real Chromium, forcing each state:
+ * hover and active changed nothing on five of six variants.
+ *
+ * The tint is delivered by a pseudo-element carrying `background-color:
+ * currentColor` plus an opacity, and the delivery mechanism is not incidental.
+ * The obvious spelling, `background-image: linear-gradient(color-mix(in srgb,
+ * currentColor <a>, transparent), ...)`, does not survive the build: a
+ * color-mix containing currentColor cannot be resolved at build time, so
+ * lightningcss emits a runtime fallback, and its fallback is
+ * `linear-gradient(currentColor, currentColor)` at FULL opacity. A browser
+ * without color-mix would paint the whole button in its own text colour and the
+ * label would vanish. Declaring a safe `background-image: none` first does not
+ * help: it gets replaced by the generated fallback. Verified by building it.
+ * `background-color` plus `opacity` uses no modern colour function, so it is
+ * emitted verbatim with nothing generated around it. */
+@utility hover-elevate {
+  position: relative;
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-color: currentColor;
+    opacity: 0;
+    /* Without this the overlay is the topmost box and eats the tap. */
+    pointer-events: none;
+    border-radius: inherit;
+  }
+
+  /* Gated the same way Tailwind gates its own `hover:` utilities. On a touch
+   * screen :hover latches after a tap and stays until you tap something else,
+   * so an ungated rule leaves the last button a PM touched permanently tinted,
+   * which reads as "still selected" rather than "acknowledged".
+   *
+   * `(hover: hover)` alone, deliberately not `and (pointer: fine)`: Tailwind
+   * does not add the pointer clause, and adding it here would make this one
+   * utility stricter than every other hover in the app, so a touch laptop with
+   * a mouse would get `hover:underline` on a link and no tint anywhere else.
+   *
+   * `:not(:active)` is load-bearing and is NOT defensive. A real mouse press
+   * matches :hover and :active at once; both utilities write the same property
+   * on the same pseudo-element at identical specificity; and Tailwind sorts
+   * custom utilities alphabetically, so active-elevate-2 is emitted BEFORE
+   * hover-elevate and the weaker hover value would win the press. Remove this
+   * and a desktop press silently drops to the hover strength. */
+  @media (hover: hover) {
+    &:hover:not(:active):not(:disabled):not([aria-disabled="true"])::after {
+      opacity: var(--elevate-1);
+    }
+  }
+}
+
+@utility active-elevate-2 {
+  position: relative;
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-color: currentColor;
+    opacity: 0;
+    pointer-events: none;
+    border-radius: inherit;
+  }
+
+  /* No media guard: this is the state that matters on a phone, and on a phone
+   * it is the ONLY feedback there is.
+   *
+   * `[aria-disabled]` is not redundant with `:disabled`. report-editors.tsx
+   * uses aria-disabled rather than disabled on purpose, so a busy button stays
+   * focusable, and `disabled:pointer-events-none` from the cva base does not
+   * cover that spelling. Without this clause a button that is refusing to do
+   * anything would still light up under the finger. */
+  &:active:not(:disabled):not([aria-disabled="true"])::after {
+    opacity: var(--elevate-2);
   }
 }

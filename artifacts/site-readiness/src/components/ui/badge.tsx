@@ -6,8 +6,16 @@ import { cn } from "@/lib/utils"
 const badgeVariants = cva(
   // @replit
   // Whitespace-nowrap: Badges should never wrap.
-  "whitespace-nowrap inline-flex items-center rounded-md border px-2.5 py-0.5 text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2" +
-  " hover-elevate ",
+  // `hover-elevate` removed rather than implemented. Badge renders a bare div
+  // with no tabIndex, no role and no handler, badgeVariants has no other
+  // consumer, and its single call site is a static status label. Tinting it
+  // under the cursor would advertise an affordance that does not exist, and on
+  // a phone the tint would latch after a tap and stay.
+  //
+  // The `focus:` classes below are left alone on purpose. They are equally dead
+  // on a non-focusable div, and swapping them for focus-visible: would be a
+  // change with nothing to demonstrate. Removing them is a separate tidy-up.
+  "whitespace-nowrap inline-flex items-center rounded-md border px-2.5 py-0.5 text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2",
   {
     variants: {
       variant: {
