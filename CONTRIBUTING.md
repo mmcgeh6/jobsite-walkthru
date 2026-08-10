@@ -56,13 +56,18 @@ Run from the repo root:
 | Run the API in dev                    | `pnpm --filter @workspace/api-server run dev`     |
 | Run the web app in dev                | `pnpm --filter @workspace/site-readiness run dev` |
 | Push the Drizzle schema to a database | `pnpm --filter @workspace/db run push`            |
+| Run the tests                         | `pnpm run test`                                   |
+| Check formatting                      | `pnpm run format:check`                           |
+| Fix formatting                        | `pnpm -w run format`                              |
 
 If your checkout has the `scripts/` helper wrappers (`dev-api.sh`, `dev-web.sh`,
 `db-push.sh`), they run the same commands and additionally load variables from
 `.env` and set default ports — a convenience, not a requirement.
 
-There is no automated test runner yet — that arrives with the verification
-baseline (Epic 0, "vitest + CI"). Until then, `pnpm run typecheck` is the gate.
+The `-w` on the fix command is load-bearing. Prettier resolves `.prettierignore`
+from the current directory, so a bare `prettier --write .` run inside a package
+reformats vendored files that the ignore list exists to protect, and the root
+check stays green without telling you.
 
 ## Branching model
 
@@ -74,10 +79,13 @@ environment exists (the Render migration epic).
 feature branch  →  pull request  →  checks green  →  squash merge  →  main
 ```
 
-The "checks green" gate is a local `pnpm run typecheck` today. It becomes an
-automated CI status check once the verification baseline (Epic 0, "vitest + CI")
-lands and the check is marked required on `main`. Until that workflow exists,
-run the typecheck yourself before asking for a merge.
+"Checks green" is the automated `verify` status check, required on `main`. It
+runs `format:check`, then `typecheck`, then `test`, then two gates a compiler
+cannot cover: the committed API clients must match `openapi.yaml`, and
+migrations must be ordered and immutable. `format:check` runs first because it
+is the cheapest failure, which also means a formatting slip hides everything
+after it, so fix that and push again rather than reading the run as "only
+formatting was checked".
 
 1. Branch off the latest `main`. Name the branch `<type>/<short-slug>`, where
    `<type>` is a Conventional Commit type: `feat/`, `fix/`, `chore/`, `docs/`,
@@ -95,9 +103,9 @@ run the typecheck yourself before asking for a merge.
 ### Do not merge your own work without a human check
 
 Even though the current protection does not _require_ a second approver (the
-team is small), **nobody merges unreviewed**. The checks must be green (a local
-`pnpm run typecheck` today, automated CI once Epic 0 lands) and a human must read
-the diff before the merge button is pressed. Automation never merges on its own.
+team is small), **nobody merges unreviewed**. The `verify` check must be green
+and a human must read the diff before the merge button is pressed. Automation
+never merges on its own.
 
 ## Commit messages
 
@@ -124,6 +132,7 @@ commits on your branch can be scratch — they get collapsed.
 
 ## Definition of done
 
-A change is done when: it builds, `pnpm run typecheck` passes, a human has read
-every line of the diff, the PR checklist is satisfied, and any acceptance
-criteria on the linked ClickUp card are met.
+A change is done when: it builds, `pnpm run typecheck`, `pnpm run test` and
+`pnpm run format:check` pass, a human has read every line of the diff, the PR
+checklist is satisfied, and any acceptance criteria on the linked ClickUp card
+are met.

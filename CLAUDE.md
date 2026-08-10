@@ -36,7 +36,8 @@ Run from the repo root. `.env` column marks commands that need a database or env
 | `pnpm run typecheck`                                    | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
 | `pnpm run test`                                         | Run vitest across every package that defines a test                                           | no                                             |
 | `pnpm run build`                                        | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                                 | Prettier check                                                                                | no                                             |
+| `pnpm run format:check`                                 | Prettier check (runs in CI; required to merge)                                                | no                                             |
+| `pnpm -w run format`                                    | Fix formatting. The `-w` is load-bearing, see the rule below                                  | no                                             |
 | `./scripts/dev-api.sh`                                  | Build + run the API locally                                                                   | yes                                            |
 | `./scripts/dev-web.sh`                                  | Run the Vite dev server                                                                       | yes                                            |
 | `./scripts/db-push.sh`                                  | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
@@ -45,11 +46,13 @@ Run from the repo root. `.env` column marks commands that need a database or env
 | `pnpm --filter @workspace/api-spec run codegen`         | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
 | `pnpm --filter @workspace/scripts run check:migrations` | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
 
-CI (`.github/workflows/ci.yml`) runs `typecheck` + `test` on every PR, then two
-gates for artifacts a compiler cannot check: the committed API clients must match
-`openapi.yaml`, and migrations must be ordered and immutable. All of it is the
-`verify` check, which is required to merge to `main`. `verify` checks out at
-`fetch-depth: 0` because the migration gate diffs against the base branch.
+CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
+every PR, then two gates for artifacts a compiler cannot check: the committed API
+clients must match `openapi.yaml`, and migrations must be ordered and immutable.
+All of it is the `verify` check, which is required to merge to `main`. `verify`
+checks out at `fetch-depth: 0` because the migration gate diffs against the base
+branch. `format:check` runs first because it is the cheapest failure; the cost is
+that it short-circuits everything after it, so one run reports one category.
 
 **Review bots:** `.coderabbit.yaml` turns off per-push incremental review, so a PR
 gets one review when it opens. After pushing review fixes, ask for another with a
@@ -81,6 +84,20 @@ wholesale on every spec change.
   `pnpm add` is the documented way to add a dependency, so the damage is easy to
   commit by accident. If you did not mean to change the catalog, revert the file
   and re-run `pnpm install`.
+- **Fix formatting with `pnpm -w run format`, never a bare `prettier --write`.**
+  Prettier resolves `.prettierignore` from the current directory, and most
+  commands here run inside a package via `pnpm --filter`. From
+  `artifacts/site-readiness` a bare `prettier --write .` finds no ignore file and
+  reformats the 55 vendored shadcn components, while the root `format:check`
+  stays green and never tells you. `-w` forces the workspace root.
+- **Do not format what a generator writes.** `.prettierignore` exempts
+  `lib/api-zod`/`lib/api-client-react` generated output, `lib/db/drizzle/meta`,
+  `pnpm-workspace.yaml`, the vendored `components/ui`, and `mockup-sandbox`.
+  Formatting any of those does not stay fixed: the next person to run `db
+generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
+  opened. Prettier is also pinned to an exact version, because it changes output
+  in minor releases and six files in the PDF renderer's digest would move with
+  it; `scripts/src/format-gate.test.ts` fails if any of this is undone.
 - **Never commit `.env`** or any secret (tokens, keys, DB URLs). Reference variable
   _names_ and `.env.example`, never values.
 - **Runtime uploads under `artifacts/api-server/uploads/` are gitignored** and must

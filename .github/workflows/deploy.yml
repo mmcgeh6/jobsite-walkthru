@@ -29,6 +29,9 @@ on:
       # the live image. A workflow change that does need exercising can be run
       # from the Actions tab with workflow_dispatch.
       - ".coderabbit.yaml"
+      - ".prettierignore"
+      - ".prettierrc*"
+      - "prettier.config.*"
       - ".github/**"
   workflow_dispatch:
 

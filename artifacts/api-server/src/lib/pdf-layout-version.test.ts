@@ -30,8 +30,11 @@ const ENTRY = "pdf-generator.ts";
  * not currently contain. All three quote styles are accepted on purpose: the
  * cross-model review pointed out that a double-quote-only match would silently
  * drop a single-quoted import, and the digest would then keep passing while
- * covering less than it claims. Prettier normalises quotes here, but
- * `format:check` is not a CI gate, so nothing structurally stops one landing.
+ * covering less than it claims. Prettier normalises quotes here, and since
+ * `format:check` runs inside `verify` a single-quoted import can no longer
+ * reach main. The regex still accepts all three styles on purpose: a check over
+ * raw source must not quietly depend on a formatter having run first, and this
+ * file is read by anyone auditing what the digest covers.
  *
  * A regex over raw source, not a parser, so a specifier written inside a COMMENT
  * or a string counts. This repo writes long comments that quote module paths,
