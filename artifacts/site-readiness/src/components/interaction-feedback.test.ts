@@ -143,20 +143,31 @@ describe("the tint utilities are actually emitted", () => {
     expect(active).toContain("opacity: var(--elevate-2)");
   });
 
-  it("resolves those tokens to numbers, not to colours", () => {
+  it("resolves those tokens to opacities in a sane range and order", () => {
     // They shipped as rgba() literals and were never consumed. Fed to `opacity`
     // a colour is invalid, the overlay stays at 0, and nothing anywhere fails.
+    //
+    // "is a finite number" was the first version of this and it is not enough:
+    // 0 leaves the feature dead, 1 paints the button solid in its own text
+    // colour, and a hover stronger than the press inverts the whole point. The
+    // exact values are NOT pinned here, because they are a tuning decision that
+    // belongs to the browser gate's measured floors; the invariants are.
     const root = read("src/index.css");
-    for (const token of ["--elevate-1", "--elevate-2"]) {
-      const value = new RegExp(`^\\s*${token}:\\s*([^;]+);`, "m").exec(
-        root,
-      )?.[1];
-      expect(value, `${token} is not defined`).toBeDefined();
+    const value = (token: string) => {
+      const raw = new RegExp(`^\\s*${token}:\\s*([^;]+);`, "m").exec(root)?.[1];
+      expect(raw, `${token} is not defined`).toBeDefined();
+      const n = Number(raw);
       expect(
-        Number.isFinite(Number(value)),
-        `${token} must be a number for opacity, got "${value}"`,
+        Number.isFinite(n),
+        `${token} must be a number for opacity, got "${raw}"`,
       ).toBe(true);
-    }
+      return n;
+    };
+    const hoverAlpha = value("--elevate-1");
+    const pressAlpha = value("--elevate-2");
+    expect(hoverAlpha).toBeGreaterThan(0);
+    expect(pressAlpha).toBeGreaterThan(hoverAlpha);
+    expect(pressAlpha).toBeLessThan(1);
   });
 });
 
@@ -257,6 +268,28 @@ describe("the component contract", () => {
       "ghost",
     ] as const) {
       expect(buttonVariants({ variant })).not.toContain("[--elevate-1:0]");
+    }
+  });
+
+  it("keeps the browser gate's harness in step with the real component", () => {
+    // Stated plainly: this pair does NOT fail on the code before this card, and
+    // it is not pretending to. It exists because the browser gate cannot import
+    // a .tsx module, so it renders its own buttons with the utility classes
+    // written out by hand. That copy can drift: if the tint were removed from
+    // the cva base, the gate would keep painting its own harness and keep
+    // passing while every real button in the app went dead.
+    //
+    // So the two are tied together here, in the one place that can see both.
+    const gate = read("scripts/mobile-gate.mjs");
+    for (const utility of ["hover-elevate", "active-elevate-2"]) {
+      expect(
+        buttonVariants({ variant: "default" }),
+        `the component stopped requesting ${utility}`,
+      ).toContain(utility);
+      expect(
+        gate,
+        `the browser gate harness stopped rendering ${utility}`,
+      ).toContain(utility);
     }
   });
 

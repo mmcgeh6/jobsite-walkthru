@@ -121,11 +121,22 @@
    *
    * Filled variants get `transparent`: a fill at 16.4 contrast against the page
    * does not need a rim to define its edge, and `transparent` still occupies
-   * its 1px so every variant keeps one box model. The rest follow
-   * --opaque-button-border-intensity, the button's own colour with its
-   * lightness shifted 8 points down, which is where a border does real work:
-   * secondary's fill is only 1.15 against the page, so its edge is the thing
-   * that makes it read as a control at all. */
+   * its 1px so every variant keeps one box model.
+   *
+   * The rest are the button's own colour with its lightness shifted 8 points
+   * down, which is where a border does real work: secondary's fill is only 1.15
+   * against the page, so its edge is the thing that makes it read as a control
+   * at all. The 8 comes from --opaque-button-border-intensity above, but these
+   * are written out rather than computed from it: CSS cannot do arithmetic on
+   * one channel of a space-separated HSL triple, and Replit's generator was
+   * what consumed that variable. It is left in place as the record of the rule
+   * and is not read by anything.
+   *
+   * Out of scope and worth knowing: a border strong enough for WCAG 1.4.11
+   * non-text contrast would need roughly 3.0 against the page, about a 34 point
+   * shift. The theme's own --border token measures 1.30 and fails the same
+   * criterion on every card and input in the app, so this is a theme-wide
+   * decision rather than a button one. */
   --primary-border: transparent;
   --destructive-border: transparent;
   --secondary-border: hsl(210 10% 82%);

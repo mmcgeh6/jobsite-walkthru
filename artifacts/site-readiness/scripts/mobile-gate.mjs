@@ -1103,6 +1103,10 @@ ${Object.entries(VARIANT_CLASSES)
 async function pixelAt(target, selector, xFrac, yFrac) {
   const box = await target.locator(selector).boundingBox();
   const png = await target.screenshot({
+    // `scale: "css"` matters. The mobile context runs at deviceScaleFactor 2, so
+    // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
+    // being the single-pixel case the decoder below is written for.
+    scale: "css",
     clip: {
       x: box.x + box.width * xFrac,
       y: box.y + box.height * yFrac,
@@ -1112,17 +1116,46 @@ async function pixelAt(target, selector, xFrac, yFrac) {
   });
   let at = 8;
   const chunks = [];
+  let header = null;
   while (at < png.length) {
     const len = png.readUInt32BE(at);
     const type = png.toString("ascii", at + 4, at + 8);
+    if (type === "IHDR") {
+      header = {
+        width: png.readUInt32BE(at + 8),
+        height: png.readUInt32BE(at + 12),
+        bitDepth: png[at + 16],
+        colourType: png[at + 17],
+        interlace: png[at + 20],
+      };
+    }
     if (type === "IDAT") chunks.push(png.subarray(at + 8, at + 8 + len));
     if (type === "IEND") break;
     at += 12 + len;
   }
+  // Checked rather than assumed. This decoder is 8 lines because it only has to
+  // handle one shape; if Chromium ever hands back a different one, the right
+  // outcome is a loud stop, not three plausible numbers read out of the wrong
+  // offsets. A silently wrong pixel here would move a contrast ratio and the
+  // failure would look like a styling regression.
+  if (
+    !header ||
+    header.width !== 1 ||
+    header.height !== 1 ||
+    header.bitDepth !== 8 ||
+    header.interlace !== 0 ||
+    ![2, 6].includes(header.colourType)
+  ) {
+    throw new Error(
+      `unexpected PNG shape from the screenshot: ${JSON.stringify(header)}. ` +
+        "The one-pixel decoder in this file handles 8-bit RGB/RGBA only.",
+    );
+  }
   const raw = zlib.inflateSync(Buffer.concat(chunks));
-  // Byte 0 is the scanline's filter type. For a single pixel with no left or
-  // upper neighbour every filter reduces to the identity, so it is skipped
-  // rather than applied.
+  // Byte 0 is the scanline's filter type. With one pixel there is no left or
+  // upper neighbour, so every filter reduces to the identity and the byte is
+  // skipped rather than applied. R, G and B are the first three channels under
+  // both colour type 2 and colour type 6.
   return [raw[1], raw[2], raw[3]];
 }
 
