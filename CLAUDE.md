@@ -31,20 +31,36 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command                                                 | What it does                                                                                  | Needs .env                                     |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `pnpm run typecheck`                                    | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
-| `pnpm run test`                                         | Run vitest across every package that defines a test                                           | no                                             |
-| `pnpm run build`                                        | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                                 | Prettier check (runs in CI; required to merge)                                                | no                                             |
-| `pnpm -w run format`                                    | Fix formatting. The `-w` is load-bearing, see the rule below                                  | no                                             |
-| `./scripts/dev-api.sh`                                  | Build + run the API locally                                                                   | yes                                            |
-| `./scripts/dev-web.sh`                                  | Run the Vite dev server                                                                       | yes                                            |
-| `./scripts/db-push.sh`                                  | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
-| `./scripts/db-migrate.sh`                               | `drizzle-kit migrate` — apply versioned SQL migrations                                        | yes                                            |
-| `pnpm --filter @workspace/db run generate`              | Generate a new SQL migration from schema changes                                              | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen`         | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
-| `pnpm --filter @workspace/scripts run check:migrations` | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
+| Command                                                    | What it does                                                                                  | Needs .env                                     |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                                       | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
+| `pnpm run test`                                            | Run vitest across every package that defines a test                                           | no                                             |
+| `pnpm run build`                                           | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                                    | Prettier check (runs in CI; required to merge)                                                | no                                             |
+| `pnpm -w run format`                                       | Fix formatting. The `-w` is load-bearing, see the rule below                                  | no                                             |
+| `./scripts/dev-api.sh`                                     | Build + run the API locally                                                                   | yes                                            |
+| `./scripts/dev-web.sh`                                     | Run the Vite dev server                                                                       | yes                                            |
+| `./scripts/db-push.sh`                                     | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
+| `./scripts/db-migrate.sh`                                  | `drizzle-kit migrate` — apply versioned SQL migrations                                        | yes                                            |
+| `pnpm --filter @workspace/db run generate`                 | Generate a new SQL migration from schema changes                                              | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen`            | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
+| `pnpm --filter @workspace/scripts run check:migrations`    | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
+| `pnpm --filter @workspace/scripts run check:render-config` | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)            | no                                             |
+
+**Manual gates, not in CI.** Three checks exist that `pnpm run test` cannot run,
+each because it needs something deliberately absent from the repo. They are easy
+to miss precisely because nothing reminds you, so they are listed here rather
+than only in the gotchas below.
+
+| Gate                                                                        | What it proves                                                   | What it needs             | Exit when it cannot run |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------- | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`                     | Touch targets, layout and interaction feedback in a real browser | `PLAYWRIGHT_PACKAGE_ROOT` | `0` (see below)         |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`               | The Dropbox sweeper's SQL actually executes                      | `PGLITE_PATH`             | `2`                     |
+| `RENDER_API_KEY=… pnpm --filter @workspace/scripts run check:render-config` | (future) `render.yaml` matches the live services                 | a Render credential       | not built yet           |
+
+The mobile gate exits `0` when it skips, which means a skip is indistinguishable
+from a pass in a pipeline. That is a defect, not a convention to copy: new gates
+exit `2` for "nothing was checked", the way the Dropbox one does.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
 every PR, then two gates for artifacts a compiler cannot check: the committed API
@@ -336,17 +352,29 @@ picks its own branch and would otherwise ship a feature branch to production.
   side that answers requests. Shipping the front end first points a new client
   at an old server. The workflow waits for the API to reach `live` before it
   starts the static site.
-- **Both services have Render's own `autoDeploy` turned OFF.** Render's per-service
+- **Both services have Render's own auto-deploy turned OFF.** Render's per-service
   toggle cannot express "after", so ordering lives in the workflow instead. If
   someone re-enables the toggle, that service starts racing the workflow. Render
-  defaults it to ON, so it is stated explicitly in `render.yaml` for both.
+  defaults it to ON, so it is stated explicitly in `render.yaml` for both, as
+  `autoDeployTrigger: "off"` plus the deprecated `autoDeploy: false`. Both
+  spellings are there on purpose: the trigger wins where both appear, and the
+  live services carry both. `check:render-config` fails if a service declares
+  neither. The value is quoted because bare `off` is a boolean in YAML 1.1 and a
+  string in YAML 1.2, and Render wants the string.
 - **A red deploy run does not mean nothing shipped.** `scripts/render-deploy.sh`
   watches a deploy, it does not own one. Render carries on regardless of whether
   anyone is polling. Check the dashboard before assuming production is untouched.
-- **`render.yaml` is currently documentation, not configuration.** Its blueprint
-  has never synced successfully, so edits to it do not reach Render. Change live
-  settings in the dashboard or via the API, and verify against the running
-  service rather than the file.
+- **Editing `render.yaml` changes nothing on Render by itself.** It is the source
+  of truth for Render _configuration_; this workflow is the source of truth for
+  _deploys_ and their order. Applying the file is a manual act from the Render
+  dashboard, and the file's own header carries the runbook. Auto-sync is off on
+  purpose: Render applies a blueprint by redeploying every affected service at
+  once, in its own order, which is the race this workflow exists to prevent.
+  Read that header before changing anything in the file, and read
+  [docs/adr/0001-deployment-architecture.md](./docs/adr/0001-deployment-architecture.md)
+  for why. The blueprint has never synced successfully, so **nothing in it has
+  ever been applied**; until a sync succeeds, verify against the running service
+  rather than the file.
 - The workflow needs the `RENDER_API_KEY` repository secret. It re-runs
   `typecheck` and `test` before deploying, because a direct push to `main`
   bypasses the required PR check.

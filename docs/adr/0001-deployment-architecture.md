@@ -226,6 +226,44 @@ controllable.
   storage layer assuming a shared mount survives the split — the servable-PDF path must be
   swappable to object storage (R2) without a rewrite (card `86bb0vjr4`).
 
+## Amendment, 2026-08-10: how `render.yaml` is applied
+
+This ADR provisioned the stack from a Render Blueprint on 2026-07-24. That
+Blueprint has synced exactly twice, both times on that night, and both syncs
+errored. It has not attempted a sync since, including on 2026-07-28 when
+`render.yaml` itself changed, which contradicts Render's documented behaviour
+that a push modifying the blueprint file triggers one. Auto-sync is dead here,
+not merely failing.
+
+Neither sync failed on the file. Sync 1 created the static site and the Postgres
+and then errored while the static build was failing (`corepack enable` against
+Render's read-only filesystem). Sync 2 created the API, whose first deploy hit
+`update_failed`. Resource creation timestamps sit inside the sync windows, which
+is what establishes the order.
+
+**Decision: `render.yaml` is the source of truth for Render configuration, and
+applying it is a deliberate act rather than an automatic one.** Auto-sync stays
+off.
+
+**Rejected: disconnecting the Blueprint.** It would leave the file as prose with
+nothing claiming to own the configuration, which is the state that produced this
+problem.
+
+**Rejected: restoring auto-sync.** Render applies a Blueprint by redeploying
+every affected service at once, in its own order. `.github/workflows/deploy.yml`
+exists precisely because Render's per-service toggle cannot express "after", and
+the API must go first because its deploy carries the schema migration. Automatic
+sync would reintroduce that race, and a sync is also unpinned: it reads the file
+at the tip of `main` rather than at a chosen commit, and it re-runs the preDeploy
+migration with none of the workflow's checks in front of it. That is why the file
+header carries a runbook whose last step is re-running the ordered deploy.
+
+**What holds it honest:** `pnpm --filter @workspace/scripts run check:render-config`
+checks the file's internal coherence and runs in CI. Comparing it against the live
+services needs a Render credential and is a separate, manual gate. Neither is a
+substitute for the other, and a green structural run says nothing about whether
+production matches the file.
+
 ## Open business inputs (ask Marcus/Julie — not architecture)
 
 1. Confirm the **~$38 pilot / ~$54–62 production** number (worst case ~$95–130) against
