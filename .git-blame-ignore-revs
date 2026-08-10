@@ -1,0 +1,13 @@
+# Commits that changed formatting only, and should be skipped when reading
+# `git blame`. GitHub honours this file by name automatically. Locally:
+#
+#     git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# Only add a commit here if it changed NO behaviour. A commit that reformats and
+# also edits logic cannot be skipped safely, which is the reason the sweep below
+# was kept out of the change that wired `format:check` into CI.
+
+# chore(format): exempt generated files from prettier and sweep the drift (#58)
+# The one-off sweep of the 142-file drift that accumulated while format:check
+# existed but CI never ran it. 13 files of ours reformatted, no behaviour change.
+9ca3fe336f6dc0031c4527467564abea28c2d66a
