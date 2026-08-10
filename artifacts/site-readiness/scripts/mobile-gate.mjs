@@ -1092,7 +1092,12 @@ const harness = `<!doctype html><html><head>
 ${Object.entries(VARIANT_CLASSES)
   .map(
     ([name, cls]) =>
-      `<button id="v-${name}" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 ${cls} min-h-9 px-4 py-2">Generate Report</button>`,
+      // Kept token for token in step with button.tsx's cva base. The test at
+      // src/components/interaction-feedback.test.ts asserts every one of these
+      // against buttonVariants(), because a harness that drifts measures a
+      // button that no longer exists and reports a pass for it. It had already
+      // lost `touch-manipulation` once, and the guard is what found it.
+      `<button id="v-${name}" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 hover-elevate active-elevate-2 ${cls} min-h-9 px-4 py-2">Generate Report</button>`,
   )
   .join("\n")}
 <button id="v-disabled" disabled class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-9 px-4 py-2">Disabled</button>
@@ -1111,6 +1116,17 @@ ${Object.entries(VARIANT_CLASSES)
  */
 async function pixelAt(target, selector, xFrac, yFrac) {
   const box = await target.locator(selector).boundingBox();
+  // A zero-size or clipped element yields the identical pixel for every forced
+  // state, and every `ratio(...) === 1` negative below then passes for entirely
+  // the wrong reason. Three elements here (link, disabled, aria) are asserted
+  // ONLY negatively, so without this nothing in the run proves they rendered at
+  // all. Same dead-recorder shape the desktop context exists to close.
+  if (!box || box.width < 8 || box.height < 8) {
+    throw new Error(
+      `${selector} measured ${JSON.stringify(box)}; too small to sample, so ` +
+        "any 'nothing changed' result from it would be meaningless.",
+    );
+  }
   const png = await target.screenshot({
     // `scale: "css"` matters. The mobile context runs at deviceScaleFactor 2, so
     // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
@@ -1285,6 +1301,24 @@ for (const v of tinted) {
     `press ${ratio(m.rest.fill, m.press.fill).toFixed(3)} vs hover ${ratio(m.rest.fill, m.hover.fill).toFixed(3)}`,
   );
 }
+
+// The box-model half of the card, measured rather than asserted as a class
+// string. The vitest side can only check that `destructive` carries a `border`
+// token; this is the check that the 36px-next-to-38px it was added to fix is
+// actually gone.
+const heights = Object.fromEntries(
+  await Promise.all(
+    ["destructive", "outline", "secondary", "default"].map(async (v) => [
+      v,
+      (await desktop.locator(`#v-${v}`).boundingBox()).height,
+    ]),
+  ),
+);
+check(
+  "every filled and outlined variant shares one height",
+  new Set(Object.values(heights)).size === 1,
+  JSON.stringify(heights),
+);
 
 check(
   "the primary button no longer wears the accidental near-white rim",

@@ -25,7 +25,19 @@ import { badgeVariants } from "@/components/ui/badge";
  * thing, the gate asserts the browser still does the right thing, and neither
  * one claims the other's job.
  *
- * Every assertion below fails on the commit before this card.
+ * WHAT IS RED BEFORE THIS CARD, precisely. Most assertions here fail on the
+ * previous commit. Three do not, and they are marked `NOT-RED-BEFORE` where they
+ * appear, because an unqualified "everything here is red first" is the one
+ * sentence a reader trusts when deciding whether to believe the suite:
+ * the gate-harness drift guard, "leaves every other variant tinted", and
+ * "leaves the Radix menu-item highlights on plain focus". All three are
+ * regression guards for things that were already correct, which is a legitimate
+ * reason for a test to be green on both sides, but it has to be said.
+ *
+ * WHAT THE COMPILED CSS HERE IS NOT. `compile()` produces Tailwind's own output,
+ * before the lightningcss pass Vite runs during a real build. Anything that only
+ * appears after optimisation, vendor fallbacks in particular, is out of reach of
+ * this file and belongs to the browser gate or to a source-level check.
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -60,7 +72,26 @@ async function compileStylesheet(candidates: string[]): Promise<string> {
       main?: string;
     };
     const entry = pkg.exports?.["."]?.style ?? pkg.style ?? pkg.main;
-    if (!entry) throw new Error(`no stylesheet entry for ${id}`);
+    // Both checks exist so the failure names itself. `main` is JavaScript for
+    // most packages, and handing a .js file to the CSS parser surfaces as a
+    // syntax error in someone else's file rather than as "this package ships no
+    // stylesheet". The directory check matters under pnpm's strict layout: only
+    // DIRECT dependencies of this package are present here, so the day
+    // tailwindcss or tw-animate-css becomes transitive this is a bare ENOENT
+    // with no hint about why.
+    if (!fs.existsSync(dir)) {
+      throw new Error(
+        `${id} is not resolvable from artifacts/site-readiness/node_modules. ` +
+          "Under pnpm's strict layout it has to stay a DIRECT dependency of " +
+          "this package for the stylesheet compile to reach it.",
+      );
+    }
+    if (!entry?.endsWith(".css")) {
+      throw new Error(
+        `${id} resolved to "${entry}", which is not a stylesheet. ` +
+          "Checked exports['.'].style, then style, then main.",
+      );
+    }
     return path.resolve(dir, entry);
   };
 
@@ -146,6 +177,55 @@ describe("the tint utilities are actually emitted", () => {
     expect(active).toContain("opacity: var(--elevate-2)");
   });
 
+  it("keeps every declaration the overlay needs to exist and behave", () => {
+    // This is the assertion the first version of this suite was missing, and
+    // the hole was measured rather than imagined: with only "the rule is
+    // emitted" and "it tints with currentColor" asserted, deleting the single
+    // line `content: ""` from index.css left the whole suite green. Without
+    // `content` the pseudo-element is never generated at all, so every Button
+    // goes straight back to acknowledging a tap in no way at all, with CI
+    // reporting success. The same held for inset, position, pointer-events and
+    // border-radius.
+    //
+    // Mutating the block as a whole is not the same as mutating the lines
+    // inside it. Each of these does a distinct job and each can be deleted on
+    // its own, so each gets its own assertion.
+    const REQUIRED = [
+      ['content: ""', "without it the pseudo-element is never generated"],
+      ["position: absolute", "otherwise it is laid out in flow and moves text"],
+      ["inset: 0", "otherwise it has no size and paints nothing"],
+      ["pointer-events: none", "otherwise the overlay swallows the tap"],
+      ["border-radius: inherit", "otherwise it squares off a rounded control"],
+    ] as const;
+    for (const [declaration, why] of REQUIRED) {
+      for (const [name, body] of [
+        ["hover", hover],
+        ["active", active],
+      ] as const) {
+        expect(body, `${name} lost "${declaration}": ${why}`).toContain(
+          declaration,
+        );
+      }
+    }
+    // On the host, not the pseudo-element: the overlay is absolutely positioned
+    // and needs the control to be its containing block.
+    expect(hover).toContain("position: relative");
+    expect(active).toContain("position: relative");
+  });
+
+  it("emits the link variant's opt-out as a real rule", () => {
+    // The opt-out is checked as a substring of the cva output further down, but
+    // that only proves the component asks for it. This proves Tailwind actually
+    // builds it: if arbitrary-property utilities stopped being emitted, the link
+    // variant would start tinting and nothing else here would notice.
+    for (const token of ["1", "2"]) {
+      const rule = ruleBody(css, `.\\[--elevate-${token}\\:0\\]`);
+      expect(rule, `the --elevate-${token} opt-out was not emitted`).toContain(
+        `--elevate-${token}: 0`,
+      );
+    }
+  });
+
   it("resolves those tokens to opacities in a sane range and order", () => {
     // They shipped as rgba() literals and were never consumed. Fed to `opacity`
     // a colour is invalid, the overlay stays at 0, and nothing anywhere fails.
@@ -203,6 +283,12 @@ describe("the tint is suppressed where it would lie", () => {
   });
 
   it("does not gate the press, which is the only feedback a phone gets", () => {
+    // The positive half first, and it is not decoration. `ruleBody` returns ""
+    // when the selector is absent, and `"".not.toContain(anything)` passes, so
+    // written as a bare negative this assertion goes green when BOTH utilities
+    // have been deleted. Measured: with the two @utility blocks removed it was
+    // one of four tests still passing. A negative needs a live recorder.
+    expect(active).toContain(":active");
     expect(active).not.toContain("@media (hover: hover)");
   });
 
@@ -225,30 +311,39 @@ describe("the tint is suppressed where it would lie", () => {
 });
 
 describe("the opaque-fallback trap stays closed", () => {
-  it("never emits a fully opaque currentColor gradient", () => {
-    // The obvious way to write this tint is
-    //   background-image: linear-gradient(color-mix(in srgb, currentColor 12%, transparent), ...)
-    // A color-mix containing currentColor cannot be resolved at build time, so
-    // the CSS pipeline emits a runtime fallback, and the fallback it generates
-    // is `linear-gradient(currentColor, currentColor)` at FULL opacity: a
-    // browser without color-mix paints the entire button in its own text colour
-    // and the label vanishes. Declaring a safe fallback first does not help,
-    // it gets replaced. Measured by building it, which is the only place it is
-    // visible: nothing in the source hints at it.
-    expect(css).not.toMatch(/linear-gradient\(\s*currentColor\s*,/);
-  });
-
-  it("keeps the source free of the construct that generates it", () => {
+  // WHERE THIS TRAP LIVES, and where it does not.
+  //
+  // The obvious way to write this tint is
+  //   background-image: linear-gradient(color-mix(in srgb, currentColor 12%, transparent), ...)
+  // A color-mix containing currentColor cannot be resolved at build time, so
+  // the CSS pipeline emits a runtime fallback, and the fallback it generates is
+  // `linear-gradient(currentColor, currentColor)` at FULL opacity: a browser
+  // without color-mix paints the entire button in its own text colour and the
+  // label vanishes. Declaring a safe fallback first does not help, it gets
+  // replaced. Measured by running a real build.
+  //
+  // That fallback is generated by lightningcss during the Vite build, which
+  // `compile()` above does NOT run. So the only assertion here that can fail is
+  // the source scan; a check over the compiled output would be a tautology
+  // dressed as a guard. Keeping the trap closed at the source is the honest
+  // place to do it, because the construct is what summons the fallback.
+  it("keeps the source free of the construct that summons it", () => {
     // Comments are stripped first, and that is not fussiness. The first version
     // of this test scanned the raw file and failed on the paragraph in
     // index.css that explains why color-mix with currentColor is avoided: a
     // guard that greps source text will always match the prose describing the
     // guard. The same mistake broke the Badge assertion below in the same run.
-    const declarations = read("src/index.css").replace(/\/\*[\s\S]*?\*\//g, "");
-    const offending = declarations
-      .split("\n")
-      .filter((l) => /color-mix/.test(l) && /currentColor/.test(l));
-    expect(offending).toEqual([]);
+    //
+    // Matched over the whole text with whitespace collapsed, NOT line by line.
+    // The per-line version could not see the construct when the declaration
+    // wrapped, which is the normal shape for a value that long: with
+    // `color-mix` and `currentColor` on different lines it stayed green.
+    // `expect([]).toEqual([])` over a filter that cannot match is the
+    // empty-array-passes shape.
+    const declarations = read("src/index.css")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\s+/g, " ");
+    expect(declarations).not.toMatch(/color-mix\([^)]*currentColor/);
   });
 });
 
@@ -262,7 +357,12 @@ describe("the component contract", () => {
     expect(link).toContain("[--elevate-2:0]");
   });
 
-  it("leaves every other variant tinted", () => {
+  it("leaves every other variant tinted, and asks for the tint", () => {
+    // The first version of this asserted only the ABSENCE of the opt-out, under
+    // a name that promises the presence of the tint. Measured: it passed on a
+    // tree where no Button variant was tinted at all, because nothing carried
+    // the opt-out there either. The name was writing a cheque the assertion
+    // never cashed, which is this repo's signature defect.
     for (const variant of [
       "default",
       "destructive",
@@ -270,29 +370,65 @@ describe("the component contract", () => {
       "secondary",
       "ghost",
     ] as const) {
-      expect(buttonVariants({ variant })).not.toContain("[--elevate-1:0]");
+      const classes = buttonVariants({ variant });
+      expect(classes, `${variant} stopped asking for the tint`).toContain(
+        "hover-elevate",
+      );
+      expect(classes, `${variant} stopped asking for the press`).toContain(
+        "active-elevate-2",
+      );
+      expect(classes, `${variant} picked up the link opt-out`).not.toContain(
+        "[--elevate-1:0]",
+      );
     }
   });
 
+  it("keeps the tap from waiting out the double-tap-zoom window", () => {
+    // `touch-manipulation` shipped in this card with no coverage at all:
+    // removing it from the base left the frontend suite at 301/301. It is not
+    // cosmetic here. Without it a tap on a phone waits out the zoom window
+    // before anything happens, so the press state can be pixel-perfect and
+    // still feel late, which is the complaint the card was opened about.
+    expect(buttonVariants({ variant: "default" })).toContain(
+      "touch-manipulation",
+    );
+  });
+
+  // NOT-RED-BEFORE, and not pretending to be. It exists because the browser
+  // gate cannot import a .tsx module, so it writes the button classes out by
+  // hand. That copy drifts: it had already lost `touch-manipulation` by the
+  // time this guard was written. When it drifts, the gate keeps painting its
+  // own harness, prints contrast numbers for a button that no longer exists,
+  // and passes.
   it("keeps the browser gate's harness in step with the real component", () => {
-    // Stated plainly: this pair does NOT fail on the code before this card, and
-    // it is not pretending to. It exists because the browser gate cannot import
-    // a .tsx module, so it renders its own buttons with the utility classes
-    // written out by hand. That copy can drift: if the tint were removed from
-    // the cva base, the gate would keep painting its own harness and keep
-    // passing while every real button in the app went dead.
-    //
-    // So the two are tied together here, in the one place that can see both.
-    const gate = read("scripts/mobile-gate.mjs");
-    for (const utility of ["hover-elevate", "active-elevate-2"]) {
-      expect(
-        buttonVariants({ variant: "default" }),
-        `the component stopped requesting ${utility}`,
-      ).toContain(utility);
-      expect(
-        gate,
-        `the browser gate harness stopped rendering ${utility}`,
-      ).toContain(utility);
+    // Comments stripped first. Matching raw text is the mistake this file
+    // records twice elsewhere: the day someone writes a comment about
+    // `hover-elevate` while deleting it from the harness, a raw match keeps
+    // passing.
+    const gate = read("scripts/mobile-gate.mjs")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+
+    // Every class of the base, not just the two utility names. A harness that
+    // renders the right utility on the wrong background measures the wrong
+    // thing and still reports a pass.
+    for (const token of buttonVariants({ variant: "default" }).split(/\s+/)) {
+      expect(gate, `the gate harness is missing "${token}"`).toContain(token);
+    }
+    for (const variant of [
+      "destructive",
+      "outline",
+      "secondary",
+      "ghost",
+    ] as const) {
+      const distinguishing = buttonVariants({ variant })
+        .split(/\s+/)
+        .filter((c) => c.startsWith("bg-") || c.startsWith("text-"));
+      for (const token of distinguishing) {
+        expect(gate, `the gate harness ${variant} lost "${token}"`).toContain(
+          token,
+        );
+      }
     }
   });
 
@@ -325,15 +461,37 @@ describe("the component contract", () => {
 });
 
 describe("focus rings appear for the keyboard, not for the mouse", () => {
-  const RING_PRIMITIVES = [
-    "src/components/ui/dialog.tsx",
-    "src/components/ui/select.tsx",
-    "src/components/ui/sheet.tsx",
-    "src/components/ui/toast.tsx",
-  ];
+  // An allowlist over a glob, not a hand-written list of the files this card
+  // touched. The list version was a denylist on a set that grows: it silently
+  // omitted button.tsx (so reverting its ring to `focus:` passed) and badge.tsx
+  // (touched by this very card), and every primitive vendored in later would
+  // have been outside the guard by default. The repo's own rule is that a guard
+  // on a growing set has to be closed by default, with each exception carrying
+  // its reason.
+  const EXEMPT = new Map([
+    ["dropdown-menu.tsx", "Radix roving focus: focus: IS the hover highlight"],
+    ["context-menu.tsx", "same Radix roving focus"],
+    ["menubar.tsx", "same Radix roving focus"],
+    ["badge.tsx", "a non-focusable div; its ring is dead either way"],
+    ["navigation-menu.tsx", "Radix roving focus on the trigger"],
+    [
+      "calendar.tsx",
+      "vendored, not imported anywhere; convert when first used",
+    ],
+    ["radio-group.tsx", "vendored, not imported anywhere"],
+  ]);
 
   it("uses focus-visible for every ring on the shared primitives", () => {
-    for (const file of RING_PRIMITIVES) {
+    const dir = path.join(pkgRoot, "src/components/ui");
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".tsx") && !EXEMPT.has(f))
+      .map((f) => `src/components/ui/${f}`);
+    expect(
+      files.length,
+      "the glob found no primitives to check",
+    ).toBeGreaterThan(10);
+    for (const file of files) {
       const source = read(file);
       const bare = source
         .split("\n")
