@@ -44,6 +44,39 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+
+      # A step inside `verify` rather than a job of its own, deliberately.
+      # `verify` is already a required check on `main`, so this is enforced the
+      # moment it merges: no branch protection edit, and no new check name that
+      # someone has to remember to mark required. A separate job would be
+      # advisory until that second step happened, and this repo has already been
+      # bitten by gates that pass while enforcing nothing.
+      #
+      # First after install because it is the cheapest failure in the job and
+      # the most trivially fixable. The accepted cost of that order: a failure
+      # here skips typecheck, the suite and the two artifact gates below, so a
+      # PR with both a formatting nit and a type error learns them one run at a
+      # time. Fast red on the trivial thing was judged worth it; if that ever
+      # stops being true, `if: ${{ !cancelled() }}` on the later steps reports
+      # every category in one run without changing what blocks a merge.
+      #
+      # THE FIX IS `pnpm -w run format`, NOT a bare prettier invocation.
+      # Prettier resolves .prettierignore relative to the CWD, and every
+      # documented command in this repo is `pnpm --filter <pkg> ...`, which
+      # runs in the package directory. From artifacts/site-readiness a bare
+      # `prettier --write .` sees no ignore file and reformats the 55 vendored
+      # shadcn components that .prettierignore exists to protect, while the
+      # root `format:check` stays green and cannot tell you it happened. `-w`
+      # forces the workspace root. Found by the red team pass on this change,
+      # which caught the earlier version of this comment recommending exactly
+      # the damaging form.
+      #
+      # This script existed and was never run by CI, so formatting drifted to
+      # 142 files before anyone noticed. What keeps it from drifting again is
+      # that .prettierignore excludes every file a generator rewrites; without
+      # that, this step goes red for whoever next runs codegen or `pnpm add`.
+      - run: pnpm run format:check
+
       - run: pnpm run typecheck
       - run: pnpm run test
 

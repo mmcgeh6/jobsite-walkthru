@@ -58,6 +58,14 @@
  * contractor may already be holding, under an unchanged revision line. The red
  * team was right that an earlier version of this paragraph called that free.
  *
+ * A consequence of that bluntness worth naming, because it now has a new
+ * trigger: the FORMATTER is effectively part of this identity. `format:check`
+ * is a required CI step, prettier changes its output across minor releases, and
+ * six of the files it would reformat are in this graph. So a prettier bump ends
+ * in a repo-wide reformat, a moved digest, and every stored PDF rebuilt for no
+ * visible change. That is why prettier is pinned to an exact version in the
+ * root package.json rather than ranged; treat raising it as a renderer change.
+ *
  * It is still the direction to err in. A re-render produces the document the
  * app is showing; a MISSED invalidation leaves a GC acting on a document this
  * system reports as current and knows is not. The rebuild is also no longer

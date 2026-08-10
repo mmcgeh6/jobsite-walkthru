@@ -1,0 +1,25 @@
+# Deliberately empty: every option is Prettier's default (printWidth 80,
+# double quotes, semicolons, trailing commas). The file exists for what its
+# PRESENCE does, not for what it says.
+#
+# Prettier searches upwards for a config and does NOT stop at the repository
+# root. Without this file the search escapes the checkout, so a `.prettierrc`
+# anywhere above it (a developer's home directory, a shared parent folder)
+# silently redefines the standard for every local run, while CI on a clean
+# runner keeps using the defaults. `format:check` is a required check inside
+# `verify`, so that would be a merge gate whose rules come from outside the
+# repository and differ per machine. An empty object terminates the search and
+# makes the gate hermetic.
+#
+# It does NOT make the repo immune to .editorconfig, which Prettier honours by
+# default and merges underneath whatever this file sets. Being empty, this file
+# overrides none of it. The reason that is acceptable and the parent-config case
+# is not: .editorconfig resolution stops at the git root, so such a file would
+# be committed here, visible in review, and the same for everyone. Adding one is
+# a decision about this repo's style; a stray config in someone's home directory
+# is not. If one ever lands, set the options it would otherwise dictate here.
+#
+# If a real option is ever wanted, add it here. Do not delete the file to
+# "clean up": it looks like it does nothing and is the only thing pinning the
+# gate to this repository.
+{}
