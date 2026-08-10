@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +37,23 @@ interface RootManifest {
 
 const manifest = (): RootManifest =>
   JSON.parse(read("package.json")) as RootManifest;
+
+/**
+ * What prettier itself decides about one path.
+ *
+ * Shells out rather than importing prettier, because `scripts` does not depend
+ * on it and adding a dependency here would rewrite pnpm-workspace.yaml
+ * wholesale. The binary is the workspace root's, which is where the only
+ * prettier in this repo lives.
+ */
+function fileInfo(relative: string): { ignored: boolean } {
+  const out = execFileSync(
+    path.join(repoRoot, "node_modules/.bin/prettier"),
+    ["--file-info", relative],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  return JSON.parse(out) as { ignored: boolean };
+}
 
 /**
  * The commands each step of one job runs, in step order.
@@ -251,18 +269,42 @@ describe("the formatting gate is pinned to this repository", () => {
     expect(declared).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
-  it("ignores the files a generator rewrites, so the gate blames the right person", () => {
-    // Each of these is rewritten wholesale by a command someone runs on purpose
-    // (`db generate`, `pnpm add`, codegen). Formatting them means the next
-    // person to run that command gets a red check for a file they never opened.
-    const ignore = read(".prettierignore");
-    for (const entry of [
-      "lib/db/drizzle/meta",
-      "pnpm-workspace.yaml",
-      "lib/api-zod/src/generated",
-      "lib/api-client-react/src/generated",
+  it("still has files left to check", () => {
+    // The assertion this replaced read .prettierignore as TEXT and checked the
+    // expected entries were present. Cross-model review pointed out that says
+    // nothing about what is EXCLUDED: appending `**` leaves every one of those
+    // entries in place, and `prettier --check .` then reports "All matched
+    // files use Prettier code style!" having opened nothing. Measured, before
+    // this test existed: the gate went green and the whole suite stayed green.
+    //
+    // So ask prettier what it actually resolves, rather than reading the file
+    // and reasoning about it. Run from the repository root on purpose: prettier
+    // resolves .prettierignore from the CWD, which is the same trap the `-w` in
+    // `pnpm -w run format` exists for.
+    for (const target of [
+      "package.json",
+      "artifacts/api-server/src/index.ts",
+      "artifacts/site-readiness/src/main.tsx",
+      "lib/api-spec/openapi.yaml",
+      "scripts/src/format-gate.test.ts",
     ]) {
-      expect(ignore.split("\n")).toContain(entry);
+      expect({ target, ...fileInfo(target) }).toMatchObject({ ignored: false });
+    }
+  });
+
+  it("exempts the files a generator rewrites, so the gate blames the right person", () => {
+    // Each of these is rewritten wholesale by a command someone runs on purpose
+    // (`db generate`, `pnpm add`, codegen, `shadcn add`). Formatting them means
+    // the next person to run that command gets a red check for a file they
+    // never opened. Asserted through prettier's own resolution rather than as
+    // text, so a renamed or reworded entry that stops matching is caught.
+    for (const target of [
+      "lib/db/drizzle/meta/_journal.json",
+      "pnpm-workspace.yaml",
+      "lib/api-zod/src/generated/api.ts",
+      "artifacts/site-readiness/src/components/ui/button.tsx",
+    ]) {
+      expect({ target, ...fileInfo(target) }).toMatchObject({ ignored: true });
     }
   });
 });
