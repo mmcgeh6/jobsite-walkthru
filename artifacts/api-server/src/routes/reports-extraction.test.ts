@@ -268,7 +268,9 @@ describe("the on-site date the pipeline persists", () => {
   // above this package's `lib`. Bumping that workspace-wide to save three
   // lines in a test is the wrong trade; the same trap bit `isWellFormed` on
   // the previous card.
-  const persistedReport = (): { walkthroughDate: string | null } | undefined => {
+  const persistedReport = ():
+    | { walkthroughDate: string | null }
+    | undefined => {
     for (let i = insertedValues.length - 1; i >= 0; i -= 1) {
       const v = insertedValues[i];
       if (typeof v === "object" && v !== null && "walkthroughDate" in v) {

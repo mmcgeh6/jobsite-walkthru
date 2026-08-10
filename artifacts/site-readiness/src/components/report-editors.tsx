@@ -1138,10 +1138,7 @@ function DeleteFindingButton({
   // delete costs two taps again, which is the same test that proves the
   // clear-before-write ordering.
   const failure = isError ? (
-    <p
-      role="alert"
-      className="text-sm font-medium text-destructive"
-    >
+    <p role="alert" className="text-sm font-medium text-destructive">
       {isConflict(error)
         ? "Somebody else edited this report while you had it open, so nothing was deleted. Reload the report and try again."
         : isNotFound(error)
