@@ -62,19 +62,29 @@ const APP_KEY = process.env.DROPBOX_APP_KEY;
 const APP_SECRET = process.env.DROPBOX_APP_SECRET;
 const REFRESH_TOKEN = process.env.DROPBOX_REFRESH_TOKEN;
 
-const ROOT_FOLDER = process.env.DROPBOX_ROOT_FOLDER ?? "/_Site Visits";
+// NO DEFAULT, and that is the whole point of the trap described above. This
+// line used to fall back to "/_Site Visits", so a truncated or absent value did
+// not stop the run, it silently redirected it at a folder nobody chose. Both
+// lookups then failed for the same uninteresting reason and the script reported
+// that the two namespaces behave identically, which is the opposite of the
+// truth. A default here cannot be right: the folder belongs to the client.
+const ROOT_FOLDER = process.env.DROPBOX_ROOT_FOLDER;
 
 const missing = [
   ["DROPBOX_APP_KEY", APP_KEY],
   ["DROPBOX_APP_SECRET", APP_SECRET],
   ["DROPBOX_REFRESH_TOKEN", REFRESH_TOKEN],
+  ["DROPBOX_ROOT_FOLDER", ROOT_FOLDER],
 ]
   .filter(([, v]) => !v)
   .map(([k]) => k);
 
 if (missing.length > 0) {
   console.error(`Missing: ${missing.join(", ")}`);
-  console.error("Put them in .env (gitignored) and re-run.");
+  console.error(
+    "Put them in .env (gitignored) and re-run. Quote DROPBOX_ROOT_FOLDER: it " +
+      "contains spaces, and sourcing an unquoted value truncates it at the first.",
+  );
   process.exit(1);
 }
 
