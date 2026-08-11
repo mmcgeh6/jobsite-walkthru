@@ -1,2 +1,5 @@
+# An authenticated internal field tool for Texas Metal Equipment. There is
+# nothing here for a crawler, and the report pages behind the login are client
+# jobsite data. index.html carries the matching noindex.
 User-agent: *
-Allow: /
+Disallow: /

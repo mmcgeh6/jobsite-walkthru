@@ -1,7 +1,8 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Redirect, useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
-import { HardHat, Loader2, AlertTriangle, LogIn } from "lucide-react";
+import { Loader2, AlertTriangle, LogIn } from "lucide-react";
+import { BrandPlate } from "@/components/brand-mark";
 import {
   useLogin,
   useGetCurrentUser,
@@ -75,14 +76,21 @@ export function Login() {
       <div className="w-full max-w-sm">
         {/* Brand */}
         <div className="flex items-center gap-3 mb-8">
-          <div className="bg-primary text-primary-foreground p-2.5 flex items-center justify-center">
-            <HardHat className="w-6 h-6" aria-hidden="true" />
-          </div>
+          {/* Bigger than the header's, on purpose. This is the one screen where
+              identity does work: it answers "is this the right app, is this
+              legitimate" before anyone types a password. */}
+          <BrandPlate glyphSize={28} padding="p-2.5" />
           <div className="flex flex-col">
-            <span className="font-bold text-base tracking-widest uppercase leading-none">
+            <span
+              className="font-bold text-base tracking-widest uppercase leading-none"
+              translate="no"
+            >
               Texas Metal
             </span>
-            <span className="text-xs text-muted-foreground font-mono leading-none mt-1">
+            <span
+              className="text-xs text-muted-foreground font-mono leading-none mt-1"
+              translate="no"
+            >
               Equipment Co.
             </span>
           </div>

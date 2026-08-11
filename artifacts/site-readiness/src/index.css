@@ -392,3 +392,20 @@
     }
   }
 }
+
+/*
+ * The brand mark is a mask painted with a background colour, so a browser that
+ * cannot do masks has nothing carving the glyph and paints the entire box in
+ * currentColor: a solid dark square where the mark should be, in the header of
+ * every screen. Support is wide, which is exactly why this would go unnoticed.
+ *
+ * Falling back to nothing is right rather than falling back to an image. The
+ * mark is decorative and every placement sits beside live text naming the
+ * company, so an absent glyph costs a reader nothing, while a black square
+ * costs them the header.
+ */
+@supports not ((mask-image: url("#m")) or (-webkit-mask-image: url("#m"))) {
+  [data-brand-mark] {
+    background: none;
+  }
+}

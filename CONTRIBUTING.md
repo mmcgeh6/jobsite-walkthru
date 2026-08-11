@@ -9,10 +9,10 @@ your first pull request.
 This is a **pnpm workspace**. The root `preinstall` script hard-fails any other
 package manager — `npm install` and `yarn` will not work, by design.
 
-| Tool | Version | Notes                                                                                                                                                                                                                                                                      |
-| ---- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Node | 22.18+  | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The Replit runtime pins Node 24 (`.replit`); local dev and the forthcoming CI target the 22.x line. |
-| pnpm | 10.x    | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0).                                                                                                                 |
+| Tool | Version | Notes                                                                                                                                                                                                                                                                                                       |
+| ---- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node | 22.18+  | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The production image is `node:22-bookworm-slim` (`artifacts/api-server/Dockerfile`), and local dev and CI target the same 22.x line. |
+| pnpm | 10.x    | Pinned to `pnpm@10.17.0` by `packageManager` in the root `package.json`, so `corepack enable` gives you exactly that version. This row used to say the pin was still to come; it arrived.                                                                                                                   |
 
 ```bash
 corepack enable          # makes the pnpm shim available on PATH
@@ -126,9 +126,13 @@ commits on your branch can be scratch — they get collapsed.
   `minimumReleaseAge: 1440` (a 24-hour quarantine on new npm releases). Do not
   lower it, disable it, or add packages to the exclude list to route around it.
   If a security fix is genuinely blocked by the window, raise it in review.
-- The upload and report endpoints have no authentication in front of them yet;
-  treat any change on those paths as security-sensitive and call it out in your
-  PR.
+- The upload and report endpoints are behind `requireAuth`, which
+  `artifacts/api-server/src/routes/index.ts` applies to `/projects`, `/jobs` and
+  `/reports` as a whole. This bullet used to say they had no authentication
+  "yet", which stopped being true when auth shipped and stayed here as a false
+  claim about the system. Treat any change on those paths as security-sensitive
+  and call it out in your PR: there is still no role model, so any signed-in PM
+  can reach any report.
 
 ## Definition of done
 

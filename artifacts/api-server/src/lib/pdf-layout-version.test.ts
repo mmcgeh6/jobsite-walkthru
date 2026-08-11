@@ -243,6 +243,12 @@ describe("PDF_LAYOUT_VERSION", () => {
   // changed when it reordered findings without touching the drawing code.
   it("digests exactly the modules the renderer reaches", () => {
     expect([...rendererClosure().keys()].sort()).toEqual([
+      // The brand mark's bytes, base64 in a generated module rather than a file
+      // read at runtime. Being in this list is the point: swapping the logo now
+      // invalidates every stored PDF by itself. An image loaded from disk would
+      // be invisible here, so the day Texas Metal supplies a vector, every
+      // delivered report would silently keep the old one.
+      "brand-mark.ts",
       "finding-order.ts",
       "logger.ts",
       "pdf-generator.ts",

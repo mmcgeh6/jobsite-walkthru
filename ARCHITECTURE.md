@@ -61,7 +61,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 
 - pdfkit must remain in `external[]` in `build.mjs` — bundling it breaks @swc/helpers resolution
 - After any `lib/api-spec/openapi.yaml` change, run codegen before touching frontend code
-- Video processing time scales with video length and has not been measured systematically; replit.md previously claimed 2–10 min while the upload screen tells users 1–3 min (`artifacts/site-readiness/src/pages/home.tsx`). Reconcile from real measurements during ClickUp card 86bb0vkrm (field testing). The frontend shows a visible loading state throughout.
+- Video processing time scales with video length and has not been measured systematically; ARCHITECTURE.md previously claimed 2–10 min while the upload screen tells users 1–3 min (`artifacts/site-readiness/src/pages/home.tsx`). Reconcile from real measurements during ClickUp card 86bb0vkrm (field testing). The frontend shows a visible loading state throughout.
 - Screenshots and PDFs are stored in `artifacts/api-server/uploads/` — this is ephemeral in development; use object storage for production persistence
 
 ## Pointers

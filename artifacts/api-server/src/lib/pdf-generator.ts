@@ -4,6 +4,7 @@ import { logger } from "./logger";
 import type { ReportDocument, ReportDocumentFinding } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
 import { calendarDayAt, formatCalendarDay } from "./report-dates";
+import { TME_MARK_PNG } from "./brand-mark";
 
 /**
  * The line a general contractor reads to tell two copies of one report apart.
@@ -152,6 +153,29 @@ const FINDING_CARD_GAP = 8;
  * that wraps adds `headingOverflow` on top of the 18, at both the draw and the
  * reserve, so the 234 quoted above is the one-line case and the floor.
  */
+/**
+ * Where Texas Metal's mark sits on page 1, and why the numbers are what they are.
+ *
+ * THE SLOT IS 90pt, NOT THE 54 THAT SIMPLY FITTING IT WOULD GIVE. pdfkit's
+ * default text width runs from the left margin to the right one, so a mark
+ * tucked against the right margin only gets what is left over. The supplied
+ * artwork is near square, so at 54pt it prints three quarters of an inch tall,
+ * which reads as a smudge on the document a general contractor receives.
+ *
+ * THE TEXT COLUMN IS DERIVED FROM THE SLOT, NOT GUESSED. Everything in the
+ * page 1 header is drawn at a fixed y, so a line that wraps does not push the
+ * line below it down, it lands on top of it. Measured before this constant
+ * existed: with no explicit width a project name of 69 characters printed
+ * straight over the logo, because an image elsewhere on the page does not move
+ * where text wraps, and at 76 it wrapped onto the walkthrough date. Narrowing
+ * the column alone makes the second failure MORE likely, not less, which is why
+ * the name is also clamped to one line at its call site.
+ */
+export const MARK_SLOT_PT = 90;
+const MARK_GUTTER_PT = 16;
+export const MARK_X = 612 - 60 - MARK_SLOT_PT; // letter width, right margin
+export const HEADER_TEXT_WIDTH = MARK_X - 60 - MARK_GUTTER_PT;
+
 const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18 + headingOverflow
 const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
 const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
@@ -368,6 +392,9 @@ export async function generatePdf(
       const pageWidth = doc.page.width - 120;
       const primaryColor: [number, number, number] = [30, 30, 30];
       const silverColor: [number, number, number] = [160, 160, 168];
+      // silverColor's legible sibling, for page 1 only. See the call site: the
+      // same grey clears 6:1 on the dark footer bar and only 2.6:1 on white.
+      const subtitleGray: [number, number, number] = [110, 110, 116];
       const lightGray: [number, number, number] = [245, 245, 247];
       const borderGray: [number, number, number] = [210, 210, 215];
 
@@ -406,17 +433,39 @@ export async function generatePdf(
       // TME header bar
       doc.rect(0, 0, doc.page.width, 8).fill(primaryColor);
 
+      // Texas Metal's mark, top right, as supplied. This is the one surface
+      // that gets the full artwork: it renders at print resolution from a
+      // 1447px source, where the chrome bevel it was drawn with actually reads.
+      // The app uses a reduced one-colour glyph because a bevel turns to mush
+      // below about 96px, and the app draws it at 16 to 28.
+      //
+      // The slot is 90pt, not the 54pt that simply fitting it against the right
+      // margin would give. At 54 the near-square mark renders about three
+      // quarters of an inch tall, which is a smudge rather than a logo on the
+      // document a general contractor reads.
+      doc.image(TME_MARK_PNG, MARK_X, 30, {
+        fit: [MARK_SLOT_PT, MARK_SLOT_PT],
+      });
+
       doc
         .fontSize(20)
         .fillColor(primaryColor)
         .font("Helvetica-Bold")
-        .text("SITE READINESS REPORT", 60, 30, { align: "left" });
+        .text("SITE READINESS REPORT", 60, 30, {
+          width: HEADER_TEXT_WIDTH,
+          align: "left",
+        });
 
       doc
         .fontSize(10)
-        .fillColor(silverColor)
+        // NOT silverColor, and the difference is a legibility floor rather than
+        // taste. That colour measures 2.6:1 against white, which is below the
+        // 4.5:1 needed for text and made the client's own name the least
+        // readable line on page 1. It survived because the same colour is
+        // legible in its other home, the dark footer bar, where it clears 6:1.
+        .fillColor(subtitleGray)
         .font("Helvetica")
-        .text("Texas Metal Equipment", 60, 55);
+        .text("Texas Metal Equipment", 60, 55, { width: HEADER_TEXT_WIDTH });
 
       // Project name & date
       doc.fontSize(13).fillColor(primaryColor).font("Helvetica-Bold");
@@ -425,7 +474,19 @@ export async function generatePdf(
       // here empty. The fallback is for a name written straight into the database,
       // which is the only remaining way to get one.
       const displayName = document.projectName.trim() || "Unnamed Project";
-      doc.text(displayName, 60, 80);
+      // EXPLICIT WIDTH AND A ONE LINE CLAMP, and both are load bearing. With no
+      // width, pdfkit lets text run from x=60 to the right margin at 552, which
+      // is 54pt PAST where the mark starts: measured, a 69 character project
+      // name printed straight over the logo and never wrapped, because an image
+      // elsewhere on the page does not change where text wraps. At 76 characters
+      // it did wrap, onto the walkthrough date below, which is drawn at a fixed
+      // y and does not move. The clamp is what makes the fixed rows beneath
+      // this one safe: measured, an 86 character name still ends on one line.
+      doc.text(displayName, 60, 80, {
+        width: HEADER_TEXT_WIDTH,
+        height: doc.currentLineHeight(),
+        ellipsis: true,
+      });
 
       if (document.walkthroughDate) {
         doc
