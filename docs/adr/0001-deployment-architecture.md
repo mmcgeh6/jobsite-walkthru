@@ -242,8 +242,11 @@ Render's read-only filesystem). Sync 2 created the API, whose first deploy hit
 is what establishes the order.
 
 **Decision: `render.yaml` is the source of truth for Render configuration, and
-applying it is a deliberate act rather than an automatic one.** Auto-sync stays
-off.
+applying it is a deliberate act rather than an automatic one.** Auto-sync is to
+be turned off. It is still enabled today: there is no Render API for that
+setting, so it is a dashboard action, and until someone takes it the only thing
+preventing an automatic unordered sync is the blueprint's error state, which is
+not a control.
 
 **Rejected: disconnecting the Blueprint.** It would leave the file as prose with
 nothing claiming to own the configuration, which is the state that produced this

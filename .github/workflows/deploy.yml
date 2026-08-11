@@ -13,9 +13,11 @@ name: Deploy
 # A Render blueprint sync is the OTHER way a deploy can start here, and it is
 # not ordered: Render redeploys every affected service at once, reading the file
 # at the tip of main rather than at a chosen commit, and re-running the preDeploy
-# migration with none of the checks below in front of it. That is why auto-sync
-# is off and why render.yaml's header ends its runbook by telling you to re-run
-# this workflow afterwards.
+# migration with none of the checks below in front of it. Auto-sync on the
+# blueprint is still ENABLED and needs turning off in the Render dashboard;
+# until then the only thing preventing that is the blueprint's error state,
+# which is not a control. render.yaml's header carries the runbook, and its last
+# step is re-running this workflow.
 
 on:
   push:
@@ -41,10 +43,11 @@ on:
       - ".prettierrc*"
       - "prettier.config.*"
       - ".github/**"
-      # Render never reads the committed file on its own: the blueprint is
-      # applied by hand, and has in fact never applied at all. So a change here
-      # cannot affect a running service, and deploying production for one would
-      # migrate the database and swap the live image for no change in behaviour.
+      # A change here cannot reach a running service through THIS workflow, so
+      # deploying production for one would migrate the database and swap the
+      # live image for no change in behaviour. The blueprint is applied by hand
+      # and has never applied at all. If its auto-sync ever does fire, it acts
+      # on its own schedule and this filter neither causes nor prevents it.
       # NOT the same argument as `scripts/**`, which stays out of this list: the
       # Docker context is the repository root, so scripts/ ships inside the
       # production image.

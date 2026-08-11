@@ -1,7 +1,8 @@
 # CLAUDE.md
 
 Entry point for coding agents. Operational facts only — how to run things and
-what not to break. For _why_ decisions were made, read [replit.md](./replit.md).
+what not to break. For _why_ decisions were made, read [replit.md](./replit.md)
+and [docs/adr/](./docs/adr/).
 For queued improvement work, read [plans/README.md](./plans/README.md).
 
 ## Project
@@ -47,24 +48,30 @@ Run from the repo root. `.env` column marks commands that need a database or env
 | `pnpm --filter @workspace/scripts run check:migrations`    | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
 | `pnpm --filter @workspace/scripts run check:render-config` | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)            | no                                             |
 
-**Manual gates, not in CI.** Three checks exist that `pnpm run test` cannot run,
-each because it needs something deliberately absent from the repo. They are easy
-to miss precisely because nothing reminds you, so they are listed here rather
-than only in the gotchas below.
+**Manual gates, not in CI.** Some checks cannot run under `pnpm run test`, each
+because it needs something deliberately absent from the repo. They are easy to
+miss precisely because nothing reminds you, so they are listed here rather than
+only in the gotchas below.
 
-| Gate                                                                        | What it proves                                                   | What it needs             | Exit when it cannot run |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------- | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`                     | Touch targets, layout and interaction feedback in a real browser | `PLAYWRIGHT_PACKAGE_ROOT` | `0` (see below)         |
-| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`               | The Dropbox sweeper's SQL actually executes                      | `PGLITE_PATH`             | `2`                     |
-| `RENDER_API_KEY=… pnpm --filter @workspace/scripts run check:render-config` | (future) `render.yaml` matches the live services                 | a Render credential       | not built yet           |
+| Gate                                                          | What it proves                                                   | What it needs             | Exit when it cannot run |
+| ------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------- | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser | `PLAYWRIGHT_PACKAGE_ROOT` | `0` (see below)         |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL actually executes                      | `PGLITE_PATH`             | `2`                     |
 
 The mobile gate exits `0` when it skips, which means a skip is indistinguishable
 from a pass in a pipeline. That is a defect, not a convention to copy: new gates
-exit `2` for "nothing was checked", the way the Dropbox one does.
+exit `2` for "nothing was checked", the way the Dropbox one does, and the way
+`check:render-config` does.
+
+**Nothing compares `render.yaml` to the live Render services.** That gate does
+not exist. `check:render-config` reads the file only, takes no credential, and
+passes on a file that has drifted from production; whether the two agree is
+answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then two gates for artifacts a compiler cannot check: the committed API
-clients must match `openapi.yaml`, and migrations must be ordered and immutable.
+every PR, then three gates for artifacts a compiler cannot check: the committed
+API clients must match `openapi.yaml`, migrations must be ordered and immutable,
+and `render.yaml` must be structurally sound.
 All of it is the `verify` check, which is required to merge to `main`. `verify`
 checks out at `fetch-depth: 0` because the migration gate diffs against the base
 branch. `format:check` runs first because it is the cheapest failure; the cost is
@@ -367,9 +374,11 @@ picks its own branch and would otherwise ship a feature branch to production.
 - **Editing `render.yaml` changes nothing on Render by itself.** It is the source
   of truth for Render _configuration_; this workflow is the source of truth for
   _deploys_ and their order. Applying the file is a manual act from the Render
-  dashboard, and the file's own header carries the runbook. Auto-sync is off on
-  purpose: Render applies a blueprint by redeploying every affected service at
-  once, in its own order, which is the race this workflow exists to prevent.
+  dashboard, and the file's own header carries the runbook. Auto-sync must be
+  off, because Render applies a blueprint by redeploying every affected service
+  at once, in its own order, which is the race this workflow exists to prevent.
+  It is still enabled: there is no Render API for that setting, so turning it
+  off is a dashboard action nobody has taken yet.
   Read that header before changing anything in the file, and read
   [docs/adr/0001-deployment-architecture.md](./docs/adr/0001-deployment-architecture.md)
   for why. The blueprint has never synced successfully, so **nothing in it has
@@ -392,4 +401,6 @@ column must carry its restore SQL in a comment.
 ## Pointers
 
 - [replit.md](./replit.md) — architecture decisions and their reasons.
+- [docs/adr/](./docs/adr/) - the deployment architecture record, and why
+  `render.yaml` is applied by hand rather than automatically.
 - [plans/README.md](./plans/README.md) — queued pre-work (not committed to git).

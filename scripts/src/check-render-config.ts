@@ -50,6 +50,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPair, isScalar, parseDocument, Scalar } from "yaml";
 
+/**
+ * Thrown by this module, and the only kind of error whose message `main` will
+ * print.
+ *
+ * Sanitising one throw site is a habit, not a property. The parse-error path
+ * was carefully redacted while `doc.toJS()` threw straight past it: an
+ * unresolved YAML alias throws with the alias NAME in the message, and an
+ * anchor name may contain the characters an API key is made of. Everything the
+ * yaml library throws is now described by its type instead of quoted.
+ */
+export class BlueprintError extends Error {
+  override readonly name = "BlueprintError";
+}
+
 export interface Violation {
   check:
     | "shape"
@@ -127,7 +141,7 @@ export const POSTGRES_MAJOR_VERSIONS: ReadonlySet<string> = new Set([
  * future message that interpolates a parsed value gets a type name, not the
  * value, unless the value is in this set.
  */
-const ECHOABLE = new Set([
+export const ECHOABLE: ReadonlySet<string> = new Set([
   "off",
   "on",
   "yes",
@@ -154,17 +168,57 @@ export function safeEcho(value: unknown): string {
   return `a ${typeof value}`;
 }
 
+/** A Render resource name, as Render accepts it. */
+export const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
+
 /**
- * A resource name is a Render identifier, not user content, so echoing one is
- * safe when it looks like one. A `fromDatabase.name` that does not is described
- * rather than printed, because a file malformed enough to put something else
- * there is a file whose contents are not to be trusted into a log.
+ * A Render identifier is not user content, so echoing one is safe when it
+ * actually looks like one. Anything else is described rather than printed,
+ * because a file malformed enough to put something else there is a file whose
+ * contents are not to be trusted into a permanent log.
+ *
+ * Every place this module echoes a name, a key or a path goes through one of
+ * these three helpers. That is the difference between an invariant and a habit:
+ * the first version applied a check like this to exactly one field, and a
+ * review then printed a secret in full through four of the others.
+ *
+ * The anchored pattern also rules out newlines, which matters for a second
+ * reason. An unvalidated name carrying a newline can forge a line that reads
+ * exactly like this gate's own diagnostic output.
+ *
+ * WHAT THIS DOES NOT PROMISE. A string that is ITSELF shaped like a Render
+ * identifier is echoed, and a token made only of letters, digits and hyphens
+ * under 63 characters is shaped like one. The property held here is "bounded
+ * and validated", not "provably not a secret", and the difference is worth
+ * stating rather than papering over: the identifier is what makes a message
+ * actionable, and describing every name as `services[0]` would trade a real
+ * cost for a guarantee this cannot honestly make. The leak paths that mattered
+ * were the unbounded ones, where a pasted dotenv line or a webhook path lands.
  */
-function safeName(value: unknown): string {
-  return typeof value === "string" &&
-    /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(value)
+export function safeName(value: unknown): string {
+  return typeof value === "string" && NAME_PATTERN.test(value)
     ? `'${value}'`
     : safeEcho(value);
+}
+
+/** An environment variable key, which may lead with an underscore. */
+export function safeKey(value: unknown): string | null {
+  return typeof value === "string" &&
+    /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value)
+    ? value
+    : null;
+}
+
+/**
+ * A route source. Bounded in length as well as character set: a path is a
+ * plausible carrier for bearer material (webhook receiver paths, signed
+ * callback paths), and the actionable part of a route message is the position
+ * rather than the path.
+ */
+export function safePath(value: unknown): string {
+  return typeof value === "string" && /^[A-Za-z0-9/_.*-]{1,64}$/.test(value)
+    ? `'${value}'`
+    : "a route source";
 }
 
 interface EnvVar {
@@ -178,6 +232,7 @@ interface Service {
   autoDeployTrigger?: unknown;
   envVars?: unknown;
   routes?: unknown;
+  headers?: unknown;
 }
 
 interface Database {
@@ -200,7 +255,11 @@ function label(
   collection: string,
   index: number,
 ): string {
-  return typeof named.name === "string"
+  // Validated, not merely present. A name is interpolated into four different
+  // messages, so an unvalidated one is four leak paths and a log-injection
+  // primitive. Falling back to the positional label loses nothing a reader
+  // needs: the index locates the entry just as well.
+  return typeof named.name === "string" && NAME_PATTERN.test(named.name)
     ? named.name
     : `${collection}[${index}]`;
 }
@@ -253,7 +312,7 @@ export function checkShape(doc: Blueprint): Violation[] {
     "services",
   );
   requireMappings(requireList(doc.databases, "databases"), "databases");
-  requireMappings(
+  const groups = requireMappings(
     requireList(doc.envVarGroups, "envVarGroups"),
     "envVarGroups",
   );
@@ -262,6 +321,17 @@ export function checkShape(doc: Blueprint): Violation[] {
     const name = label(service, "services", index);
     requireList(service.envVars, `${name}.envVars`);
     requireList(service.routes, `${name}.routes`);
+    requireList(service.headers, `${name}.headers`);
+  });
+
+  // Same treatment as a service's own list. Without it, a group whose envVars
+  // is a mapping is skipped by collectEnvVars and the gate reports green on a
+  // committed literal, which is the fail-open shape this check exists to end.
+  groups.forEach((group, index) => {
+    requireList(
+      group.envVars,
+      `${label(group, "envVarGroups", index)}.envVars`,
+    );
   });
 
   return violations;
@@ -277,8 +347,8 @@ function collectEnvVars(doc: Blueprint): { owner: string; envVar: EnvVar }[] {
       if (!isMapping(entry)) return;
       collected.push({
         owner:
-          typeof entry.key === "string"
-            ? `${owner} '${entry.key}'`
+          safeKey(entry.key) !== null
+            ? `${owner} '${safeKey(entry.key)}'`
             : `${owner} envVars[${index}]`,
         envVar: entry as EnvVar,
       });
@@ -330,13 +400,14 @@ export function checkCatchAllLast(services: unknown): Violation[] {
       const shadowed = routes
         .slice(routeIndex + 1)
         .map((r) => (isMapping(r) ? r.source : undefined))
-        .filter((s): s is string => typeof s === "string");
+        .filter((s) => s !== undefined)
+        .map(safePath);
 
       violations.push({
         check: "catch-all-last",
         message:
           `${name} declares the catch-all route '/*' at position ${routeIndex + 1} of ${routes.length}, ` +
-          `above ${shadowed.map((s) => `'${s}'`).join(", ")}.\n` +
+          `above ${shadowed.join(", ")}.\n` +
           `  Render matches routes in the order they are written here, not by specificity, so every\n` +
           `  request to those routes would be answered by the catch-all instead.\n` +
           `  For '/api/*' that means every API call returns index.html with status 200: the front end\n` +
@@ -394,6 +465,54 @@ export function checkUnownedValues(doc: Blueprint): Violation[] {
       });
     }
   }
+
+  return violations;
+}
+
+/**
+ * `services[].headers[].value` is a third way Render's schema lets a literal
+ * into this file, after `previewValue` and `envVarGroups`. There are no headers
+ * declared today, so the correct allowlist is empty and adding one is a
+ * deliberate claim that the value belongs in version control, exactly as for an
+ * environment variable.
+ */
+export const REPO_OWNED_HEADER_VALUES: ReadonlySet<string> = new Set([]);
+
+export function checkHeaderValues(services: unknown): Violation[] {
+  const violations: Violation[] = [];
+  if (!Array.isArray(services)) return violations;
+
+  services.forEach((rawService, index) => {
+    if (!isMapping(rawService)) return;
+    const headers = (rawService as Service).headers;
+    if (!Array.isArray(headers)) return;
+    const owner = label(rawService as Service, "services", index);
+
+    headers.forEach((rawHeader, headerIndex) => {
+      if (!isMapping(rawHeader)) return;
+      if (!("value" in rawHeader)) return;
+      // safeName, not safeKey: an HTTP header name allows hyphens and an
+      // environment variable key does not.
+      const raw = typeof rawHeader.name === "string" ? rawHeader.name : null;
+      if (raw !== null && REPO_OWNED_HEADER_VALUES.has(raw)) return;
+      const shown =
+        raw !== null && NAME_PATTERN.test(raw)
+          ? `'${raw}'`
+          : `headers[${headerIndex}]`;
+
+      violations.push({
+        check: "unowned-value",
+        message:
+          `${owner} sets a value on header ${shown}, ` +
+          `which is not in REPO_OWNED_HEADER_VALUES.\n` +
+          `  A header value is committed and delivered to the client the same way an environment\n` +
+          `  variable's is, and git history keeps it after any later edit. Response headers carry\n` +
+          `  bearer material in practice.\n` +
+          `  Fix: if the value is genuinely ours and not secret, add the header name to\n` +
+          `  REPO_OWNED_HEADER_VALUES in scripts/src/check-render-config.ts and say why.`,
+      });
+    });
+  });
 
   return violations;
 }
@@ -459,7 +578,13 @@ export function checkDeployTrigger(services: unknown): Violation[] {
  */
 export function checkAmbiguousScalars(text: string): Violation[] {
   const violations: Violation[] = [];
-  const doc = parseDocument(text, { keepSourceTokens: true });
+  // logLevel silent because `yaml` reports some conditions through
+  // process.emitWarning, which writes file content straight to stderr outside
+  // every console call in this program, so no test spy can observe it.
+  const doc = parseDocument(text, {
+    keepSourceTokens: true,
+    logLevel: "silent",
+  });
   const ambiguous = /^(off|on|yes|no)$/i;
 
   const lineOf = (offset: number): number =>
@@ -486,8 +611,14 @@ export function checkAmbiguousScalars(text: string): Violation[] {
   // reported as an ambiguous value, and so the message can name the key.
   const walk = (node: unknown): void => {
     if (isPair(node)) {
-      const key = isScalar(node.key) ? String(node.key.value) : "a key";
-      inspect(node.value, `'${key}'`);
+      // The key is file content, so it goes through the same allowlist as
+      // every other echoed identifier. The VALUE side is safe for a different
+      // reason: it is gated by an anchored pattern, so it can only ever be one
+      // of eight words.
+      inspect(
+        node.value,
+        isScalar(node.key) ? safeName(node.key.value) : "a key",
+      );
       walk(node.value);
       return;
     }
@@ -530,7 +661,7 @@ export function checkDanglingRefs(doc: Blueprint): Violation[] {
         check: "dangling-ref",
         message:
           `${owner} resolves from database ${safeName(target)}, which this file does not declare.\n` +
-          `  Declared databases: ${declared.size > 0 ? [...declared].map((d) => `'${d}'`).join(", ") : "none"}.\n` +
+          `  Declared databases: ${declared.size > 0 ? [...declared].map(safeName).join(", ") : "none"}.\n` +
           `  Render cannot resolve the reference, so the variable arrives empty. For DATABASE_URL that\n` +
           `  means the service starts and every query fails.\n` +
           `  Fix: correct the name, or declare the database under the top-level 'databases:' key.`,
@@ -597,7 +728,7 @@ export function checkImmutableFields(databases: unknown): Violation[] {
  * wrong with it.
  */
 export function checkRenderConfig(text: string): Violation[] {
-  const doc = parseDocument(text);
+  const doc = parseDocument(text, { logLevel: "silent" });
 
   if (doc.errors.length > 0) {
     // The parser's own message quotes the offending source line, and this file
@@ -605,22 +736,34 @@ export function checkRenderConfig(text: string): Violation[] {
     // is enough to find it.
     const first = doc.errors[0]!;
     const pos = first.linePos?.[0];
-    throw new Error(
+    throw new BlueprintError(
       pos
         ? `render.yaml is not valid YAML (line ${pos.line}, column ${pos.col})`
         : "render.yaml is not valid YAML",
     );
   }
 
-  const parsed = doc.toJS() as Blueprint | null;
+  // Inside the sanitised boundary on purpose: toJS throws on an unresolved
+  // alias, and the alias NAME is in that message.
+  let parsed: Blueprint | null;
+  try {
+    parsed = doc.toJS() as Blueprint | null;
+  } catch (error) {
+    throw new BlueprintError(
+      `render.yaml could not be resolved into a document (${
+        error instanceof Error ? error.name : typeof error
+      })`,
+    );
+  }
   if (!isMapping(parsed)) {
-    throw new Error("render.yaml did not parse to a mapping");
+    throw new BlueprintError("render.yaml did not parse to a mapping");
   }
 
   return [
     ...checkShape(parsed),
     ...checkCatchAllLast(parsed.services),
     ...checkUnownedValues(parsed),
+    ...checkHeaderValues(parsed.services),
     ...checkDeployTrigger(parsed.services),
     ...checkAmbiguousScalars(text),
     ...checkDanglingRefs(parsed),
@@ -631,10 +774,18 @@ export function checkRenderConfig(text: string): Violation[] {
 export const RENDER_YAML_PATH = "render.yaml";
 
 function main(): void {
-  const repoRoot = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../..",
-  );
+  // RENDER_CONFIG_ROOT exists so the tests can spawn this script exactly as CI
+  // spawns it, against a throwaway fixture, and assert the EXIT CODE. Nothing
+  // in production sets it. Same seam, and the same reason, as the optional
+  // `cwd` on check-migrations.ts's git access.
+  //
+  // Without it the exit codes are unreachable by any test, and the exit code is
+  // the only thing CI reads: turning `process.exit(1)` into `process.exit(0)`
+  // left the whole suite green while the gate reported success on a file with a
+  // real violation in it.
+  const repoRoot =
+    process.env.RENDER_CONFIG_ROOT ??
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
   let text: string;
   try {
@@ -657,7 +808,13 @@ function main(): void {
   } catch (error) {
     console.error(
       `check-render-config: NOTHING was checked.\n` +
-        `  ${error instanceof Error ? error.message : "render.yaml could not be read as a blueprint"}`,
+        `  ${
+          error instanceof BlueprintError
+            ? error.message
+            : `render.yaml could not be read as a blueprint (${
+                error instanceof Error ? error.name : typeof error
+              })`
+        }`,
     );
     process.exit(2);
   }

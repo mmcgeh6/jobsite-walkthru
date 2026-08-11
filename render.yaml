@@ -9,48 +9,61 @@
 # EDITING THIS FILE CHANGES NOTHING ON RENDER BY ITSELF.
 # ---------------------------------------------------------------------------
 #
-# That sentence is true today and stays true, which is why it is the one written
-# here. An earlier version of this header described a *state* ("this file is
-# documentation, not configuration"); states go stale and that one did.
+# That sentence is true today and stays true, which is why it is the one
+# written here. An earlier version of this header described a *state* ("this
+# file is documentation, not configuration"). States go stale and that one did.
 #
 # This file is the source of truth for Render CONFIGURATION.
 # `.github/workflows/deploy.yml` is the source of truth for DEPLOYS, and for
-# their ORDER. Those are different jobs and neither one covers the other.
+# their ORDER. Those are different jobs and neither covers the other.
 #
-# Applying this file is a deliberate act, performed by hand from the Render
-# dashboard (blueprint `exs-d9hdotmq1p3s739o8050`). Auto-sync is off on purpose:
-# Render applies a blueprint by redeploying every affected service at once, in
-# its own order, which is precisely the race deploy.yml exists to prevent. The
-# API must deploy first because its deploy carries the schema migration.
+# NOTHING HERE HAS EVER BEEN APPLIED. Blueprint `exs-d9hdotmq1p3s739o8050` has
+# attempted exactly two syncs, both on 2026-07-24, both errored, and none since,
+# including on 2026-07-28 when this file changed. The live services were
+# configured by hand. Treat this file as what production SHOULD be, and read the
+# Render dashboard for what it currently IS.
 #
-# Do not trust this file against production by reading it. Ask:
+# Applying it must be a deliberate act, performed by hand from the dashboard,
+# because Render applies a blueprint by redeploying every affected service at
+# once, in its own order. That is precisely the race deploy.yml exists to
+# prevent: the API must deploy first, since its deploy carries the schema
+# migration.
+#
+# THE BLUEPRINT'S AUTO-SYNC IS STILL ENABLED AND NEEDS TURNING OFF. There is no
+# Render API for that setting, so it is a dashboard action nobody has taken.
+# Until they do, the only thing stopping an automatic unordered sync is that the
+# blueprint has been in an error state since 2026-07-24, which is not a control.
+#
+# HOW TO CHECK THIS FILE:
 #
 #   pnpm --filter @workspace/scripts run check:render-config
 #
-# The structural half of that gate runs in CI on every PR. The half that
-# compares these values against the live services needs a Render credential and
-# is run by hand. A green gate is the only proof that this file matches
-# production; this comment is not one, and cannot become one.
+# That runs in CI on every PR and checks the FILE: route order, that no value is
+# committed that this repository does not own, that every service states its
+# deploy trigger, that scalars are unambiguous, that references resolve. It does
+# NOT compare anything against the live services, and nothing does yet. Whether
+# this file matches production is answered only by reading the dashboard.
 #
 # APPLYING THE BLUEPRINT (one-time, and after any change to this file):
-#   1. Run the gate above. Never sync on a red gate: a sync writes THIS file
-#      over production, so unreviewed drift gets applied rather than reported.
-#   2. Confirm no deploy is in flight (GitHub Actions > Deploy, and Render).
-#   3. Sync from the Render dashboard. This redeploys BOTH services at once,
-#      unordered, and re-runs the preDeploy migration against production.
-#   4. Immediately re-run Actions > Deploy > "Run workflow" on `main`, which
+#   1. Run the check above. Never sync on a red result: a sync writes THIS file
+#      over production, so a problem here gets applied rather than reported.
+#   2. Read the live services in the dashboard and compare them to this file by
+#      hand. The gate cannot do this for you.
+#   3. Confirm no deploy is in flight (GitHub Actions > Deploy, and Render).
+#   4. Sync from the dashboard, then turn auto-sync OFF. The sync redeploys BOTH
+#      services at once, unordered, and re-runs the preDeploy migration.
+#   5. Immediately re-run Actions > Deploy > "Run workflow" on `main`, which
 #      redeploys API-then-static in the order that is actually safe.
-#   Step 4 is the one nobody reconstructs under pressure. It is why ordered
+#   Step 5 is the one nobody reconstructs under pressure. It is why ordered
 #   deploys survive a sync.
 #
 # `sync: false` on an environment variable means THIS REPOSITORY DOES NOT OWN
 # THE VALUE, either because it is a secret or because it belongs to the client
-# and they may change it without us. Render ignores those entries when
-# updating an existing blueprint, so declaring one commits no value and changes
-# nothing live; it records that the variable exists. One consequence worth
-# knowing before anyone relinks a blueprint: on INITIAL creation Render prompts
-# for every `sync: false` value, and several of these are held only in the
-# dashboard.
+# and they may change it without us. Render ignores those entries when updating
+# an existing blueprint, so declaring one commits no value and changes nothing
+# live; it records that the variable exists. One consequence worth knowing
+# before anyone relinks a blueprint: on INITIAL creation Render prompts for
+# every `sync: false` value, and several of these are held only in the dashboard.
 services:
   # --- API + pipeline (Docker) ---------------------------------------------
   - name: tme-site-visit-api
@@ -108,7 +121,7 @@ services:
     type: web
     runtime: static
     # Render auto-installs the pnpm workspace before this runs; don't `corepack
-    # enable` (it fails re-linking pnpm on Render's read-only FS — EROFS). That
+    # enable` (it fails re-linking pnpm on Render's read-only FS, EROFS). That
     # exact build command is what failed the only two blueprint syncs this
     # project has ever had, on 2026-07-24.
     buildCommand: pnpm --filter @workspace/site-readiness run build

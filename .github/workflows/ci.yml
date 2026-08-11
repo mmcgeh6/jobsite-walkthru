@@ -127,13 +127,15 @@ jobs:
       # environment variables that actually existed and named a deprecated
       # field. Nothing failed, because nothing was looking.
       #
-      # This checks the FILE, not production: route ordering, that no variable
-      # carries a literal value unless this repo owns it, that every service
-      # states its deploy trigger, that no `off`/`on` is left unquoted, and that
-      # every database reference resolves. Comparing against the live services
-      # needs a Render credential, which this job deliberately does not have and
-      # must not get: deploy.yml scopes that key to its two deploy steps
-      # precisely so a compromised dependency cannot read it from `pnpm install`.
+      # This checks the FILE, not production. The authoritative list of what it
+      # checks is the header of scripts/src/check-render-config.ts; repeating it
+      # here would give it a second copy to rot.
+      #
+      # Comparing against the live services needs a Render credential, which this
+      # job deliberately does not have and must not get: deploy.yml scopes that
+      # key to the individual steps that need it, rather than to the job,
+      # precisely so a compromised dependency cannot read it from the
+      # environment of `pnpm install`.
       #
       # The most valuable of these is route ordering. Render matches routes in
       # file order, so moving the `/*` catch-all above the `/api/*` rewrite

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, parseDocument } from "yaml";
 import type { Blueprint, Violation } from "./check-render-config.js";
 import {
+  ECHOABLE,
   LITERAL_VALUE_FIELDS,
   POSTGRES_MAJOR_VERSIONS,
   REPO_OWNED_VALUES,
@@ -13,6 +16,7 @@ import {
   checkCatchAllLast,
   checkDanglingRefs,
   checkDeployTrigger,
+  checkHeaderValues,
   checkImmutableFields,
   checkRenderConfig,
   checkShape,
@@ -167,10 +171,43 @@ describe("checkShape", () => {
     expect(checkShape({ services: [{ name: "api" }] })).toEqual([]);
   });
 
+  it("rejects routes written as a mapping", () => {
+    // The twin of the envVars case, and the one that matters most: a mapping
+    // here makes checkCatchAllLast return [] and report green.
+    const found = checkShape({
+      services: [{ name: "web", routes: { "/*": "/index.html" } }],
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("web.routes");
+  });
+
+  it("rejects databases written as a mapping", () => {
+    const found = checkShape({ databases: { name: "db" } });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("databases");
+  });
+
+  it("rejects an envVarGroup whose envVars is a mapping", () => {
+    // Without this branch the group is skipped by collectEnvVars and a
+    // committed literal inside it reports green.
+    const found = checkShape({
+      envVarGroups: [{ name: "shared", envVars: { TOKEN: "abcd" } }],
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("shared.envVars");
+  });
+
   it("never prints the offending content", () => {
-    const found = checkShape({ services: { name: "SENTINEL-9f3a" } });
-    expect(found[0]!.message).toContain("services");
-    expect(found[0]!.message).not.toContain("SENTINEL-9f3a");
+    // Deliberately the LIST shape. An earlier version of this test used
+    // `services` as a mapping, where requireList returns before label() is ever
+    // called, so the sentinel was unreachable by construction and the assertion
+    // could not fail. The suite certified an invariant it did not test.
+    const found = checkShape({
+      services: [{ name: "sk-live/SENTINEL 9f3a=", envVars: "x" }],
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("envVars");
+    expect(found[0]!.message).not.toContain("SENTINEL");
   });
 });
 
@@ -543,19 +580,23 @@ describe("checkRenderConfig", () => {
       checkRenderConfig(EVERY_PROBLEM).map((v) => v.check),
     );
 
-    // Every member of the Violation["check"] union. Adding a variant to that
-    // union without adding it here fails the type check on this array.
-    const allChecks: ReadonlyArray<Violation["check"]> = [
-      "shape",
-      "catch-all-last",
-      "unowned-value",
-      "deploy-trigger",
-      "ambiguous-scalar",
-      "dangling-ref",
-      "immutable-field",
-    ];
+    // A Record KEYED BY the union, not an array of its members. The array this
+    // replaced was inert: a review added an eighth variant plus a check that
+    // emitted it, gave it no instance in the fixture, and both typecheck and
+    // the whole suite stayed green. TypeScript does not exhaustiveness-check an
+    // array literal; it does check that a Record has every key (TS2741), and it
+    // rejects a stale extra key too, so the list cannot drift either way.
+    const allChecks: Record<Violation["check"], true> = {
+      shape: true,
+      "catch-all-last": true,
+      "unowned-value": true,
+      "deploy-trigger": true,
+      "ambiguous-scalar": true,
+      "dangling-ref": true,
+      "immutable-field": true,
+    };
 
-    for (const check of allChecks) {
+    for (const check of Object.keys(allChecks) as Violation["check"][]) {
       expect(
         emitted.has(check),
         `${check} has no instance in the fixture`,
@@ -604,4 +645,237 @@ describe("checkRenderConfig", () => {
       expect(message).not.toContain("SENTINEL-9f3a");
     },
   );
+});
+
+/**
+ * The gate as CI actually runs it: a spawned process, judged by its exit code.
+ *
+ * Everything above imports the checks directly, which cannot see main() at all.
+ * A review proved what that costs. Changing `process.exit(1)` to
+ * `process.exit(0)` left 121 tests green while the CI step reported success on
+ * a file with a real violation, and breaking the direct-invocation guard made
+ * the script print nothing and exit 0, again with the suite green.
+ *
+ * Exit codes are asserted exactly, never as `not.toBe(0)`, because 1 and 2 mean
+ * different things: 1 is "checked, found problems" and 2 is "checked nothing".
+ * Collapsing them is how a gate that never ran reads as a gate that passed.
+ */
+describe("the gate as a process", () => {
+  const tsx = path.join(repoRoot, "scripts/node_modules/.bin/tsx");
+  const script = path.join(repoRoot, "scripts/src/check-render-config.ts");
+
+  const run = (root?: string) =>
+    spawnSync(tsx, [script], {
+      encoding: "utf8",
+      env: root ? { ...process.env, RENDER_CONFIG_ROOT: root } : process.env,
+    });
+
+  const withFixture = <T>(
+    contents: string | null,
+    fn: (root: string) => T,
+  ): T => {
+    const dir = mkdtempSync(path.join(tmpdir(), "render-gate-"));
+    try {
+      if (contents !== null) {
+        writeFileSync(path.join(dir, "render.yaml"), contents);
+      }
+      return fn(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("runs main at all, and exits 0 on the committed file", () => {
+    const result = run();
+    // The stdout assertion is the load-bearing half. A broken invocation guard
+    // skips main() entirely, prints nothing, and exits 0, so a status-only
+    // assertion is a dead instrument for exactly the failure it should catch.
+    expect(result.stdout).toContain("check-render-config: shape, routes");
+    expect(result.stdout).toContain(
+      "did not compare anything against the live",
+    );
+    expect(result.status).toBe(0);
+  });
+
+  it("exits 1, not 0, when the file has a violation", () => {
+    withFixture("services:\n  - name: web\n", (root) => {
+      const result = run(root);
+      expect(result.stderr).toContain("[deploy-trigger]");
+      expect(result.status).toBe(1);
+    });
+  });
+
+  it("exits 2, not 1 and not 0, when the file cannot be read", () => {
+    withFixture(null, (root) => {
+      const result = run(root);
+      expect(result.stderr).toContain("NOTHING was checked");
+      expect(result.status).toBe(2);
+    });
+  });
+
+  it("exits 2 on malformed yaml, without quoting the source line", () => {
+    withFixture("a: [SENTINEL-9f3a, }\n", (root) => {
+      const result = run(root);
+      expect(result.stderr).toContain("not valid YAML");
+      expect(result.status).toBe(2);
+      // The parser quotes the offending line in its own message. This is the
+      // guarantee asserted at the PROCESS boundary, which is where the CI log
+      // entry is actually written.
+      expect(result.stderr).not.toContain("SENTINEL-9f3a");
+      expect(result.stdout).not.toContain("SENTINEL-9f3a");
+    });
+  });
+
+  it("does not leak an alias name through a throw the parser owns", () => {
+    // An unresolved alias is NOT collected into doc.errors: it throws out of
+    // doc.toJS() with the alias name in the message, straight past the
+    // carefully redacted parse-error path. Anchor names allow the characters an
+    // API key is made of.
+    withFixture("services: *SENTINEL-9f3a\n", (root) => {
+      const result = run(root);
+      expect(result.stderr).toContain("NOTHING was checked");
+      expect(result.status).toBe(2);
+      expect(result.stderr).not.toContain("SENTINEL-9f3a");
+    });
+  });
+
+  it("does not leak file content through a parser warning", () => {
+    // `yaml` reports some conditions with process.emitWarning, which writes to
+    // stderr outside every console call in this program, so no in-process spy
+    // can see it. A complex mapping key is one such condition.
+    withFixture("? [SENTINEL-9f3a]\n: 1\n", (root) => {
+      const result = run(root);
+      expect(result.stderr + result.stdout).not.toContain("SENTINEL-9f3a");
+    });
+  });
+});
+
+/**
+ * One case per field a review proved could print file content verbatim. Each
+ * asserts something positive first, so none of them can pass against an empty
+ * message.
+ */
+describe("no message echoes file content", () => {
+  const SENTINEL = "sk-live/SENTINEL 9f3a=";
+
+  it("not a service name, on the deploy-trigger path", () => {
+    const found = checkDeployTrigger([{ name: SENTINEL }]);
+    expect(found[0]!.message).toContain("autoDeployTrigger");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("not a database name, on the immutable-field path", () => {
+    const found = checkImmutableFields([{ name: SENTINEL }]);
+    expect(found[0]!.message).toContain("postgresMajorVersion");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("not an env var key", () => {
+    const found = checkUnownedValues({
+      services: [
+        {
+          name: "api",
+          autoDeployTrigger: "off",
+          envVars: [{ key: `${SENTINEL}=x`, value: "y" }],
+        },
+      ],
+    });
+    expect(found[0]!.message).toContain("REPO_OWNED_VALUES");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("not a route source", () => {
+    const found = checkCatchAllLast([
+      {
+        name: "web",
+        routes: [
+          { source: "/*", destination: "/index.html" },
+          { source: `/hook/${SENTINEL}`, destination: "/x" },
+        ],
+      },
+    ]);
+    expect(found[0]!.message).toContain("catch-all");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("not a declared database name, alongside a safe target", () => {
+    const found = checkDanglingRefs({
+      services: [
+        {
+          name: "api",
+          envVars: [{ key: "DATABASE_URL", fromDatabase: { name: "typo" } }],
+        },
+      ],
+      databases: [{ name: SENTINEL }],
+    });
+    expect(found[0]!.message).toContain("typo");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("not a mapping key on the ambiguous-scalar path", () => {
+    const found = checkAmbiguousScalars(`"${SENTINEL}": off\n`);
+    expect(found[0]!.message).toContain("unquoted scalar");
+    expect(found[0]!.message).not.toContain(SENTINEL);
+  });
+
+  it("does not let a name forge a line of this gate's own output", () => {
+    // A newline in an unvalidated name lets a file write what looks like a
+    // diagnostic. The anchored allowlist rules newlines out.
+    const found = checkDeployTrigger([
+      { name: "web\n[unowned-value] nothing to see here" },
+    ]);
+    expect(found[0]!.message).not.toContain("[unowned-value]");
+  });
+});
+
+describe("checkHeaderValues", () => {
+  it("rejects a literal on a response header", () => {
+    // The third door for a committed literal, after previewValue and
+    // envVarGroups. Render's schema declares header as {path, name, value}.
+    const found = checkHeaderValues([
+      {
+        name: "web",
+        headers: [{ path: "/*", name: "X-Token", value: "abcd" }],
+      },
+    ]);
+    expect(found).toHaveLength(1);
+    expect(found[0]!.check).toBe("unowned-value");
+  });
+
+  it("accepts a service with no headers", () => {
+    expect(checkHeaderValues([{ name: "web" }])).toEqual([]);
+  });
+
+  it("does not echo the header value", () => {
+    const found = checkHeaderValues([
+      { name: "web", headers: [{ name: "X-Token", value: "SENTINEL-9f3a" }] },
+    ]);
+    expect(found[0]!.message).toContain("X-Token");
+    expect(found[0]!.message).not.toContain("SENTINEL-9f3a");
+  });
+});
+
+describe("ECHOABLE", () => {
+  it("pins the set of values this program will ever echo", () => {
+    // Widening this set is what turns "never prints a secret" from a property
+    // of the program back into a property of each message someone remembers to
+    // write carefully. It should take a deliberate edit to a test.
+    expect([...ECHOABLE].sort()).toEqual([
+      "checksPass",
+      "commit",
+      "false",
+      "no",
+      "off",
+      "on",
+      "true",
+      "yes",
+    ]);
+    for (const value of ECHOABLE) expect(safeEcho(value)).toBe(`"${value}"`);
+  });
+
+  it("reduces absent and boolean values rather than dropping them", () => {
+    expect(safeEcho(undefined)).toBe("nothing");
+    expect(safeEcho(null)).toBe("null");
+    expect(safeEcho(true)).toBe("true");
+  });
 });
