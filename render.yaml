@@ -29,10 +29,17 @@
 # prevent: the API must deploy first, since its deploy carries the schema
 # migration.
 #
-# THE BLUEPRINT'S AUTO-SYNC IS STILL ENABLED AND NEEDS TURNING OFF. There is no
-# Render API for that setting, so it is a dashboard action nobody has taken.
-# Until they do, the only thing stopping an automatic unordered sync is that the
-# blueprint has been in an error state since 2026-07-24, which is not a control.
+# AUTO-SYNC IS OFF, since 2026-08-11. The blueprint reads `autoSync: false` and
+# `status: paused`, so no push to `main` can apply this file on its own. That is
+# a real control, unlike the error state it replaces.
+#
+# It was turned off through `PATCH /v1/blueprints/{id}`, which is undocumented:
+# the endpoint answers `OPTIONS` with `Allow: GET` and accepts a PATCH anyway.
+# Do not read that as an invitation. A PATCH here changes live infrastructure,
+# and this one was sent while probing whether the endpoint existed at all.
+# Since it was paused, `GET /v1/blueprints/{id}` returns 500 while
+# `GET /v1/blueprints` still lists it correctly; that is a Render API quirk on
+# the paused state, not a broken blueprint.
 #
 # HOW TO CHECK THIS FILE:
 #

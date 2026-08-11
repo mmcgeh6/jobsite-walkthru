@@ -376,11 +376,12 @@ picks its own branch and would otherwise ship a feature branch to production.
 - **Editing `render.yaml` changes nothing on Render by itself.** It is the source
   of truth for Render _configuration_; this workflow is the source of truth for
   _deploys_ and their order. Applying the file is a manual act from the Render
-  dashboard, and the file's own header carries the runbook. Auto-sync must be
-  off, because Render applies a blueprint by redeploying every affected service
-  at once, in its own order, which is the race this workflow exists to prevent.
-  It is still enabled: there is no Render API for that setting, so turning it
-  off is a dashboard action nobody has taken yet.
+  dashboard, and the file's own header carries the runbook. Auto-sync is OFF as
+  of 2026-08-11 (`autoSync: false`, `status: paused`), because Render applies a
+  blueprint by redeploying every affected service at once, in its own order,
+  which is the race this workflow exists to prevent. Read the blueprint through
+  `GET /v1/blueprints`, not `GET /v1/blueprints/{id}`: the second returns 500
+  for a paused blueprint.
   Read that header before changing anything in the file, and read
   [docs/adr/0001-deployment-architecture.md](./docs/adr/0001-deployment-architecture.md)
   for why. The blueprint has never synced successfully, so **nothing in it has

@@ -14,10 +14,9 @@ name: Deploy
 # not ordered: Render redeploys every affected service at once, reading the file
 # at the tip of main rather than at a chosen commit, and re-running the preDeploy
 # migration with none of the checks below in front of it. Auto-sync on the
-# blueprint is still ENABLED and needs turning off in the Render dashboard;
-# until then the only thing preventing that is the blueprint's error state,
-# which is not a control. render.yaml's header carries the runbook, and its last
-# step is re-running this workflow.
+# blueprint is OFF as of 2026-08-11, so that cannot start on its own; applying
+# the blueprint is a deliberate act. render.yaml's header carries the runbook,
+# and its last step is re-running this workflow.
 
 on:
   push:
