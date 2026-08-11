@@ -156,8 +156,21 @@ export function canRequestDropboxPush(state: DropboxSyncState): boolean {
   return state === "stuck";
 }
 
-/** Why the push control is unavailable, in words a PM can act on. */
+/**
+ * Why the push control is unavailable, in words a PM can act on.
+ *
+ * Null EXACTLY when a push is allowed, and that pairing is enforced here rather
+ * than left to the four cases below lining up with `canRequestDropboxPush` by
+ * hand. The two functions answer the same question from opposite sides, and the
+ * failure mode of letting them drift is a disabled control that explains
+ * nothing, which this repo's UI rules name outright.
+ *
+ * The catch-all is not padding. Add a sixth state on the server and it is not
+ * pushable, so without a sentence here a PM would get a dead button and no
+ * reason; a vague reason is worse than a specific one and far better than none.
+ */
 export function pushUnavailableReason(state: DropboxSyncState): string | null {
+  if (canRequestDropboxPush(state)) return null;
   switch (state) {
     case "off":
       return "Dropbox delivery is not switched on for this site.";
@@ -170,7 +183,7 @@ export function pushUnavailableReason(state: DropboxSyncState): string | null {
       // own, and the panel shows when.
       return "This report is already being retried automatically.";
     default:
-      return null;
+      return "This report cannot be sent again right now.";
   }
 }
 

@@ -242,7 +242,12 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   be this panel's own version of the failure it exists to
                   prevent: a sentence about the client's deliverable that is not
                   a reading of anything. */}
-              {ACCEPTED_MESSAGE[push.data.state]}
+              {/* Guarded the same way the presentation table is, and for the
+                  same reason: a newer server can report a state this bundle has
+                  never heard of, and an undefined here would announce nothing
+                  at all to a screen reader waiting on the outcome. */}
+              {ACCEPTED_MESSAGE[push.data.state] ??
+                "Recorded. The panel above shows where it stands."}
             </span>
           )}
         </p>

@@ -197,6 +197,16 @@ describe("pushUnavailableReason", () => {
     }
   });
 
+  it("still gives a reason for a state nobody has written a sentence for", () => {
+    // A sixth state added on the server is not pushable, so without a catch-all
+    // a PM gets a dead button and no explanation. Asserted with a value outside
+    // the union on purpose: the point is what happens when this file is older
+    // than the server.
+    const future = "quarantined" as DropboxSyncState;
+    expect(canRequestDropboxPush(future)).toBe(false);
+    expect(pushUnavailableReason(future)).toBeTruthy();
+  });
+
   it("explains the off case in terms of the site, not the report", () => {
     // The PM has done nothing wrong and nothing they do to this report will
     // help, so the sentence has to point away from it.
