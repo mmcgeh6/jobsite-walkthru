@@ -129,7 +129,14 @@ export function DropboxDelivery({ report }: { report: Report }) {
   // Rendering a panel that says nothing is worse than rendering none.
   if (!sync) return null;
 
-  const { label, detail, Icon, tone } = PRESENTATION[sync.state];
+  // An unknown state means a newer server than this bundle, not a broken
+  // report. A deployed bundle outlives the server it talks to, and enum values
+  // are additive everywhere else in this spec, so indexing straight into the
+  // table and destructuring would throw on the next state anyone adds and take
+  // the whole report page with it.
+  const presentation = PRESENTATION[sync.state];
+  if (!presentation) return null;
+  const { label, detail, Icon, tone } = presentation;
 
   return (
     <section
@@ -166,7 +173,11 @@ export function DropboxDelivery({ report }: { report: Report }) {
         <Button
           type="button"
           variant="outline"
-          className="w-full rounded-none font-bold uppercase tracking-widest"
+          // min-h-11 is redundant against the primitive, which carries it on
+          // every size, and it is here for the reason the other ~35 call sites
+          // on this page carry it: components/ui is a vendored fork, and these
+          // lines are what holds the floor the day someone re-vendors it.
+          className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
           disabled={!sync.can_push || push.isPending}
           // Associated with the sentence underneath, so the reason travels with
           // the control rather than only sitting near it.
@@ -177,7 +188,14 @@ export function DropboxDelivery({ report }: { report: Report }) {
           // that a screen reader reaches while reading the panel, and the device
           // this runs on is a phone in a gloved hand. A focusable button that
           // accepts a tap and does nothing is the worse failure of the two.
-          aria-describedby={sync.push_unavailable_reason ? reasonId : undefined}
+          // Gated on the SAME condition the paragraph is, or the reference
+          // dangles for the duration of the request: the reason unmounts while
+          // the push is in flight and the attribute would still point at it.
+          aria-describedby={
+            sync.push_unavailable_reason && !push.isPending
+              ? reasonId
+              : undefined
+          }
           onClick={() => push.mutate({ reportId: report.id })}
         >
           {push.isPending ? (

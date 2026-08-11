@@ -133,18 +133,27 @@ export function deriveDropboxSyncStatus(
 /**
  * Whether a PM may ask for this report to be pushed again.
  *
- * `stuck` is the case that cannot be recovered any other way, and it is the
- * reason the button exists. `retrying` is allowed too: a PM who knows the
- * outage is over should not have to wait out a backoff curve that may be hours
- * long by then.
+ * EXACTLY ONE STATE, and the narrowing was a correction rather than caution.
+ * `retrying` was allowed at first, on the reasoning that a PM who knows an
+ * outage is over should not wait out a backoff curve. Review found what that
+ * costs: `retry_after` carries three meanings on one column, and one of them is
+ * the LEASE held while an upload is in flight. Nothing in this layer can tell a
+ * lease from a backoff, so reviving a retrying report can clear a lease out
+ * from under a sync that is still running, and the report is then claimable by
+ * the next tick while the first upload is still writing.
  *
- * `pending` is refused on purpose rather than being made a no-op. It already
- * means "queued", so a button there does nothing while looking like it did
- * something, and a control that lies about having worked is worse than one that
- * explains why it is unavailable.
+ * Nothing is really lost. A retrying report is coming back on its own; a stuck
+ * one is not, and this card's acceptance criterion names that as the case that
+ * "cannot be recovered any other way today". The panel shows a retrying report
+ * when its next attempt is due instead of offering a button.
+ *
+ * `pending` is refused on purpose rather than made a no-op. It already means
+ * queued, so a button there does nothing while looking like it did something,
+ * and a control that lies about having worked is worse than one that explains
+ * why it is unavailable.
  */
 export function canRequestDropboxPush(state: DropboxSyncState): boolean {
-  return state === "stuck" || state === "retrying";
+  return state === "stuck";
 }
 
 /** Why the push control is unavailable, in words a PM can act on. */
@@ -156,6 +165,10 @@ export function pushUnavailableReason(state: DropboxSyncState): string | null {
       return "Dropbox already has this version.";
     case "pending":
       return "This report is already queued to be sent.";
+    case "retrying":
+      // Not a refusal a PM should try to work around. It is coming back on its
+      // own, and the panel shows when.
+      return "This report is already being retried automatically.";
     default:
       return null;
   }

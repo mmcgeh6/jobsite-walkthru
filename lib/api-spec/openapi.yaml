@@ -1180,9 +1180,12 @@ paths:
         and its configured root folder, so a caller cannot choose where anything
         is written.
 
-        Allowed only from the `stuck` and `retrying` states. `pending` already
-        means queued, so a control there would do nothing while appearing to
-        work.
+        Allowed only from the `stuck` state, which is the one case nothing
+        else recovers. `retrying` is deliberately excluded: it is coming back
+        on its own, and the column holding its next-attempt time is also the
+        lease held while an upload is in flight, so reviving it can release a
+        lease from under a sync that is still running. `pending` already means
+        queued, so a control there would do nothing while appearing to work.
       parameters:
         - name: reportId
           in: path

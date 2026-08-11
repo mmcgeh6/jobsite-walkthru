@@ -147,7 +147,11 @@ describe("deriveDropboxSyncStatus", () => {
 describe("canRequestDropboxPush", () => {
   it.each([
     ["stuck", true],
-    ["retrying", true],
+    // Refused, and not for tidiness. `retry_after` is a lease as well as a
+    // backoff, and nothing in this layer can tell the two apart, so reviving a
+    // retrying report risks clearing a lease from under an upload that is still
+    // running. It is also coming back on its own, which a stuck one is not.
+    ["retrying", false],
     ["pending", false],
     ["synced", false],
     ["off", false],
@@ -155,7 +159,7 @@ describe("canRequestDropboxPush", () => {
     expect(canRequestDropboxPush(state)).toBe(allowed);
   });
 
-  it("allows exactly the two states that a person can improve", () => {
+  it("allows exactly the one state nothing else can recover", () => {
     // Written as a set rather than as five separate cases so that adding a
     // sixth state has to be a decision. A new state defaulting to "pushable"
     // would hand a PM a button that writes to the client's Dropbox for reasons
@@ -167,7 +171,7 @@ describe("canRequestDropboxPush", () => {
       "retrying",
       "stuck",
     ];
-    expect(states.filter(canRequestDropboxPush)).toEqual(["retrying", "stuck"]);
+    expect(states.filter(canRequestDropboxPush)).toEqual(["stuck"]);
   });
 });
 

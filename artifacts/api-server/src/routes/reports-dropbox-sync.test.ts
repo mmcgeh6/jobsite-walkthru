@@ -237,18 +237,37 @@ describe("POST /:reportId/dropbox-sync", () => {
     const written = updatedValues[0];
     expect(written.permanentFailures).toBe(0);
     expect(written.transientFailures).toBe(0);
-    expect(written.retryAfter).toBeNull();
+    // retry_after is NOT written, and that is the second half of the lease fix.
+    // The column is a lease as well as a backoff and nothing here can tell them
+    // apart, so writing null could release a lease from under a sync that is
+    // still running.
+    expect(written).not.toHaveProperty("retryAfter");
     expect(written).not.toHaveProperty("behindSince");
     expect(written).not.toHaveProperty("syncedRevision");
     expect(written).not.toHaveProperty("dropboxPath");
   });
 
-  it("accepts a push while a report is retrying", async () => {
-    // A PM who knows the outage is over should not wait out a backoff curve
-    // that may be hours long by then.
-    queue(4, syncRow({ transientFailures: 3, retryAfter: new Date() }));
+  it("refuses a push while a report is already retrying", async () => {
+    // This used to be accepted, on the reasoning that a PM who knows the outage
+    // is over should not wait out a backoff curve. What that missed: the same
+    // column holds the LEASE taken while an upload is in flight, and this route
+    // cannot tell one from the other. Accepting here let a push land between
+    // the sweeper claiming a report and finishing it.
+    //
+    // The retryAfter below is exactly that ambiguity: an unexpired timestamp
+    // that could be either.
+    queue(
+      4,
+      syncRow({
+        transientFailures: 3,
+        retryAfter: new Date(Date.now() + 60_000),
+      }),
+    );
     const res = await request(app).post("/5/dropbox-sync");
-    expect(res.status).toBe(202);
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("retried automatically");
+    expect(updatedValues).toHaveLength(0);
   });
 
   it("refuses a report that is already queued, and says why", async () => {
@@ -374,7 +393,6 @@ describe("POST /:reportId/dropbox-sync", () => {
     expect(written).not.toHaveProperty("dropboxPath");
     expect(Object.keys(written).sort()).toEqual([
       "permanentFailures",
-      "retryAfter",
       "transientFailures",
       "updatedAt",
     ]);

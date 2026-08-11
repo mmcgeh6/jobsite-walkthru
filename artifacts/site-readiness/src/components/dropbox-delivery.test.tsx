@@ -189,6 +189,21 @@ describe("DropboxDelivery, the control", () => {
     );
   });
 
+  it("survives a state this bundle has never heard of", async () => {
+    // A deployed bundle outlives the server it talks to, and enum values are
+    // additive everywhere else in this spec. Indexing straight into the
+    // presentation table and destructuring would throw on the next state
+    // anyone adds, and this panel renders inside the report page, so the throw
+    // takes the whole report with it.
+    stubFetch(() => jsonResponse({}));
+    const { container } = renderWithClient(
+      <DropboxDelivery
+        report={report({ state: "quarantined" as DropboxSync["state"] })}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
   it("sends a real POST for a stuck report and then refetches it", async () => {
     // Against a stubbed fetch rather than a mocked hook, so "it refetched" is a
     // second request that actually arrived rather than a spy being called.

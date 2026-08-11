@@ -1674,8 +1674,19 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
         .set({
           permanentFailures: 0,
           transientFailures: 0,
-          retryAfter: null,
-          updatedAt: new Date(),
+          // `retry_after` is NOT cleared, and that is the fix for the second
+          // half of the same race. The column carries three meanings at once
+          // and one of them is the lease held while an upload is in flight;
+          // nothing here can tell a lease from a backoff, so writing null could
+          // release a lease out from under a sync that is still running. A
+          // stuck report has no lease to release anyway, because dead-lettering
+          // sets this to null, and stuck is now the only state a push accepts.
+          //
+          // `now()` from the database, like every other write in this file. A
+          // skewed API clock, or a second instance carrying a different one,
+          // puts these rows in the wrong order against columns the sweeper
+          // stamps from the database.
+          updatedAt: sql`now()`,
         })
         .where(eq(reportDropboxSyncsTable.reportId, reportId));
 
