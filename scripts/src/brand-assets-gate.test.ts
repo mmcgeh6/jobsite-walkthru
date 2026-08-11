@@ -81,6 +81,8 @@ describe("the committed brand assets match their generator", () => {
       "artifacts/api-server/src/lib/brand-mark.ts",
       "artifacts/site-readiness/src/assets/tme-glyph.ts",
       "artifacts/site-readiness/public/favicon.png",
+      "artifacts/site-readiness/public/icon-192.png",
+      "artifacts/site-readiness/public/icon-512.png",
       "artifacts/site-readiness/public/opengraph.jpg",
     ]) {
       expect(covered, `${required} is not in the manifest`).toContain(required);

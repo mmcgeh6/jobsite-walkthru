@@ -68,6 +68,12 @@ onlyBuiltDependencies:
 overrides:
   # The only platform any image is built for is linux-x64, so every other
   # esbuild binary is dead weight in the Docker install. Keep this block.
+  #
+  # It applies to EVERY install, not only the image, which is the cost: a
+  # developer on macOS or Windows installing this workspace does not get their
+  # own esbuild binary. Nobody has hit it because the machines that touch this
+  # repo are linux-x64. Scoping it to the image build is the fix if that
+  # changes; it is not a comment edit, so it is not being done here.
   "esbuild>@esbuild/darwin-arm64": "-"
   "esbuild>@esbuild/darwin-x64": "-"
   "esbuild>@esbuild/freebsd-arm64": "-"
