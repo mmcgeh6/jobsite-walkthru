@@ -27,12 +27,13 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * behind them on the same event loop.
  *
  * NOT WIRED UP YET, and that is deliberate rather than abandoned. Nothing calls
- * `startDropboxSyncPoller`; `index.ts` is untouched. The uploader it was waiting
- * on now exists (`dropbox-client.ts`), so the remaining precondition is no
- * longer a missing module: it is the live run against the real account, and the
- * answer on the Dropbox app's Access Type. An App-folder-scoped app cannot see
- * the configured root, and starting the poller before that is settled would push
- * client deliverables into a folder nobody at TME opens. Card 86bb0vkkq.
+ * `startDropboxSyncPoller`; `index.ts` is untouched. Two of the three
+ * preconditions are now met: the uploader exists (`dropbox-client.ts`), and the
+ * account question is settled. A second Dropbox app was created with full
+ * access, and on 2026-08-11 a sentinel file was written to, read back from and
+ * deleted from the configured folder, which proves the app can reach it. What
+ * remains is the live run through this sweeper rather than through a script.
+ * Card 86bb0vkkq.
  *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
@@ -162,9 +163,17 @@ export interface DropboxUploader {
 }
 
 export interface DropboxSyncConfig {
-  /** e.g. `/TME - Houston Sales Folder/_Site Visits`. A config value, not a
-   * constant, because which namespace a bare path resolves in is what spike
-   * 86bb8k2c4 settles, and the answer must not be a code change. */
+  /**
+   * e.g. `/TME - Houston Sales Folder/_Site Visits`. A config value rather than
+   * a constant, because it names a folder in someone else's account.
+   *
+   * It used to say the namespace question would be settled here too, "and the
+   * answer must not be a code change". That turned out to be wrong. Spike
+   * 86bb8k2c4 was answered against the real account on 2026-08-11: the two roots
+   * of a team account are not reachable by any path string, so which one a
+   * request resolves in is a HEADER, and it is now derived from the account
+   * itself in `dropbox-client.ts`. This value is only the folder within it.
+   */
   rootFolder: string;
   /**
    * Reports untouched since before this are not the sweeper's job.
@@ -233,9 +242,9 @@ const MAX_SLUG_SEGMENT = 100;
  *
  * Relative, and that is the point. An earlier version baked `rootFolder` into
  * the frozen value, which is a trap this card walked into with its eyes open:
- * the root is a config value precisely because spike 86bb8k2c4 has not settled
- * which namespace a bare path resolves in, so it is a setting the very next card
- * is expected to change. Freezing it would mean that the day somebody edits that
+ * the root is a config value because it names a folder inside the client's own
+ * account, and it is the setting most likely to be corrected after the first
+ * real run. Freezing it would mean that the day somebody edits that
  * variable, every already-synced report keeps uploading into the OLD root while
  * new ones go to the new one, permanently, with one jobsite split across two
  * places and nothing in the app able to see it. The identity that must not drift

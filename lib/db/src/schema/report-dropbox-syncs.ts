@@ -83,10 +83,16 @@ export const reportDropboxSyncsTable = pgTable(
     // the citation ended up pointing at a path-traversal assertion instead.
     //
     // STORED RELATIVE to the configured root folder, not absolute. The root is a
-    // config value precisely because spike 86bb8k2c4 has not settled which
-    // namespace a bare path resolves in, so it is the setting most likely to
-    // change next; freezing it here would leave every already-synced report
-    // uploading into the old root while new ones went to the new one.
+    // config value because it names a folder inside the client's own account,
+    // and it is the setting most likely to be corrected after the first real
+    // run; freezing it here would leave every already-synced report uploading
+    // into the old root while new ones went to the new one.
+    //
+    // It used to add that the namespace answer would arrive as a change to this
+    // same value. It did not: spike 86bb8k2c4 was settled against the real
+    // account on 2026-08-11 and the two roots of a team account are not
+    // reachable by any path string, so that half is a header set in
+    // `dropbox-client.ts` rather than anything stored here.
     //
     // The known cost: a jobsite renamed after its first report keeps pushing old
     // reports into the old folder while new ones go to the new one. One jobsite,
