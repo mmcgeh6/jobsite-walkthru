@@ -6,6 +6,7 @@ import {
   classifyDropboxFailure,
   createDropboxUploader,
   dropboxCredentialsFromEnv,
+  proofKey,
   toApiArgHeader,
 } from "./dropbox-client";
 import { DropboxSyncError } from "./dropbox-sync-runner";
@@ -90,6 +91,58 @@ const tokenOk = (expiresIn = 14400) => ({
   }),
 });
 
+/**
+ * `users/get_current_account`, which the client asks BEFORE anything with a path
+ * so it knows which half of a team account to resolve in.
+ *
+ * The two ids differ by default because that is what the real account looks
+ * like: TME is on a team plan, so the team space and the member's own files are
+ * separate roots. Pass equal ids for the personal-account case.
+ */
+const accountOk = ({ root = "3232789171", home = "1061526220" } = {}) => ({
+  status: 200,
+  body: JSON.stringify({
+    email: "someone@example.com",
+    root_info: {
+      ".tag": "user",
+      root_namespace_id: root,
+      home_namespace_id: home,
+    },
+  }),
+});
+
+/** `files/get_metadata` answering that the parent folder is there. */
+const folderFound = () => ({
+  status: 200,
+  body: JSON.stringify({ ".tag": "folder", name: "_Site Visits" }),
+});
+
+/**
+ * The header the client must put on every request that carries a path, for the
+ * default `accountOk()` account.
+ *
+ * Built from the same id the fake account reports rather than written out, so a
+ * test cannot pass against a client that sends a plausible but wrong value.
+ */
+const EXPECTED_PATH_ROOT = JSON.stringify({
+  ".tag": "root",
+  root: "3232789171",
+});
+
+/**
+ * Everything the client asks for before it will create a folder: a token, the
+ * account, and proof the parent exists. Spelled out at each call site rather
+ * than hidden, because the ORDER is part of what is under test.
+ */
+const beforeCreate = () => [tokenOk(), accountOk(), folderFound()];
+
+/**
+ * Everything the client asks for before it will upload: the same three as a
+ * create. uploadPdf runs the parent refusal itself rather than trusting a caller
+ * to have run ensureFolder first.
+ */
+const beforeUpload = () => [tokenOk(), accountOk(), folderFound()];
+
 const CREDS = {
   appKey: "key-abc",
   appSecret: "secret-def",
@@ -134,6 +187,33 @@ describe("dropboxCredentialsFromEnv", () => {
         DROPBOX_REFRESH_TOKEN: "r",
       } as NodeJS.ProcessEnv),
     ).toBeNull();
+  });
+});
+
+describe("proofKey", () => {
+  it("gives the same folder different keys in different halves of an account", () => {
+    // The property a scenario test could not reach, asserted where it lives.
+    // Without this, dropping the path root from the key is a change no test
+    // notices.
+    const team = JSON.stringify({ ".tag": "root", root: "3232789171" });
+    expect(proofKey(team, "/_Site Visits")).not.toBe(
+      proofKey(null, "/_Site Visits"),
+    );
+  });
+
+  it("cannot be made to collide by concatenation", () => {
+    // The separator has to be a character a Dropbox path cannot contain, or two
+    // different pairs run together into one key and a proof leaks across them.
+    //
+    // The inputs carry a SPACE on purpose. An earlier version of this test used
+    // "a"/"b/c" against "a b"/"/c", which stays distinct under a space
+    // separator, so swapping the newline for a space left it green. Dropbox
+    // paths contain spaces routinely; the client's real folder is
+    // "TME - Houston Sales Folder".
+    expect(proofKey("a", "b /c")).not.toBe(proofKey("a b", "/c"));
+    // And "no path root" must not be spellable as a path root, which is why it
+    // is a leading flag rather than a stand-in string.
+    expect(proofKey(null, "x")).not.toBe(proofKey("(no path root)", "x"));
   });
 });
 
@@ -249,7 +329,7 @@ describe("classifyDropboxFailure", () => {
 
 describe("the token exchange", () => {
   it("posts the refresh-token grant with the app credentials in Basic auth", async () => {
-    const { impl, calls } = fakeFetch([tokenOk(), { status: 200 }]);
+    const { impl, calls } = fakeFetch([...beforeCreate(), { status: 200 }]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await uploader.ensureFolder("/root/x", new AbortController().signal);
 
@@ -268,8 +348,9 @@ describe("the token exchange", () => {
 
   it("reuses a cached token instead of minting one per call", async () => {
     const { impl, calls } = fakeFetch([
-      tokenOk(),
+      ...beforeCreate(),
       { status: 200 },
+      folderFound(),
       { status: 200 },
     ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
@@ -278,6 +359,11 @@ describe("the token exchange", () => {
     await uploader.ensureFolder("/root/y", signal);
 
     expect(calls.filter((c) => c.url.includes("oauth2/token"))).toHaveLength(1);
+    // The account is asked ONCE too, and for the same reason: it is a fact
+    // about the connected account, not about the report being pushed.
+    expect(
+      calls.filter((c) => c.url.includes("users/get_current_account")),
+    ).toHaveLength(1);
   });
 
   it("refreshes early, before the token has actually expired", async () => {
@@ -288,9 +374,17 @@ describe("the token exchange", () => {
     let clock = 1_000_000;
     const { impl, calls } = fakeFetch([
       tokenOk(3600),
+      accountOk(),
+      folderFound(),
       { status: 200 },
+      // The clock jumps most of an hour between calls, which is far past the
+      // parent proof's ten minute life, so the parent is re-checked each time.
+      // That is the guard working, not noise: this test drives the only clock
+      // in the client and both things read it.
+      folderFound(),
       { status: 200 },
       tokenOk(3600),
+      folderFound(),
       { status: 200 },
     ]);
     const uploader = createDropboxUploader(CREDS, {
@@ -321,6 +415,10 @@ describe("the token exchange", () => {
     // else, and the sweeper's whole failure mode here is 429.
     const { impl, calls } = fakeFetch([
       tokenOk(),
+      accountOk(),
+      accountOk(),
+      folderFound(),
+      folderFound(),
       { status: 200 },
       { status: 200 },
     ]);
@@ -449,14 +547,19 @@ describe("the token exchange", () => {
 describe("ensureFolder", () => {
   it("creates the folder with autorename off", async () => {
     const token = tokenOk();
-    const { impl, calls } = fakeFetch([token, { status: 200 }]);
+    const { impl, calls } = fakeFetch([
+      token,
+      accountOk(),
+      folderFound(),
+      { status: 200 },
+    ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await uploader.ensureFolder(
       "/root/willow-bend-4",
       new AbortController().signal,
     );
 
-    const create = calls[1];
+    const create = calls[3];
     expect(create.url).toBe(
       "https://api.dropboxapi.com/2/files/create_folder_v2",
     );
@@ -478,7 +581,7 @@ describe("ensureFolder", () => {
     // The steady state, not an edge case: this runs before every upload and
     // actually creates the folder once in the life of a jobsite.
     const { impl } = fakeFetch([
-      tokenOk(),
+      ...beforeCreate(),
       {
         status: 409,
         body: JSON.stringify({
@@ -500,7 +603,7 @@ describe("ensureFolder", () => {
     // echoes the rejected path back inside its error bodies, so a path that
     // contains the conflict tag as text is enough to trigger it.
     const { impl } = fakeFetch([
-      tokenOk(),
+      ...beforeCreate(),
       {
         status: 409,
         body: JSON.stringify({
@@ -515,13 +618,16 @@ describe("ensureFolder", () => {
     ).rejects.toBeInstanceOf(DropboxSyncError);
   });
 
-  it("names DROPBOX_ROOT_FOLDER when the parent does not exist", async () => {
-    // Only the last segment is ours to create, so not_found means the
-    // configured root points at nothing. Transient, because it fails every
-    // report, but the message has to say so or the log sends whoever reads it
-    // looking at the report instead of the dashboard.
-    const { impl } = fakeFetch([
+  it("refuses to create anything when the parent folder is not there", async () => {
+    // The most important test in this file, and it is about what does NOT
+    // happen. Measured against the real account: create_folder_v2 CREATES a
+    // missing parent and answers 200. So a wrong root does not fail, it
+    // succeeds into the wrong place, and every later check agrees with it
+    // because Dropbox reports paths relative to whichever root resolved. The
+    // only way to catch it is to refuse BEFORE writing.
+    const { impl, calls } = fakeFetch([
       tokenOk(),
+      accountOk(),
       {
         status: 409,
         body: JSON.stringify({ error_summary: "path/not_found/..." }),
@@ -531,9 +637,232 @@ describe("ensureFolder", () => {
     const err = await uploader
       .ensureFolder("/root/x", new AbortController().signal)
       .catch((e: DropboxSyncError) => e);
+
     expect(err).toBeInstanceOf(DropboxSyncError);
+    // Transient: a wrong root fails every report equally, so dead-lettering on
+    // it would take the whole population down one tick at a time.
     expect((err as DropboxSyncError).kind).toBe("transient");
+    // Both settings that produce this are named, because the log is the only
+    // thing standing between an operator and a folder that stays empty.
     expect((err as DropboxSyncError).message).toContain("DROPBOX_ROOT_FOLDER");
+    expect((err as DropboxSyncError).message).toContain("half of the account");
+    // NOTHING was created. This is the assertion the feature rests on.
+    expect(calls.filter((c) => c.url.includes("create_folder"))).toHaveLength(
+      0,
+    );
+  });
+
+  it("checks the parent once per root, not once per report", async () => {
+    // A guard that costs a round trip on every report would be a guard someone
+    // deletes. Proven by a second call with no metadata response queued: a
+    // client that re-checked would run the fake out of responses.
+    const { impl, calls } = fakeFetch([
+      ...beforeCreate(),
+      { status: 200 },
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await uploader.ensureFolder("/root/a", signal);
+    await uploader.ensureFolder("/root/b", signal);
+    expect(calls.filter((c) => c.url.includes("get_metadata"))).toHaveLength(1);
+  });
+
+  it("re-checks when the root itself changes", async () => {
+    // The memo is keyed on the parent, not on "have I ever checked". Somebody
+    // correcting DROPBOX_ROOT_FOLDER after the first live run is the expected
+    // event, and the new root is unproven.
+    const { impl, calls } = fakeFetch([
+      ...beforeCreate(),
+      { status: 200 },
+      folderFound(),
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await uploader.ensureFolder("/root-one/a", signal);
+    await uploader.ensureFolder("/root-two/a", signal);
+    expect(calls.filter((c) => c.url.includes("get_metadata"))).toHaveLength(2);
+  });
+
+  it("refuses when the configured root is a file rather than a folder", async () => {
+    // Otherwise the create below fails with a conflict, which reads as "the
+    // folder is already there" and is the one error this client treats as
+    // success.
+    const { impl } = fakeFetch([
+      tokenOk(),
+      accountOk(),
+      { status: 200, body: JSON.stringify({ ".tag": "file", name: "x" }) },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+  });
+
+  it("puts the path root on the parent check and the create alike", async () => {
+    // Per call site, not once. A check that resolved in the right half of the
+    // account and then created in the wrong one would pass every other
+    // assertion here.
+    const { impl, calls } = fakeFetch([...beforeCreate(), { status: 200 }]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.ensureFolder("/root/x", new AbortController().signal);
+
+    const withPaths = calls.filter(
+      (c) => c.url.includes("get_metadata") || c.url.includes("create_folder"),
+    );
+    expect(withPaths).toHaveLength(2);
+    for (const call of withPaths) {
+      expect(call.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+    }
+  });
+
+  it("sends no path root when the account has only one root", async () => {
+    // A personal account. Sending the header there is not merely unnecessary,
+    // it asserts a team space that does not exist.
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      accountOk({ root: "555", home: "555" }),
+      folderFound(),
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.ensureFolder("/root/x", new AbortController().signal);
+    for (const call of calls.slice(2)) {
+      expect(call.headers["dropbox-api-path-root"]).toBeUndefined();
+    }
+  });
+
+  it("refuses to write at all when the account reports no root namespace", async () => {
+    // Guessing "no team space" from a missing field would send no header, and
+    // that guess is exactly the silent misfiling. Refusing is the safe default.
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      { status: 200, body: JSON.stringify({ email: "a@b.c", root_info: {} }) },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/root/x", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls.filter((c) => c.url.includes("create_folder"))).toHaveLength(
+      0,
+    );
+  });
+
+  it("does not cache a failed account lookup", async () => {
+    // A blip must not pin the client to a wrong answer for the life of the
+    // process. The sweeper runs for weeks.
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      { status: 503, body: "upstream" },
+      ...beforeCreate().slice(1),
+      { status: 200 },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await expect(uploader.ensureFolder("/root/x", signal)).rejects.toThrow();
+    await expect(
+      uploader.ensureFolder("/root/x", signal),
+    ).resolves.toBeUndefined();
+    expect(
+      calls.filter((c) => c.url.includes("users/get_current_account")),
+    ).toHaveLength(2);
+  });
+
+  it("stops trusting a proven parent once the proof has aged out", async () => {
+    // The guard has to keep working, not just work once. This process runs for
+    // weeks, and a folder renamed at the client's end after the first check
+    // would otherwise let the sweeper recreate the old path and file every
+    // later report into it, silently, for as long as the process lives.
+    let clock = 1_000_000;
+    const { impl, calls } = fakeFetch([
+      ...beforeCreate(),
+      { status: 200 }, // create, first call
+      { status: 200 }, // create, second call: parent still proven
+      folderFound(), // the proof has aged out, so the parent is re-checked
+      { status: 200 }, // create, third call
+    ]);
+    const uploader = createDropboxUploader(CREDS, {
+      fetchImpl: impl,
+      now: () => clock,
+    });
+    const signal = new AbortController().signal;
+
+    await uploader.ensureFolder("/root/a", signal);
+    const checks = () =>
+      calls.filter((c) => c.url.includes("get_metadata")).length;
+    expect(checks()).toBe(1);
+
+    // Just inside the window: still trusted.
+    clock += 10 * 60_000 - 1;
+    await uploader.ensureFolder("/root/a", signal);
+    expect(checks()).toBe(1);
+
+    // Past it: checked again. Asserted in both directions, because a test that
+    // only proves "it expires eventually" passes against a client with no memo
+    // at all, and the memo is what keeps this affordable.
+    clock += 1;
+    await uploader.ensureFolder("/root/b", signal);
+    expect(checks()).toBe(2);
+  });
+
+  it("checks the parent on a one-root account too, rather than assuming", async () => {
+    // A personal account is not a reason to skip the refusal. It only changes
+    // whether a header is sent.
+    //
+    // An earlier version of this test claimed to prove that a proof from one
+    // half of the account cannot satisfy the other. It did not: it used two
+    // separate clients, so each had its own memo and the key was never the thing
+    // under test. Dropping the path root from the key left it green. That
+    // property is asserted directly on proofKey instead.
+    const teamRun = fakeFetch([...beforeCreate(), { status: 200 }]);
+    await createDropboxUploader(CREDS, {
+      fetchImpl: teamRun.impl,
+    }).ensureFolder("/root/x", new AbortController().signal);
+
+    const personalRun = fakeFetch([
+      tokenOk(),
+      accountOk({ root: "555", home: "555" }),
+      folderFound(),
+      { status: 200 },
+    ]);
+    await createDropboxUploader(CREDS, {
+      fetchImpl: personalRun.impl,
+    }).ensureFolder("/root/x", new AbortController().signal);
+
+    // Each ran its own check. If the key were the path alone, a shared memo
+    // would be a real hazard the day this client is reused across accounts.
+    for (const run of [teamRun, personalRun]) {
+      expect(
+        run.calls.filter((c) => c.url.includes("get_metadata")),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("refuses a path with no separator at all, rather than inventing a parent", async () => {
+    // lastIndexOf answers -1 here, and slicing on that drops the last character
+    // instead of yielding nothing: "abc" would be checked against the parent
+    // "ab". The refusal has to hold for any input, since its whole reason for
+    // existing is callers that do not exist yet.
+    const { impl, calls } = fakeFetch([tokenOk()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("abc", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses to create a folder at the top level of the account", async () => {
+    // joinDropboxPath already refuses to build such a path, so this is
+    // unreachable from the sweeper today. It is here because "unreachable" is a
+    // property of today's callers, and the cost of being wrong is a folder at
+    // the root of the client's whole organisation.
+    const { impl, calls } = fakeFetch([tokenOk()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("/x", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls).toHaveLength(0);
   });
 
   it("puts the caller's signal on the API call and an internal one on the token", async () => {
@@ -548,16 +877,21 @@ describe("ensureFolder", () => {
     // caller's deadline is still enforced, by racing it against the shared
     // refresh, which the next test covers.
     const controller = new AbortController();
-    const { impl, calls } = fakeFetch([tokenOk(), { status: 200 }]);
+    const { impl, calls } = fakeFetch([...beforeCreate(), { status: 200 }]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await uploader.ensureFolder("/root/x", controller.signal);
 
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(4);
     expect(calls[0].url).toContain("oauth2/token");
     expect(calls[0].signal).not.toBe(controller.signal);
     // Still bounded, rather than swapped for nothing.
     expect(calls[0].signal).toBeInstanceOf(AbortSignal);
-    expect(calls[1].signal).toBe(controller.signal);
+    // EVERY api call, not just the last one. The account lookup and the parent
+    // check are network calls the runner's deadline has to cover too; one of
+    // them hanging stalls the sweeper exactly as an upload would.
+    for (const call of calls.slice(1)) {
+      expect(call.signal).toBe(controller.signal);
+    }
   });
 
   it("does not let one caller's deadline fail another's refresh", async () => {
@@ -578,6 +912,12 @@ describe("ensureFolder", () => {
       if (String(url).includes("oauth2/token")) {
         await gate;
         return new Response(token.body, { status: 200 });
+      }
+      if (String(url).includes("users/get_current_account")) {
+        return new Response(accountOk().body, { status: 200 });
+      }
+      if (String(url).includes("get_metadata")) {
+        return new Response(folderFound().body, { status: 200 });
       }
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
@@ -612,7 +952,10 @@ describe("uploadPdf", () => {
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   it("posts the file to the content host with overwrite and mute", async () => {
-    const { impl, calls } = fakeFetch([tokenOk(), { status: 200, body: "{}" }]);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "{}" },
+    ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await uploader.uploadPdf(
       "/root/willow-bend-4/willow-bend-report-9.pdf",
@@ -620,7 +963,7 @@ describe("uploadPdf", () => {
       new AbortController().signal,
     );
 
-    const upload = calls[1];
+    const upload = calls[3];
     // The content host, not the RPC host. Posting the body to api.dropboxapi.com
     // fails, and a test that only counted calls would not notice.
     expect(upload.url).toBe("https://content.dropboxapi.com/2/files/upload");
@@ -641,14 +984,17 @@ describe("uploadPdf", () => {
   });
 
   it("escapes a non-ASCII path in the header instead of throwing", async () => {
-    const { impl, calls } = fakeFetch([tokenOk(), { status: 200, body: "{}" }]);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "{}" },
+    ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await uploader.uploadPdf(
       "/TME – Houston/report.pdf",
       pdf,
       new AbortController().signal,
     );
-    const header = calls[1].headers["dropbox-api-arg"];
+    const header = calls[3].headers["dropbox-api-arg"];
     expect(header).toMatch(/^[\x00-\x7e]*$/);
     expect(JSON.parse(header).path).toBe("/TME – Houston/report.pdf");
   });
@@ -665,7 +1011,7 @@ describe("uploadPdf", () => {
     fs.closeSync(fs.openSync(big, "w"));
     fs.truncateSync(big, 151 * 1024 * 1024);
     try {
-      const { impl } = fakeFetch([tokenOk()]);
+      const { impl } = fakeFetch([...beforeUpload()]);
       const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
       const err = await uploader
         .uploadPdf("/root/x.pdf", big, new AbortController().signal)
@@ -682,6 +1028,8 @@ describe("uploadPdf", () => {
     const second = tokenOk();
     const { impl, calls } = fakeFetch([
       first,
+      accountOk(),
+      folderFound(),
       { status: 401, body: '{"error_summary":"expired_access_token/..."}' },
       second,
       { status: 200, body: "{}" },
@@ -690,6 +1038,8 @@ describe("uploadPdf", () => {
     await uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal);
     expect(calls.map((c) => c.url)).toEqual([
       "https://api.dropboxapi.com/oauth2/token",
+      "https://api.dropboxapi.com/2/users/get_current_account",
+      "https://api.dropboxapi.com/2/files/get_metadata",
       "https://content.dropboxapi.com/2/files/upload",
       "https://api.dropboxapi.com/oauth2/token",
       "https://content.dropboxapi.com/2/files/upload",
@@ -699,8 +1049,8 @@ describe("uploadPdf", () => {
     // fixed string, so a client that re-sent the stale token fails here.
     const tokenOf = (r: { body: string }) =>
       `Bearer ${JSON.parse(r.body).access_token}`;
-    expect(calls[1].headers.authorization).toBe(tokenOf(first));
-    expect(calls[3].headers.authorization).toBe(tokenOf(second));
+    expect(calls[3].headers.authorization).toBe(tokenOf(first));
+    expect(calls[5].headers.authorization).toBe(tokenOf(second));
     expect(tokenOf(first)).not.toBe(tokenOf(second));
   });
 
@@ -714,6 +1064,8 @@ describe("uploadPdf", () => {
     };
     const { impl, calls } = fakeFetch([
       tokenOk(),
+      accountOk(),
+      folderFound(),
       unauthorized,
       tokenOk(),
       unauthorized,
@@ -727,7 +1079,7 @@ describe("uploadPdf", () => {
 
   it("surfaces a 429's Retry-After to the runner", async () => {
     const { impl } = fakeFetch([
-      tokenOk(),
+      ...beforeUpload(),
       {
         status: 429,
         body: "too_many_requests",
@@ -744,47 +1096,103 @@ describe("uploadPdf", () => {
     expect((err as DropboxSyncError).retryAfterMs).toBe(12000);
   });
 
-  it("rejects when Dropbox stored the file somewhere other than asked", async () => {
-    // The finding this whole client nearly shipped without. An App-folder-scoped
-    // app is sandboxed to /Apps/<name>/, so a bare path resolves inside the
-    // sandbox rather than the client's folder and Dropbox answers 200. Without
-    // reading the response the runner records the report as delivered, the row
-    // leaves the behind set for good, and the general contractor's folder stays
-    // empty with nothing in the system disagreeing.
+  it("rejects when Dropbox renamed the file on the way in", async () => {
+    // NARROWER THAN IT WAS WRITTEN TO BE. This check was added believing it
+    // would catch a path resolving in the wrong root. Measured on 2026-08-11:
+    // Dropbox reports path_lower RELATIVE to whichever root resolved, so a file
+    // misfiled into a completely different root comes back reporting the exact
+    // path that was asked for and this comparison is equal. assertParentExists
+    // covers that case; what is left here is a rename WITHIN the same root,
+    // which is real, otherwise invisible, and nearly free to catch.
     const { impl } = fakeFetch([
-      tokenOk(),
+      ...beforeUpload(),
       {
         status: 200,
         body: JSON.stringify({
-          path_lower: "/apps/tme site visit/willow-bend-4/r.pdf",
-          path_display: "/Apps/TME Site Visit/willow-bend-4/r.pdf",
+          path_lower: "/_site visits/willow-bend-4/r (1).pdf",
+          path_display: "/_Site Visits/willow-bend-4/r (1).pdf",
         }),
       },
     ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     const err = await uploader
       .uploadPdf(
-        "/TME - Houston Sales Folder/_Site Visits/willow-bend-4/r.pdf",
+        "/_Site Visits/willow-bend-4/r.pdf",
         pdf,
         new AbortController().signal,
       )
       .catch((e: DropboxSyncError) => e);
 
     expect(err).toBeInstanceOf(DropboxSyncError);
-    // Transient, not permanent: it is a property of the APP's access type, so
-    // it fails every report equally and fixing the app recovers all of them.
+    // Transient rather than permanent: nothing about this report caused it.
     expect((err as DropboxSyncError).kind).toBe("transient");
-    // The message has to carry where it actually went, or the operator is
-    // debugging an empty folder with no lead.
-    expect((err as DropboxSyncError).message).toContain("/apps/");
-    expect((err as DropboxSyncError).message).toContain("App folder");
+    // The message carries where it actually went, or the operator is debugging
+    // a missing report with no lead.
+    expect((err as DropboxSyncError).message).toContain("r (1).pdf");
+  });
+
+  it("refuses to upload when the folder above the file is not there", async () => {
+    // uploadPdf runs the same refusal as ensureFolder rather than trusting a
+    // caller to have run it. files/upload creates missing parents exactly as
+    // create_folder_v2 does, so a caller that skipped the folder step would
+    // build a whole tree in the wrong place and be told 200.
+    const { impl, calls } = fakeFetch([
+      tokenOk(),
+      accountOk(),
+      {
+        status: 409,
+        body: JSON.stringify({ error_summary: "path/not_found/..." }),
+      },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.uploadPdf("/root/x/r.pdf", pdf, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls.filter((c) => c.url.includes("files/upload"))).toHaveLength(0);
+  });
+
+  it("does not re-check a folder ensureFolder just created", async () => {
+    // The guard has to be cheap in the normal path or it is a guard somebody
+    // deletes. ensureFolder records the folder Dropbox confirmed, so the upload
+    // that follows costs no extra request. Proven by queueing none.
+    const { impl, calls } = fakeFetch([
+      ...beforeCreate(),
+      { status: 200 },
+      { status: 200, body: "{}" },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    const signal = new AbortController().signal;
+    await uploader.ensureFolder("/root/willow-bend-4", signal);
+    await uploader.uploadPdf("/root/willow-bend-4/r.pdf", pdf, signal);
+    expect(calls.filter((c) => c.url.includes("get_metadata"))).toHaveLength(1);
+  });
+
+  it("puts the path root on the upload", async () => {
+    // Resolved inside uploadPdf rather than carried over from ensureFolder. The
+    // port allows either method to be called alone, and an upload that omitted
+    // the header because nobody happened to create a folder first is the exact
+    // failure this file guards against.
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "{}" },
+    ]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal);
+
+    const upload = calls[3];
+    expect(upload.url).toContain("files/upload");
+    expect(upload.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+    // ASCII, so unlike Dropbox-API-Arg it needs no escaping. Node rejects a
+    // non-ASCII header value outright, so this is a throw rather than a
+    // corruption if it ever stops being true.
+    expect(upload.headers["dropbox-api-path-root"]).toMatch(/^[\x00-\x7e]*$/);
   });
 
   it("accepts the path Dropbox echoes back when it matches, case-insensitively", async () => {
     // Dropbox lowercases `path_lower` by definition, so comparing raw would
     // reject every correct upload whose path has a capital in it. "TME" does.
     const { impl } = fakeFetch([
-      tokenOk(),
+      ...beforeUpload(),
       {
         status: 200,
         body: JSON.stringify({ path_lower: "/tme/_site visits/r.pdf" }),
@@ -803,7 +1211,10 @@ describe("uploadPdf", () => {
   it("does not invent a failure when the success body carries no path", async () => {
     // An unparseable or path-less 200 is not evidence of a wrong destination,
     // and treating it as one would stall delivery on a response-shape change.
-    const { impl } = fakeFetch([tokenOk(), { status: 200, body: "not json" }]);
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "not json" },
+    ]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     await expect(
       uploader.uploadPdf("/root/x.pdf", pdf, new AbortController().signal),
@@ -817,15 +1228,17 @@ describe("uploadPdf", () => {
     // and never retries.
     const empty = path.join(dir, "empty.pdf");
     fs.writeFileSync(empty, "");
-    const { impl, calls } = fakeFetch([tokenOk()]);
+    const { impl, calls } = fakeFetch([...beforeUpload()]);
     const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
     const err = await uploader
       .uploadPdf("/root/x.pdf", empty, new AbortController().signal)
       .catch((e: DropboxSyncError) => e);
     expect((err as DropboxSyncError).kind).toBe("transient");
     expect((err as DropboxSyncError).message).toContain("empty");
-    // And it never reached the network, which is the point.
-    expect(calls.filter((c) => c.url.includes("files/upload"))).toHaveLength(0);
+    // And it never reached the network AT ALL, which is what the comment above
+    // claims. Asserting only "no upload call" would still pass if the account
+    // lookup or the parent check were moved ahead of the zero-byte guard.
+    expect(calls).toHaveLength(0);
   });
 
   it("propagates an abort that fires on the upload itself", async () => {
@@ -842,6 +1255,12 @@ describe("uploadPdf", () => {
         controller.abort();
         init?.signal?.throwIfAborted();
       }
+      if (String(url).includes("users/get_current_account")) {
+        return new Response(accountOk().body, { status: 200 });
+      }
+      if (String(url).includes("get_metadata")) {
+        return new Response(folderFound().body, { status: 200 });
+      }
       return new Response(token.body, { status: 200 });
     }) as unknown as typeof fetch;
 
@@ -855,6 +1274,8 @@ describe("uploadPdf", () => {
     // the token step failing early.
     expect(seen).toEqual([
       "https://api.dropboxapi.com/oauth2/token",
+      "https://api.dropboxapi.com/2/users/get_current_account",
+      "https://api.dropboxapi.com/2/files/get_metadata",
       "https://content.dropboxapi.com/2/files/upload",
     ]);
   });

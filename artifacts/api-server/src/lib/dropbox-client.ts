@@ -44,6 +44,18 @@ const TOKEN_EXPIRY_SKEW_MS = 60_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 30_000;
 
 /**
+ * How long a "the destination folder is really there" proof stays good.
+ *
+ * A bound on damage rather than a performance knob, and both directions cost
+ * something real. Checking on every report is one extra round trip per sync
+ * forever; never rechecking means a folder renamed at the client's end goes
+ * unnoticed for the life of the process, which here is weeks. Ten minutes puts
+ * the worst case at ten minutes of reports written into a recreated folder,
+ * against one extra request per ten minutes per folder.
+ */
+const PARENT_PROOF_TTL_MS = 10 * 60_000;
+
+/**
  * Above this, `/files/upload` is the wrong endpoint and Dropbox says so: their
  * performance guide puts the single-shot limit at 150MB and directs anything
  * larger to an upload session.
@@ -235,6 +247,30 @@ export function classifyDropboxFailure(
   return new DropboxSyncError(detail, "transient");
 }
 
+/**
+ * Memo key for "this folder exists".
+ *
+ * The path root is half the key because an identical path string names different
+ * folders in the two halves of a team account, so a proof earned under one must
+ * never satisfy the other.
+ *
+ * Two details keep distinct inputs distinct. The separator is a newline, which a
+ * Dropbox path cannot contain, so no pair can collide by running together. And
+ * "no path root" is encoded as a LEADING FLAG rather than as a stand-in string:
+ * any sentinel spelled as text is a value some path root could in principle
+ * carry, and a flag no path root can imitate.
+ *
+ * DEFENSIVE, and worth being honest about which kind. Within one client the path
+ * root is resolved once and cached, so today it cannot differ between two lookups
+ * on the same instance, and no test drives that. It is written this way so the
+ * day something re-resolves it, or an instance is reused across accounts, a stale
+ * proof cannot quietly satisfy a new namespace. Exported so the property can be
+ * asserted directly rather than through a scenario that does not reach it.
+ */
+export function proofKey(pathRoot: string | null, folderPath: string): string {
+  return `${pathRoot === null ? "-" : `+${pathRoot}`}\n${folderPath}`;
+}
+
 class DropboxRestUploader implements DropboxUploader {
   private accessToken: string | null = null;
   private accessTokenExpiresAt = 0;
@@ -245,6 +281,35 @@ class DropboxRestUploader implements DropboxUploader {
    */
   private refreshInFlight: Promise<string> | null = null;
 
+  /**
+   * The `Dropbox-API-Path-Root` value for this account, or `null` when the
+   * account has no separate team space. `undefined` means "not looked up yet".
+   *
+   * Cached, not shared through an in-flight promise the way the token is, and
+   * the difference is deliberate. The token needs that machinery because a
+   * caller's deadline can fail a caller that joined the same refresh; this
+   * lookup is cheap, happens once, and a concurrent second caller simply makes a
+   * second harmless request. A failure is NOT cached, so a blip does not pin the
+   * client to a wrong answer for the life of the process.
+   */
+  private pathRoot: string | null | undefined;
+
+  /**
+   * Parent folders already proven to exist, and WHEN that proof expires.
+   *
+   * A map rather than a set, because a permanent proof is a guard that runs
+   * once. This process lives for weeks, and if somebody at the client renames or
+   * moves the destination folder after the first check, an unexpiring proof lets
+   * the sweeper recreate the old path and quietly file every later report into
+   * it. Same silent-misfiling shape the check exists to prevent, reached by
+   * waiting instead of by misconfiguring.
+   *
+   * KEYED BY PATH ROOT AS WELL AS PATH. The two are only meaningful together: an
+   * identical path string names different folders in the two halves of a team
+   * account, so a proof earned in one must not satisfy the other.
+   */
+  private readonly provenParents = new Map<string, number>();
+
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
 
@@ -254,6 +319,204 @@ class DropboxRestUploader implements DropboxUploader {
   ) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.now = opts.now ?? Date.now;
+  }
+
+  /**
+   * Which half of the account a bare path resolves in, asked of the account
+   * itself rather than configured.
+   *
+   * TME is on a Dropbox team plan, and such an account has TWO roots: the
+   * member's own files, and the team space that holds shared folders. A request
+   * that says nothing resolves against the member's own files. The destination,
+   * `TME - Houston Sales Folder / _Site Visits`, is in the team space, so every
+   * request that carries a path has to name it.
+   *
+   * MEASURED against the real account on 2026-08-11, not inferred. Resolving the
+   * destination with the header returned the folder; the identical request
+   * without it returned `path/not_found`.
+   *
+   * DERIVED RATHER THAN CONFIGURED, and that was a decision. An environment
+   * variable holding the namespace id was written and then rejected: the value
+   * is not a preference, it is a fact about the connected account that Dropbox
+   * will state on request, and a hand-typed copy of a fact is only ever a chance
+   * to typo it. The failure it would buy is the exact one this whole feature
+   * exists to prevent, described on `assertParentExists` below.
+   *
+   * Returns null when the two roots are the same, which is what a personal
+   * account looks like. Sending a header there is not merely unnecessary, it
+   * asserts a team space that does not exist.
+   */
+  private async resolvePathRoot(signal: AbortSignal): Promise<string | null> {
+    if (this.pathRoot !== undefined) return this.pathRoot;
+
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${RPC_URL}/users/get_current_account`, {
+          method: "POST",
+          signal,
+          // No Content-Type and no body. This endpoint takes no argument, and
+          // declaring `application/json` while sending nothing makes Dropbox
+          // answer 400 before it looks at the call.
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      signal,
+    );
+
+    if (!res.ok) await this.fail(res);
+
+    const raw = await res.text();
+    let info: { root_namespace_id?: string; home_namespace_id?: string } = {};
+    try {
+      info =
+        (JSON.parse(raw) as { root_info?: typeof info }).root_info ??
+        ({} as typeof info);
+    } catch {
+      throw new DropboxSyncError(
+        "Dropbox returned an unreadable account response, so which half of the " +
+          "account paths resolve in is unknown; refusing to write.",
+        "transient",
+      );
+    }
+
+    const root = info.root_namespace_id;
+    const home = info.home_namespace_id;
+
+    // Refusing beats guessing. Treating an absent root as "no team space" would
+    // send no header, and the failure that produces is the silent one.
+    if (!root) {
+      throw new DropboxSyncError(
+        "Dropbox did not report a root namespace for this account, so which " +
+          "half of the account paths resolve in is unknown; refusing to write.",
+        "transient",
+      );
+    }
+
+    this.pathRoot =
+      root === home ? null : JSON.stringify({ ".tag": "root", root });
+    return this.pathRoot;
+  }
+
+  /**
+   * Refuse to write unless the folder ABOVE the jobsite folder already exists.
+   *
+   * This is the guard that makes a wrong namespace loud, and it exists because
+   * every other defence in this client was measured and found blind to it.
+   *
+   * Three behaviours were probed against the real account on 2026-08-11, and all
+   * three point the same way. `files/create_folder_v2` CREATES missing parents.
+   * `files/upload` CREATES missing parents. And Dropbox reports `path_lower`
+   * RELATIVE to whichever root the request resolved in, so the landed-path check
+   * in `uploadPdf` compares equal either way.
+   *
+   * Put together: with the wrong root, the sweeper would build
+   * `/TME - Houston Sales Folder/_Site Visits/<jobsite>/` inside the token
+   * owner's PERSONAL files, upload would answer 200, the landed path would match
+   * what was asked for, and the runner would record the report as delivered. The
+   * shared folder a general contractor reads would stay empty for ever, and
+   * nothing in the system would disagree. That is the same failure the App
+   * folder question was chased for three weeks to rule out, reached by a
+   * different road.
+   *
+   * Only the last segment is this client's to create. Everything above it is the
+   * client's own folder structure and must already be there, so checking it is
+   * both the namespace check and the `DROPBOX_ROOT_FOLDER` check at once.
+   *
+   * Transient, not permanent: a wrong root fails every report equally, so
+   * dead-lettering on it would take the whole population down one tick at a time.
+   */
+  private async assertParentExists(
+    folderPath: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // Guarded rather than sliced directly, because `lastIndexOf` answers -1 for
+    // a path with no separator and `slice(0, -1)` then drops the LAST CHARACTER
+    // instead of yielding nothing. "abc" would become the parent "ab", the
+    // refusal below would not fire, and the check would run against a path
+    // Dropbox never had. Only a one-character input collapses to "" by luck.
+    const lastSlash = folderPath.lastIndexOf("/");
+    const parent = lastSlash < 0 ? "" : folderPath.slice(0, lastSlash);
+
+    // No parent means the caller asked to create a folder at the very top of the
+    // account. `joinDropboxPath` already refuses to build such a path, so this
+    // is unreachable from the sweeper; it is here because "unreachable" is a
+    // property of today's callers, and the cost of being wrong is a folder
+    // created at the root of the client's organisation.
+    if (parent === "") {
+      throw new DropboxSyncError(
+        `refusing to create ${folderPath} at the top level of the account`,
+        "transient",
+      );
+    }
+
+    // Resolved BEFORE the memo is consulted, because the memo key contains it.
+    const pathRoot = await this.resolvePathRoot(signal);
+    const key = proofKey(pathRoot, parent);
+
+    const provenUntil = this.provenParents.get(key);
+    if (provenUntil !== undefined && this.now() < provenUntil) return;
+
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${RPC_URL}/files/get_metadata`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+          },
+          body: JSON.stringify({ path: parent }),
+        }),
+      signal,
+    );
+
+    const raw = await res.text().catch(() => "");
+
+    if (res.ok) {
+      // A FILE at that path is a misconfiguration too, and a confusing one: the
+      // create below would fail with a conflict that reads like the folder
+      // already existing.
+      let tag: string | undefined;
+      try {
+        tag = (JSON.parse(raw) as { [".tag"]?: string })[".tag"];
+      } catch {
+        /* an unparseable 200 is handled by the check below */
+      }
+      if (tag !== "folder") {
+        throw new DropboxSyncError(
+          `${parent} exists in Dropbox but is not a folder (${tag ?? "unrecognised"}); ` +
+            `check DROPBOX_ROOT_FOLDER.`,
+          "transient",
+        );
+      }
+      this.provenParents.set(key, this.now() + PARENT_PROOF_TTL_MS);
+      return;
+    }
+
+    let parsed: DropboxErrorBody | undefined;
+    try {
+      parsed = JSON.parse(raw) as DropboxErrorBody;
+    } catch {
+      /* text/plain body; raw is still the useful part */
+    }
+
+    if ((parsed?.error_summary ?? "").startsWith("path/not_found")) {
+      throw new DropboxSyncError(
+        `Dropbox has no folder at ${parent}, so nothing has been written. ` +
+          `Everything above the jobsite folder belongs to the client and must ` +
+          `already exist. Two settings produce this: DROPBOX_ROOT_FOLDER ` +
+          `naming a folder that is not there, and paths resolving in the wrong ` +
+          `half of the account (currently ${pathRoot ? "the team space" : "the token owner's personal files"}).`,
+        "transient",
+      );
+    }
+
+    throw classifyDropboxFailure(
+      res.status,
+      parsed,
+      raw,
+      res.headers.get("retry-after"),
+    );
   }
 
   private async token(signal: AbortSignal): Promise<string> {
@@ -417,6 +680,11 @@ class DropboxRestUploader implements DropboxUploader {
   }
 
   async ensureFolder(folderPath: string, signal: AbortSignal): Promise<void> {
+    // Before anything is created. This is what turns a wrong root from a silent
+    // misfiling into a named error; see assertParentExists.
+    await this.assertParentExists(folderPath, signal);
+
+    const pathRoot = await this.resolvePathRoot(signal);
     const res = await this.authed(
       (token) =>
         this.fetchImpl(`${RPC_URL}/files/create_folder_v2`, {
@@ -425,6 +693,7 @@ class DropboxRestUploader implements DropboxUploader {
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
           },
           // autorename false, emphatically. With it on, a name collision makes
           // Dropbox invent "willow-bend-4 (1)" and report success, so reports
@@ -437,6 +706,13 @@ class DropboxRestUploader implements DropboxUploader {
 
     if (res.ok) {
       await res.text().catch(() => "");
+      // Dropbox has just told us this folder exists, so `uploadPdf`'s own check
+      // does not have to ask again. Recorded on both success paths rather than
+      // one: an existing folder is exactly as proven as a created one.
+      this.provenParents.set(
+        proofKey(pathRoot, folderPath),
+        this.now() + PARENT_PROOF_TTL_MS,
+      );
       return;
     }
 
@@ -461,17 +737,28 @@ class DropboxRestUploader implements DropboxUploader {
     // The folder already existing is the expected steady state, not a failure:
     // this runs before every upload and creates the folder exactly once in the
     // life of a jobsite. Dropbox answers 409 `path/conflict/folder`.
-    if (res.status === 409 && tag.startsWith("path/conflict/folder")) return;
+    if (res.status === 409 && tag.startsWith("path/conflict/folder")) {
+      this.provenParents.set(
+        proofKey(pathRoot, folderPath),
+        this.now() + PARENT_PROOF_TTL_MS,
+      );
+      return;
+    }
 
-    // Only the last segment is ours to create. Everything above it is the
-    // configured root, which belongs to the client and must already exist, so a
-    // not_found here means DROPBOX_ROOT_FOLDER points at nothing. Left transient
-    // on purpose (it fails every report, not this one) but named, because the
-    // generic message sends whoever reads the log looking at the report.
+    // A BACKSTOP, and no longer the missing-parent check it was written as.
+    //
+    // That earlier reading was wrong, and measurably so. Dropbox's own error
+    // union for a write path has no `not_found` member, and a probe against the
+    // real account confirmed the behaviour: `create_folder_v2` CREATES a missing
+    // parent and answers 200. So this branch cannot be what notices a bad root,
+    // which is why `assertParentExists` runs before the call rather than reading
+    // its failure. Kept because an endpoint answering a tag its schema does not
+    // list should still say something specific.
     if (tag.startsWith("path/not_found")) {
       throw new DropboxSyncError(
-        `Dropbox rejected ${folderPath}: a parent folder does not exist. ` +
-          `Check DROPBOX_ROOT_FOLDER against the account.`,
+        `Dropbox rejected ${folderPath} as not found, which its own error ` +
+          `schema does not allow for a write path. Check DROPBOX_ROOT_FOLDER ` +
+          `and the account.`,
         "transient",
       );
     }
@@ -529,6 +816,19 @@ class DropboxRestUploader implements DropboxUploader {
     // MAX_SYNC_PDF_BYTES. Real reports are a few MB.
     const body = await readFile(localPath);
 
+    // The same refusal `ensureFolder` runs, and running it here too is not
+    // belt and braces. The port allows either method to be called on its own,
+    // `files/upload` creates missing parents exactly as `create_folder_v2` does,
+    // and a future caller that skipped the folder step would otherwise build a
+    // whole tree in the wrong place and be told 200. Documenting an ordering
+    // requirement instead was the alternative, and a comment is not a guard.
+    //
+    // Nearly free in the normal path: `ensureFolder` has just created this
+    // folder and proven it, so the memo answers without a request.
+    await this.assertParentExists(dropboxPath, signal);
+
+    const pathRoot = await this.resolvePathRoot(signal);
+
     const res = await this.authed(
       (token) =>
         this.fetchImpl(`${CONTENT_URL}/files/upload`, {
@@ -537,6 +837,9 @@ class DropboxRestUploader implements DropboxUploader {
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/octet-stream",
+            // Pure ASCII by construction (a tag and a decimal id), so unlike
+            // `Dropbox-API-Arg` it needs no escaping.
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
             "Dropbox-API-Arg": toApiArgHeader({
               path: dropboxPath,
               // overwrite, not add: the PDF is a rendering of the report as it
@@ -564,16 +867,19 @@ class DropboxRestUploader implements DropboxUploader {
     // FileMetadata with `path_lower`, and throwing that away is how this feature
     // reports a success it did not have.
     //
-    // This is the exact failure spike 86bb8k2c4 exists to settle. An app created
-    // with "App folder" access is sandboxed to /Apps/<app name>/, so a bare path
-    // resolves inside that sandbox instead of the client's "_Site Visits"
-    // folder. The API answers 200. The runner records the revision as delivered
-    // and the report leaves the behind set for good. Nothing in the system
-    // disagrees, and the general contractor's folder simply stays empty.
+    // WEAKER THAN IT WAS WRITTEN TO BE, and the correction matters more than the
+    // check. This was added believing it would catch an app sandboxed to an App
+    // folder, or a path resolving in the wrong half of a team account, because
+    // the file would come back stored somewhere else. It does not. Measured on
+    // 2026-08-11: Dropbox reports `path_lower` RELATIVE to whichever root the
+    // request resolved in, so a file misfiled into an entirely different root
+    // comes back reporting exactly the path that was asked for, and this
+    // comparison is equal. `assertParentExists` is what covers that case now.
     //
-    // Comparing the response to what was asked for turns the one failure nobody
-    // could detect from this side into an ordinary transient error with the
-    // real path in the message.
+    // What it does still catch is Dropbox storing the file somewhere other than
+    // asked WITHIN the same root: `autorename` behaviour, a normalised or
+    // truncated name, a redirect to a different casing. Those are real, they are
+    // otherwise invisible, and the check is nearly free, so it stays.
     const raw = await res.text().catch(() => "");
     let landedAt: string | undefined;
     try {
@@ -585,8 +891,8 @@ class DropboxRestUploader implements DropboxUploader {
     if (landedAt !== undefined && landedAt !== dropboxPath.toLowerCase()) {
       throw new DropboxSyncError(
         `Dropbox accepted the upload but stored it at ${landedAt}, not ` +
-          `${dropboxPath}. The app is probably scoped to an App folder rather ` +
-          `than Full Dropbox, so it cannot see the configured root.`,
+          `${dropboxPath}. The name was changed on the way in, so the report ` +
+          `the general contractor reads is not at the path recorded for it.`,
         "transient",
       );
     }

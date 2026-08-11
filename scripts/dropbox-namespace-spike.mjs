@@ -2,6 +2,28 @@
 /**
  * Spike 86bb8k2c4: prove which Dropbox namespace a bare path actually lands in.
  *
+ * ANSWERED on 2026-08-11, against the real account. Kept runnable because it is
+ * the cheapest way to re-confirm the connection after any credential or folder
+ * change, and because the answer below is a fact about someone else's account
+ * rather than about this code.
+ *
+ *   root_namespace_id and home_namespace_id DIFFER, so the account has a team
+ *   space separate from the member's own files.
+ *
+ *   The configured folder resolves WITH the Dropbox-API-Path-Root header and
+ *   answers path/not_found without it. A sentinel was written, read back and
+ *   deleted, so the app can reach the folder and has full access.
+ *
+ * The client now derives that header from the account rather than being told
+ * it; see resolvePathRoot in artifacts/api-server/src/lib/dropbox-client.ts.
+ *
+ * ONE TRAP, hit on the first run. DROPBOX_ROOT_FOLDER contains spaces, and
+ * sourcing an unquoted value truncates it at the first one. That sent the run
+ * against "/_Site Visits", which does not exist, and produced a confident
+ * wrong verdict: both lookups failed identically, so the comparison below
+ * reported no difference between the namespaces. Quote the value, or run this
+ * with `node --env-file=.env`, which parses rather than sources.
+ *
  * NOT product code. Nothing imports this, nothing depends on it, and it should
  * be deleted once card 86bb0vkkq ships. It exists to settle one question before
  * a line of the real client is written.
@@ -40,19 +62,29 @@ const APP_KEY = process.env.DROPBOX_APP_KEY;
 const APP_SECRET = process.env.DROPBOX_APP_SECRET;
 const REFRESH_TOKEN = process.env.DROPBOX_REFRESH_TOKEN;
 
-const ROOT_FOLDER = process.env.DROPBOX_ROOT_FOLDER ?? "/_Site Visits";
+// NO DEFAULT, and that is the whole point of the trap described above. This
+// line used to fall back to "/_Site Visits", so a truncated or absent value did
+// not stop the run, it silently redirected it at a folder nobody chose. Both
+// lookups then failed for the same uninteresting reason and the script reported
+// that the two namespaces behave identically, which is the opposite of the
+// truth. A default here cannot be right: the folder belongs to the client.
+const ROOT_FOLDER = process.env.DROPBOX_ROOT_FOLDER;
 
 const missing = [
   ["DROPBOX_APP_KEY", APP_KEY],
   ["DROPBOX_APP_SECRET", APP_SECRET],
   ["DROPBOX_REFRESH_TOKEN", REFRESH_TOKEN],
+  ["DROPBOX_ROOT_FOLDER", ROOT_FOLDER],
 ]
   .filter(([, v]) => !v)
   .map(([k]) => k);
 
 if (missing.length > 0) {
   console.error(`Missing: ${missing.join(", ")}`);
-  console.error("Put them in .env (gitignored) and re-run.");
+  console.error(
+    "Put them in .env (gitignored) and re-run. Quote DROPBOX_ROOT_FOLDER: it " +
+      "contains spaces, and sourcing an unquoted value truncates it at the first.",
+  );
   process.exit(1);
 }
 

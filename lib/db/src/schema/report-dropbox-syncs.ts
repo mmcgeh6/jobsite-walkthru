@@ -83,10 +83,16 @@ export const reportDropboxSyncsTable = pgTable(
     // the citation ended up pointing at a path-traversal assertion instead.
     //
     // STORED RELATIVE to the configured root folder, not absolute. The root is a
-    // config value precisely because spike 86bb8k2c4 has not settled which
-    // namespace a bare path resolves in, so it is the setting most likely to
-    // change next; freezing it here would leave every already-synced report
-    // uploading into the old root while new ones went to the new one.
+    // config value because it names a folder inside the client's own account,
+    // and it is the setting most likely to be corrected after the first real
+    // run; freezing it here would leave every already-synced report uploading
+    // into the old root while new ones went to the new one.
+    //
+    // It used to add that the namespace answer would arrive as a change to this
+    // same value. It did not: spike 86bb8k2c4 was settled against the real
+    // account on 2026-08-11 and the two roots of a team account are not
+    // reachable by any path string, so that half is a header set in
+    // `dropbox-client.ts` rather than anything stored here.
     //
     // The known cost: a jobsite renamed after its first report keeps pushing old
     // reports into the old folder while new ones go to the new one. One jobsite,
@@ -107,9 +113,14 @@ export const reportDropboxSyncsTable = pgTable(
     // comes back on a later tick.
     retryAfter: timestamp("retry_after"),
 
-    // Counts ONLY faults that are properties of this report: a path Dropbox
-    // rejected, a file over the size ceiling. Never a 401, a 429, a 5xx or a
+    // Counts ONLY faults that are properties of this report. Today that is one
+    // thing, a file over the size ceiling. Never a 401, a 429, a 5xx or a
     // connection reset.
+    //
+    // It used to name "a path Dropbox rejected" as well, which the uploader
+    // deliberately does not count here: a rejected path accuses the configured
+    // root at least as much as the report, and the report's half is sanitised
+    // before it is built. See classifyDropboxFailure.
     //
     // That split is not fastidiousness. A Dropbox outage or a wrong path-root
     // would not dead-letter one report, it would dead-letter the entire
