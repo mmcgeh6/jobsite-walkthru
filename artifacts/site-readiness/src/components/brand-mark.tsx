@@ -48,6 +48,10 @@ export function BrandMark({
   return (
     <span
       aria-hidden="true"
+      // The attribute is the hook for the no-mask fallback in index.css. Without
+      // it, a browser that cannot carve the glyph paints the whole box in
+      // currentColor: a solid black square in the header rather than a mark.
+      data-brand-mark=""
       className={cn("block shrink-0 bg-current", className)}
       style={{
         width: size,

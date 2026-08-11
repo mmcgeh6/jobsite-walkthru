@@ -27,10 +27,10 @@ EPS, AI) or a PNG with a real alpha channel, replace `source/` and regenerate.**
 
 ## The two marks, and why they are not the same
 
-| Where | Which mark | Why |
-| --- | --- | --- |
-| The PDF a general contractor receives | the full artwork, untouched | It renders at print resolution, where the chrome bevel it was drawn with actually reads. Their trademark on their own deliverable is not ours to redraw. |
-| App chrome: header, footer, sign-in, favicon, home-screen icons, link preview | a reduced one-colour glyph | A bevel needs roughly 96px before its tonal bands are more than a couple of pixels. The app draws this at 16 to 28px, where the original is grey mush on any background. Reducing a mark for icon sizes is ordinary brand-system practice. |
+| Where                                                                         | Which mark                  | Why                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The PDF a general contractor receives                                         | the full artwork, untouched | It renders at print resolution, where the chrome bevel it was drawn with actually reads. Their trademark on their own deliverable is not ours to redraw.                                                                                   |
+| App chrome: header, footer, sign-in, favicon, home-screen icons, link preview | a reduced one-colour glyph  | A bevel needs roughly 96px before its tonal bands are more than a couple of pixels. The app draws this at 16 to 28px, where the original is grey mush on any background. Reducing a mark for icon sizes is ordinary brand-system practice. |
 
 ## Why the background removal is a flood fill and not a threshold
 
@@ -65,3 +65,17 @@ Most outputs are ordinary files under `artifacts/site-readiness/public/` and
   is deliberate: the day the logo is replaced, every stored PDF invalidates and
   rebuilds by itself. An image read from disk would be invisible to that digest,
   and every already-delivered report would keep the old mark for ever.
+
+## Two things that will rot if nobody is watching
+
+**The outputs are committed, so they can go stale.** `scripts/src/brand-assets-gate.test.ts`
+hashes the source artwork, this generator, and every output, and fails if any of
+them moves without the others. Change the artwork or the derivation, run the
+generator, and commit the regenerated assets **together with `manifest.json`**.
+
+**The link preview depends on fonts this repo does not own.** `opengraph.jpg`
+draws its text with `Helvetica, Arial, sans-serif`, resolved from whatever the
+machine running the generator has installed, so regenerating elsewhere can
+change those bytes even when nothing else did. The gate above turns that from a
+silent difference into a failing test. If you regenerate and only
+`opengraph.jpg` moves, that is why, and the new bytes are the ones that ship.

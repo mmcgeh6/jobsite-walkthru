@@ -167,6 +167,31 @@ function pageOneStream(pdf: Buffer): string {
   return "";
 }
 
+/**
+ * Each text run on page 1 with the baseline it was drawn at.
+ *
+ * Needed because "the date is still in the stream" does not prove the date is
+ * still READABLE. If a wrapped project name lands on the same baseline, both
+ * strings are present and the page is unreadable. The y is what settles it.
+ *
+ * pdfkit emits `1 0 0 1 <x> <y> Tm` before each run, inside a page it has
+ * already flipped, so y counts up from the bottom.
+ */
+function textRuns(pdf: Buffer): { x: number; y: number; text: string }[] {
+  const stream = pageOneStream(pdf);
+  const runs: { x: number; y: number; text: string }[] = [];
+  const re =
+    /1 0 0 1 ([\d.]+) ([\d.]+) Tm[\s\S]*?\[((?:<[0-9a-fA-F]*>|[-\d.\s])*)\] TJ/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stream))) {
+    const text = [...m[3].matchAll(/<([0-9a-fA-F]+)>/g)]
+      .map(([, hex]) => Buffer.from(hex, "hex").toString("latin1"))
+      .join("");
+    runs.push({ x: Number(m[1]), y: Number(m[2]), text });
+  }
+  return runs;
+}
+
 // The floor a reader can actually see. Picked from the legibility check, not
 // back-filled from whatever the implementation happened to draw: below roughly
 // an inch the near-square mark stops being a logo on a printed page.
@@ -188,17 +213,24 @@ describe("the brand mark on the client's PDF", () => {
     expect(TME_MARK_PNG_BASE64).not.toContain("\n");
   });
 
-  it("puts exactly one image on a report that has no screenshots", async () => {
+  it("embeds the actual mark, at its actual dimensions", async () => {
     const pdf = await render(NO_SCREENSHOTS);
     const images = imageObjects(pdf);
+    expect(images.length).toBeGreaterThanOrEqual(1);
+
+    // Pinned to the committed asset's real size, not to a shape. An aspect
+    // ratio check accepts a 1x1 placeholder scaled to 90pt: the PNG header
+    // passes, the ratio passes, the placement passes, and Texas Metal's mark is
+    // gone from the client's document with every test green.
+    const source = await import("./brand-mark");
+    const ihdr = source.TME_MARK_PNG.indexOf("IHDR") + 4;
+    const srcWidth = source.TME_MARK_PNG.readUInt32BE(ihdr);
+    const srcHeight = source.TME_MARK_PNG.readUInt32BE(ihdr + 4);
+
     expect(
-      images.length,
-      "the only image in a screenshot-free report should be the mark",
-    ).toBeGreaterThanOrEqual(1);
-    // The source is near square; a wildly different ratio means the wrong asset.
-    const mark = images[0];
-    expect(mark.width / mark.height).toBeGreaterThan(0.8);
-    expect(mark.width / mark.height).toBeLessThan(1.25);
+      images.some((i) => i.width === srcWidth && i.height === srcHeight),
+      `no embedded image matches the committed mark (${srcWidth}x${srcHeight}); got ${JSON.stringify(images)}`,
+    ).toBe(true);
   });
 
   it("draws it big enough to read and inside the page", async () => {
@@ -211,8 +243,15 @@ describe("the brand mark on the client's PDF", () => {
       `drawn at ${placed.w}x${placed.h}pt, below the ${MIN_DRAWN_PT}pt floor`,
     ).toBeGreaterThanOrEqual(MIN_DRAWN_PT);
 
-    // Inside the right margin, and clear of the text column beside it.
+    // Inside the page on BOTH axes. Horizontal-only assertions pass happily on
+    // a mark pushed off the top or bottom of the sheet.
+    expect(placed.x).toBeGreaterThanOrEqual(0);
     expect(placed.x + placed.w).toBeLessThanOrEqual(612 - 60 + 0.5);
+    // pdfkit flips the page, so the recorded origin is the BOTTOM edge of the
+    // image in PDF user space and the top is origin + height.
+    expect(placed.y).toBeGreaterThanOrEqual(0);
+    expect(placed.y + placed.h).toBeLessThanOrEqual(792 + 0.5);
+    // And clear of the text column beside it.
     expect(placed.x).toBeGreaterThan(400);
   });
 
@@ -242,8 +281,33 @@ describe("the brand mark on the client's PDF", () => {
     ).not.toContain(long);
     // Its beginning survives, so this is a clamp and not a dropped field.
     expect(text).toContain("Perry's - Cypress Wood");
-    // And the row below it is still on the page, un-overwritten.
-    expect(text).toContain("Walkthrough Date");
+    // And the row below it is genuinely a SEPARATE row. Asserting only that the
+    // date string is present passes when a wrapped name lands on the same
+    // baseline, which is the exact failure this clamp exists to prevent: both
+    // strings would be in the stream, printed over each other.
+    const runs = textRuns(pdf);
+    const nameRun = runs.find((r) => r.text.includes("Perry's"));
+    const dateRun = runs.find((r) => r.text.includes("Walkthrough Date"));
+    expect(nameRun, "the project name was not drawn").toBeTruthy();
+    expect(dateRun, "the walkthrough date was not drawn").toBeTruthy();
+    expect(
+      Math.abs(nameRun!.y - dateRun!.y),
+      `name and date share baseline y=${nameRun!.y}, so they overprint`,
+    ).toBeGreaterThan(10);
+
+    // A wrap would add one text run to the header, so compare the count against
+    // a short name rather than guessing a window around a baseline. An absolute
+    // window is the wrong instrument here: the header rows are 18pt apart, so
+    // any window wide enough to catch a wrapped second line also catches the
+    // date row below, which is how the first version of this assertion failed
+    // against correct output.
+    const control = await render(NO_SCREENSHOTS);
+    const headerRuns = (p: Buffer) =>
+      textRuns(p).filter((r) => r.x === 60 && r.y > dateRun!.y - 1).length;
+    expect(
+      headerRuns(pdf),
+      "the long name added a line to the page 1 header, so it wrapped",
+    ).toBe(headerRuns(control));
 
     // The mark is untouched by any of that.
     const [placed] = drawnImagePlacements(pdf);
