@@ -1,13 +1,23 @@
 name: Deploy
 
-# Deploys are ordered here rather than left to Render's per-service autoDeploy
+# Deploys are ordered here rather than left to Render's per-service auto-deploy
 # toggles, because those toggles cannot express "after". The API must go first:
 # it carries the schema (Render runs the preDeploy migration as part of its
 # deploy) and it is the side that ANSWERS requests, so shipping the front end
 # first points a new client at an old server.
 #
-# Both services therefore have Render's own autoDeploy turned off. If someone
-# turns it back on, that service starts racing this workflow.
+# Both services therefore have Render's own auto-deploy turned off, declared in
+# render.yaml as `autoDeployTrigger: "off"`. If someone turns it back on, that
+# service starts racing this workflow.
+#
+# A Render blueprint sync is the OTHER way a deploy can start here, and it is
+# not ordered: Render redeploys every affected service at once, reading the file
+# at the tip of main rather than at a chosen commit, and re-running the preDeploy
+# migration with none of the checks below in front of it. Auto-sync on the
+# blueprint is still ENABLED and needs turning off in the Render dashboard;
+# until then the only thing preventing that is the blueprint's error state,
+# which is not a control. render.yaml's header carries the runbook, and its last
+# step is re-running this workflow.
 
 on:
   push:
@@ -33,6 +43,15 @@ on:
       - ".prettierrc*"
       - "prettier.config.*"
       - ".github/**"
+      # A change here cannot reach a running service through THIS workflow, so
+      # deploying production for one would migrate the database and swap the
+      # live image for no change in behaviour. The blueprint is applied by hand
+      # and has never applied at all. If its auto-sync ever does fire, it acts
+      # on its own schedule and this filter neither causes nor prevents it.
+      # NOT the same argument as `scripts/**`, which stays out of this list: the
+      # Docker context is the repository root, so scripts/ ships inside the
+      # production image.
+      - "render.yaml"
   workflow_dispatch:
 
 permissions:

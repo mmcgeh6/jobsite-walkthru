@@ -121,3 +121,25 @@ jobs:
         env:
           MIGRATION_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: pnpm --filter @workspace/scripts run check:migrations
+
+      # render.yaml describes production infrastructure and nothing verified it
+      # for seventeen days, during which it declared six of the fifteen
+      # environment variables that actually existed and named a deprecated
+      # field. Nothing failed, because nothing was looking.
+      #
+      # This checks the FILE, not production. The authoritative list of what it
+      # checks is the header of scripts/src/check-render-config.ts; repeating it
+      # here would give it a second copy to rot.
+      #
+      # Comparing against the live services needs a Render credential, which this
+      # job deliberately does not have and must not get: deploy.yml scopes that
+      # key to the individual steps that need it, rather than to the job,
+      # precisely so a compromised dependency cannot read it from the
+      # environment of `pnpm install`.
+      #
+      # The most valuable of these is route ordering. Render matches routes in
+      # file order, so moving the `/*` catch-all above the `/api/*` rewrite
+      # answers every API call with index.html at status 200. Nothing errors and
+      # there is nothing in a log to find.
+      - name: render.yaml is structurally sound
+        run: pnpm --filter @workspace/scripts run check:render-config

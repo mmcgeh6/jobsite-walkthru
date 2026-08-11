@@ -5,20 +5,65 @@
 # when volume demands it — at which point working files move to object storage
 # (R2), because a Render disk mounts to a single service (ADR 0001 R11/R12).
 #
-# WARNING: this file is currently DOCUMENTATION, not configuration.
+# ---------------------------------------------------------------------------
+# EDITING THIS FILE CHANGES NOTHING ON RENDER BY ITSELF.
+# ---------------------------------------------------------------------------
 #
-# The blueprint (exs-d9hdotmq1p3s739o8050) is linked with autoSync enabled, but
-# it has never synced successfully: both attempts, on 2026-07-24, ended in
-# `error`, and none have run since. Editing this file therefore changes nothing
-# on Render today. Verify against the live service before believing anything
-# here, and make config changes in the dashboard or via the API until the sync
-# is fixed. Tracked separately.
+# That sentence is true today and stays true, which is why it is the one
+# written here. An earlier version of this header described a *state* ("this
+# file is documentation, not configuration"). States go stale and that one did.
 #
-# Deploys are NOT driven from here. `autoDeploy: false` on both services is
-# deliberate: ordering is owned by .github/workflows/deploy.yml, which deploys
-# the API (and its preDeploy migration) first and the static site only once the
-# API is live. Turning either toggle back on makes that service race the
-# workflow.
+# This file is the source of truth for Render CONFIGURATION.
+# `.github/workflows/deploy.yml` is the source of truth for DEPLOYS, and for
+# their ORDER. Those are different jobs and neither covers the other.
+#
+# NOTHING HERE HAS EVER BEEN APPLIED. Blueprint `exs-d9hdotmq1p3s739o8050` has
+# attempted exactly two syncs, both on 2026-07-24, both errored, and none since,
+# including on 2026-07-28 when this file changed. The live services were
+# configured by hand. Treat this file as what production SHOULD be, and read the
+# Render dashboard for what it currently IS.
+#
+# Applying it must be a deliberate act, performed by hand from the dashboard,
+# because Render applies a blueprint by redeploying every affected service at
+# once, in its own order. That is precisely the race deploy.yml exists to
+# prevent: the API must deploy first, since its deploy carries the schema
+# migration.
+#
+# THE BLUEPRINT'S AUTO-SYNC IS STILL ENABLED AND NEEDS TURNING OFF. There is no
+# Render API for that setting, so it is a dashboard action nobody has taken.
+# Until they do, the only thing stopping an automatic unordered sync is that the
+# blueprint has been in an error state since 2026-07-24, which is not a control.
+#
+# HOW TO CHECK THIS FILE:
+#
+#   pnpm --filter @workspace/scripts run check:render-config
+#
+# That runs in CI on every PR and checks the FILE: route order, that no value is
+# committed that this repository does not own, that every service states its
+# deploy trigger, that scalars are unambiguous, that references resolve. It does
+# NOT compare anything against the live services, and nothing does yet. Whether
+# this file matches production is answered only by reading the dashboard.
+#
+# APPLYING THE BLUEPRINT (one-time, and after any change to this file):
+#   1. Run the check above. Never sync on a red result: a sync writes THIS file
+#      over production, so a problem here gets applied rather than reported.
+#   2. Read the live services in the dashboard and compare them to this file by
+#      hand. The gate cannot do this for you.
+#   3. Confirm no deploy is in flight (GitHub Actions > Deploy, and Render).
+#   4. Sync from the dashboard, then turn auto-sync OFF. The sync redeploys BOTH
+#      services at once, unordered, and re-runs the preDeploy migration.
+#   5. Immediately re-run Actions > Deploy > "Run workflow" on `main`, which
+#      redeploys API-then-static in the order that is actually safe.
+#   Step 5 is the one nobody reconstructs under pressure. It is why ordered
+#   deploys survive a sync.
+#
+# `sync: false` on an environment variable means THIS REPOSITORY DOES NOT OWN
+# THE VALUE, either because it is a secret or because it belongs to the client
+# and they may change it without us. Render ignores those entries when updating
+# an existing blueprint, so declaring one commits no value and changes nothing
+# live; it records that the variable exists. One consequence worth knowing
+# before anyone relinks a blueprint: on INITIAL creation Render prompts for
+# every `sync: false` value, and several of these are held only in the dashboard.
 services:
   # --- API + pipeline (Docker) ---------------------------------------------
   - name: tme-site-visit-api
@@ -29,7 +74,16 @@ services:
     plan: standard # Standard 2GB — combined web+worker MVP
     region: oregon
     healthCheckPath: /api/healthz
+    # Both spellings on purpose. `autoDeploy` is deprecated in favour of
+    # `autoDeployTrigger`, and where both appear the trigger wins. The live
+    # services carry both. This repo already shipped one production defect from
+    # a Render deploy toggle defaulting to on, so the deprecated belt stays on
+    # until a successful sync has actually exercised the braces.
+    # Quoted deliberately: bare `off` is a boolean in YAML 1.1 and the string
+    # "off" in YAML 1.2, so an unquoted value means something different
+    # depending on which parser reads it. Render wants the string.
     autoDeploy: false # ordered by .github/workflows/deploy.yml; see header
+    autoDeployTrigger: "off"
     preDeployCommand: pnpm --filter @workspace/db run migrate
     disk:
       name: tme-data
@@ -44,29 +98,61 @@ services:
         fromDatabase:
           name: tme-site-visit-db
           property: connectionString
+      - key: SENTRY_ENVIRONMENT
+        value: production
       - key: GEMINI_API_KEY
-        sync: false # set in the dashboard — never commit the key
+        sync: false # secret; value lives in the dashboard
+      - key: SENTRY_DSN
+        sync: false # secret; value lives in the dashboard
+      - key: DROPBOX_APP_KEY
+        sync: false # secret; value lives in the dashboard
+      - key: DROPBOX_APP_SECRET
+        sync: false # secret; value lives in the dashboard
+      - key: DROPBOX_REFRESH_TOKEN
+        sync: false # secret; value lives in the dashboard
+      - key: DROPBOX_ROOT_FOLDER
+        # Not a secret, but not ours: it names a folder inside the client's own
+        # Dropbox. They can reorganise it without asking us, and that must not
+        # require a commit here.
+        sync: false
 
   # --- Static front-end -----------------------------------------------------
   - name: tme-site-visit-web
     type: web
     runtime: static
     # Render auto-installs the pnpm workspace before this runs; don't `corepack
-    # enable` (it fails re-linking pnpm on Render's read-only FS — EROFS).
+    # enable` (it fails re-linking pnpm on Render's read-only FS, EROFS). That
+    # exact build command is what failed the only two blueprint syncs this
+    # project has ever had, on 2026-07-24.
     buildCommand: pnpm --filter @workspace/site-readiness run build
     staticPublishPath: ./artifacts/site-readiness/dist/public
     # Stated explicitly because Render defaults this to ON. Leaving it unset is
     # how this service ended up auto-deploying alone on every merge while the
     # API sat still, shipping a new front end against an old server.
     autoDeploy: false # ordered by .github/workflows/deploy.yml; see header
+    autoDeployTrigger: "off" # quoted for the YAML 1.1/1.2 reason noted above
     envVars:
       - key: BASE_PATH
         value: / # vite.config.ts requires it
       - key: PORT
         value: "3000" # vite.config.ts requires PORT even for `vite build`
+      - key: VITE_SENTRY_ENVIRONMENT
+        value: production
+      - key: VITE_SENTRY_DSN
+        sync: false # secret; value lives in the dashboard
+      - key: SENTRY_AUTH_TOKEN
+        sync: false # secret; value lives in the dashboard
     routes:
-      # Order matters — most specific first. Render rewrites use `*` wildcards
-      # (not regex); `*` in destination replays the captured path.
+      # ORDER IS LOAD-BEARING, and its failure is silent. Render assigns route
+      # priority by the order they appear here, and matches most-specific-first
+      # only because that is how they are written. Put the `/*` catch-all above
+      # the `/api/*` rewrite and every API call is answered with index.html, at
+      # status 200, so nothing looks broken from the outside. `check:render-config`
+      # asserts the catch-all is last.
+      #
+      # Render rewrites use `*` wildcards (not regex); `*` in the destination
+      # replays the captured path.
+      #
       # 1) The generated client calls /api same-origin; proxy it to the api
       #    service (ADR 0001 R6). Update the host after the api's first deploy.
       - type: rewrite
@@ -82,3 +168,14 @@ databases:
   - name: tme-site-visit-db
     plan: basic-256mb # $6/mo — relational data is tiny (reports + findings)
     region: oregon
+    # Both of these are one-way doors, so they are declared rather than left to
+    # a default. `postgresMajorVersion` cannot be changed after creation at all.
+    # `diskSizeGB` can be raised and never lowered, so if disk autoscaling is
+    # ever switched on in the dashboard the live size will outgrow this number,
+    # and the next sync would attempt a shrink that Render rejects. That is one
+    # way a blueprint lands back in the error state. Autoscaling is currently
+    # off; if that changes, this line has to change with it.
+    # Quoted because Render's schema declares this a STRING from a fixed set.
+    # An unquoted 18 is a YAML number, and looks entirely correct in the file.
+    diskSizeGB: 15
+    postgresMajorVersion: "18"
