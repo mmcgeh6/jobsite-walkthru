@@ -1,0 +1,132 @@
+import { describe, it, expect, vi } from "vitest";
+import { startDropboxSync } from "./dropbox-sync-boot";
+import type { startDropboxSyncPoller } from "./dropbox-sync-runner";
+
+// What this file protects: the decision to start writing into a client's own
+// Dropbox. Every assertion here is about a REFUSAL, because the expensive
+// direction is starting half-configured, not failing to start.
+
+const log = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+
+const FULL = {
+  DROPBOX_APP_KEY: "k",
+  DROPBOX_APP_SECRET: "s",
+  DROPBOX_REFRESH_TOKEN: "r",
+  DROPBOX_ROOT_FOLDER: "/TME - Houston Sales Folder/_Site Visits",
+  DROPBOX_SYNC_EPOCH: "2026-08-11T00:00:00Z",
+} as NodeJS.ProcessEnv;
+
+type StartArgs = Parameters<typeof startDropboxSyncPoller>;
+
+const boot = (env: NodeJS.ProcessEnv) => {
+  // Typed off the real starter rather than as a bare vi.fn(), so reading
+  // `config` back below is checked against the shape the poller actually takes
+  // instead of against `any`.
+  const start = vi.fn<(...args: StartArgs) => () => void>(() => vi.fn());
+  const logger = log();
+  const result = startDropboxSync({ env, start, log: logger });
+  return { result, start, logger };
+};
+
+describe("startDropboxSync", () => {
+  it("starts the poller when everything is configured", () => {
+    const { result, start } = boot(FULL);
+    expect(result.started).toBe(true);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(typeof result.stop).toBe("function");
+  });
+
+  it("passes the configured folder and epoch through unchanged", () => {
+    // The two values that decide WHERE and WHICH. A test that only checked the
+    // poller started would pass against a boot that invented either.
+    const { start } = boot(FULL);
+    const config = start.mock.calls[0]![0].config;
+    expect(config.rootFolder).toBe("/TME - Houston Sales Folder/_Site Visits");
+    expect(config.syncEpoch.toISOString()).toBe("2026-08-11T00:00:00.000Z");
+  });
+
+  it("stays off, quietly, when no credentials are set", () => {
+    // The unconfigured deployment, which is every one before go-live. Not an
+    // error: it is the product working as designed with a feature switched off.
+    const { result, start, logger } = boot({} as NodeJS.ProcessEnv);
+    expect(result.started).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("refuses LOUDLY when the credentials are set and the folder is not", () => {
+    // A different failure from the one above, and the volume is the point.
+    // Credentials present with no destination is somebody switching this on and
+    // missing a variable, not somebody choosing to leave it off.
+    const { result, start, logger } = boot({
+      ...FULL,
+      DROPBOX_ROOT_FOLDER: undefined,
+    });
+    expect(result.started).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalled();
+    expect(result.reason).toContain("DROPBOX_ROOT_FOLDER");
+  });
+
+  it("treats a whitespace-only folder as missing", () => {
+    // Copy-pasting into an operator dashboard is exactly how a variable ends up
+    // holding a single space, and `joinDropboxPath` would then refuse per
+    // report, on the transient curve, for ever.
+    const { result, start } = boot({ ...FULL, DROPBOX_ROOT_FOLDER: "   " });
+    expect(result.started).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the epoch is missing", () => {
+    const { result, start, logger } = boot({
+      ...FULL,
+      DROPBOX_SYNC_EPOCH: undefined,
+    });
+    expect(result.started).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalled();
+  });
+
+  it("refuses an epoch that is not a date, rather than running with one", () => {
+    // The trap this exists for: `new Date("last tuesday")` is an Invalid Date
+    // rather than a throw, and an Invalid Date compares false against
+    // everything, so the marking statement would match no report at all. The
+    // sweeper would run for ever, find nothing, and report no error.
+    const { result, start } = boot({
+      ...FULL,
+      DROPBOX_SYNC_EPOCH: "last tuesday",
+    });
+    expect(result.started).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+    expect(result.reason).toContain("DROPBOX_SYNC_EPOCH");
+  });
+
+  it("does not start on a partial credential set", () => {
+    // All three or none. A half-configured client fails at the first upload
+    // with an auth error, which reads as a Dropbox outage rather than as a
+    // variable somebody forgot.
+    for (const missing of [
+      "DROPBOX_APP_KEY",
+      "DROPBOX_APP_SECRET",
+      "DROPBOX_REFRESH_TOKEN",
+    ]) {
+      const { result, start } = boot({ ...FULL, [missing]: undefined });
+      expect(result.started).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+    }
+  });
+
+  it("announces the destination when it does start", () => {
+    // Switching this on is the moment a client's documents begin moving. The
+    // log line is the only record of which folder and which cutoff were in
+    // force, and it is what somebody reads when the first report arrives
+    // somewhere unexpected.
+    const { logger } = boot(FULL);
+    const [context] = logger.warn.mock.calls[0]!;
+    expect(context).toMatchObject({
+      rootFolder: "/TME - Houston Sales Folder/_Site Visits",
+      syncEpoch: "2026-08-11T00:00:00.000Z",
+    });
+  });
+});
