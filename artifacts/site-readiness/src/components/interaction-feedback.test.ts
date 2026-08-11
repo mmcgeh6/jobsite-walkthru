@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import type { VariantProps } from "class-variance-authority";
+
 import { buttonVariants } from "@/components/ui/button";
 import { badgeVariants } from "@/components/ui/badge";
 
@@ -383,6 +385,70 @@ describe("the component contract", () => {
     }
   });
 
+  it("puts every Button size at the 44px touch floor", () => {
+    // 44 is this repo's own number, not an opinion introduced here:
+    // `scripts/mobile-gate.mjs` sets MIN_TOUCH_TARGET_PX = 44 and asserts it on
+    // the controls it drives.
+    //
+    // `min-h-*` rather than `h-*`, and that is load-bearing rather than
+    // stylistic. `cn` is twMerge (see `src/lib/utils.ts`), which resolves
+    // same-group conflicts BEFORE the cascade ever sees them, and `h-*` and
+    // `min-h-*` are different groups. Measured against the installed
+    // tailwind-merge: `twMerge("min-h-11 px-4 py-2", "h-10")` keeps both, so the
+    // floor holds; with `h-11` on the variant the call site would win and this
+    // assertion would still pass while the control stayed at 40px. An explicit
+    // `min-h-0 min-w-0` is the way out. Nothing in the app uses it today; it is
+    // the documented protocol, not an exercised precedent.
+    //
+    // The width floor is not decoration. `sm` is `px-3` around a 16px icon,
+    // which is 40px wide when the label is hidden below `md`, and a call site
+    // carrying `p-0` removes `px-3` entirely: measured, merging the `sm` string
+    // with a call site's own `p-0` leaves no width and no padding at all, so
+    // the control collapses to the width of its icon. Putting the floor on the
+    // variant fixes the class instead of the two call sites that hit it today.
+    //
+    // The size list is exhaustive at TYPECHECK time, not by hand. Test files
+    // are typechecked in this package, so adding a size to the cva without
+    // classifying it here fails `pnpm run typecheck` rather than shipping a
+    // sub-44 control with this test still green. A hand-written array cannot
+    // notice a new variant, and this is the only guard holding the floor for
+    // every Button in the app.
+    const SIZES = {
+      default: true,
+      sm: true,
+      lg: true,
+      icon: true,
+    } satisfies Record<
+      NonNullable<VariantProps<typeof buttonVariants>["size"]>,
+      true
+    >;
+    for (const size of Object.keys(SIZES) as (keyof typeof SIZES)[]) {
+      const classes = buttonVariants({ size });
+      expect(classes, `${size} is below the 44px height floor`).toContain(
+        "min-h-11",
+      );
+      expect(classes, `${size} has no width floor`).toContain("min-w-11");
+      // No size may pin a fixed box. A fixed height and a call site's own
+      // height both survive the merge and settle it in the cascade, which is
+      // the failure the minimum exists to prevent, and it makes the documented
+      // opt-out inert on that size.
+      expect(classes, `${size} pins a fixed box`).not.toMatch(
+        /(^|\s)(size|h|w)-\d/,
+      );
+    }
+  });
+
+  it("scales the icon glyph with the box it sits in", () => {
+    // A 16px glyph centred in a 44px box is 13% ink and reads as a mis-sized
+    // control next to a 44px text button whose label fills it. The base sets
+    // `[&_svg]:size-4` for text buttons, where the glyph sits beside a label;
+    // `icon` overrides it. Measured: twMerge resolves the arbitrary-variant
+    // pair, so `[&_svg]:size-5` on the size wins over `[&_svg]:size-4` on the
+    // base rather than both being emitted and the cascade deciding.
+    expect(buttonVariants({ size: "icon" })).toContain("[&_svg]:size-5");
+    expect(buttonVariants({ size: "default" })).toContain("[&_svg]:size-4");
+  });
+
   it("keeps the tap from waiting out the double-tap-zoom window", () => {
     // `touch-manipulation` shipped in this card with no coverage at all:
     // removing it from the base left the frontend suite at 301/301. It is not
@@ -405,7 +471,20 @@ describe("the component contract", () => {
     // records twice elsewhere: the day someone writes a comment about
     // `hover-elevate` while deleting it from the harness, a raw match keeps
     // passing.
-    const gate = read("scripts/mobile-gate.mjs")
+    // Scoped to the button harness, not the whole file. Matching the file was
+    // silently disarmed the day a SECOND harness was added for the dropdown
+    // separation check: its markup carries `min-h-11` too, which satisfied
+    // every token of this claim on its own, and stripping the real button
+    // harness stayed green. Measured, not theorised.
+    const raw = read("scripts/mobile-gate.mjs");
+    const start = raw.indexOf("// BUTTON-HARNESS-START");
+    const end = raw.indexOf("// BUTTON-HARNESS-END");
+    expect(
+      start >= 0 && end > start,
+      "the gate lost its BUTTON-HARNESS markers, so this guard has nothing to scope to",
+    ).toBe(true);
+    const gate = raw
+      .slice(start, end)
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "");
 

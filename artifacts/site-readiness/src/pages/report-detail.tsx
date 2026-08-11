@@ -210,7 +210,26 @@ export function ReportDetail() {
           <Button
             asChild
             variant="link"
-            className="text-primary-foreground/70 hover:text-primary-foreground p-0 h-auto font-mono text-xs uppercase mb-6 flex items-center w-fit"
+            // The one `variant="link"` in the app, and it is not an inline
+            // target: it sits alone on its row above the page title, in no
+            // sentence, so WCAG's inline exception does not reach it. At 36px
+            // it cleared the 24px AA floor and missed the 44px AAA one this
+            // product holds. It was `p-0 h-auto mb-6`; `h-auto` never defeated
+            // the height floor anyway, since `cn` merges and heights and
+            // minimums are different conflict groups.
+            //
+            // `px-2` with `-ml-2` gives the hit box real width while leaving
+            // the text optically aligned with the title below it. `mb-4` is the
+            // exact absorb: the control gained 8px (36 to 44) and the margin
+            // gives up the same 8 (24 to 16), so the header block keeps its
+            // height and the link keeps symmetric space above and below.
+            //
+            // `active:underline` because the tint does not reach here. The
+            // `link` variant opts out of the press overlay by zeroing the
+            // elevate tokens, which was right while this was a 36px inline
+            // link and is wrong now that it is a thumb-sized target: its only
+            // other state is `hover:underline`, which never fires on a phone.
+            className="text-primary-foreground/70 hover:text-primary-foreground active:underline px-2 -ml-2 font-mono text-xs uppercase mb-4 flex items-center w-fit"
           >
             <Link href="/">
               <ArrowLeft className="w-3 h-3 mr-1" /> Back to Dashboard

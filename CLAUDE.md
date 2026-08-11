@@ -290,6 +290,43 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
     `:not(:active)`. Any probe that hand-writes the two rules will order them
     the way its author thought of them and miss this.
 
+- **The 44px touch floor lives on the shared primitives, and five things about
+  it are load-bearing.** Every `Button` size plus `Input`, `SelectTrigger`,
+  `SelectItem`, `CommandInput`, `CommandItem` and the select scroll buttons
+  carry it. This is written here rather than only in the components because
+  `components/ui` is a vendored shadcn fork and a re-vendor resets every comment
+  in it.
+  - **It is `min-h-11` / `min-w-11`, never `h-11` or `size-11`.** `cn` is
+    `twMerge`, which resolves same-group conflicts before the cascade ever sees
+    them, and heights and minimums are different groups. A minimum survives a
+    call site's own height; a fixed height loses to it silently, and a fixed
+    square makes the documented opt-out inert. `interaction-feedback.test.ts`
+    fails on any size that pins a fixed box.
+  - **The width floor is not symmetry.** An icon-only `sm` is padding around a
+    16px glyph, so 40px wide, and a call site carrying `p-0` removes that
+    padding entirely and leaves the control the width of its icon. Both shapes
+    exist in this app.
+  - **To opt out, a call site adds `min-h-0 min-w-0`.** Nothing does today; it
+    is the protocol, not an exercised precedent.
+  - **Roughly 35 call sites still carry a redundant `min-h-11`. That is
+    deliberate.** The primitives are vendored, so those lines are what holds the
+    floor the day someone re-vendors. Do not sweep them.
+  - **Height alone does not stop an adjacent mis-tap, pitch does.** Dropdown
+    rows get 8px of separation, on the container and targeted at a row that
+    follows a row. A direct-child rule looks equivalent and is not: a group
+    wrapper sits between the container and its rows, so it spaces the groups and
+    leaves the rows touching. Every select in this product is ungrouped, so that
+    version measures green on every screen while the exported primitive is
+    wrong.
+
+  Two instrument notes, both measured, both easy to get backwards. **A
+  synthesised tap cannot measure a touch target**: Chromium snaps one onto a
+  16x16 control from 24px away, so a tap-based assertion passes on a control a
+  third of the required size. Assert geometry. And **Tailwind v4 scans source
+  files as plain text, comments included**, so a class name quoted in a comment
+  becomes a real rule in the shipped stylesheet. Describe class names in prose
+  rather than quoting them, or a rejected rule ships.
+
 - **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing
   that executes the Dropbox sweeper's SQL, and it is manual for the same reason
   the mobile gate is.** `pnpm test` has no Postgres, so not one line of

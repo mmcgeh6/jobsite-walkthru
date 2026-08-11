@@ -16,7 +16,11 @@ export function Layout({ children }: { children: ReactNode }) {
         <div className="container mx-auto px-4 md:px-8 h-16 flex items-center justify-between">
           <Link
             href="/"
-            className="flex items-center gap-3 hover:opacity-80 transition-opacity"
+            // The only persistent way back to the dashboard, on every screen,
+            // and it is a Link rather than a Button so the shared 44px floor
+            // does not reach it. It rendered 36px next to a Sign Out button
+            // that is 44. The header is `h-16`, so there is room.
+            className="flex min-h-11 items-center gap-3 hover:opacity-80 transition-opacity"
           >
             <div className="bg-primary text-primary-foreground p-2 flex items-center justify-center">
               <HardHat className="w-5 h-5" />
