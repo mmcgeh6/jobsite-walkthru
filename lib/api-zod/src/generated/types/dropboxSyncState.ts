@@ -8,6 +8,7 @@
 
 /**
  * `off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as "on its way" on a deployment where nothing is moving them.
+`excluded` means delivery is running but this report is older than its cutoff, so the sweeper will never pick it up. It is a real state for the same reason `off` is: without it such a report reads as queued for a delivery that will never happen. Editing the report brings it back into scope.
 `synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.
  */
 export type DropboxSyncState = typeof DropboxSyncState[keyof typeof DropboxSyncState];
@@ -15,6 +16,7 @@ export type DropboxSyncState = typeof DropboxSyncState[keyof typeof DropboxSyncS
 
 export const DropboxSyncState = {
   off: 'off',
+  excluded: 'excluded',
   synced: 'synced',
   pending: 'pending',
   retrying: 'retrying',

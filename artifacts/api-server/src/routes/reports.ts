@@ -44,7 +44,10 @@ import {
   dropboxSyncResponse,
   pushUnavailableReason,
 } from "../lib/dropbox-sync-state";
-import { isDropboxDeliveryRunning } from "../lib/dropbox-sync-runner";
+import {
+  activeDropboxSyncEpoch,
+  isDropboxDeliveryRunning,
+} from "../lib/dropbox-sync-runner";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { kickJobRunner } from "../lib/job-runner";
@@ -595,6 +598,11 @@ async function buildReportResponse(reportId: number) {
     report.revision,
     sync,
     isDropboxDeliveryRunning(),
+    // The sweeper never looks at a report older than its cutoff, so without
+    // this a pre-go-live report reads as queued for a delivery that will never
+    // happen. `updatedAt` and not `createdAt`: editing an old report moves it
+    // back into scope, which is exactly what the wording tells a PM to do.
+    { reportUpdatedAt: report.updatedAt, syncEpoch: activeDropboxSyncEpoch() },
   );
 
   return {
@@ -1648,16 +1656,32 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
         .for("update");
 
       const [report] = await tx
-        .select({ revision: reportsTable.revision })
+        .select({
+          revision: reportsTable.revision,
+          // Read in the same statement as the revision, so the two cannot come
+          // from different moments.
+          updatedAt: reportsTable.updatedAt,
+        })
         .from(reportsTable)
         .where(eq(reportsTable.id, reportId));
 
       if (!report) return { kind: "missing" as const };
 
+      // The same scope the read path uses, and it is not decoration here.
+      // Without it an out-of-scope report reads as `pending`, and one carrying
+      // a dead-letter row from an earlier run reads as `stuck`: this endpoint
+      // would clear that row, answer 202, and tell a PM the report is on its
+      // way when the running sweeper is never going to select it.
+      const scope = {
+        reportUpdatedAt: report.updatedAt,
+        syncEpoch: activeDropboxSyncEpoch(),
+      };
+
       const before = deriveDropboxSyncStatus(
         report.revision,
         locked ?? null,
         isDropboxDeliveryRunning(),
+        scope,
       );
 
       if (!canRequestDropboxPush(before.state)) {
@@ -1704,6 +1728,7 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
           report.revision,
           after ?? null,
           isDropboxDeliveryRunning(),
+          scope,
         ),
       };
     });

@@ -11,6 +11,8 @@ import {
   kickJobRunner,
 } from "./lib/job-runner";
 import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
+import { startDropboxSync } from "./lib/dropbox-sync-boot";
+import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
 
 const rawPort = process.env["PORT"];
 
@@ -81,6 +83,22 @@ app.listen(port, (err) => {
       );
       captureJobError(err, "status_vocabulary_audit");
     });
+
+  // The Dropbox sweeper. This is the line that makes the product write into
+  // TME's own Dropbox, and it is the last step of card 86bb0vkkq.
+  //
+  // Synchronous and before the reconcile, unlike the two blocks below, because
+  // it starts a timer rather than doing work: it touches no database and no
+  // network here, so there is nothing to keep the health check waiting on. The
+  // timer itself is unref'd, so it cannot hold a shutdown open.
+  //
+  // Every reason it might refuse lives in `startDropboxSync`, where a test can
+  // reach it. `index.ts` is not covered by anything.
+  startDropboxSync({
+    env: process.env,
+    start: startDropboxSyncPoller,
+    log: logger,
+  });
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without
