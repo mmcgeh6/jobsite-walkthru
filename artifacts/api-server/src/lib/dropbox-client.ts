@@ -44,6 +44,18 @@ const TOKEN_EXPIRY_SKEW_MS = 60_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 30_000;
 
 /**
+ * How long a "the destination folder is really there" proof stays good.
+ *
+ * A bound on damage rather than a performance knob, and both directions cost
+ * something real. Checking on every report is one extra round trip per sync
+ * forever; never rechecking means a folder renamed at the client's end goes
+ * unnoticed for the life of the process, which here is weeks. Ten minutes puts
+ * the worst case at ten minutes of reports written into a recreated folder,
+ * against one extra request per ten minutes per folder.
+ */
+const PARENT_PROOF_TTL_MS = 10 * 60_000;
+
+/**
  * Above this, `/files/upload` is the wrong endpoint and Dropbox says so: their
  * performance guide puts the single-shot limit at 150MB and directs anything
  * larger to an upload session.
@@ -235,6 +247,30 @@ export function classifyDropboxFailure(
   return new DropboxSyncError(detail, "transient");
 }
 
+/**
+ * Memo key for "this folder exists".
+ *
+ * The path root is half the key because an identical path string names different
+ * folders in the two halves of a team account, so a proof earned under one must
+ * never satisfy the other.
+ *
+ * Two details keep distinct inputs distinct. The separator is a newline, which a
+ * Dropbox path cannot contain, so no pair can collide by running together. And
+ * "no path root" is encoded as a LEADING FLAG rather than as a stand-in string:
+ * any sentinel spelled as text is a value some path root could in principle
+ * carry, and a flag no path root can imitate.
+ *
+ * DEFENSIVE, and worth being honest about which kind. Within one client the path
+ * root is resolved once and cached, so today it cannot differ between two lookups
+ * on the same instance, and no test drives that. It is written this way so the
+ * day something re-resolves it, or an instance is reused across accounts, a stale
+ * proof cannot quietly satisfy a new namespace. Exported so the property can be
+ * asserted directly rather than through a scenario that does not reach it.
+ */
+export function proofKey(pathRoot: string | null, folderPath: string): string {
+  return `${pathRoot === null ? "-" : `+${pathRoot}`}\n${folderPath}`;
+}
+
 class DropboxRestUploader implements DropboxUploader {
   private accessToken: string | null = null;
   private accessTokenExpiresAt = 0;
@@ -259,16 +295,20 @@ class DropboxRestUploader implements DropboxUploader {
   private pathRoot: string | null | undefined;
 
   /**
-   * Parent folders already proven to exist, so the check below costs one request
-   * per process rather than one per report.
+   * Parent folders already proven to exist, and WHEN that proof expires.
    *
-   * A `Set` rather than a single value because the parent is derived from the
-   * path being written, and nothing here guarantees the sweeper only ever writes
-   * under one root. If the root is reconfigured, the new parent is unproven and
-   * gets checked; the old entry is stale but harmless because it is never
-   * consulted again.
+   * A map rather than a set, because a permanent proof is a guard that runs
+   * once. This process lives for weeks, and if somebody at the client renames or
+   * moves the destination folder after the first check, an unexpiring proof lets
+   * the sweeper recreate the old path and quietly file every later report into
+   * it. Same silent-misfiling shape the check exists to prevent, reached by
+   * waiting instead of by misconfiguring.
+   *
+   * KEYED BY PATH ROOT AS WELL AS PATH. The two are only meaningful together: an
+   * identical path string names different folders in the two halves of a team
+   * account, so a proof earned in one must not satisfy the other.
    */
-  private readonly provenParents = new Set<string>();
+  private readonly provenParents = new Map<string, number>();
 
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -402,9 +442,13 @@ class DropboxRestUploader implements DropboxUploader {
       );
     }
 
-    if (this.provenParents.has(parent)) return;
-
+    // Resolved BEFORE the memo is consulted, because the memo key contains it.
     const pathRoot = await this.resolvePathRoot(signal);
+    const key = proofKey(pathRoot, parent);
+
+    const provenUntil = this.provenParents.get(key);
+    if (provenUntil !== undefined && this.now() < provenUntil) return;
+
     const res = await this.authed(
       (token) =>
         this.fetchImpl(`${RPC_URL}/files/get_metadata`, {
@@ -439,7 +483,7 @@ class DropboxRestUploader implements DropboxUploader {
           "transient",
         );
       }
-      this.provenParents.add(parent);
+      this.provenParents.set(key, this.now() + PARENT_PROOF_TTL_MS);
       return;
     }
 
@@ -656,6 +700,13 @@ class DropboxRestUploader implements DropboxUploader {
 
     if (res.ok) {
       await res.text().catch(() => "");
+      // Dropbox has just told us this folder exists, so `uploadPdf`'s own check
+      // does not have to ask again. Recorded on both success paths rather than
+      // one: an existing folder is exactly as proven as a created one.
+      this.provenParents.set(
+        proofKey(pathRoot, folderPath),
+        this.now() + PARENT_PROOF_TTL_MS,
+      );
       return;
     }
 
@@ -680,7 +731,13 @@ class DropboxRestUploader implements DropboxUploader {
     // The folder already existing is the expected steady state, not a failure:
     // this runs before every upload and creates the folder exactly once in the
     // life of a jobsite. Dropbox answers 409 `path/conflict/folder`.
-    if (res.status === 409 && tag.startsWith("path/conflict/folder")) return;
+    if (res.status === 409 && tag.startsWith("path/conflict/folder")) {
+      this.provenParents.set(
+        proofKey(pathRoot, folderPath),
+        this.now() + PARENT_PROOF_TTL_MS,
+      );
+      return;
+    }
 
     // A BACKSTOP, and no longer the missing-parent check it was written as.
     //
@@ -753,11 +810,17 @@ class DropboxRestUploader implements DropboxUploader {
     // MAX_SYNC_PDF_BYTES. Real reports are a few MB.
     const body = await readFile(localPath);
 
-    // Resolved here as well as in `ensureFolder`, not carried over from it. The
-    // port allows either method to be called on its own, and an upload that
-    // silently omitted the header because nobody happened to create a folder
-    // first is the failure this whole file is guarding against. The lookup is
-    // cached, so asking twice costs one request in total.
+    // The same refusal `ensureFolder` runs, and running it here too is not
+    // belt and braces. The port allows either method to be called on its own,
+    // `files/upload` creates missing parents exactly as `create_folder_v2` does,
+    // and a future caller that skipped the folder step would otherwise build a
+    // whole tree in the wrong place and be told 200. Documenting an ordering
+    // requirement instead was the alternative, and a comment is not a guard.
+    //
+    // Nearly free in the normal path: `ensureFolder` has just created this
+    // folder and proven it, so the memo answers without a request.
+    await this.assertParentExists(dropboxPath, signal);
+
     const pathRoot = await this.resolvePathRoot(signal);
 
     const res = await this.authed(

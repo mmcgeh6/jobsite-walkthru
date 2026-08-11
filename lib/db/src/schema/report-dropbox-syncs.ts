@@ -113,9 +113,14 @@ export const reportDropboxSyncsTable = pgTable(
     // comes back on a later tick.
     retryAfter: timestamp("retry_after"),
 
-    // Counts ONLY faults that are properties of this report: a path Dropbox
-    // rejected, a file over the size ceiling. Never a 401, a 429, a 5xx or a
+    // Counts ONLY faults that are properties of this report. Today that is one
+    // thing, a file over the size ceiling. Never a 401, a 429, a 5xx or a
     // connection reset.
+    //
+    // It used to name "a path Dropbox rejected" as well, which the uploader
+    // deliberately does not count here: a rejected path accuses the configured
+    // root at least as much as the report, and the report's half is sanitised
+    // before it is built. See classifyDropboxFailure.
     //
     // That split is not fastidiousness. A Dropbox outage or a wrong path-root
     // would not dead-letter one report, it would dead-letter the entire

@@ -109,9 +109,18 @@ export const MAX_SYNC_PDF_BYTES = 100 * 1024 * 1024;
 /**
  * Why an upload failed, as the uploader sees it.
  *
- * `permanent` means a property of THIS report that trying again will not change:
- * a path Dropbox rejected, a malformed name. `transient` means everything about
- * the world rather than the report: 401, 429, 5xx, a connection reset, DNS.
+ * `permanent` means a property of THIS report that trying again will not change.
+ * `transient` means everything about the world rather than the report: 401, 429,
+ * 5xx, a connection reset, DNS.
+ *
+ * In practice the uploader raises exactly ONE permanent case, and it is the file
+ * being too large. This comment used to offer "a path Dropbox rejected, a
+ * malformed name" as the examples, which reads as a rule and is the opposite of
+ * what `classifyDropboxFailure` does with those two: the path Dropbox rejected
+ * is the configured root joined to the report's own path, the rejection does not
+ * say which half is at fault, and the report's half is sanitised. Treating them
+ * as permanent would let one bad character in a dashboard setting dead-letter
+ * the whole queue. The reasoning is written out where the decision is made.
  *
  * Anything the uploader throws that is NOT one of these is treated as transient,
  * and that default is deliberate. Getting it wrong in the transient direction
