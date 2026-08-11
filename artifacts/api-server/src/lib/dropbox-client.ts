@@ -428,7 +428,13 @@ class DropboxRestUploader implements DropboxUploader {
     folderPath: string,
     signal: AbortSignal,
   ): Promise<void> {
-    const parent = folderPath.slice(0, folderPath.lastIndexOf("/"));
+    // Guarded rather than sliced directly, because `lastIndexOf` answers -1 for
+    // a path with no separator and `slice(0, -1)` then drops the LAST CHARACTER
+    // instead of yielding nothing. "abc" would become the parent "ab", the
+    // refusal below would not fire, and the check would run against a path
+    // Dropbox never had. Only a one-character input collapses to "" by luck.
+    const lastSlash = folderPath.lastIndexOf("/");
+    const parent = lastSlash < 0 ? "" : folderPath.slice(0, lastSlash);
 
     // No parent means the caller asked to create a folder at the very top of the
     // account. `joinDropboxPath` already refuses to build such a path, so this

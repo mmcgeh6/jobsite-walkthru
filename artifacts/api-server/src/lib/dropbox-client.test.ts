@@ -839,6 +839,19 @@ describe("ensureFolder", () => {
     }
   });
 
+  it("refuses a path with no separator at all, rather than inventing a parent", async () => {
+    // lastIndexOf answers -1 here, and slicing on that drops the last character
+    // instead of yielding nothing: "abc" would be checked against the parent
+    // "ab". The refusal has to hold for any input, since its whole reason for
+    // existing is callers that do not exist yet.
+    const { impl, calls } = fakeFetch([tokenOk()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+    await expect(
+      uploader.ensureFolder("abc", new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "transient" });
+    expect(calls).toHaveLength(0);
+  });
+
   it("refuses to create a folder at the top level of the account", async () => {
     // joinDropboxPath already refuses to build such a path, so this is
     // unreachable from the sweeper today. It is here because "unreachable" is a
