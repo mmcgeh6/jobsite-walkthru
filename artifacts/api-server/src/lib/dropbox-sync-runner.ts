@@ -741,6 +741,11 @@ export function startDropboxSyncPoller(
 
   timer.unref();
   pollersRunning += 1;
+  // The config of the sweeper that is actually running, not what the
+  // environment says. The API needs the epoch to tell a PM the truth about a
+  // report the sweeper will never look at, and reading it from the environment
+  // a second time would be a second source that can disagree with this one.
+  activeConfig = deps.config;
   let stopped = false;
   return () => {
     // Idempotent. A caller that stops twice must not drive the count negative
@@ -748,6 +753,7 @@ export function startDropboxSyncPoller(
     if (stopped) return;
     stopped = true;
     pollersRunning -= 1;
+    if (pollersRunning === 0) activeConfig = null;
     clearInterval(timer);
   };
 }
@@ -760,6 +766,7 @@ export function startDropboxSyncPoller(
  * somebody has to remember to set answers a different one.
  */
 let pollersRunning = 0;
+let activeConfig: DropboxSyncConfig | null = null;
 
 /**
  * Whether this server is delivering reports to Dropbox at all.
@@ -780,4 +787,21 @@ let pollersRunning = 0;
  */
 export function isDropboxDeliveryRunning(): boolean {
   return pollersRunning > 0;
+}
+
+/**
+ * The cutoff the RUNNING sweeper is using, or null when none is running.
+ *
+ * Read by the API so it can tell a project manager the truth about a report the
+ * sweeper is never going to look at. Reports older than this are excluded by
+ * `markReportsBehind`'s own `r.updated_at >= epoch` filter, so without this the
+ * API would derive "queued" for a report that will sit there for ever, which is
+ * the same lie the `off` state exists to prevent, wearing a date instead of a
+ * switch.
+ *
+ * Taken from the running poller rather than re-read from the environment,
+ * because a second read is a second source that can disagree with the first.
+ */
+export function activeDropboxSyncEpoch(): Date | null {
+  return activeConfig?.syncEpoch ?? null;
 }

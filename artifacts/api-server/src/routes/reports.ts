@@ -44,7 +44,10 @@ import {
   dropboxSyncResponse,
   pushUnavailableReason,
 } from "../lib/dropbox-sync-state";
-import { isDropboxDeliveryRunning } from "../lib/dropbox-sync-runner";
+import {
+  activeDropboxSyncEpoch,
+  isDropboxDeliveryRunning,
+} from "../lib/dropbox-sync-runner";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { kickJobRunner } from "../lib/job-runner";
@@ -595,6 +598,11 @@ async function buildReportResponse(reportId: number) {
     report.revision,
     sync,
     isDropboxDeliveryRunning(),
+    // The sweeper never looks at a report older than its cutoff, so without
+    // this a pre-go-live report reads as queued for a delivery that will never
+    // happen. `updatedAt` and not `createdAt`: editing an old report moves it
+    // back into scope, which is exactly what the wording tells a PM to do.
+    { reportUpdatedAt: report.updatedAt, syncEpoch: activeDropboxSyncEpoch() },
   );
 
   return {

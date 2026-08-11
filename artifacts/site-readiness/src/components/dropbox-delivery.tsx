@@ -45,6 +45,16 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
     Icon: CloudOff,
     tone: "text-muted-foreground",
   },
+  excluded: {
+    label: "Not sent",
+    detail: () =>
+      "This report is older than the cutoff for automatic delivery, so it will not be sent on its own. Editing it puts it back in the queue.",
+    // Not the alert icon. Nothing is broken and nobody has to act; it is a
+    // report from before the feature existed. The alert belongs to `stuck`,
+    // where a document really is not reaching the contractor and should be.
+    Icon: CloudOff,
+    tone: "text-muted-foreground",
+  },
   synced: {
     label: "Delivered",
     detail: (sync) =>
@@ -92,6 +102,7 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
  */
 const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
   pending: "Queued. It will be sent on the next pass.",
+  excluded: "Recorded, but this report is older than the delivery cutoff.",
   retrying: "Queued. It will be tried again shortly.",
   // Reachable: the sweeper can deliver the report between the press and the
   // write. Saying "queued" here would be wrong in the direction that matters

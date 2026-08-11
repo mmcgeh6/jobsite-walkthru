@@ -52,15 +52,52 @@ export interface DropboxSyncBootResult {
  * history is a deliberate act with its own decision behind it, not a side effect
  * of switching the feature on.
  */
+/**
+ * Full ISO 8601 instant, with a date, a time and a zone. Nothing looser.
+ *
+ * `new Date` is far more permissive than that and every extra thing it accepts
+ * here is dangerous in the same direction: `"2026"` parses as the first of
+ * January, `"2026-08"` as the first of August, and both silently WIDEN the
+ * cutoff to include reports this variable exists to keep out. A value that
+ * means one thing to the person typing it and a wider thing to the sweeper is
+ * worse than a value it refuses.
+ */
+const ISO_INSTANT =
+  /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+
 function readEpoch(raw: string | undefined): Date | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
+
+  const shape = ISO_INSTANT.exec(trimmed);
+  if (!shape) return null;
+
   const parsed = new Date(trimmed);
-  // `new Date("nonsense")` is an Invalid Date rather than a throw, and an
-  // Invalid Date compared against anything is false, so a typo here would make
-  // the marking statement match no report at all and the sweeper would sit
-  // there finding nothing to do, for ever, with no error anywhere.
   if (Number.isNaN(parsed.getTime())) return null;
+
+  // The shape and the calendar are different questions, and V8 answers the
+  // second one leniently: `new Date("2026-02-30T00:00:00Z")` is not an Invalid
+  // Date, it is the second of March. Measured here, after a test asserting the
+  // opposite failed.
+  //
+  // Written as ONE round trip rather than as three comparisons of year, month
+  // and day. That version was written first and a mutation exposed it as partly
+  // dead: an overflowing day cascades into the month and an overflowing month
+  // into the year, so no individual comparison could be made to fail on its own
+  // and deleting one changed nothing any test could see.
+  //
+  // Built from the matched digits and compared in UTC, which makes it
+  // independent of the offset. Comparing the PARSED instant's date against the
+  // written one would reject a legitimate "2026-08-11T20:00:00-05:00", which is
+  // the twelfth in UTC.
+  const [, year, month, day] = shape;
+  const asUtc = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day)),
+  );
+  if (asUtc.toISOString().slice(0, 10) !== `${year}-${month}-${day}`) {
+    return null;
+  }
+
   return parsed;
 }
 
@@ -93,7 +130,7 @@ export function startDropboxSync(
   const syncEpoch = readEpoch(env.DROPBOX_SYNC_EPOCH);
   if (!syncEpoch) {
     const reason =
-      "DROPBOX_SYNC_EPOCH is missing or not a date; without it the sweeper would either deliver the whole archive or nothing at all";
+      "DROPBOX_SYNC_EPOCH is missing, or is not a full ISO instant such as 2026-08-11T00:00:00Z; without a trustworthy cutoff the sweeper would either deliver the whole archive or nothing at all";
     log.error({ reason }, "Dropbox delivery is off");
     return { started: false, reason, stop: null };
   }

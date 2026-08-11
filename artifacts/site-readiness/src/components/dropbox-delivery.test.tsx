@@ -110,6 +110,21 @@ describe("DropboxDelivery, what it claims", () => {
     expect(screen.queryByText(/still has the previous version/i)).toBeNull();
   });
 
+  it("tells a pre-cutoff report it will not be sent, and how to change that", () => {
+    // The wording has to be actionable. Editing the report moves it past the
+    // cutoff and back into the queue; pressing a button would not, because the
+    // sweeper's own query still would not list it.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery report={report({ state: "excluded" })} />,
+    );
+
+    expect(screen.getByText("Not sent")).toBeInTheDocument();
+    expect(screen.getByText(/editing it/i)).toBeInTheDocument();
+    // Not worded as a queue. That is the whole point of the state.
+    expect(screen.queryByText(/^queued/i)).toBeNull();
+  });
+
   it("names a stuck report as not delivered, not as failed", () => {
     // "Failed" describes our machinery. "Not delivered" describes what the PM
     // has to act on, which is that the contractor does not have it.

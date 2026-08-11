@@ -122,6 +122,18 @@ services:
         # Dropbox. They can reorganise it without asking us, and that must not
         # require a commit here.
         sync: false
+      - key: DROPBOX_SYNC_EPOCH
+        # THE SWITCH. The sweeper refuses to start without this, so the service
+        # can carry every other Dropbox setting and still deliver nothing, which
+        # is deliberate: it makes the first live write a decision rather than a
+        # side effect of a deploy.
+        #
+        # A full ISO instant, e.g. 2026-08-11T00:00:00Z. Reports last edited
+        # before it are never picked up, which is what keeps pre-go-live history
+        # out of the folder a general contractor reads. Not in the file for the
+        # same reason as the folder above: it is a decision about the client's
+        # data, and changing it must not need a commit.
+        sync: false
 
   # --- Static front-end -----------------------------------------------------
   - name: tme-site-visit-web

@@ -47,6 +47,51 @@ describe("deriveDropboxSyncStatus", () => {
     expect(status.state).toBe("off");
   });
 
+  it("says a pre-cutoff report will not be sent, rather than calling it queued", () => {
+    // The bug this state exists for. The sweeper filters on
+    // `reports.updated_at >= epoch`, so a report from before go-live is never
+    // picked up and has no sync row. Without this it derives as "pending":
+    // queued, for ever, for a delivery that will never happen. That is the
+    // `off` lie again, wearing a date instead of a switch.
+    const status = deriveDropboxSyncStatus(2, null, true, {
+      reportUpdatedAt: new Date("2026-07-01T00:00:00Z"),
+      syncEpoch: new Date("2026-08-11T00:00:00Z"),
+    });
+    expect(status.state).toBe("excluded");
+  });
+
+  it("puts a report edited exactly at the cutoff IN scope", () => {
+    // The marking statement is `>=`, so this must be `<`. If the two
+    // comparisons disagree the report sits in a state nothing can move it out
+    // of: the API says excluded, the sweeper says eligible, or the reverse.
+    const epoch = new Date("2026-08-11T00:00:00Z");
+    const status = deriveDropboxSyncStatus(2, null, true, {
+      reportUpdatedAt: new Date(epoch),
+      syncEpoch: epoch,
+    });
+    expect(status.state).toBe("pending");
+  });
+
+  it("is off, not excluded, when nothing is running at all", () => {
+    // Order between the two. A report can be both, and "nobody is delivering
+    // anything" is the more useful thing to say.
+    const status = deriveDropboxSyncStatus(2, null, false, {
+      reportUpdatedAt: new Date("2026-07-01T00:00:00Z"),
+      syncEpoch: new Date("2026-08-11T00:00:00Z"),
+    });
+    expect(status.state).toBe("off");
+  });
+
+  it("says nothing about scope when no cutoff is known", () => {
+    // A caller that does not know the epoch must not have every report
+    // classified as in scope OR out of it by accident.
+    const status = deriveDropboxSyncStatus(2, null, true, {
+      reportUpdatedAt: new Date("2026-07-01T00:00:00Z"),
+      syncEpoch: null,
+    });
+    expect(status.state).toBe("pending");
+  });
+
   it("is synced when Dropbox holds the revision on screen", () => {
     const status = deriveDropboxSyncStatus(
       4,
@@ -166,6 +211,7 @@ describe("canRequestDropboxPush", () => {
     // nobody thought about.
     const states: DropboxSyncState[] = [
       "off",
+      "excluded",
       "synced",
       "pending",
       "retrying",
@@ -182,6 +228,7 @@ describe("pushUnavailableReason", () => {
     // two functions cannot drift apart.
     const states: DropboxSyncState[] = [
       "off",
+      "excluded",
       "synced",
       "pending",
       "retrying",

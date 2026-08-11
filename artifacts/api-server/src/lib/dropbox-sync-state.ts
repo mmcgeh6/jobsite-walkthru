@@ -24,6 +24,20 @@ export type DropboxSyncState =
    * is worse than a screen that says nothing.
    */
   | "off"
+  /**
+   * Delivery is running, but this report is older than its cutoff.
+   *
+   * Also not a variant invented for completeness. The sweeper's own marking
+   * statement filters on `reports.updated_at >= epoch`, so a report from before
+   * go-live is never picked up, has no sync row, and would otherwise derive as
+   * `pending`: "queued" for a delivery that will never happen, for ever. That is
+   * the `off` lie again, wearing a date instead of a switch.
+   *
+   * It is honestly recoverable and the wording says how: editing the report
+   * moves `updated_at` past the cutoff and brings it into scope. A push button
+   * would not, because the sweeper's SQL would still not list it.
+   */
+  | "excluded"
   /** Dropbox holds the version the PM is looking at. */
   | "synced"
   /** Behind, and waiting its turn. Nothing has gone wrong. */
@@ -81,6 +95,14 @@ export function deriveDropboxSyncStatus(
   reportRevision: number,
   row: DropboxSyncRow | null,
   enabled: boolean,
+  /**
+   * When the report last changed, and the cutoff the running sweeper uses.
+   *
+   * Both or neither. They are only meaningful together, and passing them as one
+   * argument is what stops a caller supplying the cutoff and forgetting the date
+   * it has to be compared against.
+   */
+  scope?: { reportUpdatedAt: Date; syncEpoch: Date | null },
 ): DropboxSyncStatus {
   const syncedAt = row?.syncedAt ?? null;
   const syncedRevision = row?.syncedRevision ?? null;
@@ -91,6 +113,21 @@ export function deriveDropboxSyncStatus(
 
   if (!enabled) {
     return { state: "off", syncedAt, hasStaleCopy, nextAttemptAt: null };
+  }
+
+  // After `off` and before everything else. A report can be both out of scope
+  // and dead-lettered, from an earlier run with a different cutoff, and the
+  // useful thing to say is the one the reader can act on: the sweeper is not
+  // going to look at this until somebody edits it.
+  //
+  // `<` and not `<=`, matching `r.updated_at >= epoch` in the marking statement.
+  // A report updated at exactly the cutoff IS in scope, and the two comparisons
+  // have to agree or a report sits in a state nothing can move it out of.
+  if (
+    scope?.syncEpoch &&
+    scope.reportUpdatedAt.getTime() < scope.syncEpoch.getTime()
+  ) {
+    return { state: "excluded", syncedAt, hasStaleCopy, nextAttemptAt: null };
   }
 
   // Checked BEFORE the up-to-date comparison, and the order is load-bearing in
@@ -178,6 +215,11 @@ export function pushUnavailableReason(state: DropboxSyncState): string | null {
       return "Dropbox already has this version.";
     case "pending":
       return "This report is already queued to be sent.";
+    case "excluded":
+      // Actionable, which is why it is worded around the edit rather than
+      // around the cutoff. Sending it again would not help: the sweeper's own
+      // query would still not list it.
+      return "This report is older than the delivery cutoff. Editing it will put it back in the queue.";
     case "retrying":
       // Not a refusal a PM should try to work around. It is coming back on its
       // own, and the panel shows when.

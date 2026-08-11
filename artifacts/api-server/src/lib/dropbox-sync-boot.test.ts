@@ -29,7 +29,9 @@ const boot = (env: NodeJS.ProcessEnv) => {
 };
 
 describe("startDropboxSync", () => {
-  it("starts the poller when everything is configured", () => {
+  it("calls the poller starter when everything is configured", () => {
+    // Named for what it proves. The starter is injected, so this shows the boot
+    // decision reached it; that a real timer ticks is the runner\'s own suite.
     const { result, start } = boot(FULL);
     expect(result.started).toBe(true);
     expect(start).toHaveBeenCalledTimes(1);
@@ -86,6 +88,40 @@ describe("startDropboxSync", () => {
     expect(result.started).toBe(false);
     expect(start).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalled();
+  });
+
+  it.each([["2026"], ["2026-08"], ["2026-08-11"]])(
+    "refuses the loose date %s, which would widen the cutoff",
+    (value) => {
+      // The dangerous half, and it is not a typo. `new Date("2026")` is a valid
+      // date: the first of January. Each of these parses successfully and moves
+      // the cutoff EARLIER than whoever typed it meant, which pulls in exactly
+      // the history this variable exists to keep out of the client\'s folder.
+      const { result, start } = boot({ ...FULL, DROPBOX_SYNC_EPOCH: value });
+      expect(result.started).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a shape that parses but is not a real date", () => {
+    // The pattern and the value are different questions.
+    const { result } = boot({
+      ...FULL,
+      DROPBOX_SYNC_EPOCH: "2026-02-30T00:00:00Z",
+    });
+    expect(result.started).toBe(false);
+  });
+
+  it("accepts an offset, not only Z", () => {
+    // The client is in Houston and somebody will reasonably type a local time.
+    const { result, start } = boot({
+      ...FULL,
+      DROPBOX_SYNC_EPOCH: "2026-08-11T00:00:00-05:00",
+    });
+    expect(result.started).toBe(true);
+    expect(start.mock.calls[0]![0].config.syncEpoch.toISOString()).toBe(
+      "2026-08-11T05:00:00.000Z",
+    );
   });
 
   it("refuses an epoch that is not a date, rather than running with one", () => {
