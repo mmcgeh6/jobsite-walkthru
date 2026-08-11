@@ -740,5 +740,44 @@ export function startDropboxSyncPoller(
   }, intervalMs);
 
   timer.unref();
-  return () => clearInterval(timer);
+  pollersRunning += 1;
+  let stopped = false;
+  return () => {
+    // Idempotent. A caller that stops twice must not drive the count negative
+    // and make a running sweeper report itself as absent.
+    if (stopped) return;
+    stopped = true;
+    pollersRunning -= 1;
+    clearInterval(timer);
+  };
+}
+
+/**
+ * How many sweepers are actually running in THIS process.
+ *
+ * Maintained by the starter and its stop function rather than set by whoever
+ * wires them, because the honest question is "is a timer ticking", and a flag
+ * somebody has to remember to set answers a different one.
+ */
+let pollersRunning = 0;
+
+/**
+ * Whether this server is delivering reports to Dropbox at all.
+ *
+ * READ BY THE API, to tell a project manager the truth about a report they are
+ * looking at. Today it is false in production, because nothing calls
+ * `startDropboxSyncPoller`, and that is exactly why the API needs to ask rather
+ * than infer.
+ *
+ * DO NOT REPLACE THIS WITH AN ENVIRONMENT CHECK. Credentials being present says
+ * the server COULD deliver, not that anything is moving reports, and those two
+ * come apart on the deploy where the variables are pasted in before the sweeper
+ * is switched on. Reading the variables would then tell every PM their reports
+ * are on the way while nothing was sending them, which is the one thing this
+ * screen exists to stop.
+ *
+ * Per process, like everything else here. See the ONE INSTANCE note above.
+ */
+export function isDropboxDeliveryRunning(): boolean {
+  return pollersRunning > 0;
 }

@@ -1,0 +1,211 @@
+import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db";
+
+/**
+ * What a project manager is told about a report's delivery to TME's Dropbox.
+ *
+ * PURE, and separated from the store for the reason the sweeper's rules already
+ * are: `pnpm run test` has no Postgres, so a rule written into SQL is a rule no
+ * assertion can reach, and this repo's recorded recurring defect is a test whose
+ * name promises what its assertions never check.
+ *
+ * The vocabulary is deliberately about the DELIVERABLE rather than about the
+ * machinery. A PM does not know what a revision is and should not have to: the
+ * question they are actually asking is "does the general contractor have the
+ * version I am looking at".
+ */
+export type DropboxSyncState =
+  /**
+   * Delivery is not switched on for this server at all.
+   *
+   * NOT a variant invented for completeness. It is the state production is in
+   * today: nothing calls `startDropboxSyncPoller`, so with any other vocabulary
+   * every report would read as "waiting", which is a promise the product is not
+   * keeping. A screen that says a report is on its way when nothing is moving it
+   * is worse than a screen that says nothing.
+   */
+  | "off"
+  /** Dropbox holds the version the PM is looking at. */
+  | "synced"
+  /** Behind, and waiting its turn. Nothing has gone wrong. */
+  | "pending"
+  /** Behind, and the last attempt failed on something outside this report. */
+  | "retrying"
+  /**
+   * Given up on. Only an explicit push revives it.
+   *
+   * This is the state the whole card exists for: before it, a report that
+   * exhausted its attempts was visible only to somebody willing to run SQL.
+   */
+  | "stuck";
+
+/** The columns this derivation reads. A subset of `report_dropbox_syncs`. */
+export interface DropboxSyncRow {
+  syncedRevision: number | null;
+  syncedAt: Date | null;
+  retryAfter: Date | null;
+  permanentFailures: number;
+  transientFailures: number;
+}
+
+export interface DropboxSyncStatus {
+  state: DropboxSyncState;
+  /** When Dropbox last received this report, or null if it never has. */
+  syncedAt: Date | null;
+  /**
+   * True when Dropbox holds an OLDER version rather than none at all.
+   *
+   * The difference matters to the person reading it: "the contractor has last
+   * week's copy" and "the contractor has nothing" are different problems, and
+   * both are `pending` here.
+   */
+  hasStaleCopy: boolean;
+  /** Earliest the sweeper may try again, when it is waiting on a clock. */
+  nextAttemptAt: Date | null;
+}
+
+/**
+ * Decide what to tell a PM about one report.
+ *
+ * `enabled` is whether this server can deliver at all, which is a property of
+ * the deployment rather than of the report, and it is checked FIRST. Reporting
+ * `stuck` on a server that was never going to try anything would send somebody
+ * to look at Dropbox for a problem that is a missing setting.
+ *
+ * NOTHING FROM `last_error` REACHES THIS. That column is operator-facing by its
+ * own doc comment: it carries whatever Dropbox said, which is a third party's
+ * prose about a client's account, and the rest of this API is deliberately
+ * generic about failure for the same reason. A PM needs to know that delivery
+ * stopped and that a button restarts it, not what an HTTP 409 said.
+ */
+export function deriveDropboxSyncStatus(
+  reportRevision: number,
+  row: DropboxSyncRow | null,
+  enabled: boolean,
+): DropboxSyncStatus {
+  const syncedAt = row?.syncedAt ?? null;
+  const syncedRevision = row?.syncedRevision ?? null;
+  // A stale copy, not merely "has ever synced". `syncedAt` survives the report
+  // going behind again, which is exactly the case this describes.
+  const hasStaleCopy =
+    syncedRevision !== null && syncedRevision !== reportRevision;
+
+  if (!enabled) {
+    return { state: "off", syncedAt, hasStaleCopy, nextAttemptAt: null };
+  }
+
+  // Checked BEFORE the up-to-date comparison, and the order is load-bearing in
+  // one direction only: a dead-lettered report is by definition behind, so the
+  // two cannot both be true, but putting `synced` first would rely on that
+  // invariant holding rather than stating it.
+  if (row && row.permanentFailures >= MAX_PERMANENT_SYNC_FAILURES) {
+    return {
+      state: "stuck",
+      syncedAt,
+      hasStaleCopy,
+      // Deliberately null. The sweeper will not pick this up again whatever the
+      // clock says, so offering a time would be an invented promise.
+      nextAttemptAt: null,
+    };
+  }
+
+  if (syncedRevision === reportRevision) {
+    return {
+      state: "synced",
+      syncedAt,
+      hasStaleCopy: false,
+      nextAttemptAt: null,
+    };
+  }
+
+  // `transientFailures`, not `retryAfter`, decides whether anything has gone
+  // wrong. `retry_after` carries three meanings on one column, and one of them
+  // is the lease held while a sync is in flight, so a healthy report mid-upload
+  // has a future `retry_after` and no failure at all.
+  const failing = (row?.transientFailures ?? 0) > 0;
+  return {
+    state: failing ? "retrying" : "pending",
+    syncedAt,
+    hasStaleCopy,
+    nextAttemptAt: failing ? (row?.retryAfter ?? null) : null,
+  };
+}
+
+/**
+ * Whether a PM may ask for this report to be pushed again.
+ *
+ * EXACTLY ONE STATE, and the narrowing was a correction rather than caution.
+ * `retrying` was allowed at first, on the reasoning that a PM who knows an
+ * outage is over should not wait out a backoff curve. Review found what that
+ * costs: `retry_after` carries three meanings on one column, and one of them is
+ * the LEASE held while an upload is in flight. Nothing in this layer can tell a
+ * lease from a backoff, so reviving a retrying report can clear a lease out
+ * from under a sync that is still running, and the report is then claimable by
+ * the next tick while the first upload is still writing.
+ *
+ * Nothing is really lost. A retrying report is coming back on its own; a stuck
+ * one is not, and this card's acceptance criterion names that as the case that
+ * "cannot be recovered any other way today". The panel shows a retrying report
+ * when its next attempt is due instead of offering a button.
+ *
+ * `pending` is refused on purpose rather than made a no-op. It already means
+ * queued, so a button there does nothing while looking like it did something,
+ * and a control that lies about having worked is worse than one that explains
+ * why it is unavailable.
+ */
+export function canRequestDropboxPush(state: DropboxSyncState): boolean {
+  return state === "stuck";
+}
+
+/**
+ * Why the push control is unavailable, in words a PM can act on.
+ *
+ * Null EXACTLY when a push is allowed, and that pairing is enforced here rather
+ * than left to the four cases below lining up with `canRequestDropboxPush` by
+ * hand. The two functions answer the same question from opposite sides, and the
+ * failure mode of letting them drift is a disabled control that explains
+ * nothing, which this repo's UI rules name outright.
+ *
+ * The catch-all is not padding. Add a sixth state on the server and it is not
+ * pushable, so without a sentence here a PM would get a dead button and no
+ * reason; a vague reason is worse than a specific one and far better than none.
+ */
+export function pushUnavailableReason(state: DropboxSyncState): string | null {
+  if (canRequestDropboxPush(state)) return null;
+  switch (state) {
+    case "off":
+      return "Dropbox delivery is not switched on for this site.";
+    case "synced":
+      return "Dropbox already has this version.";
+    case "pending":
+      return "This report is already queued to be sent.";
+    case "retrying":
+      // Not a refusal a PM should try to work around. It is coming back on its
+      // own, and the panel shows when.
+      return "This report is already being retried automatically.";
+    default:
+      return "This report cannot be sent again right now.";
+  }
+}
+
+/**
+ * The wire shape, built in ONE place.
+ *
+ * Both the report read path and the push endpoint answer with this. Returning a
+ * hand-rolled object from each is the shape of bug this codebase already names
+ * on `buildReportResponse` and on `loadReportDocument`: two mappings that have
+ * to agree, and nothing able to see the day they stop.
+ *
+ * Dates go out as ISO instants rather than as calendar days, unlike a finding's
+ * added date. A delivery is a moment and the client renders it relative, so the
+ * timezone question the calendar-day helper exists to settle does not arise.
+ */
+export function dropboxSyncResponse(status: DropboxSyncStatus) {
+  return {
+    state: status.state,
+    synced_at: status.syncedAt?.toISOString() ?? null,
+    has_stale_copy: status.hasStaleCopy,
+    next_attempt_at: status.nextAttemptAt?.toISOString() ?? null,
+    can_push: canRequestDropboxPush(status.state),
+    push_unavailable_reason: pushUnavailableReason(status.state),
+  };
+}

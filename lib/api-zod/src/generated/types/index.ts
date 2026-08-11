@@ -8,6 +8,8 @@
 
 export * from './authUser';
 export * from './authUserResponse';
+export * from './dropboxSync';
+export * from './dropboxSyncState';
 export * from './errorResponse';
 export * from './errorResponseCode';
 export * from './finding';

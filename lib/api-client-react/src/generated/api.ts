@@ -21,6 +21,7 @@ import type {
 
 import type {
   AuthUserResponse,
+  DropboxSync,
   ErrorResponse,
   FindingCreateInput,
   FindingDeleteInput,
@@ -1461,6 +1462,79 @@ export function useDownloadReportPdf<TData = Awaited<ReturnType<typeof downloadR
 
 
 
+
+export const getRequestDropboxPushUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/dropbox-sync`
+}
+
+/**
+ * Clears the report's give-up state so the background sweeper picks it up on its next pass. It does NOT upload anything itself: the response says the request was accepted, not that the general contractor has the file.
+Takes no body. The destination is computed by the server from the report and its configured root folder, so a caller cannot choose where anything is written.
+Allowed only from the `stuck` state, which is the one case nothing else recovers. `retrying` is deliberately excluded: it is coming back on its own, and the column holding its next-attempt time is also the lease held while an upload is in flight, so reviving it can release a lease from under a sync that is still running. `pending` already means queued, so a control there would do nothing while appearing to work.
+ * @summary Ask for this report to be sent to Dropbox again
+ */
+export const requestDropboxPush = async (reportId: number, options?: RequestInit): Promise<DropboxSync> => {
+
+  return customFetch<DropboxSync>(getRequestDropboxPushUrl(reportId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+export const getRequestDropboxPushMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof requestDropboxPush>>, TError,{reportId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof requestDropboxPush>>, TError,{reportId: number}, TContext> => {
+
+const mutationKey = ['requestDropboxPush'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof requestDropboxPush>>, {reportId: number}> = (props) => {
+          const {reportId} = props ?? {};
+
+          return  requestDropboxPush(reportId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RequestDropboxPushMutationResult = NonNullable<Awaited<ReturnType<typeof requestDropboxPush>>>
+
+    export type RequestDropboxPushMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Ask for this report to be sent to Dropbox again
+ */
+export const useRequestDropboxPush = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof requestDropboxPush>>, TError,{reportId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof requestDropboxPush>>,
+        TError,
+        {reportId: number},
+        TContext
+      > => {
+      return useMutation(getRequestDropboxPushMutationOptions(options));
+    }
 
 export const getGetReportStatsUrl = () => {
 

@@ -10,6 +10,7 @@ import {
   usersTable,
   projectsTable,
   reportJobsTable,
+  reportDropboxSyncsTable,
 } from "@workspace/db";
 import {
   eq,
@@ -37,6 +38,13 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
+import {
+  canRequestDropboxPush,
+  deriveDropboxSyncStatus,
+  dropboxSyncResponse,
+  pushUnavailableReason,
+} from "../lib/dropbox-sync-state";
+import { isDropboxDeliveryRunning } from "../lib/dropbox-sync-runner";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { kickJobRunner } from "../lib/job-runner";
@@ -537,9 +545,18 @@ async function buildReportResponse(reportId: number) {
           // one name stand in for both.
           editorName: editorsTable.name,
           projectName: projectsTable.name,
+          // leftJoin, and null is the common case rather than an edge one: the
+          // sweeper creates this row the first time it notices a report is
+          // behind, so every report that predates the feature, and every one
+          // generated while delivery is switched off, has none.
+          sync: reportDropboxSyncsTable,
         })
         .from(reportsTable)
         .leftJoin(usersTable, eq(reportsTable.createdBy, usersTable.id))
+        .leftJoin(
+          reportDropboxSyncsTable,
+          eq(reportsTable.id, reportDropboxSyncsTable.reportId),
+        )
         // leftJoin, like the owner join and for the same reason: updated_by is
         // null on every report nobody has edited, which is most of them, and an
         // inner join would delete them all from this endpoint.
@@ -567,7 +584,18 @@ async function buildReportResponse(reportId: number) {
   );
 
   if (!row) return null;
-  const { report, ownerName, editorName, projectName, findings } = row;
+  const { report, ownerName, editorName, projectName, findings, sync } = row;
+  // Joined rather than read separately, so the delivery status and the revision
+  // it is compared against necessarily come from one statement. Two statements
+  // inside one snapshot would have been equivalent; two statements outside one
+  // would report "delivered" for a revision the contractor does not have, since
+  // the sweeper writes synced_revision while a PM's edit writes revision.
+
+  const dropbox = deriveDropboxSyncStatus(
+    report.revision,
+    sync,
+    isDropboxDeliveryRunning(),
+  );
 
   return {
     id: report.id,
@@ -621,6 +649,7 @@ async function buildReportResponse(reportId: number) {
     updated_at: report.updatedAt.toISOString(),
     updated_by: report.updatedBy,
     updated_by_name: editorName,
+    dropbox_sync: dropboxSyncResponse(dropbox),
   };
 }
 
@@ -1570,6 +1599,143 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
  * feature needs, and adding a third shape should require thinking about it.
  */
 const SERVABLE_SCREENSHOT_FILENAME = /^(?:frame_\d+|photo_[0-9a-f]{32})\.jpg$/;
+
+// POST /api/reports/:reportId/dropbox-sync
+//
+// The one action that revives a report the sweeper has given up on. Before this
+// existed, a dead-lettered report could be brought back only by hand in psql,
+// which meant a client deliverable could stop reaching the client and the only
+// people who could tell were the ones with database access.
+//
+// TAKES NO BODY, and that is the whole authorization story. The destination is
+// computed by the server from the report row and the configured root folder, so
+// there is no field through which a caller could aim a write somewhere else. The
+// route only clears a give-up; the sweeper still decides when and where.
+//
+// Any signed-in PM may push any report, which matches every other route here.
+// There is no role system, so that is a consequence of the product rather than
+// a decision taken in this file, and it is written down so it stays deliberate.
+router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
+  const reportId = parsePathId(req.params.reportId);
+  if (reportId === null) {
+    res.status(400).json({ error: "Invalid report ID" });
+    return;
+  }
+
+  try {
+    // ONE TRANSACTION, and the row is LOCKED before it is read. The decision
+    // and the write used to be separated, which is a race against the only
+    // other writer of this row. The sweeper can claim a report between them,
+    // and clearing `retry_after` after that releases a lease held by an upload
+    // still in flight; it can also finish the delivery between them, after
+    // which this endpoint answered "queued" for a report the general contractor
+    // had just received. Telling a PM the contractor does not have a document
+    // they do have is the exact failure this card exists to remove.
+    //
+    // READ COMMITTED rather than the repeatable read used on the read paths,
+    // and the difference is not carelessness. Under repeatable read a locked
+    // row another transaction has changed raises a serialization error instead
+    // of waiting; under read committed the lock waits and then reads the row as
+    // it now stands, which is what a write path wants.
+    //
+    // The sync row is locked FIRST and the report read after it, so the
+    // revision cannot be older than the row the decision is made against.
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(reportDropboxSyncsTable)
+        .where(eq(reportDropboxSyncsTable.reportId, reportId))
+        .for("update");
+
+      const [report] = await tx
+        .select({ revision: reportsTable.revision })
+        .from(reportsTable)
+        .where(eq(reportsTable.id, reportId));
+
+      if (!report) return { kind: "missing" as const };
+
+      const before = deriveDropboxSyncStatus(
+        report.revision,
+        locked ?? null,
+        isDropboxDeliveryRunning(),
+      );
+
+      if (!canRequestDropboxPush(before.state)) {
+        return { kind: "refused" as const, state: before.state };
+      }
+
+      // Clears the give-up counters and the retry clock, and NOTHING else.
+      // `behind_since` is untouched on purpose: it is the anti-starvation
+      // anchor, it has one writer in the sweeper's marking statement, and three
+      // designs died before it worked. Re-anchoring it here would push the
+      // deadline forward by the very event asking for the push.
+      await tx
+        .update(reportDropboxSyncsTable)
+        .set({
+          permanentFailures: 0,
+          transientFailures: 0,
+          // `retry_after` is NOT cleared, and that is the fix for the second
+          // half of the same race. The column carries three meanings at once
+          // and one of them is the lease held while an upload is in flight;
+          // nothing here can tell a lease from a backoff, so writing null could
+          // release a lease out from under a sync that is still running. A
+          // stuck report has no lease to release anyway, because dead-lettering
+          // sets this to null, and stuck is now the only state a push accepts.
+          //
+          // `now()` from the database, like every other write in this file. A
+          // skewed API clock, or a second instance carrying a different one,
+          // puts these rows in the wrong order against columns the sweeper
+          // stamps from the database.
+          updatedAt: sql`now()`,
+        })
+        .where(eq(reportDropboxSyncsTable.reportId, reportId));
+
+      // Re-read rather than patched in memory. An update that matched no row,
+      // or a column this route does not set, would otherwise be reported as
+      // whatever the request assumed instead of what is there.
+      const [after] = await tx
+        .select()
+        .from(reportDropboxSyncsTable)
+        .where(eq(reportDropboxSyncsTable.reportId, reportId));
+
+      return {
+        kind: "pushed" as const,
+        status: deriveDropboxSyncStatus(
+          report.revision,
+          after ?? null,
+          isDropboxDeliveryRunning(),
+        ),
+      };
+    });
+
+    if (outcome.kind === "missing") {
+      res.status(404).json({ error: "Report not found" });
+      return;
+    }
+
+    if (outcome.kind === "refused") {
+      // 409 rather than 400: nothing about the request is malformed, the report
+      // is simply not in a state a push can improve. The reason is the same
+      // sentence the client renders on the disabled control, so the two cannot
+      // say different things.
+      res.status(409).json({
+        error:
+          pushUnavailableReason(outcome.state) ??
+          "This report cannot be sent again right now.",
+      });
+      return;
+    }
+
+    req.log.info({ reportId }, "a PM asked for a report to be pushed again");
+    // 202, not 200. Nothing has been delivered yet: the sweeper picks it up on
+    // a later pass, and a 200 would invite the client to tell a PM the general
+    // contractor has the file.
+    res.status(202).json(dropboxSyncResponse(outcome.status));
+  } catch (err) {
+    req.log.error({ err }, "Failed to request a Dropbox push");
+    res.status(500).json({ error: "Failed to request a Dropbox push" });
+  }
+});
 
 // GET /api/reports/:reportId/screenshots/:filename
 router.get(
