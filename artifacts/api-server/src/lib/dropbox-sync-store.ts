@@ -120,6 +120,7 @@ export interface DropboxSyncStore {
     retryAfter: Date,
   ): Promise<void>;
   release(reportId: number, retryAfter: Date | null): Promise<void>;
+  clearGiveUpState(reportId: number): Promise<void>;
 }
 
 /**
@@ -488,6 +489,41 @@ async function release(
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 
+/**
+ * Undo a give-up, because a person asked for this report to be sent again.
+ *
+ * The ONLY writer here that is not the sweeper, and it is deliberately the
+ * smallest write that unblocks one. Card 86bb8k2f8 exists because a report that
+ * exhausted its attempts could previously be revived only by hand in psql.
+ *
+ * CLEARS COUNTERS AND THE CLOCK, AND NOTHING ELSE. In particular it does not
+ * touch `behind_since`, and that restraint is the point: that column is the
+ * anti-starvation anchor, it has exactly one writer in `markReportsBehind`, and
+ * three designs died before it worked. Re-anchoring it here would push the
+ * deadline forward by the very event that is asking for the push, which is the
+ * same bug wearing a person's name. A report a PM can push is behind already,
+ * so the anchor it needs is set; if it somehow is not, the next tick sets it.
+ *
+ * `retry_after` to null rather than to now, because the column is also the
+ * lease. Writing a time would be indistinguishable from claiming the row.
+ *
+ * No `ON CONFLICT`: a report in a state that can be pushed necessarily has a
+ * row, so an upsert here would invent one for a report the sweeper has never
+ * looked at and quietly make it a candidate. Updating nothing is the correct
+ * outcome for a row that is not there.
+ */
+async function clearGiveUpState(reportId: number): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      permanentFailures: 0,
+      transientFailures: 0,
+      retryAfter: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
 export const dropboxSyncStore: DropboxSyncStore = {
   markReportsBehind,
   listCandidates,
@@ -499,4 +535,5 @@ export const dropboxSyncStore: DropboxSyncStore = {
   deadLetter,
   recordTransientFailure,
   release,
+  clearGiveUpState,
 };

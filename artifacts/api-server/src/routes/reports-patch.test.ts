@@ -167,6 +167,17 @@ vi.mock("@workspace/db", () => {
     findingsTable,
     usersTable,
     projectsTable,
+    reportDropboxSyncsTable: fakeTable("report_dropbox_syncs", ["reportId"]),
+    // Added when the report read path gained the Dropbox delivery status. The
+    // route imports this table, so a mock without it makes eq() compare
+    // undefined and every detail request 500s.
+    //
+    // The cap mirrors the schema's own MAX_PERMANENT_SYNC_FAILURES. No test in
+    // this file reaches it: they queue no sync row, so the state derives from a
+    // null and the cap is never compared. Its real coverage is
+    // dropbox-sync-state.test.ts, which imports the constant rather than
+    // repeating it.
+    MAX_PERMANENT_SYNC_FAILURES: 5,
     reportJobsTable,
   };
 });

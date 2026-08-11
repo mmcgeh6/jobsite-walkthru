@@ -389,6 +389,50 @@ export interface Finding {
   added_on: string;
 }
 
+/**
+ * `off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as "on its way" on a deployment where nothing is moving them.
+`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.
+ */
+export type DropboxSyncState = typeof DropboxSyncState[keyof typeof DropboxSyncState];
+
+
+export const DropboxSyncState = {
+  off: 'off',
+  synced: 'synced',
+  pending: 'pending',
+  retrying: 'retrying',
+  stuck: 'stuck',
+} as const;
+
+/**
+ * Whether TME's Dropbox holds the version of this report the reader is looking at, and when it last did.
+Deliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party's prose about the client's own account; the rest of this API is generic about failure for the same reason.
+ */
+export interface DropboxSync {
+  /** `off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as "on its way" on a deployment where nothing is moving them.
+  `synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it. */
+  state: DropboxSyncState;
+  /**
+     * When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.
+     * @nullable
+     */
+  synced_at?: string | null;
+  /** True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week's report, against holding none. */
+  has_stale_copy: boolean;
+  /**
+     * Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.
+     * @nullable
+     */
+  next_attempt_at?: string | null;
+  /** Whether requestDropboxPush would be accepted right now. */
+  can_push: boolean;
+  /**
+     * Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.
+     * @nullable
+     */
+  push_unavailable_reason?: string | null;
+}
+
 export type ReportOverallStatus = typeof ReportOverallStatus[keyof typeof ReportOverallStatus];
 
 
@@ -400,6 +444,7 @@ export const ReportOverallStatus = {
 
 export interface Report {
   id: number;
+  dropbox_sync?: DropboxSync;
   project_id: number;
   /** Name of the report's project, read through the join. Non-null since project_id became mandatory; it is the project's current name, not a snapshot, so renaming a jobsite renames it on every past report. */
   project_name: string;

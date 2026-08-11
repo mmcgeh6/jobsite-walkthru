@@ -5,11 +5,13 @@
  * Site Readiness Report API
  * OpenAPI spec version: 0.11.0
  */
+import type { DropboxSync } from './dropboxSync';
 import type { Finding } from './finding';
 import type { ReportOverallStatus } from './reportOverallStatus';
 
 export interface Report {
   id: number;
+  dropbox_sync?: DropboxSync;
   project_id: number;
   /** Name of the report's project, read through the join. Non-null since project_id became mandatory; it is the project's current name, not a snapshot, so renaming a jobsite renames it on every past report. */
   project_name: string;

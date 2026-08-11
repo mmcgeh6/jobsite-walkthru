@@ -1166,6 +1166,62 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /reports/{reportId}/dropbox-sync:
+    post:
+      operationId: requestDropboxPush
+      tags: [reports]
+      summary: Ask for this report to be sent to Dropbox again
+      description: >-
+        Clears the report's give-up state so the background sweeper picks it up
+        on its next pass. It does NOT upload anything itself: the response says
+        the request was accepted, not that the general contractor has the file.
+
+        Takes no body. The destination is computed by the server from the report
+        and its configured root folder, so a caller cannot choose where anything
+        is written.
+
+        Allowed only from the `stuck` and `retrying` states. `pending` already
+        means queued, so a control there would do nothing while appearing to
+        work.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "202":
+          description: >-
+            Accepted. The report will be attempted on a following sweep. The
+            body carries the sync state as it now stands, so a client does not
+            have to refetch the whole report to redraw.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DropboxSync"
+        "400":
+          description: The report id is not a plain positive integer within int4
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >-
+            The report is not in a state a push can improve, or Dropbox
+            delivery is not configured on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/stats:
     get:
       operationId: getReportStats
@@ -1824,11 +1880,65 @@ components:
         - status
         - added_on
 
+    DropboxSync:
+      type: object
+      description: >-
+        Whether TME's Dropbox holds the version of this report the reader is
+        looking at, and when it last did.
+
+        Deliberately says nothing about WHY a delivery failed. The underlying
+        column carries whatever Dropbox replied, which is a third party's prose
+        about the client's own account; the rest of this API is generic about
+        failure for the same reason.
+      required: [state, has_stale_copy, can_push]
+      properties:
+        state:
+          type: string
+          enum: ["off", "synced", "pending", "retrying", "stuck"]
+          description: >-
+            `off` means this server is not configured to deliver at all, and it
+            is a real state rather than a placeholder: without it every report
+            reads as "on its way" on a deployment where nothing is moving them.
+
+            `synced` means Dropbox holds this exact revision. `pending` means it
+            is behind and queued. `retrying` means the last attempt failed on
+            something outside this report. `stuck` means it has been given up
+            on and only an explicit push revives it.
+        synced_at:
+          type: ["string", "null"]
+          description: >-
+            When Dropbox last received this report, or null if it never has.
+            Still set when the state is `pending`, because a report that was
+            delivered and then edited has both a delivery date and a stale copy.
+        has_stale_copy:
+          type: boolean
+          description: >-
+            True when Dropbox holds an OLDER version rather than nothing. Both
+            are `pending`, and they are different problems for the reader: the
+            contractor holding last week's report, against holding none.
+        next_attempt_at:
+          type: ["string", "null"]
+          description: >-
+            Earliest the sweeper may try again, when it is waiting on a clock.
+            Null for `stuck`, on purpose: nothing will pick it up whatever the
+            clock says, so a time would be an invented promise.
+        can_push:
+          type: boolean
+          description: Whether requestDropboxPush would be accepted right now.
+        push_unavailable_reason:
+          type: ["string", "null"]
+          description: >-
+            Why the push control is unavailable, in words for a project
+            manager. Null exactly when can_push is true. Present so a disabled
+            control is never unexplained.
+
     Report:
       type: object
       properties:
         id:
           type: integer
+        dropbox_sync:
+          $ref: "#/components/schemas/DropboxSync"
         project_id:
           type: integer
         project_name:

@@ -26,6 +26,7 @@ import {
   History,
 } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
+import { DropboxDelivery } from "@/components/dropbox-delivery";
 import {
   ActionItemsEditor,
   AddFindingSection,
@@ -313,6 +314,13 @@ export function ReportDetail() {
           </div>
 
           <div className="space-y-4">
+            {/* Above the metadata rather than below it. This is the only thing
+                on the page that says whether the general contractor actually
+                has the document, which outranks when it was generated and by
+                whom, and on a phone this column stacks under the summary so
+                anything below the fold here is a scroll away. */}
+            <DropboxDelivery report={report} />
+
             <div className="bg-secondary/30 border border-border p-4 font-mono text-sm space-y-4">
               <div>
                 <span className="text-muted-foreground uppercase text-xs block mb-1">

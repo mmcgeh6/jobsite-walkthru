@@ -179,6 +179,14 @@ export const getReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\
 
 export const GetReportResponse = zod.object({
   "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'synced', 'pending', 'retrying', 'stuck']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
   "project_id": zod.number(),
   "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
@@ -242,6 +250,14 @@ export const patchReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-
 
 export const PatchReportResponse = zod.object({
   "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'synced', 'pending', 'retrying', 'stuck']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
   "project_id": zod.number(),
   "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
@@ -343,6 +359,14 @@ export const patchFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}
 
 export const PatchFindingResponse = zod.object({
   "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'synced', 'pending', 'retrying', 'stuck']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
   "project_id": zod.number(),
   "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
@@ -398,6 +422,14 @@ export const deleteFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4
 
 export const DeleteFindingResponse = zod.object({
   "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'synced', 'pending', 'retrying', 'stuck']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
   "project_id": zod.number(),
   "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
   "walkthrough_date": zod.string().nullish(),
@@ -493,6 +525,17 @@ export const ProofreadTextResponse = zod.object({
  * @summary Download the PDF for a report
  */
 export const DownloadReportPdfParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+
+/**
+ * Clears the report's give-up state so the background sweeper picks it up on its next pass. It does NOT upload anything itself: the response says the request was accepted, not that the general contractor has the file.
+Takes no body. The destination is computed by the server from the report and its configured root folder, so a caller cannot choose where anything is written.
+Allowed only from the `stuck` and `retrying` states. `pending` already means queued, so a control there would do nothing while appearing to work.
+ * @summary Ask for this report to be sent to Dropbox again
+ */
+export const RequestDropboxPushParams = zod.object({
   "reportId": zod.coerce.number()
 })
 
