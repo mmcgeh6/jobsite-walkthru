@@ -514,9 +514,12 @@ describe("ProjectPicker", () => {
 
       await user.click(await findLoadedTrigger());
 
-      // min-h-11 is 44px. The Button default is min-h-9 (36px), so this has to
-      // be set explicitly and a future refactor that drops the class would put
-      // the escape hatch back under the minimum target.
+      // min-h-11 is 44px. The Button default carries that floor itself now, so
+      // this no longer proves the class is load-bearing, only that it is still
+      // there. It stays because `components/ui` is vendored: a re-vendor resets
+      // the primitive, and this call-site token is what would still be holding
+      // the escape hatch at 44 when it does. The floor on the primitive is
+      // asserted separately, in interaction-feedback.test.ts.
       expect(await findNewProjectAction()).toHaveClass("min-h-11");
     });
 

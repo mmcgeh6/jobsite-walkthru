@@ -57,8 +57,12 @@ const OPTIONS_STALE_TIME_MS = 5 * 60 * 1000;
 /**
  * Every control is at least 44px tall. That is the minimum comfortable touch
  * target, and this is a tool used one-handed on a construction site, not a
- * desktop form. The rest of the product does not meet this yet (card 86bb52q98
- * carries that sweep); new controls are held to it from the start.
+ * desktop form.
+ *
+ * The shared primitives carry that floor themselves now, so the height token
+ * here is redundant. It stays deliberately: `components/ui` is a vendored
+ * shadcn fork, and a re-vendor resets the primitives while this constant keeps
+ * holding the line. See the touch-target gotcha in CLAUDE.md.
  */
 const CONTROL = "min-h-11 font-mono text-sm rounded-none touch-manipulation";
 

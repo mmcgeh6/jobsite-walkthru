@@ -818,7 +818,10 @@ export function ActionItemsEditor({ report }: { report: Report }) {
               aria-label={`Remove action item ${idx + 1}`}
               className="rounded-none min-h-11 min-w-11 shrink-0 touch-manipulation"
             >
-              <Trash2 className="w-4 h-4" aria-hidden="true" />
+              {/* No size here. The `icon` button scales its own glyph to 20px
+                  and wins on specificity, so a `w-4 h-4` written at the call
+                  site paints at 20 while the source claims 16. */}
+              <Trash2 aria-hidden="true" />
             </Button>
           </li>
         ))}

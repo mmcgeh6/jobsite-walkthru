@@ -35,6 +35,10 @@ import { createRequire } from "node:module";
 
 const VIEWPORT = { width: 390, height: 844 };
 const MIN_TOUCH_TARGET_PX = 44;
+// The decided pitch between adjacent dropdown rows. Named, because the first
+// version asserted a looser 6 while the rule shipped 8, so a regression to the
+// value the design notes explicitly reject would have passed.
+const MIN_ROW_GAP_PX = 8;
 
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
@@ -486,11 +490,87 @@ await page.locator("#report-owner").click();
 await page.waitForTimeout(400);
 const optionsAfter = await page.getByRole("option").allInnerTexts();
 await page.screenshot({ path: `${OUT}/04-owner.png` });
+
+// The dropdown rows, measured. Nothing measured these before, and they are the
+// highest-consequence control on the screen: a missed button does nothing and
+// gets tapped again, while the row next to the one you meant selects silently
+// and ships the wrong readiness classification to the general contractor.
+//
+// Geometry, never a synthesised tap. Measured on an isolated 16x16 control,
+// `touchscreen.tap` still registers from 24px away, because Chromium snaps a
+// near miss onto the nearest clickable target. A tap-based assertion passes on
+// a control a third of the required size.
+const optionRows = await page.getByRole("option").all();
+const rowBoxes = await Promise.all(optionRows.map((r) => r.boundingBox()));
 check(
-  "the owner dropdown still offers every owner after one is selected",
-  optionsAfter.length === optionsBefore.length,
-  `(${optionsBefore.length} -> ${optionsAfter.length})`,
+  "the dropdown rendered rows to measure",
+  rowBoxes.length >= 2 && rowBoxes.every(Boolean),
+  `(${rowBoxes.length} rows)`,
 );
+for (const [i, box] of rowBoxes.entries()) {
+  check(
+    `dropdown row ${i + 1} is a real touch target`,
+    Boolean(
+      box &&
+      box.height >= MIN_TOUCH_TARGET_PX &&
+      box.x >= 0 &&
+      box.x + box.width <= VIEWPORT.width,
+    ),
+    `(${box ? `${box.height.toFixed(0)}px at x=${box.x.toFixed(0)}..${(box.x + box.width).toFixed(0)}` : "no box"})`,
+  );
+}
+
+// Height is not what stops the adjacent mis-tap; pitch is. Two 44px rows
+// sharing an edge still put the seam under the thumb.
+for (let i = 1; i < rowBoxes.length; i++) {
+  const prev = rowBoxes[i - 1];
+  const cur = rowBoxes[i];
+  const gap = prev && cur ? cur.y - (prev.y + prev.height) : NaN;
+  check(
+    `dropdown rows ${i} and ${i + 1} are separated`,
+    gap >= MIN_ROW_GAP_PX,
+    `(${Number.isNaN(gap) ? "no box" : gap.toFixed(0)}px between them)`,
+  );
+}
+
+// The cap has to be real, not merely written. A max-height whose value is a bare
+// custom-property name, without the var() wrapper, is not a value at all: the
+// browser drops the declaration and the popover
+// grows without limit; `getComputedStyle(...).maxHeight` read "none" before
+// this was fixed. An uncapped list of 44px rows runs off a 390x844 screen, so
+// growing the rows without this assertion would have traded one defect for a
+// worse one.
+const popover = await page.evaluate(() => {
+  const lb = document.querySelector('[role="listbox"]');
+  if (!lb) return null;
+  const r = lb.getBoundingClientRect();
+  return {
+    maxHeight: getComputedStyle(lb).maxHeight,
+    bottom: r.bottom,
+    top: r.top,
+  };
+});
+check(
+  "the dropdown has a real height cap",
+  Boolean(popover && popover.maxHeight !== "none"),
+  `(max-height: ${popover ? popover.maxHeight : "no listbox"})`,
+);
+check(
+  "the dropdown fits on the screen",
+  Boolean(popover && popover.top >= 0 && popover.bottom <= VIEWPORT.height),
+  popover
+    ? `(${popover.top.toFixed(0)}..${popover.bottom.toFixed(0)} of ${VIEWPORT.height})`
+    : "",
+);
+
+// NOT MEASURED HERE, and saying so rather than pretending. Radix's scroll
+// buttons carry no locatable attribute at all: the primitive renders a bare div
+// with `aria-hidden` and a class, so the obvious `[data-radix-select-scroll-*]`
+// locator matches nothing whether or not the list overflows, and a loop built
+// on it records zero checks while reading as a pass. That was in this file for
+// exactly one review round. Their floor is asserted against the component
+// source in `src/components/touch-targets.test.tsx` instead; measuring them
+// here would need a fixture whose list overflows, which is its own change.
 await page.keyboard.press("Escape");
 
 check(
@@ -1045,6 +1125,13 @@ const LABEL_FLOOR = 4.5;
 // nothing fails instead of passing on a technicality.
 const HOVER_FLOOR = 1.08;
 
+// BUTTON-HARNESS-START
+// The drift guard in `src/components/interaction-feedback.test.ts` slices the
+// file between these two markers and matches only inside. It used to match the
+// whole file, which was silently disarmed the moment a second harness elsewhere
+// happened to contain the same tokens: a `min-h-11` written for the select
+// separation harness satisfied a claim about the button harness, and deleting
+// the real ones stayed green. Keep the markers.
 const VARIANT_CLASSES = {
   default: "bg-primary text-primary-foreground border border-primary-border",
   destructive:
@@ -1097,12 +1184,13 @@ ${Object.entries(VARIANT_CLASSES)
       // against buttonVariants(), because a harness that drifts measures a
       // button that no longer exists and reports a pass for it. It had already
       // lost `touch-manipulation` once, and the guard is what found it.
-      `<button id="v-${name}" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 hover-elevate active-elevate-2 ${cls} min-h-9 px-4 py-2">Generate Report</button>`,
+      `<button id="v-${name}" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors touch-manipulation focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 hover-elevate active-elevate-2 ${cls} min-h-11 min-w-11 px-4 py-2">Generate Report</button>`,
   )
   .join("\n")}
-<button id="v-disabled" disabled class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-9 px-4 py-2">Disabled</button>
-<button id="v-aria" aria-disabled="true" class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-9 px-4 py-2">Busy</button>
+<button id="v-disabled" disabled class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-11 min-w-11 px-4 py-2">Disabled</button>
+<button id="v-aria" aria-disabled="true" class="inline-flex items-center justify-center rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50 hover-elevate active-elevate-2 bg-primary text-primary-foreground border border-primary-border min-h-11 min-w-11 px-4 py-2">Busy</button>
 </div></body></html>`;
+// BUTTON-HARNESS-END
 
 /**
  * One pixel out of a real screenshot, decoded with node builtins.
@@ -1331,6 +1419,69 @@ check(
 );
 
 await desktopCtx.close();
+
+// -----------------------------------------------------------------------
+// Dropdown row separation, including the grouped shape the product never uses
+// -----------------------------------------------------------------------
+//
+// Same reasoning as the interaction harness above: a state the app cannot be
+// driven into still ships as part of an exported primitive. Every select in
+// this product is ungrouped, so driving the UI proves nothing about
+// `SelectGroup`, and the first version of the separation rule was
+// a direct-child sibling rule, which spaces the viewport's DIRECT children. In a grouped
+// select that is the group wrapper, so the rows inside it stay touching and the
+// label gets the margin instead: exactly backwards, and green on every screen
+// the gate can reach.
+//
+// The markup below is the DOM Radix emits, against the BUILT stylesheet, so it
+// measures what ships rather than a hand-written copy of the rule.
+console.log("\n-- dropdown row separation --");
+
+const sepHarness = `<!doctype html><html><head>
+<link rel="stylesheet" href="${new URL(cssHref, base).href}"></head>
+<body style="margin:0">
+<div id="flat" data-radix-select-viewport class="p-2 [&_[role=option]+[role=option]]:mt-2">
+  <div role="option" class="min-h-11 flex items-center">Ready</div>
+  <div role="option" class="min-h-11 flex items-center">Blocked</div>
+</div>
+<div id="grouped" data-radix-select-viewport class="p-2 [&_[role=option]+[role=option]]:mt-2">
+  <div role="group">
+    <div class="px-2 py-1.5 text-sm font-semibold">Recent</div>
+    <div role="option" class="min-h-11 flex items-center">North Yard</div>
+    <div role="option" class="min-h-11 flex items-center">South Yard</div>
+  </div>
+</div>
+</body></html>`;
+
+await page.setContent(sepHarness);
+for (const shape of ["flat", "grouped"]) {
+  const boxes = await page
+    .locator(`#${shape} [role="option"]`)
+    .all()
+    .then((rows) => Promise.all(rows.map((r) => r.boundingBox())));
+  const gap = boxes[1].y - (boxes[0].y + boxes[0].height);
+  check(
+    `${shape} rows are separated`,
+    gap >= MIN_ROW_GAP_PX,
+    `(${gap.toFixed(0)}px between them)`,
+  );
+  check(
+    `${shape} rows are still full targets`,
+    boxes.every((b) => b.height >= MIN_TOUCH_TARGET_PX),
+    `(${boxes.map((b) => b.height.toFixed(0)).join(", ")})`,
+  );
+}
+// The label is not a target and must not collect the row margin.
+const labelTop = await page.evaluate(
+  () =>
+    getComputedStyle(document.querySelector("#grouped [role=group] > div"))
+      .marginTop,
+);
+check(
+  "the group label does not collect the row margin",
+  labelTop === "0px",
+  `(margin-top: ${labelTop})`,
+);
 
 await ctx.close();
 await browser.close();

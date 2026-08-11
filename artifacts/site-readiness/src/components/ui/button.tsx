@@ -49,11 +49,26 @@ const buttonVariants = cva(
         link: "text-primary underline-offset-4 hover:underline [--elevate-1:0] [--elevate-2:0]",
       },
       size: {
-        // @replit changed sizes
-        default: "min-h-9 px-4 py-2",
-        sm: "min-h-8 rounded-md px-3 text-xs",
-        lg: "min-h-10 rounded-md px-8",
-        icon: "h-9 w-9",
+        // @replit changed sizes, then the touch-target work put them all on one
+        // floor. The full reasoning is a gotcha bullet in CLAUDE.md, because
+        // this directory is a vendored shadcn fork and a re-vendor deletes
+        // every comment in it.
+        //
+        // Height is no longer what separates these. All four carry the same
+        // 44px floor and vary only in padding and type scale. Every size is a
+        // MINIMUM rather than a fixed box, so a call site can still grow a
+        // control, and only `min-h-0 min-w-0` gives one back.
+        default: "min-h-11 min-w-11 px-4 py-2",
+        sm: "min-h-11 min-w-11 rounded-md px-3 py-1.5 text-xs",
+        lg: "min-h-11 min-w-11 rounded-md px-8 py-2.5",
+        // Same floor as the rest, deliberately not `size-11`. A fixed size is
+        // the one thing the rule above forbids: measured against the installed
+        // tailwind-merge, a fixed square and a call site's own height BOTH
+        // survive the merge and settle it in the cascade, and the documented
+        // opt-out stops working on that size alone. The bigger glyph is not
+        // decoration: 16px of ink centred in a 44px box reads as a mis-sized
+        // control beside a text button whose label fills it.
+        icon: "min-h-11 min-w-11 [&_svg]:size-5",
       },
     },
     defaultVariants: {

@@ -331,13 +331,18 @@ export function ProjectPicker({
                   setCreating(true);
                   onChange(null);
                 }}
-                // min-h-11 = 44px. The Button default is min-h-9 (36px) and even
-                // size="lg" only reaches 40px here, all below the 44px minimum
-                // touch target. This is the one control on this card that is new
-                // code, and it is the escape hatch on a one-handed jobsite tool,
-                // so it gets the full target. The trigger (40px) and the cmdk
-                // rows are also under 44 but come from shared ui/ primitives;
-                // that belongs to card 86bb52q98, not here.
+                // min-h-11 = 44px. This used to be the only thing holding the
+                // floor here, because the Button default was 38px and even
+                // `size="lg"` reached only 40. Every Button size carries the
+                // floor now, so this token is redundant. It is kept on purpose:
+                // `components/ui` is a vendored shadcn fork, and a re-vendor
+                // resets the primitive while leaving this line standing.
+                //
+                // The cmdk rows this comment used to defer to are fixed in
+                // ui/command.tsx. The trigger above is a Button carrying its
+                // own `h-10`, and it reaches 44 because ui/button.tsx sets a
+                // minimum rather than a height, so the call site no longer
+                // wins.
                 className="w-full justify-start gap-2 px-2 min-h-11 font-mono text-sm rounded-none font-bold touch-manipulation"
               >
                 <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
