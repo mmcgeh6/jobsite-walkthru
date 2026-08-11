@@ -365,9 +365,11 @@ picks its own branch and would otherwise ship a feature branch to production.
   defaults it to ON, so it is stated explicitly in `render.yaml` for both, as
   `autoDeployTrigger: "off"` plus the deprecated `autoDeploy: false`. Both
   spellings are there on purpose: the trigger wins where both appear, and the
-  live services carry both. `check:render-config` fails if a service declares
-  neither. The value is quoted because bare `off` is a boolean in YAML 1.1 and a
-  string in YAML 1.2, and Render wants the string.
+  live services carry both. `check:render-config` requires
+  `autoDeployTrigger: "off"` on every service and does not read the deprecated
+  field at all, so a service carrying only `autoDeploy: false` fails the gate.
+  The value is quoted because bare `off` is a boolean in YAML 1.1 and a string
+  in YAML 1.2, and Render wants the string.
 - **A red deploy run does not mean nothing shipped.** `scripts/render-deploy.sh`
   watches a deploy, it does not own one. Render carries on regardless of whether
   anyone is polling. Check the dashboard before assuming production is untouched.

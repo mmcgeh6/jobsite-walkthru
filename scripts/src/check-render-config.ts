@@ -272,6 +272,27 @@ function label(
 export function checkShape(doc: Blueprint): Violation[] {
   const violations: Violation[] = [];
 
+  // Absence is the fail-open case that survives every type check below:
+  // `requireList` returns null for undefined, and every downstream check guards
+  // on Array.isArray and returns []. So a file reduced to one unrelated mapping
+  // key still parses to a mapping and yields zero violations, and a truncated
+  // file or a bad merge reads as "checked and found none".
+  const requirePresent = (value: unknown, where: string) => {
+    if (value !== undefined) return;
+    violations.push({
+      check: "shape",
+      message:
+        `render.yaml declares no '${where}'.\n` +
+        `  Every check that reads ${where} then finds nothing to look at and reports no problems,\n` +
+        `  so an emptied or truncated file would pass this gate green.\n` +
+        `  Fix: declare ${where}. If the resource genuinely went away, change this check as well,\n` +
+        `  so that its absence is a decision on the record rather than a silent pass.`,
+    });
+  };
+
+  requirePresent(doc.services, "services");
+  requirePresent(doc.databases, "databases");
+
   const requireList = (value: unknown, where: string): unknown[] | null => {
     if (value === undefined) return null;
     if (Array.isArray(value)) return value;
@@ -407,7 +428,7 @@ export function checkCatchAllLast(services: unknown): Violation[] {
         check: "catch-all-last",
         message:
           `${name} declares the catch-all route '/*' at position ${routeIndex + 1} of ${routes.length}, ` +
-          `above ${shadowed.join(", ")}.\n` +
+          `above ${shadowed.length > 0 ? shadowed.join(", ") : `${routes.length - routeIndex - 1} later route(s)`}.\n` +
           `  Render matches routes in the order they are written here, not by specificity, so every\n` +
           `  request to those routes would be answered by the catch-all instead.\n` +
           `  For '/api/*' that means every API call returns index.html with status 200: the front end\n` +

@@ -149,26 +149,45 @@ describe("checkShape", () => {
    * exact defect it was built to catch.
    */
   it("rejects services written as a mapping instead of a list", () => {
-    const found = checkShape({ services: { name: "api" } });
+    const found = checkShape({ services: { name: "api" }, databases: [] });
     expect(found).toHaveLength(1);
     expect(found[0]!.check).toBe("shape");
     expect(found[0]!.message).toContain("a mapping");
   });
 
   it("rejects a service entry that is not a mapping", () => {
-    expect(checkShape({ services: ["api"] })).toHaveLength(1);
+    expect(checkShape({ services: ["api"], databases: [] })).toHaveLength(1);
   });
 
   it("rejects envVars written as a mapping", () => {
     const found = checkShape({
       services: [{ name: "api", envVars: { KEY: "v" } }],
+      databases: [],
     });
     expect(found).toHaveLength(1);
     expect(found[0]!.message).toContain("api.envVars");
   });
 
   it("does not describe a missing optional key as malformed", () => {
-    expect(checkShape({ services: [{ name: "api" }] })).toEqual([]);
+    expect(checkShape({ services: [{ name: "api" }], databases: [] })).toEqual(
+      [],
+    );
+  });
+
+  it("rejects a file that declares no services at all", () => {
+    // Absence survives every type check: requireList returns null for
+    // undefined and every downstream check guards on Array.isArray. A file
+    // reduced to one unrelated key would otherwise report zero violations, so
+    // a truncation or a bad merge would read as "checked and found none".
+    const found = checkShape({ databases: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("declares no 'services'");
+  });
+
+  it("rejects a file that declares no databases at all", () => {
+    const found = checkShape({ services: [] });
+    expect(found).toHaveLength(1);
+    expect(found[0]!.message).toContain("declares no 'databases'");
   });
 
   it("rejects routes written as a mapping", () => {
@@ -176,13 +195,14 @@ describe("checkShape", () => {
     // here makes checkCatchAllLast return [] and report green.
     const found = checkShape({
       services: [{ name: "web", routes: { "/*": "/index.html" } }],
+      databases: [],
     });
     expect(found).toHaveLength(1);
     expect(found[0]!.message).toContain("web.routes");
   });
 
   it("rejects databases written as a mapping", () => {
-    const found = checkShape({ databases: { name: "db" } });
+    const found = checkShape({ services: [], databases: { name: "db" } });
     expect(found).toHaveLength(1);
     expect(found[0]!.message).toContain("databases");
   });
@@ -191,6 +211,8 @@ describe("checkShape", () => {
     // Without this branch the group is skipped by collectEnvVars and a
     // committed literal inside it reports green.
     const found = checkShape({
+      services: [],
+      databases: [],
       envVarGroups: [{ name: "shared", envVars: { TOKEN: "abcd" } }],
     });
     expect(found).toHaveLength(1);
@@ -204,6 +226,7 @@ describe("checkShape", () => {
     // could not fail. The suite certified an invariant it did not test.
     const found = checkShape({
       services: [{ name: "sk-live/SENTINEL 9f3a=", envVars: "x" }],
+      databases: [],
     });
     expect(found).toHaveLength(1);
     expect(found[0]!.message).toContain("envVars");
@@ -542,6 +565,10 @@ const EVERY_PROBLEM = [
   "        destination: https://example.invalid/api/*",
   "  - name: worker",
   "    autoDeployTrigger: off", // ambiguous-scalar, and a valid trigger
+  "    headers:",
+  "      - path: /*",
+  "        name: X-Token",
+  "        value: leaked", // unowned-value, but via checkHeaderValues
   "    envVars:",
   "      - key: DATABASE_URL",
   "        fromDatabase:",
@@ -555,10 +582,8 @@ const EVERY_PROBLEM = [
 
 describe("checkRenderConfig", () => {
   it("reports every problem at once rather than the first", () => {
-    const checks = checkRenderConfig(EVERY_PROBLEM)
-      .map((v) => v.check)
-      .sort();
-    expect(checks).toEqual([
+    const found = checkRenderConfig(EVERY_PROBLEM);
+    expect(found.map((v) => v.check).sort()).toEqual([
       "ambiguous-scalar",
       "catch-all-last",
       "dangling-ref",
@@ -566,7 +591,12 @@ describe("checkRenderConfig", () => {
       "immutable-field",
       "shape",
       "unowned-value",
+      "unowned-value",
     ]);
+    // checkHeaderValues emits the SAME tag as checkUnownedValues, so the
+    // by-tag guard below cannot see it: unwiring it left both tests green.
+    // A check that shares a tag has to be pinned by its message.
+    expect(found.filter((v) => v.message.includes("header"))).toHaveLength(1);
   });
 
   /**
