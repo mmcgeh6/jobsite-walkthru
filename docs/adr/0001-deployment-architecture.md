@@ -242,11 +242,20 @@ Render's read-only filesystem). Sync 2 created the API, whose first deploy hit
 is what establishes the order.
 
 **Decision: `render.yaml` is the source of truth for Render configuration, and
-applying it is a deliberate act rather than an automatic one.** Auto-sync is to
-be turned off. It is still enabled today: there is no Render API for that
-setting, so it is a dashboard action, and until someone takes it the only thing
-preventing an automatic unordered sync is the blueprint's error state, which is
-not a control.
+applying it is a deliberate act rather than an automatic one.** Auto-sync was
+turned off on 2026-08-11 (`autoSync: false`, `status: paused`), so nothing can
+apply this file without someone choosing to.
+
+It was turned off through `PATCH /v1/blueprints/{id}`, an endpoint the API does
+not document and which answers `OPTIONS` with `Allow: GET`. Worth recording for
+whoever needs it next, and worth recording how it was found: the PATCH was sent
+as a probe for whether the endpoint existed, which is a state change dressed as
+a question and not a thing to repeat.
+
+No sync has ever succeeded, so **nothing in `render.yaml` has been applied to
+the live services**; they were configured by hand. Making a sync succeed means
+accepting one unordered redeploy of both services plus a re-run of the preDeploy
+migration, which is a deliberate release decision rather than a tidy-up.
 
 **Rejected: disconnecting the Blueprint.** It would leave the file as prose with
 nothing claiming to own the configuration, which is the state that produced this
