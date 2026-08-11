@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import { startDropboxSync } from "./dropbox-sync-boot";
+import {
+  activeDropboxSyncEpoch,
+  isDropboxDeliveryRunning,
+  startDropboxSyncPoller as realStarter,
+} from "./dropbox-sync-runner";
 import type { startDropboxSyncPoller } from "./dropbox-sync-runner";
 
 // What this file protects: the decision to start writing into a client's own
@@ -164,5 +169,82 @@ describe("startDropboxSync", () => {
       rootFolder: "/TME - Houston Sales Folder/_Site Visits",
       syncEpoch: "2026-08-11T00:00:00.000Z",
     });
+  });
+});
+
+describe("what the API is told about the running sweeper", () => {
+  // Against the REAL starter, unlike everything above, because the question
+  // here is what a running poller reports about itself. An injected stub could
+  // not answer it, and the API reads these two to decide what to tell a project
+  // manager about a client's document.
+  const deps = (epoch: string) => ({
+    store: {} as never,
+    uploader: {} as never,
+    ensureFreshPdf: async () => null,
+    isRenderInFlight: () => false,
+    pdfSizeBytes: async () => 0,
+    config: { rootFolder: "/root", syncEpoch: new Date(epoch) },
+  });
+
+  it("reports nothing running before anything starts", () => {
+    expect(isDropboxDeliveryRunning()).toBe(false);
+    expect(activeDropboxSyncEpoch()).toBeNull();
+  });
+
+  it("forgets a stopped poller's cutoff while another is still running", () => {
+    // The order CodeRabbit named: start A, start B, stop B. A single slot holds
+    // the most recently STARTED config, so the API would go on classifying
+    // reports against B's cutoff while A is the sweeper doing the work.
+    //
+    // A huge interval so no tick ever fires: this is about lifecycle
+    // bookkeeping, and a real tick would reach a store that is not there.
+    const stopA = realStarter(deps("2026-01-01T00:00:00Z"), 3_600_000);
+    const stopB = realStarter(deps("2026-08-01T00:00:00Z"), 3_600_000);
+    try {
+      expect(isDropboxDeliveryRunning()).toBe(true);
+      stopB();
+      expect(isDropboxDeliveryRunning()).toBe(true);
+      expect(activeDropboxSyncEpoch()?.toISOString()).toBe(
+        "2026-01-01T00:00:00.000Z",
+      );
+    } finally {
+      stopA();
+      stopB();
+    }
+    expect(isDropboxDeliveryRunning()).toBe(false);
+    expect(activeDropboxSyncEpoch()).toBeNull();
+  });
+
+  it("reports the WIDEST cutoff while two are running, not the newest", () => {
+    // With both alive, "the last one registered" and "the earliest" give
+    // different answers, which is the only arrangement that tells them apart.
+    // The earlier cutoff is the widest scope any running sweeper will actually
+    // sweep, so reporting it cannot promise a PM a report is excluded when one
+    // of them would in fact pick it up.
+    const stopA = realStarter(deps("2026-01-01T00:00:00Z"), 3_600_000);
+    const stopB = realStarter(deps("2026-08-01T00:00:00Z"), 3_600_000);
+    try {
+      expect(activeDropboxSyncEpoch()?.toISOString()).toBe(
+        "2026-01-01T00:00:00.000Z",
+      );
+    } finally {
+      stopA();
+      stopB();
+    }
+  });
+
+  it("survives a stop called twice without losing a running poller", () => {
+    const stopA = realStarter(deps("2026-01-01T00:00:00Z"), 3_600_000);
+    const stopB = realStarter(deps("2026-08-01T00:00:00Z"), 3_600_000);
+    stopB();
+    stopB();
+    try {
+      // A double stop that decremented twice would report nothing running while
+      // A's timer is still ticking, and every report would read as "off".
+      expect(isDropboxDeliveryRunning()).toBe(true);
+    } finally {
+      stopA();
+    }
+    expect(isDropboxDeliveryRunning()).toBe(false);
   });
 });

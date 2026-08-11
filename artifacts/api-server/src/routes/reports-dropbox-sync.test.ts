@@ -131,8 +131,13 @@ vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
 
 const running = vi.hoisted(() => ({ value: false }));
+const epoch = vi.hoisted(() => ({ value: null as Date | null }));
 vi.mock("../lib/dropbox-sync-runner", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  // The running sweeper's cutoff. Faked here because a report older than it is
+  // one the sweeper will never select, and the endpoint has to refuse rather
+  // than clear a row and answer 202 for a delivery that will not happen.
+  activeDropboxSyncEpoch: () => epoch.value,
   // The API's only way of knowing whether anything is delivering. Faked here
   // rather than started for real: this is the switch the whole `off` state
   // hangs on, so a test that could not flip it could not reach four of the five
@@ -166,6 +171,7 @@ beforeEach(() => {
   builderCalls.length = 0;
   updatedValues.length = 0;
   running.value = true;
+  epoch.value = null;
 });
 
 /** The report row and the sync row the transaction reads, in that order. */
@@ -177,6 +183,7 @@ const queue = (
   revision: number,
   sync: Record<string, unknown> | null,
   after?: Record<string, unknown> | null,
+  reportUpdatedAt: Date = new Date("2026-08-11T12:00:00Z"),
 ) => {
   const written =
     after === undefined
@@ -189,7 +196,7 @@ const queue = (
       : after;
   queryResults = [
     sync ? [sync] : [],
-    [{ revision }],
+    [{ revision, updatedAt: reportUpdatedAt }],
     // The UPDATE is awaited too, so it takes a slot of its own. Leaving it
     // out silently shifts the re-read up by one, and the assertion then
     // reads the report row instead, which is how a helper like this
@@ -299,6 +306,36 @@ describe("POST /:reportId/dropbox-sync", () => {
     expect(res.status).toBe(409);
     expect(res.body.error).toContain("not switched on");
     expect(updatedValues).toHaveLength(0);
+  });
+
+  it("refuses a dead-lettered report the sweeper will never select", async () => {
+    // The nastiest combination, and the one the scope argument exists for. The
+    // report carries a dead-letter row from before the cutoff was set, so
+    // without the cutoff this endpoint reads it as `stuck`, clears the row,
+    // answers 202, and tells a PM the report is on its way. The sweeper filters
+    // on updated_at >= epoch, so it would never select it and the report would
+    // sit there for ever having been promised.
+    epoch.value = new Date("2026-08-11T00:00:00Z");
+    queue(
+      4,
+      syncRow({ permanentFailures: 5 }),
+      undefined,
+      new Date("2026-07-01T00:00:00Z"),
+    );
+    const res = await request(app).post("/5/dropbox-sync");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("older than the delivery cutoff");
+    expect(updatedValues).toHaveLength(0);
+  });
+
+  it("still accepts a dead-lettered report that is inside the cutoff", async () => {
+    // The other side of the same boundary, so the refusal above is not just
+    // "the endpoint refuses everything once a cutoff exists".
+    epoch.value = new Date("2026-08-11T00:00:00Z");
+    queue(4, syncRow({ permanentFailures: 5 }));
+    const res = await request(app).post("/5/dropbox-sync");
+    expect(res.status).toBe(202);
   });
 
   it("404s an unknown report without writing anything", async () => {

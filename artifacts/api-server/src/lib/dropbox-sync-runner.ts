@@ -740,22 +740,31 @@ export function startDropboxSyncPoller(
   }, intervalMs);
 
   timer.unref();
+  let stopped = false;
   pollersRunning += 1;
   // The config of the sweeper that is actually running, not what the
   // environment says. The API needs the epoch to tell a PM the truth about a
   // report the sweeper will never look at, and reading it from the environment
   // a second time would be a second source that can disagree with this one.
-  activeConfig = deps.config;
-  let stopped = false;
-  return () => {
+  //
+  // Keyed by the stop function, not a single slot. A single slot holds the
+  // MOST RECENTLY STARTED config rather than a running one: start A, start B,
+  // stop B, and the API would go on classifying reports against B's cutoff
+  // while A is the sweeper actually doing the work. Nothing starts two today
+  // and the header above says not to, but "nobody does this" is a property of
+  // today's callers and the cost of being wrong is a PM told the wrong thing
+  // about a client's document.
+  const stopper = () => {
     // Idempotent. A caller that stops twice must not drive the count negative
     // and make a running sweeper report itself as absent.
     if (stopped) return;
     stopped = true;
     pollersRunning -= 1;
-    if (pollersRunning === 0) activeConfig = null;
+    activeConfigs.delete(stopper);
     clearInterval(timer);
   };
+  activeConfigs.set(stopper, deps.config);
+  return stopper;
 }
 
 /**
@@ -766,7 +775,8 @@ export function startDropboxSyncPoller(
  * somebody has to remember to set answers a different one.
  */
 let pollersRunning = 0;
-let activeConfig: DropboxSyncConfig | null = null;
+/** One entry per RUNNING poller, keyed by its own stop function. */
+const activeConfigs = new Map<() => void, DropboxSyncConfig>();
 
 /**
  * Whether this server is delivering reports to Dropbox at all.
@@ -803,5 +813,17 @@ export function isDropboxDeliveryRunning(): boolean {
  * because a second read is a second source that can disagree with the first.
  */
 export function activeDropboxSyncEpoch(): Date | null {
-  return activeConfig?.syncEpoch ?? null;
+  // The EARLIEST cutoff among running sweepers, which is the widest scope any
+  // of them will actually sweep. With one poller, which is the supported and
+  // only case, it is simply that poller's own epoch. With more, reporting the
+  // widest is the answer that cannot promise a report is excluded when some
+  // sweeper would in fact pick it up, and being wrong in the other direction
+  // costs a PM a sentence rather than a missing document.
+  let earliest: Date | null = null;
+  for (const config of activeConfigs.values()) {
+    if (!earliest || config.syncEpoch.getTime() < earliest.getTime()) {
+      earliest = config.syncEpoch;
+    }
+  }
+  return earliest;
 }
