@@ -78,4 +78,4 @@
  * only types`, which is exactly the module PR #47 changed the rendering
  * through.
  */
-export const PDF_LAYOUT_VERSION = "4a94e5743043c6fa";
+export const PDF_LAYOUT_VERSION = "e0f8378793030c27";

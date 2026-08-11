@@ -5,12 +5,10 @@
 .github
 plans
 docs
-attached_assets
 **/*.log
 .env
 .env.*
 !.env.example
-**/.replit-artifact
 
 # Plaintext temporary passwords written by scripts/seed-users.sh and
 # scripts/set-password.sh. Both are gitignored, but git is not the only way into

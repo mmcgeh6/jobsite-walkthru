@@ -17,6 +17,7 @@ import {
   MapPin,
   Calendar,
   HardHat,
+  ClipboardList,
   CalendarDays,
   FileText,
   CheckSquare,
@@ -372,7 +373,14 @@ export function ReportDetail() {
                   Total Findings
                 </span>
                 <div className="flex items-center font-bold">
-                  <HardHat className="w-4 h-4 mr-2 text-primary" />
+                  {/* Deliberately NOT the brand mark. This labels a finding
+                      count, and a logo here would read as a claim about the
+                      defect tally rather than a label for it. The hard hat that
+                      used to sit here was not a good icon for a count either. */}
+                  <ClipboardList
+                    className="w-4 h-4 mr-2 text-primary"
+                    aria-hidden="true"
+                  />
                   {report.findings.length} Issues Documented
                 </div>
               </div>
@@ -616,7 +624,10 @@ export function ReportDetail() {
                             </div>
                             {finding.trade && (
                               <div className="flex items-center text-xs font-mono text-muted-foreground bg-secondary/50 px-2 py-1">
-                                <HardHat className="w-3 h-3 mr-1.5" />
+                                <HardHat
+                                  className="w-3 h-3 mr-1.5"
+                                  aria-hidden="true"
+                                />
                                 {finding.trade}
                               </div>
                             )}

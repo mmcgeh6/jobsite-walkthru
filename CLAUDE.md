@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Entry point for coding agents. Operational facts only — how to run things and
-what not to break. For _why_ decisions were made, read [replit.md](./replit.md)
+what not to break. For _why_ decisions were made, read [ARCHITECTURE.md](./ARCHITECTURE.md)
 and [docs/adr/](./docs/adr/).
 For queued improvement work, read [plans/README.md](./plans/README.md).
 
@@ -440,7 +440,7 @@ column must carry its restore SQL in a comment.
 
 ## Pointers
 
-- [replit.md](./replit.md) — architecture decisions and their reasons.
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture decisions and their reasons.
 - [docs/adr/](./docs/adr/) - the deployment architecture record, and why
   `render.yaml` is applied by hand rather than automatically.
 - [plans/README.md](./plans/README.md) — queued pre-work (not committed to git).

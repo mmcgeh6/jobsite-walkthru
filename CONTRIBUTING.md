@@ -9,10 +9,10 @@ your first pull request.
 This is a **pnpm workspace**. The root `preinstall` script hard-fails any other
 package manager — `npm install` and `yarn` will not work, by design.
 
-| Tool | Version | Notes                                                                                                                                                                                                                                                                      |
-| ---- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Node | 22.18+  | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The Replit runtime pins Node 24 (`.replit`); local dev and the forthcoming CI target the 22.x line. |
-| pnpm | 10.x    | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0).                                                                                                                 |
+| Tool | Version | Notes                                                                                                                                                                                                                                                                                                       |
+| ---- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node | 22.18+  | The toolchain needs at least 22.18 (Orval requires ≥22.18, Vite ≥22.12), so `22.x` alone is not enough — use a recent 22 patch. Nothing in the repo enforces this yet. The production image is `node:22-bookworm-slim` (`artifacts/api-server/Dockerfile`), and local dev and CI target the same 22.x line. |
+| pnpm | 10.x    | Enable with `corepack enable` (uses your installed pnpm), or install pnpm 10 directly. A `packageManager` version pin lands with the CI baseline (Epic 0).                                                                                                                                                  |
 
 ```bash
 corepack enable          # makes the pnpm shim available on PATH

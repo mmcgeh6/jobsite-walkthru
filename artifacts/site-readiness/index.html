@@ -2,35 +2,52 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1"
-    />
-    <title>Site Readiness Report</title>
+    <!-- No maximum-scale. Pinching to zoom is how a PM reads a small label on a
+         finding photo in direct sunlight on a jobsite, and capping it fails
+         WCAG 1.4.4 on the one device this tool is actually used on. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Site Readiness Report | Texas Metal Equipment</title>
     <meta
       name="description"
-      content="Site Readiness Report — built on Replit. Update this description to reflect the app."
+      content="Turn a jobsite walkthrough video into a site readiness report for the general contractor. Texas Metal Equipment."
     />
-    <meta name="robots" content="index, follow" />
+    <!-- An authenticated internal field tool. It was inviting search engines in,
+         which is not a preference, it is a mistake. robots.txt agrees. -->
+    <meta name="robots" content="noindex, nofollow" />
     <meta property="og:title" content="Site Readiness Report" />
     <meta
       property="og:description"
-      content="Site Readiness Report — built on Replit. Update this description to reflect the app."
+      content="Turn a jobsite walkthrough video into a site readiness report for the general contractor. Texas Metal Equipment."
     />
     <meta property="og:type" content="website" />
+    <!-- The preview card carries the mark and the product name and nothing else.
+         It must never show a report: a jobsite photo, a project name or a
+         finding unfurled into a chat window is a client confidentiality leak.
+         Without these two tags the image is never requested at all, which is
+         why the old one sat unreferenced while the descriptions above did the
+         previewing. -->
+    <meta property="og:image" content="/opengraph.jpg" />
+    <meta
+      property="og:image:alt"
+      content="Texas Metal Equipment Site Readiness Report"
+    />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Site Readiness Report" />
     <meta
       name="twitter:description"
-      content="Site Readiness Report — built on Replit. Update this description to reflect the app."
+      content="Turn a jobsite walkthrough video into a site readiness report for the general contractor. Texas Metal Equipment."
     />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
+    <meta name="twitter:image" content="/opengraph.jpg" />
+    <meta
+      name="twitter:image:alt"
+      content="Texas Metal Equipment Site Readiness Report"
     />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <!-- PMs add this to a phone home screen. Without it iOS screenshots the
+         page and uses that. -->
+    <link rel="apple-touch-icon" href="/favicon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#171717" />
   </head>
   <body>
     <div id="root"></div>

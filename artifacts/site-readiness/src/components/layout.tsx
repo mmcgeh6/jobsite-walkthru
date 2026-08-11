@@ -1,7 +1,8 @@
 import { ReactNode } from "react";
 import { Link } from "wouter";
-import { HardHat, Activity, LogOut, Loader2, User } from "lucide-react";
+import { Activity, LogOut, Loader2, User } from "lucide-react";
 import { useGetReportStats } from "@workspace/api-client-react";
+import { BrandMark, BrandPlate } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
 import { useCurrentUser, useLogoutAction } from "@/lib/auth";
 
@@ -20,16 +21,29 @@ export function Layout({ children }: { children: ReactNode }) {
             // and it is a Link rather than a Button so the shared 44px floor
             // does not reach it. It rendered 36px next to a Sign Out button
             // that is 44. The header is `h-16`, so there is room.
-            className="flex min-h-11 items-center gap-3 hover:opacity-80 transition-opacity"
+            //
+            // The label is explicit because the visible text is a company name.
+            // Without it, the app's only persistent way home announces itself
+            // to a screen reader as "Texas Metal Equipment Co., link", which
+            // says who but not where.
+            aria-label="Texas Metal Equipment, dashboard"
+            className="flex min-h-11 items-center gap-3 hover:opacity-80 transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
           >
-            <div className="bg-primary text-primary-foreground p-2 flex items-center justify-center">
-              <HardHat className="w-5 h-5" />
-            </div>
+            {/* The plate keeps its 36px box. Growing it to the 44px floor the
+                Link already satisfies would change the header's rhythm for no
+                gain, and the mark swap is meant to be the only visible change. */}
+            <BrandPlate glyphSize={20} />
             <div className="flex flex-col">
-              <span className="font-bold text-sm tracking-widest uppercase leading-none">
+              <span
+                className="font-bold text-sm tracking-widest uppercase leading-none"
+                translate="no"
+              >
                 TEXAS METAL
               </span>
-              <span className="text-xs text-muted-foreground font-mono leading-none mt-1">
+              <span
+                className="text-xs text-muted-foreground font-mono leading-none mt-1"
+                translate="no"
+              >
                 EQUIPMENT CO.
               </span>
             </div>
@@ -100,9 +114,14 @@ export function Layout({ children }: { children: ReactNode }) {
       <footer className="border-t border-border bg-card py-6 mt-12">
         <div className="container mx-auto px-4 md:px-8 flex flex-col md:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2 text-xs font-mono text-muted-foreground">
-            <HardHat className="w-4 h-4" />
+            {/* No plate here: the mark inherits the muted foreground colour of
+                the copyright line it belongs to, which is exactly what a mask
+                buys. A plate would make a 16px black square compete with the
+                header's. */}
+            <BrandMark size={16} />
             <span>
-              &copy; {new Date().getFullYear()} TEXAS METAL EQUIPMENT CO.
+              &copy; {new Date().getFullYear()}{" "}
+              <span translate="no">TEXAS METAL EQUIPMENT CO.</span>
             </span>
           </div>
           <div className="text-xs font-mono text-muted-foreground">
