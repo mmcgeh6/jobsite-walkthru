@@ -3,7 +3,7 @@
 Everything the app and the PDF draw is derived from one file, by one script, and
 both the source and the outputs are committed.
 
-```
+```text
 source/tme-logo-final.jpg     what Texas Metal supplied
 build-brand-assets.mjs        the derivation
 ```

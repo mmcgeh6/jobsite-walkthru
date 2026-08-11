@@ -126,9 +126,13 @@ commits on your branch can be scratch — they get collapsed.
   `minimumReleaseAge: 1440` (a 24-hour quarantine on new npm releases). Do not
   lower it, disable it, or add packages to the exclude list to route around it.
   If a security fix is genuinely blocked by the window, raise it in review.
-- The upload and report endpoints have no authentication in front of them yet;
-  treat any change on those paths as security-sensitive and call it out in your
-  PR.
+- The upload and report endpoints are behind `requireAuth`, which
+  `artifacts/api-server/src/routes/index.ts` applies to `/projects`, `/jobs` and
+  `/reports` as a whole. This bullet used to say they had no authentication
+  "yet", which stopped being true when auth shipped and stayed here as a false
+  claim about the system. Treat any change on those paths as security-sensitive
+  and call it out in your PR: there is still no role model, so any signed-in PM
+  can reach any report.
 
 ## Definition of done
 
