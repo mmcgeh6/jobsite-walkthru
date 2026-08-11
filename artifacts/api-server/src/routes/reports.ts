@@ -44,7 +44,6 @@ import {
   dropboxSyncResponse,
   pushUnavailableReason,
 } from "../lib/dropbox-sync-state";
-import { dropboxSyncStore } from "../lib/dropbox-sync-store";
 import { isDropboxDeliveryRunning } from "../lib/dropbox-sync-runner";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
@@ -1624,74 +1623,103 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
   }
 
   try {
-    // The decision and the write are separated on purpose, and the read is a
-    // snapshot for the same reason `buildReportResponse` takes one: the state
-    // is a comparison between two rows that two different writers move.
-    const current = await db.transaction(
-      async (tx) => {
-        const [report] = await tx
-          .select({ revision: reportsTable.revision })
-          .from(reportsTable)
-          .where(eq(reportsTable.id, reportId));
-        if (!report) return null;
+    // ONE TRANSACTION, and the row is LOCKED before it is read. The decision
+    // and the write used to be separated, which is a race against the only
+    // other writer of this row. The sweeper can claim a report between them,
+    // and clearing `retry_after` after that releases a lease held by an upload
+    // still in flight; it can also finish the delivery between them, after
+    // which this endpoint answered "queued" for a report the general contractor
+    // had just received. Telling a PM the contractor does not have a document
+    // they do have is the exact failure this card exists to remove.
+    //
+    // READ COMMITTED rather than the repeatable read used on the read paths,
+    // and the difference is not carelessness. Under repeatable read a locked
+    // row another transaction has changed raises a serialization error instead
+    // of waiting; under read committed the lock waits and then reads the row as
+    // it now stands, which is what a write path wants.
+    //
+    // The sync row is locked FIRST and the report read after it, so the
+    // revision cannot be older than the row the decision is made against.
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(reportDropboxSyncsTable)
+        .where(eq(reportDropboxSyncsTable.reportId, reportId))
+        .for("update");
 
-        const [sync] = await tx
-          .select()
-          .from(reportDropboxSyncsTable)
-          .where(eq(reportDropboxSyncsTable.reportId, reportId));
+      const [report] = await tx
+        .select({ revision: reportsTable.revision })
+        .from(reportsTable)
+        .where(eq(reportsTable.id, reportId));
 
-        return { revision: report.revision, sync: sync ?? null };
-      },
-      { isolationLevel: "repeatable read" },
-    );
+      if (!report) return { kind: "missing" as const };
 
-    if (!current) {
+      const before = deriveDropboxSyncStatus(
+        report.revision,
+        locked ?? null,
+        isDropboxDeliveryRunning(),
+      );
+
+      if (!canRequestDropboxPush(before.state)) {
+        return { kind: "refused" as const, state: before.state };
+      }
+
+      // Clears the give-up counters and the retry clock, and NOTHING else.
+      // `behind_since` is untouched on purpose: it is the anti-starvation
+      // anchor, it has one writer in the sweeper's marking statement, and three
+      // designs died before it worked. Re-anchoring it here would push the
+      // deadline forward by the very event asking for the push.
+      await tx
+        .update(reportDropboxSyncsTable)
+        .set({
+          permanentFailures: 0,
+          transientFailures: 0,
+          retryAfter: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(reportDropboxSyncsTable.reportId, reportId));
+
+      // Re-read rather than patched in memory. An update that matched no row,
+      // or a column this route does not set, would otherwise be reported as
+      // whatever the request assumed instead of what is there.
+      const [after] = await tx
+        .select()
+        .from(reportDropboxSyncsTable)
+        .where(eq(reportDropboxSyncsTable.reportId, reportId));
+
+      return {
+        kind: "pushed" as const,
+        status: deriveDropboxSyncStatus(
+          report.revision,
+          after ?? null,
+          isDropboxDeliveryRunning(),
+        ),
+      };
+    });
+
+    if (outcome.kind === "missing") {
       res.status(404).json({ error: "Report not found" });
       return;
     }
 
-    const before = deriveDropboxSyncStatus(
-      current.revision,
-      current.sync,
-      isDropboxDeliveryRunning(),
-    );
-
-    if (!canRequestDropboxPush(before.state)) {
-      // 409 rather than 400: nothing about the request is malformed, the
-      // report is simply not in a state a push can improve. The reason is the
-      // same sentence the client renders on the disabled control, so the two
-      // cannot say different things.
+    if (outcome.kind === "refused") {
+      // 409 rather than 400: nothing about the request is malformed, the report
+      // is simply not in a state a push can improve. The reason is the same
+      // sentence the client renders on the disabled control, so the two cannot
+      // say different things.
       res.status(409).json({
         error:
-          pushUnavailableReason(before.state) ??
+          pushUnavailableReason(outcome.state) ??
           "This report cannot be sent again right now.",
       });
       return;
     }
 
-    await dropboxSyncStore.clearGiveUpState(reportId);
-
-    // Derived from the row as it now reads rather than assumed. Clearing the
-    // counters makes this `pending`, and answering with a hand-written
-    // "pending" would be a claim about a write instead of a reading of it.
-    const after = deriveDropboxSyncStatus(
-      current.revision,
-      current.sync
-        ? {
-            ...current.sync,
-            permanentFailures: 0,
-            transientFailures: 0,
-            retryAfter: null,
-          }
-        : null,
-      isDropboxDeliveryRunning(),
-    );
-
     req.log.info({ reportId }, "a PM asked for a report to be pushed again");
     // 202, not 200. Nothing has been delivered yet: the sweeper picks it up on
     // a later pass, and a 200 would invite the client to tell a PM the general
     // contractor has the file.
-    res.status(202).json(dropboxSyncResponse(after));
+    res.status(202).json(dropboxSyncResponse(outcome.status));
   } catch (err) {
     req.log.error({ err }, "Failed to request a Dropbox push");
     res.status(500).json({ error: "Failed to request a Dropbox push" });

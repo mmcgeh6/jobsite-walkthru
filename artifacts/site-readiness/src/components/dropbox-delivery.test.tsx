@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
+import { useGetReport } from "@workspace/api-client-react";
 import { DropboxDelivery } from "./dropbox-delivery";
 import {
   renderWithClient,
@@ -49,6 +50,21 @@ const report = (sync: Partial<DropboxSync> | null): Report =>
         } as DropboxSync)
       : undefined,
   }) as Report;
+
+/**
+ * The panel with a LIVE report query mounted beside it.
+ *
+ * Needed for exactly one assertion, and it is the assertion that would
+ * otherwise be worthless. The component invalidates the report query after a
+ * successful push, and invalidating a key that nothing is observing refetches
+ * nothing: the test would watch for a request that React Query is correct not
+ * to make, and could only ever be satisfied by an observer existing. So the
+ * observer is part of the fixture rather than the thing under test.
+ */
+function WithLiveReportQuery({ report }: { report: Report }) {
+  const query = useGetReport(report.id);
+  return <DropboxDelivery report={query.data ?? report} />;
+}
 
 describe("DropboxDelivery, what it claims", () => {
   it("says delivery is off rather than implying something is coming", () => {
@@ -189,11 +205,20 @@ describe("DropboxDelivery, the control", () => {
             },
             { status: 202 },
           )
-        : jsonResponse(report({ state: "pending" })),
+        : // The refetch has to answer with a report the button is still
+          // reachable on, or the second half of this test measures a control
+          // that the first half disabled.
+          jsonResponse(report({ state: "stuck", can_push: true })),
     );
 
     renderWithClient(
-      <DropboxDelivery report={report({ state: "stuck", can_push: true })} />,
+      <WithLiveReportQuery
+        report={report({ state: "stuck", can_push: true })}
+      />,
+    );
+    // The mount's own fetch, so the count below is only what the push caused.
+    await waitFor(() =>
+      expect(fetchStub.callsTo("/api/reports/7").length).toBe(1),
     );
 
     await userEvent.click(screen.getByRole("button", { name: /send again/i }));
@@ -211,6 +236,40 @@ describe("DropboxDelivery, the control", () => {
     // No body. The destination is the server's to decide, and a body here would
     // be the beginning of a client that names a path.
     expect(call.body).toBeUndefined();
+
+    // And the REFETCH, which the name of this test promises and an earlier
+    // version did not check. Without it the panel keeps rendering the state it
+    // was mounted with, so a PM presses the button and watches nothing change.
+    await waitFor(() =>
+      expect(
+        fetchStub.calls.filter(
+          (c) => c.method === "GET" && c.url === "/api/reports/7",
+        ).length,
+      ).toBe(2),
+    );
+  });
+
+  it("announces what the server reported, not a fixed sentence", async () => {
+    // The sweeper can deliver the report between the press and the write. The
+    // endpoint answers with the row as it then stands, so a hardcoded "queued"
+    // here would be this panel's own version of the failure it exists to
+    // prevent: a claim about the client's deliverable that reads nothing.
+    stubFetch((_url, init) =>
+      (init?.method ?? "GET") === "POST"
+        ? jsonResponse(
+            { state: "synced", can_push: false, has_stale_copy: false },
+            { status: 202 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(
+      <DropboxDelivery report={report({ state: "stuck", can_push: true })} />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /send again/i }));
+
+    expect(await screen.findByText(/already delivered/i)).toBeInTheDocument();
+    expect(screen.queryByText(/next pass/i)).toBeNull();
   });
 
   it("tells everyone the request was accepted, not that it was delivered", async () => {

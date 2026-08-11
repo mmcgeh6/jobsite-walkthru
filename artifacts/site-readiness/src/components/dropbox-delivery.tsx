@@ -83,6 +83,25 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
   },
 };
 
+/**
+ * What to say once the server has accepted the request, per state it reported.
+ *
+ * Keyed by state rather than written once, because "accepted" and "queued" are
+ * not the same claim and only the server knows which one is true by the time
+ * the write lands.
+ */
+const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
+  pending: "Queued. It will be sent on the next pass.",
+  retrying: "Queued. It will be tried again shortly.",
+  // Reachable: the sweeper can deliver the report between the press and the
+  // write. Saying "queued" here would be wrong in the direction that matters
+  // least, and still wrong.
+  synced: "Already delivered. Dropbox has this version.",
+  // Reachable too: delivery can be switched off in the same window.
+  off: "Recorded, but automatic delivery is switched off, so nothing will send it.",
+  stuck: "Recorded. This report is still not being retried automatically.",
+};
+
 export function DropboxDelivery({ report }: { report: Report }) {
   const queryClient = useQueryClient();
   const sync = report.dropbox_sync;
@@ -197,7 +216,15 @@ export function DropboxDelivery({ report }: { report: Report }) {
           )}
           {push.isSuccess && (
             <span className="text-muted-foreground">
-              Queued. It will be sent on the next pass.
+              {/* Read off what the server ACTUALLY returned, not off the fact
+                  that the request succeeded. The endpoint answers with the row
+                  as it now stands, and between a PM pressing this and the write
+                  landing the sweeper can have delivered the report or delivery
+                  can have been switched off. Announcing a fixed "queued" would
+                  be this panel's own version of the failure it exists to
+                  prevent: a sentence about the client's deliverable that is not
+                  a reading of anything. */}
+              {ACCEPTED_MESSAGE[push.data.state]}
             </span>
           )}
         </p>

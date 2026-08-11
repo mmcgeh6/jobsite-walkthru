@@ -44,7 +44,27 @@ vi.mock("@workspace/db", () => {
     "limit",
     "update",
     "insert",
+    // The row lock. Without it in the list the chain breaks rather than
+    // recording anything, so its absence would be a crash and not a silent
+    // pass; it is here so the tests can assert the lock was actually taken.
+    "for",
   ];
+
+  // Pulls "report_dropbox_syncs.reportId" out of a drizzle eq() without
+  // executing it, so a test can assert WHICH row a write targeted. Without this
+  // the tests could only prove that an update ran.
+  const describeCondition = (condition: unknown): string => {
+    const chunks = (condition as { queryChunks?: unknown[] } | undefined)
+      ?.queryChunks;
+    if (!Array.isArray(chunks)) return "";
+    return chunks
+      .filter(
+        (c): c is { __col: string } =>
+          typeof (c as { __col?: unknown })?.__col === "string",
+      )
+      .map((c) => c.__col)
+      .join("=");
+  };
 
   const makeChain = (prefix: string) => {
     const chain: Record<string, unknown> = {};
@@ -55,7 +75,14 @@ vi.mock("@workspace/db", () => {
     for (const m of BUILDER) {
       c[m] = (...args: unknown[]) => {
         const target = (args[0] as { __table?: string } | undefined)?.__table;
-        builderCalls.push(`${prefix}${m}${target ? `:${target}` : ""}`);
+        // A where puts its condition first; a join puts it second. Both are read
+        // so that dropping the scope from a write is visible.
+        const cond =
+          describeCondition(args[0]) || describeCondition(args[1]) || "";
+        const arg = typeof args[0] === "string" ? args[0] : "";
+        builderCalls.push(
+          `${prefix}${m}${target ? `:${target}` : ""}${cond ? `(${cond})` : ""}${arg ? `:${arg}` : ""}`,
+        );
         return chain;
       };
     }
@@ -142,8 +169,34 @@ beforeEach(() => {
 });
 
 /** The report row and the sync row the transaction reads, in that order. */
-const queue = (revision: number, sync: Record<string, unknown> | null) => {
-  queryResults = [[{ revision }], sync ? [sync] : []];
+// The locked sync row, then the report, then the SAME sync row re-read after
+// the write. Three statements, in the order the route runs them: the lock comes
+// first so the revision cannot be older than the row being decided on, and the
+// re-read is what makes the response a reading rather than an assumption.
+const queue = (
+  revision: number,
+  sync: Record<string, unknown> | null,
+  after?: Record<string, unknown> | null,
+) => {
+  const written =
+    after === undefined
+      ? sync && {
+          ...sync,
+          permanentFailures: 0,
+          transientFailures: 0,
+          retryAfter: null,
+        }
+      : after;
+  queryResults = [
+    sync ? [sync] : [],
+    [{ revision }],
+    // The UPDATE is awaited too, so it takes a slot of its own. Leaving it
+    // out silently shifts the re-read up by one, and the assertion then
+    // reads the report row instead, which is how a helper like this
+    // "passes" while testing nothing.
+    [],
+    written ? [written] : [],
+  ];
 };
 
 const syncRow = (over: Record<string, unknown> = {}) => ({
@@ -244,13 +297,67 @@ describe("POST /:reportId/dropbox-sync", () => {
     expect(updatedValues).toHaveLength(0);
   });
 
-  it("reads the report and its delivery row in one snapshot", async () => {
-    // The state is a comparison between two rows that two different writers
-    // move. A read that straddles either write reports a status for a pair of
-    // numbers that never existed together.
+  it("locks the row before deciding, and re-reads it after writing", async () => {
+    // The race this replaced: the sweeper is the only other writer of this row,
+    // and between an unlocked read and the write it can claim the report or
+    // finish delivering it. Clearing retry_after after a claim releases a lease
+    // held by an upload still in flight; answering from the stale snapshot
+    // after a delivery tells a PM the contractor does not have a document they
+    // do have.
+    //
+    // Asserted as an ORDER, not as a set. "It locked something, somewhere" is
+    // true of a route that takes the lock after making its decision, which is
+    // no lock at all.
     queue(4, syncRow({ permanentFailures: 5 }));
     await request(app).post("/5/dropbox-sync");
-    expect(builderCalls).toContain("transaction:repeatable read");
+
+    const lock = builderCalls.indexOf("tx:for:update");
+    const write = builderCalls.indexOf("tx:update:report_dropbox_syncs");
+    expect(lock).toBeGreaterThan(-1);
+    expect(write).toBeGreaterThan(lock);
+    // And a read AFTER the write, so the answer is a reading of the row rather
+    // than the request's own assumption about it.
+    expect(
+      builderCalls.slice(write).filter((c) => c.startsWith("tx:select")),
+    ).not.toHaveLength(0);
+  });
+
+  it("answers what the row says, not what the request assumed", async () => {
+    // If the sweeper delivered the report between the lock being released and
+    // this read, the honest answer is "delivered". Patching the pre-write
+    // snapshot in memory, which is what this route used to do, could only ever
+    // answer "queued".
+    queue(4, syncRow({ permanentFailures: 5 }), {
+      ...syncRow({ syncedRevision: 4 }),
+      permanentFailures: 0,
+    });
+    const res = await request(app).post("/5/dropbox-sync");
+    expect(res.status).toBe(202);
+    expect(res.body.state).toBe("synced");
+  });
+
+  it("scopes the write to the report in the URL", async () => {
+    // The condition itself, not just that an update ran. A write that dropped
+    // its WHERE would clear the give-up state of every report in the table.
+    queue(4, syncRow({ permanentFailures: 5 }));
+    await request(app).post("/5/dropbox-sync");
+
+    // Positional, not "the tape contains this somewhere". The lock earlier in
+    // the same transaction scopes itself the identical way, so a set-membership
+    // check is satisfied by the SELECT and stays green against an UPDATE with
+    // no WHERE at all, which would clear the give-up state of every report in
+    // the table. Measured: that mutation survived the first version of this.
+    const write = builderCalls.indexOf("tx:update:report_dropbox_syncs");
+    expect(write).toBeGreaterThan(-1);
+    // The call IMMEDIATELY after the update, not merely one somewhere after it.
+    // Two other statements in this transaction scope themselves the identical
+    // way, so anything looser is satisfied by the lock or by the re-read and
+    // stays green against an UPDATE with no WHERE at all, which would clear the
+    // give-up state of every report in the table. Both looser versions were
+    // written first and both survived that mutation.
+    expect(builderCalls[write + 1]).toBe(
+      "tx:where(report_dropbox_syncs.reportId)",
+    );
   });
 
   it("takes no body, so a caller cannot aim the write", async () => {
