@@ -1,5 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, act } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+
+import { Toaster } from "@/components/ui/toaster";
+import { toast } from "@/hooks/use-toast";
 
 import {
   Toast,
@@ -35,6 +38,7 @@ import {
 /** Assembled, never written as one literal. See the note above. */
 const TRANSPARENT = ["opacity", "0"].join("-");
 const HOVER_REVEAL = ["group", "hover:opacity", "100"].join("-");
+const FIXED_BOX = ["h", "w", "size"].map((axis) => `${axis}-11`);
 
 function renderToast() {
   return render(
@@ -86,9 +90,27 @@ describe("the dismiss control is reachable without a pointer", () => {
     const tokens = cls.split(/\s+/);
     expect(tokens).toContain("min-h-11");
     expect(tokens).toContain("min-w-11");
-    for (const fixed of ["h-11", "w-11", "size-11"]) {
+    for (const fixed of FIXED_BOX) {
       expect(tokens).not.toContain(fixed);
     }
+  });
+});
+
+describe("the app's own Toaster mounts the control", () => {
+  it("renders a dismiss button for a toast raised through the app's hook", async () => {
+    // EVERY OTHER CASE IN THIS FILE BUILDS ITS OWN <ToastClose />, so every
+    // other case stays green if the control is deleted from toaster.tsx, which
+    // is the only place a toast is rendered in production. That was measured,
+    // not guessed: removing it left all 352 tests passing. This case is the
+    // one that fails.
+    render(<Toaster />);
+    act(() => {
+      toast({ title: "Invalid file type", description: "Pick a video." });
+    });
+
+    expect(
+      await screen.findByRole("button", { name: /dismiss notification/i }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -99,8 +121,14 @@ describe("the control and the toast's padding stay consistent", () => {
   it("leaves room for the control instead of putting it over the message", () => {
     renderToast();
     const button = dismiss();
-    const toast = button.closest('[role="status"]') ?? button.parentElement;
-    expect(toast).not.toBeNull();
+    // Located by tag, deliberately. The obvious selector here is a role, and
+    // it does not work: Radix's Toast.Root renders a bare <li> with no role
+    // attribute, so closest('[role="status"]') returns null on every run. The
+    // first version of this test used it with a `?? button.parentElement`
+    // fallback, which meant the selector was dead AND no run would ever say
+    // so. No fallback now: if the root stops being an <li>, this fails.
+    const toast = button.closest("li");
+    expect(toast, "the toast root is no longer an <li>").not.toBeNull();
 
     const step = (cls: string, prefix: string) => {
       const m = cls.match(new RegExp(`\\b${prefix}-(\\d+)\\b`));

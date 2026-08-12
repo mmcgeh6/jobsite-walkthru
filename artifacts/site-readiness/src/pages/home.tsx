@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -123,30 +123,52 @@ export function Home() {
     setIsDragging(false);
   }, []);
 
+  // Both ways a file enters the page run through here, so they agree on what
+  // counts as a video and say the same thing when it is not one.
+  //
+  // The picker path used to skip this check entirely: `accept="video/*"` is a
+  // filter the OS dialog offers, not a rule it enforces, and every file dialog
+  // has an "All files" escape. So choosing a .txt through the picker was
+  // accepted silently, uploaded, and rejected by the API's own multer
+  // fileFilter, which a PM sees as a failed upload rather than as "wrong file".
+  // Dropping the same .txt raised an immediate toast. Same mistake, two
+  // outcomes, and the slower one was on the path most people use.
+  const acceptVideoFile = useCallback(
+    (candidate: File): boolean => {
+      if (candidate.type.startsWith("video/")) {
+        setFile(candidate);
+        return true;
+      }
+      toast({
+        title: "Invalid file type",
+        description: "Please upload a video file (.mp4, .mov, etc.)",
+        variant: "destructive",
+      });
+      return false;
+    },
+    [toast],
+  );
+
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
       setIsDragging(false);
 
       if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        const droppedFile = e.dataTransfer.files[0];
-        if (droppedFile.type.startsWith("video/")) {
-          setFile(droppedFile);
-        } else {
-          toast({
-            title: "Invalid file type",
-            description: "Please upload a video file (.mp4, .mov, etc.)",
-            variant: "destructive",
-          });
-        }
+        acceptVideoFile(e.dataTransfer.files[0]);
       }
     },
-    [toast],
+    [acceptVideoFile],
   );
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      setFile(e.target.files[0]);
+      // Rejecting leaves the input holding the rejected file, so choosing that
+      // same file again would fire no change event and look like a dead
+      // control. Clear it on the way out.
+      if (!acceptVideoFile(e.target.files[0]) && fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
     }
   };
 
@@ -157,6 +179,9 @@ export function Home() {
   // clears the form on every successful upload, which puts it on the main path
   // (re-uploading the same walkthrough after picking the wrong project).
   const clearSelectedFile = () => {
+    // Armed here because Remove File lives inside the chosen-file container
+    // and unmounts itself by running this. Focus therefore has nowhere to go.
+    restoreFocusRef.current = true;
     setFile(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
@@ -203,6 +228,46 @@ export function Home() {
     onDragLeave: handleDragLeave,
     onDrop: handleDrop,
   };
+
+  // FOCUS HAS TO BE HANDED ACROSS THE SWAP, and this is the cost of making the
+  // dropzone focusable at all. The two states are different ELEMENT TYPES, so
+  // React unmounts one and mounts the other rather than patching in place. A
+  // keyboard user who activated the button, chose a video and came back from
+  // the file dialog was standing on a node that no longer exists, and the
+  // browser's fallback for that is `document.body`: measured, not feared.
+  // Tabbing from body starts at the top of the page, so the next thing after
+  // choosing a video was hunting for the project picker from the header.
+  //
+  // Nothing was broken before this card, because an unfocusable div had no
+  // focus to lose. That is exactly why it has to be handled here rather than
+  // filed as pre-existing.
+  //
+  // Focus is only moved when the swap was CAUSED by a control inside the
+  // dropzone, which is the one case where the user's place disappears. A drop
+  // does not arm it: dragging a file in from the desktop leaves focus wherever
+  // the PM had it, and yanking it to the dropzone would be a worse bug than
+  // the one being fixed. The armed flag is cleared as soon as it is read, so a
+  // later unrelated re-render cannot replay the move.
+  const chosenStateRef = useRef<HTMLDivElement>(null);
+  const dropzoneButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+
+    // The second half of the guard, and NOT redundant with the flag: it is
+    // what stops focus being stolen if something else has already claimed it
+    // between the click and this effect. Both halves are mutated separately in
+    // home-dropzone.test.tsx so neither can hide the other going missing.
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+
+    // `preventScroll` because the dropzone sits above the fold on a phone and
+    // yanking the viewport is its own bug.
+    const target = file ? chosenStateRef.current : dropzoneButtonRef.current;
+    target?.focus({ preventScroll: true });
+  }, [file]);
 
   const handleGenerate = () => {
     if (!file || !project) return;
@@ -287,7 +352,12 @@ export function Home() {
 
                 {file ? (
                   <div
-                    className={dropzoneClassName}
+                    ref={chosenStateRef}
+                    // Programmatically focusable but not a tab stop: it is a
+                    // landing place for focus that would otherwise be lost, not
+                    // a control, so it must not add a stop to the tab order.
+                    tabIndex={-1}
+                    className={`${dropzoneClassName} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
                     data-dropzone="chosen"
                     {...dropHandlers}
                   >
@@ -319,31 +389,46 @@ export function Home() {
                   </div>
                 ) : (
                   <button
+                    ref={dropzoneButtonRef}
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => {
+                      // Armed here rather than on drop: activating this button
+                      // is what unmounts it, so this is the path where focus
+                      // has nowhere to land when the picker returns.
+                      restoreFocusRef.current = true;
+                      fileInputRef.current?.click();
+                    }}
                     className={`${dropzoneClassName} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
                     data-dropzone="empty"
                     {...dropHandlers}
                   >
-                    <div className="flex flex-col items-center space-y-4">
-                      <div className="w-16 h-16 bg-secondary text-secondary-foreground flex items-center justify-center">
+                    {/*
+                      Spans, not divs and paragraphs. A button's content model
+                      is phrasing content only, and flow content inside one is
+                      invalid HTML. Browsers render it anyway, so the cost is
+                      not visible, which is exactly why it survives review. The
+                      display utilities make these render identically to the
+                      block elements they replace.
+                    */}
+                    <span className="flex flex-col items-center space-y-4">
+                      <span className="w-16 h-16 bg-secondary text-secondary-foreground flex items-center justify-center">
                         <UploadCloud className="w-8 h-8" />
-                      </div>
-                      <div>
+                      </span>
+                      <span className="block">
                         {/*
                           "Choose", not "Click". This is a phone-first tool, the
                           control is now reachable by keyboard as well, and the
                           visible text is the button's accessible name, so it
                           has to describe every way in rather than one of them.
                         */}
-                        <p className="font-bold text-lg">
+                        <span className="block font-bold text-lg">
                           Choose or drag a video here
-                        </p>
-                        <p className="text-sm font-mono text-muted-foreground mt-2">
+                        </span>
+                        <span className="block text-sm font-mono text-muted-foreground mt-2">
                           MP4, MOV up to 500MB
-                        </p>
-                      </div>
-                    </div>
+                        </span>
+                      </span>
+                    </span>
                   </button>
                 )}
 

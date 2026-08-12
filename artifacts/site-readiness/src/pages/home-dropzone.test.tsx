@@ -117,15 +117,24 @@ describe("the empty dropzone is a real button", () => {
 
   it("is reachable by keyboard", async () => {
     stubAll();
+    const user = userEvent.setup();
     renderWithClient(<Home />);
     const zone = await waitFor(dropzoneButton);
 
-    // Focusability is asserted through the platform rather than by reading
-    // tabIndex: a negative tabIndex is focusable by script and NOT by Tab, so
-    // an attribute check passes on a control the keyboard cannot reach.
-    zone.focus();
-    expect(zone).toHaveFocus();
-    expect(zone.tabIndex).toBeGreaterThanOrEqual(0);
+    // Reached by actually pressing Tab, not by calling .focus(). Scripted focus
+    // lands on controls the keyboard cannot reach at all: an element with
+    // tabIndex={-1} focuses happily and is skipped by every Tab press, so a
+    // .focus()-based assertion passes on precisely the defect this card exists
+    // for. userEvent.tab() walks the real tab order.
+    //
+    // Bounded rather than while(true): a tab order that never reaches the
+    // dropzone would otherwise hang the suite instead of failing it.
+    let reached = false;
+    for (let presses = 0; presses < 30 && !reached; presses += 1) {
+      await user.tab();
+      reached = document.activeElement === zone;
+    }
+    expect(reached, "Tab never reached the dropzone in 30 presses").toBe(true);
   });
 
   it.each([
@@ -162,6 +171,71 @@ describe("the empty dropzone is a real button", () => {
     await user.click(zone);
 
     expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the file picker path, from the dialog back into the page", () => {
+  /**
+   * Fire a real `change` on the hidden input with `files` set.
+   *
+   * jsdom will not let userEvent.upload set files on a display:none input, and
+   * assigning `input.files` directly is a no-op on a real FileList, so the
+   * property is redefined. This is the only way to reach `handleFileSelect`,
+   * and until it existed the whole picker return path had no coverage:
+   * deleting the onChange binding entirely left the suite green.
+   */
+  const chooseInPicker = (files: File[]) => {
+    const input = fileInput();
+    Object.defineProperty(input, "files", { value: files, configurable: true });
+    fireEvent.change(input);
+  };
+
+  it("takes the file back from the picker, not just opens it", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    await waitFor(dropzoneButton);
+
+    chooseInPicker([videoFile()]);
+
+    expect(await screen.findByText("walkthrough.mp4")).toBeInTheDocument();
+  });
+
+  it("rejects a non-video chosen in the picker, the way a dropped one is rejected", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    // `accept="video/*"` is a filter the OS dialog offers, not a rule it
+    // enforces: every file dialog has an "All files" escape. Before the shared
+    // check, this path accepted the .txt silently and let the API reject it
+    // after a 500MB upload, while the drop path raised a toast immediately.
+    chooseInPicker([textFile()]);
+
+    expect(await screen.findByText(/invalid file type/i)).toBeInTheDocument();
+    expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
+  });
+
+  it("clears the input after a rejection so the same file can be re-picked", async () => {
+    stubAll();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    await waitFor(dropzoneButton);
+
+    chooseInPicker([textFile()]);
+    await screen.findByText(/invalid file type/i);
+
+    // A file input that still holds the rejected file fires no change event
+    // when the same file is chosen again, which reads as a dead control.
+    expect(fileInput().value).toBe("");
   });
 });
 
@@ -214,6 +288,113 @@ describe("the drag and drop path survives the restructure", () => {
     ]);
 
     expect(await screen.findByText("second.mp4")).toBeInTheDocument();
+  });
+});
+
+describe("focus survives the swap between the two states", () => {
+  /**
+   * WHY THIS BLOCK EXISTS. The two dropzone states are different element
+   * TYPES, so React unmounts one and mounts the other rather than patching in
+   * place. A keyboard user standing on the button when it disappears is left
+   * on a detached node, and the browser's fallback is document.body: measured,
+   * not feared. Tabbing from body restarts at the top of the page, so the step
+   * after choosing a video was hunting for the project picker from the header.
+   *
+   * Nothing was broken before this card, because an unfocusable div had no
+   * focus to lose. That is why it belongs to this card rather than to a
+   * pre-existing-defect list.
+   */
+  const chosenContainer = () =>
+    document.querySelector('[data-dropzone="chosen"]') as HTMLElement | null;
+
+  it("lands focus on the chosen-file state after the picker returns", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Through the button, because that is the path where focus is lost. The
+    // click both opens the picker and arms the restore.
+    await user.click(zone);
+    const input = fileInput();
+    Object.defineProperty(input, "files", {
+      value: [videoFile()],
+      configurable: true,
+    });
+    fireEvent.change(input);
+
+    await screen.findByText("walkthrough.mp4");
+    await waitFor(() => expect(chosenContainer()).toHaveFocus());
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("returns focus to the dropzone after the file is removed", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    dropFiles(await waitFor(dropzoneButton), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    await user.click(
+      await screen.findByRole("button", { name: /remove file/i }),
+    );
+
+    await waitFor(() => expect(dropzoneButton()).toHaveFocus());
+  });
+
+  it("does not steal focus when the file arrived by drag and drop", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+
+    // A drop leaves focus wherever the PM had it. Moving it to the dropzone
+    // would be a worse bug than the one being fixed, so the restore is armed
+    // by the button and by Remove File, never by a drop.
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+    dropFiles(zone, [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    expect(search).toHaveFocus();
+  });
+
+  it("leaves focus alone when something else already claimed it", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Arms the restore, then moves focus somewhere real before the swap. This
+    // is the half of the guard the armed flag does NOT cover, and it is
+    // asserted separately so the two halves cannot mask each other going
+    // missing.
+    await user.click(zone);
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+
+    const input = fileInput();
+    Object.defineProperty(input, "files", {
+      value: [videoFile()],
+      configurable: true,
+    });
+    fireEvent.change(input);
+    await screen.findByText("walkthrough.mp4");
+
+    expect(search).toHaveFocus();
+  });
+
+  it("does not add a second tab stop for the chosen-file container", async () => {
+    stubAll();
+    renderWithClient(<Home />);
+    dropFiles(await waitFor(dropzoneButton), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    // Programmatically focusable so focus has a landing place, but NOT a tab
+    // stop: it is not a control and must not sit between the PM and the
+    // project picker on every pass through the form.
+    expect(chosenContainer()).toHaveAttribute("tabindex", "-1");
   });
 });
 

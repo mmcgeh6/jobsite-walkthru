@@ -94,13 +94,14 @@ const SelectContent = React.forwardRef<
         // had to be fixed before the rows grew: an uncapped popover of 44px
         // rows runs off a 390x844 phone.
         //
-        // Two leftovers of the same shape, deliberately not fixed here.
-        // ui/context-menu.tsx carries the identical unwrapped max-height, so
-        // that popover is still uncapped; it renders nowhere in this app today.
-        // Separately, the transform-origin utility on this very line is
-        // unwrapped in seven vendored files, which breaks the animation origin
-        // rather than the layout. Both belong to a follow-up card, and the
-        // first of the two is the one that matters.
+        // Both leftovers this comment used to defer are now closed. The
+        // identical unwrapped max-height in ui/context-menu.tsx, and the
+        // transform-origin on this very line, which was unwrapped across nine
+        // vendored files. Twenty-three occurrences in total, and the guard
+        // against them coming back is the custom-property-syntax test beside
+        // the other stylesheet tests in src/components: it scans the source AND
+        // pins the Tailwind behaviour that makes the scan mean something. A re-vendor of this directory reintroduces all of them at
+        // once, which is what that guard is for.
         //
         // Class names are described rather than quoted on purpose: Tailwind v4
         // scans this file as plain text, comments included, so a quoted class

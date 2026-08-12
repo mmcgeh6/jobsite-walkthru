@@ -102,10 +102,20 @@ const ToastClose = React.forwardRef<
       // them: a fixed height loses to a call site's own height, a minimum
       // survives it. See the touch-target section of CLAUDE.md.
       //
+      // The destructive icon is one step lighter than upstream ships. This
+      // matters only because the control is always painted now: while it was
+      // revealed on hover it was effectively never seen on a phone, and the
+      // measured contrast against the destructive background had 0.66 of
+      // headroom over the 3:1 floor for a graphical control in the light theme
+      // and FAILED at 2.14 against the dark-theme token. Dark mode is
+      // unreachable in this product today, so that second number was latent
+      // rather than shipped, but the error toast is the product's main failure
+      // path and a lighter icon costs nothing.
+      //
       // Vertically centred rather than pinned to the top, so the target stays
       // inside the toast when a description wraps to two lines. The toast root
       // carries the matching right padding; the two move together.
-      "absolute right-2 top-1/2 inline-flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center rounded-md text-foreground/50 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 group-[.destructive]:text-red-300 group-[.destructive]:hover:text-red-50 group-[.destructive]:focus-visible:ring-red-400 group-[.destructive]:focus-visible:ring-offset-red-600",
+      "absolute right-2 top-1/2 inline-flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center rounded-md text-foreground/50 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 group-[.destructive]:text-red-100 group-[.destructive]:hover:text-white group-[.destructive]:focus-visible:ring-red-400 group-[.destructive]:focus-visible:ring-offset-red-600",
       className
     )}
     aria-label="Dismiss notification"

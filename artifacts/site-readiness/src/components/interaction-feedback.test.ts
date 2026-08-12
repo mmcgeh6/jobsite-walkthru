@@ -578,10 +578,13 @@ describe("focus rings appear for the keyboard, not for the mouse", () => {
         // Unanchored on purpose. The first version required the match to start
         // a line or follow whitespace or a quote, which let every variant-
         // prefixed ring through: `group-[.destructive]:focus:ring-destructive`,
-        // `dark:focus:ring-ring`, `sm:focus:outline-none`. toast.tsx already
-        // uses that exact shape, so the guard had a hole in the file it was
-        // written for. `focus-visible:` cannot match this, because it spells
-        // `focus-`, not `focus:`.
+        // `dark:focus:ring-ring`, `sm:focus:outline-none`. toast.tsx USED TO
+        // carry that exact shape, which is how the hole in the guard was found
+        // in the file it was written for; the dismiss-control card removed the
+        // last of it, so do not go looking for one there now. Past tense on
+        // purpose: the reason the regex is unanchored outlives the example
+        // that motivated it. `focus-visible:` cannot match this, because it
+        // spells `focus-`, not `focus:`.
         .filter(([, line]) => /focus:(ring|outline)/.test(line))
         .map(([n]) => `${file}:${n}`);
       expect(bare, "a ring here shows on a mouse click too").toEqual([]);

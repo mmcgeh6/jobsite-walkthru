@@ -51,8 +51,15 @@ const wrappedCandidate = (prop: string, util = "origin") =>
 /**
  * The shape this file forbids: an opening bracket immediately followed by two
  * dashes, closed without a var() in between.
+ *
+ * `[\w-]` rather than `[a-zA-Z0-9-]`, because an underscore is legal in a CSS
+ * custom property name and in a Tailwind arbitrary value. The narrower class
+ * was measured to miss it: an underscored property in the broken form passed
+ * every case in this file while a hyphenated one correctly failed and named
+ * the file and line. The self-proving case below now pins both spellings, so
+ * the character class is asserted rather than assumed.
  */
-const FORBIDDEN = /\[--[a-zA-Z0-9-]+\]/g;
+const FORBIDDEN = /\[--[\w-]+\]/g;
 
 function walk(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -99,19 +106,19 @@ describe("no source file names a custom property without wrapping it", () => {
     ).toEqual([]);
   });
 
-  it("would catch the shape if it came back", () => {
-    // The scan proving itself against a string it is meant to reject. Without
+  it.each([
+    ["hyphenated", "--radix-popover-content-transform-origin"],
+    ["underscored", "--my_custom_prop"],
+    ["mixed", "--brand_color-2"],
+  ])("would catch the %s shape if it came back", (_label, prop) => {
+    // The scan proving itself against strings it is meant to reject. Without
     // this, a regex that matched nothing at all would pass the case above on an
-    // empty result and read exactly like a clean tree.
-    expect(brokenCandidate("--radix-popover-content-transform-origin")).toMatch(
-      FORBIDDEN,
-    );
-    expect(
-      parenCandidate("--radix-popover-content-transform-origin"),
-    ).not.toMatch(FORBIDDEN);
-    expect(
-      wrappedCandidate("--radix-popover-content-transform-origin"),
-    ).not.toMatch(FORBIDDEN);
+    // empty result and read exactly like a clean tree. The underscore case is
+    // here because the original character class excluded it, so an underscored
+    // property could be reintroduced with the whole file green.
+    expect(brokenCandidate(prop)).toMatch(FORBIDDEN);
+    expect(parenCandidate(prop)).not.toMatch(FORBIDDEN);
+    expect(wrappedCandidate(prop)).not.toMatch(FORBIDDEN);
   });
 });
 

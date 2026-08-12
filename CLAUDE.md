@@ -341,9 +341,12 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   could grow off the bottom of a phone. **A re-vendor of `components/ui` brings
   every one of them back at once**, which is why the guard is a source scan
   rather than a note. `src/components/custom-property-syntax.test.ts` fails on
-  any occurrence under `src/`, names the file and line, and also compiles both
-  spellings with the real Tailwind so the scan cannot outlive the reason for
-  it. Writing the broken form as a plain string literal anywhere under `src/`
+  any occurrence in a `.ts`, `.tsx` or `.css` file under `src/`, names the file
+  and line, and also compiles both spellings with the real Tailwind so the scan
+  cannot outlive the reason for it. That extension list is narrower than what
+  Tailwind itself scans, which is every non-ignored file in the package, so a
+  `.js`, `.mjs` or `.html` file added under `src/` would ship the broken form
+  unseen. Widen the walker if one ever appears. Writing the broken form as a plain string literal anywhere under `src/`
   would emit it into the shipped stylesheet, so that file assembles its
   examples at run time; keep it that way.
 

@@ -244,6 +244,13 @@ const ctx = await browser.newContext({
   hasTouch: true,
 });
 const page = await ctx.newPage();
+// The dropzone click handler opens a real file chooser, and the focus-ring
+// section clicks it on purpose. Headless Chromium has no dialog to show, so
+// this costs nothing today; without it, anyone who flips `headless: false` to
+// debug a failure gets a modal dialog and a run that HANGS rather than fails.
+page.on("filechooser", (chooser) => {
+  chooser.setFiles([]).catch(() => {});
+});
 const errors = [];
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -616,12 +623,17 @@ check(
 const dropzone = page.locator('[data-dropzone="empty"]');
 await dropzone.waitFor({ state: "visible", timeout: 15000 });
 
+// The 44px height floor is NOT asserted here, and saying so rather than
+// implying it. The shared class list pins a 300px minimum height, so a 44px
+// conjunct cannot fail: it would read as a size guarantee for a control whose
+// size it does not constrain. What a 390px-wide phone can actually get wrong is
+// the horizontal fit, so that is what this measures. The height is still
+// printed, so a reader sees it even though nothing gates it.
 const dropzoneBox = await dropzone.boundingBox();
 check(
-  "the dropzone is a full target inside the viewport",
+  "the dropzone fits horizontally in the viewport",
   Boolean(
     dropzoneBox &&
-    dropzoneBox.height >= MIN_TOUCH_TARGET_PX &&
     dropzoneBox.x >= 0 &&
     dropzoneBox.x + dropzoneBox.width <= VIEWPORT.width,
   ),
@@ -635,7 +647,21 @@ check(
 // and is skipped by every Tab press, so a .focus() based assertion passes on
 // precisely the defect this card was opened for. Walking from the top of the
 // document is the only thing that proves the tab order contains it.
-await page.evaluate(() => document.body.focus());
+// The reset is deterministic, not a hope. `document.body.focus()` alone is a
+// no-op, because body carries no tabindex, so the walk would silently start
+// from wherever the previous section left focus (the Select trigger at
+// #report-owner, which sits AFTER the dropzone in tab order) and have to wrap
+// the whole document inside the 30-press budget. A false failure waiting to
+// happen rather than a hollow pass, but the fix is one attribute.
+await page.evaluate(() => {
+  document.activeElement?.blur();
+  document.body.setAttribute("tabindex", "-1");
+  document.body.focus();
+});
+check(
+  "the tab walk starts from a known point",
+  await page.evaluate(() => document.activeElement === document.body),
+);
 let tabsUsed = 0;
 let dropzoneReached = false;
 while (tabsUsed < 30 && !dropzoneReached) {
@@ -711,12 +737,43 @@ check(
 // the declaration and the rule does nothing at all: no error, no warning, and
 // the class still in the markup. `src/components/custom-property-syntax.test.ts`
 // proves the compiler behaviour and scans the source. Only TWO of the
-// twenty-three reach a user, and they are both here, on the popover this picker
-// opens.
+// twenty-three reach a user, and they are in DIFFERENT components: the popover
+// this picker opens, and the select content behind the report filters. Both are
+// asserted below. An earlier version of this comment said they were "both here"
+// while only the popover was covered, which is the kind of sentence that stops
+// anyone going to look.
 //
 // Asserted as a resolved value rather than "checked by eye", which is what the
 // card asked for and is not something a run can record. The eye still gets its
 // turn: the screenshot below is the artifact for that.
+
+/**
+ * Does this element's transform-origin actually come from its Radix variable,
+ * or did the declaration get dropped and leave the browser default?
+ *
+ * Percentages in transform-origin resolve to pixels once computed, so the
+ * variable has to be resolved the same way before the two can be compared. The
+ * centre is computed too, because "not the default" is the half that catches
+ * the dropped declaration: an unset transform-origin computes to the centre of
+ * the box.
+ */
+const originFromRadixVar = (locator, varName) =>
+  locator.evaluate((el, name) => {
+    const cs = getComputedStyle(el);
+    const raw = cs.getPropertyValue(name);
+    const box = el.getBoundingClientRect();
+    const resolve = (part, extent) =>
+      part.trim().endsWith("%")
+        ? (parseFloat(part) / 100) * extent
+        : parseFloat(part);
+    const [rx, ry] = raw.trim().split(/\s+/);
+    return {
+      raw: raw.trim(),
+      computed: cs.transformOrigin,
+      expected: `${resolve(rx, box.width)}px ${resolve(ry, box.height)}px`,
+      centre: `${box.width / 2}px ${box.height / 2}px`,
+    };
+  }, varName);
 
 await page.locator("#project-picker").click();
 const popoverContent = page.locator(
@@ -726,24 +783,10 @@ await popoverContent.waitFor({ state: "visible", timeout: 5000 });
 // Past the open animation, so the sample is of the settled element.
 await page.waitForTimeout(400);
 
-const originCheck = await popoverContent.evaluate((el) => {
-  const cs = getComputedStyle(el);
-  const raw = cs.getPropertyValue("--radix-popover-content-transform-origin");
-  const box = el.getBoundingClientRect();
-  // Percentages in transform-origin resolve to pixels once computed, so the
-  // variable has to be resolved the same way before the two can be compared.
-  const resolve = (part, extent) =>
-    part.trim().endsWith("%")
-      ? (parseFloat(part) / 100) * extent
-      : parseFloat(part);
-  const [rx, ry] = raw.trim().split(/\s+/);
-  return {
-    raw: raw.trim(),
-    computed: cs.transformOrigin,
-    expected: `${resolve(rx, box.width)}px ${resolve(ry, box.height)}px`,
-    centre: `${box.width / 2}px ${box.height / 2}px`,
-  };
-});
+const originCheck = await originFromRadixVar(
+  popoverContent,
+  "--radix-popover-content-transform-origin",
+);
 
 check(
   "the popover's animation origin comes from Radix, not the default centre",
@@ -754,6 +797,28 @@ check(
 await page.screenshot({ path: `${OUT}/13-popover-origin.png` });
 await page.keyboard.press("Escape");
 await popoverContent.waitFor({ state: "hidden", timeout: 5000 });
+
+// The other one. SelectContent carries its own transform-origin from a
+// different Radix variable, and it is rendered by all three report filters, so
+// it is at least as visible as the popover. The gate's earlier select section
+// measures max-height and viewport fit and never touched this.
+await page.locator("#report-project").click();
+const selectContent = page.locator("[data-radix-select-viewport]").first();
+await selectContent.waitFor({ state: "visible", timeout: 5000 });
+await page.waitForTimeout(400);
+const selectOrigin = await originFromRadixVar(
+  // The viewport is a child of the content element that carries the class.
+  selectContent.locator("xpath=.."),
+  "--radix-select-content-transform-origin",
+);
+check(
+  "the select's animation origin comes from Radix, not the default centre",
+  selectOrigin.computed === selectOrigin.expected &&
+    selectOrigin.computed !== selectOrigin.centre,
+  `(computed ${selectOrigin.computed}, from var ${selectOrigin.raw}; centre would be ${selectOrigin.centre})`,
+);
+await page.keyboard.press("Escape");
+await selectContent.waitFor({ state: "hidden", timeout: 5000 });
 
 // ─── The toast dismiss control (card 86bbbujd6) ────────────────────────────
 //
@@ -1439,14 +1504,10 @@ ${Object.entries(VARIANT_CLASSES)
 // BUTTON-HARNESS-END
 
 /**
- * One pixel out of a real screenshot, decoded with node builtins.
- *
- * No image library: a 1x1 PNG is one IDAT chunk holding one filter byte and one
- * pixel, so zlib is the whole decoder. The alternative was reaching into
- * `@workspace/api-server`'s `sharp`, which resolves today but couples a
- * frontend script to another package's private dependency for one number. Same
- * reasoning as reading a PDF's page count without a PDF parser elsewhere in
- * this repo.
+ * One pixel out of a real screenshot, at a fractional position INSIDE an
+ * element. Locates the element, refuses to sample one too small to mean
+ * anything, and hands the point to `pixelAtPoint`. The decoding itself lives in
+ * `decodePixel`, which carries the reasoning for it.
  */
 async function pixelAt(target, selector, xFrac, yFrac) {
   const box = await target.locator(selector).boundingBox();
@@ -1483,12 +1544,26 @@ async function pixelAtPoint(target, x, y) {
     // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
     // being the single-pixel case the decoder below is written for.
     scale: "css",
-    clip: { x: Math.round(x), y: Math.round(y), width: 1, height: 1 },
+    // NOT rounded. `pixelAt` passed these floats straight through before the
+    // extraction, and rounding here would move every interaction-feedback
+    // sample by up to half a pixel for no reason anybody asked for. A silent
+    // half-pixel shift in a contrast measurement reads as a styling regression.
+    clip: { x, y, width: 1, height: 1 },
   });
   return decodePixel(png);
 }
 
-/** The 1x1 PNG decoder itself, shared by both samplers. */
+/**
+ * The 1x1 PNG decoder itself, shared by both samplers, written with node
+ * builtins.
+ *
+ * No image library: a 1x1 PNG is one IDAT chunk holding one filter byte and one
+ * pixel, so zlib is the whole decoder. The alternative was reaching into
+ * `@workspace/api-server`'s `sharp`, which resolves today but couples a
+ * frontend script to another package's private dependency for one number. Same
+ * reasoning as reading a PDF's page count without a PDF parser elsewhere in
+ * this repo.
+ */
 function decodePixel(png) {
   let at = 8;
   const chunks = [];
