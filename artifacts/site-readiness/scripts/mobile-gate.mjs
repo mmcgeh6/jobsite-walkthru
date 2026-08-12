@@ -680,6 +680,10 @@ const ringSample = async () =>
 
 const ringPoint = await ringSample();
 const focusedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+// Taken while the ring is up. A screenshot after the click below would show the
+// unfocused control under a filename that says "focus", which is the kind of
+// artifact that gets read as evidence of the opposite of what happened.
+await page.screenshot({ path: `${OUT}/12-dropzone-focus.png` });
 await page.evaluate(() => document.activeElement?.blur());
 const blurredPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
 check(
@@ -698,7 +702,6 @@ check(
   ratio(clickedPixel, blurredPixel) === 1,
   `contrast ${ratio(clickedPixel, blurredPixel).toFixed(3)}`,
 );
-await page.screenshot({ path: `${OUT}/12-dropzone-focus.png` });
 
 // ─── The project picker's popover animates from the right corner (86bbbujqt) ─
 //
