@@ -912,6 +912,38 @@ if (toastAppeared) {
   );
 }
 
+// Remove File, which is the only way to undo a wrong video on a phone and had
+// never been measured. A review claimed it was under the floor because the
+// shadcn `sm` size ships at 36px upstream; this fork puts every size on the
+// 44px minimum, so the claim was wrong. Measuring it is still the right
+// outcome: the assertion is what makes the answer true tomorrow, and the
+// primitives here are a vendored fork that a re-vendor resets.
+await page.evaluate(() => {
+  const dt = new DataTransfer();
+  dt.items.add(new File(["v"], "walkthrough.mp4", { type: "video/mp4" }));
+  const el = document.querySelector('[data-dropzone="empty"]');
+  el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+});
+const removeFile = page.getByRole("button", { name: /remove file/i });
+await removeFile.waitFor({ state: "visible", timeout: 5000 });
+const removeFileBox = await removeFile.boundingBox();
+check(
+  '"remove file" is a real touch target',
+  Boolean(
+    removeFileBox &&
+    removeFileBox.height >= MIN_TOUCH_TARGET_PX &&
+    removeFileBox.width >= MIN_TOUCH_TARGET_PX,
+  ),
+  removeFileBox
+    ? `(${removeFileBox.width.toFixed(0)}x${removeFileBox.height.toFixed(0)})`
+    : "(not found)",
+);
+// And put the page back the way the later sections expect to find it.
+await removeFile.click();
+await page
+  .locator('[data-dropzone="empty"]')
+  .waitFor({ state: "visible", timeout: 5000 });
+
 // ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
 //
 // Everything below is what jsdom cannot answer: whether a control a PM has to
