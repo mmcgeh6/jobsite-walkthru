@@ -56,8 +56,20 @@ const wrappedCandidate = (prop: string, util = "origin") =>
  * custom property name and in a Tailwind arbitrary value. The narrower class
  * was measured to miss it: an underscored property in the broken form passed
  * every case in this file while a hyphenated one correctly failed and named
- * the file and line. The self-proving case below now pins both spellings, so
+ * the file and line. The self-proving cases below now pin both spellings, so
  * the character class is asserted rather than assumed.
+ *
+ * The global flag is required: `matchAll` refuses a non-global regex. Sharing
+ * one instance across the assertions below is SAFE HERE, and that was measured
+ * rather than assumed, because a review flagged it as a `lastIndex` leak. It is
+ * not one: `expect(...).toMatch(re)` runs `String.prototype.match`, which
+ * resets `lastIndex` on a global regex, so repeated calls on the same object
+ * and the same string all agree. Probed directly: `lastIndex` is 0 after a
+ * `toMatch`.
+ *
+ * A bare `FORBIDDEN.test(x)` would NOT be safe, because `test` advances
+ * `lastIndex` and then wraps, so identical calls return true, false, true. If
+ * you ever swap an assertion here for `.test`, give it its own instance.
  */
 const FORBIDDEN = /\[--[\w-]+\]/g;
 

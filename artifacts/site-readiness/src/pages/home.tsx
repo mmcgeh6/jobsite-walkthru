@@ -165,9 +165,12 @@ export function Home() {
     if (e.target.files && e.target.files.length > 0) {
       // Rejecting leaves the input holding the rejected file, so choosing that
       // same file again would fire no change event and look like a dead
-      // control. Clear it on the way out.
-      if (!acceptVideoFile(e.target.files[0]) && fileInputRef.current) {
-        fileInputRef.current.value = "";
+      // control. Clear it on the way out, and disarm: no state change means the
+      // restore effect never runs, so the arm would otherwise sit there and be
+      // spent on some later, unrelated swap.
+      if (!acceptVideoFile(e.target.files[0])) {
+        restoreFocusRef.current = false;
+        if (fileInputRef.current) fileInputRef.current.value = "";
       }
     }
   };
@@ -251,6 +254,26 @@ export function Home() {
   const chosenStateRef = useRef<HTMLDivElement>(null);
   const dropzoneButtonRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef(false);
+
+  // Dismissing the file dialog changes no state, so the restore effect never
+  // runs and the arm the button set would be left standing for some later swap
+  // to spend. Attached imperatively because React's types carry `onCancel` for
+  // <dialog> only, and this package typechecks its JSX: the prop form is a
+  // build error, not a squiggle.
+  //
+  // `cancel` on a file input is recent enough that older engines never fire it.
+  // That degrades safely rather than silently: the browser restores focus to
+  // the button on dismiss, so the guard below sees a real activeElement and
+  // declines to move anything.
+  useEffect(() => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    const disarm = () => {
+      restoreFocusRef.current = false;
+    };
+    input.addEventListener("cancel", disarm);
+    return () => input.removeEventListener("cancel", disarm);
+  }, []);
 
   useEffect(() => {
     if (!restoreFocusRef.current) return;

@@ -385,6 +385,68 @@ describe("focus survives the swap between the two states", () => {
     expect(search).toHaveFocus();
   });
 
+  it("does not carry a stale restore across a rejected pick", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(
+      <>
+        <Home />
+        <Toaster />
+      </>,
+    );
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Arm through the button, then pick something invalid. `file` never
+    // changes, so the restore effect never runs and the arm is left standing
+    // unless it is cleared here. Without the disarm it would be spent on the
+    // NEXT swap, which is a drag-and-drop that must never move focus.
+    await user.click(zone);
+    const input = fileInput();
+    Object.defineProperty(input, "files", {
+      value: [textFile()],
+      configurable: true,
+    });
+    fireEvent.change(input);
+    await screen.findByText(/invalid file type/i);
+
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+    search.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    dropFiles(dropzoneButton(), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    // A drop never restores focus. If the stale arm survived the rejection,
+    // this drop would consume it and pull focus to the chosen container.
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not carry a stale restore across a dismissed dialog", async () => {
+    stubAll();
+    const user = userEvent.setup();
+    renderWithClient(<Home />);
+    const zone = await waitFor(dropzoneButton);
+    vi.spyOn(fileInput(), "click").mockImplementation(() => {});
+
+    // Same shape as the rejected-pick case, different trigger: dismissing the
+    // dialog fires `cancel` and changes no state, so the arm has to be cleared
+    // by the listener or it survives until something else spends it.
+    await user.click(zone);
+    fireEvent(fileInput(), new Event("cancel"));
+
+    const search = document.querySelector("#report-search") as HTMLElement;
+    search.focus();
+    search.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    dropFiles(dropzoneButton(), [videoFile()]);
+    await screen.findByText("walkthrough.mp4");
+
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("does not add a second tab stop for the chosen-file container", async () => {
     stubAll();
     renderWithClient(<Home />);

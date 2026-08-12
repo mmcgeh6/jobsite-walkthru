@@ -766,12 +766,27 @@ const originFromRadixVar = (locator, varName) =>
       part.trim().endsWith("%")
         ? (parseFloat(part) / 100) * extent
         : parseFloat(part);
-    const [rx, ry] = raw.trim().split(/\s+/);
+    const parts = raw.trim().split(/\s+/).filter(Boolean);
+    const centre = `${box.width / 2}px ${box.height / 2}px`;
+    // A missing variable, an empty one, or a calc() that contains no space
+    // gives fewer than two components, and resolving `undefined` throws from
+    // inside page.evaluate. That kills the whole gate run partway through,
+    // after it has already printed passes, which reads as a crashed harness
+    // rather than as the failure it is. Returning an impossible `expected`
+    // instead lets the caller print the raw value and record a named FAIL.
+    if (parts.length !== 2) {
+      return {
+        raw: raw.trim() || "(empty)",
+        computed: cs.transformOrigin,
+        expected: "(unreadable: the Radix variable is not two components)",
+        centre,
+      };
+    }
     return {
       raw: raw.trim(),
       computed: cs.transformOrigin,
-      expected: `${resolve(rx, box.width)}px ${resolve(ry, box.height)}px`,
-      centre: `${box.width / 2}px ${box.height / 2}px`,
+      expected: `${resolve(parts[0], box.width)}px ${resolve(parts[1], box.height)}px`,
+      centre,
     };
   }, varName);
 
