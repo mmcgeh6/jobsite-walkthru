@@ -171,6 +171,39 @@ export function Home() {
       ? "Pick a project, or create one, to continue."
       : null;
 
+  // The dropzone renders as a real <button> when it is empty and a plain <div>
+  // once a file is chosen, rather than as one <div> with an onClick in both
+  // states. Three reasons, in order of how badly each one bites:
+  //
+  //  - A div with onClick is invisible to assistive technology and unreachable
+  //    by Tab. This is the only way a walkthrough enters the product, and the
+  //    screen offers no other path to the file picker.
+  //  - A real button brings Enter, Space, the focus ring and the "button" role
+  //    with it. Bolting role="button" onto the div would advertise an
+  //    affordance that the keyboard still could not operate, which is worse
+  //    than leaving it alone.
+  //  - The two states never coexist, so the button never contains the Remove
+  //    File button. A button nested inside a button is invalid, and it is what
+  //    a single always-interactive container would have produced.
+  //
+  // The class list is shared so the box does not change shape between the two,
+  // and the drag handlers ride on whichever element is current: a drop target
+  // does not have to be focusable, because the button is the keyboard path to
+  // the same outcome.
+  const dropzoneClassName = `border-2 border-dashed flex flex-col items-center justify-center p-8 text-center transition-colors min-h-[300px] ${
+    isDragging
+      ? "border-primary bg-primary/5"
+      : file
+        ? "border-primary bg-secondary/30"
+        : "border-border bg-card hover:bg-secondary/50"
+  }`;
+
+  const dropHandlers = {
+    onDragOver: handleDragOver,
+    onDragLeave: handleDragLeave,
+    onDrop: handleDrop,
+  };
+
   const handleGenerate = () => {
     if (!file || !project) return;
 
@@ -238,28 +271,26 @@ export function Home() {
             <CardContent className="p-6 md:p-8">
               <div className="grid md:grid-cols-2 gap-8">
                 {/* Left: Dropzone */}
-                <div
-                  className={`border-2 border-dashed flex flex-col items-center justify-center p-8 text-center transition-colors min-h-[300px] ${
-                    isDragging
-                      ? "border-primary bg-primary/5"
-                      : file
-                        ? "border-primary bg-secondary/30"
-                        : "border-border bg-card hover:bg-secondary/50"
-                  }`}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
-                  onClick={() => !file && fileInputRef.current?.click()}
-                >
-                  <input
-                    type="file"
-                    ref={fileInputRef}
-                    onChange={handleFileSelect}
-                    accept="video/*"
-                    className="hidden"
-                  />
+                {/*
+                  The file input is a sibling of both dropzone states rather
+                  than a child. Inside the empty state it would be an input
+                  nested in a button, which is invalid; keeping it outside means
+                  one input serves both states and the ref never changes.
+                */}
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  onChange={handleFileSelect}
+                  accept="video/*"
+                  className="hidden"
+                />
 
-                  {file ? (
+                {file ? (
+                  <div
+                    className={dropzoneClassName}
+                    data-dropzone="chosen"
+                    {...dropHandlers}
+                  >
                     <div className="flex flex-col items-center space-y-4 w-full">
                       <div className="w-16 h-16 bg-primary text-primary-foreground flex items-center justify-center">
                         <Video className="w-8 h-8" />
@@ -278,32 +309,43 @@ export function Home() {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          clearSelectedFile();
-                        }}
+                        onClick={clearSelectedFile}
                         className="font-mono text-xs uppercase"
                         disabled={generateMutation.isPending}
                       >
                         <X className="w-3 h-3 mr-2" /> Remove File
                       </Button>
                     </div>
-                  ) : (
-                    <div className="flex flex-col items-center space-y-4 cursor-pointer">
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`${dropzoneClassName} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
+                    data-dropzone="empty"
+                    {...dropHandlers}
+                  >
+                    <div className="flex flex-col items-center space-y-4">
                       <div className="w-16 h-16 bg-secondary text-secondary-foreground flex items-center justify-center">
                         <UploadCloud className="w-8 h-8" />
                       </div>
                       <div>
+                        {/*
+                          "Choose", not "Click". This is a phone-first tool, the
+                          control is now reachable by keyboard as well, and the
+                          visible text is the button's accessible name, so it
+                          has to describe every way in rather than one of them.
+                        */}
                         <p className="font-bold text-lg">
-                          Click or drag video here
+                          Choose or drag a video here
                         </p>
                         <p className="text-sm font-mono text-muted-foreground mt-2">
                           MP4, MOV up to 500MB
                         </p>
                       </div>
                     </div>
-                  )}
-                </div>
+                  </button>
+                )}
 
                 {/* Right: Form */}
                 <div className="flex flex-col justify-between">

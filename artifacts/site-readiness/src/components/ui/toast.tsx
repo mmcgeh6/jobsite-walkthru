@@ -23,7 +23,12 @@ const ToastViewport = React.forwardRef<
 ToastViewport.displayName = ToastPrimitives.Viewport.displayName
 
 const toastVariants = cva(
-  "group pointer-events-auto relative flex w-full items-center justify-between space-x-4 overflow-hidden rounded-md border p-6 pr-8 shadow-lg transition-all data-[swipe=cancel]:translate-x-0 data-[swipe=end]:translate-x-[var(--radix-toast-swipe-end-x)] data-[swipe=move]:translate-x-[var(--radix-toast-swipe-move-x)] data-[swipe=move]:transition-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[swipe=end]:animate-out data-[state=closed]:fade-out-80 data-[state=closed]:slide-out-to-right-full data-[state=open]:slide-in-from-top-full data-[state=open]:sm:slide-in-from-bottom-full",
+  // The 56px right padding is load-bearing, not taste. ToastClose is
+  // absolutely positioned 8px from the right edge and is now a 44px touch
+  // target, so it spans the rightmost 52px. Any less padding here puts the
+  // button on top of the message text. The two numbers move together, which is
+  // why each one is described where the other lives.
+  "group pointer-events-auto relative flex w-full items-center justify-between space-x-4 overflow-hidden rounded-md border p-6 pr-14 shadow-lg transition-all data-[swipe=cancel]:translate-x-0 data-[swipe=end]:translate-x-[var(--radix-toast-swipe-end-x)] data-[swipe=move]:translate-x-[var(--radix-toast-swipe-move-x)] data-[swipe=move]:transition-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[swipe=end]:animate-out data-[state=closed]:fade-out-80 data-[state=closed]:slide-out-to-right-full data-[state=open]:slide-in-from-top-full data-[state=open]:sm:slide-in-from-bottom-full",
   {
     variants: {
       variant: {
@@ -75,14 +80,35 @@ const ToastClose = React.forwardRef<
   <ToastPrimitives.Close
     ref={ref}
     className={cn(
-      // `focus:opacity-100` deliberately stays `focus:`. This control is
-      // opacity-0 until the toast is hovered, and that class is what reveals it
-      // when it is reached any other way. Moving it to focus-visible: would
-      // make an invisible button the thing a click has to land on. Only the
-      // ring moves.
-      "absolute right-2 top-2 rounded-md p-1 text-foreground/50 opacity-0 transition-opacity hover:text-foreground focus:opacity-100 focus-visible:outline-none focus-visible:ring-2 group-hover:opacity-100 group-[.destructive]:text-red-300 group-[.destructive]:hover:text-red-50 group-[.destructive]:focus-visible:ring-red-400 group-[.destructive]:focus-visible:ring-offset-red-600",
+      // THIS CONTROL IS ALWAYS VISIBLE, AND THAT IS THE DECISION THIS CARD
+      // MADE. Upstream ships it fully transparent until the toast is hovered,
+      // which assumes a pointer. This product is used on a phone on a
+      // construction site, where hover never fires, so the button was not
+      // small, it was absent. Two alternatives were rejected: leaving it
+      // pointer-only and documenting that, and deleting it to rely on swipe
+      // plus the five-second auto-close. Both fail the same way, because
+      // swipe-to-dismiss has never been tested on a real device here, so
+      // neither leaves a proven way to clear a message early.
+      //
+      // The transparency is gone rather than overridden, and so is the plain
+      // focus variant that existed only to reveal an invisible control. Focus
+      // now moves the ring alone, which is what the focus-visible variant is
+      // for. Class names are described rather than quoted throughout this
+      // file: Tailwind v4 scans comments as source, so naming a rejected class
+      // here would emit it as a real rule.
+      //
+      // The size floor is a minimum rather than a fixed box, because `cn` is
+      // twMerge and resolves same-group conflicts before the cascade sees
+      // them: a fixed height loses to a call site's own height, a minimum
+      // survives it. See the touch-target section of CLAUDE.md.
+      //
+      // Vertically centred rather than pinned to the top, so the target stays
+      // inside the toast when a description wraps to two lines. The toast root
+      // carries the matching right padding; the two move together.
+      "absolute right-2 top-1/2 inline-flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center rounded-md text-foreground/50 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 group-[.destructive]:text-red-300 group-[.destructive]:hover:text-red-50 group-[.destructive]:focus-visible:ring-red-400 group-[.destructive]:focus-visible:ring-offset-red-600",
       className
     )}
+    aria-label="Dismiss notification"
     toast-close=""
     {...props}
   >

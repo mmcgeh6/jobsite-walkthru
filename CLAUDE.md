@@ -327,6 +327,41 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   becomes a real rule in the shipped stylesheet. Describe class names in prose
   rather than quoting them, or a rejected rule ships.
 
+- **An arbitrary Tailwind value that names a custom property must wrap it, and
+  getting this wrong is completely silent.** Tailwind v3.3 accepted a bare
+  custom property inside square brackets as shorthand for a `var()` reference.
+  v4, which this project is on, removed that shorthand in favour of a
+  parenthesised form, and the old spelling did not become an error: it compiles
+  to a declaration whose value is the bare property name. That is not a value,
+  so the browser drops the declaration and the rule does nothing. No build
+  error, no warning, and the class is still in the markup.
+
+  Twenty-three of them were sitting in the vendored components, across nine
+  files, and only one had ever been noticed: a popover with no height cap that
+  could grow off the bottom of a phone. **A re-vendor of `components/ui` brings
+  every one of them back at once**, which is why the guard is a source scan
+  rather than a note. `src/components/custom-property-syntax.test.ts` fails on
+  any occurrence under `src/`, names the file and line, and also compiles both
+  spellings with the real Tailwind so the scan cannot outlive the reason for
+  it. Writing the broken form as a plain string literal anywhere under `src/`
+  would emit it into the shipped stylesheet, so that file assembles its
+  examples at run time; keep it that way.
+
+- **The toast dismiss control and the toast's right padding are one decision in
+  two files.** `ToastClose` is absolutely positioned 8px from the right edge and
+  is a 44px target, so it spans the rightmost 52px, and the only thing keeping
+  it off the message text is the 56px right padding on the toast root. Nothing
+  connects them: no type, no lint rule, and lowering the padding back to what
+  upstream ships passes every other test in the repo while putting the button
+  across the words. `src/components/toast-dismiss.test.tsx` asserts the
+  arithmetic, and the browser gate measures the real overlap.
+
+  The control is also **always visible, deliberately**, where upstream keeps it
+  transparent until hover. Hover never fires on a phone, which is the device
+  this product is used on, so the upstream default is not a small button but an
+  absent one. Making it hover-only again is a decision to re-open, not a
+  cleanup.
+
 - **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing
   that executes the Dropbox sweeper's SQL, and it is manual for the same reason
   the mobile gate is.** `pnpm test` has no Postgres, so not one line of

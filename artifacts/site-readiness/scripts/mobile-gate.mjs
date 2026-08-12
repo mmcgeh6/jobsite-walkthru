@@ -40,6 +40,24 @@ const MIN_TOUCH_TARGET_PX = 44;
 // value the design notes explicitly reject would have passed.
 const MIN_ROW_GAP_PX = 8;
 
+// WCAG relative luminance and contrast ratio. Declared up here rather than next
+// to their first use, because they are `const` arrows and the dropzone section
+// on the home page samples pixels ~800 lines before the interaction-feedback
+// section does. A const is not hoisted, so the earlier call site would hit the
+// temporal dead zone and the gate would die with a ReferenceError partway
+// through a run that had already printed passes.
+const relLum = ([r, g, b]) => {
+  const f = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+};
+const ratio = (a, b) => {
+  const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
 
@@ -585,6 +603,231 @@ check(
     () => document.documentElement.scrollWidth > window.innerWidth,
   )),
 );
+
+// ─── The upload dropzone, as a control (card 86bbbuj8j) ────────────────────
+//
+// It used to be a div with an onClick: no role, no tab stop, no keyboard. It is
+// the only way a walkthrough enters the product and the screen offers no second
+// path to the file picker, so a keyboard or screen-reader user was simply
+// stopped. `src/pages/home-dropzone.test.tsx` proves the semantics in jsdom.
+// What is left for here is everything that needs layout and paint: the size,
+// the position, and whether the focus ring can actually be seen.
+
+const dropzone = page.locator('[data-dropzone="empty"]');
+await dropzone.waitFor({ state: "visible", timeout: 15000 });
+
+const dropzoneBox = await dropzone.boundingBox();
+check(
+  "the dropzone is a full target inside the viewport",
+  Boolean(
+    dropzoneBox &&
+    dropzoneBox.height >= MIN_TOUCH_TARGET_PX &&
+    dropzoneBox.x >= 0 &&
+    dropzoneBox.x + dropzoneBox.width <= VIEWPORT.width,
+  ),
+  dropzoneBox
+    ? `(${dropzoneBox.width.toFixed(0)}x${dropzoneBox.height.toFixed(0)} at x=${dropzoneBox.x.toFixed(0)})`
+    : "(not found)",
+);
+
+// Reached by Tab, not by calling .focus(). Scripted focus works on controls the
+// keyboard cannot reach at all: an element with tabIndex="-1" focuses happily
+// and is skipped by every Tab press, so a .focus() based assertion passes on
+// precisely the defect this card was opened for. Walking from the top of the
+// document is the only thing that proves the tab order contains it.
+await page.evaluate(() => document.body.focus());
+let tabsUsed = 0;
+let dropzoneReached = false;
+while (tabsUsed < 30 && !dropzoneReached) {
+  await page.keyboard.press("Tab");
+  tabsUsed += 1;
+  dropzoneReached = await page.evaluate(
+    () => document.activeElement?.getAttribute("data-dropzone") === "empty",
+  );
+}
+check(
+  "the dropzone is reachable by Tab",
+  dropzoneReached,
+  dropzoneReached ? `(${tabsUsed} tab stops in)` : "(never focused in 30 tabs)",
+);
+
+// The focus ring, read as PIXELS rather than as a computed style, for the same
+// reason the interaction-feedback section does: a ring that resolves to a
+// colour two steps from the background satisfies any `!==` assertion and no
+// human can see it.
+//
+// THE SAMPLE OFFSET IS MEASURED, NOT GUESSED, AND GETTING IT WRONG IS SILENT.
+// The ring carries a 2px offset, so going out from the border box the pixels
+// are: 1-2px of offset colour (white, the page background), then the 2px ring
+// itself at 3-4px. The first version of this sampled at 2px, landed in the
+// white gap, and reported contrast 1.000 in EVERY state. That reads as "the
+// ring is missing" on the positive check and as a clean pass on the negative
+// one below, which is the worse half: a dead sample point cannot tell a ring
+// that is absent from a ring it never looked at.
+//
+// If the offset ever changes, this fails loudly rather than drifting: the
+// positive check drops to 1.000 and says so.
+const RING_SAMPLE_OFFSET_PX = 3;
+const ringSample = async () =>
+  page.evaluate((offset) => {
+    const el = document.querySelector('[data-dropzone="empty"]');
+    const r = el.getBoundingClientRect();
+    return {
+      x: Math.round(r.left - offset),
+      y: Math.round(r.top + r.height / 2),
+    };
+  }, RING_SAMPLE_OFFSET_PX);
+
+const ringPoint = await ringSample();
+const focusedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+await page.evaluate(() => document.activeElement?.blur());
+const blurredPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+check(
+  "the keyboard focus ring is actually visible",
+  ratio(focusedPixel, blurredPixel) >= 1.2,
+  `contrast ${ratio(focusedPixel, blurredPixel).toFixed(3)} (floor 1.200)`,
+);
+
+// And the other half: a MOUSE click must not paint it. Without this, a control
+// that shows the ring permanently passes the assertion above, and the ring
+// stops meaning "you are here" for anybody.
+await dropzone.click();
+const clickedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+check(
+  "a mouse click does not paint the focus ring",
+  ratio(clickedPixel, blurredPixel) === 1,
+  `contrast ${ratio(clickedPixel, blurredPixel).toFixed(3)}`,
+);
+await page.screenshot({ path: `${OUT}/12-dropzone-focus.png` });
+
+// ─── The project picker's popover animates from the right corner (86bbbujqt) ─
+//
+// Twenty-three arbitrary values across nine vendored components named a custom
+// property without wrapping it. Tailwind v4 emits those as a declaration whose
+// value is the bare property name, which is not a value, so the browser drops
+// the declaration and the rule does nothing at all: no error, no warning, and
+// the class still in the markup. `src/components/custom-property-syntax.test.ts`
+// proves the compiler behaviour and scans the source. Only TWO of the
+// twenty-three reach a user, and they are both here, on the popover this picker
+// opens.
+//
+// Asserted as a resolved value rather than "checked by eye", which is what the
+// card asked for and is not something a run can record. The eye still gets its
+// turn: the screenshot below is the artifact for that.
+
+await page.locator("#project-picker").click();
+const popoverContent = page.locator(
+  "[data-radix-popper-content-wrapper] [data-state=open]",
+);
+await popoverContent.waitFor({ state: "visible", timeout: 5000 });
+// Past the open animation, so the sample is of the settled element.
+await page.waitForTimeout(400);
+
+const originCheck = await popoverContent.evaluate((el) => {
+  const cs = getComputedStyle(el);
+  const raw = cs.getPropertyValue("--radix-popover-content-transform-origin");
+  const box = el.getBoundingClientRect();
+  // Percentages in transform-origin resolve to pixels once computed, so the
+  // variable has to be resolved the same way before the two can be compared.
+  const resolve = (part, extent) =>
+    part.trim().endsWith("%")
+      ? (parseFloat(part) / 100) * extent
+      : parseFloat(part);
+  const [rx, ry] = raw.trim().split(/\s+/);
+  return {
+    raw: raw.trim(),
+    computed: cs.transformOrigin,
+    expected: `${resolve(rx, box.width)}px ${resolve(ry, box.height)}px`,
+    centre: `${box.width / 2}px ${box.height / 2}px`,
+  };
+});
+
+check(
+  "the popover's animation origin comes from Radix, not the default centre",
+  originCheck.computed === originCheck.expected &&
+    originCheck.computed !== originCheck.centre,
+  `(computed ${originCheck.computed}, from var ${originCheck.raw}; centre would be ${originCheck.centre})`,
+);
+await page.screenshot({ path: `${OUT}/13-popover-origin.png` });
+await page.keyboard.press("Escape");
+await popoverContent.waitFor({ state: "hidden", timeout: 5000 });
+
+// ─── The toast dismiss control (card 86bbbujd6) ────────────────────────────
+//
+// This gate reached no toast at all before, which is how a control that is
+// invisible on every touch device survived. It is driven here by dropping a
+// non-video file, which is a real user path rather than a synthetic event: the
+// same gesture a PM makes when they grab the wrong file.
+
+await page.evaluate(() => {
+  const dt = new DataTransfer();
+  dt.items.add(new File(["notes"], "notes.txt", { type: "text/plain" }));
+  const el = document.querySelector('[data-dropzone="empty"]');
+  el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+});
+
+const toastClose = page.getByRole("button", { name: /dismiss notification/i });
+const toastAppeared = await toastClose
+  .waitFor({ state: "visible", timeout: 5000 })
+  .then(() => true)
+  .catch(() => false);
+check("dropping a non-video raises a toast", toastAppeared);
+
+if (toastAppeared) {
+  const closeBox = await toastClose.boundingBox();
+  check(
+    "the toast dismiss control is a full touch target",
+    Boolean(
+      closeBox &&
+      closeBox.width >= MIN_TOUCH_TARGET_PX &&
+      closeBox.height >= MIN_TOUCH_TARGET_PX,
+    ),
+    closeBox
+      ? `(${closeBox.width.toFixed(0)}x${closeBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // THE ASSERTION THIS CARD EXISTS FOR. The control used to be fully
+  // transparent until hover, and hover never happens here: this context is
+  // created with touch emulation and `hover: none`. Opacity is read rather
+  // than inferred, because a 44px box of nothing measures exactly like a 44px
+  // button.
+  const opacity = await toastClose.evaluate(
+    (el) => getComputedStyle(el).opacity,
+  );
+  check(
+    "the toast dismiss control is visible without hover",
+    Number(opacity) >= 0.99,
+    `(opacity ${opacity})`,
+  );
+
+  // It must not sit on top of the words it is next to. The reserved right
+  // padding on the toast and the width of this control live in two different
+  // components with nothing connecting them; this is where they meet.
+  const overlap = await page.evaluate(() => {
+    const btn = document.querySelector("[toast-close]");
+    const text = btn.closest("li, [role=status]")?.querySelector("div");
+    if (!text) return null;
+    const b = btn.getBoundingClientRect();
+    const t = text.getBoundingClientRect();
+    return t.right - b.left;
+  });
+  check(
+    "the toast dismiss control does not overlap the message",
+    overlap !== null && overlap <= 0,
+    overlap === null ? "(no message found)" : `(${overlap.toFixed(0)}px)`,
+  );
+
+  await page.screenshot({ path: `${OUT}/14-toast.png` });
+  await toastClose.click();
+  check(
+    "tapping it dismisses the toast",
+    await toastClose
+      .waitFor({ state: "hidden", timeout: 5000 })
+      .then(() => true)
+      .catch(() => false),
+  );
+}
 
 // ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
 //
@@ -1215,18 +1458,35 @@ async function pixelAt(target, selector, xFrac, yFrac) {
         "any 'nothing changed' result from it would be meaningless.",
     );
   }
+  return pixelAtPoint(
+    target,
+    box.x + box.width * xFrac,
+    box.y + box.height * yFrac,
+  );
+}
+
+/**
+ * One pixel at absolute viewport coordinates, for samples that fall OUTSIDE any
+ * element's own box. A focus ring is the case that needs it: `ring-offset-2`
+ * paints it two pixels beyond the border box, so every fractional position
+ * inside the control misses it entirely and reads the control's own fill.
+ *
+ * No size guard here, unlike `pixelAt`. There is no element to be zero-sized:
+ * the caller has already located one and computed a point relative to it.
+ */
+async function pixelAtPoint(target, x, y) {
   const png = await target.screenshot({
     // `scale: "css"` matters. The mobile context runs at deviceScaleFactor 2, so
     // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
     // being the single-pixel case the decoder below is written for.
     scale: "css",
-    clip: {
-      x: box.x + box.width * xFrac,
-      y: box.y + box.height * yFrac,
-      width: 1,
-      height: 1,
-    },
+    clip: { x: Math.round(x), y: Math.round(y), width: 1, height: 1 },
   });
+  return decodePixel(png);
+}
+
+/** The 1x1 PNG decoder itself, shared by both samplers. */
+function decodePixel(png) {
   let at = 8;
   const chunks = [];
   let header = null;
@@ -1271,18 +1531,6 @@ async function pixelAt(target, selector, xFrac, yFrac) {
   // both colour type 2 and colour type 6.
   return [raw[1], raw[2], raw[3]];
 }
-
-const relLum = ([r, g, b]) => {
-  const f = (c) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-};
-const ratio = (a, b) => {
-  const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
-  return (hi + 0.05) / (lo + 0.05);
-};
 
 /** Fill colour, sampled off the label; and the label's own darkest pixel. */
 async function readButton(target, cdp, root, id, pseudos) {
