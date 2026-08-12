@@ -99,9 +99,37 @@ export interface SyncEligibilityDecision {
  * assert WHICH rule fired, so a mutation that always returns true fails on the
  * reason rather than sneaking past a truthy assertion.
  */
+/**
+ * An Invalid Date is rejected as well as a non-Date, and that half matters
+ * more. `new Date("nonsense")` IS a Date and does answer `.getTime()`, with
+ * NaN, and every comparison against NaN is false: the quiet period would never
+ * elapse and the ceiling would never fire, for ever, with no error. That is the
+ * silent starvation this whole module exists to prevent, so it has to be loud.
+ */
+function assertDate(value: Date, field: string): void {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    throw new TypeError(
+      `decideSyncEligibility needs a valid Date for ${field}, got ${
+        value instanceof Date ? "an Invalid Date" : typeof value
+      }`,
+    );
+  }
+}
+
 export function decideSyncEligibility(
   input: SyncEligibilityInput,
 ): SyncEligibilityDecision {
+  // Named, at the boundary, the way calendarDayAt does it. Not belt and braces
+  // over the conversion in dropbox-sync-row.ts: that one is what makes these
+  // Dates, and this one is what makes a future caller's mistake legible. The
+  // production failure arrived as `input.now.getTime is not a function` from
+  // inside the arithmetic, which says nothing about which value or which
+  // statement produced it, and the store's SQL is hand written so a new column
+  // read is a normal edit here.
+  assertDate(input.now, "now");
+  assertDate(input.updatedAt, "updatedAt");
+  if (input.behindSince !== null) assertDate(input.behindSince, "behindSince");
+
   const now = input.now.getTime();
 
   // Subtraction rather than comparing against `now + QUIET`, so a clock that
