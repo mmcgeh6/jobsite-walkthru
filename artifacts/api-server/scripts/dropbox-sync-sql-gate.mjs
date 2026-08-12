@@ -560,14 +560,26 @@ check(
   !candidates.some((c) => c.report_id === 2),
 );
 
-section("7. the timezone boundary, which is where the driver bites");
+section("7. the SQL-side timezone boundary (NOT the driver, see below)");
 {
-  // node-postgres parses `timestamp` (OID 1114) using the NODE PROCESS
-  // timezone and `timestamptz` (1184) as an absolute instant. The runner
-  // subtracts a column-derived time from a now()-derived time, so a naive read
-  // is wrong by the process offset. West of UTC it goes NEGATIVE and nothing
-  // ever syncs, silently. Run this whole gate under `TZ=America/Chicago` as
-  // well as UTC; the client is in Houston.
+  // WHAT THIS SECTION PROVES, and what it does not, stated before the checks
+  // rather than after them. An earlier version opened by asserting that
+  // node-postgres parses a naive `timestamp` with the process timezone and
+  // that the sweeper's arithmetic therefore depends on the process being UTC.
+  // That is true of pg-types in isolation and false of the path the store
+  // takes: drizzle replaces the parser and hands back raw text, so between
+  // 2026-08-11 and 2026-08-12 the sweeper crashed every thirty seconds while
+  // THIS SECTION PASSED, under a heading that claimed to cover the driver.
+  //
+  // What survives, and what the checks below actually measure: `EXTRACT` and
+  // `AT TIME ZONE` on a naive `timestamp` are evaluated in the SESSION
+  // timezone, so the cast inside `epochMs` is what makes the number an
+  // absolute instant. Run the whole gate under `TZ=America/Chicago` as well as
+  // UTC; the client is in Houston, and under UTC the uncast version measures
+  // identical and proves nothing.
+  //
+  // The driver layer is pinned by `src/lib/drizzle-raw-sql-types.test.ts`, in
+  // the normal vitest suite, because it needs no database.
   const row = (
     await q(`
     SELECT r.updated_at                      AS naive,

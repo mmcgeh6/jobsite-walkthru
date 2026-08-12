@@ -5,7 +5,11 @@ import {
   MAX_PERMANENT_SYNC_FAILURES,
 } from "@workspace/db";
 
-import { candidateBatchNow, mapCandidateRow } from "./dropbox-sync-row";
+import {
+  candidateBatchNow,
+  mapCandidateRow,
+  nullableWholeNumber,
+} from "./dropbox-sync-row";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -58,12 +62,32 @@ import { candidateBatchNow, mapCandidateRow } from "./dropbox-sync-row";
  * simply `new Date(theString)`. Text for a naive column carries NO OFFSET, and
  * `new Date("2026-08-04 12:00:00")` is read as LOCAL time. The runner subtracts
  * a column-derived time from a `now()`-derived time, so west of UTC that
- * subtraction goes NEGATIVE, `quietElapsed` is never true, the ceiling never
- * fires, and NOT ONE REPORT EVER SYNCS, silently. That is the same starvation
- * failure this design killed three times in SQL. The client is in Houston, so
- * `TZ=America/Chicago` is exactly the value somebody eventually sets, and
- * production is only accidentally safe: the Dockerfile sets no TZ and
- * node:22-bookworm-slim defaults to UTC. Accident is not a guarantee.
+ * subtraction would go NEGATIVE, `quietElapsed` would never be true, the
+ * ceiling would never fire, and NOT ONE REPORT WOULD EVER SYNC, silently. That
+ * is the same starvation failure this design killed three times in SQL.
+ *
+ * All of that is stated in the conditional on purpose: it describes the
+ * REJECTED fix, not the shipped one. Today's statements parse no timestamp
+ * text at all, so the NODE process timezone cannot reach this arithmetic. Had
+ * the fix been `new Date(theString)`, production would have been safe only by
+ * accident, because the Dockerfile sets no TZ and node:22-bookworm-slim
+ * defaults to UTC, while the client is in Houston and `TZ=America/Chicago` is
+ * exactly the value somebody eventually sets.
+ *
+ * ONE COUPLING SURVIVES, AND IT IS THE DATABASE SESSION, NOT THE PROCESS.
+ * `routes/reports.ts` bumps `updated_at` with a bare `sql`now()``, and casting
+ * a timestamptz into a naive `timestamp` column uses the SESSION TimeZone,
+ * while `epochMs` above reads it back as UTC. The two agree only while the
+ * session is UTC. Measured against the production database on 2026-08-12:
+ * `current_setting('TimeZone')` is `UTC`, the server default is `UTC`, and
+ * `now()::timestamp` equals `now() AT TIME ZONE 'UTC'` to the microsecond. So
+ * this is correct today and it rests on a setting nothing in this repo pins.
+ *
+ * Deliberately not fixed here. Changing every writer of `updated_at`, plus the
+ * column default, is a schema-wide convention change and this is a production
+ * outage fix; doing both in one diff makes neither reviewable. It has its own
+ * card. If you are here because reports are being delivered mid-edit, check
+ * the session timezone first.
  *
  * So the boundary is explicit in both directions, and every statement below
  * uses these rather than a bare `now()`:
@@ -197,13 +221,18 @@ export interface DropboxSyncStore {
  * `synced_revision = 4`, so the improved rendering reaches the app and the
  * download route and never reaches the client's Dropbox folder.
  *
+ * THE GAP IS LIVE. This paragraph used to close with "this sweeper is not
+ * wired into `index.ts` yet, so today the gap has no consequence"; it is wired
+ * (`index.ts:99`) and has been ticking in production since 2026-08-11, so a
+ * renderer improvement reaches the app and the download route and silently
+ * never reaches the general contractor's folder.
+ *
  * Not fixed here because the fix is a second column on this table plus the same
- * comparison in three statements plus fifteen more fragments in the gate, and
- * this sweeper is not wired into `index.ts` yet, so today the gap has no
- * consequence. The card that turns the sweeper on owns closing it, and closing
- * it means recording the layout version alongside `synced_revision` and
- * comparing both. Stated here rather than in a card alone because this comment
- * is what the person writing that statement will actually be reading.
+ * comparison in three statements plus its own entries in the gate's fragment
+ * list. Closing it means recording the layout version alongside
+ * `synced_revision` and comparing both. Stated here rather than in a card alone
+ * because this comment is what the person writing that statement will actually
+ * be reading.
  */
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`
@@ -272,6 +301,14 @@ async function listCandidates(
   // nothing in `pnpm run test` imports this file, so a mapping written inline
   // is a mapping no assertion reaches. Converted, never cast; `as Date` on
   // these three is what took delivery down for a day.
+  // A throw here takes the WHOLE tick, not one report, and that is the right
+  // granularity rather than an oversight. Every column above is produced by
+  // the same expression for every row, so a value this mapper rejects means
+  // the STATEMENT is wrong, not that one report is odd; the only genuinely
+  // per-row variation is a null `behind_since`, which is a value the mapper
+  // accepts. Skipping bad rows individually would turn "the statement broke"
+  // into twenty-five log lines and a sweeper that delivers nothing while
+  // reporting progress, which is the shape of the outage this file just had.
   return {
     candidates: rows.map(mapCandidateRow),
     // Every row carries the same value; with no rows there is nothing to time.
@@ -335,9 +372,15 @@ async function readPdfRevision(reportId: number): Promise<number | null> {
     SELECT pdf_revision FROM reports WHERE id = ${reportId}
   `);
   const row = (result.rows as Array<Record<string, unknown>>)[0];
+  // No row means no such report. `undefined` INSIDE a row means the column is
+  // not in the SELECT any more, which is a different thing and must not read
+  // as "no render has ever completed": syncOne classifies that as transient,
+  // transient failures never reach the permanent cap, and the report would
+  // then retry for ever behind the ceiling with only a warn line. That is the
+  // silent starvation the rest of this file was just rewritten to make loud,
+  // so this last raw read converts rather than coerces too.
   if (!row) return null;
-  const value = row["pdf_revision"];
-  return value === null || value === undefined ? null : Number(value);
+  return nullableWholeNumber(row["pdf_revision"], "pdf_revision");
 }
 
 /**

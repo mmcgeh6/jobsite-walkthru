@@ -91,15 +91,6 @@ export interface SyncEligibilityDecision {
 }
 
 /**
- * Returns a reason as well as a boolean, and that is not decoration.
- *
- * `ceiling-reached` appearing in the logs means somebody is editing a report
- * faster than it can be delivered, which is a real operational signal and is
- * invisible if this returns a bare boolean. It also makes the tests able to
- * assert WHICH rule fired, so a mutation that always returns true fails on the
- * reason rather than sneaking past a truthy assertion.
- */
-/**
  * An Invalid Date is rejected as well as a non-Date, and that half matters
  * more. `new Date("nonsense")` IS a Date and does answer `.getTime()`, with
  * NaN, and every comparison against NaN is false: the quiet period would never
@@ -116,6 +107,15 @@ function assertDate(value: Date, field: string): void {
   }
 }
 
+/**
+ * Returns a reason as well as a boolean, and that is not decoration.
+ *
+ * `ceiling-reached` appearing in the logs means somebody is editing a report
+ * faster than it can be delivered, which is a real operational signal and is
+ * invisible if this returns a bare boolean. It also makes the tests able to
+ * assert WHICH rule fired, so a mutation that always returns true fails on the
+ * reason rather than sneaking past a truthy assertion.
+ */
 export function decideSyncEligibility(
   input: SyncEligibilityInput,
 ): SyncEligibilityDecision {

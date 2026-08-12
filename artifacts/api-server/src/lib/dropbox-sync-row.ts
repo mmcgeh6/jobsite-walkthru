@@ -1,3 +1,10 @@
+// Type-only, so it is erased at build time and creates no runtime cycle with
+// the store that imports this module. One declaration of the candidate shape,
+// kept where its per-field documentation already lives; a second copy here
+// would have to be maintained by hand, and structural typing would not flag a
+// field added to only one of them.
+import type { SyncCandidate } from "./dropbox-sync-store";
+
 /**
  * Reading a timestamp out of a raw `db.execute()` row, safely.
  *
@@ -67,6 +74,25 @@ export function instantFromEpochMs(value: unknown, column: string): Date {
     );
   }
 
+  // A FINITE CHECK IS NOT ENOUGH, and this repo has met the same gap before.
+  // `Number` is not a decimal parser: it maps "" and "   " and "\n" to 0, and
+  // accepts "0x10" and "1e3". Every one of those is finite, so a `isFinite`
+  // guard alone lets an empty column through as 1970-01-01. That value does
+  // not throw anywhere downstream, it just makes the sweeper's arithmetic
+  // absurd in whichever direction the empty column sat: an empty `db_now`
+  // makes every report ineligible for ever, and an empty `updated_at` makes
+  // one instantly eligible and uploads it mid-edit.
+  //
+  // Same rule and same reason as `integerParams` in
+  // `middlewares/validate-query.ts`, which rejects exactly this set for
+  // exactly this reason. Plain decimals only, with the fraction `EXTRACT`
+  // actually emits.
+  if (typeof value === "string" && !/^-?\d+(\.\d+)?$/.test(value.trim())) {
+    throw new TypeError(
+      `${column} is not a plain decimal number of milliseconds: ${JSON.stringify(value)}`,
+    );
+  }
+
   const ms = Number(value);
   if (!Number.isFinite(ms)) {
     throw new TypeError(
@@ -85,17 +111,27 @@ export function instantFromEpochMs(value: unknown, column: string): Date {
  * The same, for a column that is legitimately null.
  *
  * `behind_since` is the only one: null there means the marking statement did
- * not run, which the runner reports rather than papers over. Null is passed
- * through; anything else goes through the checks above, so a null-tolerant
- * column does not become a hole where a bad value is read as "absent".
+ * not run, which the runner reports rather than papers over.
+ *
+ * NULL AND `undefined` ARE NOT THE SAME ANSWER HERE, and treating them as one
+ * reopens the hole this function claims to close. `pg` returns `null` for a
+ * SQL NULL and never `undefined`; `undefined` means the COLUMN WAS NOT IN THE
+ * ROW, which happens when somebody edits the statement and renames or drops
+ * the alias. Folding it into null would read a missing column as "no anchor",
+ * which is the one value the ceiling rule can never fire on, so the report
+ * would be starved for ever by a typo. The sibling column throws in that case;
+ * so does this one now.
  */
 export function nullableInstantFromEpochMs(
   value: unknown,
   column: string,
 ): Date | null {
-  return value === null || value === undefined
-    ? null
-    : instantFromEpochMs(value, column);
+  if (value === undefined) {
+    throw new TypeError(
+      `${column} was not in the row at all; the statement no longer selects it`,
+    );
+  }
+  return value === null ? null : instantFromEpochMs(value, column);
 }
 
 /**
@@ -117,23 +153,81 @@ export interface RawCandidateRow {
   [column: string]: unknown;
 }
 
-export interface MappedCandidate {
-  reportId: number;
-  reportRevision: number;
-  projectId: number;
-  reportUpdatedAt: Date;
-  behindSince: Date | null;
-  dropboxPath: string | null;
-  projectName: string;
-  permanentFailures: number;
-  transientFailures: number;
+/**
+ * A whole number column, checked rather than coerced.
+ *
+ * `Number(undefined)` is NaN, and NaN travels: `reportId` reaches
+ * `store.claim`, where `WHERE report_id = NaN` matches nothing and the tick
+ * reports a lost race rather than a broken statement.
+ */
+export function wholeNumber(value: unknown, column: string): number {
+  if (typeof value !== "number" && typeof value !== "string") {
+    throw new TypeError(`${column} should be a number, got ${typeof value}`);
+  }
+  // The same plain-decimal test the timestamps get, and for the same reason.
+  // An earlier version of this function used `Number(value.trim())` plus
+  // `Number.isInteger`, which exempted it from the rule its own file enforces
+  // seventy lines above: "" and "   " are 0, "0x10" is 16, "1e3" is 1000, and
+  // all three are integers. These are the fields that decide WHICH report is
+  // uploaded and WHICH folder it lands in.
+  if (typeof value === "string" && !/^-?\d+$/.test(value.trim())) {
+    throw new TypeError(
+      `${column} is not a plain whole number: ${JSON.stringify(value)}`,
+    );
+  }
+  const n = Number(value);
+  if (!Number.isInteger(n)) {
+    throw new TypeError(`${column} is not a whole number: ${String(value)}`);
+  }
+  return n;
 }
 
-export function mapCandidateRow(row: RawCandidateRow): MappedCandidate {
+/**
+ * A whole number column that is legitimately null.
+ *
+ * `pdf_revision` is the case: null means no render has ever completed for the
+ * report. Same split as `nullableInstantFromEpochMs` and for the same reason,
+ * so a dropped alias throws instead of reading as "never rendered".
+ */
+export function nullableWholeNumber(
+  value: unknown,
+  column: string,
+): number | null {
+  if (value === undefined) {
+    throw new TypeError(
+      `${column} was not in the row at all; the statement no longer selects it`,
+    );
+  }
+  return value === null ? null : wholeNumber(value, column);
+}
+
+/**
+ * A text column, checked rather than stringified.
+ *
+ * `String(undefined)` is the five characters `undefined`, and this one is not
+ * cosmetic: `projectName` is half of the Dropbox folder name, so a dropped
+ * alias would create a folder called `undefined-8` in the client's own
+ * storage, silently, and the sweeper would report success.
+ */
+function text(value: unknown, column: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${column} should be text, got ${typeof value}`);
+  }
+  return value;
+}
+
+export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
+  const dropboxPath = row["dropbox_path"];
+  if (dropboxPath !== null && typeof dropboxPath !== "string") {
+    throw new TypeError(
+      `dropbox_path should be text or null, got ${typeof dropboxPath}`,
+    );
+  }
+
   return {
-    reportId: Number(row["report_id"]),
-    reportRevision: Number(row["report_revision"]),
-    projectId: Number(row["project_id"]),
+    reportId: wholeNumber(row["report_id"], "report_id"),
+    reportRevision: wholeNumber(row["report_revision"], "report_revision"),
+    projectId: wholeNumber(row["project_id"], "project_id"),
     reportUpdatedAt: instantFromEpochMs(
       row["report_updated_at_ms"],
       "report_updated_at",
@@ -142,10 +236,16 @@ export function mapCandidateRow(row: RawCandidateRow): MappedCandidate {
       row["behind_since_ms"],
       "behind_since",
     ),
-    dropboxPath: (row["dropbox_path"] as string | null) ?? null,
-    projectName: String(row["project_name"]),
-    permanentFailures: Number(row["permanent_failures"]),
-    transientFailures: Number(row["transient_failures"]),
+    dropboxPath,
+    projectName: text(row["project_name"], "project_name"),
+    permanentFailures: wholeNumber(
+      row["permanent_failures"],
+      "permanent_failures",
+    ),
+    transientFailures: wholeNumber(
+      row["transient_failures"],
+      "transient_failures",
+    ),
   };
 }
 

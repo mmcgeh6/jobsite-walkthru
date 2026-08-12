@@ -230,10 +230,14 @@ export const findingsTable = pgTable(
     // migration's own clock, which would stamp every historical finding with
     // the deploy date.
     //
-    // Read through drizzle, never through `db.execute()`. This is a naive
-    // `timestamp`, and node-postgres parses that using the PROCESS timezone
-    // while drizzle anchors it to UTC; a raw read would hand `calendarDayAt` an
-    // instant that is wrong by the offset. See dropbox-sync-store.ts's header.
+    // Read through drizzle, never through `db.execute()`. drizzle's driver
+    // turns the pg date parsers off and converts through its own column
+    // mappers, which raw SQL does not have, so a raw read hands
+    // `calendarDayAt` a STRING rather than an instant. It would throw on the
+    // `getTime` inside, and the obvious "fix" of `new Date(theString)` reads a
+    // naive timestamp's offset-free text as LOCAL time, which is wrong by the
+    // process offset. See dropbox-sync-row.ts, which exists because the Dropbox
+    // sweeper met this in production.
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (table) => [

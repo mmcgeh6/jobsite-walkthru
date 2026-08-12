@@ -17,11 +17,16 @@ export type DropboxSyncState =
   /**
    * Delivery is not switched on for this server at all.
    *
-   * NOT a variant invented for completeness. It is the state production is in
-   * today: nothing calls `startDropboxSyncPoller`, so with any other vocabulary
-   * every report would read as "waiting", which is a promise the product is not
-   * keeping. A screen that says a report is on its way when nothing is moving it
-   * is worse than a screen that says nothing.
+   * NOT a variant invented for completeness, and NOT dead code. It is the
+   * state of any deployment where `startDropboxSync` refused: a missing
+   * credential, root folder or `DROPBOX_SYNC_EPOCH`. Production has been
+   * delivering since 2026-08-11, so this is no longer the normal case, and
+   * this comment said it was for a day afterwards.
+   *
+   * With any other vocabulary every report on such a deployment would read as
+   * "waiting", which is a promise the product is not keeping. A screen that
+   * says a report is on its way when nothing is moving it is worse than a
+   * screen that says nothing.
    */
   | "off"
   /**

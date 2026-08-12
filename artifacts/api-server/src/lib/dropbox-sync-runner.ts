@@ -26,14 +26,20 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * global, so a tick that queued twenty renders would put every PM's download
  * behind them on the same event loop.
  *
- * NOT WIRED UP YET, and that is deliberate rather than abandoned. Nothing calls
- * `startDropboxSyncPoller`; `index.ts` is untouched. Two of the three
- * preconditions are now met: the uploader exists (`dropbox-client.ts`), and the
- * account question is settled. A second Dropbox app was created with full
- * access, and on 2026-08-11 a sentinel file was written to, read back from and
- * deleted from the configured folder, which proves the app can reach it. What
- * remains is the live run through this sweeper rather than through a script.
- * Card 86bb0vkkq.
+ * WIRED AND RUNNING IN PRODUCTION since 2026-08-11. `index.ts:99` hands
+ * `startDropboxSyncPoller` to `dropbox-sync-boot.ts`, which refuses to start
+ * unless every credential, the root folder and `DROPBOX_SYNC_EPOCH` are set.
+ * This paragraph used to say the opposite, word for word, for a day after the
+ * wiring landed, and it is worth naming what that cost: it is the first thing
+ * a reader of this file meets, `CLAUDE.md` repeated it, and a change to this
+ * area was consequently sized as touching nothing live. A comment about
+ * whether code runs in production is not documentation, it is a claim that
+ * decides how carefully the next person treats the file.
+ *
+ * The preconditions it used to track are all met: the uploader exists
+ * (`dropbox-client.ts`), a second Dropbox app was created with full access,
+ * and on 2026-08-11 a sentinel file was written to, read back from and deleted
+ * from the configured folder. Card 86bb0vkkq.
  *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
@@ -782,9 +788,10 @@ const activeConfigs = new Map<() => void, DropboxSyncConfig>();
  * Whether this server is delivering reports to Dropbox at all.
  *
  * READ BY THE API, to tell a project manager the truth about a report they are
- * looking at. Today it is false in production, because nothing calls
- * `startDropboxSyncPoller`, and that is exactly why the API needs to ask rather
- * than infer.
+ * looking at. True in production since 2026-08-11 (`index.ts:99` through
+ * `dropbox-sync-boot.ts`), and false on any deployment whose credentials, root
+ * folder or `DROPBOX_SYNC_EPOCH` are missing, which is what the `off` state
+ * exists to say.
  *
  * DO NOT REPLACE THIS WITH AN ENVIRONMENT CHECK. Credentials being present says
  * the server COULD deliver, not that anything is moving reports, and those two

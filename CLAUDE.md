@@ -133,9 +133,11 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 - **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
   hand-rolled REST on purpose: both `DropboxUploader` methods take an
   `AbortSignal`, the runner's whole liveness argument rests on that deadline, and
-  the SDK's generated methods take no per-call request options. The client is
-  also not yet wired into `index.ts`, which is deliberate; see the header of
-  `dropbox-sync-runner.ts`.
+  the SDK's generated methods take no per-call request options. The sweeper that
+  uses it runs in production on a 30 second tick, started from `index.ts` through
+  `dropbox-sync-boot.ts`, so a change here writes into the client's own storage.
+  This bullet said "not yet wired into `index.ts`" for a day after it was, which
+  is how a change to that path gets sized as touching nothing live.
 
 ## Gotchas
 
@@ -407,9 +409,15 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
 
   It exits 2 with a loud message when it cannot find one. Run it under
   `TZ=America/Chicago` as well as the default: the client is in Houston, and
-  section 7 exists because node-postgres parses a naive `timestamp` using the
-  process timezone, so the sweeper's arithmetic goes negative and nothing ever
-  syncs.
+  section 7 exercises the hazard that survives, which is a SQL-side one.
+  `EXTRACT(EPOCH FROM ...)` on a naive `timestamp` reads it in the SESSION
+  timezone, so the `AT TIME ZONE 'UTC'` cast inside the extraction is what
+  makes the number an instant rather than a wall clock reading. Under UTC the
+  uncast version measures identical and the section says so and skips.
+
+  That section used to be justified by node-postgres parsing a naive
+  `timestamp` with the process timezone. True of pg-types in isolation, and not
+  what happens on this path: see the `db.execute()` entry below.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
