@@ -21,12 +21,17 @@
  * deliberately returns null where this one throws; see its header for why the
  * copy is correct rather than lazy.
  *
- * **Do not "fix" any of this by setting `TZ` in the Dockerfile.** That is the
- * tempting reading of the problem and it breaks something else: node-postgres
- * parses a naive `timestamp` using the process timezone, and the Dropbox
- * sweeper's arithmetic depends on that being UTC (see the header of
- * `dropbox-sync-store.ts`). The timezone belongs to the RENDERING of a report,
- * not to the process.
+ * **Do not "fix" any of this by setting `TZ` in the Dockerfile.** The timezone
+ * belongs to the RENDERING of a report, not to the process: a report is graded
+ * against the jobsite's day, and that stays true whichever machine renders it.
+ * Moving the process changes every date in the product at once, including the
+ * ones this module pins on purpose.
+ *
+ * This rule used to be justified by the Dropbox sweeper's arithmetic depending
+ * on the process timezone being UTC. It no longer does: since the sweeper's
+ * statements send epoch milliseconds, no timezone survives that wire (see
+ * `dropbox-sync-row.ts`). The rule stands on the reason above, which is the
+ * one it should always have stood on.
  */
 
 /**

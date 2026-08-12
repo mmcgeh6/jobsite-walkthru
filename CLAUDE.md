@@ -133,9 +133,11 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 - **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
   hand-rolled REST on purpose: both `DropboxUploader` methods take an
   `AbortSignal`, the runner's whole liveness argument rests on that deadline, and
-  the SDK's generated methods take no per-call request options. The client is
-  also not yet wired into `index.ts`, which is deliberate; see the header of
-  `dropbox-sync-runner.ts`.
+  the SDK's generated methods take no per-call request options. The sweeper that
+  uses it runs in production on a 30 second tick, started from `index.ts` through
+  `dropbox-sync-boot.ts`, so a change here writes into the client's own storage.
+  This bullet said "not yet wired into `index.ts`" for a day after it was, which
+  is how a change to that path gets sized as touching nothing live.
 
 ## Gotchas
 
@@ -373,12 +375,21 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   precisely because of that. What is left in SQL is still real: the marking
   statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
   gate applies every committed migration to PGlite and then runs those
-  statements. It also greps `dropbox-sync-store.ts` for fifteen load-bearing
+  statements. It also greps `dropbox-sync-store.ts` for the load-bearing
   fragments of the statements it copied, so lowering the failure cap, dropping
   the `LIMIT` or deleting the `ON CONFLICT` guard fails the gate instead of
   silently testing a stale copy. Fragments, not whole statements: a clause
   outside that list can still drift, which is why the list is long and why
   adding a clause to the store means adding a fragment to the gate.
+
+  **It cannot see the driver, and that is where the sweeper actually broke.**
+  The gate talks to PGlite through PGlite's own client, so it measures what
+  Postgres computes and never what `pg` under drizzle hands back. Its section 7
+  is titled "the timezone boundary, which is where the driver bites" and still
+  passed throughout the day production delivered nothing. That layer is covered
+  by `src/lib/drizzle-raw-sql-types.test.ts` in the normal suite instead. When
+  adding a guarantee here, ask first whether it needs a database at all: a check
+  that does not is worth far more in vitest than in a gate nobody runs.
 
   **Its section 3 does not prove the concurrency case**, and says so in its own
   comment. PGlite is a single embedded backend, so the interleaving that the
@@ -398,9 +409,41 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
 
   It exits 2 with a loud message when it cannot find one. Run it under
   `TZ=America/Chicago` as well as the default: the client is in Houston, and
-  section 7 exists because node-postgres parses a naive `timestamp` using the
-  process timezone, so the sweeper's arithmetic goes negative and nothing ever
-  syncs.
+  section 7 exercises the hazard that survives, which is a SQL-side one.
+  `EXTRACT(EPOCH FROM ...)` on a naive `timestamp` reads it in the SESSION
+  timezone, so the `AT TIME ZONE 'UTC'` cast inside the extraction is what
+  makes the number an instant rather than a wall clock reading. Under UTC the
+  uncast version measures identical and the section says so and skips.
+
+  That section used to be justified by node-postgres parsing a naive
+  `timestamp` with the process timezone. True of pg-types in isolation, and not
+  what happens on this path: see the `db.execute()` entry below.
+
+- **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
+  and a cast will not save you.** drizzle's node-postgres driver replaces
+  `types.getTypeParser` on the config it hands to `pg`, and for `date`,
+  `timestamp`, `timestamptz` and `interval` its replacement returns the raw
+  text; drizzle's own column mappers convert afterwards, and raw SQL has no
+  column mappers. So `row["updated_at"] as Date` compiles, ships, and throws
+  `getTime is not a function` on first use. It did: the Dropbox sweeper crashed
+  on every tick for a day and delivered nothing, while the type checker, the
+  full suite and the PGlite gate were all green, because the failure is in a
+  layer none of them touch.
+
+  Two consequences worth carrying:
+  - **Send numbers across, not instants.** The sweeper's statements select
+    `EXTRACT(EPOCH FROM (col AT TIME ZONE 'UTC')) * 1000` and convert through
+    `dropbox-sync-row.ts`, which throws rather than yielding an Invalid Date.
+    An Invalid Date is the dangerous outcome here: it answers `getTime()` with
+    NaN, every comparison against NaN is false, and the sweeper would then find
+    nothing eligible for ever with no error at all. The `AT TIME ZONE 'UTC'`
+    inside is still load-bearing, because `EXTRACT` on a naive `timestamp`
+    reads it in the session timezone.
+  - **Anything a raw statement maps belongs in a module the suite can import.**
+    Nothing under `pnpm run test` imports `dropbox-sync-store.ts`, so while the
+    mapping lived inside it, restoring the cast left all 900 api-server tests
+    green. `src/lib/drizzle-raw-sql-types.test.ts` pins the driver behaviour
+    itself against a stub client, so a drizzle bump that changes it goes red.
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).

@@ -149,15 +149,15 @@ const MARK = `${MARK_UNGUARDED}
 
 const CANDIDATES = `
     SELECT s.report_id,
-           (s.behind_since AT TIME ZONE 'UTC') AS behind_since,
+           (EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000) AS behind_since_ms,
            s.dropbox_path,
            s.permanent_failures,
            s.transient_failures,
            r.revision   AS report_revision,
            r.project_id AS project_id,
-           (r.updated_at AT TIME ZONE 'UTC')   AS report_updated_at,
-           p.name     AS project_name,
-           now()      AS db_now
+           (EXTRACT(EPOCH FROM (r.updated_at AT TIME ZONE 'UTC')) * 1000)   AS report_updated_at_ms,
+           p.name       AS project_name,
+           (EXTRACT(EPOCH FROM now()) * 1000)                               AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
@@ -244,15 +244,50 @@ section("0. the statements here still match the ones the server runs");
       "AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}",
     ],
     ["candidates: the window is bounded by the caller", "LIMIT ${limit}"],
+    // These three are epoch MILLISECONDS, not instants, and the change was a
+    // production incident rather than a preference. drizzle's node-postgres
+    // driver returns every temporal column from `db.execute()` as a raw
+    // string, so the old spelling handed the runner text under an `as Date`
+    // cast and the sweeper threw on its first candidate for a day. A number
+    // has nothing to parse and carries no timezone.
+    //
+    // `AT TIME ZONE 'UTC'` stays inside the extraction and is still the thing
+    // section 7 below is about: EXTRACT on a naive timestamp reads it in the
+    // session timezone.
     [
-      "candidates: behind_since is read as an absolute instant",
-      '${utcInstant(sql.raw("s.behind_since"))} AS behind_since',
+      "candidates: behind_since is read as epoch milliseconds",
+      '${epochMs(sql.raw("s.behind_since"))} AS behind_since_ms',
     ],
     [
-      "candidates: updated_at is read as an absolute instant",
-      '${utcInstant(sql.raw("r.updated_at"))} AS report_updated_at',
+      "candidates: updated_at is read as epoch milliseconds",
+      '${epochMs(sql.raw("r.updated_at"))} AS report_updated_at_ms',
     ],
-    ["candidates: the clock is the database clock", "now() AS db_now"],
+    [
+      "candidates: the clock is the database clock",
+      "${DB_NOW_EPOCH_MS} AS db_now_ms",
+    ],
+    [
+      "the epoch helper still casts before extracting",
+      "sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`",
+    ],
+    // The JS half of the same statement. It is only two fragments because the
+    // mapping itself was moved to `dropbox-sync-row.ts`, where the vitest suite
+    // reaches it: while it lived inline here, restoring `as Date` reproduced
+    // the outage with all 900 api-server tests green, and only this gate caught
+    // it. A manual gate is not a gate on a Tuesday, so what these two protect
+    // is the DELEGATION rather than the conversion.
+    [
+      "candidates: rows go through the tested mapper, never an inline cast",
+      "candidates: rows.map(mapCandidateRow),",
+    ],
+    [
+      "candidates: the clock goes through the tested mapper too",
+      "now: candidateBatchNow(rows),",
+    ],
+    [
+      "the database clock helper still means what this gate copies",
+      "const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`",
+    ],
     [
       "claim: the lease is the exclusion",
       "AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}",
@@ -485,8 +520,22 @@ check(
   candidates.map((c) => c.report_id).join(","),
 );
 check(
-  "the database clock comes back on every row",
-  candidates.length > 0 && candidates.every((c) => c.db_now instanceof Date),
+  // A number, not an instant, and the assertion has to say so. The previous
+  // version of this line read `c.db_now instanceof Date` and passed here for a
+  // year while production received a string, because PGlite's own client
+  // parses what drizzle's driver refuses to. Assert the shape the store now
+  // converts, and that it converts to the right moment.
+  "the database clock comes back on every row, as epoch milliseconds",
+  candidates.length > 0 &&
+    candidates.every((c) => {
+      const ms = Number(c.db_now_ms);
+      return (
+        c.db_now_ms !== null &&
+        Number.isFinite(ms) &&
+        Math.abs(ms - Date.now()) < 60_000
+      );
+    }),
+  `db_now_ms=${candidates[0]?.db_now_ms}`,
 );
 check(
   "the project name is joined through, for the folder",
@@ -511,14 +560,26 @@ check(
   !candidates.some((c) => c.report_id === 2),
 );
 
-section("7. the timezone boundary, which is where the driver bites");
+section("7. the SQL-side timezone boundary (NOT the driver, see below)");
 {
-  // node-postgres parses `timestamp` (OID 1114) using the NODE PROCESS
-  // timezone and `timestamptz` (1184) as an absolute instant. The runner
-  // subtracts a column-derived time from a now()-derived time, so a naive read
-  // is wrong by the process offset. West of UTC it goes NEGATIVE and nothing
-  // ever syncs, silently. Run this whole gate under `TZ=America/Chicago` as
-  // well as UTC; the client is in Houston.
+  // WHAT THIS SECTION PROVES, and what it does not, stated before the checks
+  // rather than after them. An earlier version opened by asserting that
+  // node-postgres parses a naive `timestamp` with the process timezone and
+  // that the sweeper's arithmetic therefore depends on the process being UTC.
+  // That is true of pg-types in isolation and false of the path the store
+  // takes: drizzle replaces the parser and hands back raw text, so between
+  // 2026-08-11 and 2026-08-12 the sweeper crashed every thirty seconds while
+  // THIS SECTION PASSED, under a heading that claimed to cover the driver.
+  //
+  // What survives, and what the checks below actually measure: `EXTRACT` and
+  // `AT TIME ZONE` on a naive `timestamp` are evaluated in the SESSION
+  // timezone, so the cast inside `epochMs` is what makes the number an
+  // absolute instant. Run the whole gate under `TZ=America/Chicago` as well as
+  // UTC; the client is in Houston, and under UTC the uncast version measures
+  // identical and proves nothing.
+  //
+  // The driver layer is pinned by `src/lib/drizzle-raw-sql-types.test.ts`, in
+  // the normal vitest suite, because it needs no database.
   const row = (
     await q(`
     SELECT r.updated_at                      AS naive,
@@ -552,9 +613,23 @@ section("7. the timezone boundary, which is where the driver bites");
     );
   }
 
-  // The engine above is PGlite. The thing that actually runs in production is
-  // node-postgres, so assert its parser contract directly rather than assuming
-  // the two agree.
+  // THIS SECTION CANNOT SEE THE LAYER THAT ACTUALLY FAILED, and saying so is
+  // the point of the paragraph.
+  //
+  // What follows asserts pg-types' contract, which is real and is why the
+  // `AT TIME ZONE 'UTC'` cast above exists. It is NOT what production runs.
+  // drizzle-orm's node-postgres driver replaces `types.getTypeParser` on every
+  // query config, and for date/timestamp/timestamptz/interval its replacement
+  // returns the raw string, so `db.execute()` never reaches the parser measured
+  // below. Between 2026-08-11 and 2026-08-12 the sweeper therefore received
+  // text under an `as Date` cast and threw on its first candidate, every thirty
+  // seconds, while THIS GATE PASSED.
+  //
+  // That layer is pinned by `src/lib/drizzle-raw-sql-types.test.ts`, which
+  // interrogates the installed drizzle with a stub client. It belongs in the
+  // vitest suite rather than here, because it needs no database at all: a gate
+  // nobody can run without installing PGlite is the wrong home for a guarantee
+  // that costs nothing to check on every push.
   try {
     const require = (await import("module")).createRequire(import.meta.url);
     // pnpm isolates node_modules, so pg-types is only reachable through its
@@ -570,7 +645,7 @@ section("7. the timezone boundary, which is where the driver bites");
     const tzParsed = pgTypes.getTypeParser(1184)("2026-08-04 12:00:00+00");
     const skewMin = (naiveParsed.getTime() - tzParsed.getTime()) / 60000;
     check(
-      "node-postgres skews naive timestamps by exactly the process offset",
+      "pg-types alone skews naive timestamps by the process offset (NOT the path db.execute takes)",
       skewMin === offsetMinutes,
       `skew=${skewMin}min offset=${offsetMinutes}min`,
     );

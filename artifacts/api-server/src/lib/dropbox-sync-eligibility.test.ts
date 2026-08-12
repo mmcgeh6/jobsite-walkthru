@@ -257,3 +257,44 @@ describe("decideSyncEligibility", () => {
     });
   });
 });
+
+describe("the input guard", () => {
+  const valid = {
+    updatedAt: new Date("2026-08-12T20:00:00Z"),
+    behindSince: new Date("2026-08-12T19:00:00Z"),
+    now: new Date("2026-08-12T20:05:00Z"),
+  };
+
+  it("names the field and the type when a raw SQL string arrives", () => {
+    // The production shape: drizzle's driver returns a timestamp as text and
+    // the store used to cast it. The old failure was
+    // `input.now.getTime is not a function`, from inside the arithmetic.
+    expect(() =>
+      decideSyncEligibility({
+        ...valid,
+        now: "2026-08-12 20:05:00+00" as unknown as Date,
+      }),
+    ).toThrow(/needs a valid Date for now, got string/);
+  });
+
+  it("rejects an Invalid Date, which does answer getTime", () => {
+    // The dangerous half. NaN compares false against everything, so this would
+    // make every report ineligible for ever rather than raising anything.
+    expect(() =>
+      decideSyncEligibility({ ...valid, updatedAt: new Date("nonsense") }),
+    ).toThrow(/needs a valid Date for updatedAt, got an Invalid Date/);
+  });
+
+  it("checks behindSince too, but still allows a real null", () => {
+    expect(() =>
+      decideSyncEligibility({
+        ...valid,
+        behindSince: 0 as unknown as Date,
+      }),
+    ).toThrow(/needs a valid Date for behindSince/);
+
+    expect(() =>
+      decideSyncEligibility({ ...valid, behindSince: null }),
+    ).not.toThrow();
+  });
+});

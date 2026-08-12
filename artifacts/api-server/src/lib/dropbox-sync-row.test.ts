@@ -1,0 +1,333 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  candidateBatchNow,
+  instantFromEpochMs,
+  mapCandidateRow,
+  nullableInstantFromEpochMs,
+} from "./dropbox-sync-row";
+
+describe("instantFromEpochMs", () => {
+  it("reads the string pg returns for a numeric column", () => {
+    // `pg` hands back `numeric` as a string to avoid losing precision, so the
+    // string case is the NORMAL one here rather than a defensive extra.
+    expect(instantFromEpochMs("1786567155064", "db_now").toISOString()).toBe(
+      "2026-08-12T20:39:15.064Z",
+    );
+  });
+
+  it("reads the exact shape EXTRACT produces, decimals and all", () => {
+    // Measured against a real engine by the PGlite gate, not imagined:
+    // `EXTRACT(EPOCH FROM ...)` yields numeric with six decimal places, so the
+    // value on the wire is "1786567155064.000000" rather than a bare integer.
+    // A parseInt-style conversion would work here and lose the fraction on a
+    // clock that has one; Number does not.
+    expect(
+      instantFromEpochMs("1786567155064.000000", "db_now").toISOString(),
+    ).toBe("2026-08-12T20:39:15.064Z");
+    expect(
+      instantFromEpochMs("1786567155064.789", "db_now").toISOString(),
+    ).toBe("2026-08-12T20:39:15.064Z");
+  });
+
+  it("reads a plain number too", () => {
+    expect(instantFromEpochMs(1786567155064, "db_now").toISOString()).toBe(
+      "2026-08-12T20:39:15.064Z",
+    );
+  });
+
+  it("keeps millisecond precision, which the quiet period is measured in", () => {
+    // Truncating to seconds would move every comparison by up to 999ms. The
+    // quiet period is 120000ms, so it would not break the feature and would
+    // make the boundary tests here unreproducible.
+    expect(instantFromEpochMs("1786567155064", "db_now").getTime() % 1000).toBe(
+      64,
+    );
+  });
+
+  it("throws on the exact value that took production down", () => {
+    // The raw timestamptz text drizzle's parser override returns. Reaching
+    // decideSyncEligibility, this produced `input.now.getTime is not a
+    // function` every thirty seconds for a day.
+    expect(() =>
+      instantFromEpochMs("2026-08-12 20:39:15.064+00", "db_now"),
+    ).toThrow(/not a plain decimal/);
+  });
+
+  it("throws rather than returning an Invalid Date", () => {
+    // The whole reason this function exists. An Invalid Date compares false
+    // against everything, so returning one would make every report ineligible
+    // for ever with no error: silent starvation instead of a loud stop.
+    for (const bad of [undefined, null, {}, [], true, new Date()]) {
+      expect(() => instantFromEpochMs(bad, "db_now")).toThrow(TypeError);
+    }
+  });
+
+  it("names the column, so a failure says which statement produced it", () => {
+    expect(() => instantFromEpochMs({}, "report_updated_at")).toThrow(
+      /report_updated_at/,
+    );
+  });
+
+  it("refuses a number a Date cannot hold", () => {
+    // 8.64e15 is the last representable instant; one more is an Invalid Date.
+    expect(() => instantFromEpochMs(8.64e15 + 1, "db_now")).toThrow(
+      /outside the range/,
+    );
+    expect(instantFromEpochMs(8.64e15, "db_now").getTime()).toBe(8.64e15);
+  });
+
+  it("refuses NaN and Infinity, which Number() produces from junk", () => {
+    // Text is rejected by shape before Number ever sees it; a raw number has
+    // no shape to check, so the finite guard is what catches Infinity. Two
+    // different guards, asserted separately so neither can be deleted quietly.
+    expect(() => instantFromEpochMs("not a number", "db_now")).toThrow(
+      /not a plain decimal/,
+    );
+    expect(() => instantFromEpochMs(Infinity, "db_now")).toThrow(
+      /not a finite number/,
+    );
+    expect(() => instantFromEpochMs(NaN, "db_now")).toThrow(
+      /not a finite number/,
+    );
+  });
+});
+
+describe("nullableInstantFromEpochMs", () => {
+  it("passes a real SQL NULL through, because a missing anchor is a real answer", () => {
+    expect(nullableInstantFromEpochMs(null, "behind_since")).toBeNull();
+  });
+
+  it("does NOT treat an absent column as null", () => {
+    // pg returns null for a SQL NULL and never undefined, so the two are
+    // distinguishable and mean different things: undefined means somebody
+    // renamed the alias. Folding it into null would read a typo as "no
+    // anchor", the one value the ceiling rule can never fire on, and the
+    // report would starve for ever. This test pinned the wrong behaviour
+    // until review caught it.
+    expect(() => nullableInstantFromEpochMs(undefined, "behind_since")).toThrow(
+      /not in the row at all/,
+    );
+  });
+
+  it("still refuses a bad non-null value", () => {
+    // Without this, a null-tolerant column becomes the hole where a bad value
+    // is quietly read as "absent" and the ceiling never fires.
+    expect(() =>
+      nullableInstantFromEpochMs("2026-08-12 20:39:15+00", "behind_since"),
+    ).toThrow(TypeError);
+  });
+
+  it("converts a present value identically", () => {
+    expect(
+      nullableInstantFromEpochMs(
+        "1786567155064",
+        "behind_since",
+      )?.toISOString(),
+    ).toBe("2026-08-12T20:39:15.064Z");
+  });
+});
+
+describe("mapCandidateRow", () => {
+  /**
+   * The row shape a real Postgres actually produces, taken from the PGlite gate
+   * rather than invented: numeric arrives as a string with six decimal places,
+   * integers arrive as numbers, and the naive columns are already epoch
+   * milliseconds because the statement extracted them.
+   */
+  const row = {
+    report_id: 11,
+    report_revision: 13,
+    project_id: 8,
+    report_updated_at_ms: "1786567155064.000000",
+    behind_since_ms: "1786567149616.000000",
+    dropbox_path: null,
+    project_name: "Willow Bend",
+    permanent_failures: 0,
+    transient_failures: 0,
+  };
+
+  it("converts both timestamps to the instants they name", () => {
+    const mapped = mapCandidateRow(row);
+    expect(mapped.reportUpdatedAt.toISOString()).toBe(
+      "2026-08-12T20:39:15.064Z",
+    );
+    expect(mapped.behindSince?.toISOString()).toBe("2026-08-12T20:39:09.616Z");
+  });
+
+  it("produces values the runner can do arithmetic on", () => {
+    // The assertion that was missing. `as Date` satisfies every type check and
+    // fails exactly here, which is what production did every thirty seconds.
+    //
+    // Number.isFinite and an exact value, NOT `typeof x.getTime() === "number"`:
+    // an Invalid Date answers getTime() with NaN, whose typeof IS "number", so
+    // the weaker spelling passes on the one value that would silently make
+    // every report ineligible for ever. Caught in review, not by reading.
+    const mapped = mapCandidateRow(row);
+    expect(Number.isFinite(mapped.reportUpdatedAt.getTime())).toBe(true);
+    expect(mapped.reportUpdatedAt.getTime()).toBe(1786567155064);
+    expect(Number.isFinite(mapped.behindSince!.getTime())).toBe(true);
+    expect(mapped.behindSince!.getTime()).toBe(1786567149616);
+  });
+
+  it("carries the rest of the row through unchanged", () => {
+    expect(mapCandidateRow(row)).toMatchObject({
+      reportId: 11,
+      reportRevision: 13,
+      projectId: 8,
+      dropboxPath: null,
+      projectName: "Willow Bend",
+      permanentFailures: 0,
+      transientFailures: 0,
+    });
+  });
+
+  it("allows a null anchor, because the runner reports that case", () => {
+    expect(mapCandidateRow({ ...row, behind_since_ms: null }).behindSince).toBe(
+      null,
+    );
+  });
+
+  it("throws if the statement ever hands back a raw timestamp again", () => {
+    // A regression in the SQL half rather than the JS half: drop the EXTRACT
+    // and the column comes back as drizzle's raw string.
+    expect(() =>
+      mapCandidateRow({
+        ...row,
+        report_updated_at_ms: "2026-08-12 20:39:15.064+00",
+      }),
+    ).toThrow(/report_updated_at/);
+  });
+});
+
+describe("candidateBatchNow", () => {
+  it("uses the database clock when there are rows", () => {
+    expect(
+      candidateBatchNow([{ db_now_ms: "1786567155064.000000" }]).toISOString(),
+    ).toBe("2026-08-12T20:39:15.064Z");
+  });
+
+  it("falls back to the process clock only when the batch is empty", () => {
+    // Honest rather than a guess: an empty batch is the idle path and the
+    // runner returns before reading this.
+    const before = Date.now();
+    const now = candidateBatchNow([]).getTime();
+    expect(now).toBeGreaterThanOrEqual(before);
+    expect(now).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("throws rather than silently falling back when a row has no clock", () => {
+    // The dangerous middle case. Falling back here would compare the database's
+    // timestamps against the process clock, which is the skew this whole area
+    // exists to keep out.
+    expect(() => candidateBatchNow([{ report_id: 11 }])).toThrow(/db_now/);
+  });
+});
+
+describe("values Number() accepts but a database never sends", () => {
+  // Found in review, verified by probe. Number is not a decimal parser: every
+  // one of these is finite, so an isFinite-only guard reads them as instants.
+  it.each([
+    ["", "empty column"],
+    ["   ", "whitespace"],
+    ["\n", "a newline"],
+    ["0x10", "hex"],
+    ["1e3", "scientific notation"],
+  ])("refuses %o (%s) rather than reading it as 1970", (bad) => {
+    expect(() => instantFromEpochMs(bad, "db_now")).toThrow(
+      /not a plain decimal/,
+    );
+  });
+
+  it("names why 1970 would be the dangerous answer, in both directions", () => {
+    // Documenting the stake the assertions above protect: an empty db_now
+    // makes settledFor hugely negative and nothing is ever eligible again; an
+    // empty updated_at makes it hugely positive and the report uploads
+    // mid-edit. Neither throws anywhere downstream.
+    expect(Number("")).toBe(0);
+    expect(new Date(Number("")).getUTCFullYear()).toBe(1970);
+  });
+
+  it("still accepts the fraction EXTRACT really emits", () => {
+    expect(() =>
+      instantFromEpochMs("1786567155064.000000", "db_now"),
+    ).not.toThrow();
+    expect(() => instantFromEpochMs("-1786567155064", "db_now")).not.toThrow();
+  });
+});
+
+describe("columns that are not timestamps", () => {
+  const row = {
+    report_id: 11,
+    report_revision: 13,
+    project_id: 8,
+    report_updated_at_ms: "1786567155064.000000",
+    behind_since_ms: "1786567149616.000000",
+    dropbox_path: null,
+    project_name: "Willow Bend",
+    permanent_failures: 0,
+    transient_failures: 0,
+  };
+
+  it("refuses a missing id instead of carrying NaN into the claim", () => {
+    // NaN travels: `WHERE report_id = NaN` matches nothing, and the tick
+    // reports a lost race rather than a broken statement.
+    const { report_id: _omitted, ...withoutId } = row;
+    expect(() => mapCandidateRow(withoutId)).toThrow(/report_id/);
+  });
+
+  it("refuses a missing project name, which would name a folder 'undefined'", () => {
+    // Not cosmetic: the project name is half the Dropbox folder name, so this
+    // would create `undefined-8` in the client's own storage and report success.
+    const { project_name: _omitted, ...withoutName } = row;
+    expect(() => mapCandidateRow(withoutName)).toThrow(/project_name/);
+  });
+
+  it("refuses a behind_since column that is absent rather than null", () => {
+    // Absent means somebody renamed the alias. Reading it as "no anchor" is
+    // the one value the ceiling can never fire on, so the report would starve.
+    const { behind_since_ms: _omitted, ...withoutAnchor } = row;
+    expect(() => mapCandidateRow(withoutAnchor)).toThrow(/behind_since/);
+  });
+
+  it("still accepts a real SQL NULL anchor", () => {
+    expect(mapCandidateRow({ ...row, behind_since_ms: null }).behindSince).toBe(
+      null,
+    );
+  });
+
+  it("refuses a dropbox_path that is neither text nor null", () => {
+    expect(() => mapCandidateRow({ ...row, dropbox_path: 7 })).toThrow(
+      /dropbox_path/,
+    );
+  });
+});
+
+describe("whole-number columns get the same plain-decimal rule", () => {
+  const row = {
+    report_id: 11,
+    report_revision: 13,
+    project_id: 8,
+    report_updated_at_ms: "1786567155064.000000",
+    behind_since_ms: "1786567149616.000000",
+    dropbox_path: null,
+    project_name: "Willow Bend",
+    permanent_failures: 0,
+    transient_failures: 0,
+  };
+
+  it.each(["", "   ", "0x10", "1e3", "1.5"])(
+    "refuses report_id %o, which Number() would accept",
+    (bad) => {
+      // These decide which report is uploaded and which folder it lands in, so
+      // the exemption an earlier version of wholeNumber gave itself mattered.
+      expect(() => mapCandidateRow({ ...row, report_id: bad })).toThrow(
+        /report_id/,
+      );
+    },
+  );
+
+  it("still accepts an integer sent as text, which pg does for bigint", () => {
+    expect(mapCandidateRow({ ...row, report_id: "11" }).reportId).toBe(11);
+  });
+});

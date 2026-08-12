@@ -5,6 +5,12 @@ import {
   MAX_PERMANENT_SYNC_FAILURES,
 } from "@workspace/db";
 
+import {
+  candidateBatchNow,
+  mapCandidateRow,
+  nullableWholeNumber,
+} from "./dropbox-sync-row";
+
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
  *
@@ -30,26 +36,58 @@ import {
  */
 
 /**
- * THE TIMEZONE CONVENTION, which is load-bearing and was a real bug.
+ * THE TIMEZONE CONVENTION, which is load-bearing and has now been a real bug
+ * twice, in two different layers.
  *
  * Every timestamp column in this schema is `timestamp` (no zone), matching
- * `reports`. That is fine as storage and it is a trap at the driver boundary:
- * node-postgres parses `timestamp` (OID 1114) using the NODE PROCESS timezone
- * and `timestamptz` (OID 1184) as an absolute instant. Measured with this
- * repo's own pg-types@2.2.0: the naive string `2026-08-04 12:00:00` parses to
- * `12:00Z` under TZ=UTC and to `17:00Z` under TZ=America/Chicago, while the same
- * moment as timestamptz parses to `12:00Z` in both.
+ * `reports`. That is fine as storage and it is a trap at the driver boundary,
+ * but NOT the trap an earlier version of this comment described, and the
+ * difference cost a day of production. What that version said was that
+ * node-postgres parses `timestamp` (OID 1114) using the node process timezone.
+ * That is true of pg-types in isolation and false of the path taken here:
+ * drizzle-orm's node-postgres driver replaces `types.getTypeParser` on every
+ * query config it builds, and for `date`, `timestamp`, `timestamptz` and
+ * `interval` its replacement returns THE RAW STRING. drizzle's own column
+ * mappers convert afterwards, and `db.execute()` has no column mappers.
  *
- * The runner subtracts a column-derived time from a `now()`-derived time, so
- * under any non-UTC process timezone that subtraction is wrong by the offset.
- * West of UTC it goes NEGATIVE, `quietElapsed` is never true, the ceiling never
- * fires, and NOT ONE REPORT EVER SYNCS, silently. That is the same starvation
- * failure this design killed three times in SQL, coming back through the
- * driver. The client is in Houston, so `TZ=America/Chicago` is exactly the value
- * somebody eventually sets.
+ * So a hand written statement here never receives a Date at all, wrongly zoned
+ * or otherwise. It receives text, under a `as Date` cast that TypeScript does
+ * not check at run time, and the first `.getTime()` throws. Live from
+ * 2026-08-11 to 2026-08-12: the sweeper threw on the first candidate it ever
+ * had, every thirty seconds, and delivered nothing.
+ * `drizzle-raw-sql-types.test.ts` measures that driver behaviour against the
+ * installed version so a bump cannot restore it quietly.
  *
- * Production is only accidentally safe: the Dockerfile sets no TZ and
- * node:22-bookworm-slim defaults to UTC. Accident is not a guarantee.
+ * The original hazard is still real underneath, and it is why the fix is not
+ * simply `new Date(theString)`. Text for a naive column carries NO OFFSET, and
+ * `new Date("2026-08-04 12:00:00")` is read as LOCAL time. The runner subtracts
+ * a column-derived time from a `now()`-derived time, so west of UTC that
+ * subtraction would go NEGATIVE, `quietElapsed` would never be true, the
+ * ceiling would never fire, and NOT ONE REPORT WOULD EVER SYNC, silently. That
+ * is the same starvation failure this design killed three times in SQL.
+ *
+ * All of that is stated in the conditional on purpose: it describes the
+ * REJECTED fix, not the shipped one. Today's statements parse no timestamp
+ * text at all, so the NODE process timezone cannot reach this arithmetic. Had
+ * the fix been `new Date(theString)`, production would have been safe only by
+ * accident, because the Dockerfile sets no TZ and node:22-bookworm-slim
+ * defaults to UTC, while the client is in Houston and `TZ=America/Chicago` is
+ * exactly the value somebody eventually sets.
+ *
+ * ONE COUPLING SURVIVES, AND IT IS THE DATABASE SESSION, NOT THE PROCESS.
+ * `routes/reports.ts` bumps `updated_at` with a bare `sql`now()``, and casting
+ * a timestamptz into a naive `timestamp` column uses the SESSION TimeZone,
+ * while `epochMs` above reads it back as UTC. The two agree only while the
+ * session is UTC. Measured against the production database on 2026-08-12:
+ * `current_setting('TimeZone')` is `UTC`, the server default is `UTC`, and
+ * `now()::timestamp` equals `now() AT TIME ZONE 'UTC'` to the microsecond. So
+ * this is correct today and it rests on a setting nothing in this repo pins.
+ *
+ * Deliberately not fixed here. Changing every writer of `updated_at`, plus the
+ * column default, is a schema-wide convention change and this is a production
+ * outage fix; doing both in one diff makes neither reviewable. It has its own
+ * card. If you are here because reports are being delivered mid-edit, check
+ * the session timezone first.
  *
  * So the boundary is explicit in both directions, and every statement below
  * uses these rather than a bare `now()`:
@@ -57,16 +95,26 @@ import {
  *  - WRITING a naive column: `DB_NOW_NAIVE`, which is UTC wall-clock regardless
  *    of the session TimeZone. Drizzle's own mapper writes `toISOString()`, so
  *    this matches what the ORM path already stores.
- *  - READING one for arithmetic: `utcInstant(col)`, which hands the driver a
- *    timestamptz so it parses an absolute instant.
+ *  - READING one for arithmetic: `epochMs(col)`, which sends a NUMBER across
+ *    the wire. Nothing is parsed and no timezone survives the trip, which is
+ *    the only shape immune to both of the failures above. `AT TIME ZONE 'UTC'`
+ *    stays inside it and is still load bearing: `EXTRACT(EPOCH FROM ...)` on a
+ *    naive `timestamp` reads it in the SESSION timezone, so the cast is what
+ *    makes the number an instant rather than a wall clock reading.
  *  - COMPARING one to a JS Date parameter: cast the PARAMETER down rather than
  *    the column, so an index on the column stays usable.
+ *
+ * Converting the number back is `dropbox-sync-row.ts`, which throws rather than
+ * yielding an Invalid Date. Read its header before changing any of this.
  */
 const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`;
 
-/** Read a naive column as an absolute instant. See DB_NOW_NAIVE. */
-const utcInstant = (column: ReturnType<typeof sql.raw>) =>
-  sql`(${column} AT TIME ZONE 'UTC')`;
+/** The database clock as epoch milliseconds. See the convention above. */
+const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`;
+
+/** Read a naive column as epoch milliseconds. See DB_NOW_NAIVE. */
+const epochMs = (column: ReturnType<typeof sql.raw>) =>
+  sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /** One report the sweeper could work on, with everything it needs to decide. */
 export interface SyncCandidate {
@@ -173,13 +221,18 @@ export interface DropboxSyncStore {
  * `synced_revision = 4`, so the improved rendering reaches the app and the
  * download route and never reaches the client's Dropbox folder.
  *
+ * THE GAP IS LIVE. This paragraph used to close with "this sweeper is not
+ * wired into `index.ts` yet, so today the gap has no consequence"; it is wired
+ * (`index.ts:99`) and has been ticking in production since 2026-08-11, so a
+ * renderer improvement reaches the app and the download route and silently
+ * never reaches the general contractor's folder.
+ *
  * Not fixed here because the fix is a second column on this table plus the same
- * comparison in three statements plus fifteen more fragments in the gate, and
- * this sweeper is not wired into `index.ts` yet, so today the gap has no
- * consequence. The card that turns the sweeper on owns closing it, and closing
- * it means recording the layout version alongside `synced_revision` and
- * comparing both. Stated here rather than in a card alone because this comment
- * is what the person writing that statement will actually be reading.
+ * comparison in three statements plus its own entries in the gate's fragment
+ * list. Closing it means recording the layout version alongside
+ * `synced_revision` and comparing both. Stated here rather than in a card alone
+ * because this comment is what the person writing that statement will actually
+ * be reading.
  */
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`
@@ -222,15 +275,15 @@ async function listCandidates(
 ): Promise<SyncCandidateBatch> {
   const result = await db.execute(sql`
     SELECT s.report_id,
-           ${utcInstant(sql.raw("s.behind_since"))}  AS behind_since,
+           ${epochMs(sql.raw("s.behind_since"))}  AS behind_since_ms,
            s.dropbox_path,
            s.permanent_failures,
            s.transient_failures,
            r.revision   AS report_revision,
            r.project_id AS project_id,
-           ${utcInstant(sql.raw("r.updated_at"))}    AS report_updated_at,
-           p.name     AS project_name,
-           now()      AS db_now
+           ${epochMs(sql.raw("r.updated_at"))}    AS report_updated_at_ms,
+           p.name       AS project_name,
+           ${DB_NOW_EPOCH_MS}                    AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
@@ -244,20 +297,22 @@ async function listCandidates(
 
   const rows = result.rows as Array<Record<string, unknown>>;
 
+  // Mapped in dropbox-sync-row.ts, not here, and that is not a style choice:
+  // nothing in `pnpm run test` imports this file, so a mapping written inline
+  // is a mapping no assertion reaches. Converted, never cast; `as Date` on
+  // these three is what took delivery down for a day.
+  // A throw here takes the WHOLE tick, not one report, and that is the right
+  // granularity rather than an oversight. Every column above is produced by
+  // the same expression for every row, so a value this mapper rejects means
+  // the STATEMENT is wrong, not that one report is odd; the only genuinely
+  // per-row variation is a null `behind_since`, which is a value the mapper
+  // accepts. Skipping bad rows individually would turn "the statement broke"
+  // into twenty-five log lines and a sweeper that delivers nothing while
+  // reporting progress, which is the shape of the outage this file just had.
   return {
-    candidates: rows.map((row) => ({
-      reportId: Number(row["report_id"]),
-      reportRevision: Number(row["report_revision"]),
-      projectId: Number(row["project_id"]),
-      reportUpdatedAt: row["report_updated_at"] as Date,
-      behindSince: (row["behind_since"] as Date | null) ?? null,
-      dropboxPath: (row["dropbox_path"] as string | null) ?? null,
-      projectName: String(row["project_name"]),
-      permanentFailures: Number(row["permanent_failures"]),
-      transientFailures: Number(row["transient_failures"]),
-    })),
+    candidates: rows.map(mapCandidateRow),
     // Every row carries the same value; with no rows there is nothing to time.
-    now: (rows[0]?.["db_now"] as Date | undefined) ?? new Date(),
+    now: candidateBatchNow(rows),
   };
 }
 
@@ -317,9 +372,15 @@ async function readPdfRevision(reportId: number): Promise<number | null> {
     SELECT pdf_revision FROM reports WHERE id = ${reportId}
   `);
   const row = (result.rows as Array<Record<string, unknown>>)[0];
+  // No row means no such report. `undefined` INSIDE a row means the column is
+  // not in the SELECT any more, which is a different thing and must not read
+  // as "no render has ever completed": syncOne classifies that as transient,
+  // transient failures never reach the permanent cap, and the report would
+  // then retry for ever behind the ceiling with only a warn line. That is the
+  // silent starvation the rest of this file was just rewritten to make loud,
+  // so this last raw read converts rather than coerces too.
   if (!row) return null;
-  const value = row["pdf_revision"];
-  return value === null || value === undefined ? null : Number(value);
+  return nullableWholeNumber(row["pdf_revision"], "pdf_revision");
 }
 
 /**
