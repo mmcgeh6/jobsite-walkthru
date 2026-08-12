@@ -40,6 +40,24 @@ const MIN_TOUCH_TARGET_PX = 44;
 // value the design notes explicitly reject would have passed.
 const MIN_ROW_GAP_PX = 8;
 
+// WCAG relative luminance and contrast ratio. Declared up here rather than next
+// to their first use, because they are `const` arrows and the dropzone section
+// on the home page samples pixels ~800 lines before the interaction-feedback
+// section does. A const is not hoisted, so the earlier call site would hit the
+// temporal dead zone and the gate would die with a ReferenceError partway
+// through a run that had already printed passes.
+const relLum = ([r, g, b]) => {
+  const f = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+};
+const ratio = (a, b) => {
+  const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
 
@@ -226,6 +244,13 @@ const ctx = await browser.newContext({
   hasTouch: true,
 });
 const page = await ctx.newPage();
+// The dropzone click handler opens a real file chooser, and the focus-ring
+// section clicks it on purpose. Headless Chromium has no dialog to show, so
+// this costs nothing today; without it, anyone who flips `headless: false` to
+// debug a failure gets a modal dialog and a run that HANGS rather than fails.
+page.on("filechooser", (chooser) => {
+  chooser.setFiles([]).catch(() => {});
+});
 const errors = [];
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -585,6 +610,339 @@ check(
     () => document.documentElement.scrollWidth > window.innerWidth,
   )),
 );
+
+// ─── The upload dropzone, as a control (card 86bbbuj8j) ────────────────────
+//
+// It used to be a div with an onClick: no role, no tab stop, no keyboard. It is
+// the only way a walkthrough enters the product and the screen offers no second
+// path to the file picker, so a keyboard or screen-reader user was simply
+// stopped. `src/pages/home-dropzone.test.tsx` proves the semantics in jsdom.
+// What is left for here is everything that needs layout and paint: the size,
+// the position, and whether the focus ring can actually be seen.
+
+const dropzone = page.locator('[data-dropzone="empty"]');
+await dropzone.waitFor({ state: "visible", timeout: 15000 });
+
+// The 44px height floor is NOT asserted here, and saying so rather than
+// implying it. The shared class list pins a 300px minimum height, so a 44px
+// conjunct cannot fail: it would read as a size guarantee for a control whose
+// size it does not constrain. What a 390px-wide phone can actually get wrong is
+// the horizontal fit, so that is what this measures. The height is still
+// printed, so a reader sees it even though nothing gates it.
+const dropzoneBox = await dropzone.boundingBox();
+check(
+  "the dropzone fits horizontally in the viewport",
+  Boolean(
+    dropzoneBox &&
+    dropzoneBox.x >= 0 &&
+    dropzoneBox.x + dropzoneBox.width <= VIEWPORT.width,
+  ),
+  dropzoneBox
+    ? `(${dropzoneBox.width.toFixed(0)}x${dropzoneBox.height.toFixed(0)} at x=${dropzoneBox.x.toFixed(0)})`
+    : "(not found)",
+);
+
+// Reached by Tab, not by calling .focus(). Scripted focus works on controls the
+// keyboard cannot reach at all: an element with tabIndex="-1" focuses happily
+// and is skipped by every Tab press, so a .focus() based assertion passes on
+// precisely the defect this card was opened for. Walking from the top of the
+// document is the only thing that proves the tab order contains it.
+// The reset is deterministic, not a hope. `document.body.focus()` alone is a
+// no-op, because body carries no tabindex, so the walk would silently start
+// from wherever the previous section left focus (the Select trigger at
+// #report-owner, which sits AFTER the dropzone in tab order) and have to wrap
+// the whole document inside the 30-press budget. A false failure waiting to
+// happen rather than a hollow pass, but the fix is one attribute.
+await page.evaluate(() => {
+  document.activeElement?.blur();
+  document.body.setAttribute("tabindex", "-1");
+  document.body.focus();
+});
+check(
+  "the tab walk starts from a known point",
+  await page.evaluate(() => document.activeElement === document.body),
+);
+let tabsUsed = 0;
+let dropzoneReached = false;
+while (tabsUsed < 30 && !dropzoneReached) {
+  await page.keyboard.press("Tab");
+  tabsUsed += 1;
+  dropzoneReached = await page.evaluate(
+    () => document.activeElement?.getAttribute("data-dropzone") === "empty",
+  );
+}
+check(
+  "the dropzone is reachable by Tab",
+  dropzoneReached,
+  dropzoneReached ? `(${tabsUsed} tab stops in)` : "(never focused in 30 tabs)",
+);
+
+// The focus ring, read as PIXELS rather than as a computed style, for the same
+// reason the interaction-feedback section does: a ring that resolves to a
+// colour two steps from the background satisfies any `!==` assertion and no
+// human can see it.
+//
+// THE SAMPLE OFFSET IS MEASURED, NOT GUESSED, AND GETTING IT WRONG IS SILENT.
+// The ring carries a 2px offset, so going out from the border box the pixels
+// are: 1-2px of offset colour (white, the page background), then the 2px ring
+// itself at 3-4px. The first version of this sampled at 2px, landed in the
+// white gap, and reported contrast 1.000 in EVERY state. That reads as "the
+// ring is missing" on the positive check and as a clean pass on the negative
+// one below, which is the worse half: a dead sample point cannot tell a ring
+// that is absent from a ring it never looked at.
+//
+// If the offset ever changes, this fails loudly rather than drifting: the
+// positive check drops to 1.000 and says so.
+const RING_SAMPLE_OFFSET_PX = 3;
+const ringSample = async () =>
+  page.evaluate((offset) => {
+    const el = document.querySelector('[data-dropzone="empty"]');
+    const r = el.getBoundingClientRect();
+    return {
+      x: Math.round(r.left - offset),
+      y: Math.round(r.top + r.height / 2),
+    };
+  }, RING_SAMPLE_OFFSET_PX);
+
+const ringPoint = await ringSample();
+const focusedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+// Taken while the ring is up. A screenshot after the click below would show the
+// unfocused control under a filename that says "focus", which is the kind of
+// artifact that gets read as evidence of the opposite of what happened.
+await page.screenshot({ path: `${OUT}/12-dropzone-focus.png` });
+await page.evaluate(() => document.activeElement?.blur());
+const blurredPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+check(
+  "the keyboard focus ring is actually visible",
+  ratio(focusedPixel, blurredPixel) >= 1.2,
+  `contrast ${ratio(focusedPixel, blurredPixel).toFixed(3)} (floor 1.200)`,
+);
+
+// And the other half: a MOUSE click must not paint it. Without this, a control
+// that shows the ring permanently passes the assertion above, and the ring
+// stops meaning "you are here" for anybody.
+await dropzone.click();
+const clickedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
+check(
+  "a mouse click does not paint the focus ring",
+  ratio(clickedPixel, blurredPixel) === 1,
+  `contrast ${ratio(clickedPixel, blurredPixel).toFixed(3)}`,
+);
+
+// ─── The project picker's popover animates from the right corner (86bbbujqt) ─
+//
+// Twenty-three arbitrary values across nine vendored components named a custom
+// property without wrapping it. Tailwind v4 emits those as a declaration whose
+// value is the bare property name, which is not a value, so the browser drops
+// the declaration and the rule does nothing at all: no error, no warning, and
+// the class still in the markup. `src/components/custom-property-syntax.test.ts`
+// proves the compiler behaviour and scans the source. Only TWO of the
+// twenty-three reach a user, and they are in DIFFERENT components: the popover
+// this picker opens, and the select content behind the report filters. Both are
+// asserted below. An earlier version of this comment said they were "both here"
+// while only the popover was covered, which is the kind of sentence that stops
+// anyone going to look.
+//
+// Asserted as a resolved value rather than "checked by eye", which is what the
+// card asked for and is not something a run can record. The eye still gets its
+// turn: the screenshot below is the artifact for that.
+
+/**
+ * Does this element's transform-origin actually come from its Radix variable,
+ * or did the declaration get dropped and leave the browser default?
+ *
+ * Percentages in transform-origin resolve to pixels once computed, so the
+ * variable has to be resolved the same way before the two can be compared. The
+ * centre is computed too, because "not the default" is the half that catches
+ * the dropped declaration: an unset transform-origin computes to the centre of
+ * the box.
+ */
+const originFromRadixVar = (locator, varName) =>
+  locator.evaluate((el, name) => {
+    const cs = getComputedStyle(el);
+    const raw = cs.getPropertyValue(name);
+    const box = el.getBoundingClientRect();
+    const resolve = (part, extent) =>
+      part.trim().endsWith("%")
+        ? (parseFloat(part) / 100) * extent
+        : parseFloat(part);
+    const parts = raw.trim().split(/\s+/).filter(Boolean);
+    const centre = `${box.width / 2}px ${box.height / 2}px`;
+    // A missing variable, an empty one, or a calc() that contains no space
+    // gives fewer than two components, and resolving `undefined` throws from
+    // inside page.evaluate. That kills the whole gate run partway through,
+    // after it has already printed passes, which reads as a crashed harness
+    // rather than as the failure it is. Returning an impossible `expected`
+    // instead lets the caller print the raw value and record a named FAIL.
+    if (parts.length !== 2) {
+      return {
+        raw: raw.trim() || "(empty)",
+        computed: cs.transformOrigin,
+        expected: "(unreadable: the Radix variable is not two components)",
+        centre,
+      };
+    }
+    return {
+      raw: raw.trim(),
+      computed: cs.transformOrigin,
+      expected: `${resolve(parts[0], box.width)}px ${resolve(parts[1], box.height)}px`,
+      centre,
+    };
+  }, varName);
+
+await page.locator("#project-picker").click();
+const popoverContent = page.locator(
+  "[data-radix-popper-content-wrapper] [data-state=open]",
+);
+await popoverContent.waitFor({ state: "visible", timeout: 5000 });
+// Past the open animation, so the sample is of the settled element.
+await page.waitForTimeout(400);
+
+const originCheck = await originFromRadixVar(
+  popoverContent,
+  "--radix-popover-content-transform-origin",
+);
+
+check(
+  "the popover's animation origin comes from Radix, not the default centre",
+  originCheck.computed === originCheck.expected &&
+    originCheck.computed !== originCheck.centre,
+  `(computed ${originCheck.computed}, from var ${originCheck.raw}; centre would be ${originCheck.centre})`,
+);
+await page.screenshot({ path: `${OUT}/13-popover-origin.png` });
+await page.keyboard.press("Escape");
+await popoverContent.waitFor({ state: "hidden", timeout: 5000 });
+
+// The other one. SelectContent carries its own transform-origin from a
+// different Radix variable, and it is rendered by all three report filters, so
+// it is at least as visible as the popover. The gate's earlier select section
+// measures max-height and viewport fit and never touched this.
+await page.locator("#report-project").click();
+const selectContent = page.locator("[data-radix-select-viewport]").first();
+await selectContent.waitFor({ state: "visible", timeout: 5000 });
+await page.waitForTimeout(400);
+const selectOrigin = await originFromRadixVar(
+  // The viewport is a child of the content element that carries the class.
+  selectContent.locator("xpath=.."),
+  "--radix-select-content-transform-origin",
+);
+check(
+  "the select's animation origin comes from Radix, not the default centre",
+  selectOrigin.computed === selectOrigin.expected &&
+    selectOrigin.computed !== selectOrigin.centre,
+  `(computed ${selectOrigin.computed}, from var ${selectOrigin.raw}; centre would be ${selectOrigin.centre})`,
+);
+await page.keyboard.press("Escape");
+await selectContent.waitFor({ state: "hidden", timeout: 5000 });
+
+// ─── The toast dismiss control (card 86bbbujd6) ────────────────────────────
+//
+// This gate reached no toast at all before, which is how a control that is
+// invisible on every touch device survived. It is driven here by dropping a
+// non-video file, which is a real user path rather than a synthetic event: the
+// same gesture a PM makes when they grab the wrong file.
+
+await page.evaluate(() => {
+  const dt = new DataTransfer();
+  dt.items.add(new File(["notes"], "notes.txt", { type: "text/plain" }));
+  const el = document.querySelector('[data-dropzone="empty"]');
+  el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+});
+
+const toastClose = page.getByRole("button", { name: /dismiss notification/i });
+const toastAppeared = await toastClose
+  .waitFor({ state: "visible", timeout: 5000 })
+  .then(() => true)
+  .catch(() => false);
+check("dropping a non-video raises a toast", toastAppeared);
+
+if (toastAppeared) {
+  const closeBox = await toastClose.boundingBox();
+  check(
+    "the toast dismiss control is a full touch target",
+    Boolean(
+      closeBox &&
+      closeBox.width >= MIN_TOUCH_TARGET_PX &&
+      closeBox.height >= MIN_TOUCH_TARGET_PX,
+    ),
+    closeBox
+      ? `(${closeBox.width.toFixed(0)}x${closeBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // THE ASSERTION THIS CARD EXISTS FOR. The control used to be fully
+  // transparent until hover, and hover never happens here: this context is
+  // created with touch emulation and `hover: none`. Opacity is read rather
+  // than inferred, because a 44px box of nothing measures exactly like a 44px
+  // button.
+  const opacity = await toastClose.evaluate(
+    (el) => getComputedStyle(el).opacity,
+  );
+  check(
+    "the toast dismiss control is visible without hover",
+    Number(opacity) >= 0.99,
+    `(opacity ${opacity})`,
+  );
+
+  // It must not sit on top of the words it is next to. The reserved right
+  // padding on the toast and the width of this control live in two different
+  // components with nothing connecting them; this is where they meet.
+  const overlap = await page.evaluate(() => {
+    const btn = document.querySelector("[toast-close]");
+    const text = btn.closest("li, [role=status]")?.querySelector("div");
+    if (!text) return null;
+    const b = btn.getBoundingClientRect();
+    const t = text.getBoundingClientRect();
+    return t.right - b.left;
+  });
+  check(
+    "the toast dismiss control does not overlap the message",
+    overlap !== null && overlap <= 0,
+    overlap === null ? "(no message found)" : `(${overlap.toFixed(0)}px)`,
+  );
+
+  await page.screenshot({ path: `${OUT}/14-toast.png` });
+  await toastClose.click();
+  check(
+    "tapping it dismisses the toast",
+    await toastClose
+      .waitFor({ state: "hidden", timeout: 5000 })
+      .then(() => true)
+      .catch(() => false),
+  );
+}
+
+// Remove File, which is the only way to undo a wrong video on a phone and had
+// never been measured. A review claimed it was under the floor because the
+// shadcn `sm` size ships at 36px upstream; this fork puts every size on the
+// 44px minimum, so the claim was wrong. Measuring it is still the right
+// outcome: the assertion is what makes the answer true tomorrow, and the
+// primitives here are a vendored fork that a re-vendor resets.
+await page.evaluate(() => {
+  const dt = new DataTransfer();
+  dt.items.add(new File(["v"], "walkthrough.mp4", { type: "video/mp4" }));
+  const el = document.querySelector('[data-dropzone="empty"]');
+  el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+});
+const removeFile = page.getByRole("button", { name: /remove file/i });
+await removeFile.waitFor({ state: "visible", timeout: 5000 });
+const removeFileBox = await removeFile.boundingBox();
+check(
+  '"remove file" is a real touch target',
+  Boolean(
+    removeFileBox &&
+    removeFileBox.height >= MIN_TOUCH_TARGET_PX &&
+    removeFileBox.width >= MIN_TOUCH_TARGET_PX,
+  ),
+  removeFileBox
+    ? `(${removeFileBox.width.toFixed(0)}x${removeFileBox.height.toFixed(0)})`
+    : "(not found)",
+);
+// And put the page back the way the later sections expect to find it.
+await removeFile.click();
+await page
+  .locator('[data-dropzone="empty"]')
+  .waitFor({ state: "visible", timeout: 5000 });
 
 // ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
 //
@@ -1193,14 +1551,10 @@ ${Object.entries(VARIANT_CLASSES)
 // BUTTON-HARNESS-END
 
 /**
- * One pixel out of a real screenshot, decoded with node builtins.
- *
- * No image library: a 1x1 PNG is one IDAT chunk holding one filter byte and one
- * pixel, so zlib is the whole decoder. The alternative was reaching into
- * `@workspace/api-server`'s `sharp`, which resolves today but couples a
- * frontend script to another package's private dependency for one number. Same
- * reasoning as reading a PDF's page count without a PDF parser elsewhere in
- * this repo.
+ * One pixel out of a real screenshot, at a fractional position INSIDE an
+ * element. Locates the element, refuses to sample one too small to mean
+ * anything, and hands the point to `pixelAtPoint`. The decoding itself lives in
+ * `decodePixel`, which carries the reasoning for it.
  */
 async function pixelAt(target, selector, xFrac, yFrac) {
   const box = await target.locator(selector).boundingBox();
@@ -1215,18 +1569,49 @@ async function pixelAt(target, selector, xFrac, yFrac) {
         "any 'nothing changed' result from it would be meaningless.",
     );
   }
+  return pixelAtPoint(
+    target,
+    box.x + box.width * xFrac,
+    box.y + box.height * yFrac,
+  );
+}
+
+/**
+ * One pixel at absolute viewport coordinates, for samples that fall OUTSIDE any
+ * element's own box. A focus ring is the case that needs it: `ring-offset-2`
+ * paints it two pixels beyond the border box, so every fractional position
+ * inside the control misses it entirely and reads the control's own fill.
+ *
+ * No size guard here, unlike `pixelAt`. There is no element to be zero-sized:
+ * the caller has already located one and computed a point relative to it.
+ */
+async function pixelAtPoint(target, x, y) {
   const png = await target.screenshot({
     // `scale: "css"` matters. The mobile context runs at deviceScaleFactor 2, so
     // without it a 1 CSS pixel clip comes back as a 2x2 image and this stops
     // being the single-pixel case the decoder below is written for.
     scale: "css",
-    clip: {
-      x: box.x + box.width * xFrac,
-      y: box.y + box.height * yFrac,
-      width: 1,
-      height: 1,
-    },
+    // NOT rounded. `pixelAt` passed these floats straight through before the
+    // extraction, and rounding here would move every interaction-feedback
+    // sample by up to half a pixel for no reason anybody asked for. A silent
+    // half-pixel shift in a contrast measurement reads as a styling regression.
+    clip: { x, y, width: 1, height: 1 },
   });
+  return decodePixel(png);
+}
+
+/**
+ * The 1x1 PNG decoder itself, shared by both samplers, written with node
+ * builtins.
+ *
+ * No image library: a 1x1 PNG is one IDAT chunk holding one filter byte and one
+ * pixel, so zlib is the whole decoder. The alternative was reaching into
+ * `@workspace/api-server`'s `sharp`, which resolves today but couples a
+ * frontend script to another package's private dependency for one number. Same
+ * reasoning as reading a PDF's page count without a PDF parser elsewhere in
+ * this repo.
+ */
+function decodePixel(png) {
   let at = 8;
   const chunks = [];
   let header = null;
@@ -1271,18 +1656,6 @@ async function pixelAt(target, selector, xFrac, yFrac) {
   // both colour type 2 and colour type 6.
   return [raw[1], raw[2], raw[3]];
 }
-
-const relLum = ([r, g, b]) => {
-  const f = (c) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-};
-const ratio = (a, b) => {
-  const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
-  return (hi + 0.05) / (lo + 0.05);
-};
 
 /** Fill colour, sampled off the label; and the label's own darkest pixel. */
 async function readButton(target, cdp, root, id, pseudos) {
