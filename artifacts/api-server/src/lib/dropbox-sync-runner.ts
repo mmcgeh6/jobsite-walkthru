@@ -650,19 +650,18 @@ async function failPermanently(
   candidate: SyncCandidate,
   message: string,
 ): Promise<SyncTickResult> {
-  const recorded = await recordFailure(
-    () => deps.store.recordPermanentFailure(candidate.reportId, message),
-    candidate,
-    "recordPermanentFailure",
-    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
-  );
-  if (!recorded) {
-    return {
-      kind: "failed",
-      reportId: candidate.reportId,
-      classification: "permanent",
-    };
-  }
+  // REPORTED UNCONDITIONALLY, and the load-bearing word is unconditionally
+  // rather than first. An earlier version took `recordFailure`'s return value
+  // and bailed out on false, which skipped everything below: Sentry then
+  // carried "could not record a failure" and nothing at all about the delivery
+  // fault that caused it, so the one alert a person acts on was replaced by an
+  // alert about bookkeeping. A dead-lettered client deliverable is exactly the
+  // failure a PM feels in the field, and pino never forwards it. Found by
+  // cross-model review.
+  //
+  // Moving these two calls below the write is equivalent, and measured to be:
+  // the mutation is not caught by any test because there is nothing left to
+  // catch. Re-introducing the early return is caught.
   logger.error(
     {
       reportId: candidate.reportId,
@@ -671,12 +670,16 @@ async function failPermanently(
     },
     "a report could not be pushed to Dropbox for a reason retrying will not fix",
   );
-  // A dead-lettered client deliverable is exactly "the failure the PM feels
-  // in the field" — pino never forwards it. (review)
   captureJobError(
     new Error(message),
     "dropbox_permanent_failure",
     candidate.reportId,
+  );
+  await recordFailure(
+    () => deps.store.recordPermanentFailure(candidate.reportId, message),
+    candidate,
+    "recordPermanentFailure",
+    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
   );
   return {
     kind: "failed",

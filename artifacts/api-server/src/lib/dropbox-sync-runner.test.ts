@@ -864,7 +864,16 @@ describe("runDropboxSyncTick", () => {
       reportId: 7,
       classification: "permanent",
     });
-    expect(errors).toHaveBeenCalled();
+    // AND the delivery fault is still reported, not replaced by the
+    // bookkeeping one. An earlier version returned as soon as the write threw,
+    // so Sentry carried "could not record a failure" and nothing about the
+    // dead-lettered report, which is the alert a person actually acts on.
+    const reasons = errors.mock.calls.map(([fields]) =>
+      typeof fields === "object" && fields !== null && "reason" in fields
+        ? (fields as { reason?: unknown }).reason
+        : undefined,
+    );
+    expect(reasons).toContain("malformed path");
   });
 
   it("settles the pass when the failure write itself throws", async () => {
