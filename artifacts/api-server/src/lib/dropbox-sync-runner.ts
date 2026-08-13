@@ -385,7 +385,7 @@ export async function runDropboxSyncTick(
     return { kind: "raced", reportId: chosen.reportId };
   }
 
-  return await syncOne(chosen, deps, now);
+  return await syncOne(chosen, deps);
 }
 
 function isEligible(candidate: SyncCandidate, now: Date): boolean {
@@ -431,10 +431,24 @@ function reportWhy(candidate: SyncCandidate, now: Date): void {
   );
 }
 
+/**
+ * TAKES NO CLOCK, AND THE ABSENCE IS THE GUARANTEE.
+ *
+ * It used to take the pass's clock reading, which is correct for deciding
+ * eligibility and wrong for everything in here. Every retry this function
+ * schedules is scheduled AFTER work that is allowed to run for two minutes, so
+ * a wait added to the reading taken at the top of the pass was written into the
+ * past: the row became claimable again on the very next tick and the backoff
+ * curve did nothing until its third step.
+ *
+ * The fix is not a fresher reading, it is no reading. Every path below hands
+ * the store a DURATION and the database adds it to its own clock at the moment
+ * of the write. Re-introducing the parameter is the shape of the regression, so
+ * the compiler is the first thing that has to be argued with.
+ */
 async function syncOne(
   candidate: SyncCandidate,
   deps: DropboxSyncDeps,
-  now: Date,
 ): Promise<SyncTickResult> {
   const { store, uploader, config } = deps;
   const { reportId } = candidate;
@@ -466,10 +480,7 @@ async function syncOne(
     // queueing, and one check at the top of a multi-round-trip tick does not
     // deliver that. Give the lease straight back so the next tick can retry.
     if (deps.isRenderInFlight()) {
-      await store.release(
-        reportId,
-        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-      );
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
       return { kind: "render-busy" };
     }
 
@@ -482,7 +493,6 @@ async function syncOne(
       return await failTransiently(
         deps,
         candidate,
-        now,
         "no servable PDF for this report",
       );
     }
@@ -493,7 +503,6 @@ async function syncOne(
       return await failTransiently(
         deps,
         candidate,
-        now,
         "PDF exists on disk but no revision is recorded for it",
       );
     }
@@ -506,10 +515,7 @@ async function syncOne(
       // Not a failure of any kind, so no counter moves. This report is popular,
       // not broken, and an earlier design scored it as a render failure and
       // burned the cap on it.
-      await store.release(
-        reportId,
-        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-      );
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
       logger.info(
         { reportId, pdfRevision, reportRevision: candidate.reportRevision },
         "skipped a Dropbox sync because the rendered PDF is older than the report; will retry",
@@ -588,10 +594,54 @@ async function syncOne(
     return await failTransiently(
       deps,
       candidate,
-      now,
       classified.message,
       classified.retryAfterMs,
     );
+  }
+}
+
+/**
+ * Run the write that RECORDS a failure, and never let it become the failure.
+ *
+ * `failTransiently` and `failPermanently` are both called from inside the catch
+ * block in `syncOne`, so they are the last frame that can swallow anything. A
+ * throw from here has nothing above it but the poller, which treats a throw as
+ * the loop itself having broken: it logs "the tick crashed" while the lease
+ * parks the row for its full `SYNC_LEASE_SECONDS`, with no counter moved and no
+ * error recorded. That is a worse outcome than the fault being reported, and it
+ * has happened once, when `new Date(NaN)` reached drizzle.
+ *
+ * ONE HELPER RATHER THAN TWO TRY BLOCKS, because the first version of this
+ * guarded only the transient path and a red team found the permanent twin
+ * uncovered. A third failure path added later gets the guard by construction.
+ *
+ * Returns whether the write landed. The caller still reports the failure it was
+ * called about either way; the row simply keeps its lease until it expires.
+ *
+ * WHAT THIS DOES NOT BOUND: a store write that fails DETERMINISTICALLY for a
+ * given report loops. Claim, fail, fail to record, lease expires five minutes
+ * later, repeat, with no counter climbing towards the cap because the counter
+ * is what could not be written. One reachable shape is a Dropbox error body
+ * carrying a NUL byte into `last_error` (Postgres 22021). Sentry sees every
+ * iteration, which is how it would be noticed, and card 86bbd8dcz names it as
+ * follow-up rather than growing this diff.
+ */
+async function recordFailure(
+  write: () => Promise<void>,
+  candidate: SyncCandidate,
+  stage: string,
+  leaseSeconds: number,
+): Promise<boolean> {
+  try {
+    await write();
+    return true;
+  } catch (err) {
+    captureJobError(err, "dropbox_record_failure", candidate.reportId);
+    logger.error(
+      { err, reportId: candidate.reportId, stage, leaseSeconds },
+      "could not record a Dropbox delivery failure; nothing was written, so the row waits out its lease",
+    );
+    return false;
   }
 }
 
@@ -600,7 +650,18 @@ async function failPermanently(
   candidate: SyncCandidate,
   message: string,
 ): Promise<SyncTickResult> {
-  await deps.store.recordPermanentFailure(candidate.reportId, message);
+  // REPORTED UNCONDITIONALLY, and the load-bearing word is unconditionally
+  // rather than first. An earlier version took `recordFailure`'s return value
+  // and bailed out on false, which skipped everything below: Sentry then
+  // carried "could not record a failure" and nothing at all about the delivery
+  // fault that caused it, so the one alert a person acts on was replaced by an
+  // alert about bookkeeping. A dead-lettered client deliverable is exactly the
+  // failure a PM feels in the field, and pino never forwards it. Found by
+  // cross-model review.
+  //
+  // Moving these two calls below the write is equivalent, and measured to be:
+  // the mutation is not caught by any test because there is nothing left to
+  // catch. Re-introducing the early return is caught.
   logger.error(
     {
       reportId: candidate.reportId,
@@ -609,12 +670,16 @@ async function failPermanently(
     },
     "a report could not be pushed to Dropbox for a reason retrying will not fix",
   );
-  // A dead-lettered client deliverable is exactly "the failure the PM feels
-  // in the field" — pino never forwards it. (review)
   captureJobError(
     new Error(message),
     "dropbox_permanent_failure",
     candidate.reportId,
+  );
+  await recordFailure(
+    () => deps.store.recordPermanentFailure(candidate.reportId, message),
+    candidate,
+    "recordPermanentFailure",
+    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
   );
   return {
     kind: "failed",
@@ -623,10 +688,13 @@ async function failPermanently(
   };
 }
 
+/**
+ * Takes no clock, for the reason on `syncOne`. It computes HOW LONG to wait and
+ * the database decides from when.
+ */
 async function failTransiently(
   deps: DropboxSyncDeps,
   candidate: SyncCandidate,
-  now: Date,
   message: string,
   retryAfterMs?: number,
 ): Promise<SyncTickResult> {
@@ -641,23 +709,49 @@ async function failTransiently(
   // variant parsed into a huge delta, or a broken proxy would park a client
   // deliverable years in the future after exactly one warning line.
   //
-  // A non-finite value was worse than merely wrong. `new Date(NaN)` is an
-  // Invalid Date, drizzle throws on it, and this function is called from the
-  // CATCH block in syncOne, so that throw escapes syncOne and the whole tick:
+  // A non-finite value was worse than merely wrong. `new Date(NaN)` was an
+  // Invalid Date, drizzle threw on it, and this function is called from the
+  // CATCH block in syncOne, so that throw escaped syncOne and the whole tick:
   // the poller would log "the tick crashed" while the lease kept the row parked
-  // for its full five minutes. Found by the red team.
+  // for its full five minutes. Found by the red team. The store now refuses a
+  // non-finite duration too, which is a second door on the same room rather
+  // than a replacement for this one: this guard is what decides that a broken
+  // header falls back to the CURVE, and without it the store's refusal would
+  // turn a rate limit into that same escaped throw.
+  //
+  // THE FLOOR IS `BACKOFF_BASE_MS`, NOT ZERO, and that was the other half of
+  // this card. The header is allowed to LENGTHEN a wait and never to shorten
+  // one. `classifyDropboxFailure` admits `Retry-After: 0` (its own comment
+  // calls that "the exact loop Dropbox's guide warns about" while guarding only
+  // the absent header), and a zero wait writes `retry_after = now()`, which the
+  // claim's exclusion admits on the very next tick. Since a header present at
+  // all bypasses the curve, `transient_failures` gates nothing on that path, so
+  // a sustained 429 storm would keep the sweeper hitting the client's own
+  // rate-limited account twice a minute for ever. Flooring at the curve's first
+  // step is still compliant, because HTTP's Retry-After is a minimum and
+  // waiting longer always satisfies it. Found independently by two reviewers.
   const waitMs =
     retryAfterMs === undefined || !Number.isFinite(retryAfterMs)
       ? transientBackoffMs(candidate.transientFailures)
-      : Math.min(Math.max(retryAfterMs, 0), BACKOFF_CEILING_MS);
-  await deps.store.recordTransientFailure(
-    candidate.reportId,
-    message,
-    new Date(now.getTime() + waitMs),
-  );
+      : Math.min(Math.max(retryAfterMs, BACKOFF_BASE_MS), BACKOFF_CEILING_MS);
+  // REPORTED UNCONDITIONALLY, exactly as in failPermanently, and for the same
+  // reason. An earlier version bailed out when the bookkeeping write failed,
+  // which left `recordFailure`'s line as the only signal: that one carries the
+  // store error and says nothing about why the report could not be delivered.
+  // The fault the operator needs disappeared behind the fault nobody can act
+  // on. Fixed on the permanent path by cross-model review and missed here until
+  // a second reviewer found the mirror image.
   logger.warn(
     { reportId: candidate.reportId, waitMs, reason: message },
     "a report could not be pushed to Dropbox; backing off",
+  );
+  // A duration, not an instant. See syncOne.
+  await recordFailure(
+    () =>
+      deps.store.recordTransientFailure(candidate.reportId, message, waitMs),
+    candidate,
+    "recordTransientFailure",
+    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
   );
   return {
     kind: "failed",

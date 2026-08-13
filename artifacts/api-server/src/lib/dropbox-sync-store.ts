@@ -10,6 +10,12 @@ import {
   mapCandidateRow,
   nullableWholeNumber,
 } from "./dropbox-sync-row";
+import {
+  DB_NOW_EPOCH_MS,
+  DB_NOW_NAIVE,
+  epochMs,
+  retryAfterFromDbNow,
+} from "./dropbox-sync-sql";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -103,18 +109,28 @@ import {
  *    makes the number an instant rather than a wall clock reading.
  *  - COMPARING one to a JS Date parameter: cast the PARAMETER down rather than
  *    the column, so an index on the column stays usable.
+ *  - SCHEDULING a future moment: `retryAfterFromDbNow(ms)`, which sends a
+ *    DURATION and lets the database add it to its own clock. Never
+ *    `new Date(callersClock + ms)`. A caller's reading is taken at the top of a
+ *    pass and the write happens after work that is allowed to run for two
+ *    minutes, so an instant computed up there is already in the past by the
+ *    time it lands. See `dropbox-sync-sql.ts`.
  *
  * Converting the number back is `dropbox-sync-row.ts`, which throws rather than
  * yielding an Invalid Date. Read its header before changing any of this.
+ *
+ * ALL FOUR OF THESE EXPRESSIONS LIVE IN `dropbox-sync-sql.ts`, not here, for
+ * the reason stated at the top of this file: nothing under `pnpm run test` can
+ * import THIS module, so anything a test could check has to sit somewhere it
+ * can reach. `dropbox-sync-sql.test.ts` renders each one through drizzle's real
+ * dialect and pins the exact statement text.
+ *
+ * ONE SCHEDULER STAYS HAND-ROLLED, and it is not an oversight.
+ * `recordPermanentFailure` spaces its retries by a multiple of a COLUMN
+ * (`5 * (permanent_failures + 1)` minutes), so there is no JS number for
+ * `retryAfterFromDbNow` to take. It uses `DB_NOW_NAIVE` directly, which is the
+ * same anchor, and the gate carries a fragment for that clause.
  */
-const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`;
-
-/** The database clock as epoch milliseconds. See the convention above. */
-const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`;
-
-/** Read a naive column as epoch milliseconds. See DB_NOW_NAIVE. */
-const epochMs = (column: ReturnType<typeof sql.raw>) =>
-  sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /** One report the sweeper could work on, with everything it needs to decide. */
 export interface SyncCandidate {
@@ -162,12 +178,26 @@ export interface DropboxSyncStore {
   recordSuccess(reportId: number, syncedRevision: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
   deadLetter(reportId: number, message: string): Promise<void>;
+  /**
+   * `retryAfterMs` is a DURATION, not an instant, and the type is the guarantee.
+   * A caller cannot hand this a stale clock reading because it cannot hand it a
+   * clock reading at all.
+   */
   recordTransientFailure(
     reportId: number,
     message: string,
-    retryAfter: Date,
+    retryAfterMs: number,
   ): Promise<void>;
-  release(reportId: number, retryAfter: Date | null): Promise<void>;
+  /**
+   * A duration, for the same reason. There used to be a `null` here meaning
+   * "release with no delay"; nothing called it and nothing tested it, so it
+   * went. Be clear about what that did and did not remove: `release(id, 0)`
+   * still writes `retry_after = now()`, which the claim's exclusion admits on
+   * the very next tick. The capability was renamed, not deleted. The one caller
+   * passes `RENDER_RACE_RETRY_MS`, which is above the tick; a second caller has
+   * to bring its own floor, because this function does not know the tick.
+   */
+  release(reportId: number, retryAfterMs: number): Promise<void>;
 }
 
 /**
@@ -495,14 +525,24 @@ async function recordPermanentFailure(
 async function recordTransientFailure(
   reportId: number,
   message: string,
-  retryAfter: Date,
+  retryAfterMs: number,
 ): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
     .set({
       transientFailures: sql`${reportDropboxSyncsTable.transientFailures} + 1`,
-      retryAfter,
+      // Added to the database's clock at the moment of this write, not to a
+      // reading the caller took before the attempt. The attempt is allowed two
+      // minutes, so the first two steps of the backoff curve used to land in the
+      // past and the row was claimable again on the very next pass.
+      retryAfter: retryAfterFromDbNow(retryAfterMs),
       lastError: message,
+      // Left as the process clock, like every other drizzle-ORM writer of this
+      // column in this file. The two hand written statements, `markReportsBehind`
+      // and `claim`, already stamp it from `DB_NOW_NAIVE`, so the file is mixed;
+      // this comment used to say "every other writer" and was simply wrong about
+      // that. Nothing compares this column against anything, so reconciling the
+      // two halves is a schema-wide sweep rather than part of this fix.
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
@@ -539,13 +579,22 @@ async function deadLetter(reportId: number, message: string): Promise<void> {
  * that occurs: `ensureFreshPdf` exhausted its attempts and handed back a stale
  * file, which means the report is popular, not broken.
  */
-async function release(
-  reportId: number,
-  retryAfter: Date | null,
-): Promise<void> {
+async function release(reportId: number, retryAfterMs: number): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
-    .set({ retryAfter, updatedAt: new Date() })
+    .set({
+      // Same anchor as the transient path, and this one is CONSISTENCY rather
+      // than a fix for an observed loop. Being precise about that matters,
+      // because a comment that oversizes a defect is how the next reader
+      // mis-sizes a change to it. Only the transient path could write into the
+      // past: it sits behind the two minute upload deadline. This path runs
+      // after a render, which this repo measures in the low hundreds of
+      // milliseconds and caps at three attempts, so the pass's reading was
+      // stale by well under a second against a sixty second nudge. What the
+      // change buys here is that no clock reading reaches this module at all.
+      retryAfter: retryAfterFromDbNow(retryAfterMs),
+      updatedAt: new Date(),
+    })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 
