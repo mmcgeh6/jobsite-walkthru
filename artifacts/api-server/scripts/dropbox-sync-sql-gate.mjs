@@ -762,6 +762,19 @@ section("8. the retry is anchored on the write, not on the caller's clock");
 
   const ATTEMPT_SECONDS = 120; // UPLOAD_DEADLINE_MS, in the runner.
   const FIRST_BACKOFF_SECONDS = 60; // BACKOFF_BASE_MS.
+  // The defect arm below only demonstrates anything while the first backoff
+  // step is SHORTER than the attempt it follows. That gap is what put the old
+  // write into the past. Raise BACKOFF_BASE_MS above the upload deadline and
+  // `passStart + backoff` lands in the FUTURE, the row is not claimable, and
+  // the check fails with a message about anchoring when the real cause is a
+  // constant that moved. Both numbers are copies of runner constants with no
+  // fragment guarding them, so say this out loud rather than letting the
+  // section quietly stop testing what it claims. (CodeRabbit)
+  check(
+    "the defect arm is still meaningful: one backoff step is shorter than one attempt",
+    FIRST_BACKOFF_SECONDS < ATTEMPT_SECONDS,
+    `attempt=${ATTEMPT_SECONDS}s backoff=${FIRST_BACKOFF_SECONDS}s`,
+  );
 
   await q(
     `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,

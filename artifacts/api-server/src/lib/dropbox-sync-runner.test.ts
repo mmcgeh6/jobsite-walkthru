@@ -886,6 +886,7 @@ describe("runDropboxSyncTick", () => {
       throw new TypeError("retryAfterMs must be a finite number");
     });
     const errors = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const warns = vi.spyOn(logger, "warn").mockImplementation(() => logger);
 
     const result = await runDropboxSyncTick(h.deps);
 
@@ -895,6 +896,16 @@ describe("runDropboxSyncTick", () => {
       classification: "transient",
     });
     expect(errors).toHaveBeenCalled();
+    // AND the delivery fault is still reported. An earlier version returned as
+    // soon as the write threw, leaving only the bookkeeping error, which
+    // carries the store's message and nothing about why the report could not
+    // be delivered.
+    const reasons = warns.mock.calls.map(([fields]) =>
+      typeof fields === "object" && fields !== null && "reason" in fields
+        ? (fields as { reason?: unknown }).reason
+        : undefined,
+    );
+    expect(reasons).toContain("503");
   });
 
   /**

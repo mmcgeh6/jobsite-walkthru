@@ -734,24 +734,24 @@ async function failTransiently(
     retryAfterMs === undefined || !Number.isFinite(retryAfterMs)
       ? transientBackoffMs(candidate.transientFailures)
       : Math.min(Math.max(retryAfterMs, BACKOFF_BASE_MS), BACKOFF_CEILING_MS);
+  // REPORTED UNCONDITIONALLY, exactly as in failPermanently, and for the same
+  // reason. An earlier version bailed out when the bookkeeping write failed,
+  // which left `recordFailure`'s line as the only signal: that one carries the
+  // store error and says nothing about why the report could not be delivered.
+  // The fault the operator needs disappeared behind the fault nobody can act
+  // on. Fixed on the permanent path by cross-model review and missed here until
+  // a second reviewer found the mirror image.
+  logger.warn(
+    { reportId: candidate.reportId, waitMs, reason: message },
+    "a report could not be pushed to Dropbox; backing off",
+  );
   // A duration, not an instant. See syncOne.
-  const recorded = await recordFailure(
+  await recordFailure(
     () =>
       deps.store.recordTransientFailure(candidate.reportId, message, waitMs),
     candidate,
     "recordTransientFailure",
     deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
-  );
-  if (!recorded) {
-    return {
-      kind: "failed",
-      reportId: candidate.reportId,
-      classification: "transient",
-    };
-  }
-  logger.warn(
-    { reportId: candidate.reportId, waitMs, reason: message },
-    "a report could not be pushed to Dropbox; backing off",
   );
   return {
     kind: "failed",
