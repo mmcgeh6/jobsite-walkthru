@@ -12,6 +12,11 @@ import {
   BACKOFF_BASE_MS,
   BACKOFF_CEILING_MS,
   RENDER_RACE_RETRY_MS,
+  RECOVERY_UNPARK_LIMIT,
+  MAX_UNRECORDED_FAILURES,
+  MAX_STORED_ERROR_CHARS,
+  sanitiseStoredError,
+  resetQuarantineForTests,
   type DropboxSyncDeps,
 } from "./dropbox-sync-runner";
 import {
@@ -60,6 +65,11 @@ const EPOCH = new Date("2026-07-01T00:00:00.000Z");
 // leave every later test running against a stubbed logger.
 afterEach(() => {
   vi.restoreAllMocks();
+  // The quarantine is MODULE state, so it outlives a test. Without this, a test
+  // that quarantines report 7 silently changes the meaning of every later test
+  // that uses the default candidate, which is also report 7: they would stop
+  // exercising what their names say and start asserting the quarantine.
+  resetQuarantineForTests();
 });
 
 function makeCandidate(over: Partial<SyncCandidate> = {}): SyncCandidate {
@@ -131,7 +141,18 @@ function makeHarness(
     deadLetter: track("deadLetter", undefined),
     recordTransientFailure: track("recordTransientFailure", undefined),
     release: track("release", undefined),
-  } as unknown as Harness["store"];
+    clearDeepTransientBackoff: track("clearDeepTransientBackoff", 0),
+    // NO `as unknown as` HERE, and the cast that used to be here is worth a
+    // sentence because removing it is a real guarantee rather than tidying.
+    //
+    // `satisfies` checks that every key of DropboxSyncStore is present while
+    // keeping the concrete vi.fn types, so a method added to the interface
+    // fails THIS file at compile time. With the cast, it did not: adding
+    // `clearDeepTransientBackoff` to the interface left all 59 tests in here
+    // green while the call site hit `undefined`, threw, and was swallowed by
+    // the catch in `unparkOthers`. A dead feature with a green suite, measured
+    // rather than imagined.
+  } satisfies Record<keyof DropboxSyncStore, ReturnType<typeof vi.fn>>;
 
   const uploader = {
     ensureFolder:
@@ -1252,5 +1273,231 @@ describe("startDropboxSyncPoller", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     expect(h.store.markReportsBehind.mock.calls.length).toBe(after);
+  });
+});
+
+describe("sanitiseStoredError", () => {
+  it("strips the NUL byte that Postgres refuses in a text value", () => {
+    const withNul = `429 from Dropbox${String.fromCharCode(0)}retry`;
+    expect(withNul).toContain(String.fromCharCode(0));
+    expect(sanitiseStoredError(withNul)).toBe("429 from Dropboxretry");
+  });
+
+  it("strips the other C0 controls and DEL, but keeps tab and newline", () => {
+    // Tab and newline survive because a stack trace or a multi-line Dropbox
+    // error body is still readable with them and unreadable without.
+    const raw = ["a", 1, 8, 11, 27, 31, 127].map((c) =>
+      typeof c === "string" ? c : String.fromCharCode(c),
+    );
+    expect(sanitiseStoredError(raw.join(""))).toBe("a");
+    expect(sanitiseStoredError("line\tone\nline two")).toBe(
+      "line\tone\nline two",
+    );
+  });
+
+  it("bounds the length, so a proxy error page is not stored whole on every failure", () => {
+    const huge = "x".repeat(MAX_STORED_ERROR_CHARS + 500);
+    const out = sanitiseStoredError(huge);
+    expect(out).toHaveLength(MAX_STORED_ERROR_CHARS + 3);
+    expect(out.endsWith("...")).toBe(true);
+  });
+
+  it("leaves an ordinary message exactly as it was", () => {
+    // The mutation this kills: a sanitiser that mangles normal text would be
+    // caught by nothing above, because every case above is about odd input.
+    const ordinary = "Dropbox did not respond within 120000ms";
+    expect(sanitiseStoredError(ordinary)).toBe(ordinary);
+  });
+});
+
+describe("recovery after an outage", () => {
+  it("un-parks the other reports once a delivery succeeds", async () => {
+    const h = makeHarness();
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("synced");
+    expect(h.store.clearDeepTransientBackoff).toHaveBeenCalledTimes(1);
+    expect(h.store.clearDeepTransientBackoff).toHaveBeenCalledWith(
+      SYNC_LEASE_SECONDS,
+      RECOVERY_UNPARK_LIMIT,
+    );
+  });
+
+  it("says nothing when there was nobody to un-park", async () => {
+    // The normal case is zero: nothing is parked, so every successful delivery
+    // would otherwise add a line saying so. A survivor in the mutation battery,
+    // and the reason it is worth an assertion rather than a shrug is that the
+    // sweeper delivers on a thirty second tick, so "harmless noise" here means
+    // doubling the log volume of the busiest path in the service.
+    const h = makeHarness();
+    h.store.clearDeepTransientBackoff.mockResolvedValue(0);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    const released = info.mock.calls.filter((call) =>
+      String(call[1]).includes("waiting out a long Dropbox backoff"),
+    );
+    expect(released).toHaveLength(0);
+  });
+
+  it("hands it the CONFIGURED lease, not the default", async () => {
+    // The lease is the discriminator that keeps this from releasing a live
+    // lease, so passing a different number than `claim` was given would make
+    // the guard wrong in exactly the direction that causes two workers to
+    // upload the same report. A hard-coded SYNC_LEASE_SECONDS passes the test
+    // above and fails this one.
+    const h = makeHarness({ config: { leaseSeconds: 47 } });
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledWith(7, 47);
+    expect(h.store.clearDeepTransientBackoff).toHaveBeenCalledWith(
+      47,
+      RECOVERY_UNPARK_LIMIT,
+    );
+  });
+
+  it("records the success BEFORE un-parking anyone else", async () => {
+    const h = makeHarness();
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.order.indexOf("recordSuccess")).toBeGreaterThanOrEqual(0);
+    expect(h.order.indexOf("clearDeepTransientBackoff")).toBeGreaterThan(
+      h.order.indexOf("recordSuccess"),
+    );
+  });
+
+  it("still reports the delivery as succeeded when un-parking throws", async () => {
+    // The upload happened and is already recorded. A throw from bookkeeping
+    // about OTHER rows turning this into a crashed tick would report a
+    // delivered report as undelivered, which is the shape that has burned this
+    // repo before on the delete route.
+    const h = makeHarness();
+    h.store.clearDeepTransientBackoff.mockRejectedValue(
+      new Error("connection terminated"),
+    );
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("does NOT un-park anyone when the delivery failed", async () => {
+    // A failure is not evidence that Dropbox is healthy. Releasing the parked
+    // reports here would turn the backoff into a busy loop precisely during an
+    // outage, which is the opposite of what this feature is for.
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("503 from Dropbox", "transient");
+      }),
+    });
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("failed");
+    expect(h.store.clearDeepTransientBackoff).not.toHaveBeenCalled();
+  });
+});
+
+describe("a failure that cannot be recorded", () => {
+  function harnessWhoseBookkeepingFails() {
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("503 from Dropbox", "transient");
+      }),
+    });
+    h.store.recordTransientFailure.mockRejectedValue(
+      new Error('invalid byte sequence for encoding "UTF8": 0x00'),
+    );
+    return h;
+  }
+
+  it("stops picking the report up after the bounded number of attempts", async () => {
+    const h = harnessWhoseBookkeepingFails();
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES; i++) {
+      expect((await runDropboxSyncTick(h.deps)).kind).toBe("failed");
+    }
+    // The bound: the next pass finds nothing to do rather than trying again.
+    const after = await runDropboxSyncTick(h.deps);
+    expect(after.kind).toBe("deferred");
+  });
+
+  it("does not even CLAIM a quarantined report", async () => {
+    // Claiming it would take the tick and write the lease, so the loop would
+    // keep its shape and only lose its last step. Asserting the outcome kind
+    // alone does not catch that.
+    const h = harnessWhoseBookkeepingFails();
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    const claimsBefore = h.store.claim.mock.calls.length;
+    await runDropboxSyncTick(h.deps);
+    expect(h.store.claim.mock.calls.length).toBe(claimsBefore);
+  });
+
+  it("says so where a person will see it, once, when it gives up", async () => {
+    const h = harnessWhoseBookkeepingFails();
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    const givingUp = error.mock.calls.filter((call) =>
+      String(call[1]).includes("giving up on a report"),
+    );
+    expect(givingUp).toHaveLength(1);
+  });
+
+  it("resets the count when a bookkeeping write lands, so blips never accumulate", async () => {
+    // Without the reset, three failures spread over three weeks quarantine a
+    // report whose database is perfectly healthy. This is the assertion that
+    // makes the counter mean CONSECUTIVE rather than TOTAL.
+    const h = harnessWhoseBookkeepingFails();
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+    h.store.recordTransientFailure.mockResolvedValue(undefined);
+    await runDropboxSyncTick(h.deps);
+    h.store.recordTransientFailure.mockRejectedValue(new Error("0x00 again"));
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+
+    // Five failures, but never three in a row, so it is still being tried.
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("failed");
+  });
+
+  it("sends the store a sanitised message while the log keeps the raw one", async () => {
+    const raw = `503 from Dropbox${String.fromCharCode(0)}tail`;
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError(raw, "transient");
+      }),
+    });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
+      7,
+      "503 from Dropboxtail",
+      BACKOFF_BASE_MS,
+    );
+    // The byte that breaks the write is the detail a person diagnosing it
+    // needs, so it must survive into the log even though it cannot be stored.
+    expect(
+      String(warn.mock.calls[0]?.[0] && JSON.stringify(warn.mock.calls[0][0])),
+    ).toContain("u0000");
   });
 });

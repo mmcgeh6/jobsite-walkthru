@@ -198,6 +198,19 @@ export interface DropboxSyncStore {
    * to bring its own floor, because this function does not know the tick.
    */
   release(reportId: number, retryAfterMs: number): Promise<void>;
+  /**
+   * Clear the wait on reports parked on a deep transient backoff, because a
+   * delivery just succeeded and that is evidence Dropbox is answering.
+   *
+   * Takes `leaseSeconds` because it is the DISCRIMINATOR, not a timeout: a live
+   * lease can never be further out than the lease it was written with, so
+   * anything beyond it is a backoff. Read the implementation before changing
+   * either argument. Returns how many rows were un-parked.
+   */
+  clearDeepTransientBackoff(
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<number>;
 }
 
 /**
@@ -598,6 +611,75 @@ async function release(reportId: number, retryAfterMs: number): Promise<void> {
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 
+/**
+ * A delivery succeeded, so Dropbox is up. Un-park the reports that are sitting
+ * on a deep transient backoff waiting for evidence of exactly that.
+ *
+ * WHY THIS IS NOT `WHERE transient_failures > 0` ALONE, which is the obvious
+ * spelling and is wrong. `retry_after` is written by FOUR mechanisms in this
+ * file: the transient backoff, the permanent backoff, the render-race nudge,
+ * and `claim`, which takes the LEASE. Nothing in the row says which one wrote
+ * it, and the ranges overlap: measured against a real Postgres, a 300 second
+ * transient backoff and a 300 second lease came back 299.998s and 299.999s out.
+ * `claim` also does NOT reset `transient_failures`, so a row under a LIVE lease
+ * can carry a non-zero counter. Clearing on the counter alone therefore
+ * releases a lease held by a worker that is mid-upload, and a second worker
+ * uploads the same report. That was verified, not reasoned about.
+ *
+ * THE DISCRIMINATOR IS ARITHMETIC, and it is deliberately conservative: a lease
+ * is written as exactly `now + leaseSeconds` and from then on only gets closer,
+ * so anything FURTHER OUT than `leaseSeconds` cannot be a live lease. Three
+ * things that spelling depends on, each of which is a way to break it:
+ *
+ *  - `>` STRICT, never `>=`. At exactly `leaseSeconds` the two are the same
+ *    instant and the lease must win.
+ *  - `leaseSeconds` is the CONFIGURED lease. Lowering it while leases taken at
+ *    the old value are still live makes those leases look like backoffs.
+ *    Draining the sweeper before lowering it is the remedy; there is no way to
+ *    detect it from the row.
+ *  - Both sides come from the DATABASE clock. A reading taken in this process
+ *    would reintroduce the defect card 86bbd8dcz removed.
+ *
+ * WHAT IT DELIBERATELY LEAVES ALONE, so the gap is a decision and not an
+ * oversight. The first three steps of the curve (60s, 120s, 240s) and any
+ * `Retry-After` clamped under the lease are all inside `leaseSeconds`, so they
+ * are indistinguishable from a lease and stay parked. They cost at most four
+ * minutes on their own, which is the point: the reports this exists for are the
+ * ones at the eight, sixteen and thirty minute steps.
+ *
+ * `transient_failures` IS NOT RESET. Only the wait is cleared. A success proves
+ * Dropbox answered once, not that it is healthy, and zeroing the counter on a
+ * flapping service would restart the curve at sixty seconds every time one
+ * report got through, which is how a backoff stops being a backoff. The row is
+ * reconsidered now and resumes its curve if it fails again.
+ *
+ * Rows carrying a permanent failure are excluded outright. Their `retry_after`
+ * may be the permanent spacing rather than a transient backoff, the two cannot
+ * be told apart either, and a per-report fault is not evidence about Dropbox.
+ *
+ * Bounded by `limit` because the card named write amplification on the hot path
+ * as a risk. In normal operation this statement matches zero rows.
+ */
+async function clearDeepTransientBackoff(
+  leaseSeconds: number,
+  limit: number,
+): Promise<number> {
+  const result = await db.execute(sql`
+    UPDATE report_dropbox_syncs
+       SET retry_after = NULL,
+           updated_at  = ${DB_NOW_NAIVE}
+     WHERE ctid IN (
+       SELECT ctid FROM report_dropbox_syncs
+        WHERE retry_after > ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})
+          AND transient_failures > 0
+          AND permanent_failures = 0
+        ORDER BY retry_after ASC
+        LIMIT ${limit}
+     )
+  `);
+  return result.rowCount ?? 0;
+}
+
 export const dropboxSyncStore: DropboxSyncStore = {
   markReportsBehind,
   listCandidates,
@@ -609,4 +691,5 @@ export const dropboxSyncStore: DropboxSyncStore = {
   deadLetter,
   recordTransientFailure,
   release,
+  clearDeepTransientBackoff,
 };

@@ -383,6 +383,24 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   which is why the list is long and why adding a clause to **either** file means
   adding a fragment to the gate.
 
+  **`retry_after` is written by four different mechanisms, and nothing in the
+  row says which one wrote it.** The transient backoff, the permanent backoff,
+  the render-race nudge, and `claim`, which stores the LEASE there. Their ranges
+  overlap: measured against a real Postgres, a 300 second transient backoff and
+  a 300 second lease came back 299.998s and 299.999s out. `claim` also does not
+  reset `transient_failures`, so a row under a live lease can carry a non-zero
+  counter, which rules out the obvious discriminator too. Any statement that
+  wants to act on "rows in backoff" therefore has to separate them
+  arithmetically: a lease is written as `now + leaseSeconds` and only gets
+  closer, so anything strictly further out cannot be one.
+  `clearDeepTransientBackoff` is the only such statement today and section 9 of
+  the gate is the only thing that executes it. **Test that boundary inside one
+  transaction.** `now()` is the transaction timestamp, so a fixture seeded in
+  one call and cleared in the next is already past the boundary by the time it
+  is compared, and relaxing the `>` to `>=` measures green: the check passes on
+  elapsed time rather than on the operator. That mutation survived until the
+  seed and the statement were put in the same `BEGIN`.
+
   **Anything that needs no database belongs in vitest instead, and two guards
   now live there.** `dropbox-sync-sql.ts` holds every SQL expression about time
   (`DB_NOW_NAIVE`, `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) purely

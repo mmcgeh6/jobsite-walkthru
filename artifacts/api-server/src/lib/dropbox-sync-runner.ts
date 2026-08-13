@@ -41,6 +41,42 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * and on 2026-08-11 a sentinel file was written to, read back from and deleted
  * from the configured folder. Card 86bb0vkkq.
  *
+ * HOW IT RECOVERS, which is a different question from how it retries and used
+ * to have no answer at all.
+ *
+ * A transient failure parks a report on a doubling backoff up to thirty
+ * minutes, and until this was written the ONLY thing that cleared the counter
+ * was that same report's own success. So a Dropbox outage ended with no signal
+ * that it had ended: every report waited out its full ceiling to discover
+ * separately what the first one already proved. Twenty behind reports meant up
+ * to half an hour of silence, then draining at one per tick. Fixing the retry
+ * clock (card 86bbd8dcz) made that worse rather than better, because the first
+ * two steps of the curve used to land in the past and do nothing, so a correct
+ * backoff is a slower one.
+ *
+ * Now a SUCCESS is treated as evidence about the service rather than about one
+ * report, and un-parks the others. Three limits are worth knowing before
+ * relying on it:
+ *
+ *  - It only propagates AFTER something succeeds. The FIRST success still waits
+ *    out one report's backoff, so the ceiling still bounds how long recovery
+ *    takes to start. Lowering the ceiling would shorten that and was left
+ *    alone deliberately: `listCandidates` orders oldest-behind first and the
+ *    tick takes the first eligible row, so returning old reports to the queue
+ *    sooner makes them win more often and starves the newer ones. That is a
+ *    fairness change, not a tuning change, and it belongs in its own card.
+ *  - It cannot touch a report inside `SYNC_LEASE_SECONDS` of being due, because
+ *    at that range a backoff is indistinguishable from a live lease. That is
+ *    the first three steps of the curve, which cost four minutes on their own.
+ *  - It clears the WAIT and not the COUNTER, so a report that fails again
+ *    resumes its curve instead of restarting it. On a flapping service that is
+ *    the difference between a backoff and a busy loop.
+ *
+ * SEPARATELY, a failure whose bookkeeping write cannot itself be recorded is
+ * now bounded, in memory, by `MAX_UNRECORDED_FAILURES`. Read that comment: the
+ * counter cannot live in the row, because the row is what will not accept a
+ * write.
+ *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
  * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance
@@ -103,6 +139,71 @@ export const BACKOFF_CEILING_MS = 30 * 60_000;
  * nudge rather than a backoff and no counter is touched.
  */
 export const RENDER_RACE_RETRY_MS = 60_000;
+
+/**
+ * How many parked reports one success is allowed to un-park.
+ *
+ * A bound rather than a tuning knob: the card that asked for this named write
+ * amplification on the hot path as its own risk, and an unbounded UPDATE that
+ * runs on every successful delivery is exactly that. Anything left parked is
+ * picked up by the next success, and one report leaves per thirty second tick
+ * anyway, so a larger number would not drain faster.
+ */
+export const RECOVERY_UNPARK_LIMIT = 100;
+
+/**
+ * How many times in a row this process will tolerate being unable to RECORD a
+ * report's failure before it stops picking that report up.
+ *
+ * This is the counter that could not live in the database, and the reason is
+ * the defect itself: the row is precisely what will not accept a write. The
+ * dead-letter cap lives in `permanent_failures`, so a write that fails
+ * deterministically never moves the thing that would stop it, and the report
+ * loops for ever at the lease interval. Sentry sees every iteration; nothing
+ * ends it.
+ *
+ * Process memory is sound here for one specific reason, and it is worth being
+ * precise rather than calling it pragmatic: there is exactly ONE sweeper, on
+ * ONE non-overlapping timer, so there is no second reader to disagree with. A
+ * restart forgives the report and grants it another three attempts, which is
+ * the behaviour we want anyway: a deploy is the most likely moment for the
+ * cause to have been fixed, and three more attempts costs ninety seconds.
+ */
+export const MAX_UNRECORDED_FAILURES = 3;
+
+/**
+ * Make an error message safe to STORE, which is not the same as safe to log.
+ *
+ * A Dropbox error body can carry a NUL byte, and Postgres rejects one in a
+ * `text` value with 22021 rather than truncating it. That turns a delivery
+ * failure into a failure to record the delivery failure, which is the loop
+ * `MAX_UNRECORDED_FAILURES` bounds. Stripping the byte removes the one
+ * reachable cause we can name; the counter still has to exist for the ones we
+ * cannot.
+ *
+ * Length is bounded here too. `last_error` has no length limit in the schema,
+ * so an HTML error page from a proxy would otherwise be stored whole, on every
+ * failure, for every report.
+ *
+ * Pure and exported so it can be tested on its own. That is deliberate: this
+ * and the counter are two halves of one fix, and a suite that only exercises
+ * them together would pass with either half deleted.
+ */
+export const MAX_STORED_ERROR_CHARS = 2000;
+
+export function sanitiseStoredError(message: string): string {
+  // Every C0 control except tab and newline, plus DEL. NUL is the one that
+  // throws; the rest are stripped because a control character in a log line
+  // that a person greps is noise at best.
+  const stripped = message.replace(
+    // eslint-disable-next-line no-control-regex -- stripping them is the point
+    /[\u0000-\u0008\u000b-\u001f\u007f]/g,
+    "",
+  );
+  return stripped.length > MAX_STORED_ERROR_CHARS
+    ? `${stripped.slice(0, MAX_STORED_ERROR_CHARS)}...`
+    : stripped;
+}
 
 /**
  * Single-shot `files/upload` tops out at 150MB. A report PDF is normally well
@@ -367,7 +468,14 @@ export async function runDropboxSyncTick(
   );
   if (candidates.length === 0) return { kind: "idle" };
 
-  const chosen = candidates.find((candidate) => isEligible(candidate, now));
+  // Quarantine is checked BEFORE the claim, not inside `syncOne`. Claiming a
+  // report we have already given up on would write the lease, take the tick,
+  // and hand back nothing: the loop this bounds would keep its shape and only
+  // lose its last step.
+  const chosen = candidates.find(
+    (candidate) =>
+      isEligible(candidate, now) && !isQuarantined(candidate.reportId),
+  );
   if (chosen) reportWhy(chosen, now);
   if (!chosen) {
     if (candidates.length >= window) {
@@ -577,6 +685,14 @@ async function syncOne(
       { reportId, syncedRevision: pdfRevision, dropboxPath },
       "pushed a report PDF to Dropbox",
     );
+    // THE RECOVERY SIGNAL. This upload is the only evidence anywhere in the
+    // system that Dropbox is answering, and without it every other report waits
+    // out its own backoff to find out something we already know. Deliberately
+    // AFTER the success is recorded and OUTSIDE the try that wraps the upload:
+    // it is bookkeeping about other rows, and a failure here must not turn a
+    // delivery that happened into a delivery reported as failed. That shape has
+    // burned this repo before, on the delete route.
+    await unparkOthers(deps, reportId);
     return { kind: "synced", reportId, syncedRevision: pdfRevision };
   } catch (err) {
     const classified =
@@ -618,13 +734,12 @@ async function syncOne(
  * Returns whether the write landed. The caller still reports the failure it was
  * called about either way; the row simply keeps its lease until it expires.
  *
- * WHAT THIS DOES NOT BOUND: a store write that fails DETERMINISTICALLY for a
- * given report loops. Claim, fail, fail to record, lease expires five minutes
- * later, repeat, with no counter climbing towards the cap because the counter
- * is what could not be written. One reachable shape is a Dropbox error body
- * carrying a NUL byte into `last_error` (Postgres 22021). Sentry sees every
- * iteration, which is how it would be noticed, and card 86bbd8dcz names it as
- * follow-up rather than growing this diff.
+ * WHAT BOUNDS THE DETERMINISTIC CASE is `unrecordedFailures` below, and it is
+ * in process memory rather than in the row for the reason that defines the
+ * defect: the row is what will not accept a write. Claim, fail, fail to record,
+ * lease expires five minutes later, repeat, with `permanent_failures` never
+ * climbing towards its cap because that counter is exactly what could not be
+ * written. Sentry saw every iteration and nothing ended it.
  */
 async function recordFailure(
   write: () => Promise<void>,
@@ -634,15 +749,75 @@ async function recordFailure(
 ): Promise<boolean> {
   try {
     await write();
+    // A landed write means the row accepts writes, so whatever was wrong is
+    // over. Clearing here rather than on success is deliberate: this counter is
+    // about the DATABASE, not about Dropbox, and a report can go on failing to
+    // deliver for weeks while its bookkeeping is perfectly healthy. Counting
+    // those towards a quarantine would take a report away from the client for a
+    // fault it does not have.
+    unrecordedFailures.delete(candidate.reportId);
     return true;
   } catch (err) {
+    const consecutive = (unrecordedFailures.get(candidate.reportId) ?? 0) + 1;
+    unrecordedFailures.set(candidate.reportId, consecutive);
     captureJobError(err, "dropbox_record_failure", candidate.reportId);
     logger.error(
-      { err, reportId: candidate.reportId, stage, leaseSeconds },
+      {
+        err,
+        reportId: candidate.reportId,
+        stage,
+        leaseSeconds,
+        consecutive,
+        quarantineAt: MAX_UNRECORDED_FAILURES,
+      },
       "could not record a Dropbox delivery failure; nothing was written, so the row waits out its lease",
     );
+    if (consecutive >= MAX_UNRECORDED_FAILURES) {
+      // Loud, and a separate Sentry event from the write failures above. Those
+      // say "a write failed", which is a blip most of the time; this one says
+      // "a client deliverable has been given up on", which is the sentence a
+      // person has to act on and the one the previous behaviour never produced.
+      logger.error(
+        { reportId: candidate.reportId, consecutive, stage },
+        "giving up on a report until this process restarts: its delivery failure could not be recorded, so nothing would ever stop it retrying",
+      );
+      captureJobError(
+        new Error(
+          `report ${candidate.reportId} quarantined after ${consecutive} unrecordable delivery failures`,
+        ),
+        "dropbox_quarantined",
+        candidate.reportId,
+      );
+    }
     return false;
   }
+}
+
+/**
+ * Reports this PROCESS has stopped picking up, and how many times in a row its
+ * bookkeeping write failed. See `MAX_UNRECORDED_FAILURES`.
+ *
+ * Module-local, like `ticking` and the render bookkeeping, and it carries the
+ * same caveat as those: on a second instance each process keeps its own count,
+ * so a report would get three attempts per process rather than three in total.
+ * The file header already says not to scale this service out, and this is one
+ * more reason rather than a new one.
+ */
+const unrecordedFailures = new Map<number, number>();
+
+function isQuarantined(reportId: number): boolean {
+  return (unrecordedFailures.get(reportId) ?? 0) >= MAX_UNRECORDED_FAILURES;
+}
+
+/**
+ * Forget every quarantine. EXPORTED FOR TESTS ONLY.
+ *
+ * Module state that survives between tests is a test that passes because of the
+ * one before it. Nothing in production calls this: a restart is what clears a
+ * quarantine, and that is the documented behaviour rather than an accident.
+ */
+export function resetQuarantineForTests(): void {
+  unrecordedFailures.clear();
 }
 
 async function failPermanently(
@@ -676,7 +851,14 @@ async function failPermanently(
     candidate.reportId,
   );
   await recordFailure(
-    () => deps.store.recordPermanentFailure(candidate.reportId, message),
+    // Sanitised on the way to the DATABASE only. The log line above keeps the
+    // message verbatim, because the byte that breaks the write is exactly the
+    // detail a person diagnosing it needs to see.
+    () =>
+      deps.store.recordPermanentFailure(
+        candidate.reportId,
+        sanitiseStoredError(message),
+      ),
     candidate,
     "recordPermanentFailure",
     deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
@@ -747,8 +929,13 @@ async function failTransiently(
   );
   // A duration, not an instant. See syncOne.
   await recordFailure(
+    // Sanitised for the database, verbatim in the log above. See failPermanently.
     () =>
-      deps.store.recordTransientFailure(candidate.reportId, message, waitMs),
+      deps.store.recordTransientFailure(
+        candidate.reportId,
+        sanitiseStoredError(message),
+        waitMs,
+      ),
     candidate,
     "recordTransientFailure",
     deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
@@ -762,6 +949,42 @@ async function failTransiently(
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * A delivery succeeded, so un-park the reports parked on a deep transient
+ * backoff. The discriminator that makes this safe against a live lease lives in
+ * `clearDeepTransientBackoff`; read that before changing anything here.
+ *
+ * SWALLOWS ITS OWN FAILURE, on purpose, and the two halves of that matter
+ * separately. The delivery already happened and is already recorded, so a
+ * throw escaping here would report a successful upload as a crashed tick. And
+ * the cost of it failing is only that the parked reports stay parked until the
+ * NEXT success, which is the behaviour we had before this existed. A warning
+ * rather than an error for the same reason: nothing is lost, only deferred.
+ */
+async function unparkOthers(
+  deps: DropboxSyncDeps,
+  reportId: number,
+): Promise<void> {
+  const leaseSeconds = deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+  try {
+    const unparked = await deps.store.clearDeepTransientBackoff(
+      leaseSeconds,
+      RECOVERY_UNPARK_LIMIT,
+    );
+    if (unparked > 0) {
+      logger.info(
+        { reportId, unparked, leaseSeconds },
+        "a delivery succeeded, so reports waiting out a long Dropbox backoff were released early",
+      );
+    }
+  } catch (err) {
+    logger.warn(
+      { err, reportId, leaseSeconds },
+      "could not release reports waiting out a Dropbox backoff; they keep their own wait and the next success will try again",
+    );
+  }
 }
 
 /**
