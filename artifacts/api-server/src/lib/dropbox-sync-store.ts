@@ -15,6 +15,7 @@ import {
   DB_NOW_NAIVE,
   epochMs,
   retryAfterFromDbNow,
+  assertRecoveryBounds,
 } from "./dropbox-sync-sql";
 
 /**
@@ -664,6 +665,11 @@ async function clearDeepTransientBackoff(
   leaseSeconds: number,
   limit: number,
 ): Promise<number> {
+  // Refused rather than clamped, and the check lives in `dropbox-sync-sql.ts`
+  // so the suite can execute it: nothing under `pnpm run test` can import this
+  // file. See `assertRecoveryBounds` for why a bad lease here is a correctness
+  // hazard rather than a bad wait.
+  assertRecoveryBounds(leaseSeconds, limit);
   const result = await db.execute(sql`
     UPDATE report_dropbox_syncs
        SET retry_after = NULL,

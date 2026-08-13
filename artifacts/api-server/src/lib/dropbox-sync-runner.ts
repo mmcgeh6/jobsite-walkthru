@@ -472,18 +472,52 @@ export async function runDropboxSyncTick(
   // report we have already given up on would write the lease, take the tick,
   // and hand back nothing: the loop this bounds would keep its shape and only
   // lose its last step.
+  //
+  // It is checked AFTER the query rather than inside it, and that has a cost
+  // worth stating rather than discovering. A quarantined report is still
+  // behind, so it stays a candidate and keeps its place in the oldest-behind
+  // ordering; it therefore occupies a slot in the window. `SYNC_CANDIDATE_WINDOW`
+  // exists to fix exactly this shape of starvation for mid-edit reports, and
+  // quarantine reintroduces it: with the whole window quarantined, a healthy
+  // report just outside it is never looked at. Putting the set into the SQL
+  // would fix it and would mean sending a process-local list into every query,
+  // so instead the condition is made LOUD below. Reaching it needs
+  // MAX_UNRECORDED_FAILURES failed writes on each of twenty five reports while
+  // the reads and the claim keep working, which is a database that is broken in
+  // a very specific way, and a restart clears every quarantine.
+  const quarantined = candidates.filter((candidate) =>
+    isQuarantined(candidate.reportId),
+  ).length;
   const chosen = candidates.find(
     (candidate) =>
       isEligible(candidate, now) && !isQuarantined(candidate.reportId),
   );
   if (chosen) reportWhy(chosen, now);
   if (!chosen) {
-    if (candidates.length >= window) {
+    // No `&& candidates.length > 0` here. An empty window returns `idle` above,
+    // so that condition can never be false at this point: it read as a guard,
+    // it was dead code, and mutation proved it by deleting it with the suite
+    // still green. The test that claimed to cover it was passing on the early
+    // return instead.
+    if (quarantined >= candidates.length) {
+      // Distinct from the mid-edit case below, and an error rather than a warn,
+      // because nothing is going to change on its own: every report the sweeper
+      // can see has been given up on by this process, so no report reaches the
+      // contractor until someone restarts it or fixes the write.
+      logger.error(
+        { window, quarantined, candidates: candidates.length },
+        "every Dropbox sync candidate has been quarantined; no report will be delivered until this process restarts",
+      );
+    } else if (candidates.length >= window) {
       // Not a silent cap. Every report in the window is mid-edit, so a settled
-      // one just outside it is waiting on somebody else's typing.
+      // one just outside it is waiting on somebody else's typing. `quarantined`
+      // is reported here too: without it this line claims everything is being
+      // edited, which stopped being true the moment quarantine existed, and a
+      // log line that names the wrong cause sends the next person to the wrong
+      // place.
       logger.warn(
-        { window },
-        "every Dropbox sync candidate in the window is still being edited; a settled report outside the window is not being seen",
+        { window, quarantined },
+        "every Dropbox sync candidate in the window is still being edited or quarantined; a settled report outside the window is not being seen",
       );
     }
     return { kind: "deferred", candidates: candidates.length };
@@ -758,8 +792,7 @@ async function recordFailure(
     unrecordedFailures.delete(candidate.reportId);
     return true;
   } catch (err) {
-    const consecutive = (unrecordedFailures.get(candidate.reportId) ?? 0) + 1;
-    unrecordedFailures.set(candidate.reportId, consecutive);
+    const consecutive = noteUnrecordedFailure(candidate.reportId);
     captureJobError(err, "dropbox_record_failure", candidate.reportId);
     logger.error(
       {
@@ -804,6 +837,40 @@ async function recordFailure(
  * more reason rather than a new one.
  */
 const unrecordedFailures = new Map<number, number>();
+
+/**
+ * A cap on that map, because it is the one structure here that only ever grows.
+ *
+ * An entry is added when a bookkeeping write fails and removed when one lands,
+ * so a report whose write NEVER succeeds keeps its entry until the process
+ * restarts. That is the intended behaviour for the quarantine itself, and it
+ * also means a long-lived process meeting a long series of distinct bad reports
+ * has nothing bounding the map. Well above `SYNC_CANDIDATE_WINDOW`, so the cap
+ * cannot be reached before the "everything is quarantined" alarm above has been
+ * firing for a long time; past it, the oldest entry goes, which at worst grants
+ * a very old report another three attempts.
+ */
+const MAX_TRACKED_UNRECORDED = 500;
+
+function noteUnrecordedFailure(reportId: number): number {
+  const consecutive = (unrecordedFailures.get(reportId) ?? 0) + 1;
+  // Delete before set, so an existing key moves to the end of the insertion
+  // order and the eviction below takes the genuinely oldest rather than the
+  // most recently touched. Map iteration order is insertion order and updating
+  // a value does not change it.
+  unrecordedFailures.delete(reportId);
+  unrecordedFailures.set(reportId, consecutive);
+  while (unrecordedFailures.size > MAX_TRACKED_UNRECORDED) {
+    const oldest = unrecordedFailures.keys().next();
+    if (oldest.done) break;
+    unrecordedFailures.delete(oldest.value);
+    logger.warn(
+      { evicted: oldest.value, cap: MAX_TRACKED_UNRECORDED },
+      "dropped the oldest un-recorded-failure count to stay under the cap; that report gets its attempts back",
+    );
+  }
+  return consecutive;
+}
 
 function isQuarantined(reportId: number): boolean {
   return (unrecordedFailures.get(reportId) ?? 0) >= MAX_UNRECORDED_FAILURES;

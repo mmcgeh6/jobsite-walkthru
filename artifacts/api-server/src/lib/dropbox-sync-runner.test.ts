@@ -504,9 +504,66 @@ describe("runDropboxSyncTick", () => {
     await runDropboxSyncTick(h.deps);
 
     expect(warn).toHaveBeenCalledWith(
-      { window: SYNC_CANDIDATE_WINDOW },
+      { window: SYNC_CANDIDATE_WINDOW, quarantined: 0 },
       expect.stringContaining("window"),
     );
+  });
+
+  it("distinguishes a window full of QUARANTINED reports from one full of edits", async () => {
+    // The two look identical from the outside (nothing gets delivered) and need
+    // different actions, so they must not share a log line. Found by
+    // cross-model review: filtering quarantine AFTER the query means a
+    // quarantined report still occupies a slot in the window, which is the same
+    // starvation shape SYNC_CANDIDATE_WINDOW exists to prevent.
+    const candidates = Array.from({ length: 2 }, (_, i) =>
+      makeCandidate({ reportId: i + 1 }),
+    );
+    const h = makeHarness({
+      candidates,
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("503", "transient");
+      }),
+    });
+    h.store.recordTransientFailure.mockRejectedValue(new Error("0x00"));
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    // Two reports, three unrecordable failures each, so both quarantine.
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES * 2; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    error.mockClear();
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("deferred");
+    const allQuarantined = error.mock.calls.filter((call) =>
+      String(call[1]).includes(
+        "every Dropbox sync candidate has been quarantined",
+      ),
+    );
+    expect(allQuarantined).toHaveLength(1);
+    expect(allQuarantined[0]?.[0]).toMatchObject({
+      quarantined: 2,
+      candidates: 2,
+    });
+  });
+
+  it("an idle sweeper reaches the idle return without logging anything", async () => {
+    // Honest about WHAT this covers. The first version of this test claimed to
+    // prove a `candidates.length > 0` guard on the quarantine alarm; mutation
+    // showed the guard was dead code, because an empty window returns `idle`
+    // before the alarm is reached, and the test was passing on that early
+    // return. The guard is gone. What is left worth asserting is the early
+    // return itself, which is what actually keeps a quiet sweeper quiet.
+    const h = makeHarness({ candidates: [] });
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("idle");
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    // And it stopped before doing any work, which is the reason it is quiet.
+    expect(h.store.claim).not.toHaveBeenCalled();
   });
 
   it("does no work when another worker already holds the lease", async () => {

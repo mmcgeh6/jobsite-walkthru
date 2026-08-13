@@ -124,3 +124,34 @@ export function retryAfterFromDbNow(retryAfterMs: number) {
   // `double precision`, so the fractional part is carried rather than truncated.
   return sql`${DB_NOW_NAIVE} + make_interval(secs => ${retryAfterMs / 1000})`;
 }
+
+/**
+ * Refuse a lease or a row limit that would make the recovery statement unsafe.
+ *
+ * Lives HERE rather than beside the statement it guards, for the reason the
+ * whole module exists: nothing under `pnpm run test` can import
+ * `dropbox-sync-store.ts`, so a check written there is a check no assertion
+ * reaches, and the only thing that would notice it breaking is a manual gate.
+ *
+ * `leaseSeconds` is the discriminator that separates a transient backoff from a
+ * LIVE LEASE, so a zero, a negative or a fractional value is not a slightly
+ * wrong wait: it makes the comparison admit leases and lets a second worker
+ * upload a report that is already being uploaded. Refused rather than clamped,
+ * because a caller that has lost track of its own lease has a worse bug than
+ * this throw.
+ */
+export function assertRecoveryBounds(
+  leaseSeconds: number,
+  limit: number,
+): void {
+  if (!Number.isInteger(leaseSeconds) || leaseSeconds <= 0) {
+    throw new RangeError(
+      `the recovery statement needs a positive whole number of lease seconds, got ${leaseSeconds}`,
+    );
+  }
+  if (!Number.isInteger(limit) || limit <= 0) {
+    throw new RangeError(
+      `the recovery statement needs a positive whole row limit, got ${limit}`,
+    );
+  }
+}
