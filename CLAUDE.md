@@ -375,12 +375,24 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   precisely because of that. What is left in SQL is still real: the marking
   statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
   gate applies every committed migration to PGlite and then runs those
-  statements. It also greps `dropbox-sync-store.ts` for the load-bearing
-  fragments of the statements it copied, so lowering the failure cap, dropping
-  the `LIMIT` or deleting the `ON CONFLICT` guard fails the gate instead of
-  silently testing a stale copy. Fragments, not whole statements: a clause
-  outside that list can still drift, which is why the list is long and why
-  adding a clause to the store means adding a fragment to the gate.
+  statements. It also greps **both** `dropbox-sync-store.ts` and
+  `dropbox-sync-sql.ts` for the load-bearing fragments of the statements it
+  copied, so lowering the failure cap, dropping the `LIMIT` or deleting the
+  `ON CONFLICT` guard fails the gate instead of silently testing a stale copy.
+  Fragments, not whole statements: a clause outside that list can still drift,
+  which is why the list is long and why adding a clause to **either** file means
+  adding a fragment to the gate.
+
+  **Anything that needs no database belongs in vitest instead, and two guards
+  now live there.** `dropbox-sync-sql.ts` holds every SQL expression about time
+  (`DB_NOW_NAIVE`, `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) purely
+  so the suite can import it; `dropbox-sync-sql.test.ts` renders each one
+  through drizzle's real `PgDialect` and pins the exact statement text and
+  parameters. `dropbox-sync-store-sql-shape.test.ts` is a source scan proving
+  the store never assigns `retry_after` from a value this process computed.
+  That second one exists because the hole is real and was measured: restoring
+  `retryAfter: new Date(Date.now() + ms)` in the store passes `typecheck` and
+  all 939 api-server tests, and only the manual gate caught it.
 
   **It cannot see the driver, and that is where the sweeper actually broke.**
   The gate talks to PGlite through PGlite's own client, so it measures what

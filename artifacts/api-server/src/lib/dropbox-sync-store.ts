@@ -10,7 +10,12 @@ import {
   mapCandidateRow,
   nullableWholeNumber,
 } from "./dropbox-sync-row";
-import { DB_NOW_NAIVE, retryAfterFromDbNow } from "./dropbox-sync-sql";
+import {
+  DB_NOW_EPOCH_MS,
+  DB_NOW_NAIVE,
+  epochMs,
+  retryAfterFromDbNow,
+} from "./dropbox-sync-sql";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -114,18 +119,18 @@ import { DB_NOW_NAIVE, retryAfterFromDbNow } from "./dropbox-sync-sql";
  * Converting the number back is `dropbox-sync-row.ts`, which throws rather than
  * yielding an Invalid Date. Read its header before changing any of this.
  *
- * `DB_NOW_NAIVE` and `retryAfterFromDbNow` live in `dropbox-sync-sql.ts` rather
- * than here, for the reason stated at the top of this file: nothing under
- * `pnpm run test` can import THIS module, so anything a test could check has to
- * sit somewhere it can reach.
+ * ALL FOUR OF THESE EXPRESSIONS LIVE IN `dropbox-sync-sql.ts`, not here, for
+ * the reason stated at the top of this file: nothing under `pnpm run test` can
+ * import THIS module, so anything a test could check has to sit somewhere it
+ * can reach. `dropbox-sync-sql.test.ts` renders each one through drizzle's real
+ * dialect and pins the exact statement text.
+ *
+ * ONE SCHEDULER STAYS HAND-ROLLED, and it is not an oversight.
+ * `recordPermanentFailure` spaces its retries by a multiple of a COLUMN
+ * (`5 * (permanent_failures + 1)` minutes), so there is no JS number for
+ * `retryAfterFromDbNow` to take. It uses `DB_NOW_NAIVE` directly, which is the
+ * same anchor, and the gate carries a fragment for that clause.
  */
-
-/** The database clock as epoch milliseconds. See the convention above. */
-const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`;
-
-/** Read a naive column as epoch milliseconds. See DB_NOW_NAIVE. */
-const epochMs = (column: ReturnType<typeof sql.raw>) =>
-  sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /** One report the sweeper could work on, with everything it needs to decide. */
 export interface SyncCandidate {
@@ -183,8 +188,16 @@ export interface DropboxSyncStore {
     message: string,
     retryAfterMs: number,
   ): Promise<void>;
-  /** A duration, for the same reason. `null` releases the lease immediately. */
-  release(reportId: number, retryAfterMs: number | null): Promise<void>;
+  /**
+   * A duration, for the same reason. There used to be a `null` here meaning
+   * "release with no delay"; nothing called it and nothing tested it, so it
+   * went. Be clear about what that did and did not remove: `release(id, 0)`
+   * still writes `retry_after = now()`, which the claim's exclusion admits on
+   * the very next tick. The capability was renamed, not deleted. The one caller
+   * passes `RENDER_RACE_RETRY_MS`, which is above the tick; a second caller has
+   * to bring its own floor, because this function does not know the tick.
+   */
+  release(reportId: number, retryAfterMs: number): Promise<void>;
 }
 
 /**
@@ -524,9 +537,12 @@ async function recordTransientFailure(
       // past and the row was claimable again on the very next pass.
       retryAfter: retryAfterFromDbNow(retryAfterMs),
       lastError: message,
-      // Left as the process clock, like every other writer of this column in
-      // this file. It is a bookkeeping stamp nothing compares against, so
-      // converting it is a schema-wide sweep rather than part of this fix.
+      // Left as the process clock, like every other drizzle-ORM writer of this
+      // column in this file. The two hand written statements, `markReportsBehind`
+      // and `claim`, already stamp it from `DB_NOW_NAIVE`, so the file is mixed;
+      // this comment used to say "every other writer" and was simply wrong about
+      // that. Nothing compares this column against anything, so reconciling the
+      // two halves is a schema-wide sweep rather than part of this fix.
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
@@ -563,20 +579,20 @@ async function deadLetter(reportId: number, message: string): Promise<void> {
  * that occurs: `ensureFreshPdf` exhausted its attempts and handed back a stale
  * file, which means the report is popular, not broken.
  */
-async function release(
-  reportId: number,
-  retryAfterMs: number | null,
-): Promise<void> {
+async function release(reportId: number, retryAfterMs: number): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
     .set({
-      // Same reasoning as the transient path, and it bites harder here. This is
-      // the render race, whose whole purpose is a SHORT nudge: a minute
-      // computed from the top of a pass that has already spent time rendering
-      // is a retry time in the past, so a popular report would be claimed and
-      // released on every single tick.
-      retryAfter:
-        retryAfterMs === null ? null : retryAfterFromDbNow(retryAfterMs),
+      // Same anchor as the transient path, and this one is CONSISTENCY rather
+      // than a fix for an observed loop. Being precise about that matters,
+      // because a comment that oversizes a defect is how the next reader
+      // mis-sizes a change to it. Only the transient path could write into the
+      // past: it sits behind the two minute upload deadline. This path runs
+      // after a render, which this repo measures in the low hundreds of
+      // milliseconds and caps at three attempts, so the pass's reading was
+      // stale by well under a second against a sixty second nudge. What the
+      // change buys here is that no clock reading reaches this module at all.
+      retryAfter: retryAfterFromDbNow(retryAfterMs),
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
