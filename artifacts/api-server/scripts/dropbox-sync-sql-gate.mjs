@@ -55,14 +55,18 @@ import { fileURLToPath } from "url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..", "..");
 const DRIZZLE = path.join(REPO, "lib", "db", "drizzle");
-const STORE = path.join(
-  REPO,
-  "artifacts",
-  "api-server",
-  "src",
-  "lib",
-  "dropbox-sync-store.ts",
-);
+const LIB = path.join(REPO, "artifacts", "api-server", "src", "lib");
+const STORE = path.join(LIB, "dropbox-sync-store.ts");
+/**
+ * The store's SQL is assembled from two files, so the drift check reads two.
+ *
+ * `dropbox-sync-sql.ts` holds the expressions that name the database clock. It
+ * is a separate module because the vitest suite can import it and cannot import
+ * the store, which opens a Postgres pool at load. Checking only the store would
+ * mean the clock expressions this gate copies could change with nothing here
+ * noticing, which is the exact failure the fragment list exists to prevent.
+ */
+const SQL_HELPERS = path.join(LIB, "dropbox-sync-sql.ts");
 
 // ---------------------------------------------------------------- resolve PGlite
 async function loadPGlite() {
@@ -189,10 +193,11 @@ const section = (title) => console.log(`\n${title}`);
 section("0. the statements here still match the ones the server runs");
 {
   const store = fs.readFileSync(STORE, "utf8");
+  const helpers = fs.readFileSync(SQL_HELPERS, "utf8");
   // One distinctive fragment per statement. Whitespace-insensitive, so
   // reformatting the store does not fail the gate but changing its logic does.
   const squash = (s) => s.replace(/\s+/g, " ").trim();
-  const haystack = squash(store);
+  const haystack = squash(`${store}\n${helpers}`);
   //
   // The list is deliberately long. An earlier version checked five fragments
   // and CLAUDE.md claimed on that basis that editing the store without editing
@@ -298,7 +303,27 @@ section("0. the statements here still match the ones the server runs");
     ],
     [
       "the UTC clock helper still means what this gate copies",
-      "const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`",
+      "export const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`",
+    ],
+    // The retry clock, which is what section 8 executes. All three of these say
+    // the same thing from a different side, because the defect they replaced
+    // was invisible in every one of them individually: the value written was
+    // correct, the column was correct, and the anchor was two minutes stale.
+    [
+      "the retry helper anchors on the database clock and adds a duration",
+      "return sql`${DB_NOW_NAIVE} + make_interval(secs => ${retryAfterMs / 1000})`;",
+    ],
+    [
+      "transient failure: the wait is a duration, never an instant",
+      "retryAfter: retryAfterFromDbNow(retryAfterMs),",
+    ],
+    [
+      "release: the render-race nudge is a duration too, and null still frees it",
+      "retryAfter: retryAfterMs === null ? null : retryAfterFromDbNow(retryAfterMs),",
+    ],
+    [
+      "the retry helper still refuses a wait in the past",
+      "if (retryAfterMs < 0) {",
     ],
   ];
   for (const [name, fragment] of fragments) {
@@ -654,6 +679,145 @@ section("7. the SQL-side timezone boundary (NOT the driver, see below)");
       `  note  could not load pg-types to check the real driver: ${err.message}`,
     );
   }
+}
+
+section("8. the retry is anchored on the write, not on the caller's clock");
+// The card this section belongs to, executed rather than described.
+//
+// A transient failure is recorded AFTER an attempt that is allowed to run for
+// two minutes. The old code added the backoff to the clock reading taken at the
+// TOP of that pass, so the first two steps of the curve (one minute, then two)
+// were written into a moment that had already gone by, the claim's exclusion
+// let the row straight back through, and the report was retried thirty seconds
+// later. The curve did nothing until its third step.
+//
+// The A and the B are both run here, because only the pair shows it. Asserting
+// that the new value is in the future proves nothing on its own: so is the old
+// one, whenever the attempt happened to be quick.
+{
+  const RECORD_TRANSIENT = `
+    UPDATE report_dropbox_syncs
+       SET transient_failures = transient_failures + 1,
+           retry_after = ${DB_NOW} + make_interval(secs => $2),
+           last_error  = $3
+     WHERE report_id = $1
+  `;
+  // What the same write produced before the fix: an instant computed in the
+  // process from a reading taken $2 seconds before the write lands.
+  const RECORD_TRANSIENT_OLD = `
+    UPDATE report_dropbox_syncs
+       SET transient_failures = transient_failures + 1,
+           retry_after = (${DB_NOW} - make_interval(secs => $2))
+                         + make_interval(secs => $3),
+           last_error  = $4
+     WHERE report_id = $1
+  `;
+
+  const claimable = async (reportId) => {
+    const rows = (await q(CLAIM, [reportId, 300])).rows;
+    // CLAIM takes the lease when it succeeds, so undo it or every later check
+    // in this section measures the lease instead of the backoff.
+    if (rows.length > 0) {
+      await q(
+        `UPDATE report_dropbox_syncs SET retry_after = NULL WHERE report_id = $1`,
+        [reportId],
+      );
+    }
+    return rows.length > 0;
+  };
+
+  const ATTEMPT_SECONDS = 120; // UPLOAD_DEADLINE_MS, in the runner.
+  const FIRST_BACKOFF_SECONDS = 60; // BACKOFF_BASE_MS.
+
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
+  );
+
+  await q(RECORD_TRANSIENT_OLD, [
+    2,
+    ATTEMPT_SECONDS,
+    FIRST_BACKOFF_SECONDS,
+    "503 from Dropbox",
+  ]);
+  check(
+    "THE DEFECT: a wait added to the pass's clock is already spent, so the next pass claims it",
+    await claimable(2),
+  );
+
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
+  );
+  await q(RECORD_TRANSIENT, [2, FIRST_BACKOFF_SECONDS, "503 from Dropbox"]);
+  check(
+    "THE FIX: the same failure, anchored on the write, holds the row back",
+    !(await claimable(2)),
+  );
+
+  // And it is a backoff rather than a park: the row has to come back on its
+  // own once the wait is over, with nothing reconciling it.
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = retry_after - make_interval(secs => $1) WHERE report_id = 2`,
+    [FIRST_BACKOFF_SECONDS + 1],
+  );
+  check(
+    "and the row returns by itself once the wait is over",
+    await claimable(2),
+  );
+
+  // The curve still lengthens, measured through the real statement rather than
+  // through the JS that computes the number.
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
+  );
+  await q(RECORD_TRANSIENT, [2, 60, "first"]);
+  const firstWait = (
+    await q(
+      `SELECT EXTRACT(EPOCH FROM (retry_after - ${DB_NOW})) AS secs FROM report_dropbox_syncs WHERE report_id = 2`,
+    )
+  ).rows[0].secs;
+  await q(RECORD_TRANSIENT, [2, 480, "eighth"]);
+  const laterWait = (
+    await q(
+      `SELECT EXTRACT(EPOCH FROM (retry_after - ${DB_NOW})) AS secs FROM report_dropbox_syncs WHERE report_id = 2`,
+    )
+  ).rows[0].secs;
+  check(
+    "a longer backoff really does hold the row back for longer",
+    Number(laterWait) > Number(firstWait) + 300,
+    `first=${Number(firstWait).toFixed(1)}s later=${Number(laterWait).toFixed(1)}s`,
+  );
+  check(
+    "and the counter still moves, so the curve has something to climb",
+    (
+      await q(
+        `SELECT transient_failures FROM report_dropbox_syncs WHERE report_id = 2`,
+      )
+    ).rows[0].transient_failures === 2,
+  );
+
+  // A fractional wait survives the trip. `secs` is double precision, so a 1500ms
+  // Retry-After must not become one second or two; a truncating unit would
+  // silently shorten every sub-second instruction from a rate limit.
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
+  );
+  await q(RECORD_TRANSIENT, [2, 1.5, "fractional"]);
+  const fractional = Number(
+    (
+      await q(
+        `SELECT EXTRACT(EPOCH FROM (retry_after - ${DB_NOW})) AS secs FROM report_dropbox_syncs WHERE report_id = 2`,
+      )
+    ).rows[0].secs,
+  );
+  check(
+    "a sub-second wait is carried rather than rounded",
+    fractional > 1 && fractional <= 1.5,
+    `${fractional.toFixed(3)}s`,
+  );
+
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
+  );
 }
 
 console.log(

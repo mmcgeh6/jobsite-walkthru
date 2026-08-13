@@ -10,6 +10,7 @@ import {
   mapCandidateRow,
   nullableWholeNumber,
 } from "./dropbox-sync-row";
+import { DB_NOW_NAIVE, retryAfterFromDbNow } from "./dropbox-sync-sql";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -103,11 +104,21 @@ import {
  *    makes the number an instant rather than a wall clock reading.
  *  - COMPARING one to a JS Date parameter: cast the PARAMETER down rather than
  *    the column, so an index on the column stays usable.
+ *  - SCHEDULING a future moment: `retryAfterFromDbNow(ms)`, which sends a
+ *    DURATION and lets the database add it to its own clock. Never
+ *    `new Date(callersClock + ms)`. A caller's reading is taken at the top of a
+ *    pass and the write happens after work that is allowed to run for two
+ *    minutes, so an instant computed up there is already in the past by the
+ *    time it lands. See `dropbox-sync-sql.ts`.
  *
  * Converting the number back is `dropbox-sync-row.ts`, which throws rather than
  * yielding an Invalid Date. Read its header before changing any of this.
+ *
+ * `DB_NOW_NAIVE` and `retryAfterFromDbNow` live in `dropbox-sync-sql.ts` rather
+ * than here, for the reason stated at the top of this file: nothing under
+ * `pnpm run test` can import THIS module, so anything a test could check has to
+ * sit somewhere it can reach.
  */
-const DB_NOW_NAIVE = sql`(now() AT TIME ZONE 'UTC')`;
 
 /** The database clock as epoch milliseconds. See the convention above. */
 const DB_NOW_EPOCH_MS = sql`(EXTRACT(EPOCH FROM now()) * 1000)`;
@@ -162,12 +173,18 @@ export interface DropboxSyncStore {
   recordSuccess(reportId: number, syncedRevision: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
   deadLetter(reportId: number, message: string): Promise<void>;
+  /**
+   * `retryAfterMs` is a DURATION, not an instant, and the type is the guarantee.
+   * A caller cannot hand this a stale clock reading because it cannot hand it a
+   * clock reading at all.
+   */
   recordTransientFailure(
     reportId: number,
     message: string,
-    retryAfter: Date,
+    retryAfterMs: number,
   ): Promise<void>;
-  release(reportId: number, retryAfter: Date | null): Promise<void>;
+  /** A duration, for the same reason. `null` releases the lease immediately. */
+  release(reportId: number, retryAfterMs: number | null): Promise<void>;
 }
 
 /**
@@ -495,14 +512,21 @@ async function recordPermanentFailure(
 async function recordTransientFailure(
   reportId: number,
   message: string,
-  retryAfter: Date,
+  retryAfterMs: number,
 ): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
     .set({
       transientFailures: sql`${reportDropboxSyncsTable.transientFailures} + 1`,
-      retryAfter,
+      // Added to the database's clock at the moment of this write, not to a
+      // reading the caller took before the attempt. The attempt is allowed two
+      // minutes, so the first two steps of the backoff curve used to land in the
+      // past and the row was claimable again on the very next pass.
+      retryAfter: retryAfterFromDbNow(retryAfterMs),
       lastError: message,
+      // Left as the process clock, like every other writer of this column in
+      // this file. It is a bookkeeping stamp nothing compares against, so
+      // converting it is a schema-wide sweep rather than part of this fix.
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
@@ -541,11 +565,20 @@ async function deadLetter(reportId: number, message: string): Promise<void> {
  */
 async function release(
   reportId: number,
-  retryAfter: Date | null,
+  retryAfterMs: number | null,
 ): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
-    .set({ retryAfter, updatedAt: new Date() })
+    .set({
+      // Same reasoning as the transient path, and it bites harder here. This is
+      // the render race, whose whole purpose is a SHORT nudge: a minute
+      // computed from the top of a pass that has already spent time rendering
+      // is a retry time in the past, so a popular report would be claimed and
+      // released on every single tick.
+      retryAfter:
+        retryAfterMs === null ? null : retryAfterFromDbNow(retryAfterMs),
+      updatedAt: new Date(),
+    })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 

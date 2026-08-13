@@ -385,7 +385,7 @@ export async function runDropboxSyncTick(
     return { kind: "raced", reportId: chosen.reportId };
   }
 
-  return await syncOne(chosen, deps, now);
+  return await syncOne(chosen, deps);
 }
 
 function isEligible(candidate: SyncCandidate, now: Date): boolean {
@@ -431,10 +431,24 @@ function reportWhy(candidate: SyncCandidate, now: Date): void {
   );
 }
 
+/**
+ * TAKES NO CLOCK, AND THE ABSENCE IS THE GUARANTEE.
+ *
+ * It used to take the pass's clock reading, which is correct for deciding
+ * eligibility and wrong for everything in here. Every retry this function
+ * schedules is scheduled AFTER work that is allowed to run for two minutes, so
+ * a wait added to the reading taken at the top of the pass was written into the
+ * past: the row became claimable again on the very next tick and the backoff
+ * curve did nothing until its third step.
+ *
+ * The fix is not a fresher reading, it is no reading. Every path below hands
+ * the store a DURATION and the database adds it to its own clock at the moment
+ * of the write. Re-introducing the parameter is the shape of the regression, so
+ * the compiler is the first thing that has to be argued with.
+ */
 async function syncOne(
   candidate: SyncCandidate,
   deps: DropboxSyncDeps,
-  now: Date,
 ): Promise<SyncTickResult> {
   const { store, uploader, config } = deps;
   const { reportId } = candidate;
@@ -466,10 +480,7 @@ async function syncOne(
     // queueing, and one check at the top of a multi-round-trip tick does not
     // deliver that. Give the lease straight back so the next tick can retry.
     if (deps.isRenderInFlight()) {
-      await store.release(
-        reportId,
-        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-      );
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
       return { kind: "render-busy" };
     }
 
@@ -482,7 +493,6 @@ async function syncOne(
       return await failTransiently(
         deps,
         candidate,
-        now,
         "no servable PDF for this report",
       );
     }
@@ -493,7 +503,6 @@ async function syncOne(
       return await failTransiently(
         deps,
         candidate,
-        now,
         "PDF exists on disk but no revision is recorded for it",
       );
     }
@@ -506,10 +515,7 @@ async function syncOne(
       // Not a failure of any kind, so no counter moves. This report is popular,
       // not broken, and an earlier design scored it as a render failure and
       // burned the cap on it.
-      await store.release(
-        reportId,
-        new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-      );
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
       logger.info(
         { reportId, pdfRevision, reportRevision: candidate.reportRevision },
         "skipped a Dropbox sync because the rendered PDF is older than the report; will retry",
@@ -588,7 +594,6 @@ async function syncOne(
     return await failTransiently(
       deps,
       candidate,
-      now,
       classified.message,
       classified.retryAfterMs,
     );
@@ -623,10 +628,13 @@ async function failPermanently(
   };
 }
 
+/**
+ * Takes no clock, for the reason on `syncOne`. It computes HOW LONG to wait and
+ * the database decides from when.
+ */
 async function failTransiently(
   deps: DropboxSyncDeps,
   candidate: SyncCandidate,
-  now: Date,
   message: string,
   retryAfterMs?: number,
 ): Promise<SyncTickResult> {
@@ -641,20 +649,21 @@ async function failTransiently(
   // variant parsed into a huge delta, or a broken proxy would park a client
   // deliverable years in the future after exactly one warning line.
   //
-  // A non-finite value was worse than merely wrong. `new Date(NaN)` is an
-  // Invalid Date, drizzle throws on it, and this function is called from the
-  // CATCH block in syncOne, so that throw escapes syncOne and the whole tick:
+  // A non-finite value was worse than merely wrong. `new Date(NaN)` was an
+  // Invalid Date, drizzle threw on it, and this function is called from the
+  // CATCH block in syncOne, so that throw escaped syncOne and the whole tick:
   // the poller would log "the tick crashed" while the lease kept the row parked
-  // for its full five minutes. Found by the red team.
+  // for its full five minutes. Found by the red team. The store now refuses a
+  // non-finite duration too, which is a second door on the same room rather
+  // than a replacement for this one: this guard is what decides that a broken
+  // header falls back to the CURVE, and without it the store's refusal would
+  // turn a rate limit into that same escaped throw.
   const waitMs =
     retryAfterMs === undefined || !Number.isFinite(retryAfterMs)
       ? transientBackoffMs(candidate.transientFailures)
       : Math.min(Math.max(retryAfterMs, 0), BACKOFF_CEILING_MS);
-  await deps.store.recordTransientFailure(
-    candidate.reportId,
-    message,
-    new Date(now.getTime() + waitMs),
-  );
+  // A duration, not an instant. See syncOne.
+  await deps.store.recordTransientFailure(candidate.reportId, message, waitMs);
   logger.warn(
     { reportId: candidate.reportId, waitMs, reason: message },
     "a report could not be pushed to Dropbox; backing off",

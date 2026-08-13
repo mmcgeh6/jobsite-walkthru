@@ -323,13 +323,15 @@ describe("runDropboxSyncTick", () => {
     expect(h.ensureFreshPdf).not.toHaveBeenCalled();
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     // The lease goes straight back, or the report waits five minutes to be
-    // reconsidered for something that was nobody's fault. The EXACT time, not
-    // "a Date": a retry in the past makes the row instantly re-claimable, so a
-    // busy process would claim and release the same report on every tick.
-    expect(h.store.release).toHaveBeenCalledWith(
-      7,
-      new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-    );
+    // reconsidered for something that was nobody's fault. The EXACT delay, not
+    // "a number": too short and the row is instantly re-claimable, so a busy
+    // process would claim and release the same report on every tick.
+    //
+    // A DURATION, and that is the fix rather than a detail of it. An instant
+    // computed from the pass's clock reading was already in the past by the
+    // time this write landed, because the render it is reacting to had run in
+    // between.
+    expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
   });
 
   it("anchors behind_since before it reads candidates, not after", async () => {
@@ -601,13 +603,10 @@ describe("runDropboxSyncTick", () => {
     // A popular report is not a failing one.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
     expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
-    // The exact delay, not "a Date". Negative and the row is instantly
-    // re-claimable, so a popular report burns a render slot every 30 seconds
-    // for ever; too long and one lost race hides it for a month.
-    expect(h.store.release).toHaveBeenCalledWith(
-      7,
-      new Date(now.getTime() + RENDER_RACE_RETRY_MS),
-    );
+    // The exact delay, as a duration. Negative or already elapsed and the row
+    // is instantly re-claimable, so a popular report burns a render slot every
+    // 30 seconds for ever; too long and one lost race hides it for a month.
+    expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
   });
 
   it("uploads happily when the file on disk is NEWER than the report it picked up", async () => {
@@ -656,7 +655,7 @@ describe("runDropboxSyncTick", () => {
     expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
       7,
       expect.stringContaining("revision"),
-      expect.any(Date),
+      transientBackoffMs(0),
     );
   });
 
@@ -749,11 +748,11 @@ describe("runDropboxSyncTick", () => {
     await runDropboxSyncTick(struggling.deps);
 
     const freshWait = fresh.store.recordTransientFailure.mock
-      .calls[0][2] as Date;
+      .calls[0][2] as number;
     const strugglingWait = struggling.store.recordTransientFailure.mock
-      .calls[0][2] as Date;
+      .calls[0][2] as number;
 
-    expect(strugglingWait.getTime()).toBeGreaterThan(freshWait.getTime());
+    expect(strugglingWait).toBeGreaterThan(freshWait);
   });
 
   it("honours a rate limit's own Retry-After over the curve", async () => {
@@ -771,8 +770,8 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    const wait = h.store.recordTransientFailure.mock.calls[0][2] as Date;
-    expect(wait.getTime()).toBe(now.getTime() + 5_000);
+    const wait = h.store.recordTransientFailure.mock.calls[0][2] as number;
+    expect(wait).toBe(5_000);
     expect(transientBackoffMs(10)).toBeGreaterThan(5_000);
   });
 
@@ -793,8 +792,8 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    const wait = h.store.recordTransientFailure.mock.calls[0][2] as Date;
-    expect(wait.getTime()).toBe(now.getTime() + BACKOFF_CEILING_MS);
+    const wait = h.store.recordTransientFailure.mock.calls[0][2] as number;
+    expect(wait).toBe(BACKOFF_CEILING_MS);
   });
 
   it("falls back to the curve when Retry-After is not a number at all", async () => {
@@ -812,9 +811,101 @@ describe("runDropboxSyncTick", () => {
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result.kind).toBe("failed");
-    const wait = h.store.recordTransientFailure.mock.calls[0][2] as Date;
-    expect(Number.isNaN(wait.getTime())).toBe(false);
-    expect(wait.getTime()).toBe(now.getTime() + transientBackoffMs(0));
+    const wait = h.store.recordTransientFailure.mock.calls[0][2] as number;
+    expect(Number.isNaN(wait)).toBe(false);
+    expect(wait).toBe(transientBackoffMs(0));
+  });
+
+  /**
+   * THE CARD'S HEADLINE GUARANTEE, and the only assertion shape that holds it.
+   *
+   * The defect was not a wrong number, it was the wrong ANCHOR: the wait was
+   * added to the clock reading taken at the top of the pass, and the write
+   * happens after an upload that is allowed to run for two minutes, so the
+   * first two steps of the curve landed in the past and the row was claimable
+   * again 30 seconds later.
+   *
+   * Asserting a value cannot catch that, because the value was right. What
+   * catches it is running the identical failure under two pass clocks a decade
+   * apart and requiring the recorded argument to be the SAME. Anything derived
+   * from the pass's reading differs by the offset between them; a duration does
+   * not.
+   */
+  it("records a wait that does not move when the pass's clock moves", async () => {
+    const failing = () =>
+      vi.fn(async () => {
+        throw new DropboxSyncError("503", "transient");
+      });
+    const early = makeHarness({
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      uploadPdf: failing(),
+    });
+    const decadeLater = makeHarness({
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1 + 10 * 365 * 24 * 3_600_000),
+      uploadPdf: failing(),
+    });
+
+    await runDropboxSyncTick(early.deps);
+    await runDropboxSyncTick(decadeLater.deps);
+
+    const earlyWait = early.store.recordTransientFailure.mock.calls[0][2];
+    const laterWait = decadeLater.store.recordTransientFailure.mock.calls[0][2];
+
+    expect(earlyWait).toBe(laterWait);
+    // And it is a DURATION rather than an instant that happens to match. An
+    // epoch-milliseconds value is around 1e12, so this separates the two even
+    // if some future refactor made both passes agree on a fixed clock.
+    expect(earlyWait).toBe(transientBackoffMs(0));
+    expect(earlyWait).toBeLessThan(24 * 3_600_000);
+  });
+
+  it("releases the render race on a delay that does not move with the pass's clock either", async () => {
+    // The same defect, in the path that suffers most from it: this release
+    // happens AFTER a render, so an instant computed before that render is the
+    // most stale of all of them, and the consequence is a popular report
+    // claimed and released on every single tick for ever.
+    const stale = () => ({
+      candidates: [makeCandidate({ reportRevision: 9 })],
+      pdfRevision: 3,
+    });
+    const early = makeHarness({
+      ...stale(),
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+    });
+    const decadeLater = makeHarness({
+      ...stale(),
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1 + 10 * 365 * 24 * 3_600_000),
+    });
+
+    await runDropboxSyncTick(early.deps);
+    await runDropboxSyncTick(decadeLater.deps);
+
+    expect(early.store.release.mock.calls[0][1]).toBe(
+      decadeLater.store.release.mock.calls[0][1],
+    );
+    expect(early.store.release.mock.calls[0][1]).toBe(RENDER_RACE_RETRY_MS);
+  });
+
+  /**
+   * A duration reaches the store or nothing does. The store turns it into
+   * `now() + make_interval(...)` and refuses anything it cannot, so handing it
+   * an instant would either park a client deliverable in the year 58000 or
+   * throw from inside a catch block and take the whole pass down with it.
+   */
+  it("never hands the store anything but a plain number of milliseconds", async () => {
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("503", "transient");
+      }),
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    const wait = h.store.recordTransientFailure.mock.calls[0][2];
+    expect(typeof wait).toBe("number");
+    expect(Number.isFinite(wait)).toBe(true);
+    expect(wait).toBeGreaterThanOrEqual(0);
+    expect(wait instanceof Date).toBe(false);
   });
 
   /**
@@ -845,7 +936,7 @@ describe("runDropboxSyncTick", () => {
     expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
       7,
       expect.stringContaining("did not respond"),
-      expect.any(Date),
+      transientBackoffMs(0),
     );
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
