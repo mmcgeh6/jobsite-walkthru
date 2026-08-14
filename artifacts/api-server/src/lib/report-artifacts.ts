@@ -158,10 +158,26 @@ async function containedIn(
   if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
     return { kind: "outside" };
   }
-  return {
-    kind: "inside",
-    path: path.join(realParent, path.basename(resolved)),
-  };
+  // The LEXICAL path, deliberately, having used the real one only to answer the
+  // safety question. Returning the realpathed path is the obvious reading of
+  // "we resolved it, so use what we resolved", and it breaks two things at once
+  // wherever a component of DATA_DIR is a symlink, which on Render is a mounted
+  // disk:
+  //
+  //   - Both reference predicates compare this string against the database, and
+  //     the database holds what the pipeline wrote, which is lexical. A
+  //     realpathed path matches nothing, both checks answer "free", and a file
+  //     another report is still using is removed. That is the exact failure
+  //     those checks exist to prevent, reintroduced by the guard above them.
+  //   - The direct-child test in the caller compares against a lexically
+  //     resolved root, so every genuine report directory reads as
+  //     not-a-direct-child, the sweep refuses all of them, and the disk fills
+  //     while the route answers 204.
+  //
+  // Containment is already established here, so the two spellings name the same
+  // bytes and unlink reaches the same file either way. Both raised by the
+  // CodeRabbit CLI; the suite runs with a symlinked root so they stay caught.
+  return { kind: "inside", path: resolved };
 }
 
 export async function sweepReportArtifacts(

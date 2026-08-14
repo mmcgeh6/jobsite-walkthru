@@ -7,7 +7,26 @@ import path from "path";
 // module scope and mkdirs from it, so a static import would bind the real
 // working directory and this suite would remove files from a developer's
 // checkout. The pattern is copied from ensure-fresh-pdf.test.ts.
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "report-artifacts-"));
+const realTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "report-artifacts-"));
+
+// DATA_DIR is a SYMLINK to the real directory, for the whole file.
+//
+// Not decoration. On Render DATA_DIR is a mounted disk, and every assertion
+// here would otherwise run against a path with no symlink in it, which is the
+// one shape the containment guard handles without thinking about it. Pointing
+// the root through a link means all sixteen tests below exercise the case: if
+// the guard ever returns a realpathed path to its callers, or compares a
+// realpathed candidate against an unresolved root, this file goes red as a
+// whole rather than in one test somebody could delete.
+//
+// It also stands in for macOS, where os.tmpdir() already resolves through
+// /var -> /private/var and Linux does not, so a defect of exactly this kind is
+// invisible on the machine most of this was written on.
+const tempDir = path.join(
+  path.dirname(realTempDir),
+  `${path.basename(realTempDir)}-link`,
+);
+fs.symlinkSync(realTempDir, tempDir, "dir");
 process.env.DATA_DIR = tempDir;
 
 const { sweepReportArtifacts } = await import("./report-artifacts");
@@ -15,6 +34,7 @@ const { PDFS_DIR, SCREENSHOTS_DIR, UPLOADS_DIR } =
   await import("./storage-paths");
 
 afterAll(() => {
+  fs.rmSync(realTempDir, { recursive: true, force: true });
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -276,7 +296,7 @@ describe("containment, which is the whole reason this module exists", () => {
     expect(fs.existsSync(link)).toBe(true);
   });
 
-  it("still sweeps normally when the ROOT itself is reached through a symlink", async () => {
+  it("refuses a link out of the tree even when it looks innocent", async () => {
     // The other half of realpathing both sides, and the half that would fail
     // silently in production rather than loudly in a test. On Render DATA_DIR
     // is a mounted disk. Resolving only the candidate would put every genuine

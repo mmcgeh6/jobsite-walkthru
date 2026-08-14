@@ -1156,6 +1156,15 @@ section("10. deleting a report takes everything that hangs off it");
      VALUES ($1, 1, 't', 'l', 'd', 'NOT READY', '/data/uploads/screenshots/report_x/f1.jpg')`,
     [reportId],
   );
+  // The job that produced it. Its report_id is CASCADE, and if a future
+  // migration made it RESTRICT the delete route would answer 500 on every
+  // attempt with nothing in the suite noticing. Raised by the CodeRabbit CLI
+  // against a version of this section that counted only two of the three.
+  await q(
+    `INSERT INTO report_jobs (status, project_id, video_path, original_filename, mime_type, report_id)
+     VALUES ('succeeded', 1, '/data/uploads/videos/v.mov', 'v.mov', 'video/quicktime', $1)`,
+    [reportId],
+  );
   await q(MARK, [EPOCH]);
 
   const countsFor = async (id) => ({
@@ -1171,13 +1180,17 @@ section("10. deleting a report takes everything that hangs off it");
         )
       ).rows[0].c,
     ),
+    jobs: Number(
+      (await q(`SELECT count(*) c FROM report_jobs WHERE report_id = $1`, [id]))
+        .rows[0].c,
+    ),
   });
 
   const before = await countsFor(reportId);
   check(
     "the fixture is real, so the counts below can fall",
-    before.findings === 1 && before.syncs === 1,
-    `findings=${before.findings} syncs=${before.syncs}`,
+    before.findings === 1 && before.syncs === 1 && before.jobs === 1,
+    `findings=${before.findings} syncs=${before.syncs} jobs=${before.jobs}`,
   );
 
   await q(`DELETE FROM reports WHERE id = $1`, [reportId]);
@@ -1192,6 +1205,11 @@ section("10. deleting a report takes everything that hangs off it");
     "the Dropbox tracking row goes too, so the sweeper stops considering it",
     after.syncs === 0,
     `${after.syncs} left`,
+  );
+  check(
+    "and the job row, whose key being RESTRICT would 500 the route instead",
+    after.jobs === 0,
+    `${after.jobs} left`,
   );
 
   // The other direction, and the one that is easy to lose. reports.project_id is
