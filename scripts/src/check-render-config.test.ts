@@ -18,6 +18,7 @@ import {
   checkDeployTrigger,
   checkHeaderValues,
   checkImmutableFields,
+  checkLocalOnlyVars,
   checkRenderConfig,
   checkShape,
   checkUnownedValues,
@@ -570,6 +571,8 @@ const EVERY_PROBLEM = [
   "        name: X-Token",
   "        value: leaked", // unowned-value, but via checkHeaderValues
   "    envVars:",
+  "      - key: DATABASE_POOL_MAX", // local-only-var
+  "        sync: false",
   "      - key: DATABASE_URL",
   "        fromDatabase:",
   "          name: nope", // dangling-ref
@@ -589,6 +592,7 @@ describe("checkRenderConfig", () => {
       "dangling-ref",
       "deploy-trigger",
       "immutable-field",
+      "local-only-var",
       "shape",
       "unowned-value",
       "unowned-value",
@@ -624,6 +628,7 @@ describe("checkRenderConfig", () => {
       "ambiguous-scalar": true,
       "dangling-ref": true,
       "immutable-field": true,
+      "local-only-var": true,
     };
 
     for (const check of Object.keys(allChecks) as Violation["check"][]) {
@@ -907,5 +912,70 @@ describe("ECHOABLE", () => {
     expect(safeEcho(undefined)).toBe("nothing");
     expect(safeEcho(null)).toBe("null");
     expect(safeEcho(true)).toBe("true");
+  });
+});
+
+describe("checkLocalOnlyVars", () => {
+  it("refuses DATABASE_POOL_MAX on a service", () => {
+    const violations = checkLocalOnlyVars({
+      services: [
+        { name: "api", envVars: [{ key: "DATABASE_POOL_MAX", value: "1" }] },
+      ],
+    });
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0].check).toBe("local-only-var");
+    expect(violations[0].message).toContain("DATABASE_POOL_MAX");
+  });
+
+  it("refuses it however the value is supplied, because the key is the defect", () => {
+    // sync: false commits no value and is still wrong: the variable would be
+    // filled in on Render, which is exactly the outcome being prevented.
+    const violations = checkLocalOnlyVars({
+      services: [
+        { name: "api", envVars: [{ key: "DATABASE_POOL_MAX", sync: false }] },
+      ],
+    });
+
+    expect(violations).toHaveLength(1);
+  });
+
+  it("catches it in an env var group as well as on a service", () => {
+    const violations = checkLocalOnlyVars({
+      envVarGroups: [
+        { name: "shared", envVars: [{ key: "DATABASE_POOL_MAX", value: "1" }] },
+      ],
+    });
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0].message).toContain("shared");
+  });
+
+  it("leaves ordinary variables alone", () => {
+    const violations = checkLocalOnlyVars({
+      services: [
+        {
+          name: "api",
+          envVars: [
+            { key: "PORT", value: "10000" },
+            { key: "DATABASE_URL", sync: false },
+          ],
+        },
+      ],
+    });
+
+    expect(violations).toEqual([]);
+  });
+
+  it("passes the real committed blueprint", async () => {
+    // The guard has to hold against the file we actually ship, not only against
+    // fixtures written to fail.
+    const fs = await import("node:fs");
+    const yaml = await import("yaml");
+    const text = fs.readFileSync(
+      new URL("../../render.yaml", import.meta.url),
+      "utf8",
+    );
+    expect(checkLocalOnlyVars(yaml.parse(text))).toEqual([]);
   });
 });
