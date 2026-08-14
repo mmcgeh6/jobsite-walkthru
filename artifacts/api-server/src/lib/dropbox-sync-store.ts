@@ -15,6 +15,7 @@ import {
   DB_NOW_NAIVE,
   epochMs,
   retryAfterFromDbNow,
+  assertRecoveryBounds,
 } from "./dropbox-sync-sql";
 
 /**
@@ -198,6 +199,19 @@ export interface DropboxSyncStore {
    * to bring its own floor, because this function does not know the tick.
    */
   release(reportId: number, retryAfterMs: number): Promise<void>;
+  /**
+   * Clear the wait on reports parked on a deep transient backoff, because a
+   * delivery just succeeded and that is evidence Dropbox is answering.
+   *
+   * Takes `leaseSeconds` because it is the DISCRIMINATOR, not a timeout: a live
+   * lease can never be further out than the lease it was written with, so
+   * anything beyond it is a backoff. Read the implementation before changing
+   * either argument. Returns how many rows were un-parked.
+   */
+  clearDeepTransientBackoff(
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<number>;
 }
 
 /**
@@ -598,6 +612,112 @@ async function release(reportId: number, retryAfterMs: number): Promise<void> {
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 
+/**
+ * A delivery succeeded, so Dropbox is up. Un-park the reports that are sitting
+ * on a deep transient backoff waiting for evidence of exactly that.
+ *
+ * WHY THIS IS NOT `WHERE transient_failures > 0` ALONE, which is the obvious
+ * spelling and is wrong. `retry_after` is written by FOUR mechanisms in this
+ * file: the transient backoff, the permanent backoff, the render-race nudge,
+ * and `claim`, which takes the LEASE. Nothing in the row says which one wrote
+ * it, and the ranges overlap: measured against a real Postgres, a 300 second
+ * transient backoff and a 300 second lease came back 299.998s and 299.999s out.
+ * `claim` also does NOT reset `transient_failures`, so a row under a LIVE lease
+ * can carry a non-zero counter. Clearing on the counter alone therefore
+ * releases a lease held by a worker that is mid-upload, and a second worker
+ * uploads the same report. That was verified, not reasoned about.
+ *
+ * THE DISCRIMINATOR IS ARITHMETIC, and it is deliberately conservative: a lease
+ * is written as exactly `now + leaseSeconds` and from then on only gets closer,
+ * so anything FURTHER OUT than `leaseSeconds` cannot be a live lease. Three
+ * things that spelling depends on, each of which is a way to break it:
+ *
+ *  - `>` STRICT, never `>=`. At exactly `leaseSeconds` the two are the same
+ *    instant and the lease must win.
+ *  - `leaseSeconds` is the CONFIGURED lease. Lowering it while leases taken at
+ *    the old value are still live makes those leases look like backoffs.
+ *    Draining the sweeper before lowering it is the remedy; there is no way to
+ *    detect it from the row.
+ *  - Both sides come from the DATABASE clock. A reading taken in this process
+ *    would reintroduce the defect card 86bbd8dcz removed.
+ *
+ * WHAT IT DELIBERATELY LEAVES ALONE, so the gap is a decision and not an
+ * oversight. The first three steps of the curve (60s, 120s, 240s) and any
+ * `Retry-After` clamped under the lease are all inside `leaseSeconds`, so they
+ * are indistinguishable from a lease and stay parked. They cost at most four
+ * minutes on their own, which is the point: the reports this exists for are the
+ * ones at the eight, sixteen and thirty minute steps.
+ *
+ * `transient_failures` IS NOT RESET. Only the wait is cleared. A success proves
+ * Dropbox answered once, not that it is healthy, and zeroing the counter on a
+ * flapping service would restart the curve at sixty seconds every time one
+ * report got through, which is how a backoff stops being a backoff. The row is
+ * reconsidered now and resumes its curve if it fails again.
+ *
+ * Rows carrying a permanent failure are excluded outright. Their `retry_after`
+ * may be the permanent spacing rather than a transient backoff, the two cannot
+ * be told apart either, and a per-report fault is not evidence about Dropbox.
+ *
+ * BOUNDED IN ROWS WRITTEN, NOT IN ROWS READ, and the difference is worth stating
+ * because an earlier version of this comment said only "bounded". The `LIMIT`
+ * caps the write; the subquery still scans, because the only index on this
+ * table is on `behind_since` (migration 0010) and none of `retry_after`,
+ * `transient_failures` or `permanent_failures` is indexed. Measured on this
+ * schema: about 8ms at two thousand rows and 88ms at fifty thousand, under
+ * PGlite, which is slower than native. It runs at most once per thirty second
+ * tick and only after a success, so at this product's volume, one row per
+ * report for a handful of PMs, it is a millisecond against a thirty second
+ * budget. An index is not worth a migration until the table reaches six
+ * figures, which it will not.
+ *
+ * `DESC`, NOT `ASC`, and this is the direction the feature exists for. Every
+ * qualifying row is already more than `leaseSeconds` out, so the shallowest is
+ * a few minutes from releasing itself while the deepest is sitting on the full
+ * thirty minute ceiling. `ASC` spends the limit on the rows that needed it
+ * least and leaves the ceiling rows parked, which is the opposite of what the
+ * paragraph above promises. It is dormant at this scale, because reaching the
+ * limit needs more than a hundred reports parked at once, and it was a single
+ * word. Found by review; the gate could not see it, because its three
+ * limit fixtures were all seeded at the same depth and passed either way.
+ */
+async function clearDeepTransientBackoff(
+  leaseSeconds: number,
+  limit: number,
+): Promise<number> {
+  // Refused rather than clamped, and the check lives in `dropbox-sync-sql.ts`
+  // so the suite can execute it: nothing under `pnpm run test` can import this
+  // file. See `assertRecoveryBounds` for why a bad lease here is a correctness
+  // hazard rather than a bad wait.
+  assertRecoveryBounds(leaseSeconds, limit);
+  // `ctid IN (subquery)` RATHER THAN `report_id IN (subquery)`, and it is not
+  // interchangeable. Postgres has no `LIMIT` on `UPDATE`, so the bound has to
+  // come from a subquery, and the column that subquery returns decides what
+  // happens when another worker touches a row in between.
+  //
+  // A `ctid` is a physical row pointer and every UPDATE moves it. Under READ
+  // COMMITTED, if `claim` writes one of these rows after the subquery read it,
+  // the outer UPDATE re-checks and finds the pointer no longer resolves, so it
+  // SKIPS that row. Matching on `report_id` instead would make it wait for the
+  // claim to commit and then apply to the freshly-leased row, clearing a lease
+  // that a worker is currently uploading under. Skipping is the outcome we
+  // want: the row keeps its lease, and the next success un-parks it if it is
+  // still parked. Do not "simplify" this to `report_id`.
+  const result = await db.execute(sql`
+    UPDATE report_dropbox_syncs
+       SET retry_after = NULL,
+           updated_at  = ${DB_NOW_NAIVE}
+     WHERE ctid IN (
+       SELECT ctid FROM report_dropbox_syncs
+        WHERE retry_after > ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})
+          AND transient_failures > 0
+          AND permanent_failures = 0
+        ORDER BY retry_after DESC
+        LIMIT ${limit}
+     )
+  `);
+  return result.rowCount ?? 0;
+}
+
 export const dropboxSyncStore: DropboxSyncStore = {
   markReportsBehind,
   listCandidates,
@@ -609,4 +729,5 @@ export const dropboxSyncStore: DropboxSyncStore = {
   deadLetter,
   recordTransientFailure,
   release,
+  clearDeepTransientBackoff,
 };

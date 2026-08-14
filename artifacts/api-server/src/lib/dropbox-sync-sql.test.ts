@@ -7,6 +7,7 @@ import {
   epochMs,
   MAX_RETRY_AFTER_MS,
   retryAfterFromDbNow,
+  assertRecoveryBounds,
 } from "./dropbox-sync-sql";
 
 /**
@@ -141,5 +142,41 @@ describe("the database clock expressions", () => {
       "(EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000)",
     );
     expect(params).toEqual([]);
+  });
+});
+
+describe("assertRecoveryBounds", () => {
+  it("accepts the values the sweeper actually passes", () => {
+    expect(() => assertRecoveryBounds(300, 100)).not.toThrow();
+  });
+
+  it("refuses a lease that would make the statement admit a LIVE lease", () => {
+    // Zero or negative is the dangerous direction: the comparison becomes
+    // `retry_after > now()`, which every future value satisfies, including a
+    // lease held by a worker that is uploading right now.
+    for (const bad of [0, -1, -300]) {
+      expect(() => assertRecoveryBounds(bad, 100)).toThrow(RangeError);
+    }
+  });
+
+  it("refuses a fractional or non-finite lease", () => {
+    for (const bad of [0.5, 299.999, NaN, Infinity]) {
+      expect(() => assertRecoveryBounds(bad, 100)).toThrow(RangeError);
+    }
+  });
+
+  it("refuses a limit that would update nothing or everything", () => {
+    for (const bad of [0, -1, 1.5, NaN, Infinity]) {
+      expect(() => assertRecoveryBounds(300, bad)).toThrow(RangeError);
+    }
+  });
+
+  it("names the offending value, so the log says which one was wrong", () => {
+    // Two arguments of the same type is exactly the shape where a generic
+    // message sends someone to the wrong one.
+    expect(() => assertRecoveryBounds(-7, 100)).toThrow(
+      /lease seconds, got -7/,
+    );
+    expect(() => assertRecoveryBounds(300, -7)).toThrow(/row limit, got -7/);
   });
 });

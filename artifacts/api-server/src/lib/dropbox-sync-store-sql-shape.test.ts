@@ -105,16 +105,26 @@ describe("the sweeper's store never computes a retry time in this process", () =
   });
 
   it("finds the raw-SQL writes too, so that spelling is not a way around this", () => {
-    // One today, in `claim`. The count is the instrument check again: a rename
-    // of the column or a reformat that splits the SET onto its own line would
+    // Two today: `claim` takes the lease, and `clearDeepTransientBackoff`
+    // clears one. The count is the instrument check again: a rename of the
+    // column or a reformat that splits the SET onto its own line would
     // otherwise silently reduce this whole scan to nothing.
-    expect(rawRetryAfterWrites().length).toBeGreaterThanOrEqual(1);
+    expect(rawRetryAfterWrites().length).toBeGreaterThanOrEqual(2);
   });
 
-  it("anchors every raw-SQL write on the database clock as well", () => {
+  it("anchors every raw-SQL write on the database clock, or clears it outright", () => {
     for (const line of rawRetryAfterWrites()) {
+      // `NULL` is admitted for exactly the reason the object-literal scan above
+      // admits `null`, and the two arms saying different things was an
+      // inconsistency rather than a rule: the property being held is "this
+      // column is never assigned an instant COMPUTED BY THIS PROCESS", and
+      // clearing the column computes nothing. Anything that is not a clear
+      // still has to name the database clock.
+      const clearsIt = /=\s*NULL\b/i.test(line);
       expect(
-        line.includes("DB_NOW_NAIVE") || line.includes("retryAfterFromDbNow"),
+        clearsIt ||
+          line.includes("DB_NOW_NAIVE") ||
+          line.includes("retryAfterFromDbNow"),
         `a raw statement writes retry_after from something other than the database clock: ${line}`,
       ).toBe(true);
       expect(line).not.toMatch(/new Date|Date\.now|getTime\(\)/);

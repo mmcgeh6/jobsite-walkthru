@@ -327,6 +327,49 @@ section("0. the statements here still match the ones the server runs");
       "release: the render-race nudge is a duration too",
       "async function release(reportId: number, retryAfterMs: number)",
     ],
+    // The recovery statement, which section 9 executes. SEVEN fragments, one
+    // per clause, and the count is not padding: section 9 runs the gate's OWN
+    // copy of this statement, so any clause without a fragment can change in
+    // the store with section 9 still green and still testing the old shape.
+    // An earlier version had four and its comment claimed to cover "every
+    // clause"; two reviewers independently found that the missing one was
+    // `ctid`, which is the clause with the largest blast radius in the file.
+    // That is the failure this list's own header calls worse than none.
+    [
+      "recovery: only rows FURTHER OUT than a lease can be, which is the discriminator",
+      "WHERE retry_after > ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})",
+    ],
+    [
+      "recovery: only rows that actually carry a transient backoff",
+      "AND transient_failures > 0",
+    ],
+    [
+      "recovery: a report with its own permanent fault is never un-parked",
+      "AND permanent_failures = 0",
+    ],
+    [
+      // The one the store spends a paragraph on. Swapping it for `report_id`
+      // makes the UPDATE wait on a concurrent `claim` and then clear the lease
+      // of a report being uploaded, instead of skipping it.
+      "recovery: bounded by ctid, so a concurrently claimed row is skipped rather than clobbered",
+      "WHERE ctid IN ( SELECT ctid FROM report_dropbox_syncs",
+    ],
+    [
+      "recovery: the wait is cleared outright, not rescheduled",
+      "SET retry_after = NULL, updated_at = ${DB_NOW_NAIVE}",
+    ],
+    [
+      // The CALL, not the function. `dropbox-sync-sql.test.ts` proves the guard
+      // throws; nothing proved the store still invokes it, and deleting the
+      // call left the suite, typecheck and this gate green while a lease of
+      // zero would reduce the comparison to `retry_after > now()`.
+      "recovery: the bounds are asserted before the statement runs",
+      "assertRecoveryBounds(leaseSeconds, limit);",
+    ],
+    [
+      "recovery: the deepest-parked rows get the limit, not the shallowest",
+      "ORDER BY retry_after DESC LIMIT ${limit}",
+    ],
     // M7: the one scheduler that stays hand-rolled, because its interval is a
     // multiple of a COLUMN and there is no JS number for the helper to take.
     // Without a fragment it was the only retry_after writer that could drift
@@ -876,6 +919,171 @@ section("8. the retry is anchored on the write, not on the caller's clock");
   await q(
     `UPDATE report_dropbox_syncs SET retry_after = NULL, transient_failures = 0`,
   );
+}
+
+// --------------------------------------------------- 9. the recovery statement
+section("9. recovery: one success releases the parked, and NEVER a live lease");
+{
+  const LEASE = 300;
+  const RECOVER = `
+    UPDATE report_dropbox_syncs
+       SET retry_after = NULL,
+           updated_at  = ${DB_NOW}
+     WHERE ctid IN (
+       SELECT ctid FROM report_dropbox_syncs
+        WHERE retry_after > ${DB_NOW} + make_interval(secs => $1)
+          AND transient_failures > 0
+          AND permanent_failures = 0
+        ORDER BY retry_after DESC
+        LIMIT $2
+     )`;
+
+  // Four rows, one per case the WHERE has to tell apart. Seconds-out is what
+  // decides, so each is written as an interval from the DATABASE clock.
+  // The sync row references a real report, so each fixture needs one. Inserted
+  // with an explicit id and the sequence left alone: nothing after this section
+  // inserts a report, and section 9 deletes its own rows at the end.
+  const seed = async (id, secsOut, transient, permanent) => {
+    await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [id]);
+    await q(
+      `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+            VALUES ($1, 1, 's', 'NOT READY', '[]'::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [id],
+    );
+    await q(
+      `INSERT INTO report_dropbox_syncs
+         (report_id, transient_failures, permanent_failures, retry_after)
+       VALUES ($1, $2, $3, ${DB_NOW} + make_interval(secs => $4))`,
+      [id, transient, permanent, secsOut],
+    );
+  };
+  const retryAfterOf = async (id) =>
+    (
+      await q(
+        `SELECT retry_after FROM report_dropbox_syncs WHERE report_id = $1`,
+        [id],
+      )
+    ).rows[0].retry_after;
+  const counterOf = async (id) =>
+    Number(
+      (
+        await q(
+          `SELECT transient_failures FROM report_dropbox_syncs WHERE report_id = $1`,
+          [id],
+        )
+      ).rows[0].transient_failures,
+    );
+
+  //   id 101: deep transient backoff (30 min out)  -> MUST be cleared
+  //   id 102: a live lease, exactly LEASE out      -> MUST NOT be cleared
+  //   id 103: shallow backoff, inside the lease    -> MUST NOT be cleared
+  //   id 104: deep, but carrying a permanent fault -> MUST NOT be cleared
+  await seed(101, 1800, 3, 0);
+  await seed(102, LEASE, 1, 0);
+  await seed(103, 120, 1, 0);
+  await seed(104, 1800, 3, 1);
+
+  await q(RECOVER, [LEASE, 100]);
+
+  check(
+    "a report parked deep in the backoff is released",
+    (await retryAfterOf(101)) === null,
+  );
+  // THE BOUNDARY, and it has to be measured inside ONE TRANSACTION.
+  //
+  // The first version of this check seeded `now() + 300s` and then ran the
+  // statement as a separate call. By then the database clock had moved on by a
+  // few milliseconds, so the row was no longer AT the boundary and `>=` passed
+  // the check exactly like `>`. Mutation proved it: relaxing the operator, the
+  // single clause that stops a live lease being released, left this section
+  // green. `now()` is the TRANSACTION timestamp and is frozen for the whole
+  // transaction, so seeding and clearing inside one BEGIN puts both sides on
+  // the identical instant and the operator is the only thing left deciding.
+  await q(`BEGIN`);
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = 102`);
+  await q(
+    `INSERT INTO report_dropbox_syncs
+       (report_id, transient_failures, permanent_failures, retry_after)
+     VALUES (102, 1, 0, ${DB_NOW} + make_interval(secs => $1))`,
+    [LEASE],
+  );
+  await q(RECOVER, [LEASE, 100]);
+  const leaseAtBoundary = (
+    await q(
+      `SELECT retry_after FROM report_dropbox_syncs WHERE report_id = 102`,
+    )
+  ).rows[0].retry_after;
+  await q(`COMMIT`);
+  check(
+    "A LIVE LEASE AT EXACTLY THE LEASE LENGTH IS NOT RELEASED (the `>` is strict)",
+    leaseAtBoundary !== null,
+  );
+  check(
+    "a shallow backoff inside the lease is left alone, because it cannot be told from a lease",
+    (await retryAfterOf(103)) !== null,
+  );
+  check(
+    "a report with its own permanent fault is left alone",
+    (await retryAfterOf(104)) !== null,
+  );
+  check(
+    "the counter is PRESERVED, so a report that fails again resumes its curve",
+    (await counterOf(101)) === 3,
+    `transient_failures=${await counterOf(101)}`,
+  );
+
+  // The defect arm, and it is a DEMONSTRATION rather than coverage of the
+  // product: the statement below exists nowhere in `dropbox-sync-store.ts`, so
+  // no change to that file can make this line fail. It is here because the
+  // hazard is easier to believe when executed than when described, and it is
+  // labelled because this gate has already carried one hand-written stand-in
+  // that read as coverage of a race it could not reach (section 3).
+  await seed(102, LEASE, 1, 0);
+  await q(`
+    UPDATE report_dropbox_syncs SET retry_after = NULL
+     WHERE transient_failures > 0 AND permanent_failures = 0
+       AND report_id = 102`);
+  check(
+    "THE DEFECT (demonstration, not the product statement): clearing on the counter alone releases that live lease",
+    (await retryAfterOf(102)) === null,
+  );
+
+  // And the bound actually bounds, AND spends itself on the right rows.
+  //
+  // THREE DIFFERENT DEPTHS ON PURPOSE. The first version of this seeded all
+  // three at 1800s, so which two survived the LIMIT was arbitrary and `ASC`
+  // and `DESC` measured identical. The store had `ASC`, which hands the limit
+  // to the rows closest to releasing themselves and leaves the ceiling rows
+  // parked, and this section could not tell. Found by review, not here.
+  // SHALLOWEST FIRST, so physical row order CONTRADICTS the required order.
+  // Seeded deepest-first, the two survive-checks passed with the ORDER BY
+  // deleted entirely, because PGlite handed back insertion order and that
+  // happened to be the answer. Found by the red team.
+  await seed(113, 480, 2, 0); // shallowest that still clears the lease
+  await seed(112, 900, 2, 0); // middle
+  await seed(111, 1800, 2, 0); // deepest, at the ceiling
+  await q(RECOVER, [LEASE, 2]);
+  const parked = (
+    await q(
+      `SELECT report_id FROM report_dropbox_syncs
+        WHERE report_id IN (111,112,113) AND retry_after IS NOT NULL
+        ORDER BY report_id`,
+    )
+  ).rows.map((r) => Number(r.report_id));
+  check(
+    "the LIMIT is honoured, so one success cannot rewrite the whole table",
+    parked.length === 1,
+    `left parked=${parked.length}`,
+  );
+  check(
+    "and it is spent on the DEEPEST parked rows, leaving the shallowest to release itself",
+    parked.length === 1 && parked[0] === 113,
+    `still parked: ${parked.join(",") || "none"}`,
+  );
+
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id >= 101`);
+  await q(`DELETE FROM reports WHERE id >= 101`);
 }
 
 console.log(
