@@ -31,12 +31,17 @@ const execFileAsync = promisify(execFile);
  * finding reports failure. That is the number to size against, and it is the
  * argument for keeping the timeout tight rather than generous.
  *
- * 30s survives the move to a window. The window decodes ~1s of video and writes
- * up to 8 JPEGs where this used to write one, but the cost here has always been
- * dominated by process startup and seek rather than decode: measured locally at
- * 169-248ms for a SIXTEEN-candidate window against 43-89ms for a single frame,
- * and ~1467ms for a single frame in production on the Standard plan. 30s stays
- * an order of magnitude past normal.
+ * 30s survives the move to a window. The window ASKS ffmpeg for ~1s of video
+ * and writes up to 8 JPEGs where this used to write one. Do not read that as
+ * the decode volume: the accurate seek still decodes and discards from the
+ * preceding keyframe, so the real figure is that catch-up plus the window, and
+ * the catch-up is set by the source GOP rather than by `-t`. See the
+ * LEAD_SECONDS block below, which is the authority on this.
+ *
+ * Either way the cost here has always been dominated by process startup and
+ * seek rather than decode: measured locally at 169-248ms for a SIXTEEN-candidate
+ * window against 43-89ms for a single frame, and ~1467ms for a single frame in
+ * production on the Standard plan. 30s stays an order of magnitude past normal.
  *
  * The 16 is not a typo and is not the shipped window, which is 8 candidates.
  * That measurement was taken against a wider window than anything this file
@@ -89,9 +94,21 @@ const FFPROBE_TIMEOUT_MS = 15_000;
  * catch-up is set by the source GOP rather than by `-t`. Halving `-t` halves
  * only the part inside the window. Direction measured, magnitude not, and the
  * timeout note above already says decode is not the dominant term anyway.
- * With the new window, all ten findings score
- * above their July counterparts and no winner sits more than 0.5s from the
- * narrated moment.
+ *
+ * THE 8-CANDIDATE EQUIVALENCE HOLDS ONLY WHERE NEITHER END CLAMPS. A finding
+ * narrated inside the first half second gets a window whose length is set by
+ * the timestamp rather than by the span, so doubling the rate is not offset
+ * and the count doubles with it: a finding at 0.4s goes from 4 candidates to
+ * 8, at 0.2s from 3 to 6, at 0.0s from 2 to 4. That costs one sharpnessScore
+ * call each and is bounded by the same 8-candidate ceiling as before, so no
+ * report gets slower than its old worst case. Stated because the arithmetic
+ * elsewhere in this file treats 8 as invariant, and at that edge it is the
+ * rate that sets it.
+ *
+ * With the new window, all ten findings score above their July counterparts.
+ * No winner sits more than 0.5s from the narrated moment either, though that
+ * one is arithmetic rather than a result: with both constants at 0.5 no
+ * candidate CAN be further out, so it could not have come back otherwise.
  *
  * WHAT THIS EVIDENCE DOES NOT COVER. One 80-second walkthrough from one PM, ten
  * findings. That is enough to show a 1.5s lead does harm and not enough to call
@@ -116,6 +133,20 @@ const FFPROBE_TIMEOUT_MS = 15_000;
 const LEAD_SECONDS = 0.5;
 const TRAIL_SECONDS = 0.5;
 const CANDIDATE_FPS = 8;
+
+/**
+ * The shortest window that can still yield one frame, exported so the test
+ * that guards the floor derives it instead of restating it.
+ *
+ * That is not a style preference, it is the defect this constant was extracted
+ * to prevent. The floor test used to hardcode its own `1 / 4`, and when the
+ * rate went to 8 the test went on asserting a 0.25s floor the code no longer
+ * had: its fixtures cleared the stale bar, so it passed while measuring
+ * nothing, and reverting CANDIDATE_FPS did not fail it. A test that restates a
+ * constant cannot notice the constant moving, which is the whole thing it is
+ * there for.
+ */
+export const MIN_WINDOW_SECONDS = 1 / CANDIDATE_FPS;
 
 /**
  * What a candidate file is called, and the capture group that says WHEN it is.
@@ -426,7 +457,7 @@ export function frameWindow(
     //
     // Never ask for a window so short it yields no frames, which is reachable
     // for a timestamp sitting on the last moment of the video.
-    duration: Math.max(1 / CANDIDATE_FPS, end - start),
+    duration: Math.max(MIN_WINDOW_SECONDS, end - start),
   };
 }
 
@@ -612,8 +643,9 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       // The LARGE end is not toFixed's job and this comment used to imply it
       // was, claiming a nonsense timestamp could reach 6e+22.
       // MAX_PLAUSIBLE_VIDEO_SECONDS refuses anything above 86400 before
-      // frameWindow runs, so the biggest start this can ever format is
-      // "86400.000", which String() would not make exponential either. Do not
+      // frameWindow runs, and frameWindow then subtracts the lead, so the
+      // biggest start this can ever format is "86399.500" (86400 minus
+      // LEAD_SECONDS), which String() would not make exponential either. Do not
       // read that ceiling as redundant because this line exists.
       start.toFixed(3),
       "-i",
@@ -642,13 +674,13 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
  * costs "close to" a single frame, which the measurements do not support.
  * Locally: 43-89ms for one frame, 169-248ms for a whole 16-candidate window. So
  * a window costs roughly 3x one frame, not 16x, which is the real result and a
- * good enough reason on its own. Both of those numbers were taken at SIXTEEN
- * candidates, which is wider than the 8 this file now produces, so the 3x is a
- * ceiling on today's cost rather than a measurement of it. The windowed cost in
- * production has NOT been
- * measured; the ~1467ms figure quoted elsewhere in this file is the old
- * single-frame path. That is why the producer is now timed and the elapsed ms
- * reach the debug log below.
+ * good enough reason on its own. The 169-248ms half of that was taken at
+ * SIXTEEN candidates, twice what this file now produces, so the 3x is a ceiling
+ * on today's cost rather than a measurement of it.
+ *
+ * The windowed cost in production has NOT been measured; the ~1467ms figure
+ * quoted elsewhere in this file is the old single-frame path. That is why the
+ * producer is now timed and the elapsed ms reach the debug log below.
  *
  * The first four parameters are unchanged from the single-frame version, so the
  * call site and its mocks keep working. A fifth, defaulted parameter was added

@@ -309,12 +309,19 @@ describe("the ffmpeg argv", () => {
 /**
  * The wire format of the two numeric arguments.
  *
- * `String(n)` emits exponential notation outside a narrow range and both ends
- * are reachable from a well-formed timestamp, so this is about what ffmpeg is
- * handed rather than about arithmetic. If av_parse_time rejects "1e-7" the cost
- * is a wasted spawn and a missing screenshot; if it stops at the mantissa it
- * seeks to second 1, which is a confident picture of the wrong moment. Found by
- * red team.
+ * `String(n)` emits exponential notation outside a narrow range, so this is
+ * about what ffmpeg is handed rather than about arithmetic.
+ *
+ * ONLY THE SMALL END IS REACHABLE, which this comment used to get wrong in the
+ * same way the source comment did before it was re-derived.
+ * MAX_PLAUSIBLE_VIDEO_SECONDS refuses anything above 86400 before frameWindow
+ * runs, so the large end is bounded by that ceiling rather than by toFixed.
+ * The small end survives: a timestamp a hair beyond the lead, "0:00.5000001",
+ * leaves a start of 9.999999994736442e-8.
+ *
+ * If av_parse_time rejects "1e-7" the cost is a wasted spawn and a missing
+ * screenshot; if it stops at the mantissa it seeks to second 9, which is a
+ * confident picture of the wrong moment. Found by red team.
  */
 describe("the ffmpeg numeric arguments", () => {
   beforeEach(() => execFileMock.mockClear());

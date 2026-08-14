@@ -18,6 +18,7 @@ import {
   extractFrame,
   frameWindow,
   sharpnessScore,
+  MIN_WINDOW_SECONDS,
 } from "./frame-extractor";
 
 // getVideoDuration and the ffmpeg half of extractFrame shell out to binaries
@@ -92,10 +93,15 @@ describe("frameWindow", () => {
   // than being deleted, because the window's shape still needs a guard.
   //
   // What it defends now is the reach, in both directions: each end is pinned
-  // at half a second, because that is the distance beyond which winners
-  // stopped showing the thing the finding was about. Both ends are asserted
-  // rather than their difference, since asserting only that the two are EQUAL
-  // would pass on a window ten seconds wide in each direction.
+  // at half a second. Do NOT read 0.5 as a measured threshold. The field test
+  // showed that a 1.5s lead does harm; it did not establish the distance at
+  // which harm begins, and the LEAD_SECONDS comment in frame-extractor.ts
+  // says so in as many words. 0.5 is the chosen replacement pending footage
+  // from other PMs, and that comment is the authority on it.
+  //
+  // Both ends are asserted rather than their difference, since asserting only
+  // that the two are EQUAL would pass on a window ten seconds wide in each
+  // direction.
   it("reaches no further than half a second on either side", () => {
     const { start, duration } = frameWindow(10, 60);
     const before = 10 - start;
@@ -148,9 +154,22 @@ describe("frameWindow", () => {
     // from 0.25s down to 0.125s, and the old first case (a 0.2s clip) is above
     // the new floor and so no longer exercises it. It was replaced rather than
     // renumbered.
-    const oneFrame = 1 / 8;
-    expect(frameWindow(0.05, 0.1).duration).toBeGreaterThanOrEqual(oneFrame);
-    expect(frameWindow(0.02, 0.05).duration).toBeGreaterThanOrEqual(oneFrame);
+    //
+    // The bar is IMPORTED, not restated. An earlier version wrote its own
+    // `1 / 4` here, and when the rate changed the test kept asserting a floor
+    // the code had stopped having: the fixtures cleared the stale number, so
+    // it passed while measuring nothing. Deriving it means a future rate
+    // change moves the bar and the fixtures with it, or fails loudly.
+    expect(frameWindow(0.05, 0.1).duration).toBeGreaterThanOrEqual(
+      MIN_WINDOW_SECONDS,
+    );
+    expect(frameWindow(0.02, 0.05).duration).toBeGreaterThanOrEqual(
+      MIN_WINDOW_SECONDS,
+    );
+    // Both fixtures must genuinely be below the floor, or the two assertions
+    // above pass on the natural duration and the floor could be deleted.
+    expect(0.1).toBeLessThan(MIN_WINDOW_SECONDS);
+    expect(0.05).toBeLessThan(MIN_WINDOW_SECONDS);
   });
 
   it("leaves the far end unclamped when the duration is unknown", () => {
@@ -841,7 +860,8 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
     video = path.join(dir, "clip.mp4");
     // Seconds 3.0-5.0 are heavily blurred; the rest is sharp. A finding
     // narrated at 4.9s has a window of [4.4, 5.4], which straddles the
-    // boundary: candidates before 5.0 are blurred and candidates after are not.
+    // boundary: candidates AT OR BELOW 5.0 are blurred (boxblur's enable
+    // range is inclusive) and candidates above are not.
     //
     // THE NARRATED TIMESTAMP HAS TO BE CHOSEN AGAINST THE WINDOW WIDTH, and
     // getting it wrong is silent. This fixture was written for a 1.5s lead,
@@ -904,11 +924,27 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
     expect(result.success).toBe(true);
     expect(chosen).toBeDefined();
     // Prove the window actually straddles the boundary before asking which
-    // side won. Without these two, a window that drifted entirely onto the
-    // sharp side would satisfy the assertion below while testing nothing,
-    // which is what happened when the lead changed underneath this fixture.
-    expect(result.candidates.some((c) => c.seconds <= 5.0)).toBe(true);
-    expect(result.candidates.some((c) => c.seconds > 5.0)).toBe(true);
+    // side won, and prove it FROM THE PIXELS rather than from the offsets.
+    //
+    // The offset version of this guard did not work, and it is worth being
+    // precise about why, because it looked airtight. It asserted that some
+    // candidate was at or below 5.0 and some was above. Restore the old
+    // "00:05.5" fixture, which is the exact drift the lead change caused and
+    // the drift this guard was added to catch, and the window becomes
+    // [5.0, 6.0]: the candidate sitting EXACTLY on 5.000 satisfies the
+    // at-or-below clause on its own, so both clauses pass on a window with
+    // one blurred frame in it. Measured: all 59 tests in this file stayed
+    // green under that revert. A boundary is a measure-zero target and an
+    // offset comparison will always find a way to land on it.
+    //
+    // The score spread cannot be satisfied that way, because it reads what
+    // the frames actually contain. Measured on this fixture: 205x at the
+    // correct 00:04.9 (five candidates near 3.3, three near 670) against
+    // 1.07x at the drifted 00:05.5, where every candidate is sharp. 5x is the
+    // same separation bar sharpnessScore is held to elsewhere in this file,
+    // and it sits an order of magnitude clear of both measurements.
+    const scores = result.candidates.map((c) => c.score);
+    expect(Math.max(...scores) / Math.min(...scores)).toBeGreaterThan(5);
     expect(chosen?.seconds).toBeGreaterThan(5.0);
   });
 
