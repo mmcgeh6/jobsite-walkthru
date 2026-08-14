@@ -18,6 +18,7 @@ import {
   extractFrame,
   frameWindow,
   sharpnessScore,
+  MIN_WINDOW_SECONDS,
 } from "./frame-extractor";
 
 // getVideoDuration and the ffmpeg half of extractFrame shell out to binaries
@@ -84,15 +85,28 @@ describe("checkFfmpegAvailability", () => {
 });
 
 describe("frameWindow", () => {
-  // The window is biased BACKWARDS because narration lags the visual. If
-  // somebody re-centres it, these two assertions are what should stop them:
-  // the lead has to be the larger share, and the timestamp has to stay inside.
-  it("takes more video before the timestamp than after", () => {
+  // The window used to be biased BACKWARDS, on the theory that narration lags
+  // the visual, and this test asserted the lead was the larger share. Field
+  // testing on Garrett's walkthrough (86bb0vkrm) overturned that: the long lead
+  // returned a sharper picture of a DIFFERENT part of the room in two findings
+  // of ten. So the guarantee inverted, and this test inverted with it rather
+  // than being deleted, because the window's shape still needs a guard.
+  //
+  // What it defends now is the reach, in both directions: each end is pinned
+  // at half a second. Do NOT read 0.5 as a measured threshold. The field test
+  // showed that a 1.5s lead does harm; it did not establish the distance at
+  // which harm begins, and the LEAD_SECONDS comment in frame-extractor.ts
+  // says so in as many words. 0.5 is the chosen replacement pending footage
+  // from other PMs, and that comment is the authority on it.
+  //
+  // Both ends are asserted rather than their difference, since asserting only
+  // that the two are EQUAL would pass on a window ten seconds wide in each
+  // direction.
+  it("reaches no further than half a second on either side", () => {
     const { start, duration } = frameWindow(10, 60);
     const before = 10 - start;
     const after = start + duration - 10;
-    expect(before).toBeGreaterThan(after);
-    expect(before).toBeCloseTo(1.5);
+    expect(before).toBeCloseTo(0.5);
     expect(after).toBeCloseTo(0.5);
   });
 
@@ -105,7 +119,7 @@ describe("frameWindow", () => {
   });
 
   it("never seeks before the start of the video", () => {
-    // A finding at 0.2s would otherwise ask ffmpeg for -ss -1.3.
+    // A finding at 0.2s would otherwise ask ffmpeg for -ss -0.3.
     expect(frameWindow(0.2, 60).start).toBe(0);
     expect(frameWindow(0, 60).start).toBe(0);
   });
@@ -116,20 +130,50 @@ describe("frameWindow", () => {
   });
 
   it("still yields a usable window for a timestamp on the final frame", () => {
-    const { duration } = frameWindow(60, 60);
-    expect(duration).toBeGreaterThan(0);
+    // Assert the clamped VALUE, not its sign. A bare `> 0` survives deleting
+    // the far-end min (duration becomes 1.0 and the window runs to 60.5) and
+    // survives deleting the one-frame floor too, so it names a guarantee it
+    // does not hold. Same trap the floor test below carries a warning about.
+    const { start, duration } = frameWindow(60, 60);
+    expect(start).toBeCloseTo(59.5);
+    expect(duration).toBeCloseTo(0.5);
+    expect(start + duration).toBeLessThanOrEqual(60);
+    // No floor assertion here on purpose. One used to sit on this line as a
+    // literal `1 / 8`, and it was inert twice over: the natural duration is
+    // 0.5 so the floor never binds at this input, and restating the rate is
+    // the same drift MIN_WINDOW_SECONDS exists to stop. The toBeCloseTo above
+    // already pins the value exactly. The floor has its own test below.
   });
 
   it("never asks for a window too short to contain a single frame", () => {
-    // Asserting "> 0" is not enough and looked like it was: the 1.5s lead makes
-    // the window non-zero on its own, so that assertion passes even with the
-    // floor deleted. Caught by mutation testing. What the floor really defends
-    // is a SHORT VIDEO, where both ends clamp together: a 0.2s clip gives a
-    // 0.2s window, and asking ffmpeg for -t 0.2 at 4fps can yield no frames at
-    // all, which is a finding that silently loses its screenshot.
-    const oneFrame = 1 / 4;
-    expect(frameWindow(0.1, 0.2).duration).toBeGreaterThanOrEqual(oneFrame);
-    expect(frameWindow(0.05, 0.1).duration).toBeGreaterThanOrEqual(oneFrame);
+    // Asserting "> 0" is not enough and looked like it was: the lead makes the
+    // window non-zero on its own, so that assertion passes even with the floor
+    // deleted. Caught by mutation testing. What the floor really defends is a
+    // SHORT VIDEO, where both ends clamp together: a 0.1s clip gives a 0.1s
+    // window, and asking ffmpeg for -t 0.1 at 8fps can yield no frames at all,
+    // which is a finding that silently loses its screenshot.
+    //
+    // BOTH CASES MUST SIT BELOW THE FLOOR or this reverts to the toothless
+    // version. The floor moved when the sampling rate went from 4fps to 8fps,
+    // from 0.25s down to 0.125s, and the old first case (a 0.2s clip) is above
+    // the new floor and so no longer exercises it. It was replaced rather than
+    // renumbered.
+    //
+    // The bar is IMPORTED, not restated. An earlier version wrote its own
+    // `1 / 4` here, and when the rate changed the test kept asserting a floor
+    // the code had stopped having: the fixtures cleared the stale number, so
+    // it passed while measuring nothing. Deriving it means a future rate
+    // change moves the bar and the fixtures with it, or fails loudly.
+    expect(frameWindow(0.05, 0.1).duration).toBeGreaterThanOrEqual(
+      MIN_WINDOW_SECONDS,
+    );
+    expect(frameWindow(0.02, 0.05).duration).toBeGreaterThanOrEqual(
+      MIN_WINDOW_SECONDS,
+    );
+    // Both fixtures must genuinely be below the floor, or the two assertions
+    // above pass on the natural duration and the floor could be deleted.
+    expect(0.1).toBeLessThan(MIN_WINDOW_SECONDS);
+    expect(0.05).toBeLessThan(MIN_WINDOW_SECONDS);
   });
 
   it("leaves the far end unclamped when the duration is unknown", () => {
@@ -138,7 +182,7 @@ describe("frameWindow", () => {
     const known = frameWindow(30, 100);
     const unknown = frameWindow(30, 0);
     expect(unknown.start).toBe(known.start);
-    expect(unknown.duration).toBeCloseTo(2.0);
+    expect(unknown.duration).toBeCloseTo(1.0);
   });
 });
 
@@ -474,8 +518,13 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
   // What the producer was ASKED for, captured so the window contract can be
   // asserted. Without this the fake ignored every argument except `dir`, and
   // three mutants lived through the entire suite: seeking at the raw narrated
-  // timestamp (which destroys the backwards bias that is the point of this
-  // card), asking for a 999 second window, and passing the wrong video path.
+  // timestamp (which leaves no window in front of the moment at all, so the
+  // sharpest-of-several search degenerates to the single frame it replaced),
+  // asking for a 999 second window, and passing the wrong video path.
+  //
+  // That parenthetical used to say "destroys the backwards bias". The window
+  // is symmetric now, so the bias is gone but the mutant is not: seeking at
+  // the narrated timestamp still throws away half the candidates.
   type Ask = {
     videoPath: string;
     dir: string;
@@ -529,8 +578,8 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
 
     const chosen = result.candidates.filter((c) => c.chosen);
     expect(chosen).toHaveLength(1);
-    // Window for a finding at 10s is [8.5, 10.5] at 4fps, so index 2 is 9.0s.
-    expect(chosen[0].seconds).toBeCloseTo(9.0);
+    // Window for a finding at 10s is [9.5, 10.5] at 8fps, so index 2 is 9.75s.
+    expect(chosen[0].seconds).toBeCloseTo(9.75);
     expect(chosen[0].score).toBe(
       Math.max(...result.candidates.map((c) => c.score)),
     );
@@ -562,15 +611,17 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
   // only thing that can check it where there is no ffmpeg. Asserting the
   // reported candidate offsets does not cover this: those are recomputed from
   // windowStart independently of what the producer was actually told.
-  it("asks the producer for a backwards-biased window at the right offset", async () => {
+  it("asks the producer for a centred window at the right offset", async () => {
     await extractFrame("video.mov", "00:10", out, 120, producerWriting([0, 4]));
 
     expect(lastAsk).not.toBeNull();
     expect(lastAsk?.videoPath).toBe("video.mov");
-    // 1.5s before the narrated 10s, 2.0s long. Seeking at 10.0 (no bias) and
-    // asking for a 999s window both fail here.
-    expect(lastAsk?.start).toBeCloseTo(8.5);
-    expect(lastAsk?.duration).toBeCloseTo(2.0);
+    // 0.5s before the narrated 10s, 1.0s long. Seeking at 10.0 (the narrated
+    // moment, with no window at all) and asking for a 999s window both fail
+    // here. The name of this test used to say "backwards-biased"; the window
+    // is centred now, and the asserted start moved with it.
+    expect(lastAsk?.start).toBeCloseTo(9.5);
+    expect(lastAsk?.duration).toBeCloseTo(1.0);
     // Candidates must never be written into the served directory itself.
     expect(lastAsk?.dir).not.toBe(dir);
     expect(path.basename(lastAsk?.dir ?? "")).toMatch(/^\.cand-/);
@@ -589,13 +640,13 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
 
     expect(result.candidates).toHaveLength(4);
     // cand_001 is the sharp one, so the winner sits at the window start.
-    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(8.5);
+    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(9.5);
   });
 
   it("times each candidate by its filename index, not its position in the listing", async () => {
     // A GAP in the sequence is what separates the two approaches. Only cand_003
     // and cand_005 exist, so a position-based mapping calls them offsets 0 and
-    // 1 (8.5s and 8.75s) while the filename says 2 and 4 (9.0s and 9.5s).
+    // 1 (9.5s and 9.625s) while the filename says 2 and 4 (9.75s and 10.0s).
     //
     // The gap also stands in for something this filesystem will not reproduce:
     // readdir order is not guaranteed (ext4 htree returns hash order), so a
@@ -616,10 +667,10 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     );
 
     expect(result.candidates.map((c) => Number(c.seconds.toFixed(2)))).toEqual([
-      9.0, 9.5,
+      9.75, 10.0,
     ]);
     // cand_005 is the sharp one.
-    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(9.5);
+    expect(result.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(10.0);
   });
 
   it("returns candidates in window order whatever order they arrive in", async () => {
@@ -649,9 +700,9 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
 
     const offsets = result.candidates.map((c) => c.seconds);
     expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
-    // cand_1 -> 8.5, cand_9 -> 10.5, cand_10 -> 10.75
+    // cand_1 -> 9.5, cand_9 -> 10.5, cand_10 -> 10.625
     expect(offsets.map((s) => Number(s.toFixed(2)))).toEqual([
-      8.5, 10.5, 10.75,
+      9.5, 10.5, 10.63,
     ]);
   });
 
@@ -675,7 +726,7 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     );
 
     expect(result.candidates).toHaveLength(1);
-    expect(result.candidates[0].seconds).toBeCloseTo(8.5);
+    expect(result.candidates[0].seconds).toBeCloseTo(9.5);
   });
 
   it("deletes every losing candidate on the success path", async () => {
@@ -750,7 +801,7 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     // the survivor is file index 1, at window start + one frame. Deriving the
     // offset from the position in the SCORED list instead of the file list is
     // identical in every other test, and wrong only here.
-    expect(result.candidates[0].seconds).toBeCloseTo(8.75);
+    expect(result.candidates[0].seconds).toBeCloseTo(9.625);
   });
 
   it("fails without destroying an existing screenshot", async () => {
@@ -790,8 +841,8 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
     expect(candDirs()).toEqual([]);
     expect(fs.readdirSync(dir).sort()).toEqual(["frame_1.jpg", "frame_2.jpg"]);
     // Each picked the sharp one from its OWN set, at its own offset.
-    expect(a.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(8.75);
-    expect(b.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(18.5);
+    expect(a.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(9.625);
+    expect(b.candidates.find((c) => c.chosen)?.seconds).toBeCloseTo(19.5);
   });
 });
 
@@ -812,8 +863,15 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "extract-"));
     video = path.join(dir, "clip.mp4");
     // Seconds 3.0-5.0 are heavily blurred; the rest is sharp. A finding
-    // narrated at 5.5s has a window of [4.0, 6.0], which straddles the
-    // boundary: candidates before 5.0 are blurred and candidates after are not.
+    // narrated at 4.9s has a window of [4.4, 5.4], which straddles the
+    // boundary: candidates AT OR BELOW 5.0 are blurred (boxblur's enable
+    // range is inclusive) and candidates above are not.
+    //
+    // THE NARRATED TIMESTAMP HAS TO BE CHOSEN AGAINST THE WINDOW WIDTH, and
+    // getting it wrong is silent. This fixture was written for a 1.5s lead,
+    // where 5.5s gave [4.0, 6.0] and straddled. With a 0.5s lead the same
+    // timestamp gives [5.0, 6.0], entirely on the sharp side, and the
+    // assertion below becomes one no frame in the window can fail.
     execFileSync(
       ffmpegBin as string,
       [
@@ -860,13 +918,38 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
 
   it("picks a frame from the sharp side of the window, not the blurred side", async () => {
     const out = path.join(dir, "frame_2.jpg");
-    // Narrated at 5.5s -> window [4.0, 6.0]. Everything below 5.0 is blurred.
-    const result = await extractFrame(video, "00:05.5", out, 8);
+    // Narrated at 4.9s -> window [4.4, 5.4] at 8fps, so candidates land on
+    // 4.4, 4.525, 4.65, 4.775, 4.9, 5.025, 5.15, 5.275. Everything at or
+    // below 5.0 is blurred (boxblur's enable range is inclusive), so five
+    // are blurred and three are not.
+    const result = await extractFrame(video, "00:04.9", out, 8);
     const chosen = result.candidates.find((c) => c.chosen);
 
     expect(result.success).toBe(true);
     expect(chosen).toBeDefined();
-    expect(chosen?.seconds).toBeGreaterThanOrEqual(5.0);
+    // Prove the window actually straddles the boundary before asking which
+    // side won, and prove it FROM THE PIXELS rather than from the offsets.
+    //
+    // The offset version of this guard did not work, and it is worth being
+    // precise about why, because it looked airtight. It asserted that some
+    // candidate was at or below 5.0 and some was above. Restore the old
+    // "00:05.5" fixture, which is the exact drift the lead change caused and
+    // the drift this guard was added to catch, and the window becomes
+    // [5.0, 6.0]: the candidate sitting EXACTLY on 5.000 satisfies the
+    // at-or-below clause on its own, so both clauses pass on a window with
+    // one blurred frame in it. Measured: all 59 tests in this file stayed
+    // green under that revert. A boundary is a measure-zero target and an
+    // offset comparison will always find a way to land on it.
+    //
+    // The score spread cannot be satisfied that way, because it reads what
+    // the frames actually contain. Measured on this fixture: 205x at the
+    // correct 00:04.9 (five candidates near 3.3, three near 670) against
+    // 1.07x at the drifted 00:05.5, where every candidate is sharp. 5x is the
+    // same separation bar sharpnessScore is held to elsewhere in this file,
+    // and it sits an order of magnitude clear of both measurements.
+    const scores = result.candidates.map((c) => c.score);
+    expect(Math.max(...scores) / Math.min(...scores)).toBeGreaterThan(5);
+    expect(chosen?.seconds).toBeGreaterThan(5.0);
   });
 
   it("leaves no candidate files behind", async () => {

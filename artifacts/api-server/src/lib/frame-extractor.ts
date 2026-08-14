@@ -31,12 +31,24 @@ const execFileAsync = promisify(execFile);
  * finding reports failure. That is the number to size against, and it is the
  * argument for keeping the timeout tight rather than generous.
  *
- * 30s survives the move to a window. The window decodes ~2s of video and writes
- * up to 8 JPEGs where this used to write one, but the cost here has always been
- * dominated by process startup and seek rather than decode: measured locally at
- * 169-248ms for a 16-candidate window against 43-89ms for a single frame, and
- * ~1467ms for a single frame in production on the Standard plan. 30s stays an
- * order of magnitude past normal.
+ * 30s survives the move to a window. The window ASKS ffmpeg for ~1s of video
+ * and writes up to 8 JPEGs where this used to write one. Do not read that as
+ * the decode volume: the accurate seek still decodes and discards from the
+ * preceding keyframe, so the real figure is that catch-up plus the window, and
+ * the catch-up is set by the source GOP rather than by `-t`. See the
+ * LEAD_SECONDS block below, which is the authority on this.
+ *
+ * Either way the cost here has always been dominated by process startup and
+ * seek rather than decode: measured locally at 169-248ms for a SIXTEEN-candidate
+ * window against 43-89ms for a single frame, and ~1467ms for a single frame in
+ * production on the Standard plan. 30s stays an order of magnitude past normal.
+ *
+ * The 16 is not a typo and is not the shipped window, which is 8 candidates.
+ * That measurement was taken against a wider window than anything this file
+ * now produces, so treat it as a ceiling rather than as the current cost. It
+ * is kept in that form deliberately: a bound measured on something larger than
+ * production still bounds production, and re-labelling it 8 without re-running
+ * it would be inventing a number.
  */
 const FFMPEG_TIMEOUT_MS = 30_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
@@ -44,22 +56,107 @@ const FFPROBE_TIMEOUT_MS = 15_000;
 /**
  * The window pulled around each finding's timestamp, and how densely.
  *
- * BIASED BACKWARDS on purpose. Gemini timestamps the narration, and narration
- * lags the visual: the PM points the camera at the thing, then says what it is.
- * Centring the window on the timestamp spends half the candidates on footage
- * shot after the PM has already started turning away.
+ * THESE NUMBERS ARE NOW MEASURED, and the measurement overturned the reasoning
+ * that set them. The previous version of this comment argued the window should
+ * be BIASED BACKWARDS, because narration lags the visual: the PM points the
+ * camera at the thing, then says what it is. That gave a 1.5s lead against a
+ * 0.5s trail, and it said explicitly that it was reasoned from how narration
+ * works rather than measured on job-site footage, and that card 86bb0vkrm owned
+ * tuning it. That card ran, against Garrett's real walkthrough and the ten
+ * findings of the July production run, holding the video and the timestamps
+ * fixed and varying only this window.
  *
- * 1.5s before + 0.5s after at 4fps is up to 8 candidates. The bias is reasoned
- * from how narration works rather than measured on job-site footage, which is
- * why these are named constants and why card 86bb0vkrm (field testing with
- * Garrett's video) owns tuning them. Widening the window is not free in the way
- * it looks: a longer window is more likely to cross the moment the PM turns to
- * a different wall, and a crisp photo of the wrong wall is worse than a soft
- * photo of the right one.
+ * The lead was the harmful end. At 1.5s, two findings of ten came back with a
+ * SHARPER PICTURE OF SOMETHING ELSE than the single-frame path had produced,
+ * and both winners came from the oldest edge of the window:
+ *
+ *  - A plumbing rough-in finding whose old frame showed six stub-outs standing
+ *    out of the floor came back as a doorway and a blank block wall.
+ *  - A hood-trim finding came back as a motion-blurred close-up of a material
+ *    lift, caught mid-swing.
+ *
+ * This is exactly the failure the old comment predicted for a WIDER window and
+ * did not think applied to the width it was choosing: a longer reach is more
+ * likely to cross the moment the PM turns to a different wall. It applied.
+ *
+ * So the lead comes down to match the trail. The window is now symmetric, which
+ * is not a claim that narration does not lag; it is that on real footage the lag
+ * is inside half a second, and reaching further back costs more than it wins.
+ *
+ * THE DENSITY GOES UP TO PAY FOR IT, and that is one decision with the width
+ * rather than a separate tuning. Halving the span at 4fps would have halved the
+ * candidate count to 4, and that measured as a real loss: one finding fell BELOW
+ * its July frame, which is the one outcome this change must not produce. 8fps
+ * over the narrower span restores the same 8 candidates the 2s window produced,
+ * and it asks ffmpeg for half as much video to get them. That is a smaller
+ * saving than it sounds: `-ss` before `-i` seeks accurately, so ffmpeg still
+ * decodes and discards from the keyframe preceding the window, and that
+ * catch-up is set by the source GOP rather than by `-t`. Halving `-t` halves
+ * only the part inside the window. Direction measured, magnitude not, and the
+ * timeout note above already says decode is not the dominant term anyway.
+ *
+ * THE 8-CANDIDATE EQUIVALENCE HOLDS ONLY WHERE NEITHER END CLAMPS. A finding
+ * narrated inside the first half second gets a window whose length is set by
+ * the timestamp rather than by the span, so doubling the rate is not offset
+ * and the count roughly doubles with it. Counted against real ffmpeg with the
+ * argv frameWindow produces, not from `t * fps`, which rounds down at some
+ * window lengths: a finding at 0.4s goes from 4 candidates to 7, at 0.2s from
+ * 3 to 6, at 0.0s from 2 to 4. That costs one sharpnessScore
+ * call each and is bounded by the same 8-candidate ceiling as before, so no
+ * report gets slower than its old worst case. Stated because the arithmetic
+ * elsewhere in this file treats 8 as invariant, and at that edge it is the
+ * rate that sets it.
+ *
+ * With the new window, all ten findings score above their July counterparts.
+ * No winner sits more than 0.5s from the narrated moment either, though that
+ * one is arithmetic rather than a result: with both constants at 0.5 no
+ * candidate CAN be further out, so it could not have come back otherwise.
+ *
+ * WHAT THIS EVIDENCE DOES NOT COVER. One 80-second walkthrough from one PM, ten
+ * findings. That is enough to show a 1.5s lead does harm and not enough to call
+ * 0.5 the permanent answer. More footage from other PMs, walking speeds and
+ * lighting is the thing that would settle it, and is the reason these are still
+ * named constants rather than inlined numbers.
+ *
+ * THIS FIXES NOTHING ALREADY ON DISK, and that is deliberate rather than
+ * overlooked. `extractFrame` has one non-test call site, in `report-pipeline.ts`,
+ * and it runs at generation. So these numbers reach reports generated after the
+ * deploy and no others.
+ *
+ * Do NOT reach for `PDF_LAYOUT_VERSION` here. That digest invalidates a stored
+ * PDF when the RENDERER changes, and rebuilding a report's PDF re-embeds the
+ * same stored screenshot files, so bumping it would redraw every document in
+ * the product and change not one pixel of what this touched. Re-extracting an
+ * existing report is a different job with a question in front of it: the video
+ * is still retained, but overwriting a screenshot silently changes a document
+ * the general contractor may already be holding, and may overwrite one a PM
+ * already looked at and accepted. That belongs to its own card.
  */
-const LEAD_SECONDS = 1.5;
+const LEAD_SECONDS = 0.5;
 const TRAIL_SECONDS = 0.5;
-const CANDIDATE_FPS = 4;
+const CANDIDATE_FPS = 8;
+
+/**
+ * The shortest window that can still yield one frame, exported so the test
+ * that guards the floor derives it instead of restating it.
+ *
+ * That is not a style preference, it is the defect this constant was extracted
+ * to prevent, and the defect is subtler than a stale number going green.
+ *
+ * The floor test used to hardcode its own `1 / 4`. A stale bar is LOUD: when
+ * the rate went to 8 the old bar failed every fixture it was given, measured,
+ * so nobody could have shipped it by accident. What is silent is the fixture.
+ * Its case was `frameWindow(0.1, 0.2)`, a 0.2s clip, chosen because 0.2 sat
+ * below the 0.25s floor of the day and so forced the floor to do the work. At
+ * a 0.125s floor that same clip clears the bar on its own natural duration,
+ * the floor never binds, and the assertion passes with the floor DELETED. The
+ * bar moving is what a reader notices; the fixture quietly climbing above it
+ * is what they do not.
+ *
+ * So both halves have to derive from here: the bar is imported, and the test
+ * asserts its fixtures still sit below it.
+ */
+export const MIN_WINDOW_SECONDS = 1 / CANDIDATE_FPS;
 
 /**
  * What a candidate file is called, and the capture group that says WHEN it is.
@@ -121,9 +218,15 @@ const FFPROBE_MAX_BUFFER = 64 * 1024;
  * in one file running opposite policies with nothing reconciling them. The
  * rationale above applies here in full and slightly harder: `-loglevel error`
  * still lets a corrupt container emit one decoder error per frame, and the
- * window decodes roughly two seconds of video where the single-frame version
- * stopped at the first output frame, so there are far more frames to complain
- * about. Node attaches whatever it captured to the error, and that is a
+ * window decodes MANY frames where the single-frame version stopped at the
+ * first output frame, so there are far more frames to complain about.
+ *
+ * Deliberately not stated as a window length. `-t` is not the decode volume
+ * here (see the LEAD_SECONDS block, which is the authority), so a cap argued
+ * from "roughly N seconds" would have to be re-argued every time the window
+ * moves, and would be wrong in the same direction each time. "Many rather
+ * than one" is what the cap actually rests on, and that survives the window
+ * changing. Node attaches whatever it captured to the error, and that is a
  * PM-uploaded file's bytes.
  *
  * Overflow raises ERR_CHILD_PROCESS_STDIO_MAXBUFFER, which the catch below
@@ -370,7 +473,7 @@ export function frameWindow(
     //
     // Never ask for a window so short it yields no frames, which is reachable
     // for a timestamp sitting on the last moment of the video.
-    duration: Math.max(1 / CANDIDATE_FPS, end - start),
+    duration: Math.max(MIN_WINDOW_SECONDS, end - start),
   };
 }
 
@@ -540,14 +643,26 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       "-loglevel",
       "error",
       "-ss",
-      // toFixed, never String(). `String()` emits exponential notation outside
-      // a narrow range, and both ends are reachable: a timestamp of
-      // "0:01.5000001" makes the window start 1.0000000005838672e-7, and with
-      // the duration unknown a nonsense timestamp can make it 6e+22. ffmpeg
-      // would either reject the argument, costing a screenshot, or parse the
-      // mantissa and seek to second 1 or second 6, which is a confident picture
-      // of the wrong moment. Millisecond precision is far finer than a 4fps
-      // window can use.
+      // toFixed, never String(). `String()` emits exponential notation for a
+      // small enough number, and that end is reachable: a timestamp a hair
+      // beyond the lead, "0:00.5000001", makes the window start
+      // 9.999999994736442e-8. ffmpeg would either reject the argument, costing
+      // a screenshot, or parse the mantissa and seek to second 9, which is a
+      // confident picture of the wrong moment. Millisecond precision is far
+      // finer than an 8fps window can use.
+      //
+      // The example moves with LEAD_SECONDS, so re-derive it when that
+      // changes rather than leaving the old one. At the previous 1.5s lead the
+      // case was "0:01.5000001"; against a 0.5s lead that subtraction gives
+      // 1.0000001, an unremarkable decimal that demonstrates nothing.
+      //
+      // The LARGE end is not toFixed's job and this comment used to imply it
+      // was, claiming a nonsense timestamp could reach 6e+22.
+      // MAX_PLAUSIBLE_VIDEO_SECONDS refuses anything above 86400 before
+      // frameWindow runs, and frameWindow then subtracts the lead, so the
+      // biggest start this can ever format is "86399.500" (86400 minus
+      // LEAD_SECONDS), which String() would not make exponential either. Do not
+      // read that ceiling as redundant because this line exists.
       start.toFixed(3),
       "-i",
       videoPath,
@@ -575,10 +690,13 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
  * costs "close to" a single frame, which the measurements do not support.
  * Locally: 43-89ms for one frame, 169-248ms for a whole 16-candidate window. So
  * a window costs roughly 3x one frame, not 16x, which is the real result and a
- * good enough reason on its own. The windowed cost in production has NOT been
- * measured; the ~1467ms figure quoted elsewhere in this file is the old
- * single-frame path. That is why the producer is now timed and the elapsed ms
- * reach the debug log below.
+ * good enough reason on its own. The 169-248ms half of that was taken at
+ * SIXTEEN candidates, twice what this file now produces, so the 3x is a ceiling
+ * on today's cost rather than a measurement of it.
+ *
+ * The windowed cost in production has NOT been measured; the ~1467ms figure
+ * quoted elsewhere in this file is the old single-frame path. That is why the
+ * producer is now timed and the elapsed ms reach the debug log below.
  *
  * The first four parameters are unchanged from the single-frame version, so the
  * call site and its mocks keep working. A fifth, defaulted parameter was added
@@ -734,11 +852,19 @@ export async function extractFrame(
       };
     }
 
-    // Candidates are timed by their POSITION in the sorted listing, not by the
-    // number in the filename, which nothing here reads. That is correct because
-    // the fps filter emits one frame every 1/CANDIDATE_FPS from the seek point
-    // and the producer writes them as a contiguous sequence. A gap in that
-    // sequence would shift every later candidate's reported time.
+    // Candidates are timed by the NUMBER IN THE FILENAME, not by their
+    // position in the sorted listing. The fps filter emits one frame every
+    // 1/CANDIDATE_FPS from the seek point and ffmpeg's `%03d` pattern numbers
+    // them 1-based in that order, so the number is the offset.
+    //
+    // Reading the position instead is the bug this replaced: a gap in the
+    // sequence, which happens whenever a candidate fails to decode, would
+    // shift every later candidate's reported time. `frame-extractor.test.ts`
+    // pins it with a deliberately gapped sequence.
+    //
+    // This comment asserted the opposite until 86bbdygbk, describing position
+    // as correct and the filename as read by nothing, three lines above the
+    // line that reads it.
     const scored: Array<FrameCandidate & { file: string }> = [];
     const scoringStartedAt = Date.now();
     for (const file of files) {
