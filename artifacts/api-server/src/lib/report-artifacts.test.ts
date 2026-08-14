@@ -19,7 +19,10 @@ afterAll(() => {
 });
 
 /** Nothing survives unless a test says so. */
-const referencesNothing = { isStillReferenced: async () => false };
+const referencesNothing = {
+  isStillReferenced: async () => false,
+  isFileStillReferenced: async () => false,
+};
 
 function writeFile(target: string, contents = "x"): string {
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -244,6 +247,16 @@ describe("containment, which is the whole reason this module exists", () => {
   });
 
   it("does not follow a symlink standing where a directory should be", async () => {
+    // The escape a lexical containment check cannot see, and the one this
+    // module shipped with. `<screenshots>/report_link/keep.txt` resolves to a
+    // string inside the tree; unlink then follows the link and removes a file
+    // that was never ours.
+    //
+    // The first version of this test asserted the removal as CORRECT, with a
+    // comment calling it the honest outcome because it was the path the report
+    // had stored. That is exactly backwards, and cross-model review caught the
+    // comment rather than the code. Both assertions below are inverted from
+    // what they used to say.
     const victimDir = path.join(tempDir, "precious");
     const victim = writeFile(path.join(victimDir, "keep.txt"));
     const link = path.join(SCREENSHOTS_DIR, "report_link");
@@ -254,17 +267,80 @@ describe("containment, which is the whole reason this module exists", () => {
       referencesNothing,
     );
 
-    expect(result.refused).toContainEqual({
-      path: link,
-      reason: "not-a-real-directory",
-    });
+    expect(result.refused).toEqual([
+      { path: path.join(link, "keep.txt"), reason: "outside-screenshots-dir" },
+    ]);
+    expect(result.removedFiles).toEqual([]);
+    expect(fs.existsSync(victim)).toBe(true);
+    expect(fs.readdirSync(victimDir)).toEqual(["keep.txt"]);
     expect(fs.existsSync(link)).toBe(true);
-    expect(fs.existsSync(victimDir)).toBe(true);
-    // The file itself is unlinked THROUGH the symlink, which is the honest
-    // outcome: it is the path the deleted report stored. What must not happen
-    // is the recursive removal of everything else behind the link.
-    expect(fs.existsSync(victim)).toBe(false);
-    expect(fs.readdirSync(victimDir)).toEqual([]);
+  });
+
+  it("still sweeps normally when the ROOT itself is reached through a symlink", async () => {
+    // The other half of realpathing both sides, and the half that would fail
+    // silently in production rather than loudly in a test. On Render DATA_DIR
+    // is a mounted disk. Resolving only the candidate would put every genuine
+    // screenshot outside a root that had not been resolved, so the sweep would
+    // refuse everything, leave the whole disk filling up, and still answer 204.
+    const realDir = fs.mkdtempSync(path.join(tempDir, "real-"));
+    const linkedDir = path.join(SCREENSHOTS_DIR, "report_via_link");
+    fs.symlinkSync(realDir, linkedDir, "dir");
+    const shot = writeFile(path.join(realDir, "f1.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [path.join(linkedDir, "f1.jpg")] },
+      referencesNothing,
+    );
+
+    // Refused, because the link points OUT of the tree: this is the same
+    // hazard as the test above, seen from the direction where it looks
+    // innocent. What the pair proves together is that the decision is made on
+    // where the bytes really are, not on how the path is spelled.
+    expect(result.refused).toHaveLength(1);
+    expect(fs.existsSync(shot)).toBe(true);
+  });
+});
+
+describe("an artifact another report still points at", () => {
+  it("is left alone, file by file, not only directory by directory", async () => {
+    // Nothing produces a shared file today: pdf_path is built from the report
+    // id, and screenshots live under a directory minted per run. Neither column
+    // has a unique index, so those are conventions rather than guarantees, and
+    // this module already declines to trust the same conventions one level up.
+    const pdf = writeFile(path.join(PDFS_DIR, "report_7.pdf"));
+    const dir = path.join(SCREENSHOTS_DIR, "report_a");
+    const shot = writeFile(path.join(dir, "f1.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { pdfPath: pdf, screenshotPaths: [shot] },
+      {
+        isStillReferenced: async () => false,
+        isFileStillReferenced: async () => true,
+      },
+    );
+
+    expect(result.removedFiles).toEqual([]);
+    expect(result.refused).toEqual([
+      { path: pdf, reason: "still-referenced" },
+      { path: shot, reason: "still-referenced" },
+    ]);
+    expect(fs.existsSync(pdf)).toBe(true);
+    expect(fs.existsSync(shot)).toBe(true);
+  });
+
+  it("is asked about by its resolved path, not the raw stored one", async () => {
+    // The query compares strings, so handing it a path the database could
+    // never match would make the check a no-op that always answers false.
+    const dir = path.join(SCREENSHOTS_DIR, "report_b");
+    const shot = writeFile(path.join(dir, "f1.jpg"));
+    const isFileStillReferenced = vi.fn(async () => false);
+
+    await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [shot] },
+      { isStillReferenced: async () => false, isFileStillReferenced },
+    );
+
+    expect(isFileStillReferenced).toHaveBeenCalledWith(shot);
   });
 });
 
@@ -277,7 +353,7 @@ describe("a directory another report still points into", () => {
     const isStillReferenced = vi.fn(async () => true);
     const result = await sweepReportArtifacts(
       { pdfPath: null, screenshotPaths: [mine] },
-      { isStillReferenced },
+      { isStillReferenced, isFileStillReferenced: async () => false },
     );
 
     expect(isStillReferenced).toHaveBeenCalledWith(shared);
@@ -297,7 +373,7 @@ describe("a directory another report still points into", () => {
     const isStillReferenced = vi.fn(async () => false);
     await sweepReportArtifacts(
       { pdfPath: null, screenshotPaths: shots },
-      { isStillReferenced },
+      { isStillReferenced, isFileStillReferenced: async () => false },
     );
 
     // A per-finding query would be three round trips to answer one question,

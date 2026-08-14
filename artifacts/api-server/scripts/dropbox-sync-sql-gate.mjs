@@ -67,6 +67,17 @@ const STORE = path.join(LIB, "dropbox-sync-store.ts");
  * noticing, which is the exact failure the fragment list exists to prevent.
  */
 const SQL_HELPERS = path.join(LIB, "dropbox-sync-sql.ts");
+// Not a sweeper file. Section 10 holds a copy of the delete route's
+// "is this artifact still somebody else's" predicate, so it is subject to the
+// same staleness this file's section 0 exists to catch.
+const REPORTS_ROUTE = path.join(
+  REPO,
+  "artifacts",
+  "api-server",
+  "src",
+  "routes",
+  "reports.ts",
+);
 
 // ---------------------------------------------------------------- resolve PGlite
 async function loadPGlite() {
@@ -203,7 +214,8 @@ section("0. the statements here still match the ones the server runs");
   // One distinctive fragment per statement. Whitespace-insensitive, so
   // reformatting the store does not fail the gate but changing its logic does.
   const squash = (s) => s.replace(/\s+/g, " ").trim();
-  const haystack = squash(`${store}\n${helpers}`);
+  const route = fs.readFileSync(REPORTS_ROUTE, "utf8");
+  const haystack = squash(`${store}\n${helpers}\n${route}`);
   //
   // The list is deliberately long. An earlier version checked five fragments
   // and CLAUDE.md claimed on that basis that editing the store without editing
@@ -379,6 +391,35 @@ section("0. the statements here still match the ones the server runs");
       "retryAfter: sql`${DB_NOW_NAIVE} + make_interval(mins => 5 * (${reportDropboxSyncsTable.permanentFailures} + 1))`",
     ],
   ];
+  // Section 10's copies. Same rule as everything above: the gate holds a
+  // hand-written duplicate of a predicate the route runs, so without a fragment
+  // the route can change and section 10 goes on measuring the old shape and
+  // reporting green.
+  fragments.push(
+    [
+      "delete route: a directory is held by anything inside it",
+      "starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})",
+    ],
+    [
+      "delete route: and by a path that IS the directory",
+      "OR ${findingsTable.screenshotPath} = ${directory})",
+    ],
+    [
+      "delete route: an exact file is held by a surviving finding",
+      "where(eq(findingsTable.screenshotPath, file))",
+    ],
+    [
+      "delete route: and by a surviving report's stored PDF",
+      "where(eq(reportsTable.pdfPath, file))",
+    ],
+    [
+      // The ordering the whole route rests on. Reversed, the cascade removes
+      // the rows holding the only pointers to the screenshot directory.
+      "delete route: the paths are read from findings before the delete runs",
+      ".select({ screenshotPath: findingsTable.screenshotPath })",
+    ],
+  );
+
   // NOT listed here: the three guards inside `retryAfterFromDbNow`. They need no
   // database, so `dropbox-sync-sql.test.ts` owns them and CI runs it on every
   // push. A fragment for a JS guard this script never reproduces would fail with
@@ -1200,6 +1241,73 @@ section("10. deleting a report takes everything that hangs off it");
     cleared,
   );
 
+  // The predicate the delete route uses to decide whether a screenshot
+  // directory still belongs to somebody else, executed rather than described.
+  //
+  // The route test cannot reach this: its fake database returns whatever the
+  // fixture queued, no matter what the SQL says, so an inverted or misspelled
+  // predicate passes there unchanged. Cross-model review pointed that out.
+  //
+  // The `= directory` arm is the reason this is worth a section. The obvious
+  // spelling, starts_with(path, dir || '/'), misses a row whose path IS the
+  // directory, and that row is a reference to the very thing about to be
+  // removed recursively.
+  const STILL_REFERENCED = `
+    SELECT 1 FROM findings
+     WHERE starts_with(screenshot_path, $1) OR screenshot_path = $2
+     LIMIT 1`;
+  const referenced = async (dir) =>
+    (await q(STILL_REFERENCED, [dir + "/", dir])).rows.length > 0;
+
+  await q(`INSERT INTO projects (id, name) VALUES (902, 'predicate probe')`);
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES (503, 902, 's', 'NOT READY', '[]'::jsonb)`,
+  );
+  const seedFinding = async (order, screenshotPath) =>
+    q(
+      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path)
+       VALUES (503, $1, 't', 'l', 'd', 'NOT READY', $2)`,
+      [order, screenshotPath],
+    );
+
+  check(
+    "a directory nothing points into is free",
+    (await referenced("/data/uploads/screenshots/report_free")) === false,
+  );
+
+  await seedFinding(1, "/data/uploads/screenshots/report_used/f1.jpg");
+  check(
+    "a directory with a finding inside it is held",
+    (await referenced("/data/uploads/screenshots/report_used")) === true,
+  );
+
+  await seedFinding(2, "/data/uploads/screenshots/report_exact");
+  check(
+    "a path that IS the directory holds it too, which starts_with alone misses",
+    (await referenced("/data/uploads/screenshots/report_exact")) === true,
+  );
+
+  // The separator, one level down from the one in the TypeScript guard, and the
+  // same failure: without it report_used-archive answers for report_used.
+  await seedFinding(
+    3,
+    "/data/uploads/screenshots/report_sibling-archive/f.jpg",
+  );
+  check(
+    "a sibling whose name merely starts the same does NOT hold it",
+    (await referenced("/data/uploads/screenshots/report_sibling")) === false,
+  );
+
+  await seedFinding(4, null);
+  check(
+    "a finding with no screenshot holds nothing, rather than matching everything",
+    (await referenced("/data/uploads/screenshots/report_null")) === false,
+  );
+
+  await q(`DELETE FROM reports WHERE id = 503`);
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = 503`);
+  await q(`DELETE FROM projects WHERE id = 902`);
   await q(`DELETE FROM reports WHERE id IN (501, 502)`);
   await q(`DELETE FROM report_dropbox_syncs WHERE report_id IN (501, 502)`);
 }

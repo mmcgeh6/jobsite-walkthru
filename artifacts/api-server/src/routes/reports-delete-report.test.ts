@@ -32,6 +32,8 @@ import path from "path";
 
 let queryResults: unknown[][] = [];
 let queryIndex = 0;
+/** Run at the instant the fake transaction is about to commit. */
+let beforeCommit: (() => void) | null = null;
 let returningResults: unknown[][] = [];
 let returningIndex = 0;
 const builderCalls: string[] = [];
@@ -164,7 +166,16 @@ vi.mock("@workspace/db", () => {
       delete: (...args: unknown[]) => c.delete(...args),
       transaction: async (fn: (tx: unknown) => unknown) => {
         builderCalls.push("transaction");
-        return fn(tx);
+        const value = await fn(tx);
+        // The commit boundary, made observable. Without this the fake has no
+        // commit at all, so a route that swept the disk INSIDE the transaction
+        // would pass every assertion in this file: the files would still be
+        // gone by the time the test looked. Cross-model review named that
+        // exact hole. Whatever the test installs here runs at the last moment
+        // the rollback is still possible.
+        beforeCommit?.();
+        builderCalls.push("commit");
+        return value;
       },
     },
     reportsTable,
@@ -204,6 +215,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  beforeCommit = null;
   queryResults = [];
   queryIndex = 0;
   returningResults = [];
@@ -288,6 +300,38 @@ describe("DELETE /:reportId", () => {
     expect(readAt).toBeLessThan(deleteAt);
     // Both carry the tx prefix, so neither ran on the outer connection.
     expect(builderCalls.indexOf("transaction")).toBeLessThan(readAt);
+  });
+
+  it("has not touched the disk yet when the transaction commits", async () => {
+    // The ordering that matters most and is the hardest to see. If the sweep
+    // ran inside the transaction, a rollback after it would leave a LIVE report
+    // whose PDF and screenshots had been destroyed, and every other test here
+    // would still pass because they only look once it is all over.
+    //
+    // This looks at the one moment that distinguishes the two.
+    const pdf = writeFile(path.join(PDFS_DIR, "report_5.pdf"));
+    const dir = path.join(SCREENSHOTS_DIR, "report_uuid-5");
+    const shot = writeFile(path.join(dir, "f1.jpg"));
+
+    let atCommit: { pdf: boolean; shot: boolean } | null = null;
+    beforeCommit = () => {
+      atCommit = { pdf: fs.existsSync(pdf), shot: fs.existsSync(shot) };
+    };
+
+    queryResults = [[{ screenshotPath: shot }]];
+    returningResults = [deletedRow(pdf)];
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    // The probe fired at all. Without this the two assertions below are true of
+    // a hook that never ran.
+    expect(atCommit).not.toBeNull();
+    expect(atCommit).toEqual({ pdf: true, shot: true });
+    // And the sweep did happen, afterwards. Otherwise this test passes against
+    // a route that removes nothing at all.
+    expect(fs.existsSync(pdf)).toBe(false);
+    expect(fs.existsSync(shot)).toBe(false);
   });
 
   it("scopes the screenshot read to the report being deleted", async () => {
@@ -396,9 +440,15 @@ describe("artifacts that cannot be removed", () => {
     const mine = writeFile(path.join(dir, "mine.jpg"));
     const theirs = writeFile(path.join(dir, "theirs.jpg"));
 
+    // The queue is positional, so the ORDER of the sweep's questions matters
+    // here and is worth naming: the paths, then "is this exact file somebody
+    // else's" (findings, then reports), then "is this directory somebody
+    // else's". Only the last one answers yes.
     queryResults = [
-      [{ screenshotPath: mine }],
-      [{ id: 77 }], // a surviving finding still inside the directory
+      [{ screenshotPath: mine }], // the paths, read before the delete
+      [], // no other finding points at mine.jpg
+      [], // no other report has it as its pdf_path
+      [{ id: 77 }], // but a surviving finding IS inside the directory
     ];
     returningResults = [deletedRow(null)];
 

@@ -1036,15 +1036,44 @@ router.delete(
             screenshotPaths: outcome.screenshotPaths,
           },
           {
+            // Both predicates run AFTER the commit, so this report's own rows
+            // are already gone and any hit is a live one.
+            //
+            // The `= directory` arm is not padding. `starts_with(p, dir + sep)`
+            // misses a row whose screenshot_path IS the directory, and that row
+            // is a reference to the very thing about to be removed
+            // recursively. Nothing writes such a value today; nothing writes a
+            // shared directory either, which is the whole reason this check
+            // exists. Raised by cross-model review.
             isStillReferenced: async (directory) => {
               const [row] = await db
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
                 .where(
-                  sql`starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})`,
+                  sql`(starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})
+                       OR ${findingsTable.screenshotPath} = ${directory})`,
                 )
                 .limit(1);
               return row !== undefined;
+            },
+            // One level down, and asymmetric without it: the directory check
+            // refuses to trust the convention that says two reports never share
+            // a folder, while the files inside were removed on the strength of
+            // the same kind of convention. Neither column carries a unique
+            // index.
+            isFileStillReferenced: async (file) => {
+              const [finding] = await db
+                .select({ id: findingsTable.id })
+                .from(findingsTable)
+                .where(eq(findingsTable.screenshotPath, file))
+                .limit(1);
+              if (finding !== undefined) return true;
+              const [report] = await db
+                .select({ id: reportsTable.id })
+                .from(reportsTable)
+                .where(eq(reportsTable.pdfPath, file))
+                .limit(1);
+              return report !== undefined;
             },
           },
         );

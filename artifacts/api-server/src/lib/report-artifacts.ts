@@ -61,6 +61,21 @@ export interface SweepInput {
 
 export interface SweepDeps {
   /**
+   * Does any surviving report or finding still point at this exact file?
+   *
+   * The same question the directory check asks, one level down, and its absence
+   * was an asymmetry rather than a decision. Nothing can produce a shared file
+   * today: `pdf_path` is built from the report id, and a screenshot lives under
+   * a directory minted per pipeline run or keyed by report id. Neither column
+   * carries a unique index, so nothing but those two conventions is stopping
+   * it, and this module already refuses to trust the conventions on the
+   * directory. Raised by cross-model review.
+   *
+   * Runs AFTER the delete has committed, so the deleted report's own rows are
+   * already gone and a hit means a live one.
+   */
+  isFileStillReferenced(file: string): Promise<boolean>;
+  /**
    * Does any surviving finding still point inside this directory?
    *
    * Nothing can produce a shared screenshot directory today: the pipeline mints
@@ -74,34 +89,79 @@ export interface SweepDeps {
 }
 
 /**
- * Resolve `candidate` and return it only if it sits strictly inside `root`.
+ * Resolve `candidate` and return it only if it really sits inside `root`.
  *
  * Same shape as `isInsidePdfsDir`, and strict for the same reason: `root`
  * itself must not pass. A screenshot stored directly in SCREENSHOTS_DIR would
  * otherwise nominate the whole screenshots tree as its containing directory.
  *
- * Two things about the spelling, both measured by mutation rather than assumed.
+ * Three things about the spelling, all measured rather than assumed.
  *
  * The `path.sep` is load-bearing and easy to read as noise: without it,
  * `<uploads>/screenshots-archive` passes as living inside
  * `<uploads>/screenshots`. So is `path.resolve`: a check against the raw string
  * accepts a stored path containing `..`, returns it unchanged, and the syscall
- * resolves the traversal afterwards. Both have a test that fails when they are
- * removed.
+ * resolves the traversal afterwards.
  *
- * The equality check on the line below does NOT, and that is stated rather than
- * left for the next person to discover: it is redundant with the separator
- * test, because a string equal to the root cannot also be longer than it.
- * Deleting it changes no behaviour and no test goes red. It stays because it is
- * how `isInsidePdfsDir` is written, and reading the two side by side is worth
- * more than the line costs.
+ * The `realpath` pass is the one that was missing, and it was missing in a way
+ * that had been written down as intentional. A lexical check cannot see a
+ * SYMLINK in the middle of the path: `<screenshots>/report_link/keep.txt`
+ * resolves to a string inside the tree, and `unlink` then follows the link and
+ * removes a file somewhere else entirely. The first version of this module
+ * shipped with a test asserting that removal as correct, on the reasoning that
+ * it was the path the report had stored. That reasoning is backwards. The whole
+ * job of this guard is that a bad stored path does not reach outside the tree,
+ * and a symlink component is precisely a bad stored path. Raised by cross-model
+ * review against a comment claiming the opposite.
+ *
+ * BOTH sides are realpathed, which matters more than it looks: on Render
+ * DATA_DIR is a mounted disk, and resolving only the candidate would put every
+ * real screenshot outside a root that had not been resolved. That failure is
+ * silent in the worst way, because it refuses everything and still answers 204.
+ *
+ * The equality check below does NOT have a test that fails when it is removed,
+ * and that is stated rather than left for the next person to discover: it is
+ * redundant with the separator test, because a string equal to the root cannot
+ * also be longer than it. It stays because it is how `isInsidePdfsDir` is
+ * written, and reading the two side by side is worth more than the line costs.
  */
-function containedIn(root: string, candidate: string): string | null {
+type Containment =
+  | { kind: "inside"; path: string }
+  | { kind: "outside" }
+  /** Nothing is there to remove. Not a refusal; see removeFile on ENOENT. */
+  | { kind: "absent" };
+
+async function containedIn(
+  root: string,
+  candidate: string,
+): Promise<Containment> {
   const resolvedRoot = path.resolve(root);
   const resolved = path.resolve(candidate);
-  if (resolved === resolvedRoot) return null;
-  if (!resolved.startsWith(resolvedRoot + path.sep)) return null;
-  return resolved;
+  if (resolved === resolvedRoot) return { kind: "outside" };
+  if (!resolved.startsWith(resolvedRoot + path.sep)) return { kind: "outside" };
+
+  // The PARENT, not the candidate. The candidate is a file about to be removed
+  // and may already be gone, and realpath throws on a path that does not exist.
+  // Its parent is what a symlink escape has to travel through.
+  let realParent: string;
+  let realRoot: string;
+  try {
+    realParent = await fs.realpath(path.dirname(resolved));
+    realRoot = await fs.realpath(resolvedRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { kind: "absent" };
+    }
+    return { kind: "outside" };
+  }
+
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+    return { kind: "outside" };
+  }
+  return {
+    kind: "inside",
+    path: path.join(realParent, path.basename(resolved)),
+  };
 }
 
 export async function sweepReportArtifacts(
@@ -115,14 +175,11 @@ export async function sweepReportArtifacts(
   };
 
   if (input.pdfPath !== null) {
-    const resolved = containedIn(PDFS_DIR, input.pdfPath);
-    if (resolved === null) {
-      result.refused.push({
-        path: input.pdfPath,
-        reason: "outside-pdfs-dir",
-      });
-    } else {
-      await removeFile(resolved, result);
+    const contained = await containedIn(PDFS_DIR, input.pdfPath);
+    if (contained.kind === "outside") {
+      result.refused.push({ path: input.pdfPath, reason: "outside-pdfs-dir" });
+    } else if (contained.kind === "inside") {
+      await removeGuardedFile(contained.path, deps, result);
     }
   }
 
@@ -131,23 +188,32 @@ export async function sweepReportArtifacts(
   // would work, and doing it in one pass would make the "is anything else in
   // here" question depend on how far through the list we were.
   const candidateDirectories = new Set<string>();
+  const vetoedDirectories = new Set<string>();
 
   for (const screenshotPath of input.screenshotPaths) {
     if (screenshotPath === null) continue;
-    const resolved = containedIn(SCREENSHOTS_DIR, screenshotPath);
-    if (resolved === null) {
+    const contained = await containedIn(SCREENSHOTS_DIR, screenshotPath);
+    if (contained.kind === "outside") {
       result.refused.push({
         path: screenshotPath,
         reason: "outside-screenshots-dir",
       });
       continue;
     }
-    await removeFile(resolved, result);
-    candidateDirectories.add(path.dirname(resolved));
+    if (contained.kind === "absent") continue;
+    const removed = await removeGuardedFile(contained.path, deps, result);
+    // A file this sweep was not allowed to touch VETOES its directory. Without
+    // this the file-level check is decorative: the refusal is recorded, and
+    // then the recursive removal below takes the file anyway one loop later.
+    // Found by the test written for the file-level check itself, which is the
+    // only reason it was not shipped.
+    if (removed) candidateDirectories.add(path.dirname(contained.path));
+    else vetoedDirectories.add(path.dirname(contained.path));
   }
 
   const screenshotsRoot = path.resolve(SCREENSHOTS_DIR);
   for (const directory of candidateDirectories) {
+    if (vetoedDirectories.has(directory)) continue;
     // A DIRECT child of the screenshots root, and nothing deeper. Both real
     // shapes qualify (`report_<uuid>` and `report_manual_<id>`), and the
     // screenshots root itself does not, which is the case that matters: a
@@ -195,6 +261,27 @@ export async function sweepReportArtifacts(
   }
 
   return result;
+}
+
+/**
+ * Contained, and not somebody else's.
+ *
+ * Answers whether this sweep is entitled to the file, NOT whether a file was
+ * unlinked: an already-missing file is entitled and removes nothing. The caller
+ * uses the answer to decide whether the containing directory is still fair
+ * game.
+ */
+async function removeGuardedFile(
+  resolved: string,
+  deps: SweepDeps,
+  result: SweepResult,
+): Promise<boolean> {
+  if (await deps.isFileStillReferenced(resolved)) {
+    result.refused.push({ path: resolved, reason: "still-referenced" });
+    return false;
+  }
+  await removeFile(resolved, result);
+  return true;
 }
 
 async function removeFile(
