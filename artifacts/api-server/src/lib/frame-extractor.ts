@@ -31,7 +31,7 @@ const execFileAsync = promisify(execFile);
  * finding reports failure. That is the number to size against, and it is the
  * argument for keeping the timeout tight rather than generous.
  *
- * 30s survives the move to a window. The window decodes ~2s of video and writes
+ * 30s survives the move to a window. The window decodes ~1s of video and writes
  * up to 8 JPEGs where this used to write one, but the cost here has always been
  * dominated by process startup and seek rather than decode: measured locally at
  * 169-248ms for a 16-candidate window against 43-89ms for a single frame, and
@@ -44,22 +44,65 @@ const FFPROBE_TIMEOUT_MS = 15_000;
 /**
  * The window pulled around each finding's timestamp, and how densely.
  *
- * BIASED BACKWARDS on purpose. Gemini timestamps the narration, and narration
- * lags the visual: the PM points the camera at the thing, then says what it is.
- * Centring the window on the timestamp spends half the candidates on footage
- * shot after the PM has already started turning away.
+ * THESE NUMBERS ARE NOW MEASURED, and the measurement overturned the reasoning
+ * that set them. The previous version of this comment argued the window should
+ * be BIASED BACKWARDS, because narration lags the visual: the PM points the
+ * camera at the thing, then says what it is. That gave a 1.5s lead against a
+ * 0.5s trail, and it said explicitly that it was reasoned from how narration
+ * works rather than measured on job-site footage, and that card 86bb0vkrm owned
+ * tuning it. That card ran, against Garrett's real walkthrough and the ten
+ * findings of the July production run, holding the video and the timestamps
+ * fixed and varying only this window.
  *
- * 1.5s before + 0.5s after at 4fps is up to 8 candidates. The bias is reasoned
- * from how narration works rather than measured on job-site footage, which is
- * why these are named constants and why card 86bb0vkrm (field testing with
- * Garrett's video) owns tuning them. Widening the window is not free in the way
- * it looks: a longer window is more likely to cross the moment the PM turns to
- * a different wall, and a crisp photo of the wrong wall is worse than a soft
- * photo of the right one.
+ * The lead was the harmful end. At 1.5s, two findings of ten came back with a
+ * SHARPER PICTURE OF SOMETHING ELSE than the single-frame path had produced,
+ * and both winners came from the oldest edge of the window:
+ *
+ *  - A plumbing rough-in finding whose old frame showed six stub-outs standing
+ *    out of the floor came back as a doorway and a blank block wall.
+ *  - A hood-trim finding came back as a motion-blurred close-up of a material
+ *    lift, caught mid-swing.
+ *
+ * This is exactly the failure the old comment predicted for a WIDER window and
+ * did not think applied to the width it was choosing: a longer reach is more
+ * likely to cross the moment the PM turns to a different wall. It applied.
+ *
+ * So the lead comes down to match the trail. The window is now symmetric, which
+ * is not a claim that narration does not lag; it is that on real footage the lag
+ * is inside half a second, and reaching further back costs more than it wins.
+ *
+ * THE DENSITY GOES UP TO PAY FOR IT, and that is one decision with the width
+ * rather than a separate tuning. Halving the span at 4fps would have halved the
+ * candidate count to 4, and that measured as a real loss: one finding fell BELOW
+ * its July frame, which is the one outcome this change must not produce. 8fps
+ * over the narrower span restores the same 8 candidates the 2s window produced,
+ * and it decodes half as much video to get them. With it, all ten findings score
+ * above their July counterparts and no winner sits more than 0.5s from the
+ * narrated moment.
+ *
+ * WHAT THIS EVIDENCE DOES NOT COVER. One 80-second walkthrough from one PM, ten
+ * findings. That is enough to show a 1.5s lead does harm and not enough to call
+ * 0.5 the permanent answer. More footage from other PMs, walking speeds and
+ * lighting is the thing that would settle it, and is the reason these are still
+ * named constants rather than inlined numbers.
+ *
+ * THIS FIXES NOTHING ALREADY ON DISK, and that is deliberate rather than
+ * overlooked. `extractFrame` has one non-test call site, in `report-pipeline.ts`,
+ * and it runs at generation. So these numbers reach reports generated after the
+ * deploy and no others.
+ *
+ * Do NOT reach for `PDF_LAYOUT_VERSION` here. That digest invalidates a stored
+ * PDF when the RENDERER changes, and rebuilding a report's PDF re-embeds the
+ * same stored screenshot files, so bumping it would redraw every document in
+ * the product and change not one pixel of what this touched. Re-extracting an
+ * existing report is a different job with a question in front of it: the video
+ * is still retained, but overwriting a screenshot silently changes a document
+ * the general contractor may already be holding, and may overwrite one a PM
+ * already looked at and accepted. That belongs to its own card.
  */
-const LEAD_SECONDS = 1.5;
+const LEAD_SECONDS = 0.5;
 const TRAIL_SECONDS = 0.5;
-const CANDIDATE_FPS = 4;
+const CANDIDATE_FPS = 8;
 
 /**
  * What a candidate file is called, and the capture group that says WHEN it is.
@@ -121,7 +164,7 @@ const FFPROBE_MAX_BUFFER = 64 * 1024;
  * in one file running opposite policies with nothing reconciling them. The
  * rationale above applies here in full and slightly harder: `-loglevel error`
  * still lets a corrupt container emit one decoder error per frame, and the
- * window decodes roughly two seconds of video where the single-frame version
+ * window decodes roughly a second of video where the single-frame version
  * stopped at the first output frame, so there are far more frames to complain
  * about. Node attaches whatever it captured to the error, and that is a
  * PM-uploaded file's bytes.
@@ -546,7 +589,7 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       // the duration unknown a nonsense timestamp can make it 6e+22. ffmpeg
       // would either reject the argument, costing a screenshot, or parse the
       // mantissa and seek to second 1 or second 6, which is a confident picture
-      // of the wrong moment. Millisecond precision is far finer than a 4fps
+      // of the wrong moment. Millisecond precision is far finer than an 8fps
       // window can use.
       start.toFixed(3),
       "-i",

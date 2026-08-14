@@ -205,8 +205,8 @@ describe("what a failed probe reports", () => {
  * What ffmpeg is actually ASKED for, which became invisible to CI the moment
  * the candidate producer was made injectable.
  *
- * The window IS the feature: seek 1.5s before the narrated timestamp, take 2
- * seconds, sample at 4fps. Every test that exercises selection passes a FAKE
+ * The window IS the feature: seek 0.5s before the narrated timestamp, take 1
+ * second, sample at 8fps. Every test that exercises selection passes a FAKE
  * producer, so none of them constrain the real argv, and the end-to-end block
  * that does is `describe.skipIf(!ffmpegBin)` and skips wherever there is no
  * binary, which includes CI and this dev box.
@@ -239,19 +239,19 @@ describe("the ffmpeg argv", () => {
 
   it("seeks BEFORE the narrated timestamp, not at it", async () => {
     const { argv } = await argvForExtraction("00:10", 120);
-    // -ss must carry the window start (8.5), never the narrated 10.
-    expect(argv[argv.indexOf("-ss") + 1]).toBe("8.500");
+    // -ss must carry the window start (9.5), never the narrated 10.
+    expect(argv[argv.indexOf("-ss") + 1]).toBe("9.500");
   });
 
   it("asks for the window duration, not the rest of the video", async () => {
     const { argv } = await argvForExtraction("00:10", 120);
     expect(argv).toContain("-t");
-    expect(argv[argv.indexOf("-t") + 1]).toBe("2.000");
+    expect(argv[argv.indexOf("-t") + 1]).toBe("1.000");
   });
 
   it("samples the window rather than taking a single frame", async () => {
     const { argv } = await argvForExtraction("00:10", 120);
-    expect(argv[argv.indexOf("-vf") + 1]).toBe("fps=4");
+    expect(argv[argv.indexOf("-vf") + 1]).toBe("fps=8");
     // -frames:v 1 is the old single-frame behaviour and must not come back.
     expect(argv).not.toContain("-frames:v");
   });
@@ -269,7 +269,12 @@ describe("the ffmpeg argv", () => {
   });
 
   it("clamps the seek to zero for a finding near the start of the video", async () => {
-    const { argv } = await argvForExtraction("00:01", 120);
+    // The timestamp has to be inside the LEAD or this test clamps nothing and
+    // still passes. It used to be 00:01, which was comfortably inside a 1.5s
+    // lead and is outside a 0.5s one: 1 - 0.5 is 0.5, a perfectly ordinary
+    // seek, so the assertion would have been measuring the absence of a bug
+    // that cannot occur at that input.
+    const { argv } = await argvForExtraction("00:00.4", 120);
     expect(argv[argv.indexOf("-ss") + 1]).toBe("0.000");
   });
 
@@ -334,16 +339,22 @@ describe("the ffmpeg numeric arguments", () => {
   }
 
   it("never hands ffmpeg an exponential seek for a tiny window start", async () => {
-    // 1.5000001 - 1.5 is 1.0000000005838672e-7 in floating point, and
-    // String() of that is "1e-7".
-    const { ss } = await seekArgFor("0:01.5000001", 120);
+    // The timestamp has to sit a hair beyond the LEAD, so that subtracting the
+    // lead lands just above zero rather than on it. It used to be 0:01.5000001
+    // against a 1.5s lead; with a 0.5s lead that subtraction gives 1.0000001,
+    // an unremarkable number, and this test would have gone on passing while
+    // exercising nothing. Re-derived rather than renumbered.
+    //
+    // 0.5000001 - 0.5 is 9.999999994736442e-8 in floating point, and String()
+    // of that is exponential.
+    const { ss } = await seekArgFor("0:00.5000001", 120);
     expect(ss).not.toMatch(/e/i);
     expect(Number(ss)).toBeCloseTo(0, 2);
   });
 
   it("keeps both numeric arguments in plain decimal", async () => {
     const { ss, t } = await seekArgFor("00:10", 120);
-    expect(ss).toBe("8.500");
-    expect(t).toBe("2.000");
+    expect(ss).toBe("9.500");
+    expect(t).toBe("1.000");
   });
 });
