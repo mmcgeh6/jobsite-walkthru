@@ -33,6 +33,7 @@ import type {
   ProofreadInput,
   ProofreadResult,
   Report,
+  ReportDeleteInput,
   ReportGenerateInput,
   ReportJob,
   ReportJobAccepted,
@@ -1056,6 +1057,84 @@ export const usePatchReport = <TError = ErrorType<ErrorResponse | UnauthorizedRe
         TContext
       > => {
       return useMutation(getPatchReportMutationOptions(options));
+    }
+
+export const getDeleteReportUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}`
+}
+
+/**
+ * For a walkthrough that should not have become a report at all: the wrong video, a duplicate upload, a test run. Before this operation the only way to remove one was a statement typed against the database by hand.
+Hard delete, and deliberately not an archive. The card that asked for this recommended archiving, on the argument that a report may already have gone to a general contractor and that keeping the row preserves the only record of what was sent. It does not. A stored PDF is current only while pdf_revision matches revision AND pdf_layout_version matches the running renderer, so any change to how a document is drawn re-renders it on the next download, and four releases have already done exactly that. An archived report is a row from which a DIFFERENT document is drawn later. The copy in Dropbox is not a history either: the upload overwrites in place, so it holds the current file at that path rather than each version delivered. Nothing in this system preserves what was sent, which is why nothing here pretends to.
+The findings, the job record and the Dropbox tracking row go with it through the schema's own relationships. The report's PDF and its screenshots are removed from this server's disk as well, which is the part with teeth: the paths live only in the rows being deleted, so they are read first, and the files are removed only after the transaction has committed. A rollback after the files were gone would leave a live report whose artifacts had been destroyed, which is far worse than bytes left behind.
+NOTHING IS SENT TO DROPBOX. A PDF already delivered stays exactly where it is in the client's own folder. Removing our row is not a statement about their copy, and this operation has no way to reach it.
+There is no undo, and no way to reconstruct one: a report's source video is deleted as soon as its job reaches a terminal state, so a deleted report cannot be regenerated. The client is expected to confirm, and to say so plainly when the report has already been delivered.
+
+ * @summary Remove a report entirely
+ */
+export const deleteReport = async (reportId: number,
+    reportDeleteInput: ReportDeleteInput, options?: RequestInit): Promise<void> => {
+
+  return customFetch<void>(getDeleteReportUrl(reportId),
+  {
+    ...options,
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      reportDeleteInput,)
+  }
+);}
+
+
+
+
+export const getDeleteReportMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteReport>>, TError,{reportId: number;data: BodyType<ReportDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteReport>>, TError,{reportId: number;data: BodyType<ReportDeleteInput>}, TContext> => {
+
+const mutationKey = ['deleteReport'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteReport>>, {reportId: number;data: BodyType<ReportDeleteInput>}> = (props) => {
+          const {reportId,data} = props ?? {};
+
+          return  deleteReport(reportId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteReportMutationResult = NonNullable<Awaited<ReturnType<typeof deleteReport>>>
+    export type DeleteReportMutationBody = BodyType<ReportDeleteInput>
+    export type DeleteReportMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Remove a report entirely
+ */
+export const useDeleteReport = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteReport>>, TError,{reportId: number;data: BodyType<ReportDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof deleteReport>>,
+        TError,
+        {reportId: number;data: BodyType<ReportDeleteInput>},
+        TContext
+      > => {
+      return useMutation(getDeleteReportMutationOptions(options));
     }
 
 export const getCreateFindingUrl = (reportId: number,) => {

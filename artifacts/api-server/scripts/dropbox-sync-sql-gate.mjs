@@ -1086,6 +1086,124 @@ section("9. recovery: one success releases the parked, and NEVER a live lease");
   await q(`DELETE FROM reports WHERE id >= 101`);
 }
 
+section("10. deleting a report takes everything that hangs off it");
+// Card 86bb9bxw2. This section is not about the sweeper, and it is here anyway
+// because this file is the only thing in the repository that executes SQL
+// against the real schema.
+//
+// DELETE /reports/:id relies entirely on the foreign keys to remove a report's
+// findings, its job row and its Dropbox tracking row. The route issues ONE
+// delete statement and never mentions the other three tables, so every test in
+// `pnpm test` is asserting about a statement whose whole effect happens
+// somewhere it cannot see. If a future migration re-declares one of those keys
+// as RESTRICT the route starts answering 500 on every attempt, and if one is
+// re-declared as SET NULL the rows survive as orphans pointing at nothing. Both
+// are schema edits that pass typecheck, the suite and the two CI gates.
+//
+// The Dropbox row matters most of the three. It is what makes the sweeper stop
+// considering the report, which is how "removing our copy never reaches into
+// the client's folder" holds without the route taking any action at all.
+{
+  const reportId = 501;
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES ($1, 1, 's', 'NOT READY', '[]'::jsonb)`,
+    [reportId],
+  );
+  await q(
+    `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path)
+     VALUES ($1, 1, 't', 'l', 'd', 'NOT READY', '/data/uploads/screenshots/report_x/f1.jpg')`,
+    [reportId],
+  );
+  await q(MARK, [EPOCH]);
+
+  const countsFor = async (id) => ({
+    findings: Number(
+      (await q(`SELECT count(*) c FROM findings WHERE report_id = $1`, [id]))
+        .rows[0].c,
+    ),
+    syncs: Number(
+      (
+        await q(
+          `SELECT count(*) c FROM report_dropbox_syncs WHERE report_id = $1`,
+          [id],
+        )
+      ).rows[0].c,
+    ),
+  });
+
+  const before = await countsFor(reportId);
+  check(
+    "the fixture is real, so the counts below can fall",
+    before.findings === 1 && before.syncs === 1,
+    `findings=${before.findings} syncs=${before.syncs}`,
+  );
+
+  await q(`DELETE FROM reports WHERE id = $1`, [reportId]);
+  const after = await countsFor(reportId);
+
+  check(
+    "the findings go with the report, which is what carries the screenshot paths",
+    after.findings === 0,
+    `${after.findings} left`,
+  );
+  check(
+    "the Dropbox tracking row goes too, so the sweeper stops considering it",
+    after.syncs === 0,
+    `${after.syncs} left`,
+  );
+
+  // The other direction, and the one that is easy to lose. reports.project_id is
+  // RESTRICT on purpose: deleting a PROJECT must never take reports with it.
+  // Nothing in the delete-a-report card changes that, and the next card on the
+  // board is "rename and delete projects", which is exactly when somebody will
+  // be tempted to.
+  // A project of its own, with exactly ONE thing hanging off it. Reusing
+  // project 1 would have been the shorter way to write this and it would have
+  // measured the wrong constraint: report_jobs.project_id is RESTRICT too, so a
+  // refusal there proves nothing about reports.project_id. Naming the
+  // constraint in the error is what tells them apart.
+  await q(`INSERT INTO projects (id, name) VALUES (901, 'restrict probe')`);
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES (502, 901, 's', 'NOT READY', '[]'::jsonb)`,
+  );
+  let refusal = null;
+  try {
+    await q(`DELETE FROM projects WHERE id = 901`);
+  } catch (err) {
+    refusal = String(err?.message ?? err);
+  }
+  check(
+    "deleting a project with reports under it is still REFUSED, not cascaded",
+    refusal !== null,
+    refusal === null ? "the delete SUCCEEDED" : "",
+  );
+  check(
+    "and it is the reports key that refuses, not a neighbouring RESTRICT",
+    refusal !== null && /reports/.test(refusal),
+    refusal ?? "",
+  );
+
+  // The control for the two checks above: with the report gone the SAME delete
+  // has to succeed. Without this, a project that could never be deleted for an
+  // unrelated reason would satisfy both of them.
+  await q(`DELETE FROM reports WHERE id = 502`);
+  let cleared = true;
+  try {
+    await q(`DELETE FROM projects WHERE id = 901`);
+  } catch {
+    cleared = false;
+  }
+  check(
+    "and an empty project deletes normally, so the refusal above was the reports key",
+    cleared,
+  );
+
+  await q(`DELETE FROM reports WHERE id IN (501, 502)`);
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id IN (501, 502)`);
+}
+
 console.log(
   `\n${failures === 0 ? "PASS: the sweeper's SQL does what the runner assumes." : `FAIL: ${failures} check(s)`}`,
 );

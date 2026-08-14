@@ -1,0 +1,439 @@
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import express from "express";
+import request from "supertest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+
+// What this file protects: DELETE /:reportId, card 86bb9bxw2. The only
+// operation in the product that destroys a client deliverable, and the only one
+// that removes anything from the mounted disk.
+//
+// The harness is lifted from reports-delete-finding.test.ts, including the
+// two-chain db/tx split and describeCondition. See the long comments there for
+// why each part exists. What is different here is that the filesystem is REAL:
+// the sweep is the risky half of this route, and a mocked fs would let the
+// route pass while removing nothing, or while removing the wrong thing.
+//
+// Four things it pins, each silent in production if it breaks:
+//
+//  - The revision term on the delete. Without it, a stale screen destroys a
+//    report somebody else has been editing, and there is no undo anywhere:
+//    the source video is deleted once its job finishes, so the report cannot
+//    be regenerated.
+//  - The screenshot paths being read BEFORE the delete, inside the same
+//    transaction. The pipeline's directory is named with a random id that is
+//    not derivable from the report, and the rows holding the only pointers to
+//    it cascade with the report.
+//  - The files coming off disk only AFTER the commit. The reverse order means
+//    a rollback leaves a live report whose artifacts were destroyed.
+//  - Nothing reaching Dropbox. The delivered PDF in the client's own folder is
+//    not ours to remove, and the response says so.
+
+let queryResults: unknown[][] = [];
+let queryIndex = 0;
+let returningResults: unknown[][] = [];
+let returningIndex = 0;
+const builderCalls: string[] = [];
+
+const describeCondition = (condition: unknown): string => {
+  const chunks = (condition as { queryChunks?: unknown[] } | undefined)
+    ?.queryChunks;
+  if (!Array.isArray(chunks)) return "";
+  return chunks
+    .map((chunk) => {
+      if (chunk !== null && typeof chunk === "object") {
+        const col = (chunk as { __col?: unknown }).__col;
+        if (typeof col === "string") return col;
+        const value = (chunk as { value?: unknown }).value;
+        if (Array.isArray(value)) return value.join("");
+        return describeCondition(chunk);
+      }
+      return typeof chunk === "string" ? `'${chunk}'` : String(chunk);
+    })
+    .join("")
+    .trim();
+};
+
+vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
+vi.mock("../lib/frame-extractor", () => ({
+  getVideoDuration: vi.fn(),
+  getVideoCreationDate: vi.fn(async () => null),
+  extractFrame: vi.fn(),
+}));
+vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
+vi.mock("../lib/ensure-fresh-pdf", () => ({
+  ensureFreshPdf: vi.fn(async () => null),
+}));
+
+// The Dropbox recorder. Spied rather than absent, because the guarantee under
+// test is a negative one and a negative assertion against a dead instrument
+// passes identically to one against a live one.
+const dropboxUpload = vi.fn();
+const dropboxConstructed = vi.fn();
+vi.mock("../lib/dropbox-client", () => ({
+  createDropboxUploader: (...args: unknown[]) => {
+    dropboxConstructed(...args);
+    return { uploadReportPdf: dropboxUpload, ensureFolder: dropboxUpload };
+  },
+  dropboxCredentialsFromEnv: () => null,
+}));
+
+vi.mock("@workspace/db", () => {
+  const fakeTable = (table: string, columns: string[]) =>
+    Object.fromEntries([
+      ["__table", table],
+      ...columns.map((c) => [c, { __col: `${table}.${c}` }]),
+    ]) as Record<string, never>;
+
+  const reportsTable = fakeTable("reports", [
+    "id",
+    "createdBy",
+    "projectId",
+    "createdAt",
+    "overallStatus",
+    "summary",
+    "pdfPath",
+    "revision",
+    "updatedAt",
+    "updatedBy",
+  ]);
+  const findingsTable = fakeTable("findings", [
+    "id",
+    "reportId",
+    "findingOrder",
+    "title",
+    "status",
+    "screenshotPath",
+  ]);
+
+  const BUILDER_METHODS = [
+    "select",
+    "selectDistinct",
+    "from",
+    "where",
+    "leftJoin",
+    "innerJoin",
+    "limit",
+    "groupBy",
+    "orderBy",
+    "update",
+    "insert",
+    "delete",
+  ];
+
+  const makeChain = (prefix: string) => {
+    const chain: Record<string, unknown> = {};
+    const c = chain as {
+      [k: string]: (...args: unknown[]) => unknown;
+      then: (resolve: (v: unknown) => void) => void;
+    };
+    for (const m of BUILDER_METHODS) {
+      c[m] = (...args: unknown[]) => {
+        const target = (args[0] as { __table?: string } | undefined)?.__table;
+        let tag = `${prefix}${m}`;
+        if (target) tag += `:${target}`;
+        const conditions = (target ? args.slice(1) : args)
+          .map(describeCondition)
+          .filter((text) => text !== "");
+        if (conditions.length > 0) tag += `:${conditions.join(",")}`;
+        else if (m === "where") tag += ":<none>";
+        builderCalls.push(tag);
+        return c;
+      };
+    }
+    c.set = () => {
+      builderCalls.push(`${prefix}set`);
+      return c;
+    };
+    c.returning = () => returningResults[returningIndex++] ?? [];
+    c.then = (resolve: (v: unknown) => void) =>
+      resolve(queryResults[queryIndex++] ?? []);
+    return c;
+  };
+
+  const c = makeChain("");
+  const tx = makeChain("tx:");
+
+  return {
+    db: {
+      select: (...args: unknown[]) => c.select(...args),
+      selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
+      insert: (...args: unknown[]) => c.insert(...args),
+      update: (...args: unknown[]) => c.update(...args),
+      delete: (...args: unknown[]) => c.delete(...args),
+      transaction: async (fn: (tx: unknown) => unknown) => {
+        builderCalls.push("transaction");
+        return fn(tx);
+      },
+    },
+    reportsTable,
+    findingsTable,
+    usersTable: fakeTable("users", ["id", "name"]),
+    projectsTable: fakeTable("projects", ["id", "name"]),
+    reportDropboxSyncsTable: fakeTable("report_dropbox_syncs", ["reportId"]),
+    MAX_PERMANENT_SYNC_FAILURES: 5,
+    reportJobsTable: fakeTable("report_jobs", ["id", "status"]),
+  };
+});
+
+let app: express.Express;
+let tempDataDir: string;
+let PDFS_DIR: string;
+let SCREENSHOTS_DIR: string;
+
+beforeAll(async () => {
+  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "delete-report-test-"));
+  process.env.DATA_DIR = tempDataDir;
+  const paths = await import("../lib/storage-paths");
+  PDFS_DIR = paths.PDFS_DIR;
+  SCREENSHOTS_DIR = paths.SCREENSHOTS_DIR;
+  const router = (await import("./reports")).default;
+  app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    (req as unknown as { log: Record<string, () => void> }).log = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      debug: () => {},
+    };
+    next();
+  });
+  app.use(router);
+});
+
+beforeEach(() => {
+  queryResults = [];
+  queryIndex = 0;
+  returningResults = [];
+  returningIndex = 0;
+  builderCalls.length = 0;
+  dropboxUpload.mockClear();
+  dropboxConstructed.mockClear();
+  fs.rmSync(PDFS_DIR, { recursive: true, force: true });
+  fs.rmSync(SCREENSHOTS_DIR, { recursive: true, force: true });
+  fs.mkdirSync(PDFS_DIR, { recursive: true });
+  fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+});
+
+function writeFile(target: string): string {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, "x");
+  return target;
+}
+
+/** The row the guarded delete returns when it matched. */
+const deletedRow = (pdfPath: string | null) => [
+  {
+    id: 5,
+    pdfPath,
+    summary: "Slab is not ready",
+    overallStatus: "NOT READY",
+    projectId: 4,
+    createdBy: 3,
+  },
+];
+
+describe("DELETE /:reportId", () => {
+  it("removes the report, its PDF and its screenshot directory, and answers 204", async () => {
+    const pdf = writeFile(path.join(PDFS_DIR, "report_5.pdf"));
+    const dir = path.join(SCREENSHOTS_DIR, "report_uuid-5");
+    const shot = writeFile(path.join(dir, "f1.jpg"));
+
+    queryResults = [
+      [{ screenshotPath: shot }], // the paths, read before the delete
+      [], // nothing else references the directory
+    ];
+    returningResults = [deletedRow(pdf)];
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    expect(res.body).toEqual({});
+    expect(fs.existsSync(pdf)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("guards the delete on BOTH the id and the revision, in the WHERE", async () => {
+    queryResults = [[], []];
+    returningResults = [deletedRow(null)];
+
+    await request(app).delete("/5").send({ expected_revision: 3 });
+
+    // Scoped to the delete chain, and asserting the VALUES. Column names alone
+    // cannot tell `revision = 3` from `revision = 1`, and a read-then-compare
+    // would produce the same column names with a window in the middle.
+    const deleteWhere = builderCalls
+      .slice(builderCalls.indexOf("tx:delete:reports"))
+      .find((call) => call.startsWith("tx:where"));
+    expect(deleteWhere).toBe(
+      "tx:where:(reports.id = 5 and reports.revision = 3)",
+    );
+  });
+
+  it("reads the screenshot paths before the delete, inside the transaction", async () => {
+    queryResults = [[], []];
+    returningResults = [deletedRow(null)];
+
+    await request(app).delete("/5").send({ expected_revision: 3 });
+
+    const readAt = builderCalls.indexOf("tx:select");
+    const deleteAt = builderCalls.indexOf("tx:delete:reports");
+    expect(readAt).toBeGreaterThanOrEqual(0);
+    expect(deleteAt).toBeGreaterThanOrEqual(0);
+    // Order, not merely presence. Reversed, the cascade removes the rows that
+    // hold the only pointers to the screenshot directory and the files are
+    // orphaned for ever with no way to find them.
+    expect(readAt).toBeLessThan(deleteAt);
+    // Both carry the tx prefix, so neither ran on the outer connection.
+    expect(builderCalls.indexOf("transaction")).toBeLessThan(readAt);
+  });
+
+  it("scopes the screenshot read to the report being deleted", async () => {
+    queryResults = [[], []];
+    returningResults = [deletedRow(null)];
+
+    await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(builderCalls).toContain("tx:where:findings.reportId = 5");
+  });
+});
+
+describe("when the guarded delete matches nothing", () => {
+  it("answers 409 with wording that is true for all three causes", async () => {
+    queryResults = [[]];
+    returningResults = [[]]; // stale revision, already deleted, or never existed
+
+    const res = await request(app).delete("/5").send({ expected_revision: 1 });
+
+    expect(res.status).toBe(409);
+    // Deliberately NOT "somebody else edited this report", which the patch and
+    // finding-delete routes say. That sentence is false in the two cases where
+    // the report is simply not there, and a second tap on a slow connection
+    // lands in exactly those.
+    expect(res.body.error).toMatch(/changed or was already removed/i);
+    expect(res.body.error).not.toMatch(/edited/i);
+  });
+
+  it("removes nothing from disk", async () => {
+    const pdf = writeFile(path.join(PDFS_DIR, "report_5.pdf"));
+    const shot = writeFile(
+      path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
+    );
+
+    queryResults = [[{ screenshotPath: shot }]];
+    returningResults = [[]];
+
+    await request(app).delete("/5").send({ expected_revision: 1 });
+
+    // The paths were read before the guard failed, so the sweep had everything
+    // it needed. What stops it is the rollback, not a missing input.
+    expect(fs.existsSync(pdf)).toBe(true);
+    expect(fs.existsSync(shot)).toBe(true);
+  });
+
+  it("never answers 404, so an id that exists is not confirmed", async () => {
+    queryResults = [[]];
+    returningResults = [[]];
+
+    const res = await request(app)
+      .delete("/999999")
+      .send({ expected_revision: 1 });
+
+    expect(res.status).toBe(409);
+  });
+});
+
+describe("the client's Dropbox", () => {
+  it("is never touched by a delete", async () => {
+    queryResults = [[], []];
+    returningResults = [deletedRow(null)];
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    expect(dropboxConstructed).not.toHaveBeenCalled();
+    expect(dropboxUpload).not.toHaveBeenCalled();
+    // No statement writes the sync table either. The tracking row goes through
+    // the schema's cascade, which is a database guarantee rather than a line
+    // this route could get wrong.
+    expect(
+      builderCalls.filter((call) => call.includes("report_dropbox_syncs")),
+    ).toEqual([]);
+  });
+
+  it("has a live recorder, so the assertion above means something", async () => {
+    // The control. Two of the three assertions in the previous test are
+    // negative, and a negative assertion against a spy that was never wired to
+    // anything passes exactly as well as one against a working spy. This proves
+    // the mock is in the module graph and does record when it is used.
+    const { createDropboxUploader } = await import("../lib/dropbox-client");
+    createDropboxUploader({} as never);
+    expect(dropboxConstructed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("artifacts that cannot be removed", () => {
+  it("do not change the 204, and the report is still gone", async () => {
+    // A pdf_path pointing outside the PDF directory is refused by the sweep's
+    // containment guard. The row is already deleted by then, so answering
+    // anything but success would tell the caller the opposite of the truth
+    // about an irreversible action.
+    const outside = writeFile(path.join(tempDataDir, "not-ours.pdf"));
+
+    queryResults = [[], []];
+    returningResults = [deletedRow(outside)];
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    expect(fs.existsSync(outside)).toBe(true);
+  });
+
+  it("are left alone when another report still points into the directory", async () => {
+    const dir = path.join(SCREENSHOTS_DIR, "report_shared");
+    const mine = writeFile(path.join(dir, "mine.jpg"));
+    const theirs = writeFile(path.join(dir, "theirs.jpg"));
+
+    queryResults = [
+      [{ screenshotPath: mine }],
+      [{ id: 77 }], // a surviving finding still inside the directory
+    ];
+    returningResults = [deletedRow(null)];
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    expect(fs.existsSync(mine)).toBe(false);
+    expect(fs.existsSync(theirs)).toBe(true);
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+});
+
+describe("rejected before anything is read", () => {
+  it("400s a report id that is not a plain integer", async () => {
+    const res = await request(app)
+      .delete("/5abc")
+      .send({ expected_revision: 3 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toEqual([]);
+  });
+
+  it("400s a body with no expected_revision", async () => {
+    const res = await request(app).delete("/5").send({});
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toEqual([]);
+  });
+
+  it("400s a body naming a field this operation does not take", async () => {
+    const res = await request(app)
+      .delete("/5")
+      .send({ expected_revision: 3, cascade: true });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).toEqual([]);
+  });
+});

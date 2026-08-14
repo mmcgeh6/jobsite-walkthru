@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import { DropboxDelivery } from "@/components/dropbox-delivery";
+import { DeleteReportSection } from "@/components/delete-report";
 import {
   ActionItemsEditor,
   AddFindingSection,
@@ -418,6 +419,14 @@ export function ReportDetail() {
               </div>
               <ReportDetailsEditor report={report} />
             </div>
+
+            {/* Last thing in the column, below the metadata rather than beside
+                the download. Removing a report is the only action on this page
+                with no undo, and putting it next to the controls a PM uses on
+                every visit is how a mis-tap happens. It is also the only one
+                that is not about this report's contents, so it reads as a
+                different kind of thing where it sits. */}
+            <DeleteReportSection report={report} />
           </div>
         </section>
 

@@ -251,6 +251,19 @@ export interface FindingDeleteInput {
 }
 
 /**
+ * Everything a report delete needs, which is only the guard.
+Shaped exactly like FindingDeleteInput and for the same reasons: the report named in the path is what is being removed, and the revision is what says the caller was looking at it as it stands. A body carrying nothing but expected_revision is the entire request rather than a 400, which is the opposite of how the patch bodies read it.
+The guard earns more here than anywhere else in this API. Every other write it protects can be corrected by editing again; this one destroys a report whose source video no longer exists. A caller whose screen is stale is the caller most likely to be looking at a report they did not mean to remove.
+ */
+export interface ReportDeleteInput {
+  /**
+     * The revision the caller was looking at when they chose to delete. REQUIRED. The delete is refused with 409 if the report has moved on since, so a report somebody else edited after the caller loaded it cannot be destroyed by a stale screen.
+     * @minimum 1
+     */
+  expected_revision: number;
+}
+
+/**
  * The text to check, carrying only the fields the PM actually filled in. Every field is optional and the limits match FindingCreateInput exactly, because this checks text on its way into that operation.
 No expected_revision, unlike every other body in this API. Nothing is written, so there is nothing to guard.
  */
