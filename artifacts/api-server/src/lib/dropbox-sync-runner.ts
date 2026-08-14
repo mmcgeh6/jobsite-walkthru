@@ -2,6 +2,7 @@ import { decideSyncEligibility } from "./dropbox-sync-eligibility";
 import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
+import { assertRecoveryBounds } from "./dropbox-sync-sql";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
 /**
@@ -89,6 +90,31 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * live in shared storage.
  */
 
+/**
+ * The configured lease, resolved in ONE place.
+ *
+ * There were four copies of `config.leaseSeconds ?? SYNC_LEASE_SECONDS`, and
+ * two of them have to agree or the mechanism is unsafe: `claim` writes the
+ * lease and `clearDeepTransientBackoff` uses that same number to tell a lease
+ * from a backoff. A smaller value at the un-park site makes the comparison
+ * admit live leases, so a second worker can pick up a report that is mid
+ * upload. Nothing typed that invariant; one function now does. Found by review,
+ * and unreachable today only because nothing in production sets the config.
+ */
+function leaseSecondsOf(deps: DropboxSyncDeps): number {
+  const leaseSeconds = deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+  // VALIDATED HERE, at the single point of resolution, and not only at the
+  // un-park site. The first version of this repair funnelled the value into one
+  // place and then checked it in one of its two consumers: `claim` still took
+  // it unchecked, where a zero writes `retry_after = now()` and deletes the
+  // exclusion the lease exists for. Refusing at resolution also means a bad
+  // configured lease throws once per tick, which the poller reports as a broken
+  // loop, rather than once per successful delivery for ever. Found by the red
+  // team.
+  assertRecoveryBounds(leaseSeconds, RECOVERY_UNPARK_LIMIT);
+  return leaseSeconds;
+}
+
 /** How often the sweeper looks for work. */
 export const SYNC_TICK_MS = 30_000;
 
@@ -167,7 +193,11 @@ export const RECOVERY_UNPARK_LIMIT = 100;
  * ONE non-overlapping timer, so there is no second reader to disagree with. A
  * restart forgives the report and grants it another three attempts, which is
  * the behaviour we want anyway: a deploy is the most likely moment for the
- * cause to have been fixed, and three more attempts costs ninety seconds.
+ * cause to have been fixed. Those attempts cost roughly
+ * `MAX_UNRECORDED_FAILURES * SYNC_LEASE_SECONDS`, about fifteen minutes,
+ * because a claimed report is not eligible again until its lease expires.
+ * An earlier version of this said ninety seconds, which counted TICKS and
+ * not attempts, and made the cost sound like nothing.
  */
 export const MAX_UNRECORDED_FAILURES = 3;
 
@@ -191,6 +221,11 @@ export const MAX_UNRECORDED_FAILURES = 3;
  */
 export const MAX_STORED_ERROR_CHARS = 2000;
 
+/**
+ * See the block above: this is the function that comment describes. It was
+ * attached to `MAX_STORED_ERROR_CHARS` instead, so hovering the constant showed
+ * a description of a function and hovering the function showed nothing.
+ */
 export function sanitiseStoredError(message: string): string {
   // Every C0 control except tab and newline, plus DEL. NUL is the one that
   // throws; the rest are stripped because a control character in a log line
@@ -453,7 +488,7 @@ export async function runDropboxSyncTick(
   deps: DropboxSyncDeps,
 ): Promise<SyncTickResult> {
   const { store, config } = deps;
-  const leaseSeconds = config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+  const leaseSeconds = leaseSecondsOf(deps);
   const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
 
   // Before any query. A render in progress means somebody is waiting on a
@@ -492,6 +527,14 @@ export async function runDropboxSyncTick(
     (candidate) =>
       isEligible(candidate, now) && !isQuarantined(candidate.reportId),
   );
+  // CLEARED ON THE CONDITION, not on the outcome. The first version cleared it
+  // only inside `if (chosen)`, which is strictly narrower: the all-quarantined
+  // condition also goes false when a newly-behind report arrives that is still
+  // inside its quiet period, and nothing is chosen. If that report was then
+  // quarantined too, the condition went false and true again with the alarm
+  // silent, which is the escalation an operator most needs told. Found by the
+  // red team.
+  if (quarantined < candidates.length) allQuarantinedReported = false;
   if (chosen) reportWhy(chosen, now);
   if (!chosen) {
     // No `&& candidates.length > 0` here. An empty window returns `idle` above,
@@ -500,14 +543,29 @@ export async function runDropboxSyncTick(
     // still green. The test that claimed to cover it was passing on the early
     // return instead.
     if (quarantined >= candidates.length) {
+      // ONCE PER TRANSITION, not once per tick. The same diff argues in the
+      // opposite direction for the un-park line, which was made conditional
+      // precisely because a thirty second tick turns a harmless line into
+      // double the log volume of the busiest path. This one repeats for ever
+      // until someone acts, which is worse, so it gets the same treatment.
+      // Reset below, on any tick that finds something to work on.
       // Distinct from the mid-edit case below, and an error rather than a warn,
       // because nothing is going to change on its own: every report the sweeper
       // can see has been given up on by this process, so no report reaches the
       // contractor until someone restarts it or fixes the write.
-      logger.error(
-        { window, quarantined, candidates: candidates.length },
-        "every Dropbox sync candidate has been quarantined; no report will be delivered until this process restarts",
-      );
+      if (!allQuarantinedReported) {
+        allQuarantinedReported = true;
+        logger.error(
+          { window, quarantined, candidates: candidates.length },
+          // Says what the BRANCH is true of. It fires on
+          // `quarantined >= candidates.length`, which is "everything currently
+          // behind", not "nothing can ever be delivered": a report edited a
+          // minute from now becomes behind, is not quarantined, and goes out on
+          // the next tick. The first version said the latter and would have
+          // sent a reader to restart a process that was about to recover.
+          "every report currently behind has been quarantined; nothing already behind will be delivered until this process restarts",
+        );
+      }
     } else if (candidates.length >= window) {
       // Not a silent cap. Every report in the window is mid-edit, so a settled
       // one just outside it is waiting on somebody else's typing. `quarantined`
@@ -681,7 +739,11 @@ async function syncOne(
       // renders on the event loop for nothing. The outside voice caught that
       // this said "immediately" while doing the slow thing.
       const reason = `rendered PDF is ${bytes} bytes, above the ${maxBytes} byte ceiling for a single-shot upload`;
-      await store.deadLetter(reportId, reason);
+      // Sanitised like the other two writers of this column. `reason` is built
+      // from two integers today, so this is not reachable, and that is exactly
+      // why it is here: two of three call sites sanitising is how the next
+      // caller reintroduces the write loop this change exists to bound.
+      await store.deadLetter(reportId, sanitiseStoredError(reason));
       logger.error(
         { reportId, bytes, maxBytes },
         "a report PDF is too large to push to Dropbox; it will not be retried",
@@ -715,6 +777,9 @@ async function syncOne(
     }
 
     await store.recordSuccess(reportId, pdfRevision);
+    // A landed write, so it clears the un-recorded-failure counter for the same
+    // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
+    noteRowAcceptedAWrite(reportId);
     logger.info(
       { reportId, syncedRevision: pdfRevision, dropboxPath },
       "pushed a report PDF to Dropbox",
@@ -789,7 +854,7 @@ async function recordFailure(
     // deliver for weeks while its bookkeeping is perfectly healthy. Counting
     // those towards a quarantine would take a report away from the client for a
     // fault it does not have.
-    unrecordedFailures.delete(candidate.reportId);
+    noteRowAcceptedAWrite(candidate.reportId);
     return true;
   } catch (err) {
     const consecutive = noteUnrecordedFailure(candidate.reportId);
@@ -838,6 +903,9 @@ async function recordFailure(
  */
 const unrecordedFailures = new Map<number, number>();
 
+/** Latch for the all-quarantined alarm, so it says so once, not every tick. */
+let allQuarantinedReported = false;
+
 /**
  * A cap on that map, because it is the one structure here that only ever grows.
  *
@@ -845,10 +913,15 @@ const unrecordedFailures = new Map<number, number>();
  * so a report whose write NEVER succeeds keeps its entry until the process
  * restarts. That is the intended behaviour for the quarantine itself, and it
  * also means a long-lived process meeting a long series of distinct bad reports
- * has nothing bounding the map. Well above `SYNC_CANDIDATE_WINDOW`, so the cap
- * cannot be reached before the "everything is quarantined" alarm above has been
- * firing for a long time; past it, the oldest entry goes, which at worst grants
- * a very old report another three attempts.
+ * has nothing bounding the map.
+ *
+ * Sized on its own terms, at twenty times `SYNC_CANDIDATE_WINDOW`, rather
+ * than on the alarm below: an entry is created by ONE failed write while the
+ * alarm needs three consecutive failures on every candidate, so a process
+ * meeting intermittent write failures across five hundred distinct reports
+ * fills this map without the alarm ever firing. An earlier version claimed
+ * the alarm necessarily came first, and it does not. Past the cap the oldest
+ * entry goes, which at worst grants a very old report its attempts back.
  */
 const MAX_TRACKED_UNRECORDED = 500;
 
@@ -872,6 +945,22 @@ function noteUnrecordedFailure(reportId: number): number {
   return consecutive;
 }
 
+/**
+ * A write to this report's row LANDED, so whatever was refusing writes is over.
+ *
+ * Hoisted rather than inlined, because the counter is named, documented and
+ * tested as CONSECUTIVE and it was only being cleared on one of the several
+ * writes that prove the row is healthy. A report that failed to record once a
+ * week, delivering fine in between, reached the cap in three weeks and was then
+ * quarantined for the life of the process with a perfectly healthy database,
+ * while the alarm told an operator to restart. Found by the red team, and it is
+ * the third time in this card that a fix landed on one of a pair; a helper is
+ * what stops the fourth.
+ */
+function noteRowAcceptedAWrite(reportId: number): void {
+  unrecordedFailures.delete(reportId);
+}
+
 function isQuarantined(reportId: number): boolean {
   return (unrecordedFailures.get(reportId) ?? 0) >= MAX_UNRECORDED_FAILURES;
 }
@@ -885,6 +974,7 @@ function isQuarantined(reportId: number): boolean {
  */
 export function resetQuarantineForTests(): void {
   unrecordedFailures.clear();
+  allQuarantinedReported = false;
 }
 
 async function failPermanently(
@@ -928,7 +1018,7 @@ async function failPermanently(
       ),
     candidate,
     "recordPermanentFailure",
-    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
+    leaseSecondsOf(deps),
   );
   return {
     kind: "failed",
@@ -1005,7 +1095,7 @@ async function failTransiently(
       ),
     candidate,
     "recordTransientFailure",
-    deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS,
+    leaseSecondsOf(deps),
   );
   return {
     kind: "failed",
@@ -1034,7 +1124,7 @@ async function unparkOthers(
   deps: DropboxSyncDeps,
   reportId: number,
 ): Promise<void> {
-  const leaseSeconds = deps.config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+  const leaseSeconds = leaseSecondsOf(deps);
   try {
     const unparked = await deps.store.clearDeepTransientBackoff(
       leaseSeconds,
@@ -1047,6 +1137,19 @@ async function unparkOthers(
       );
     }
   } catch (err) {
+    // A RangeError here is `assertRecoveryBounds` refusing a lease or a limit,
+    // which is a programming error rather than a database blip: it means the
+    // discriminator that protects a live lease was handed a value that would
+    // have broken it. Warn-only kept it out of Sentry, at the same level as a
+    // dropped connection. Found by review.
+    if (err instanceof RangeError) {
+      captureJobError(err, "dropbox_recovery_bounds", reportId);
+      logger.error(
+        { err, reportId, leaseSeconds },
+        "refused to release parked reports: the lease or the row limit is not a usable value, so recovery is switched off until it is fixed",
+      );
+      return;
+    }
     logger.warn(
       { err, reportId, leaseSeconds },
       "could not release reports waiting out a Dropbox backoff; they keep their own wait and the next success will try again",

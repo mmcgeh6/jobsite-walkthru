@@ -1,3 +1,5 @@
+import { readFileSync } from "fs";
+import { fileURLToPath } from "url";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   runDropboxSyncTick,
@@ -152,7 +154,7 @@ function makeHarness(
     //  - `Record<keyof DropboxSyncStore, ...>` is KEY COMPLETENESS. A method
     //    added to the interface fails this file at compile time. With the cast
     //    it did not: adding `clearDeepTransientBackoff` to the interface left
-    //    all 59 tests in here green while the call site hit `undefined`, threw,
+    //    every test in here green while the call site hit `undefined`, threw,
     //    and was swallowed by the catch in `unparkOthers`. A dead feature with
     //    a green suite, measured rather than imagined.
     //  - `& DropboxSyncStore` is SIGNATURES. Key completeness alone accepts a
@@ -519,7 +521,7 @@ describe("runDropboxSyncTick", () => {
     );
   });
 
-  it("distinguishes a window full of QUARANTINED reports from one full of edits", async () => {
+  it("raises the quarantine alarm ONCE, not on every tick, when every candidate is quarantined", async () => {
     // The two look identical from the outside (nothing gets delivered) and need
     // different actions, so they must not share a log line. Found by
     // cross-model review: filtering quarantine AFTER the query means a
@@ -538,19 +540,20 @@ describe("runDropboxSyncTick", () => {
     vi.spyOn(logger, "warn").mockImplementation(() => logger);
     const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
 
-    // Two reports, three unrecordable failures each, so both quarantine.
-    for (let i = 0; i < MAX_UNRECORDED_FAILURES * 2; i++) {
+    // Two reports, three unrecordable failures each, so both quarantine. Then
+    // five more ticks with nothing left it is willing to touch.
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES * 2 + 5; i++) {
       await runDropboxSyncTick(h.deps);
     }
-    error.mockClear();
-    const result = await runDropboxSyncTick(h.deps);
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("deferred");
 
-    expect(result.kind).toBe("deferred");
     const allQuarantined = error.mock.calls.filter((call) =>
-      String(call[1]).includes(
-        "every Dropbox sync candidate has been quarantined",
-      ),
+      String(call[1]).includes("every report currently behind has been"),
     );
+    // ONE, across a dozen ticks. The sweeper runs every thirty seconds and this
+    // state does not clear on its own, so a per-tick line would be about 2,880
+    // a day. The same argument was already applied to the un-park line, and
+    // leaving this louder one exempt was the inconsistency review found.
     expect(allQuarantined).toHaveLength(1);
     expect(allQuarantined[0]?.[0]).toMatchObject({
       quarantined: 2,
@@ -1566,5 +1569,304 @@ describe("a failure that cannot be recorded", () => {
     expect(
       String(warn.mock.calls[0]?.[0] && JSON.stringify(warn.mock.calls[0][0])),
     ).toContain("u0000");
+  });
+});
+
+describe("review follow-ups", () => {
+  it("raises the quarantine alarm AGAIN after a recovery and a second outage", async () => {
+    // The latch has to be RELEASED by real work, or the second outage is
+    // silent. Setting a boolean is the obvious half; clearing it is the half
+    // that makes the alarm mean anything the second time.
+    const h = makeHarness({ candidates: [makeCandidate({ reportId: 1 })] });
+    const failing = async () => {
+      throw new DropboxSyncError("503", "transient");
+    };
+    h.uploader.uploadPdf.mockImplementation(failing);
+    h.store.recordTransientFailure.mockRejectedValue(new Error("0x00"));
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const alarms = () =>
+      error.mock.calls.filter((call) =>
+        String(call[1]).includes("every report currently behind has been"),
+      ).length;
+
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES + 2; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    expect(alarms()).toBe(1);
+
+    // REAL WORK releases the latch, not the test helper. The first version of
+    // this called `resetQuarantineForTests()` here, which clears the latch too,
+    // so the test passed with the production reset deleted: it proved the test
+    // helper worked. Instead a SECOND, un-quarantined report arrives and is
+    // delivered, which is the path that actually has to release it.
+    h.store.listCandidates.mockImplementation(async () => ({
+      candidates: [makeCandidate({ reportId: 2 })],
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+    }));
+    h.uploader.uploadPdf.mockImplementation(async () => {});
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+
+    // Second outage, now on report 2.
+    h.uploader.uploadPdf.mockImplementation(failing);
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES + 2; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    expect(alarms()).toBe(2);
+  });
+
+  it("says how many reports it released, when it released any", async () => {
+    // THE LIVE RECORDER for the negative assertion further up. "says nothing
+    // when there was nobody to un-park" filters info calls for a substring and
+    // expects zero, which is also what it gets if the log line is deleted, the
+    // wording changes, or the guard is inverted. Nothing ever proved that
+    // substring matches a real line, so the negative test was measuring a dead
+    // instrument. Found by review.
+    const h = makeHarness();
+    h.store.clearDeepTransientBackoff.mockResolvedValue(4);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    const released = info.mock.calls.filter((call) =>
+      String(call[1]).includes("waiting out a long Dropbox backoff"),
+    );
+    expect(released).toHaveLength(1);
+    expect(released[0]?.[0]).toMatchObject({
+      reportId: 7,
+      unparked: 4,
+      leaseSeconds: SYNC_LEASE_SECONDS,
+    });
+  });
+
+  it("sanitises the message on the PERMANENT path too, not just the transient one", async () => {
+    // The twin, for the third time in this repo. The only existing test that
+    // asserted recordPermanentFailure's arguments passed a message with no
+    // control characters, so `sanitiseStoredError` was an identity function
+    // there and deleting the wrapper produced an identical call.
+    const raw = `too large${String.fromCharCode(0)}tail`;
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError(raw, "permanent");
+      }),
+    });
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.recordPermanentFailure).toHaveBeenCalledWith(
+      7,
+      "too largetail",
+    );
+  });
+});
+
+describe("every writer of last_error sanitises", () => {
+  // A SOURCE SCAN, because one of the three writers cannot be reached by a
+  // behavioural test: `deadLetter`'s message is built from two integers, so
+  // sanitising it is an identity function and a test could not tell the
+  // difference. That is exactly how the third writer got missed in the first
+  // place. The property is about the SOURCE, so the scan is the right shape.
+  const source = readFileSync(
+    fileURLToPath(new URL("./dropbox-sync-runner.ts", import.meta.url)),
+    "utf8",
+  );
+
+  // DERIVED FROM THE STORE, not from a hard-coded list of three method names.
+  // The first version listed the names, so a FOURTH store method that writes
+  // this column would not match the regex, the count check would still see 3,
+  // and both assertions would stay green with the new writer unsanitised. That
+  // is the exact class of change the scan exists to catch. Found by the red
+  // team. `dropbox-sync-store-sql-shape.test.ts` derives its own writer set the
+  // same way, from the assignment rather than from a name.
+  const storeSource = readFileSync(
+    fileURLToPath(new URL("./dropbox-sync-store.ts", import.meta.url)),
+    "utf8",
+  );
+
+  /** Every store function whose body assigns `lastError` to something non-null. */
+  function storeWritersOfLastError(): string[] {
+    const names: string[] = [];
+    let current = "";
+    for (const line of storeSource.split("\n")) {
+      const fn = /^async function (\w+)\(/.exec(line);
+      if (fn) current = fn[1];
+      // The VALUE is captured and tested, not peeked at with a negative
+      // lookahead. `/^\s*lastError:\s*(?!null)/` backtracks the `\s*` to zero
+      // width, the lookahead then succeeds against the SPACE, and the pattern
+      // matched `lastError: null` too, pulling `recordSuccess` in as a writer
+      // of a message it does not write.
+      const write = /^\s*lastError:\s*(.+?),?\s*$/.exec(line);
+      if (write && current && !write[1].startsWith("null")) {
+        names.push(current);
+      }
+    }
+    return [...new Set(names)];
+  }
+
+  const storeWriters = storeWritersOfLastError();
+
+  // Index-based, not `indexOf(line)`: two call sites formatted identically
+  // would both resolve to the first one's region, and the second could be
+  // unsanitised. Also red team.
+  const lines = source.split("\n");
+  const callSites = lines
+    .map((line, i) => ({ line, i }))
+    .filter(({ line }) =>
+      storeWriters.some((name) => line.includes(`store.${name}(`)),
+    );
+
+  it("finds a writer in the store for every call site, and vice versa", () => {
+    // Both instrument checks at once: the store scan must find writers, and the
+    // runner scan must find a call for each of them.
+    expect(storeWriters.length).toBeGreaterThanOrEqual(3);
+    expect(callSites.length).toBeGreaterThanOrEqual(storeWriters.length);
+    for (const name of storeWriters) {
+      expect(
+        callSites.some(({ line }) => line.includes(`store.${name}(`)),
+        `the store writes last_error in ${name} but nothing in the runner calls it`,
+      ).toBe(true);
+    }
+  });
+
+  it("routes every stored message through sanitiseStoredError", () => {
+    for (const { line, i } of callSites) {
+      // The call can wrap, so look at this line and the next few.
+      const region = lines.slice(i, i + 8).join("\n");
+      expect(
+        region.includes("sanitiseStoredError("),
+        `a writer of last_error does not sanitise its message: ${line.trim()}`,
+      ).toBe(true);
+    }
+  });
+});
+
+describe("red team follow-ups", () => {
+  it("a SUCCESSFUL DELIVERY clears the un-recorded-failure count, not just a landed failure write", async () => {
+    // THE CRITICAL. The counter is named, documented and tested as CONSECUTIVE,
+    // and it was cleared only when a FAILURE write landed. A report that failed
+    // to record once a week, delivering perfectly in between, reached the cap
+    // in three weeks and was quarantined for the life of the process against a
+    // healthy database, with the alarm telling an operator to restart.
+    const h = makeHarness();
+    const failing = async () => {
+      throw new DropboxSyncError("503", "transient");
+    };
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    // Two unrecordable failures.
+    h.uploader.uploadPdf.mockImplementation(failing);
+    h.store.recordTransientFailure.mockRejectedValue(new Error("0x00"));
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+
+    // A clean delivery in between. This is the write the fix added.
+    h.uploader.uploadPdf.mockImplementation(async () => {});
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+
+    // Two more unrecordable failures. Four in total, never three in a row.
+    h.uploader.uploadPdf.mockImplementation(failing);
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+
+    // Still being tried. Without the reset on success this is "deferred".
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("failed");
+  });
+
+  it("reports a refused lease as an error to act on, not as a passing blip", async () => {
+    // The RangeError branch had zero coverage: the only test driving this catch
+    // rejected with a plain Error, so deleting the whole branch left the suite
+    // green. A RangeError here means the discriminator that protects a live
+    // lease was handed a value that would have broken it.
+    const h = makeHarness();
+    h.store.clearDeepTransientBackoff.mockRejectedValue(
+      new RangeError("the recovery statement needs a positive whole row limit"),
+    );
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("synced");
+    expect(
+      error.mock.calls.filter((call) =>
+        String(call[1]).includes("refused to release parked reports"),
+      ),
+    ).toHaveLength(1);
+    // And NOT reported as the ordinary transient warning.
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("clears the quarantine alarm latch when the CONDITION lifts, not only when something is delivered", async () => {
+    // The latch was cleared inside `if (chosen)`, which is strictly narrower
+    // than the negation of the fire condition: a newly-behind report still
+    // inside its quiet period makes the condition false while nothing is
+    // chosen. Quarantine that one too and the escalation was silent.
+    const h = makeHarness({ candidates: [makeCandidate({ reportId: 1 })] });
+    h.uploader.uploadPdf.mockImplementation(async () => {
+      throw new DropboxSyncError("503", "transient");
+    });
+    h.store.recordTransientFailure.mockRejectedValue(new Error("0x00"));
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const alarms = () =>
+      error.mock.calls.filter((call) =>
+        String(call[1]).includes("every report currently behind has been"),
+      ).length;
+
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES + 1; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    expect(alarms()).toBe(1);
+
+    // A second report arrives that is NOT quarantined and NOT eligible: it is
+    // still inside its quiet period. Nothing is chosen, but the condition lifts.
+    h.store.listCandidates.mockImplementation(async () => ({
+      candidates: [
+        makeCandidate({ reportId: 1 }),
+        makeCandidate({ reportId: 2 }),
+      ],
+      now: t(BASE + 1),
+    }));
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("deferred");
+
+    // Now report 2 is quarantined too, so the condition returns. The alarm has
+    // to speak again: this is the escalation an operator needs.
+    h.store.listCandidates.mockImplementation(async () => ({
+      candidates: [
+        makeCandidate({ reportId: 1 }),
+        makeCandidate({ reportId: 2 }),
+      ],
+      now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+    }));
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES + 1; i++) {
+      await runDropboxSyncTick(h.deps);
+    }
+    expect(alarms()).toBe(2);
+  });
+});
+
+describe("a misconfigured lease", () => {
+  it("refuses to run the tick at all, rather than claiming with a lease that means nothing", async () => {
+    // `leaseSecondsOf` validates at the single point of resolution, so a bad
+    // configured lease cannot reach EITHER consumer. It matters at both: a zero
+    // makes `claim` write `retry_after = now()` and delete the exclusion the
+    // lease exists for, and it makes the recovery statement's comparison admit
+    // live leases. Throwing here is reported by the poller as a broken loop,
+    // which is the right volume for a configuration error.
+    for (const bad of [0, -1, 0.5]) {
+      const h = makeHarness({ config: { leaseSeconds: bad } });
+      await expect(runDropboxSyncTick(h.deps)).rejects.toThrow(RangeError);
+      expect(h.store.claim).not.toHaveBeenCalled();
+    }
+  });
+
+  it("runs normally on the configured lease when it is a usable value", async () => {
+    // The other half, so the test above cannot pass by the tick being broken
+    // for some unrelated reason.
+    const h = makeHarness({ config: { leaseSeconds: 47 } });
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+    expect(h.store.claim).toHaveBeenCalledWith(7, 47);
   });
 });

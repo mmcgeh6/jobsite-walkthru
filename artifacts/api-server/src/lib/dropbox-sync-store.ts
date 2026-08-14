@@ -658,8 +658,27 @@ async function release(reportId: number, retryAfterMs: number): Promise<void> {
  * may be the permanent spacing rather than a transient backoff, the two cannot
  * be told apart either, and a per-report fault is not evidence about Dropbox.
  *
- * Bounded by `limit` because the card named write amplification on the hot path
- * as a risk. In normal operation this statement matches zero rows.
+ * BOUNDED IN ROWS WRITTEN, NOT IN ROWS READ, and the difference is worth stating
+ * because an earlier version of this comment said only "bounded". The `LIMIT`
+ * caps the write; the subquery still scans, because the only index on this
+ * table is on `behind_since` (migration 0010) and none of `retry_after`,
+ * `transient_failures` or `permanent_failures` is indexed. Measured on this
+ * schema: about 8ms at two thousand rows and 88ms at fifty thousand, under
+ * PGlite, which is slower than native. It runs at most once per thirty second
+ * tick and only after a success, so at this product's volume, one row per
+ * report for a handful of PMs, it is a millisecond against a thirty second
+ * budget. An index is not worth a migration until the table reaches six
+ * figures, which it will not.
+ *
+ * `DESC`, NOT `ASC`, and this is the direction the feature exists for. Every
+ * qualifying row is already more than `leaseSeconds` out, so the shallowest is
+ * a few minutes from releasing itself while the deepest is sitting on the full
+ * thirty minute ceiling. `ASC` spends the limit on the rows that needed it
+ * least and leaves the ceiling rows parked, which is the opposite of what the
+ * paragraph above promises. It is dormant at this scale, because reaching the
+ * limit needs more than a hundred reports parked at once, and it was a single
+ * word. Found by review; the gate could not see it, because its three
+ * limit fixtures were all seeded at the same depth and passed either way.
  */
 async function clearDeepTransientBackoff(
   leaseSeconds: number,
@@ -692,7 +711,7 @@ async function clearDeepTransientBackoff(
         WHERE retry_after > ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})
           AND transient_failures > 0
           AND permanent_failures = 0
-        ORDER BY retry_after ASC
+        ORDER BY retry_after DESC
         LIMIT ${limit}
      )
   `);

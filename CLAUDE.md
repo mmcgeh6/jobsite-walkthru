@@ -401,8 +401,8 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   elapsed time rather than on the operator. That mutation survived until the
   seed and the statement were put in the same `BEGIN`.
 
-  **Anything that needs no database belongs in vitest instead, and two guards
-  now live there.** `dropbox-sync-sql.ts` holds every SQL expression about time
+  **Anything that needs no database belongs in vitest instead, and several
+  guards now live there.** `dropbox-sync-sql.ts` holds every SQL expression about time
   (`DB_NOW_NAIVE`, `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) purely
   so the suite can import it; `dropbox-sync-sql.test.ts` renders each one
   through drizzle's real `PgDialect` and pins the exact statement text and
