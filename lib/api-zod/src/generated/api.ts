@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.11.0
+ * OpenAPI spec version: 0.12.0
  */
 import * as zod from 'zod';
 
@@ -288,6 +288,29 @@ export const PatchReportResponse = zod.object({
 
 
 /**
+ * For a walkthrough that should not have become a report at all: the wrong video, a duplicate upload, a test run. Before this operation the only way to remove one was a statement typed against the database by hand.
+Hard delete, and deliberately not an archive. The card that asked for this recommended archiving, on the argument that a report may already have gone to a general contractor and that keeping the row preserves the only record of what was sent. It does not. A stored PDF is current only while pdf_revision matches revision AND pdf_layout_version matches the running renderer, so any change to how a document is drawn re-renders it on the next download, and four releases have already done exactly that. An archived report is a row from which a DIFFERENT document is drawn later. The copy in Dropbox is not a history either: the upload overwrites in place, so it holds the current file at that path rather than each version delivered. Nothing in this system preserves what was sent, which is why nothing here pretends to.
+The findings, the job record and the Dropbox tracking row go with it through the schema's own relationships. The report's PDF and its screenshots are removed from this server's disk as well, which is the part with teeth: the paths live only in the rows being deleted, so they are read first, and the files are removed only after the transaction has committed. A rollback after the files were gone would leave a live report whose artifacts had been destroyed, which is far worse than bytes left behind.
+THIS OPERATION SENDS NOTHING TO DROPBOX. A PDF already delivered stays exactly where it is in the client's own folder: removing our row is not a statement about their copy, and this route has no way to reach it.
+One window is narrower than that sentence and is stated rather than implied. The sweeper claims a report under a lease and then renders and uploads OUTSIDE any transaction, so a delete that commits mid-upload does not interrupt it: the file lands in the client's folder after the report is gone, and the success write afterwards updates no rows and raises nothing. Closing that would mean holding a lock across a network upload, which is the liveness trade the sweeper's design rejects on purpose. So a delivery ALREADY UNDER WAY may still arrive, and the client says so rather than promising a cancellation it cannot make. Raised by the red team.
+There is no undo, and no way to reconstruct one: a report's source video is deleted as soon as its job reaches a terminal state, so a deleted report cannot be regenerated. The client is expected to confirm, and to say so plainly when the report has already been delivered.
+ANY signed-in user may delete ANY report, including one somebody else created. Written down so it is a decision rather than an omission, and so the next reviewer does not file it again. This product has no role system and no per-report ownership: getReport, patchReport and deleteFinding are all open to every session in the same way, and created_by exists to attribute and to filter a list rather than to authorise. What is new here is only that this is the first operation where the consequence cannot be edited back. Narrowing it is a separate card, and it would have to cover editing and finding-deletion at the same time or it would just move the hole.
+
+ * @summary Remove a report entirely
+ */
+export const DeleteReportParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+
+
+
+export const DeleteReportBody = zod.object({
+  "expected_revision": zod.number().min(1).describe('The revision the caller was looking at when they chose to delete. REQUIRED. The delete is refused with 409 if the report has moved on since, so a report somebody else edited after the caller loaded it cannot be destroyed by a stale screen.')
+}).describe('Everything a report delete needs, which is only the guard.\nShaped exactly like FindingDeleteInput and for the same reasons: the report named in the path is what is being removed, and the revision is what says the caller was looking at it as it stands. A body carrying nothing but expected_revision is the entire request rather than a 400, which is the opposite of how the patch bodies read it.\nThe guard earns more here than anywhere else in this API. Every other write it protects can be corrected by editing again; this one destroys a report whose source video no longer exists. A caller whose screen is stale is the caller most likely to be looking at a report they did not mean to remove.')
+
+
+/**
  * A PM photographs things on a jobsite that they never narrate, and until this existed there was no way to get them into the report. The finding renders identically to one Gemini wrote: the general contractor reading the PDF cannot tell them apart, and is not meant to.
 It takes the LAST walkthrough position (finding_order = max + 1), which since 0.7.0 is no longer the same thing as appearing last. The report is presented grouped by readiness, so a finding added as NOT READY on a report of completed work comes back FIRST. Where it lands, and what display_order it gets, follow from the status the PM picked.
 The photo is optional. A PM may want to record something they observed but did not photograph, and refusing that would be a worse product for no gain.
@@ -401,7 +424,7 @@ export const PatchFindingResponse = zod.object({
 Hard delete. The row is gone and there is no undo anywhere in the product, which is why the client is expected to confirm first.
 Like patchFinding, this increments the parent report's revision and leaves the PDF to be rebuilt on the next download. Unlike patchFinding it also changes how many findings the report has, so every position after the deleted one shifts up by one. See the 0.10.0 note at the top for why that is safe.
 The finding's extracted frame is deliberately LEFT on the server's disk, and it stops being reachable through this API at the same moment. The screenshot route authorizes by matching a request against the stored screenshot_path of the report's findings, so once the row is gone there is no owner and the file answers 404. It survives on the volume for out of band recovery, nothing more. An earlier draft called it the only artifact proving what the PM saw, which a reader would reasonably take to mean the image can still be fetched.
-Retaining it is still the right call: no other operation in this API deletes stored media either, and orphaned bytes are the cheaper wrong answer than destroying the frame on a mistaken tap that has no undo.
+Retaining it is still the right call, though the reason has narrowed. It used to rest on no operation in this API deleting stored media, and deleteReport now does: it removes the report PDF and the whole report_<uuid> screenshot directory, which takes these orphaned frames with it. So a frame survives a finding delete, not the deletion of its report. What still holds on its own is the part that matters here: a mistaken tap on ONE finding has no undo, and orphaned bytes are the cheaper wrong answer than destroying the frame the PM was looking at.
 
  * @summary Remove one finding from a report
  */

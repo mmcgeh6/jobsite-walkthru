@@ -61,6 +61,7 @@ import {
   readDraft,
   writeDraft,
 } from "@/lib/draft-stash";
+import { isConflict, isNotFound } from "@/lib/api-errors";
 
 // The edit surface for a report, one section at a time.
 //
@@ -191,37 +192,6 @@ function useDraftStash(
  * PM who loses connectivity on a jobsite does not also lose the paragraph they
  * just typed.
  */
-/**
- * Did this save fail because somebody else got there first?
- *
- * Read structurally rather than by importing the client's ApiError, which the
- * package does not re-export. A 409 needs different words from a 500: the
- * request was fine, the report simply moved.
- */
-function isConflict(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { status?: unknown }).status === 409
-  );
-}
-
-/**
- * Did this fail because the thing is not there?
- *
- * Read structurally for the same reason isConflict is. A 404 on a delete is not
- * a fault the PM caused and not a connection problem: either the finding is
- * already gone, or this bundle is newer than the API it reached. Both need
- * "reload", not "check your connection".
- */
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { status?: unknown }).status === 404
-  );
-}
-
 /**
  * The one rejection this API gives a machine-readable name, because it is the
  * one a client has to react to differently (`ErrorResponse.code` in

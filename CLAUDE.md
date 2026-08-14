@@ -53,10 +53,10 @@ because it needs something deliberately absent from the repo. They are easy to
 miss precisely because nothing reminds you, so they are listed here rather than
 only in the gotchas below.
 
-| Gate                                                          | What it proves                                                   | What it needs             | Exit when it cannot run |
-| ------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------- | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser | `PLAYWRIGHT_PACKAGE_ROOT` | `0` (see below)         |
-| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL actually executes                      | `PGLITE_PATH`             | `2`                     |
+| Gate                                                          | What it proves                                                    | What it needs             | Exit when it cannot run |
+| ------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------- | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser  | `PLAYWRIGHT_PACKAGE_ROOT` | `0` (see below)         |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL, and the schema's delete rules, execute | `PGLITE_PATH`             | `2`                     |
 
 The mobile gate exits `0` when it skips, which means a skip is indistinguishable
 from a pass in a pipeline. That is a defect, not a convention to copy: new gates
@@ -434,6 +434,20 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   `ON CONFLICT` guard defends against is out of reach; only the clause is
   isolated. An earlier version of that section claimed to reproduce the race and
   was running a hand-written stand-in to do it.
+
+  **It also carries the one guarantee that has nothing to do with Dropbox**, in
+  section 10, and it is here for the same reason everything else is: this is the
+  only file in the repository that runs SQL against the real schema. Deleting a
+  report removes its findings, its job row and its Dropbox tracking row entirely
+  through foreign keys, so `DELETE /reports/:id` issues one DELETE and that
+  statement names only `reports`. It reads `findings` separately beforehand, for
+  the screenshot paths, and never names `report_jobs` or `report_dropbox_syncs`
+  at all. Nothing under `pnpm test` can observe the cascade. The
+  same section pins the opposite rule in the other direction: `reports.project_id`
+  is RESTRICT, so deleting a PROJECT that still has reports is refused rather
+  than cascaded, and the check reads the constraint NAME out of the error,
+  because `report_jobs.project_id` is RESTRICT too and a refusal from that one
+  would look identical.
 
   PGlite is deliberately not a repo dependency, because `pnpm add` rewrites
   `pnpm-workspace.yaml` wholesale. **Do not `npm install` it here** either: the

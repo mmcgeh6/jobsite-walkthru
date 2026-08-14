@@ -28,6 +28,7 @@ import {
   PatchReportBody,
   PatchFindingBody,
   DeleteFindingBody,
+  DeleteReportBody,
   ProofreadTextBody,
   ProofreadTextResponse,
 } from "@workspace/api-zod";
@@ -50,6 +51,7 @@ import {
 } from "../lib/dropbox-sync-runner";
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
+import { sweepReportArtifacts } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
 import {
   VIDEOS_DIR,
@@ -894,6 +896,261 @@ router.patch(
   },
 );
 
+/**
+ * DELETE /api/reports/:reportId — card 86bb9bxw2.
+ *
+ * For a walkthrough that should never have become a report: the wrong video, a
+ * duplicate upload, a test run. The alternative until now was a statement typed
+ * against the production database by hand.
+ *
+ * Hard delete rather than archive, and the reasoning is in the operation's
+ * description in `openapi.yaml` rather than repeated here. The short version is
+ * that archive was recommended in order to preserve the record of what was sent
+ * to a general contractor, and no such record exists to preserve: a stored PDF
+ * is re-rendered whenever the renderer version moves, and the Dropbox upload
+ * overwrites in place.
+ *
+ * Three things about the ORDER below are load-bearing.
+ */
+router.delete(
+  "/:reportId",
+  validateBody(DeleteReportBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, DeleteReportBody);
+
+      if (!isUsableRevision(body.expected_revision)) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
+      const outcome = await db
+        .transaction(async (tx) => {
+          // ONE. The paths are read while the rows still exist. The pipeline
+          // names its screenshot directory `report_<randomUUID>`, which is not
+          // derivable from the report id, and these rows hold the only pointers
+          // to it. They cascade with the report, so reading them afterwards is
+          // not merely awkward, it is impossible.
+          //
+          // Read inside the same transaction as the delete. The race it closes
+          // is a concurrent manual photo upload landing a finding between the
+          // read and the delete, whose file would then outlive its row.
+          //
+          // The transaction is NOT what closes it, and the first version of
+          // this comment said it was. Postgres runs READ COMMITTED here and the
+          // foreign key takes only a KEY SHARE lock, so the insert is not
+          // blocked; the DELETE waits and then re-evaluates. What closes it is
+          // the revision guard: `POST /:reportId/findings` bumps `revision`
+          // first, so the waiting DELETE re-reads a row whose revision no
+          // longer matches, matches nothing, and answers 409 with the file and
+          // its row both intact. Correction from the red team, which agreed the
+          // guarantee holds and disagreed with the mechanism.
+          const findings = await tx
+            .select({ screenshotPath: findingsTable.screenshotPath })
+            .from(findingsTable)
+            .where(eq(findingsTable.reportId, reportId));
+
+          // TWO. The delete carries the revision guard in its own WHERE clause
+          // rather than reading the row and comparing, the way every other
+          // write in this API does it. A read-then-delete has a window.
+          const [deleted] = await tx
+            .delete(reportsTable)
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.revision, body.expected_revision),
+              ),
+            )
+            // More than the id, for the reason the finding delete gives: this
+            // is irreversible and nothing else records what was destroyed.
+            // `pdf_path` is also the only way to find the file afterwards.
+            .returning({
+              id: reportsTable.id,
+              pdfPath: reportsTable.pdfPath,
+              summary: reportsTable.summary,
+              overallStatus: reportsTable.overallStatus,
+              projectId: reportsTable.projectId,
+              createdBy: reportsTable.createdBy,
+            });
+
+          if (!deleted) throw new RollbackWith("conflict");
+
+          return {
+            deleted,
+            screenshotPaths: findings.map((f) => f.screenshotPath),
+          };
+        })
+        .catch((err: unknown) => {
+          if (err instanceof RollbackWith) return err.outcome;
+          throw err;
+        });
+
+      // `typeof`, not `=== "conflict"`. RollbackWith's outcome type is shared
+      // with the finding routes and carries "not-found" too, which this route
+      // never throws, so comparing against the single value leaves the compiler
+      // holding a union it cannot discharge. Note what this spelling does NOT
+      // do: a second outcome added to this transaction would fall in here and
+      // answer 409 silently rather than failing to compile. Anything that ever
+      // needs a different answer has to add its own branch above this one.
+      if (typeof outcome === "string") {
+        // No second query to tell "stale revision" from "already deleted" from
+        // "never existed", and no 404. See the operation's 409 description: the
+        // three are indistinguishable to the caller, separating them would cost
+        // a query to say what a refetch says anyway, and this wording is the
+        // one that is true in all three. The patch route's "somebody else
+        // edited this" is a lie in the two cases where the report is simply not
+        // there, and those are the reachable ones.
+        res.status(409).json({
+          error:
+            "This report changed or was already removed. Refresh to see the current list.",
+        });
+        return;
+      }
+
+      // THREE. The audit line goes out the moment the transaction commits and
+      // BEFORE anything that can still fail, because it is the only record that
+      // this report ever existed.
+      req.log.info(
+        {
+          reportId,
+          deletedBy: req.user?.id ?? null,
+          projectId: outcome.deleted.projectId,
+          createdBy: outcome.deleted.createdBy,
+          deletedStatus: outcome.deleted.overallStatus,
+          // Truncated, deliberately. This is client jobsite narrative moving
+          // from the database into the log store, which has different access
+          // control and retention and is not in the logger's redact list.
+          // Enough to recognise which report this was, not a second copy of the
+          // deliverable. Raised by the security specialist.
+          deletedSummary: outcome.deleted.summary.slice(0, 120),
+          findingCount: outcome.screenshotPaths.length,
+          // The paths, because they lived ONLY in the rows this transaction
+          // just deleted. After a sweep that throws, this line is the only
+          // thing left that can find the orphaned files on the volume.
+          pdfPath: outcome.deleted.pdfPath,
+          screenshotPaths: outcome.screenshotPaths,
+        },
+        "deleted a report",
+      );
+
+      // Files come off the disk only AFTER the commit. Doing it first would
+      // mean a rollback leaves a live report whose PDF and screenshots have
+      // been destroyed, which is far worse than bytes left behind. Nothing here
+      // can change the response: the report is already gone, and a project
+      // manager standing on a jobsite can do nothing about a stubborn file.
+      //
+      // Nothing is sent to Dropbox from this path. The tracking row went with
+      // the report through the schema's cascade, so the sweeper stops
+      // considering it, and a PDF already delivered stays exactly where it is
+      // in the client's own folder.
+      //
+      // The cascade stops the sweeper PICKING the report, not one it has
+      // already claimed. `claim` commits and the upload then runs outside any
+      // transaction under its own deadline, so a delete landing mid-upload does
+      // not interrupt it and the file arrives after the report is gone; the
+      // success write afterwards updates zero rows and raises nothing. Closing
+      // that needs a lock held across a network upload, which the sweeper's
+      // design rejects for liveness. Documented in the operation and softened
+      // in the client's copy instead of pretended away. Raised by the red team.
+      try {
+        const sweep = await sweepReportArtifacts(
+          {
+            reportId,
+            pdfPath: outcome.deleted.pdfPath,
+            screenshotPaths: outcome.screenshotPaths,
+          },
+          {
+            // Both predicates run AFTER the commit, so this report's own rows
+            // are already gone and any hit is a live one.
+            //
+            // The `= directory` arm is not padding. `starts_with(p, dir + sep)`
+            // misses a row whose screenshot_path IS the directory, and that row
+            // is a reference to the very thing about to be removed
+            // recursively. Nothing writes such a value today; nothing writes a
+            // shared directory either, which is the whole reason this check
+            // exists. Raised by cross-model review.
+            isDirectoryStillReferenced: async (directory) => {
+              const [row] = await db
+                .select({ id: findingsTable.id })
+                .from(findingsTable)
+                .where(
+                  sql`(starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})
+                       OR ${findingsTable.screenshotPath} = ${directory})`,
+                )
+                .limit(1);
+              return row !== undefined;
+            },
+            // One level down, and asymmetric without it: the directory check
+            // refuses to trust the convention that says two reports never share
+            // a folder, while the files inside were removed on the strength of
+            // the same kind of convention. Neither column carries a unique
+            // index.
+            isFileStillReferenced: async (file) => {
+              const [finding] = await db
+                .select({ id: findingsTable.id })
+                .from(findingsTable)
+                .where(eq(findingsTable.screenshotPath, file))
+                .limit(1);
+              if (finding !== undefined) return true;
+              const [report] = await db
+                .select({ id: reportsTable.id })
+                .from(reportsTable)
+                .where(eq(reportsTable.pdfPath, file))
+                .limit(1);
+              return report !== undefined;
+            },
+          },
+        );
+        if (sweep.pipelineDirectoryUnreachable) {
+          // Recorded rather than reclaimed, which is the acceptance criterion's
+          // second half. A report with no screenshot path anywhere leaves its
+          // `report_<uuid>` directory on the volume with nothing able to name
+          // it, and that happens routinely on a host without ffmpeg.
+          req.log.warn(
+            { reportId },
+            "deleted a report with no screenshot paths, so its pipeline directory could not be located",
+          );
+        }
+        if (sweep.refused.length > 0) {
+          // Left behind, and named. A sweep that silently skipped a path would
+          // read as a clean removal in the log, which is how a containment
+          // guard firing every time goes unnoticed.
+          req.log.warn(
+            { reportId, refused: sweep.refused },
+            "deleted a report but left some artifacts on disk",
+          );
+        } else {
+          req.log.info(
+            {
+              reportId,
+              removedFiles: sweep.removedFiles.length,
+              removedDirectories: sweep.removedDirectories.length,
+            },
+            "removed a deleted report's artifacts",
+          );
+        }
+      } catch (err) {
+        req.log.error(
+          { err, reportId },
+          "deleted a report but could not sweep its artifacts",
+        );
+      }
+
+      // 204, not a 200. There is no report left to describe.
+      res.status(204).end();
+    } catch (err) {
+      req.log.error({ err }, "Failed to delete report");
+      res.status(500).json({ error: "Failed to delete report" });
+    }
+  },
+);
+
 // POST /api/reports/:reportId/findings
 //
 // A PM photographs things on a jobsite that they never narrate. Until this
@@ -1258,10 +1515,15 @@ router.patch(
  * is being removed and the body only says which revision the caller was looking
  * at. DeleteFindingBody's minProperties is 1 for the same reason.
  *
- * The finding's extracted frame is left on disk on purpose. It is the only
- * artifact proving what the PM saw, there is no undo, and nothing else in this
- * API deletes stored media. Orphaned bytes on the 10GB volume are the cheaper
- * wrong answer than destroying evidence on a mistaken tap.
+ * The finding's extracted frame is left on disk on purpose: there is no undo,
+ * and orphaned bytes on the 10GB volume are the cheaper wrong answer than
+ * destroying what the PM was looking at on a mistaken tap.
+ *
+ * The second half of that reasoning has since expired and is corrected here
+ * rather than quietly dropped. It used to say nothing else in this API deletes
+ * stored media. deleteReport (86bb9bxw2) does: it removes the report PDF and
+ * the whole report_<uuid> screenshot directory, which collects these orphans
+ * too. So a frame outlives a finding delete, not the deletion of its report.
  */
 router.delete(
   "/:reportId/findings/:findingId",
