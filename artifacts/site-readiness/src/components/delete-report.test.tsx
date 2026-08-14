@@ -227,7 +227,10 @@ describe("what the confirmation says", () => {
     await user.click(prime());
 
     const notice = screen.getByText(/still queued for Dropbox/);
-    expect(notice).toHaveTextContent(/contractor will not receive it/);
+    // "unless a delivery is already under way", not a flat cancellation. The
+    // sweeper claims a report and then uploads outside any transaction, so a
+    // delete landing mid-upload does not interrupt it.
+    expect(notice).toHaveTextContent(/unless a delivery is already under way/);
     // And it must not claim a delivery that never happened.
     expect(screen.queryByText(/delivered to Dropbox/)).toBeNull();
   });
@@ -475,8 +478,12 @@ describe("after a failed delete", () => {
     await user.click(confirm());
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Nothing was deleted/);
-    expect(alert).toHaveTextContent(/already gone/);
+    expect(alert).toHaveTextContent(/may already be gone/);
+    expect(alert).toHaveTextContent(/dashboard/);
+    // Deliberately does NOT say nothing was deleted. On a 409 the client cannot
+    // know: the row may be gone because this very PM's earlier request
+    // committed and its response was lost.
+    expect(alert).not.toHaveTextContent(/Nothing was deleted/);
   });
 
   it("costs two taps again, so the retry is not an unconfirmed delete", async () => {
@@ -504,6 +511,23 @@ describe("after a failed delete", () => {
     await waitFor(() => expect(fetchStub.calls).toHaveLength(2));
   });
 
+  it("tells a stale bundle to reload, rather than to check its connection", async () => {
+    // The API rolled back to a build without this route while the static site
+    // still carries the button. Without a 404 branch this fell through to the
+    // generic message and a retry loop against a route that is never coming
+    // back. Raised by the red team.
+    stubFetch(() => errorResponse(404, "Cannot DELETE /api/reports/5"));
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={baseReport} />);
+
+    await user.click(prime());
+    await user.click(confirm());
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/newer than the server/);
+    expect(alert).toHaveTextContent(/Reload/);
+  });
+
   it("stays on the report", async () => {
     stubFetch(() => errorResponse(500, "boom"));
     const user = userEvent.setup();
@@ -516,7 +540,7 @@ describe("after a failed delete", () => {
     expect(window.location.pathname).toBe("/reports/5");
   });
 
-  it("blames the connection rather than the report on a 500", async () => {
+  it("admits it cannot say what happened, rather than promising nothing did", async () => {
     stubFetch(() => errorResponse(500, "boom"));
     const user = userEvent.setup();
     renderWithClient(<DeleteReportSection report={baseReport} />);
@@ -525,9 +549,12 @@ describe("after a failed delete", () => {
     await user.click(confirm());
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Check your connection/);
-    // A 500 is not a conflict, and telling a PM the report moved when it did
-    // not sends them to reload a page that will look identical.
+    // The operation is not retry safe. customFetch has no timeout and no
+    // retry, so a lost response is indistinguishable from a failure, and the
+    // server may already have committed. Claiming nothing was deleted sends the
+    // PM into a second tap that answers 409 and says it again.
+    expect(alert).toHaveTextContent(/cannot say whether it was removed/);
+    expect(alert).not.toHaveTextContent(/Nothing was deleted/);
     expect(alert).not.toHaveTextContent(/already gone/);
   });
 });

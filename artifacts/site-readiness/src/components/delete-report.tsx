@@ -5,7 +5,7 @@ import { Loader2, Trash2 } from "lucide-react";
 import { format } from "date-fns";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
-import { isConflict } from "@/lib/api-errors";
+import { isConflict, isNotFound } from "@/lib/api-errors";
 import {
   useDeleteReport,
   getGetReportQueryKey,
@@ -87,9 +87,14 @@ export function DeleteReportSection({ report }: { report: Report }) {
         // does not need this: it stays mounted and announces through
         // report-detail.tsx, whose comment states the rule this would have
         // broken. Raised by the frontend specialist.
+        // Same tense as the confirmation, and for the same reason. The sweep is
+        // best effort and runs after the commit, so a 204 carries no
+        // information about whether the files actually left. "went with it"
+        // reads as a delivered fact and would keep saying so while a misfiring
+        // containment guard filled the volume. Raised by the red team.
         toast({
           title: `Deleted the report for ${report.project_name}.`,
-          description: "Its PDF and screenshots went with it.",
+          description: "Its PDF and screenshots go with it.",
         });
         // Replace rather than push. The page behind this one is the report that
         // no longer exists, so leaving it in history puts a dead route one Back
@@ -170,11 +175,29 @@ export function DeleteReportSection({ report }: { report: Report }) {
   // Outside the confirming branch, for the reason the finding delete gives:
   // `confirming` is cleared before the request goes out, so a failure notice
   // rendered inside that branch is unreachable.
+  //
+  // NONE of the three sentences claims "nothing was deleted", and that is the
+  // correction rather than a hedge. This operation is not retry safe and the
+  // client cannot tell a failure from a lost response: customFetch has no
+  // timeout and no retry, so a PM on jobsite LTE whose response never arrives
+  // gets a rejection with no status while the server has already committed.
+  // Told "nothing was deleted" they tap again, the second request carries the
+  // same revision against a row that no longer exists, and the 409 says it a
+  // second time in different words. Two taps, both reported as failures, on a
+  // delete that succeeded first time. Every branch now sends the PM to the list,
+  // which is the only thing that answers the question. Raised by the red team.
+  //
+  // The 404 branch is for a different mismatch: the API rolled back to a build
+  // without this route while the static site still carries the button. Without
+  // it that fell through to "check your connection" and a retry loop against a
+  // route that is never coming back.
   const failure = isError ? (
     <p role="alert" className="text-sm font-medium text-destructive">
       {isConflict(error)
-        ? "Somebody else changed this report, or it is already gone. Nothing was deleted. Go back to the dashboard to see the current list."
-        : "That did not go through. Nothing was deleted. Check your connection and try again."}
+        ? "This report may already be gone, or somebody else changed it. Go back to the dashboard to see the current list."
+        : isNotFound(error)
+          ? "This app is newer than the server it is talking to, so it cannot remove reports yet. Reload the page and try again."
+          : "We did not get an answer, so we cannot say whether it was removed. Go back to the dashboard to check before trying again."}
     </p>
   ) : null;
 
@@ -276,7 +299,7 @@ export function DeleteReportSection({ report }: { report: Report }) {
         ) : queued ? (
           <p>
             This report is still queued for Dropbox. Deleting it cancels that,
-            and the contractor will not receive it.
+            unless a delivery is already under way.
           </p>
         ) : null}
       </div>

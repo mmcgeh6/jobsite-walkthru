@@ -70,7 +70,7 @@ describe("sweeping a deleted report's artifacts", () => {
     const stray = writeFile(path.join(dir, "candidate_4.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: pdf, screenshotPaths: [shot] },
+      { reportId: 5, pdfPath: pdf, screenshotPaths: [shot] },
       referencesNothing,
     );
 
@@ -91,7 +91,7 @@ describe("sweeping a deleted report's artifacts", () => {
     const fromPhone = writeFile(path.join(manualDir, "p1.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [fromVideo, fromPhone] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [fromVideo, fromPhone] },
       referencesNothing,
     );
 
@@ -105,15 +105,50 @@ describe("sweeping a deleted report's artifacts", () => {
 
   it("tolerates a report that never had a PDF or any screenshots", async () => {
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [null, null] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [null, null] },
       referencesNothing,
     );
 
-    expect(result).toEqual({
-      removedFiles: [],
-      removedDirectories: [],
-      refused: [],
-    });
+    expect(result.removedFiles).toEqual([]);
+    expect(result.removedDirectories).toEqual([]);
+    expect(result.refused).toEqual([]);
+    // And it SAYS the pipeline directory is unreachable rather than reporting a
+    // clean sweep. The first version of this test asserted the whole result
+    // object equalled three empty arrays, which codified the gap as correct:
+    // report-pipeline creates report_<uuid> before it knows whether a frame
+    // will come out, so a report generated without ffmpeg has null paths
+    // everywhere and its directory outlives it with nothing able to name it.
+    // Raised by the red team.
+    expect(result.pipelineDirectoryUnreachable).toBe(true);
+  });
+
+  it("removes the manual photo directory even when nothing points at it", async () => {
+    // The half of that gap which IS closable: report_manual_<id> follows from
+    // the report id, so it never needed a surviving path to be found. A PM who
+    // added photos and then deleted those findings one by one used to leave the
+    // whole folder behind.
+    const manualDir = path.join(SCREENSHOTS_DIR, "report_manual_5");
+    const stranded = writeFile(path.join(manualDir, "photo.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { reportId: 5, pdfPath: null, screenshotPaths: [] },
+      referencesNothing,
+    );
+
+    expect(result.removedDirectories).toEqual([path.resolve(manualDir)]);
+    expect(fs.existsSync(stranded)).toBe(false);
+    expect(fs.existsSync(manualDir)).toBe(false);
+  });
+
+  it("does not claim the pipeline directory is unreachable when a path names it", async () => {
+    const shot = writeFile(path.join(SCREENSHOTS_DIR, "report_uuid", "f1.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { reportId: 5, pdfPath: null, screenshotPaths: [shot] },
+      referencesNothing,
+    );
+
+    expect(result.pipelineDirectoryUnreachable).toBe(false);
   });
 
   it("does not count an already-missing file as a refusal", async () => {
@@ -123,6 +158,7 @@ describe("sweeping a deleted report's artifacts", () => {
     // path somebody is expected to go and look at.
     const result = await sweepReportArtifacts(
       {
+        reportId: 5,
         pdfPath: path.join(PDFS_DIR, "never_written.pdf"),
         screenshotPaths: [path.join(SCREENSHOTS_DIR, "report_x", "gone.jpg")],
       },
@@ -139,7 +175,7 @@ describe("containment, which is the whole reason this module exists", () => {
     const outsider = writeFile(path.join(tempDir, "not-ours.pdf"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: outsider, screenshotPaths: [] },
+      { reportId: 5, pdfPath: outsider, screenshotPaths: [] },
       referencesNothing,
     );
 
@@ -155,7 +191,7 @@ describe("containment, which is the whole reason this module exists", () => {
     const outsider = writeFile(path.join(tempDir, "elsewhere", "photo.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [outsider] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [outsider] },
       referencesNothing,
     );
 
@@ -187,7 +223,7 @@ describe("containment, which is the whole reason this module exists", () => {
       "keep-me.mp4";
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [traversal] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [traversal] },
       referencesNothing,
     );
 
@@ -211,7 +247,7 @@ describe("containment, which is the whole reason this module exists", () => {
     );
 
     const result = await sweepReportArtifacts(
-      { pdfPath: nearMissPdf, screenshotPaths: [nearMissShot] },
+      { reportId: 5, pdfPath: nearMissPdf, screenshotPaths: [nearMissShot] },
       referencesNothing,
     );
 
@@ -235,7 +271,7 @@ describe("containment, which is the whole reason this module exists", () => {
     );
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [loose] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [loose] },
       referencesNothing,
     );
 
@@ -254,7 +290,7 @@ describe("containment, which is the whole reason this module exists", () => {
     const sibling = writeFile(path.join(SCREENSHOTS_DIR, "report_a", "f0.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [shot] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [shot] },
       referencesNothing,
     );
 
@@ -283,7 +319,11 @@ describe("containment, which is the whole reason this module exists", () => {
     fs.symlinkSync(victimDir, link, "dir");
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [path.join(link, "keep.txt")] },
+      {
+        reportId: 5,
+        pdfPath: null,
+        screenshotPaths: [path.join(link, "keep.txt")],
+      },
       referencesNothing,
     );
 
@@ -308,7 +348,11 @@ describe("containment, which is the whole reason this module exists", () => {
     const shot = writeFile(path.join(realDir, "f1.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [path.join(linkedDir, "f1.jpg")] },
+      {
+        reportId: 5,
+        pdfPath: null,
+        screenshotPaths: [path.join(linkedDir, "f1.jpg")],
+      },
       referencesNothing,
     );
 
@@ -332,7 +376,7 @@ describe("an artifact another report still points at", () => {
     const shot = writeFile(path.join(dir, "f1.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: pdf, screenshotPaths: [shot] },
+      { reportId: 5, pdfPath: pdf, screenshotPaths: [shot] },
       {
         isDirectoryStillReferenced: async () => false,
         isFileStillReferenced: async () => true,
@@ -356,7 +400,7 @@ describe("an artifact another report still points at", () => {
     const isFileStillReferenced = vi.fn(async () => false);
 
     await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [shot] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [shot] },
       { isDirectoryStillReferenced: async () => false, isFileStillReferenced },
     );
 
@@ -380,7 +424,7 @@ describe("guards that only fire on a shape the happy path never reaches", () => 
 
     const stored = path.join(link, "frame_1.jpg");
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [stored] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [stored] },
       referencesNothing,
     );
 
@@ -403,7 +447,7 @@ describe("guards that only fire on a shape the happy path never reaches", () => 
     const theirs = writeFile(path.join(dir, "theirs.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [mine, theirs] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [mine, theirs] },
       {
         isDirectoryStillReferenced: async () => false,
         isFileStillReferenced: async (file) => file === theirs,
@@ -432,7 +476,7 @@ describe("guards that only fire on a shape the happy path never reaches", () => 
     const inside = writeFile(path.join(stored, "kept.jpg"));
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [stored] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [stored] },
       referencesNothing,
     );
 
@@ -457,7 +501,7 @@ describe("guards that only fire on a shape the happy path never reaches", () => 
     const stored = path.join(impostor, "f1.jpg");
 
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [stored] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [stored] },
       referencesNothing,
     );
 
@@ -477,7 +521,7 @@ describe("a directory another report still points into", () => {
 
     const isDirectoryStillReferenced = vi.fn(async () => true);
     const result = await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: [mine] },
+      { reportId: 5, pdfPath: null, screenshotPaths: [mine] },
       { isDirectoryStillReferenced, isFileStillReferenced: async () => false },
     );
 
@@ -497,7 +541,7 @@ describe("a directory another report still points into", () => {
 
     const isDirectoryStillReferenced = vi.fn(async () => false);
     await sweepReportArtifacts(
-      { pdfPath: null, screenshotPaths: shots },
+      { reportId: 5, pdfPath: null, screenshotPaths: shots },
       { isDirectoryStillReferenced, isFileStillReferenced: async () => false },
     );
 

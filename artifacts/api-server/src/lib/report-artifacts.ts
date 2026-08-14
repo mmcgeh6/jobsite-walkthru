@@ -1,6 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
-import { PDFS_DIR, SCREENSHOTS_DIR } from "./storage-paths";
+import { PDFS_DIR, SCREENSHOTS_DIR, manualPhotoDir } from "./storage-paths";
 
 /**
  * Removing the files a deleted report owned.
@@ -46,9 +46,36 @@ export interface SweepResult {
   removedFiles: string[];
   removedDirectories: string[];
   refused: RefusedArtifact[];
+  /**
+   * True when the report's pipeline screenshot directory could not be located,
+   * so anything left in it stays on the volume with nothing able to find it.
+   *
+   * This is the acceptance criterion's "or is explicitly recorded as leaving
+   * them", and it is a real case rather than a defensive one. `report-pipeline`
+   * creates `report_<uuid>` BEFORE it knows whether any frame will come out, so
+   * a report generated on a host with no ffmpeg has findings whose
+   * `screenshot_path` is null for all of them, which CLAUDE.md documents as
+   * routine. The directory's name is deliberately not derivable from the report
+   * id, and the only pointers to it were the rows the cascade just removed.
+   *
+   * Reclaiming those needs a sweep over the whole tree keyed off the database,
+   * the way `sweepOrphanedVideos` reclaims videos. That is its own card; this
+   * flag is what stops the gap being silent until then. Raised by the red team.
+   */
+  pipelineDirectoryUnreachable: boolean;
 }
 
 export interface SweepInput {
+  /**
+   * The deleted report's id, which is what makes the manual photo directory
+   * reachable at all.
+   *
+   * `report_manual_<id>` is derivable; `report_<uuid>` is not. Without this the
+   * manual directory shared the pipeline directory's fate and was only ever
+   * removed via a surviving path, so a report whose manual photos had all been
+   * deleted as findings kept its folder for ever.
+   */
+  reportId: number;
   /** `reports.pdf_path`, read before the row was deleted. */
   pdfPath: string | null;
   /**
@@ -221,6 +248,7 @@ export async function sweepReportArtifacts(
     removedFiles: [],
     removedDirectories: [],
     refused: [],
+    pipelineDirectoryUnreachable: false,
   };
 
   if (input.pdfPath !== null) {
@@ -278,6 +306,16 @@ export async function sweepReportArtifacts(
     if (removed) candidateDirectories.add(path.dirname(contained.path));
     else vetoedDirectories.add(path.dirname(contained.path));
   }
+
+  // The manual photo directory, added unconditionally because it is the one
+  // directory whose name follows from the report id. Every other candidate here
+  // arrives via a surviving path; this one does not need to.
+  candidateDirectories.add(path.resolve(manualPhotoDir(input.reportId)));
+
+  // Nothing pointed at a pipeline directory, so there is no way to name it.
+  result.pipelineDirectoryUnreachable = !input.screenshotPaths.some(
+    (candidate) => candidate !== null,
+  );
 
   const screenshotsRoot = path.resolve(SCREENSHOTS_DIR);
   for (const directory of candidateDirectories) {

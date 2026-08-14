@@ -938,9 +938,19 @@ router.delete(
           // to it. They cascade with the report, so reading them afterwards is
           // not merely awkward, it is impossible.
           //
-          // Read inside the same transaction as the delete, so a concurrent
-          // manual photo upload cannot land a finding between the read and the
-          // delete and have its file survive its row.
+          // Read inside the same transaction as the delete. The race it closes
+          // is a concurrent manual photo upload landing a finding between the
+          // read and the delete, whose file would then outlive its row.
+          //
+          // The transaction is NOT what closes it, and the first version of
+          // this comment said it was. Postgres runs READ COMMITTED here and the
+          // foreign key takes only a KEY SHARE lock, so the insert is not
+          // blocked; the DELETE waits and then re-evaluates. What closes it is
+          // the revision guard: `POST /:reportId/findings` bumps `revision`
+          // first, so the waiting DELETE re-reads a row whose revision no
+          // longer matches, matches nothing, and answers 409 with the file and
+          // its row both intact. Correction from the red team, which agreed the
+          // guarantee holds and disagreed with the mechanism.
           const findings = await tx
             .select({ screenshotPath: findingsTable.screenshotPath })
             .from(findingsTable)
@@ -1035,13 +1045,23 @@ router.delete(
       // can change the response: the report is already gone, and a project
       // manager standing on a jobsite can do nothing about a stubborn file.
       //
-      // Nothing is sent to Dropbox, here or anywhere on this path. The tracking
-      // row went with the report through the schema's cascade, so the sweeper
-      // stops considering it, and the PDF already delivered stays exactly where
-      // it is in the client's own folder.
+      // Nothing is sent to Dropbox from this path. The tracking row went with
+      // the report through the schema's cascade, so the sweeper stops
+      // considering it, and a PDF already delivered stays exactly where it is
+      // in the client's own folder.
+      //
+      // The cascade stops the sweeper PICKING the report, not one it has
+      // already claimed. `claim` commits and the upload then runs outside any
+      // transaction under its own deadline, so a delete landing mid-upload does
+      // not interrupt it and the file arrives after the report is gone; the
+      // success write afterwards updates zero rows and raises nothing. Closing
+      // that needs a lock held across a network upload, which the sweeper's
+      // design rejects for liveness. Documented in the operation and softened
+      // in the client's copy instead of pretended away. Raised by the red team.
       try {
         const sweep = await sweepReportArtifacts(
           {
+            reportId,
             pdfPath: outcome.deleted.pdfPath,
             screenshotPaths: outcome.screenshotPaths,
           },
@@ -1087,6 +1107,16 @@ router.delete(
             },
           },
         );
+        if (sweep.pipelineDirectoryUnreachable) {
+          // Recorded rather than reclaimed, which is the acceptance criterion's
+          // second half. A report with no screenshot path anywhere leaves its
+          // `report_<uuid>` directory on the volume with nothing able to name
+          // it, and that happens routinely on a host without ffmpeg.
+          req.log.warn(
+            { reportId },
+            "deleted a report with no screenshot paths, so its pipeline directory could not be located",
+          );
+        }
         if (sweep.refused.length > 0) {
           // Left behind, and named. A sweep that silently skipped a path would
           // read as a clean removal in the log, which is how a containment
