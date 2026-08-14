@@ -138,7 +138,11 @@ describe("frameWindow", () => {
     expect(start).toBeCloseTo(59.5);
     expect(duration).toBeCloseTo(0.5);
     expect(start + duration).toBeLessThanOrEqual(60);
-    expect(duration).toBeGreaterThanOrEqual(1 / 8);
+    // No floor assertion here on purpose. One used to sit on this line as a
+    // literal `1 / 8`, and it was inert twice over: the natural duration is
+    // 0.5 so the floor never binds at this input, and restating the rate is
+    // the same drift MIN_WINDOW_SECONDS exists to stop. The toBeCloseTo above
+    // already pins the value exactly. The floor has its own test below.
   });
 
   it("never asks for a window too short to contain a single frame", () => {

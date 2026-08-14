@@ -98,8 +98,10 @@ const FFPROBE_TIMEOUT_MS = 15_000;
  * THE 8-CANDIDATE EQUIVALENCE HOLDS ONLY WHERE NEITHER END CLAMPS. A finding
  * narrated inside the first half second gets a window whose length is set by
  * the timestamp rather than by the span, so doubling the rate is not offset
- * and the count doubles with it: a finding at 0.4s goes from 4 candidates to
- * 8, at 0.2s from 3 to 6, at 0.0s from 2 to 4. That costs one sharpnessScore
+ * and the count roughly doubles with it. Counted against real ffmpeg with the
+ * argv frameWindow produces, not from `t * fps`, which rounds down at some
+ * window lengths: a finding at 0.4s goes from 4 candidates to 7, at 0.2s from
+ * 3 to 6, at 0.0s from 2 to 4. That costs one sharpnessScore
  * call each and is bounded by the same 8-candidate ceiling as before, so no
  * report gets slower than its old worst case. Stated because the arithmetic
  * elsewhere in this file treats 8 as invariant, and at that edge it is the
@@ -139,12 +141,20 @@ const CANDIDATE_FPS = 8;
  * that guards the floor derives it instead of restating it.
  *
  * That is not a style preference, it is the defect this constant was extracted
- * to prevent. The floor test used to hardcode its own `1 / 4`, and when the
- * rate went to 8 the test went on asserting a 0.25s floor the code no longer
- * had: its fixtures cleared the stale bar, so it passed while measuring
- * nothing, and reverting CANDIDATE_FPS did not fail it. A test that restates a
- * constant cannot notice the constant moving, which is the whole thing it is
- * there for.
+ * to prevent, and the defect is subtler than a stale number going green.
+ *
+ * The floor test used to hardcode its own `1 / 4`. A stale bar is LOUD: when
+ * the rate went to 8 the old bar failed every fixture it was given, measured,
+ * so nobody could have shipped it by accident. What is silent is the fixture.
+ * Its case was `frameWindow(0.1, 0.2)`, a 0.2s clip, chosen because 0.2 sat
+ * below the 0.25s floor of the day and so forced the floor to do the work. At
+ * a 0.125s floor that same clip clears the bar on its own natural duration,
+ * the floor never binds, and the assertion passes with the floor DELETED. The
+ * bar moving is what a reader notices; the fixture quietly climbing above it
+ * is what they do not.
+ *
+ * So both halves have to derive from here: the bar is imported, and the test
+ * asserts its fixtures still sit below it.
  */
 export const MIN_WINDOW_SECONDS = 1 / CANDIDATE_FPS;
 
@@ -208,9 +218,15 @@ const FFPROBE_MAX_BUFFER = 64 * 1024;
  * in one file running opposite policies with nothing reconciling them. The
  * rationale above applies here in full and slightly harder: `-loglevel error`
  * still lets a corrupt container emit one decoder error per frame, and the
- * window decodes roughly a second of video where the single-frame version
- * stopped at the first output frame, so there are far more frames to complain
- * about. Node attaches whatever it captured to the error, and that is a
+ * window decodes MANY frames where the single-frame version stopped at the
+ * first output frame, so there are far more frames to complain about.
+ *
+ * Deliberately not stated as a window length. `-t` is not the decode volume
+ * here (see the LEAD_SECONDS block, which is the authority), so a cap argued
+ * from "roughly N seconds" would have to be re-argued every time the window
+ * moves, and would be wrong in the same direction each time. "Many rather
+ * than one" is what the cap actually rests on, and that survives the window
+ * changing. Node attaches whatever it captured to the error, and that is a
  * PM-uploaded file's bytes.
  *
  * Overflow raises ERR_CHILD_PROCESS_STDIO_MAXBUFFER, which the catch below
