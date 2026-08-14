@@ -51,9 +51,41 @@ const requireFromApi = createRequire(
 const DB_PORT = Number(process.env.LOCAL_STACK_DB_PORT ?? 55432);
 const DATA_DIR =
   process.env.LOCAL_STACK_DATA_DIR ?? path.join(REPO_ROOT, ".local-stack");
+/**
+ * The local stack's database, and NEVER whatever `DATABASE_URL` happens to hold.
+ *
+ * This deliberately ignores `DATABASE_URL`. An earlier version preferred it,
+ * which is a loaded gun: `scripts/_load-env.sh` puts the repository `.env` into
+ * the environment for the dev scripts, and anyone who had just pointed that at
+ * a deployed database would have had this insert a fixture user and a fake
+ * report straight into it. The whole point of this harness is to keep test data
+ * away from real systems, so it cannot be the thing that writes test data into
+ * one.
+ *
+ * `LOCAL_STACK_DATABASE_URL` is the override, and it is checked rather than
+ * trusted: the host has to be loopback. A named override that still refuses a
+ * remote host is the difference between a knob and a hazard.
+ */
 const DATABASE_URL =
-  process.env.DATABASE_URL ??
+  process.env.LOCAL_STACK_DATABASE_URL ??
   `postgres://postgres:postgres@127.0.0.1:${DB_PORT}/postgres`;
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+{
+  let host;
+  try {
+    host = new URL(DATABASE_URL).hostname;
+  } catch {
+    die(`LOCAL_STACK_DATABASE_URL is not a URL: ${DATABASE_URL}`);
+  }
+  if (!LOOPBACK.has(host)) {
+    die(
+      `refusing to seed ${host}, which is not loopback.\n` +
+        `  This script writes a fixture user and a fake report. The only database it may\n` +
+        `  ever touch is the local stack's own.`,
+    );
+  }
+}
 
 const EMAIL = process.env.LOCAL_STACK_EMAIL ?? "qa@local.test";
 const PASSWORD = process.env.LOCAL_STACK_PASSWORD ?? "local-stack-password";

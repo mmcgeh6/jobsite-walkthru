@@ -85,22 +85,46 @@ const DROPBOX_VARS = [
 const children = [];
 let shuttingDown = false;
 
+/**
+ * Stop, with the exit code the caller will actually see.
+ *
+ * `die` exits SYNCHRONOUSLY rather than scheduling it. The first version killed
+ * the children and then called `process.exit` from an unref'd timer, which has
+ * two failure modes and both return the wrong code: if no child is left holding
+ * the event loop open Node exits naturally, with 0, before the timer fires; and
+ * `die` returned, so the caller carried on as though nothing had happened.
+ *
+ * The code matters here rather than being tidiness. This file documents that it
+ * exits 2 when it cannot run, following the Dropbox SQL gate and deliberately
+ * not the mobile gate, which exits 0 on a skip and so cannot be told apart from
+ * a pass in a pipeline.
+ *
+ * The signal path still gets its grace period, because there a clean PGlite
+ * shutdown is worth more than promptness, and `process.exitCode` is set first
+ * so a natural exit still reports correctly.
+ */
 function die(message) {
   console.error(`\nlocal-stack: ${message}`);
   shutdown(2);
+  process.exit(2);
 }
 
 function shutdown(code) {
   if (shuttingDown) return;
   shuttingDown = true;
+  process.exitCode = code;
   for (const child of children.reverse()) {
     if (!child.killed) child.kill("SIGTERM");
   }
+}
+
+function shutdownAndExit(code) {
+  shutdown(code);
   setTimeout(() => process.exit(code), 400).unref();
 }
 
-process.on("SIGINT", () => shutdown(0));
-process.on("SIGTERM", () => shutdown(0));
+process.on("SIGINT", () => shutdownAndExit(0));
+process.on("SIGTERM", () => shutdownAndExit(0));
 
 function track(child, label) {
   children.push(child);
