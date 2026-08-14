@@ -78,3 +78,7 @@ plans/
 # over a test fixture. Drop any .heic there to run that test; it skips loudly
 # without one.
 artifacts/api-server/src/lib/__fixtures__/*.heic
+
+# Local stack state (scripts/local-stack.mjs): database, uploads, screenshots.
+# Never commit: it holds generated fixtures and, if pointed at real media, client data.
+.local-stack/

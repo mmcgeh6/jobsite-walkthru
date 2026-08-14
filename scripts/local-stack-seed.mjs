@@ -1,0 +1,225 @@
+#!/usr/bin/env node
+/**
+ * Put one signed-in-able user and one readable report into the local stack.
+ *
+ * Run it after `scripts/local-stack.mjs` is up. It exists so the read paths
+ * (dashboard, report detail, screenshot serving, PDF render, status filter)
+ * have something real to render, which is most of what local verification can
+ * actually check.
+ *
+ * THE FIXTURE MUST LIE THE SAME WAY THE APPLICATION DOES, and getting that
+ * wrong wastes an afternoon looking like a product bug. `screenshot_path` is
+ * stored as an ABSOLUTE path: `resolveOwnedScreenshotPath` returns the stored
+ * value and the route serves it straight from disk, and `report-pipeline.ts`
+ * writes `path.join(reportScreenshotsDir, name)`. A relative path seeded here
+ * makes every screenshot 404 with a perfectly healthy application, which is
+ * exactly what happened the first time this was done by hand.
+ *
+ * Screenshots are generated with the bundled ffmpeg rather than copied from
+ * somewhere, so the seed is self-contained and carries no client media. Real
+ * job-site footage is client data and does not belong in a fixture.
+ *
+ * Exits 2 on any failure, never 0.
+ */
+import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+/**
+ * pnpm's node_modules is strict, so a module resolves only from the package
+ * that declares it. Resolving everything from one place fails at run time with
+ * MODULE_NOT_FOUND and looks like a missing install rather than a wrong base.
+ *
+ * `pg` is declared by @workspace/db, `bcryptjs` and `ffmpeg-static` by the API.
+ * It is `bcryptjs`, not `bcrypt`: `auth.ts` imports the pure-JS one, and a
+ * fixture hashing with a different implementation would seed a password the
+ * application cannot verify.
+ */
+const requireFromDb = createRequire(
+  path.join(REPO_ROOT, "lib/db/package.json"),
+);
+const requireFromApi = createRequire(
+  path.join(REPO_ROOT, "artifacts/api-server/package.json"),
+);
+
+const DB_PORT = Number(process.env.LOCAL_STACK_DB_PORT ?? 55432);
+const DATA_DIR =
+  process.env.LOCAL_STACK_DATA_DIR ?? path.join(REPO_ROOT, ".local-stack");
+const DATABASE_URL =
+  process.env.DATABASE_URL ??
+  `postgres://postgres:postgres@127.0.0.1:${DB_PORT}/postgres`;
+
+const EMAIL = process.env.LOCAL_STACK_EMAIL ?? "qa@local.test";
+const PASSWORD = process.env.LOCAL_STACK_PASSWORD ?? "local-stack-password";
+
+function die(message) {
+  console.error(`local-stack-seed: ${message}`);
+  process.exit(2);
+}
+
+const { Client } = requireFromDb("pg");
+const bcrypt = requireFromApi("bcryptjs");
+const ffmpeg = requireFromApi("ffmpeg-static");
+
+const uploadsRoot = path.join(DATA_DIR, "uploads-root", "uploads");
+const screenshotsDir = path.join(uploadsRoot, "screenshots");
+
+const FINDINGS = [
+  [
+    "00:00:13",
+    "Electrical Stub-Outs Need Adjustment",
+    "Serving line area",
+    "Electrical stub-outs need to be cut down to allow the counters to be installed.",
+    "NOT READY",
+    "Electrical",
+  ],
+  [
+    "00:00:17",
+    "Finished Floors Required for Counter Installation",
+    "Serving line area",
+    "Finished floors are needed before counters can be installed.",
+    "NOT READY",
+    "Flooring",
+  ],
+  [
+    "00:00:24",
+    "Hood Installation In Progress",
+    "Back of house kitchen",
+    "All three hoods are scheduled to be hung and leveled by the end of today.",
+    "PARTIALLY READY",
+    null,
+  ],
+  [
+    "00:00:34",
+    "Floor Grates Delivery Required",
+    "Kitchen floor drains",
+    "Floor grates need to be delivered so that the flooring trade can finish their floors.",
+    "NOT READY",
+    "Flooring",
+  ],
+  [
+    "00:01:09",
+    "Plumbing Rough-In Needs Attention",
+    "Prep area plumbing",
+    "The plumbing area needs to be addressed.",
+    "NOT READY",
+    "Plumbing",
+  ],
+];
+
+const client = new Client({ connectionString: DATABASE_URL });
+try {
+  await client.connect();
+} catch (err) {
+  die(
+    `cannot reach the database at ${DATABASE_URL}\n  Is scripts/local-stack.mjs running? (${err.message})`,
+  );
+}
+
+try {
+  const { rows: existing } = await client.query(
+    "SELECT id FROM users WHERE email = $1",
+    [EMAIL],
+  );
+  if (existing.length) {
+    console.log(`local-stack-seed: ${EMAIL} already exists, leaving it alone`);
+  }
+
+  const userId = existing.length
+    ? existing[0].id
+    : (
+        await client.query(
+          "INSERT INTO users (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id",
+          [EMAIL, "Local Stack", await bcrypt.hash(PASSWORD, 12)],
+        )
+      ).rows[0].id;
+
+  const projectId = (
+    await client.query("INSERT INTO projects (name) VALUES ($1) RETURNING id", [
+      "Local stack demo site",
+    ])
+  ).rows[0].id;
+
+  const reportId = (
+    await client.query(
+      `INSERT INTO reports (project_id, walkthrough_date, summary, overall_status, action_items_for_gc, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [
+        projectId,
+        "2026-07-17",
+        "Seeded by scripts/local-stack-seed.mjs. Not a real inspection.",
+        "NOT READY",
+        JSON.stringify([
+          "Cut down the electrical stub-outs.",
+          "Deliver the floor grates.",
+        ]),
+        userId,
+      ],
+    )
+  ).rows[0].id;
+
+  const reportDir = path.join(screenshotsDir, `report_${reportId}`);
+  fs.mkdirSync(reportDir, { recursive: true });
+
+  let order = 0;
+  for (const [ts, title, location, description, status, trade] of FINDINGS) {
+    order += 1;
+    const file = path.join(reportDir, `frame_${order}.jpg`);
+    try {
+      // A distinct, obviously-synthetic frame per finding, so a wrong image is
+      // visible rather than plausible.
+      execFileSync(
+        ffmpeg,
+        [
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          `testsrc2=size=1080x1920:rate=1:duration=1,drawbox=t=fill:c=black@0.${order}`,
+          "-frames:v",
+          "1",
+          "-q:v",
+          "3",
+          file,
+          "-y",
+        ],
+        { timeout: 20_000 },
+      );
+    } catch (err) {
+      die(
+        `could not generate a fixture frame with the bundled ffmpeg: ${err.message}`,
+      );
+    }
+    if (!fs.existsSync(file))
+      die(`ffmpeg reported success but ${file} is missing`);
+
+    await client.query(
+      `INSERT INTO findings
+         (report_id, finding_order, "timestamp", title, location, description, status, trade, screenshot_path, source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'ai')`,
+      // ABSOLUTE, matching report-pipeline.ts. See the header.
+      [reportId, order, ts, title, location, description, status, trade, file],
+    );
+  }
+
+  console.log(
+    [
+      "",
+      "  Seeded.",
+      `    sign in   ${EMAIL} / ${PASSWORD}`,
+      `    report    /reports/${reportId}  (${order} findings, ${order} screenshots)`,
+      "",
+    ].join("\n"),
+  );
+} catch (err) {
+  die(err.stack ?? String(err));
+} finally {
+  await client.end();
+}

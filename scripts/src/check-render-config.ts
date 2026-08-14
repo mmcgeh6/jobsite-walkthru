@@ -72,7 +72,8 @@ export interface Violation {
     | "deploy-trigger"
     | "ambiguous-scalar"
     | "dangling-ref"
-    | "immutable-field";
+    | "immutable-field"
+    | "local-only-var";
   message: string;
 }
 
@@ -547,6 +548,76 @@ export function checkHeaderValues(services: unknown): Violation[] {
  * toggle cannot express "after". A service that does not state its trigger here
  * is one Render is free to deploy on its own schedule, racing that workflow.
  */
+/**
+ * Variables that exist ONLY to make the local stack work, and would do damage
+ * in a deployed service.
+ *
+ * `DATABASE_POOL_MAX` is the whole reason this check exists. `scripts/local-stack.mjs`
+ * sets it to 1, because PGlite's socket server accepts a single connection.
+ * The same variable on Render would serialise every request in the product
+ * behind one socket: not an error, not a failed deploy, just a product that
+ * gets slower under load with nothing in the logs to say why. It replaced a
+ * hand-edit of `lib/db/src/index.ts` precisely so nobody has to remember to
+ * revert anything, and this is the other half of that trade.
+ *
+ * Add to this set any variable whose correct production value is "absent".
+ */
+export const LOCAL_ONLY_VARS: ReadonlySet<string> = new Set([
+  "DATABASE_POOL_MAX",
+]);
+
+/**
+ * Refuse a local-only variable anywhere in the blueprint.
+ *
+ * Checked by KEY rather than by value, because every way of supplying it is
+ * equally harmful: a literal, a sync: false placeholder, or a value pulled from
+ * a group. The variable being named here at all is the defect.
+ */
+export function checkLocalOnlyVars(doc: Blueprint): Violation[] {
+  const violations: Violation[] = [];
+
+  const scan = (owner: string, envVars: unknown) => {
+    if (!Array.isArray(envVars)) return;
+    envVars.forEach((raw) => {
+      if (!isMapping(raw)) return;
+      const key = safeKey((raw as { key?: unknown }).key);
+      if (key === null || !LOCAL_ONLY_VARS.has(key)) return;
+      violations.push({
+        check: "local-only-var",
+        message:
+          `${owner} declares '${key}', which exists only for the local stack.\n` +
+          `  In a deployed service this is silent damage rather than a failure: DATABASE_POOL_MAX\n` +
+          `  pins the connection pool, so the product serialises behind one socket and nothing in\n` +
+          `  the logs says so.\n` +
+          `  Fix: remove it here. scripts/local-stack.mjs sets it for the local run only.`,
+      });
+    });
+  };
+
+  const services = (doc as { services?: unknown }).services;
+  if (Array.isArray(services)) {
+    services.forEach((raw, index) => {
+      if (!isMapping(raw)) return;
+      scan(label(raw as Service, "services", index), (raw as Service).envVars);
+    });
+  }
+
+  const groups = (doc as { envVarGroups?: unknown }).envVarGroups;
+  if (Array.isArray(groups)) {
+    groups.forEach((raw, index) => {
+      if (!isMapping(raw)) return;
+      const named = raw as { name?: unknown; envVars?: unknown };
+      const shown =
+        typeof named.name === "string" && NAME_PATTERN.test(named.name)
+          ? `envVarGroup '${named.name}'`
+          : `envVarGroups[${index}]`;
+      scan(shown, named.envVars);
+    });
+  }
+
+  return violations;
+}
+
 export function checkDeployTrigger(services: unknown): Violation[] {
   const violations: Violation[] = [];
   if (!Array.isArray(services)) return violations;
@@ -786,6 +857,7 @@ export function checkRenderConfig(text: string): Violation[] {
     ...checkUnownedValues(parsed),
     ...checkHeaderValues(parsed.services),
     ...checkDeployTrigger(parsed.services),
+    ...checkLocalOnlyVars(parsed),
     ...checkAmbiguousScalars(text),
     ...checkDanglingRefs(parsed),
     ...checkImmutableFields(parsed.databases),
