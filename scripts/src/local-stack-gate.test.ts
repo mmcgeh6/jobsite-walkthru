@@ -116,3 +116,41 @@ describe("local-stack reports the exit code it documents", () => {
     expect(result.stderr).toContain("does not exist");
   });
 });
+
+describe("local-stack rejects a bad port where it reads it", () => {
+  /**
+   * `Number("nope")` is NaN, which used to travel: into the connection URL as a
+   * literal "NaN" and into `net.connect`, surfacing much later as an opaque
+   * driver error or a wait that never ends.
+   *
+   * The second case is a defect introduced BY the first fix and caught by
+   * running it. This validation happens at module load, and `die` reaches
+   * `shuttingDown`, which is a `let` that was still declared below it. A bad
+   * port printed the right message and then died of a ReferenceError with exit
+   * 1, so the contract was broken by the code meant to enforce it. These assert
+   * the exit code as well as the message for exactly that reason.
+   */
+  it.each([
+    ["nope", "not a number"],
+    ["99999", "out of range"],
+    ["0", "below the first valid port"],
+    ["-1", "negative"],
+  ])("exits 2 for LOCAL_STACK_DB_PORT=%s (%s)", (value) => {
+    const result = run(STACK, { LOCAL_STACK_DB_PORT: value });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("LOCAL_STACK_DB_PORT");
+    expect(result.stderr).not.toContain("ReferenceError");
+  });
+
+  it("names the port variable, not the URL, when the seed's port is bad", () => {
+    // The seed builds its default URL from this port. Before validation it
+    // failed with "LOCAL_STACK_DATABASE_URL is not a URL", blaming a variable
+    // the caller had not set.
+    const result = run(SEED, { LOCAL_STACK_DB_PORT: "nope" });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("LOCAL_STACK_DB_PORT");
+    expect(result.stderr).not.toContain("LOCAL_STACK_DATABASE_URL");
+  });
+});

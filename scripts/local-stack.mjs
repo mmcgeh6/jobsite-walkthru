@@ -51,9 +51,40 @@ const REPO_ROOT = path.resolve(
   "..",
 );
 
-const DB_PORT = Number(process.env.LOCAL_STACK_DB_PORT ?? 55432);
-const API_PORT = Number(process.env.LOCAL_STACK_API_PORT ?? 5001);
-const WEB_PORT = Number(process.env.LOCAL_STACK_WEB_PORT ?? 5173);
+const children = [];
+let shuttingDown = false;
+
+/**
+ * A port, rejected at the point it is read rather than downstream.
+ *
+ * `Number("nope")` is NaN, and NaN travels a long way before it complains:
+ * into the connection URL as a literal "NaN", where drizzle fails with an
+ * opaque driver error, and into `net.connect`, which then never succeeds. A
+ * script whose stated contract is "exit 2 when it cannot run" should not
+ * degrade into an unrelated error several steps later.
+ *
+ * ORDER MATTERS HERE and the first version got it wrong. This runs at module
+ * load, so everything `die` touches must already be initialised. Function
+ * declarations hoist, so reaching `die` from here is fine, but `shuttingDown`
+ * is a `let` and was still in its temporal dead zone: a bad port produced a
+ * ReferenceError and exit 1 instead of the message and exit 2 it had just
+ * printed. The mutable state is declared above for that reason.
+ */
+function port(envName, fallback) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    die(
+      `${envName} must be a port between 1 and 65535, not ${JSON.stringify(raw)}.`,
+    );
+  }
+  return parsed;
+}
+
+const DB_PORT = port("LOCAL_STACK_DB_PORT", 55432);
+const API_PORT = port("LOCAL_STACK_API_PORT", 5001);
+const WEB_PORT = port("LOCAL_STACK_WEB_PORT", 5173);
 const DATA_DIR =
   process.env.LOCAL_STACK_DATA_DIR ?? path.join(REPO_ROOT, ".local-stack");
 const DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:${DB_PORT}/postgres`;
@@ -81,9 +112,6 @@ const DROPBOX_VARS = [
   "DROPBOX_ROOT_FOLDER",
   "DROPBOX_SYNC_EPOCH",
 ];
-
-const children = [];
-let shuttingDown = false;
 
 /**
  * Stop, with the exit code the caller will actually see.
@@ -194,13 +222,12 @@ async function startDatabase() {
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
   `;
-  const child = track(
+  track(
     spawn(process.execPath, ["--input-type=module", "--eval", source], {
-      stdio: ["ignore", "pipe", "inherit"],
+      stdio: ["ignore", "inherit", "inherit"],
     }),
     "database",
   );
-  child.stdout.setEncoding("utf8");
   await waitForPort(DB_PORT, "database");
   console.log(
     `local-stack: database on ${DB_PORT} (wire protocol, real pg driver)`,

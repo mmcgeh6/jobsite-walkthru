@@ -921,7 +921,7 @@ describe("checkLocalOnlyVars", () => {
       services: [
         { name: "api", envVars: [{ key: "DATABASE_POOL_MAX", value: "1" }] },
       ],
-    } as never);
+    });
 
     expect(violations).toHaveLength(1);
     expect(violations[0].check).toBe("local-only-var");
@@ -935,7 +935,7 @@ describe("checkLocalOnlyVars", () => {
       services: [
         { name: "api", envVars: [{ key: "DATABASE_POOL_MAX", sync: false }] },
       ],
-    } as never);
+    });
 
     expect(violations).toHaveLength(1);
   });
@@ -945,7 +945,7 @@ describe("checkLocalOnlyVars", () => {
       envVarGroups: [
         { name: "shared", envVars: [{ key: "DATABASE_POOL_MAX", value: "1" }] },
       ],
-    } as never);
+    });
 
     expect(violations).toHaveLength(1);
     expect(violations[0].message).toContain("shared");
@@ -962,7 +962,7 @@ describe("checkLocalOnlyVars", () => {
           ],
         },
       ],
-    } as never);
+    });
 
     expect(violations).toEqual([]);
   });

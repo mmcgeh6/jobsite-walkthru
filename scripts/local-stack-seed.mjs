@@ -48,7 +48,25 @@ const requireFromApi = createRequire(
   path.join(REPO_ROOT, "artifacts/api-server/package.json"),
 );
 
-const DB_PORT = Number(process.env.LOCAL_STACK_DB_PORT ?? 55432);
+/**
+ * Validated where it is read. `Number("nope")` is NaN, which builds the URL
+ * `postgres://postgres:postgres@127.0.0.1:NaN/postgres`; `new URL` then rejects
+ * that and the script blames LOCAL_STACK_DATABASE_URL, a variable the caller
+ * may never have set. An error naming the wrong knob is worse than no error.
+ */
+function port(envName, fallback) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    die(
+      `${envName} must be a port between 1 and 65535, not ${JSON.stringify(raw)}.`,
+    );
+  }
+  return parsed;
+}
+
+const DB_PORT = port("LOCAL_STACK_DB_PORT", 55432);
 const DATA_DIR =
   process.env.LOCAL_STACK_DATA_DIR ?? path.join(REPO_ROOT, ".local-stack");
 /**
