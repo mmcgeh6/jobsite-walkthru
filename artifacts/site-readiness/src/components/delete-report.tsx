@@ -4,6 +4,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Trash2 } from "lucide-react";
 import { format } from "date-fns";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/hooks/use-toast";
+import { isConflict } from "@/lib/api-errors";
 import {
   useDeleteReport,
   getGetReportQueryKey,
@@ -35,8 +37,14 @@ import {
  * and a revision that has moved are indistinguishable to the caller and both
  * answer 409.
  *
- * Its confirmation cannot be reached by a mis-tap on the way to something else,
- * because it is the last thing in the column with nothing below it.
+ * Its confirmation is out of the way, though only on a wide screen, and the
+ * difference is worth stating because the first version of this comment claimed
+ * the guarantee outright. The wrapping section is a three-column grid on md and
+ * up, where this really is the last thing in the sidebar. On a phone the grid
+ * collapses to one column in DOM order, so it sits between the metadata panel
+ * and the Findings Log a PM opens the report to read, in the scroll path on
+ * every visit. On that device the two-tap confirmation is what carries the
+ * safety, not the placement. Raised by the frontend specialist.
  */
 export function DeleteReportSection({ report }: { report: Report }) {
   const [confirming, setConfirming] = useState(false);
@@ -44,6 +52,7 @@ export function DeleteReportSection({ report }: { report: Report }) {
   const confirmRef = useRef<HTMLButtonElement>(null);
   const deleteRef = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
+  const { toast } = useToast();
   const messageId = useId();
 
   const { mutate, isPending, isError, error, reset } = useDeleteReport({
@@ -65,6 +74,23 @@ export function DeleteReportSection({ report }: { report: Report }) {
           queryKey: getGetReportStatsQueryKey(),
         });
         queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
+        // Announced BEFORE the navigation, and this is the one transition in
+        // the component with no focus catch, because there is nothing left to
+        // focus: the whole page unmounts. A sighted PM sees the dashboard
+        // arrive; without this a screen reader user gets silence and a list one
+        // item shorter, which is indistinguishable from a delete that failed.
+        //
+        // The Toaster is mounted in App.tsx OUTSIDE the router, so it survives
+        // the route change and Radix's announcer speaks it. That is what makes
+        // a toast the right instrument here rather than anything rendered by
+        // this component, which is about to stop existing. The finding delete
+        // does not need this: it stays mounted and announces through
+        // report-detail.tsx, whose comment states the rule this would have
+        // broken. Raised by the frontend specialist.
+        toast({
+          title: `Deleted the report for ${report.project_name}.`,
+          description: "Its PDF and screenshots went with it.",
+        });
         // Replace rather than push. The page behind this one is the report that
         // no longer exists, so leaving it in history puts a dead route one Back
         // gesture away, which on a phone is the most reachable control there
@@ -78,10 +104,39 @@ export function DeleteReportSection({ report }: { report: Report }) {
   // save on this page replaces the report object, and a confirmation naming a
   // walkthrough date somebody has just corrected is asking the PM to confirm
   // something that is no longer on screen.
+  //
+  // The in-flight skip is INERT on the installed React Query, and that is
+  // measured rather than assumed. Review raised it as a live defect: reset()
+  // during a pending mutation was said to detach the observer, flip isPending
+  // to false, and take the spinner, the label and the disabled reason with it,
+  // opening the double-tap guard. Removing the skip and re-running this
+  // component's suite leaves all 20 green, including the test that asserts the
+  // disabled reason is still on screen after the report object is replaced
+  // mid-request. So reset() does not clear the pending state here.
+  //
+  // It stays for the same reason the redundant equality check in
+  // report-artifacts.ts stays: it is one line, the hazard it describes is real
+  // if that behaviour ever changes, and an effect about the report changing has
+  // no business resetting a mutation it is not about. Labelled rather than
+  // quietly kept, so nobody reads it as covered.
+  //
+  // The identity is tracked in a ref rather than left to the dependency array,
+  // and that is a correction rather than a flourish. Adding `isPending` to the
+  // deps makes the effect run again the moment the request SETTLES, so a failed
+  // delete had its error wiped by `reset()` before it could be rendered and the
+  // PM was told nothing at all. Caught by the failure tests in this component's
+  // own suite. Comparing the report object is what keeps the effect about the
+  // report changing, which is the only thing it was ever for.
+  const lastReport = useRef(report);
   useEffect(() => {
+    if (lastReport.current === report) return;
+    // Deal with it once the request settles, not during. Leaving lastReport
+    // unchanged here is what makes this effect run again when isPending drops.
+    if (isPending) return;
+    lastReport.current = report;
     setConfirming(false);
     reset();
-  }, [report, reset]);
+  }, [report, reset, isPending]);
 
   useEffect(() => {
     if (confirming) confirmRef.current?.focus();
@@ -102,6 +157,15 @@ export function DeleteReportSection({ report }: { report: Report }) {
   // Non-null exactly when the PDF has reached the client's Dropbox folder. The
   // report response already carries it, so saying this costs no request.
   const deliveredAt = report.dropbox_sync?.synced_at ?? null;
+  // Never delivered, but on its way. `off`, `excluded` and `stuck` are all
+  // states where nothing is going to arrive on its own, so they say nothing
+  // extra; these two are the ones a delete silently cancels. Keyed off the
+  // same vocabulary dropbox-delivery.tsx renders, so the two panels sitting in
+  // one column cannot tell a PM different things.
+  const queued =
+    deliveredAt === null &&
+    (report.dropbox_sync?.state === "pending" ||
+      report.dropbox_sync?.state === "retrying");
 
   // Outside the confirming branch, for the reason the finding delete gives:
   // `confirming` is cleared before the request goes out, so a failure notice
@@ -174,26 +238,47 @@ export function DeleteReportSection({ report }: { report: Report }) {
         id={messageId}
         className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 space-y-2"
       >
-        <p>
+        {/* break-words because project_name is free text a PM typed during an
+            upload. Every other place this page prints it carries the same rule;
+            without it an unbroken jobsite name pushes the single-column phone
+            layout wide, and there is no overflow-hidden here to clip it. */}
+        <p className="break-words">
           Delete the report for {report.project_name}
           {report.walkthrough_date ? ` from ${report.walkthrough_date}` : ""},
           with {report.findings.length}{" "}
           {report.findings.length === 1 ? "finding" : "findings"}? This cannot
           be undone.
         </p>
+        {/* "go with it", not "are removed from the server". The sweep is best
+            effort and runs after the commit: a refused or failed path is logged
+            and the route still answers 204, so the stronger sentence is a
+            guarantee the server does not make. There is no partial state a PM
+            could act on either, which is why this softens rather than reports.
+            Raised by the frontend specialist. */}
+        <p>Its PDF and screenshots go with it.</p>
+        {/* The Dropbox sentence, and it has THREE cases rather than two.
+            Delivered is the obvious one. The one that was missing is a report
+            still QUEUED: the delivery panel directly above this says "Queued to
+            be sent to Dropbox", the delete silently cancels that queue because
+            the tracking row cascades away, and the PM would have deleted
+            believing the contractor was still going to receive it. Raised by
+            the frontend specialist. */}
         {deliveredAt ? (
           // Stated before the tap, not after. A PM who has already sent this to
           // a general contractor is entitled to know that our copy is the only
           // one going, and the honest thing to say is that we cannot take
           // theirs back rather than implying we might.
           <p>
-            This report was delivered to Dropbox on{" "}
-            {formatDelivery(deliveredAt)}. That copy stays where it is. Deleting
-            here removes only our record of it.
+            The copy delivered to Dropbox on {formatDelivery(deliveredAt)} stays
+            where it is. Deleting here does not reach into the contractor&apos;s
+            folder.
           </p>
-        ) : (
-          <p>Its PDF and screenshots are removed from the server too.</p>
-        )}
+        ) : queued ? (
+          <p>
+            This report is still queued for Dropbox. Deleting it cancels that,
+            and the contractor will not receive it.
+          </p>
+        ) : null}
       </div>
       {failure}
       <div className="flex flex-wrap gap-2">
@@ -204,7 +289,6 @@ export function DeleteReportSection({ report }: { report: Report }) {
             setConfirming(false);
             reset();
           }}
-          disabled={isPending}
           className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
         >
           Cancel
@@ -243,20 +327,4 @@ export function DeleteReportSection({ report }: { report: Report }) {
 function formatDelivery(value: string): string {
   const at = new Date(value);
   return Number.isNaN(at.getTime()) ? "an earlier date" : format(at, "PPP");
-}
-
-/**
- * Did this fail because the report moved, or is already gone?
- *
- * Read structurally rather than through the client's ApiError, which the
- * package does not re-export. Duplicated from report-editors.tsx rather than
- * shared: hoisting it into a module both files import is the right cleanup and
- * it belongs to whichever card next touches both, not to this one.
- */
-function isConflict(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { status?: unknown }).status === 409
-  );
 }

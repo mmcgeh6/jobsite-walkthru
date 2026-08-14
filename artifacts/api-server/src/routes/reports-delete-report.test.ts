@@ -34,6 +34,8 @@ let queryResults: unknown[][] = [];
 let queryIndex = 0;
 /** Run at the instant the fake transaction is about to commit. */
 let beforeCommit: (() => void) | null = null;
+/** Index of a query that should reject, or null. */
+let throwOnQuery: number | null = null;
 let returningResults: unknown[][] = [];
 let returningIndex = 0;
 const builderCalls: string[] = [];
@@ -149,8 +151,18 @@ vi.mock("@workspace/db", () => {
       return c;
     };
     c.returning = () => returningResults[returningIndex++] ?? [];
-    c.then = (resolve: (v: unknown) => void) =>
-      resolve(queryResults[queryIndex++] ?? []);
+    c.then = (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => {
+      const index = queryIndex++;
+      // Lets a test fail ONE chosen query rather than the whole fake. Counted
+      // from the transaction's own reads, so `throwOnQuery = 1` is the first
+      // statement after the commit.
+      if (throwOnQuery !== null && index === throwOnQuery) {
+        return reject
+          ? reject(new Error("connection lost"))
+          : resolve(queryResults[index] ?? []);
+      }
+      return resolve(queryResults[index] ?? []);
+    };
     return c;
   };
 
@@ -188,6 +200,13 @@ vi.mock("@workspace/db", () => {
   };
 });
 
+const logCalls = {
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+  debug: vi.fn(),
+};
+
 let app: express.Express;
 let tempDataDir: string;
 let PDFS_DIR: string;
@@ -203,12 +222,14 @@ beforeAll(async () => {
   app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as unknown as { log: Record<string, () => void> }).log = {
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-      debug: () => {},
-    };
+    // vi.fn(), not no-ops. The route calls its audit line "the only record that
+    // this report ever existed", and with silent stubs deleting the whole
+    // req.log.info block left every test here green. Same for the warn line
+    // that names refused paths: without it a containment guard firing on every
+    // delete reads exactly like a clean sweep. Raised by the testing
+    // specialist.
+    (req as unknown as { log: Record<string, ReturnType<typeof vi.fn>> }).log =
+      logCalls;
     next();
   });
   app.use(router);
@@ -216,6 +237,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   beforeCommit = null;
+  throwOnQuery = null;
+  for (const fn of Object.values(logCalls)) fn.mockClear();
   queryResults = [];
   queryIndex = 0;
   returningResults = [];
@@ -341,6 +364,77 @@ describe("DELETE /:reportId", () => {
     await request(app).delete("/5").send({ expected_revision: 3 });
 
     expect(builderCalls).toContain("tx:where:findings.reportId = 5");
+  });
+});
+
+describe("the audit trail, which is the only record the report existed", () => {
+  it("records what was destroyed, before anything else can fail", async () => {
+    const pdf = writeFile(path.join(PDFS_DIR, "report_5.pdf"));
+    const shot = writeFile(
+      path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
+    );
+
+    queryResults = [[{ screenshotPath: shot }]];
+    returningResults = [deletedRow(pdf)];
+
+    await request(app).delete("/5").send({ expected_revision: 3 });
+
+    const audit = logCalls.info.mock.calls.find(
+      (call) => call[1] === "deleted a report",
+    );
+    expect(audit).toBeDefined();
+    expect(audit?.[0]).toMatchObject({
+      reportId: 5,
+      projectId: 4,
+      createdBy: 3,
+      deletedStatus: "NOT READY",
+      findingCount: 1,
+      // The paths, and this is the half that was missing. They lived only in
+      // the rows the transaction just deleted, so after a sweep that threw
+      // there is otherwise nothing left that can find the orphaned files.
+      pdfPath: pdf,
+      screenshotPaths: [shot],
+    });
+  });
+
+  it("names the paths it refused, so a guard firing does not read as a clean sweep", async () => {
+    const outside = writeFile(path.join(tempDataDir, "not-ours.pdf"));
+
+    queryResults = [[]];
+    returningResults = [deletedRow(outside)];
+
+    await request(app).delete("/5").send({ expected_revision: 3 });
+
+    const warn = logCalls.warn.mock.calls.find((call) =>
+      String(call[1]).includes("left some artifacts"),
+    );
+    expect(warn).toBeDefined();
+    expect(warn?.[0]).toMatchObject({
+      reportId: 5,
+      refused: [{ path: outside, reason: "outside-pdfs-dir" }],
+    });
+  });
+
+  it("still answers 204 when the sweep itself throws", async () => {
+    // The route's comment says nothing in the sweep can change the response.
+    // That was a claim until this test; the sweep's own database queries can
+    // reject, and answering anything but success would tell a PM the opposite
+    // of the truth about a delete that already committed.
+    const shot = writeFile(
+      path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
+    );
+    queryResults = [[{ screenshotPath: shot }]];
+    returningResults = [deletedRow(null)];
+    throwOnQuery = 1; // the first post-commit reference query
+
+    const res = await request(app).delete("/5").send({ expected_revision: 3 });
+
+    expect(res.status).toBe(204);
+    expect(
+      logCalls.error.mock.calls.some((call) =>
+        String(call[1]).includes("could not sweep"),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -477,6 +571,29 @@ describe("rejected before anything is read", () => {
     expect(res.status).toBe(400);
     expect(builderCalls).toEqual([]);
   });
+
+  it.each([
+    ["2.5", 2.5, "a fraction"],
+    ["1e21", 1e21, "an exponent beyond int4"],
+    ["3000000000", 3000000000, "above the int4 ceiling"],
+  ])(
+    "400s expected_revision %s (%s) before any statement runs",
+    async (_label, value) => {
+      // The generated zod is `number().min(1)`, which accepts every one of
+      // these, so `isUsableRevision` is the only thing between them and the
+      // delete statement. Deleting that guard left this whole file green until
+      // these three cases existed. A fraction never matches a revision column
+      // and would answer 409 forever; a value above int4 makes Postgres raise,
+      // which the outer catch turns into a 500 on the one irreversible
+      // operation in the product. Raised by the testing specialist.
+      const res = await request(app)
+        .delete("/5")
+        .send({ expected_revision: value });
+
+      expect(res.status).toBe(400);
+      expect(builderCalls).toEqual([]);
+    },
+  );
 
   it("400s a body naming a field this operation does not take", async () => {
     const res = await request(app)

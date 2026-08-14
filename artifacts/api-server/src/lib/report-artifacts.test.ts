@@ -40,7 +40,7 @@ afterAll(() => {
 
 /** Nothing survives unless a test says so. */
 const referencesNothing = {
-  isStillReferenced: async () => false,
+  isDirectoryStillReferenced: async () => false,
   isFileStillReferenced: async () => false,
 };
 
@@ -334,7 +334,7 @@ describe("an artifact another report still points at", () => {
     const result = await sweepReportArtifacts(
       { pdfPath: pdf, screenshotPaths: [shot] },
       {
-        isStillReferenced: async () => false,
+        isDirectoryStillReferenced: async () => false,
         isFileStillReferenced: async () => true,
       },
     );
@@ -357,10 +357,115 @@ describe("an artifact another report still points at", () => {
 
     await sweepReportArtifacts(
       { pdfPath: null, screenshotPaths: [shot] },
-      { isStillReferenced: async () => false, isFileStillReferenced },
+      { isDirectoryStillReferenced: async () => false, isFileStillReferenced },
     );
 
     expect(isFileStillReferenced).toHaveBeenCalledWith(shot);
+  });
+});
+
+describe("guards that only fire on a shape the happy path never reaches", () => {
+  it("refuses a link that stays INSIDE the tree but points at another report", async () => {
+    // The escape containment cannot see, because it never leaves the root.
+    // `<screenshots>/report_link` pointing at `<screenshots>/report_victim`
+    // passes every containment check, and then both reference predicates
+    // compare the LEXICAL path against the database, where the victim's rows
+    // hold their own directory. Both answer "free" and a live report's
+    // screenshot is unlinked. Demonstrated by the security specialist against
+    // the version before this check existed.
+    const victimDir = path.join(SCREENSHOTS_DIR, "report_victim");
+    const victim = writeFile(path.join(victimDir, "frame_1.jpg"));
+    const link = path.join(SCREENSHOTS_DIR, "report_link");
+    fs.symlinkSync(victimDir, link, "dir");
+
+    const stored = path.join(link, "frame_1.jpg");
+    const result = await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [stored] },
+      referencesNothing,
+    );
+
+    expect(result.refused).toEqual([
+      { path: stored, reason: "resolves-elsewhere" },
+    ]);
+    expect(result.removedFiles).toEqual([]);
+    expect(fs.existsSync(victim)).toBe(true);
+    expect(fs.existsSync(victimDir)).toBe(true);
+  });
+
+  it("keeps a MIXED directory when one of its files was refused", async () => {
+    // The only shape the directory veto is for, and the shape the file-level
+    // test does NOT reach. When every file in a directory is refused, the
+    // directory is never a candidate at all and the veto is redundant. It earns
+    // its place here: one file removed, one refused, so the directory becomes a
+    // candidate AND must not be taken.
+    const dir = path.join(SCREENSHOTS_DIR, "report_mixed");
+    const mine = writeFile(path.join(dir, "mine.jpg"));
+    const theirs = writeFile(path.join(dir, "theirs.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [mine, theirs] },
+      {
+        isDirectoryStillReferenced: async () => false,
+        isFileStillReferenced: async (file) => file === theirs,
+      },
+    );
+
+    expect(result.removedFiles).toEqual([mine]);
+    expect(result.refused).toEqual([
+      { path: theirs, reason: "still-referenced" },
+    ]);
+    expect(result.removedDirectories).toEqual([]);
+    expect(fs.existsSync(theirs)).toBe(true);
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it("keeps the directory when a removal FAILED, and says so", async () => {
+    // The refusal that used to be recorded and then ignored. `unlink` on a
+    // directory fails with EISDIR, the path was pushed as removal-failed, and
+    // the recursive removal took it anyway one loop later with force:true
+    // swallowing the complaint. The log said the sweep had left artifacts on
+    // disk while it had removed them. Any errno that leaves the file in place
+    // reaches the same outcome.
+    const dir = path.join(SCREENSHOTS_DIR, "report_eisdir");
+    const stored = path.join(dir, "subdir");
+    fs.mkdirSync(stored, { recursive: true });
+    const inside = writeFile(path.join(stored, "kept.jpg"));
+
+    const result = await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [stored] },
+      referencesNothing,
+    );
+
+    expect(result.refused).toHaveLength(1);
+    expect(result.refused[0].path).toBe(stored);
+    expect(result.refused[0].reason).toBe("removal-failed");
+    expect(result.refused[0].detail).toMatch(/EISDIR/);
+    expect(result.removedDirectories).toEqual([]);
+    // The assertion the old version failed: refused means still there.
+    expect(fs.existsSync(stored)).toBe(true);
+    expect(fs.existsSync(inside)).toBe(true);
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it("survives a stored path whose parent is a plain file", async () => {
+    // Asserted for what it actually guarantees, not for the branch it looks
+    // like it should reach. `unlink` fails ENOTDIR, the path is refused, the
+    // refusal vetoes the directory, and nothing is destroyed. It never reaches
+    // the `not-a-real-directory` check, which is why that branch is documented
+    // in the source as unreachable rather than tested here.
+    const impostor = writeFile(path.join(SCREENSHOTS_DIR, "report_file"));
+    const stored = path.join(impostor, "f1.jpg");
+
+    const result = await sweepReportArtifacts(
+      { pdfPath: null, screenshotPaths: [stored] },
+      referencesNothing,
+    );
+
+    expect(result.refused).toHaveLength(1);
+    expect(result.refused[0].reason).toBe("removal-failed");
+    expect(result.removedDirectories).toEqual([]);
+    expect(fs.existsSync(impostor)).toBe(true);
+    expect(fs.readFileSync(impostor, "utf8")).toBe("x");
   });
 });
 
@@ -370,13 +475,13 @@ describe("a directory another report still points into", () => {
     const mine = writeFile(path.join(shared, "mine.jpg"));
     const theirs = writeFile(path.join(shared, "theirs.jpg"));
 
-    const isStillReferenced = vi.fn(async () => true);
+    const isDirectoryStillReferenced = vi.fn(async () => true);
     const result = await sweepReportArtifacts(
       { pdfPath: null, screenshotPaths: [mine] },
-      { isStillReferenced, isFileStillReferenced: async () => false },
+      { isDirectoryStillReferenced, isFileStillReferenced: async () => false },
     );
 
-    expect(isStillReferenced).toHaveBeenCalledWith(shared);
+    expect(isDirectoryStillReferenced).toHaveBeenCalledWith(shared);
     expect(result.refused).toEqual([
       { path: shared, reason: "still-referenced" },
     ]);
@@ -390,14 +495,14 @@ describe("a directory another report still points into", () => {
       writeFile(path.join(dir, `${n}.jpg`)),
     );
 
-    const isStillReferenced = vi.fn(async () => false);
+    const isDirectoryStillReferenced = vi.fn(async () => false);
     await sweepReportArtifacts(
       { pdfPath: null, screenshotPaths: shots },
-      { isStillReferenced, isFileStillReferenced: async () => false },
+      { isDirectoryStillReferenced, isFileStillReferenced: async () => false },
     );
 
     // A per-finding query would be three round trips to answer one question,
     // on a route already holding a report's worth of work.
-    expect(isStillReferenced).toHaveBeenCalledTimes(1);
+    expect(isDirectoryStillReferenced).toHaveBeenCalledTimes(1);
   });
 });

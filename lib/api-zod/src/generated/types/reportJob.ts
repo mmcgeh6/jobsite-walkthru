@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.11.0
+ * OpenAPI spec version: 0.12.0
  */
 import type { ReportJobStage } from './reportJobStage';
 import type { ReportJobStatus } from './reportJobStatus';

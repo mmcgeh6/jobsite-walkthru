@@ -3,6 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { getGetReportQueryKey, type Report } from "@workspace/api-client-react";
 import { DeleteReportSection } from "./delete-report";
+import { Toaster } from "@/components/ui/toaster";
 import {
   errorResponse,
   jsonResponse,
@@ -83,6 +84,19 @@ const baseReport: Report = {
   updated_at: "2026-02-01T00:00:00.000Z",
   updated_by: 3,
   updated_by_name: "Garrett Harman",
+};
+
+/** Queued for Dropbox, never delivered. What a delete silently cancels. */
+const queuedForDropbox: Report = {
+  ...baseReport,
+  dropbox_sync: {
+    state: "pending",
+    synced_at: null,
+    has_stale_copy: false,
+    next_attempt_at: null,
+    can_push: false,
+    push_unavailable_reason: "Already queued.",
+  },
 };
 
 const delivered: Report = {
@@ -166,7 +180,7 @@ describe("what the confirmation says", () => {
     expect(message).not.toHaveTextContent("1 findings");
   });
 
-  it("says the PDF and screenshots go too, when nothing was delivered", async () => {
+  it("says the PDF and screenshots go too, in every case", async () => {
     stubFetch(() => noContent());
     const user = userEvent.setup();
     renderWithClient(<DeleteReportSection report={baseReport} />);
@@ -174,7 +188,7 @@ describe("what the confirmation says", () => {
     await user.click(prime());
 
     expect(
-      screen.getByText(/PDF and screenshots are removed from the server/),
+      screen.getByText(/PDF and screenshots go with it/),
     ).toBeInTheDocument();
   });
 
@@ -191,7 +205,49 @@ describe("what the confirmation says", () => {
     // version the general contractor is holding.
     const notice = screen.getByText(/delivered to Dropbox/);
     expect(notice).toHaveTextContent("August 12th, 2026");
-    expect(notice).toHaveTextContent(/copy stays where it is/);
+    expect(notice).toHaveTextContent(/stays where it is/);
+    // The file sentence is NOT replaced by the delivery one. The PM who has
+    // already sent the report to a contractor was the one being told least
+    // about what is destroyed.
+    expect(
+      screen.getByText(/PDF and screenshots go with it/),
+    ).toBeInTheDocument();
+  });
+
+  it("warns that a queued delivery is cancelled, which is not the same as delivered", async () => {
+    // The case the first version missed entirely. The delivery panel directly
+    // above this one says "Queued to be sent to Dropbox"; deleting cancels that
+    // silently, because the tracking row cascades away with the report. A PM
+    // reading only "its files go with it" would delete believing the contractor
+    // was still going to receive it.
+    stubFetch(() => noContent());
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={queuedForDropbox} />);
+
+    await user.click(prime());
+
+    const notice = screen.getByText(/still queued for Dropbox/);
+    expect(notice).toHaveTextContent(/contractor will not receive it/);
+    // And it must not claim a delivery that never happened.
+    expect(screen.queryByText(/delivered to Dropbox/)).toBeNull();
+  });
+
+  it("says nothing extra when nothing was or is going to be delivered", async () => {
+    // off, excluded and stuck are all states where no delivery is coming on its
+    // own, so there is nothing for a delete to cancel and nothing to say. The
+    // control for the two tests above: without it, a component that printed the
+    // queued warning unconditionally would pass both.
+    stubFetch(() => noContent());
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={baseReport} />);
+
+    await user.click(prime());
+
+    expect(screen.queryByText(/still queued for Dropbox/)).toBeNull();
+    expect(screen.queryByText(/delivered to Dropbox/)).toBeNull();
+    expect(
+      screen.getByText(/PDF and screenshots go with it/),
+    ).toBeInTheDocument();
   });
 
   it("does not print Invalid Date when the delivery timestamp is unusable", async () => {
@@ -228,6 +284,33 @@ describe("after a successful delete", () => {
     await waitFor(() => expect(window.location.pathname).toBe("/"));
   });
 
+  it("announces the delete, because the page that did it unmounts", async () => {
+    // The one transition with no focus catch, because there is nothing left to
+    // focus. A sighted PM sees the dashboard arrive; without an announcement a
+    // screen reader user gets silence and a list one item shorter, which is
+    // indistinguishable from a delete that failed.
+    //
+    // The Toaster is rendered here because App.tsx mounts it OUTSIDE the
+    // router, which is exactly what makes it survive the navigation.
+    stubFetch(() => noContent());
+    const user = userEvent.setup();
+    renderWithClient(
+      <>
+        <DeleteReportSection report={baseReport} />
+        <Toaster />
+      </>,
+    );
+
+    await user.click(prime());
+    await user.click(confirm());
+
+    const announcement = await screen.findByText(
+      /Deleted the report for Perry's - Katy/,
+    );
+    expect(announcement).toBeInTheDocument();
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+  });
+
   it("does not refetch the report it just deleted", async () => {
     // Refetching is the reflex, and here it asks the server for a report that
     // has just been deleted. getReport answers 404 for a missing id, and the
@@ -251,8 +334,13 @@ describe("after a successful delete", () => {
     renderWithClient(<ObservedDelete report={baseReport} />);
 
     // The observer's own load, which has to be excluded rather than prevented.
+    // A matcher, not a bare expression: `expect(n)` with no assertion never
+    // throws, so waitFor returned on the first tick and the baseline below was
+    // captured at an arbitrary moment. Found by the testing specialist.
     await waitFor(() =>
-      expect(fetchStub.calls.filter((c) => c.method === "GET").length),
+      expect(
+        fetchStub.calls.filter((c) => c.method === "GET").length,
+      ).toBeGreaterThan(0),
     );
     await user.click(prime());
     const getsBefore = fetchStub.calls.filter((c) => c.method === "GET").length;
@@ -268,6 +356,112 @@ describe("after a successful delete", () => {
     expect(fetchStub.calls.filter((c) => c.method === "GET").length).toBe(
       getsBefore,
     );
+  });
+});
+
+describe("while the delete is in flight", () => {
+  /**
+   * A fetch that does not settle until the test says so. The in-flight state
+   * and all three focus catches were unreachable without it, and every one of
+   * them was untested: the testing specialist deleted the double-submit guard,
+   * aria-disabled, the spinner label, the disabled reason and all three focus
+   * effects in one edit and this file stayed green.
+   */
+  function heldFetch() {
+    let release!: (r: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const stub = stubFetch(() => held);
+    return { stub, release: () => release(noContent()) };
+  }
+
+  it("says what it is doing rather than going quiet", async () => {
+    const { stub, release } = heldFetch();
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={baseReport} />);
+
+    await user.click(prime());
+    await user.click(confirm());
+
+    const busy = await screen.findByRole("button", { name: /^Deleting the/ });
+    expect(busy).toHaveTextContent("Deleting report");
+    // The repo rule: a control that stops responding states why.
+    expect(
+      screen.getByText("Removing this report and its files."),
+    ).toBeInTheDocument();
+    // aria-disabled, never disabled. A disabled button cannot take focus, so
+    // the focus catch below would silently do nothing.
+    expect(busy).toHaveAttribute("aria-disabled", "true");
+    expect(busy).not.toBeDisabled();
+    expect(stub.calls).toHaveLength(1);
+    release();
+  });
+
+  it("ignores a second tap, so one delete cannot become two requests", async () => {
+    const { stub, release } = heldFetch();
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={baseReport} />);
+
+    await user.click(prime());
+    await user.click(confirm());
+    await screen.findByRole("button", { name: /^Deleting the/ });
+
+    // aria-disabled leaves the control clickable on purpose, so the guard in
+    // the handler is the only thing stopping this.
+    await user.click(screen.getByRole("button", { name: /^Deleting the/ }));
+
+    expect(stub.calls).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Delete report" })).toBeNull();
+    release();
+  });
+
+  it("keeps focus on a real control at every step", async () => {
+    const { release } = heldFetch();
+    const user = userEvent.setup();
+    renderWithClient(<DeleteReportSection report={baseReport} />);
+
+    // Priming destroys the button that was tapped. Without the catch, focus
+    // falls to <body> and a keyboard user is stranded at the top of the page.
+    await user.click(prime());
+    expect(document.activeElement).toBe(confirm());
+
+    // Cancelling destroys the confirm button the same way, and neither of the
+    // other two catches fires on that transition.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(prime());
+
+    // And starting the request destroys the confirm button again, this time
+    // with `confirming` already false.
+    await user.click(prime());
+    await user.click(confirm());
+    const busy = await screen.findByRole("button", { name: /^Deleting the/ });
+    expect(document.activeElement).toBe(busy);
+    release();
+  });
+
+  it("does not lose the in-flight state when the report object changes", async () => {
+    // The effect that drops a primed confirmation runs on every new report
+    // object. Resetting the mutation there would flip isPending to false
+    // mid-request: the spinner and the reason vanish and the double-tap guard
+    // opens. Reachable by a window-focus refetch that picks up a dropbox_sync
+    // change.
+    const { release } = heldFetch();
+    const user = userEvent.setup();
+    const { rerenderWithClient } = renderWithClient(
+      <DeleteReportSection report={baseReport} />,
+    );
+
+    await user.click(prime());
+    await user.click(confirm());
+    await screen.findByRole("button", { name: /^Deleting the/ });
+
+    rerenderWithClient(<DeleteReportSection report={{ ...baseReport }} />);
+
+    expect(
+      screen.getByText("Removing this report and its files."),
+    ).toBeInTheDocument();
+    release();
   });
 });
 

@@ -1013,8 +1013,18 @@ router.delete(
           projectId: outcome.deleted.projectId,
           createdBy: outcome.deleted.createdBy,
           deletedStatus: outcome.deleted.overallStatus,
-          deletedSummary: outcome.deleted.summary,
+          // Truncated, deliberately. This is client jobsite narrative moving
+          // from the database into the log store, which has different access
+          // control and retention and is not in the logger's redact list.
+          // Enough to recognise which report this was, not a second copy of the
+          // deliverable. Raised by the security specialist.
+          deletedSummary: outcome.deleted.summary.slice(0, 120),
           findingCount: outcome.screenshotPaths.length,
+          // The paths, because they lived ONLY in the rows this transaction
+          // just deleted. After a sweep that throws, this line is the only
+          // thing left that can find the orphaned files on the volume.
+          pdfPath: outcome.deleted.pdfPath,
+          screenshotPaths: outcome.screenshotPaths,
         },
         "deleted a report",
       );
@@ -1045,7 +1055,7 @@ router.delete(
             // recursively. Nothing writes such a value today; nothing writes a
             // shared directory either, which is the whole reason this check
             // exists. Raised by cross-model review.
-            isStillReferenced: async (directory) => {
+            isDirectoryStillReferenced: async (directory) => {
               const [row] = await db
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
@@ -1475,10 +1485,15 @@ router.patch(
  * is being removed and the body only says which revision the caller was looking
  * at. DeleteFindingBody's minProperties is 1 for the same reason.
  *
- * The finding's extracted frame is left on disk on purpose. It is the only
- * artifact proving what the PM saw, there is no undo, and nothing else in this
- * API deletes stored media. Orphaned bytes on the 10GB volume are the cheaper
- * wrong answer than destroying evidence on a mistaken tap.
+ * The finding's extracted frame is left on disk on purpose: there is no undo,
+ * and orphaned bytes on the 10GB volume are the cheaper wrong answer than
+ * destroying what the PM was looking at on a mistaken tap.
+ *
+ * The second half of that reasoning has since expired and is corrected here
+ * rather than quietly dropped. It used to say nothing else in this API deletes
+ * stored media. deleteReport (86bb9bxw2) does: it removes the report PDF and
+ * the whole report_<uuid> screenshot directory, which collects these orphans
+ * too. So a frame outlives a finding delete, not the deletion of its report.
  */
 router.delete(
   "/:reportId/findings/:findingId",

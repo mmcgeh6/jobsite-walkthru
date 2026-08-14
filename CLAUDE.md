@@ -439,8 +439,10 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   section 10, and it is here for the same reason everything else is: this is the
   only file in the repository that runs SQL against the real schema. Deleting a
   report removes its findings, its job row and its Dropbox tracking row entirely
-  through foreign keys, so `DELETE /reports/:id` issues one statement and never
-  names the other three tables. Nothing under `pnpm test` can observe that. The
+  through foreign keys, so `DELETE /reports/:id` issues one DELETE and that
+  statement names only `reports`. It reads `findings` separately beforehand, for
+  the screenshot paths, and never names `report_jobs` or `report_dropbox_syncs`
+  at all. Nothing under `pnpm test` can observe the cascade. The
   same section pins the opposite rule in the other direction: `reports.project_id`
   is RESTRICT, so deleting a PROJECT that still has reports is refused rather
   than cascaded, and the check reads the constraint NAME out of the error,

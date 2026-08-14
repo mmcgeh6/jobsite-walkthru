@@ -1133,10 +1133,11 @@ section("10. deleting a report takes everything that hangs off it");
 // against the real schema.
 //
 // DELETE /reports/:id relies entirely on the foreign keys to remove a report's
-// findings, its job row and its Dropbox tracking row. The route issues ONE
-// delete statement and never mentions the other three tables, so every test in
-// `pnpm test` is asserting about a statement whose whole effect happens
-// somewhere it cannot see. If a future migration re-declares one of those keys
+// findings, its job row and its Dropbox tracking row. The route issues one
+// DELETE, and that statement names only `reports`: it reads `findings`
+// separately beforehand for the screenshot paths, and never names `report_jobs`
+// or `report_dropbox_syncs` at all. So every test in `pnpm test` is asserting
+// about a statement whose whole effect happens somewhere it cannot see. If a future migration re-declares one of those keys
 // as RESTRICT the route starts answering 500 on every attempt, and if one is
 // re-declared as SET NULL the rows survive as orphans pointing at nothing. Both
 // are schema edits that pass typecheck, the suite and the two CI gates.

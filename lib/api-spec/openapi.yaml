@@ -2,6 +2,23 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.12.0 adds ONE operation, DELETE /reports/{reportId}, and one input schema.
+  # Additive in both directions, which is what makes it a minor: an old bundle
+  # never calls it, and a new bundle against an old API gets Express's own 404
+  # rather than a malformed response.
+  #
+  # It is a bump rather than a silent addition because every generated artifact
+  # stamps this string into its header, so leaving it at 0.11.0 would ship two
+  # different contracts under one version and give a consumer no way to tell
+  # whether deleteReport exists.
+  #
+  # The operation is a HARD delete, and it also removes the report's PDF and
+  # screenshots from the server's disk. It never touches the client's Dropbox.
+  # The reasoning for choosing that over an archive is on the operation itself.
+  # Note the knock-on: deleteFinding's description used to rest on no operation
+  # in this API deleting stored media, and that sentence has been corrected
+  # there rather than left standing.
+  #
   # 0.11.0 changes no field and no operation. It changes when GET
   # /reports/{reportId}/pdf hands back the stored file rather than building a
   # new one, which is why it is here at all: the freshness rule was written down
@@ -246,7 +263,7 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  version: 0.11.0
+  version: 0.12.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -756,6 +773,17 @@ paths:
         is deleted as soon as its job reaches a terminal state, so a deleted
         report cannot be regenerated. The client is expected to confirm, and to
         say so plainly when the report has already been delivered.
+
+        ANY signed-in user may delete ANY report, including one somebody else
+        created. Written down so it is a decision rather than an omission, and
+        so the next reviewer does not file it again. This product has no role
+        system and no per-report ownership: getReport, patchReport and
+        deleteFinding are all open to every session in the same way, and
+        created_by exists to attribute and to filter a list rather than to
+        authorise. What is new here is only that this is the first operation
+        where the consequence cannot be edited back. Narrowing it is a separate
+        card, and it would have to cover editing and finding-deletion at the
+        same time or it would just move the hole.
       parameters:
         - name: reportId
           in: path
@@ -786,8 +814,23 @@ paths:
         "400":
           description: >
             A report id that is not a plain integer, or a body that was missing,
-            malformed, or named a field this operation does not take. The path id
-            is checked first, before the body is read at all.
+            malformed, named a field this operation does not take, or carried an
+            expected_revision that is not a usable revision.
+
+            The BODY is checked first, not the path id, and that is worth
+            stating because the reverse is the natural assumption and because
+            deleteFinding's own 400 asserts the reverse and is wrong.
+            validateBody runs as middleware, ahead of the handler where the id
+            is parsed, so DELETE /api/reports/abc with a malformed body answers
+            "Invalid request body". Both are 400 with a fixed message, so
+            nothing is disclosed either way; what changes is which sentence a
+            client shows.
+
+            expected_revision is checked beyond the schema. The generated zod is
+            a number with a minimum, which accepts 2.5, 1e21 and values past the
+            int4 ceiling; a fraction would never match a revision column and
+            answer 409 for ever, and an oversized integer would make Postgres
+            raise on the only irreversible operation here.
           content:
             application/json:
               schema:
@@ -812,10 +855,30 @@ paths:
             where the report is simply not there, and those are the reachable
             ones: a second tap on a slow connection lands here.
 
-            There is deliberately NO 404 on this operation. A caller cannot
-            distinguish "no such report" from "no longer yours to delete", and
-            answering 404 for an id that exists but has moved on would leak that
-            it exists.
+            There is deliberately NO 404 on this operation, and the reason is
+            the ambiguity above rather than confidentiality. An earlier draft
+            said answering 404 would leak that a report exists; that argument
+            does not hold in this API, because getReport and patchReport already
+            answer 200 against 404 for the same ids to the same callers, and
+            there is no per-user ownership on a report at all. Existence is
+            already enumerable, so the deviation from deleteFinding's 404 buys
+            nothing there. What it does buy is a single response whose message
+            is true in all three cases.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: >
+            The transaction did not commit. NOTHING was deleted and the report
+            still exists, so a caller may retry with the same expected_revision.
+
+            Documented because it is reachable and because the rest of this
+            operation reasons explicitly about which statuses exist: the outer
+            catch answers it for any transaction failure. It cannot be caused by
+            the artifact sweep, which runs after the commit behind its own catch
+            and can only ever leave files behind. So a 500 here means the report
+            survived, and a 204 means it did not, with no third outcome.
           content:
             application/json:
               schema:
@@ -1005,9 +1068,14 @@ paths:
         artifact proving what the PM saw, which a reader would reasonably take
         to mean the image can still be fetched.
 
-        Retaining it is still the right call: no other operation in this API
-        deletes stored media either, and orphaned bytes are the cheaper wrong
-        answer than destroying the frame on a mistaken tap that has no undo.
+        Retaining it is still the right call, though the reason has narrowed.
+        It used to rest on no operation in this API deleting stored media, and
+        deleteReport now does: it removes the report PDF and the whole
+        report_<uuid> screenshot directory, which takes these orphaned frames
+        with it. So a frame survives a finding delete, not the deletion of its
+        report. What still holds on its own is the part that matters here: a
+        mistaken tap on ONE finding has no undo, and orphaned bytes are the
+        cheaper wrong answer than destroying the frame the PM was looking at.
       parameters:
         - name: reportId
           in: path

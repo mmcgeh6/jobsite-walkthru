@@ -12,10 +12,13 @@ import { PDFS_DIR, SCREENSHOTS_DIR } from "./storage-paths";
  * step worse: a containment check that is wrong in the permissive direction
  * turns a report delete into an arbitrary directory delete.
  *
- * Nothing can produce a bad path today. `pdf_path` is written only by the
- * pipeline and by ensure-fresh-pdf, both as `path.join(PDFS_DIR, ...)`, and
- * `screenshot_path` only by the pipeline and the manual photo route. The guard
- * is for the next writer of either column, which is exactly the audience
+ * Nothing can produce a bad path today. `pdf_path` is only ever written
+ * NON-NULL by ensure-fresh-pdf, as `path.join(PDFS_DIR, pdfStorageFilename(...))`;
+ * the pipeline inserts null and leaves the file to be built on first download.
+ * `screenshot_path` is written only by the pipeline and the manual photo route.
+ * (The comment in ensure-fresh-pdf.ts naming the pipeline as a second writer of
+ * a joined path is wrong, and this one repeated it until review caught it.) The
+ * guard is for the next writer of either column, which is exactly the audience
  * `assertInsidePdfsDir` was added for.
  *
  * Everything is best effort. A report is gone once the transaction commits; a
@@ -29,6 +32,8 @@ export interface RefusedArtifact {
   reason:
     | "outside-pdfs-dir"
     | "outside-screenshots-dir"
+    /** Inside the tree lexically, somewhere else once the links are followed. */
+    | "resolves-elsewhere"
     | "not-a-direct-child"
     | "not-a-real-directory"
     | "still-referenced"
@@ -85,7 +90,7 @@ export interface SweepDeps {
    * against the database AFTER the delete has committed, so it sees exactly the
    * findings that survived.
    */
-  isStillReferenced(directory: string): Promise<boolean>;
+  isDirectoryStillReferenced(directory: string): Promise<boolean>;
 }
 
 /**
@@ -128,6 +133,8 @@ export interface SweepDeps {
 type Containment =
   | { kind: "inside"; path: string }
   | { kind: "outside" }
+  /** Lexically inside the root, but a link moves it somewhere else. */
+  | { kind: "relocated" }
   /** Nothing is there to remove. Not a refusal; see removeFile on ENOENT. */
   | { kind: "absent" };
 
@@ -157,6 +164,32 @@ async function containedIn(
 
   if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
     return { kind: "outside" };
+  }
+
+  // The path must sit at the SAME POSITION in the tree whether it is resolved
+  // lexically or really. Comparing positions rather than absolute strings is
+  // what lets a symlinked ROOT through (both relatives are identical) while
+  // catching a symlink INSIDE the tree (they diverge).
+  //
+  // That second case is the one worth spelling out, because containment alone
+  // does not cover it and the consequence is the opposite of what this module
+  // is for. A link at `<screenshots>/report_link` pointing at
+  // `<screenshots>/report_victim` stays inside the tree, so it passes every
+  // check above. The two reference predicates then compare the LEXICAL path
+  // against the database, where the victim's rows hold their own directory, so
+  // both answer "free" and a live report's screenshot is unlinked. Demonstrated
+  // against this module by the security specialist, with the lexical control
+  // (sweeping the victim's own path) correctly refused as still-referenced.
+  //
+  // Refusing outright rather than querying both spellings, for the reason this
+  // module already gives about a bad stored path: nothing we write puts a link
+  // in one of our own paths, so one being there means something is already
+  // wrong and the sweep is not the place to find out what.
+  if (
+    path.relative(resolvedRoot, path.dirname(resolved)) !==
+    path.relative(realRoot, realParent)
+  ) {
+    return { kind: "relocated" };
   }
   // The LEXICAL path, deliberately, having used the real one only to answer the
   // safety question. Returning the realpathed path is the obvious reading of
@@ -194,6 +227,11 @@ export async function sweepReportArtifacts(
     const contained = await containedIn(PDFS_DIR, input.pdfPath);
     if (contained.kind === "outside") {
       result.refused.push({ path: input.pdfPath, reason: "outside-pdfs-dir" });
+    } else if (contained.kind === "relocated") {
+      result.refused.push({
+        path: input.pdfPath,
+        reason: "resolves-elsewhere",
+      });
     } else if (contained.kind === "inside") {
       await removeGuardedFile(contained.path, deps, result);
     }
@@ -216,13 +254,27 @@ export async function sweepReportArtifacts(
       });
       continue;
     }
+    if (contained.kind === "relocated") {
+      result.refused.push({
+        path: screenshotPath,
+        reason: "resolves-elsewhere",
+      });
+      continue;
+    }
     if (contained.kind === "absent") continue;
     const removed = await removeGuardedFile(contained.path, deps, result);
-    // A file this sweep was not allowed to touch VETOES its directory. Without
-    // this the file-level check is decorative: the refusal is recorded, and
-    // then the recursive removal below takes the file anyway one loop later.
-    // Found by the test written for the file-level check itself, which is the
-    // only reason it was not shipped.
+    // A file this sweep did not remove VETOES its directory. Without it the
+    // file-level checks are decorative: the refusal is recorded, and then the
+    // recursive removal below takes the file anyway one loop later, with
+    // `force: true` swallowing any complaint.
+    //
+    // Note WHICH shape needs the veto, because it is narrower than it looks and
+    // an earlier version of this comment claimed the file-level test covered
+    // it. It does not: when every screenshot in a directory is refused, the
+    // directory is never added as a candidate at all, so the veto is redundant
+    // there. The veto earns its place only on a MIXED directory, one holding
+    // both a file this sweep removed and a file it did not, and that shape has
+    // its own test now.
     if (removed) candidateDirectories.add(path.dirname(contained.path));
     else vetoedDirectories.add(path.dirname(contained.path));
   }
@@ -240,9 +292,20 @@ export async function sweepReportArtifacts(
       continue;
     }
 
-    // lstat, not stat. The paths come from our own writes, so a symlink cannot
-    // be there without the server already being compromised, and following one
-    // into a recursive remove is not a mistake worth leaving available.
+    // lstat, not stat, and UNREACHABLE through the current call path. Stated
+    // rather than quietly kept, because a guard nobody can trigger reads as
+    // covered when it is not.
+    //
+    // Two other checks now get there first. A symlinked directory is refused as
+    // resolves-elsewhere by the position check, and a parent that is a plain
+    // file makes the file's own unlink fail ENOTDIR, which vetoes the directory
+    // before it is ever stat'd. A directory only becomes a candidate at all
+    // once a file was successfully removed from it, and that cannot happen
+    // unless it really is a directory.
+    //
+    // It stays because it is the last check before the only recursive removal
+    // in the product, and its unreachability is an argument that rests on two
+    // guards a future edit could change. Cheap insurance, honestly labelled.
     let entry;
     try {
       entry = await fs.lstat(directory);
@@ -259,7 +322,7 @@ export async function sweepReportArtifacts(
       continue;
     }
 
-    if (await deps.isStillReferenced(directory)) {
+    if (await deps.isDirectoryStillReferenced(directory)) {
       result.refused.push({ path: directory, reason: "still-referenced" });
       continue;
     }
@@ -296,26 +359,44 @@ async function removeGuardedFile(
     result.refused.push({ path: resolved, reason: "still-referenced" });
     return false;
   }
-  await removeFile(resolved, result);
-  return true;
+  return removeFile(resolved, result);
 }
 
+/**
+ * Answers whether the file is GONE, which is not the same as whether an unlink
+ * ran. An already-missing file counts as gone; a file the syscall declined to
+ * remove does not.
+ *
+ * The distinction is what the caller feeds into the directory veto, and getting
+ * it wrong is not academic. The first version returned success from
+ * `removeGuardedFile` on every path the still-referenced check let through,
+ * including the ones where `unlink` then failed. So a path recorded as refused
+ * with `removal-failed` did not veto its directory, and the recursive removal
+ * destroyed it one loop later with `force: true` swallowing the second error.
+ * The log said the sweep had left artifacts on disk while the sweep had in fact
+ * removed them. Demonstrated against this module with a `screenshot_path`
+ * naming a directory, which fails `unlink` with EISDIR; EACCES, EPERM, EBUSY
+ * and EROFS all reach the same outcome. Raised by the security specialist.
+ */
 async function removeFile(
   resolved: string,
   result: SweepResult,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await fs.unlink(resolved);
     result.removedFiles.push(resolved);
+    return true;
   } catch (err: unknown) {
     // A file that is already gone is the expected case often enough to be
     // ordinary: a report generated before the mounted disk existed, or one
-    // cleaned up by hand. It is not a refusal and it is not worth a log line.
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    // cleaned up by hand. It is not a refusal and it is not worth a log line,
+    // and it does not hold the directory back either.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return true;
     result.refused.push({
       path: resolved,
       reason: "removal-failed",
       detail: err instanceof Error ? err.message : String(err),
     });
+    return false;
   }
 }
