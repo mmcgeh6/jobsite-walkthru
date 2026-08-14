@@ -91,18 +91,17 @@ describe("frameWindow", () => {
   // of ten. So the guarantee inverted, and this test inverted with it rather
   // than being deleted, because the window's shape still needs a guard.
   //
-  // What it defends now is the reach, in both directions. Neither end may pull
-  // further than half a second, because that is the distance at which winners
-  // stopped showing the thing the finding was about. Asserting only the
-  // symmetry would pass on a window ten seconds wide in each direction.
+  // What it defends now is the reach, in both directions: each end is pinned
+  // at half a second, because that is the distance beyond which winners
+  // stopped showing the thing the finding was about. Both ends are asserted
+  // rather than their difference, since asserting only that the two are EQUAL
+  // would pass on a window ten seconds wide in each direction.
   it("reaches no further than half a second on either side", () => {
     const { start, duration } = frameWindow(10, 60);
     const before = 10 - start;
     const after = start + duration - 10;
     expect(before).toBeCloseTo(0.5);
     expect(after).toBeCloseTo(0.5);
-    expect(before).toBeLessThanOrEqual(0.5);
-    expect(after).toBeLessThanOrEqual(0.5);
   });
 
   it("keeps the narrated timestamp inside the window", () => {
@@ -125,8 +124,15 @@ describe("frameWindow", () => {
   });
 
   it("still yields a usable window for a timestamp on the final frame", () => {
-    const { duration } = frameWindow(60, 60);
-    expect(duration).toBeGreaterThan(0);
+    // Assert the clamped VALUE, not its sign. A bare `> 0` survives deleting
+    // the far-end min (duration becomes 1.0 and the window runs to 60.5) and
+    // survives deleting the one-frame floor too, so it names a guarantee it
+    // does not hold. Same trap the floor test below carries a warning about.
+    const { start, duration } = frameWindow(60, 60);
+    expect(start).toBeCloseTo(59.5);
+    expect(duration).toBeCloseTo(0.5);
+    expect(start + duration).toBeLessThanOrEqual(60);
+    expect(duration).toBeGreaterThanOrEqual(1 / 8);
   });
 
   it("never asks for a window too short to contain a single frame", () => {
@@ -489,8 +495,13 @@ describe("extractFrame - selection and cleanup, no ffmpeg needed", () => {
   // What the producer was ASKED for, captured so the window contract can be
   // asserted. Without this the fake ignored every argument except `dir`, and
   // three mutants lived through the entire suite: seeking at the raw narrated
-  // timestamp (which destroys the backwards bias that is the point of this
-  // card), asking for a 999 second window, and passing the wrong video path.
+  // timestamp (which leaves no window in front of the moment at all, so the
+  // sharpest-of-several search degenerates to the single frame it replaced),
+  // asking for a 999 second window, and passing the wrong video path.
+  //
+  // That parenthetical used to say "destroys the backwards bias". The window
+  // is symmetric now, so the bias is gone but the mutant is not: seeking at
+  // the narrated timestamp still throws away half the candidates.
   type Ask = {
     videoPath: string;
     dir: string;
@@ -829,8 +840,14 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "extract-"));
     video = path.join(dir, "clip.mp4");
     // Seconds 3.0-5.0 are heavily blurred; the rest is sharp. A finding
-    // narrated at 5.5s has a window of [4.0, 6.0], which straddles the
+    // narrated at 4.9s has a window of [4.4, 5.4], which straddles the
     // boundary: candidates before 5.0 are blurred and candidates after are not.
+    //
+    // THE NARRATED TIMESTAMP HAS TO BE CHOSEN AGAINST THE WINDOW WIDTH, and
+    // getting it wrong is silent. This fixture was written for a 1.5s lead,
+    // where 5.5s gave [4.0, 6.0] and straddled. With a 0.5s lead the same
+    // timestamp gives [5.0, 6.0], entirely on the sharp side, and the
+    // assertion below becomes one no frame in the window can fail.
     execFileSync(
       ffmpegBin as string,
       [
@@ -877,13 +894,22 @@ describe.skipIf(!ffmpegBin)("extractFrame - against a real ffmpeg", () => {
 
   it("picks a frame from the sharp side of the window, not the blurred side", async () => {
     const out = path.join(dir, "frame_2.jpg");
-    // Narrated at 5.5s -> window [4.0, 6.0]. Everything below 5.0 is blurred.
-    const result = await extractFrame(video, "00:05.5", out, 8);
+    // Narrated at 4.9s -> window [4.4, 5.4] at 8fps, so candidates land on
+    // 4.4, 4.525, 4.65, 4.775, 4.9, 5.025, 5.15, 5.275. Everything at or
+    // below 5.0 is blurred (boxblur's enable range is inclusive), so five
+    // are blurred and three are not.
+    const result = await extractFrame(video, "00:04.9", out, 8);
     const chosen = result.candidates.find((c) => c.chosen);
 
     expect(result.success).toBe(true);
     expect(chosen).toBeDefined();
-    expect(chosen?.seconds).toBeGreaterThanOrEqual(5.0);
+    // Prove the window actually straddles the boundary before asking which
+    // side won. Without these two, a window that drifted entirely onto the
+    // sharp side would satisfy the assertion below while testing nothing,
+    // which is what happened when the lead changed underneath this fixture.
+    expect(result.candidates.some((c) => c.seconds <= 5.0)).toBe(true);
+    expect(result.candidates.some((c) => c.seconds > 5.0)).toBe(true);
+    expect(chosen?.seconds).toBeGreaterThan(5.0);
   });
 
   it("leaves no candidate files behind", async () => {

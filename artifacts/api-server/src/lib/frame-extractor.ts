@@ -34,9 +34,16 @@ const execFileAsync = promisify(execFile);
  * 30s survives the move to a window. The window decodes ~1s of video and writes
  * up to 8 JPEGs where this used to write one, but the cost here has always been
  * dominated by process startup and seek rather than decode: measured locally at
- * 169-248ms for a 16-candidate window against 43-89ms for a single frame, and
- * ~1467ms for a single frame in production on the Standard plan. 30s stays an
- * order of magnitude past normal.
+ * 169-248ms for a SIXTEEN-candidate window against 43-89ms for a single frame,
+ * and ~1467ms for a single frame in production on the Standard plan. 30s stays
+ * an order of magnitude past normal.
+ *
+ * The 16 is not a typo and is not the shipped window, which is 8 candidates.
+ * That measurement was taken against a wider window than anything this file
+ * now produces, so treat it as a ceiling rather than as the current cost. It
+ * is kept in that form deliberately: a bound measured on something larger than
+ * production still bounds production, and re-labelling it 8 without re-running
+ * it would be inventing a number.
  */
 const FFMPEG_TIMEOUT_MS = 30_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
@@ -76,7 +83,13 @@ const FFPROBE_TIMEOUT_MS = 15_000;
  * candidate count to 4, and that measured as a real loss: one finding fell BELOW
  * its July frame, which is the one outcome this change must not produce. 8fps
  * over the narrower span restores the same 8 candidates the 2s window produced,
- * and it decodes half as much video to get them. With it, all ten findings score
+ * and it asks ffmpeg for half as much video to get them. That is a smaller
+ * saving than it sounds: `-ss` before `-i` seeks accurately, so ffmpeg still
+ * decodes and discards from the keyframe preceding the window, and that
+ * catch-up is set by the source GOP rather than by `-t`. Halving `-t` halves
+ * only the part inside the window. Direction measured, magnitude not, and the
+ * timeout note above already says decode is not the dominant term anyway.
+ * With the new window, all ten findings score
  * above their July counterparts and no winner sits more than 0.5s from the
  * narrated moment.
  *
@@ -583,14 +596,25 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       "-loglevel",
       "error",
       "-ss",
-      // toFixed, never String(). `String()` emits exponential notation outside
-      // a narrow range, and both ends are reachable: a timestamp of
-      // "0:01.5000001" makes the window start 1.0000000005838672e-7, and with
-      // the duration unknown a nonsense timestamp can make it 6e+22. ffmpeg
-      // would either reject the argument, costing a screenshot, or parse the
-      // mantissa and seek to second 1 or second 6, which is a confident picture
-      // of the wrong moment. Millisecond precision is far finer than an 8fps
-      // window can use.
+      // toFixed, never String(). `String()` emits exponential notation for a
+      // small enough number, and that end is reachable: a timestamp a hair
+      // beyond the lead, "0:00.5000001", makes the window start
+      // 9.999999994736442e-8. ffmpeg would either reject the argument, costing
+      // a screenshot, or parse the mantissa and seek to second 9, which is a
+      // confident picture of the wrong moment. Millisecond precision is far
+      // finer than an 8fps window can use.
+      //
+      // The example moves with LEAD_SECONDS, so re-derive it when that
+      // changes rather than leaving the old one. At the previous 1.5s lead the
+      // case was "0:01.5000001"; against a 0.5s lead that subtraction gives
+      // 1.0000001, an unremarkable decimal that demonstrates nothing.
+      //
+      // The LARGE end is not toFixed's job and this comment used to imply it
+      // was, claiming a nonsense timestamp could reach 6e+22.
+      // MAX_PLAUSIBLE_VIDEO_SECONDS refuses anything above 86400 before
+      // frameWindow runs, so the biggest start this can ever format is
+      // "86400.000", which String() would not make exponential either. Do not
+      // read that ceiling as redundant because this line exists.
       start.toFixed(3),
       "-i",
       videoPath,
@@ -618,7 +642,10 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
  * costs "close to" a single frame, which the measurements do not support.
  * Locally: 43-89ms for one frame, 169-248ms for a whole 16-candidate window. So
  * a window costs roughly 3x one frame, not 16x, which is the real result and a
- * good enough reason on its own. The windowed cost in production has NOT been
+ * good enough reason on its own. Both of those numbers were taken at SIXTEEN
+ * candidates, which is wider than the 8 this file now produces, so the 3x is a
+ * ceiling on today's cost rather than a measurement of it. The windowed cost in
+ * production has NOT been
  * measured; the ~1467ms figure quoted elsewhere in this file is the old
  * single-frame path. That is why the producer is now timed and the elapsed ms
  * reach the debug log below.
@@ -777,11 +804,19 @@ export async function extractFrame(
       };
     }
 
-    // Candidates are timed by their POSITION in the sorted listing, not by the
-    // number in the filename, which nothing here reads. That is correct because
-    // the fps filter emits one frame every 1/CANDIDATE_FPS from the seek point
-    // and the producer writes them as a contiguous sequence. A gap in that
-    // sequence would shift every later candidate's reported time.
+    // Candidates are timed by the NUMBER IN THE FILENAME, not by their
+    // position in the sorted listing. The fps filter emits one frame every
+    // 1/CANDIDATE_FPS from the seek point and ffmpeg's `%03d` pattern numbers
+    // them 1-based in that order, so the number is the offset.
+    //
+    // Reading the position instead is the bug this replaced: a gap in the
+    // sequence, which happens whenever a candidate fails to decode, would
+    // shift every later candidate's reported time. `frame-extractor.test.ts`
+    // pins it with a deliberately gapped sequence.
+    //
+    // This comment asserted the opposite until 86bbdygbk, describing position
+    // as correct and the filename as read by nothing, three lines above the
+    // line that reads it.
     const scored: Array<FrameCandidate & { file: string }> = [];
     const scoringStartedAt = Date.now();
     for (const file of files) {
