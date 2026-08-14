@@ -670,6 +670,19 @@ async function clearDeepTransientBackoff(
   // file. See `assertRecoveryBounds` for why a bad lease here is a correctness
   // hazard rather than a bad wait.
   assertRecoveryBounds(leaseSeconds, limit);
+  // `ctid IN (subquery)` RATHER THAN `report_id IN (subquery)`, and it is not
+  // interchangeable. Postgres has no `LIMIT` on `UPDATE`, so the bound has to
+  // come from a subquery, and the column that subquery returns decides what
+  // happens when another worker touches a row in between.
+  //
+  // A `ctid` is a physical row pointer and every UPDATE moves it. Under READ
+  // COMMITTED, if `claim` writes one of these rows after the subquery read it,
+  // the outer UPDATE re-checks and finds the pointer no longer resolves, so it
+  // SKIPS that row. Matching on `report_id` instead would make it wait for the
+  // claim to commit and then apply to the freshly-leased row, clearing a lease
+  // that a worker is currently uploading under. Skipping is the outcome we
+  // want: the row keeps its lease, and the next success un-parks it if it is
+  // still parked. Do not "simplify" this to `report_id`.
   const result = await db.execute(sql`
     UPDATE report_dropbox_syncs
        SET retry_after = NULL,

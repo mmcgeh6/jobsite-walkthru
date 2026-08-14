@@ -142,17 +142,27 @@ function makeHarness(
     recordTransientFailure: track("recordTransientFailure", undefined),
     release: track("release", undefined),
     clearDeepTransientBackoff: track("clearDeepTransientBackoff", 0),
-    // NO `as unknown as` HERE, and the cast that used to be here is worth a
-    // sentence because removing it is a real guarantee rather than tidying.
+    // NO `as unknown as` ANYWHERE IN THIS HARNESS, and there were TWO of them.
+    // Removing one and leaving its twin at the `deps` assignment below is what
+    // the first attempt did, while this comment claimed the cast was gone.
+    // Cross-model review found the survivor.
     //
-    // `satisfies` checks that every key of DropboxSyncStore is present while
-    // keeping the concrete vi.fn types, so a method added to the interface
-    // fails THIS file at compile time. With the cast, it did not: adding
-    // `clearDeepTransientBackoff` to the interface left all 59 tests in here
-    // green while the call site hit `undefined`, threw, and was swallowed by
-    // the catch in `unparkOthers`. A dead feature with a green suite, measured
-    // rather than imagined.
-  } satisfies Record<keyof DropboxSyncStore, ReturnType<typeof vi.fn>>;
+    // The intersection is doing two different jobs and both are load-bearing:
+    //
+    //  - `Record<keyof DropboxSyncStore, ...>` is KEY COMPLETENESS. A method
+    //    added to the interface fails this file at compile time. With the cast
+    //    it did not: adding `clearDeepTransientBackoff` to the interface left
+    //    all 59 tests in here green while the call site hit `undefined`, threw,
+    //    and was swallowed by the catch in `unparkOthers`. A dead feature with
+    //    a green suite, measured rather than imagined.
+    //  - `& DropboxSyncStore` is SIGNATURES. Key completeness alone accepts a
+    //    fake whose method takes the wrong arguments or returns the wrong type,
+    //    which is the harness lying about the seam it exists to model.
+    //
+    // `satisfies` rather than a type annotation, because the concrete `Mock`
+    // types have to survive for `h.store.claim.mock.calls` to be readable.
+  } satisfies Record<keyof DropboxSyncStore, ReturnType<typeof vi.fn>> &
+    DropboxSyncStore;
 
   const uploader = {
     ensureFolder:
@@ -177,7 +187,7 @@ function makeHarness(
   const renderInFlight = options.renderInFlight ?? (() => false);
 
   const deps: DropboxSyncDeps = {
-    store: store as unknown as DropboxSyncStore,
+    store,
     uploader,
     ensureFreshPdf,
     isRenderInFlight: renderInFlight,
