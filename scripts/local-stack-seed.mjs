@@ -23,6 +23,10 @@
  *
  * `--dry-run` resolves the target, applies the loopback guard, prints the
  * database this run WOULD write to, and exits 0 without opening a connection.
+ * It is not pure: resolving the target hands the string to `pg`, which reads
+ * `sslcert`/`sslkey`/`sslrootcert` from disk while parsing it. No connection is
+ * made and nothing is written, but a dry run can still touch those files, and
+ * an unreadable one exits 2 rather than escaping as a stack trace.
  * It exists because the alternative way to ask "which database is this pointed
  * at" is to run the thing and read what happened, and by then it has written.
  * It is also what lets the guard be tested: a test that inferred the refusal

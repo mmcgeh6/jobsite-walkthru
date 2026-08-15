@@ -193,11 +193,17 @@ describe("local-stack seeding refuses a database that is not its own", () => {
    */
   it("refuses an argument it does not recognise rather than seeding", () => {
     // NOT a dry run, deliberately: the point is that the guard stops a typo
-    // BEFORE the seeding path. That makes this the one case here that would
-    // write for real if the guard regressed, so it is the one that most needs a
-    // database it cannot reach. Measured while mutation-testing this branch:
-    // without this override, the very mutant this test exists to kill seeded the
+    // BEFORE the seeding path, which makes this the one case here that would
+    // write for real if the guard regressed. Measured while mutation-testing
+    // this branch: the very mutant this test exists to kill seeded the
     // developer's live stack six times over.
+    //
+    // The override is a SECOND layer, not the only one. `run()` already pins
+    // `LOCAL_STACK_DB_PORT` to 1 for every case, so this is already unreachable
+    // without it. It is spelled out here anyway because this is the case where
+    // being wrong writes to a real database, and a later edit that gives this
+    // test its own port would otherwise silently remove the only thing
+    // stopping it.
     const result = run(
       SEED,
       { LOCAL_STACK_DATABASE_URL: UNREACHABLE_LOOPBACK },
