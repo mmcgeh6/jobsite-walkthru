@@ -203,6 +203,12 @@ let REPORT_DETAIL = {
       status: "NOT READY",
       trade: "Concrete",
       screenshot_url: null,
+      // Required by the contract since PR #53. It was missing here, so this
+      // page has been measured with no Added chip ever since: report-detail
+      // renders one from this field and its own comment says the null branch
+      // "only fires if the contract broke". Nothing could see that, because
+      // nothing compares this fixture to the schema.
+      added_on: "2026-07-14",
     },
   ],
   action_items_for_gc: ["Cure the slab before Friday"],
@@ -214,6 +220,39 @@ let REPORT_DETAIL = {
   updated_at: "2026-07-14T09:30:00Z",
   updated_by: null,
   updated_by_name: null,
+  // Absent until now, and dropbox-delivery.tsx returns null without it, so the
+  // whole panel rendered NOTHING and a section written against the old fixture
+  // would have measured an empty region and passed.
+  //
+  // This absence was legal, unlike the two contract violations above: the field
+  // is optional and the component documents its absence as a valid old-server
+  // state. It was simply the one legal shape that renders nothing.
+  //
+  // `stuck` is the ONLY state with can_push true, so it is the only one from
+  // which the push control can be exercised at all. next_attempt_at is null
+  // because the spec requires that on this state.
+  dropbox_sync: {
+    state: "stuck",
+    synced_at: "2026-07-14T11:00:00Z",
+    has_stale_copy: true,
+    next_attempt_at: null,
+    can_push: true,
+    push_unavailable_reason: null,
+  },
+};
+
+// The state the push flips REPORT_DETAIL into. synced_at is deliberately
+// IDENTICAL to the pushable state above: rename-project derives `delivered`
+// from it, so keeping it stable means the rename consequences block renders the
+// same paragraph on both sides of the transition and rename can be measured
+// without the section order mattering.
+const DROPBOX_SYNC_QUEUED = {
+  state: "pending",
+  synced_at: "2026-07-14T11:00:00Z",
+  has_stale_copy: true,
+  next_attempt_at: "2026-07-14T11:30:00Z",
+  can_push: false,
+  push_unavailable_reason: "A delivery is already queued for this report.",
 };
 const patchRequests = [];
 const createRequests = [];
@@ -281,6 +320,9 @@ await page.route("**/api/**", (route) => {
           status: "NOT READY",
           trade: null,
           screenshot_url: null,
+          // Required, same as the seeded finding above. Missing here too, so
+          // the finding this gate ADDS also rendered with no Added chip.
+          added_on: "2026-07-20",
         },
       ],
       revision: REPORT_DETAIL.revision + 1,
@@ -346,6 +388,32 @@ await page.route("**/api/**", (route) => {
     }
   }
 
+  // The Dropbox push. Explicit rather than left to the `default: json([])` arm
+  // at the bottom, and that is not tidiness: customFetch throws only on
+  // !response.ok, so an empty array with a 200 reads as SUCCESS, and the panel
+  // renders fallback success copy for an unknown state. An assertion on
+  // "Recorded" would then pass while the panel never changed at all.
+  //
+  // 202, not 200, because that is the only success the contract defines for
+  // this endpoint, and the json() helper writes 200. Reaching for it here would
+  // reintroduce a smaller copy of the exact fixture defect this pass fixes.
+  //
+  // REPORT_DETAIL is replaced WHOLE, matching the three existing mutations in
+  // this handler. An in-place property write can be clobbered by an overlapping
+  // PATCH whose spread captured the pre-mutation object. `revision` is
+  // untouched, because two later assertions PATCH with an expected_revision.
+  if (
+    route.request().method() === "POST" &&
+    url.pathname === "/api/reports/12/dropbox-sync"
+  ) {
+    REPORT_DETAIL = { ...REPORT_DETAIL, dropbox_sync: DROPBOX_SYNC_QUEUED };
+    return route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify(DROPBOX_SYNC_QUEUED),
+    });
+  }
+
   if (url.pathname === "/api/reports/12") return json(REPORT_DETAIL);
 
   switch (url.pathname) {
@@ -353,15 +421,42 @@ await page.route("**/api/**", (route) => {
       return json({
         user: { id: 3, email: "qa@example.test", name: "Dana Cruz" },
       });
+    // report_count and active_upload_count became REQUIRED on Project in
+    // PR #75 and were missing here. manage-projects reads `report_count > 0`,
+    // and `undefined > 0` is false, so every jobsite looked deletable and
+    // neither blocked state was reachable. Rename reads the same field and
+    // rendered its SHORTEST consequences block, which is the opposite of the
+    // one that threatens a 390px column.
+    //
+    // The values are pinned per jobsite rather than chosen for realism, because
+    // each one makes a specific state reachable:
+    //   1  blocked by reports, AND > 1 so rename renders its longest variant.
+    //      It has to be project 1: that is the id REPORT_DETAIL is filed under.
+    //   2  blocked by an upload, so the OTHER disabled reason is reachable.
+    //   3  removable, so an enabled Remove control still exists to measure.
     case "/api/projects":
       return json([
-        { id: 1, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+        {
+          id: 1,
+          name: "Perry's - Cypress Wood",
+          created_at: "2026-07-01",
+          report_count: 3,
+          active_upload_count: 0,
+        },
         {
           id: 2,
           name: "Willow Creek Bldg 3 - North Elevation Phase Two",
           created_at: "2026-07-02",
+          report_count: 0,
+          active_upload_count: 1,
         },
-        { id: 3, name: "136 30th Street", created_at: "2026-07-03" },
+        {
+          id: 3,
+          name: "136 30th Street",
+          created_at: "2026-07-03",
+          report_count: 0,
+          active_upload_count: 0,
+        },
       ]);
     case "/api/reports/owners":
       return json({
