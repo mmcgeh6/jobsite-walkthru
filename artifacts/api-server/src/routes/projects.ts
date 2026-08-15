@@ -175,10 +175,25 @@ router.patch(
       // Read afterwards, a concurrent delete landing in between returns no row,
       // and the route then answers 500 for a rename that actually committed.
       const outcome = await db.transaction(async (tx) => {
+        // `for update`, and it is about the AUDIT LINE rather than the outcome.
+        //
+        // Two renames of the same jobsite landing together are fine as far as
+        // the name goes: last write wins, which is the decision this route
+        // took deliberately instead of adding a revision column. But both
+        // would read the same `previousName`, and one of the two audit lines
+        // would then claim the jobsite used to be called something it was not.
+        // That line is the ONLY record of the old name, so a wrong one is
+        // worse than none. Locking the row makes the read and the write one
+        // step without changing what the caller sees.
+        //
+        // First use of row locking in this API. A review offered it as
+        // matching "the Dropbox push route"; there is no such precedent, the
+        // repo had none anywhere. Taken on its own merits.
         const [before] = await tx
           .select({ name: projectsTable.name })
           .from(projectsTable)
-          .where(eq(projectsTable.id, projectId));
+          .where(eq(projectsTable.id, projectId))
+          .for("update");
 
         if (!before) return null;
 

@@ -651,6 +651,35 @@ describe("never writing onto the file someone might be downloading", () => {
     expect(updates[0]?.pdfProjectName).toBe("Perry's - Cypress Wood");
   });
 
+  it("does NOT destroy a good file when the name is UNKNOWN and screenshots are missing", async () => {
+    // Null is what every report in production holds the moment this ships, so
+    // this is the common case rather than an edge one. Reading null as a rename
+    // would re-render the first time anybody downloads such a report, dropping
+    // images the stored file still has, to correct a name that may never have
+    // changed. `isFresh` still refuses the file, so it rebuilds properly once
+    // the frames are back. Raised by CodeRabbit.
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: null,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    expect(updates).toHaveLength(0);
+  });
+
   it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {
     // The other half of the same decision, and the reason the refusal above is
     // conditional rather than blanket. A content change means the new document

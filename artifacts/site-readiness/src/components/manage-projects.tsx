@@ -186,11 +186,14 @@ function ProjectRow({
   const { mutate, isPending, isError, error, reset } = useDeleteProject({
     mutation: {
       onError: (err) => {
-        // A 404 is the server saying somebody else already removed it. That is
-        // new information about the world, so the list has to refetch: telling
-        // a PM "this was already removed" while the row stays on screen with a
-        // live Remove button is worse than not telling them.
-        if (isNotFound(err)) {
+        // Both refusals are the server telling us the world moved, so both have
+        // to refetch. A 404 means somebody already removed it, and leaving the
+        // row on screen with a live Remove button while saying "already
+        // removed" is worse than saying nothing. A 409 means something was
+        // filed under it since this list was fetched, so the counts on screen
+        // are stale and the control would stay enabled on a jobsite that will
+        // refuse again. The 409 half was raised by CodeRabbit.
+        if (isNotFound(err) || isConflict(err)) {
           queryClient.invalidateQueries({
             queryKey: getListProjectsQueryKey(),
           });

@@ -53,13 +53,23 @@ because it needs something deliberately absent from the repo. They are easy to
 miss precisely because nothing reminds you, so they are listed here rather than
 only in the gotchas below.
 
-| Gate                                                          | What it proves                                                    | What it needs                        | Exit when it cannot run |
-| ------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------ | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser  | `PLAYWRIGHT_PACKAGE_ROOT`            | `0` (see below)         |
-| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL, and the schema's delete rules, execute | `PGLITE_PATH`                        | `2`                     |
-| `node artifacts/api-server/scripts/projects-live-gate.mjs`    | The project routes, through the REAL `pg` driver                  | `PGLITE_PATH` + `PGLITE_SOCKET_PATH` | `2`                     |
+| Gate                                                          | What it proves                                                                       | What it needs                        | Exit when it cannot run |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------ | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser                     | `PLAYWRIGHT_PACKAGE_ROOT`            | `0` (see below)         |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL, and the schema's delete rules, execute                    | `PGLITE_PATH`                        | `2`                     |
+| `node artifacts/api-server/scripts/projects-live-harness.mjs` | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below** | `PGLITE_PATH` + `PGLITE_SOCKET_PATH` | `2`                     |
 
-**The projects gate exists because three bugs shipped through a green suite in
+**The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
+rather than by accident.** Ten consecutive runs on an idle machine: seven
+clean, three with failures, every bad run carrying "Received unexpected
+commandComplete message from backend". That is PGlite's socket server losing
+protocol sync, not the routes. A failure means run it again and read it; the
+same assertion failing twice is real, different ones each time is the
+instrument. Do not put it in CI and do not revert on one red run. The
+regression protection lives in `pnpm test` instead: `projects-count-sql.test.ts`
+and the two fixtures in `projects.test.ts`, all mutation-tested.
+
+**It exists because three bugs shipped through a green suite in
 one afternoon.** It runs `projects.live-test.ts` against PGlite over the WIRE
 PROTOCOL, so `pg` under drizzle is on the path exactly as production has it,
 which is the layer `dropbox-sync-sql-gate.mjs` explicitly cannot see. All three

@@ -352,9 +352,21 @@ async function regenerate(
   // this branch refused to replace it, so every download would re-read the
   // document, stat every screenshot and log a warning, permanently, and the
   // report would keep the old name anyway. Card 86bb4p7af.
+  //
+  // NULL IS "CANNOT TELL", NOT "CHANGED", and only here. `isFresh` above reads
+  // null strictly, as "built by a renderer this process cannot vouch for", and
+  // rebuilds. This branch must not, because null is what EVERY report in
+  // production holds the moment this ships: reading it as a rename would make
+  // the first download of any report with missing frames re-render without
+  // them, destroying a good deliverable to fix a name that may not even have
+  // changed. That is exactly the loss migration 0007 refused to take and this
+  // branch exists to prevent, arriving through a new door. The stored file is
+  // kept, the row stays stale, and it rebuilds the moment the frames come back
+  // or a PM edits it. Raised by CodeRabbit.
+  const nameDefinitelyChanged =
+    state.pdfProjectName !== null && state.pdfProjectName !== state.projectName;
   const contentUnchanged =
-    state.pdfRevision === state.revision &&
-    state.pdfProjectName === state.projectName;
+    state.pdfRevision === state.revision && !nameDefinitelyChanged;
   if (
     missingScreenshots.length > 0 &&
     contentUnchanged &&

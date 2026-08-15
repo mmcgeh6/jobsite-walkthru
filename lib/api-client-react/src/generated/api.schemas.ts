@@ -108,7 +108,12 @@ export interface Project {
 }
 
 export interface ProjectRenameInput {
-  /** The corrected jobsite name. Trimmed before it is measured and before it is stored. Not required to be unique: several real jobsites share a name, which is why creation warns rather than blocks, and renaming into an existing name is allowed for the same reason. */
+  /**
+     * The corrected jobsite name. Trimmed before it is measured and before it is stored. Not required to be unique: several real jobsites share a name, which is why creation warns rather than blocks, and renaming into an existing name is allowed for the same reason.
+  THE REAL CAP IS 120 AND IT IS NOT THIS NUMBER, deliberately. The usable limit is 120 characters AFTER trimming, because that is what the PDF filename can carry, and a schema cannot express "after trimming": it sees the raw string. A `maxLength: 120` here would reject a name padded with spaces that trims to three characters, which is a real thing a phone keyboard produces and a perfectly good jobsite name. So the schema carries only a bound loose enough that it cannot contradict the route, and the route is the authority on both the length and the whitespace. A review suggested 120 here; taking it broke the test that proves trimming happens before measuring, which is how the contradiction surfaced.
+     * @minLength 1
+     * @maxLength 4096
+     */
   name: string;
 }
 

@@ -74,8 +74,12 @@ export const RenameProjectParams = zod.object({
   "projectId": zod.coerce.number()
 })
 
+export const renameProjectBodyNameMax = 4096;
+
+
+
 export const RenameProjectBody = zod.object({
-  "name": zod.string().describe('The corrected jobsite name. Trimmed before it is measured and before it is stored. Not required to be unique: several real jobsites share a name, which is why creation warns rather than blocks, and renaming into an existing name is allowed for the same reason.')
+  "name": zod.string().min(1).max(renameProjectBodyNameMax).describe('The corrected jobsite name. Trimmed before it is measured and before it is stored. Not required to be unique: several real jobsites share a name, which is why creation warns rather than blocks, and renaming into an existing name is allowed for the same reason.\nTHE REAL CAP IS 120 AND IT IS NOT THIS NUMBER, deliberately. The usable limit is 120 characters AFTER trimming, because that is what the PDF filename can carry, and a schema cannot express \"after trimming\": it sees the raw string. A `maxLength: 120` here would reject a name padded with spaces that trims to three characters, which is a real thing a phone keyboard produces and a perfectly good jobsite name. So the schema carries only a bound loose enough that it cannot contradict the route, and the route is the authority on both the length and the whitespace. A review suggested 120 here; taking it broke the test that proves trimming happens before measuring, which is how the contradiction surfaced.')
 })
 
 export const RenameProjectResponse = zod.object({

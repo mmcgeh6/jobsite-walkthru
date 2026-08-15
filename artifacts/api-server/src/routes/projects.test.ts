@@ -20,7 +20,7 @@ import path from "path";
 // whether a failed job row really goes with its project. Those live in
 // `projects.live-test.ts`, which does NOT run under `pnpm test` and is not
 // meant to: it needs a database, so it runs from
-// `scripts/projects-live-gate.mjs`, listed with the other manual gates in
+// `scripts/projects-live-harness.mjs`, listed with the other manual gates in
 // CLAUDE.md. That is a deliberate split, not missing coverage, and it is worth
 // knowing that the gate found THREE bugs this file was green over: the wrong
 // SQLSTATE for a RESTRICT refusal, drizzle wrapping the driver error, and a
@@ -90,6 +90,7 @@ vi.mock("@workspace/db", () => {
     "set",
     "delete",
     "returning",
+    "for",
   ]) {
     c[m] = (...args: unknown[]) => {
       const target = (args[0] as { __table?: string } | undefined)?.__table;
@@ -313,6 +314,18 @@ describe("PATCH /api/projects/:projectId", () => {
     expect(res.status).toBe(200);
   });
 
+  it("refuses an object carrying anything other than a name", async () => {
+    // additionalProperties: false on the contract. Without it a client could
+    // send { name, revision } and read the extra field as honoured when the
+    // route has never looked at it.
+    const res = await request(app)
+      .patch("/4")
+      .send({ name: "Fine", expected_revision: 3 });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).not.toContain("update:projects");
+  });
+
   it("refuses a name over 120 characters once trimmed", async () => {
     const res = await request(app)
       .patch("/4")
@@ -349,6 +362,22 @@ describe("PATCH /api/projects/:projectId", () => {
     expect(builderCalls).toContain("update:projects");
     expect(builderCalls).not.toContain("update:reports");
     expect(builderCalls).not.toContain("delete:reports");
+  });
+
+  it("LOCKS the row it is about to rename, before reading the old name", async () => {
+    queryResults = renameFlow;
+
+    await request(app).patch("/4").send({ name: "Fine" });
+
+    // The audit line's previousName is the only record of what the jobsite used
+    // to be called, and without the lock two concurrent renames read the same
+    // old name and one of the two lines is a lie. Asserted on the ORDER, not
+    // merely on the presence of a lock: a `for update` taken after the write
+    // would protect nothing.
+    const locked = builderCalls.indexOf("for");
+    const updated = builderCalls.indexOf("update:projects");
+    expect(locked).toBeGreaterThanOrEqual(0);
+    expect(updated).toBeGreaterThan(locked);
   });
 
   it("records how many stored PDFs it invalidated", async () => {
@@ -411,6 +440,41 @@ describe("DELETE /api/projects/:projectId", () => {
     // The failure this separation exists to prevent: sending a PM to look for
     // reports that are not there.
     expect(res.body.error).not.toContain("reports");
+  });
+
+  it("finds the refusal when drizzle has WRAPPED it, which is what really happens", async () => {
+    // drizzle does not hand the driver error up untouched: what arrives is a
+    // plain Error reading "Failed query: ..." with no code and no constraint,
+    // and the pg DatabaseError hangs off `.cause`. Every 409 in production
+    // takes this path, and every other test in this file takes the direct one,
+    // so without this the cause-chain walk could be deleted and the suite would
+    // stay green. Measured against a real driver by the live gate; pinned here
+    // so it needs no database.
+    queryResults = [[]];
+    throwOnDelete = Object.assign(
+      new Error('Failed query: delete from "projects" where "id" = $1'),
+      { cause: foreignKeyViolation("reports_project_id_projects_id_fk") },
+    );
+
+    const res = await request(app).delete("/4");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("reports");
+  });
+
+  it("gives up rather than looping on a cause chain that cycles", async () => {
+    queryResults = [[]];
+    const a = new Error("a");
+    const b = new Error("b");
+    (a as Error & { cause?: unknown }).cause = b;
+    (b as Error & { cause?: unknown }).cause = a;
+    throwOnDelete = a;
+
+    const res = await request(app).delete("/4");
+
+    // A 500 is the right answer here: no constraint was identified, so nothing
+    // may claim reports are in the way. What matters is that it ANSWERS.
+    expect(res.status).toBe(500);
   });
 
   it("also handles 23503, in case a future migration makes either key NO ACTION", async () => {

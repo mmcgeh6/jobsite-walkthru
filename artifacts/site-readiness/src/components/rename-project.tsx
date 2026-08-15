@@ -54,6 +54,7 @@ export function RenameProjectSection({ report }: { report: Report }) {
   const inputId = useId();
   const consequencesId = useId();
   const errorId = useId();
+  const blockedId = useId();
 
   // The blast radius comes from the project list, which is already the source
   // for the picker and is cached. Report does not carry the count and should

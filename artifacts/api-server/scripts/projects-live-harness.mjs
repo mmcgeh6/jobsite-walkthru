@@ -27,10 +27,31 @@
  *
  *   PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js \
  *   PGLITE_SOCKET_PATH=/path/to/node_modules/@electric-sql/pglite-socket/dist/index.js \
- *     node artifacts/api-server/scripts/projects-live-gate.mjs
+ *     node artifacts/api-server/scripts/projects-live-harness.mjs
  *
- * Exits 2 when it cannot run, never 0. A gate that exits 0 on "nothing was
+ * Exits 2 when it cannot run, never 0. A harness that exits 0 on "nothing was
  * checked" is indistinguishable from a pass.
+ *
+ * IT IS A DIAGNOSTIC HARNESS, NOT A GATE, and the difference is not pedantry.
+ * Measured over ten consecutive runs on an otherwise idle machine: seven clean,
+ * three with one to five failures, each time with "Received unexpected
+ * commandComplete message from backend" in the output. That is PGlite's socket
+ * server losing protocol sync under this workload, not the routes. Capping the
+ * pool at one connection (`DATABASE_POOL_MAX`, which `lib/db/src/index.ts`
+ * documents for the same server) and taking a fresh port per run both reduced
+ * it and neither removed it.
+ *
+ * So: a FAILURE HERE MEANS LOOK, NOT REVERT. Run it again. If the same
+ * assertion fails twice, it is real; if different ones fail each time and the
+ * protocol error is present, it is the instrument.
+ *
+ * What that means for regressions is the important part, and it is why this
+ * being flaky is acceptable. Every bug it found now has a DETERMINISTIC guard
+ * in `pnpm test`: `projects-count-sql.test.ts` renders the statements and fails
+ * on an unqualified correlation, and `projects.test.ts` carries fixtures for
+ * both the 23001 code and the wrapped-in-`cause` shape, each mutation-tested.
+ * This harness earns its place by finding what those could not have been
+ * written without, not by standing between a change and `main`.
  */
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -45,12 +66,40 @@ const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../..",
 );
-const PORT = Number(process.env.PROJECTS_GATE_PORT ?? 54329);
+/**
+ * A port the OS just told us is free, not a fixed number.
+ *
+ * A hard-coded default collides with a previous run whose PGlite child has not
+ * finished dying yet, and the symptom is not "port in use": the new run
+ * connects to the OLD database, finds another test's rows, and fails two or
+ * three assertions that look like real bugs. Measured while writing this.
+ * PROJECTS_GATE_PORT still overrides, for pointing something else at it.
+ */
+async function freePort() {
+  // `listen` is asynchronous, so `address()` is null until it fires. Reading it
+  // straight after the call throws on `.port` of null.
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+const PORT = Number(process.env.PROJECTS_GATE_PORT ?? 0) || (await freePort());
 const DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:${PORT}/postgres`;
 
+/**
+ * Thrown rather than exiting, so the `finally` below still runs.
+ *
+ * `process.exit` from inside the try skips cleanup entirely: the PGlite child
+ * is orphaned holding its port, and the temporary data directory is left on
+ * disk. The next run then fails to bind and reads as a broken gate. Raised by
+ * CodeRabbit.
+ */
+class GateUnavailable extends Error {}
+
 function die(message) {
-  console.error(`projects-live-gate: ${message}`);
-  process.exit(2);
+  throw new GateUnavailable(message);
 }
 
 function resolveModule(envVar, pkg) {
@@ -81,12 +130,25 @@ async function waitForPort() {
   die("the database never accepted a connection");
 }
 
-const pglite = resolveModule("PGLITE_PATH", "@electric-sql/pglite");
-const pgliteSocket = resolveModule(
-  "PGLITE_SOCKET_PATH",
-  "@electric-sql/pglite-socket",
+// Resolved BEFORE anything is spawned or created, so a missing path has
+// nothing to clean up. These are the only `die` calls outside the try/finally
+// below, which is why they carry their own handler.
+let pglite;
+let pgliteSocket;
+try {
+  pglite = resolveModule("PGLITE_PATH", "@electric-sql/pglite");
+  pgliteSocket = resolveModule(
+    "PGLITE_SOCKET_PATH",
+    "@electric-sql/pglite-socket",
+  );
+} catch (err) {
+  console.error(`projects-live-harness: ${err.message}`);
+  process.exit(2);
+}
+
+const dataDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), "projects-live-harness-"),
 );
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "projects-live-gate-"));
 
 const child = spawn(
   process.execPath,
@@ -124,14 +186,24 @@ try {
       "--config",
       "vitest.live.config.ts",
     ],
-    { cwd: REPO_ROOT, env: { ...process.env, DATABASE_URL }, stdio: "inherit" },
+    {
+      cwd: REPO_ROOT,
+      // DATABASE_POOL_MAX=1 because PGlite's socket server accepts exactly one
+      // connection; see the note in vitest.live.config.ts.
+      env: { ...process.env, DATABASE_URL, DATABASE_POOL_MAX: "1" },
+      stdio: "inherit",
+    },
   ).catch((err) => {
     process.stdout.write(err.stdout ?? "");
     process.stderr.write(err.stderr ?? "");
     exitCode = 1;
   });
 } catch (err) {
-  console.error(err.stdout ?? "", err.stderr ?? err.message);
+  if (err instanceof GateUnavailable) {
+    console.error(`projects-live-harness: ${err.message}`);
+  } else {
+    console.error(err.stdout ?? "", err.stderr ?? err.message);
+  }
   exitCode = 2;
 } finally {
   child.kill("SIGTERM");
