@@ -59,6 +59,13 @@ const ratio = (a, b) => {
   return (hi + 0.05) / (lo + 0.05);
 };
 
+// Hoisted for the same temporal-dead-zone reason as the helpers above, and for
+// a second one: this floor is no longer only the interaction-feedback
+// section's. The not found screen asserts it too, roughly 600 lines earlier,
+// after a review found its way-back control at 4.00 while pressed. A duplicate
+// literal in the earlier section would let one copy drift.
+const LABEL_FLOOR = 4.5;
+
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
 
@@ -1483,14 +1490,25 @@ check(
   // cannot tell them apart, and would be satisfied entirely by the refused
   // sign in on a run where the probe never fired at all.
   const loginErrors = [];
+  //
+  // The KIND is recorded too, because the two are not equally forgivable. A
+  // console error carrying a 401 is the refusal we asked for. A `pageerror` is
+  // an uncaught exception, which is a crash whatever its message says, and
+  // "Error: Request failed with status code 401" is a plausible shape for an
+  // unhandled rejection out of the very auth path this section refuses. Under
+  // a text-only rule that crash would satisfy the assertion.
   loginPage.on(
     "console",
     (m) =>
       m.type() === "error" &&
-      loginErrors.push({ text: m.text(), url: m.location()?.url ?? "" }),
+      loginErrors.push({
+        kind: "console",
+        text: m.text(),
+        url: m.location()?.url ?? "",
+      }),
   );
   loginPage.on("pageerror", (e) =>
-    loginErrors.push({ text: String(e), url: "" }),
+    loginErrors.push({ kind: "pageerror", text: String(e), url: "" }),
   );
 
   await loginPage.route("**/api/**", (route) => {
@@ -1614,8 +1632,9 @@ check(
     (e) => /\/api\/auth\/me/.test(e.url) && /401/.test(e.text),
   );
   check(
-    "the sign in screen logs nothing but the session probe we refused",
-    probeRefused && loginErrors.every((e) => /401/.test(e.text)),
+    "the sign in screen logs nothing but the two 401s we asked for, one of them the session probe",
+    probeRefused &&
+      loginErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
     loginErrors.length
       ? `(${loginErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
       : "(nothing was logged at all)",
@@ -1632,15 +1651,20 @@ check(
 // reader "Did you forget to add the page to the router?" and offered no link
 // anywhere. That question was shipped to a client's field tool.
 //
-// A real user reaches this page by a truncated link, a bookmark to a deleted
-// report, or a mistyped path, and this is the ONE screen in the product with
-// no header, so a page without a link back is a dead end rather than an
-// inconvenience. All three assertions below are about that reader.
+// A real user reaches this page by a truncated link or a mistyped path. NOT by
+// a bookmark to a deleted report: `/reports/:id` matches its own route
+// whatever the id, so that case renders report-detail's own error instead.
+// This route renders outside `Layout`, so it carries no header and no
+// navigation, which makes a page without a link back a dead end rather than an
+// inconvenience. Every assertion below is about that reader: the copy, the way
+// back and whether it can be seen, the theme, and that tapping it works.
 //
 // The colour assertion compares against a PROBE rather than a literal. A
 // hard-coded hex passes the day it is written and then silently disagrees with
-// the theme; resolving `var(--destructive)` in the same browser that painted
-// the heading is a comparison the stylesheet cannot drift away from.
+// the theme; resolving `hsl(var(--destructive))` in the same browser that
+// painted the heading is a comparison the stylesheet cannot drift away from.
+// It pins the HEADING's colour specifically; the box fill and border are not
+// sampled, so this is not a claim that every colour on the page is a token.
 {
   const lostPage = await ctx.newPage();
   const unknownPath = "/a-link-that-was-truncated";
@@ -1683,8 +1707,10 @@ check(
 
   // `.getAttribute` on a locator that matches nothing THROWS, and a throw here
   // is not a failed check: it ends the run, so a page that lost its only link
-  // reports one finding and takes every assertion after it down with it. Both
-  // remaining checks read the href once, defensively, and record what they saw.
+  // reports one finding and takes every assertion after it down with it. The
+  // href is therefore read ONCE, guarded, and the two checks that need it (the
+  // destination assertion and the tap) consult that value rather than touching
+  // the locator again.
   const homeHref = await home.getAttribute("href").catch(() => null);
   check(
     "the way back points at the dashboard",
@@ -1713,15 +1739,94 @@ check(
     return {
       token,
       resolved: token !== SENTINEL,
-      heading: getComputedStyle(document.querySelector("h1")).color,
+      // Read defensively. `getByRole("heading")` above matches ANY level, so a
+      // regression from h1 to h2 sails past the wait and would then throw
+      // inside this evaluate, ending the run instead of reporting.
+      heading: document.querySelector("h1")
+        ? getComputedStyle(document.querySelector("h1")).color
+        : null,
     };
   });
   check(
     "the not found screen is painted in this product's colours",
-    themedHeading.resolved && themedHeading.token === themedHeading.heading,
-    themedHeading.resolved
-      ? `(heading ${themedHeading.heading} vs --destructive ${themedHeading.token})`
-      : "(the token did not resolve, so nothing was compared)",
+    themedHeading.resolved &&
+      themedHeading.heading !== null &&
+      themedHeading.token === themedHeading.heading,
+    !themedHeading.resolved
+      ? "(the token did not resolve, so nothing was compared)"
+      : themedHeading.heading === null
+        ? "(no h1 on the page, so nothing was compared)"
+        : `(heading ${themedHeading.heading} vs --destructive ${themedHeading.token})`,
+  );
+
+  // THE WAY BACK HAS TO STAY READABLE WHILE IT IS BEING PRESSED, and this is
+  // the check that was missing when a review found the first version of this
+  // page at 4.00 against a 4.50 floor. The control sat inside a
+  // `bg-destructive/10` box wearing the outline variant, which paints no
+  // surface of its own, so its label inherited the box's red and the press
+  // overlay (`currentColor` at `--elevate-2`) closed the gap between the two.
+  //
+  // Forced through CDP rather than held with the mouse, matching the
+  // interaction-feedback section: `:hover` and `:active` together are what a
+  // real press is, and forcing `:active` alone measures a state no pointer
+  // user is ever in.
+  //
+  // THE LABEL IS FOUND BY SCANNING, not by sampling the centre, and the
+  // difference is not pedantry. A single sample at 0.5 measured 4.00 here on a
+  // control whose real contrast is above 11, because on a label this long the
+  // exact centre falls on a subpixel-antialiased glyph EDGE: rgb(80,62,56)
+  // against a rgb(56,56,56) fill. The first version of this check failed a
+  // correctly built page for that reason. `readButton` gets away with one
+  // centre sample because its harness labels are short enough that the middle
+  // lands on a stroke; nothing guarantees that here.
+  //
+  // So the band is scanned and the pixel FURTHEST in luminance from the fill
+  // wins. That is the label's own colour by construction, and an edge pixel
+  // can only ever understate it, so the measurement is conservative in the
+  // safe direction: it can fail a good control, never pass a bad one.
+  const lostCdp = await lostPage.context().newCDPSession(lostPage);
+  await lostCdp.send("DOM.enable");
+  await lostCdp.send("CSS.enable");
+  const { root: lostRoot } = await lostCdp.send("DOM.getDocument");
+  const { nodeId: backNodeId } = await lostCdp.send("DOM.querySelector", {
+    nodeId: lostRoot.nodeId,
+    selector: 'a[href="/"]',
+  });
+  let pressedLabelContrast = null;
+  if (backNodeId) {
+    await lostCdp.send("CSS.forcePseudoState", {
+      nodeId: backNodeId,
+      forcedPseudoClasses: ["hover", "active"],
+    });
+    // 6% across is inside the 16px padding on a control ~199px wide, so it is
+    // the pressed surface rather than any glyph.
+    const fill = await pixelAt(lostPage, 'a[href="/"]', 0.06, 0.5);
+    const fillLum = relLum(fill);
+    let label = fill;
+    let best = 0;
+    for (let i = 0; i <= 24; i++) {
+      // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
+      const xFrac = 0.12 + (0.76 * i) / 24;
+      const sample = await pixelAt(lostPage, 'a[href="/"]', xFrac, 0.5);
+      const distance = Math.abs(relLum(sample) - fillLum);
+      if (distance > best) {
+        best = distance;
+        label = sample;
+      }
+    }
+    await lostCdp.send("CSS.forcePseudoState", {
+      nodeId: backNodeId,
+      forcedPseudoClasses: [],
+    });
+    pressedLabelContrast = ratio(fill, label);
+  }
+  await lostCdp.detach();
+  check(
+    "the way back stays readable while it is pressed",
+    pressedLabelContrast !== null && pressedLabelContrast >= LABEL_FLOOR,
+    pressedLabelContrast === null
+      ? "(no link to measure)"
+      : `contrast ${pressedLabelContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
   );
 
   check(
@@ -1738,10 +1843,25 @@ check(
   // Guarded on the link existing for the same reason the href read is: with no
   // link there is nothing to tap, and an unguarded `tap()` would throw and end
   // the run rather than report. The failure is recorded either way.
+  //
+  // THE PROBE'S OWN FAILURE MUST READ AS FAILURE, and the first version of
+  // this got it exactly backwards: `!(await heading.isVisible().catch(() =>
+  // false))` turns a broken instrument into a pass. `isVisible` is an
+  // immediate, non-retrying check, and it rejects with "Execution context was
+  // destroyed" precisely when it is called in the window this code calls it
+  // in, right after a tap that navigates. So the one assertion proving the
+  // dead end is escapable reported green both when the user got out and when
+  // the measurement fell over. `.catch(() => true)` now reads as "assume the
+  // heading is still there unless proven otherwise".
+  //
+  // The pathname is a SECOND, independent witness, read off the page's own URL
+  // rather than through a query the navigation can destroy, so the two cannot
+  // fail silently in the same way. It was already being collected and was only
+  // being printed.
   let left = false;
   let landedOn = "did not move";
   if (homeHref !== null) {
-    await home.tap();
+    await home.tap().catch(() => {});
     await lostPage
       .waitForFunction(
         (stale) => window.location.pathname !== stale,
@@ -1750,7 +1870,8 @@ check(
       )
       .catch(() => {});
     landedOn = new URL(lostPage.url()).pathname;
-    left = !(await heading.isVisible().catch(() => false));
+    const stillThere = await heading.isVisible().catch(() => true);
+    left = landedOn !== unknownPath && !stillThere;
   }
   check(
     "tapping it actually leaves the dead end",
@@ -2200,7 +2321,6 @@ console.log("\n-- interaction feedback (hover / press) --");
 // The theme's own numbers, restated here so a drift in either place shows up as
 // a failure rather than as two files quietly agreeing on the wrong thing.
 const PRESS_FLOOR = 1.2;
-const LABEL_FLOOR = 4.5;
 // Deliberately lower than the press floor. Hover is a pointer-device hint and
 // does not exist on a phone, which is the device this product is used on. It is
 // still a real number rather than "greater than 1", so a tint that rounds to
