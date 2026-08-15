@@ -548,3 +548,71 @@ describe("a refused tap answers rather than doing nothing", () => {
     }
   });
 });
+
+// Focusing a conditionally rendered element creates a focus-LOSS path that did
+// not exist before it. The repo has shipped that exact regression once already.
+// The trigger here is ordinary: the query client refetches on window focus with
+// no staleTime, so an upload finishing while the PM is in another app clears
+// the block and unmounts the paragraph they are standing on.
+describe("focus does not fall to the document when the reason clears", () => {
+  it("manage hands focus back to Remove when the block lifts", async () => {
+    const user = userEvent.setup();
+    let uploads = 1;
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([
+          project({ report_count: 0, active_upload_count: uploads }),
+        ]);
+      }
+      return jsonResponse(project({ report_count: 0 }));
+    });
+    const { queryClient } = renderWithClient(
+      <ManageProjectsSection onShowProject={() => {}} />,
+    );
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    await user.click(remove);
+    const reason = document.getElementById(
+      remove.getAttribute("aria-describedby") as string,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+
+    // The upload finishes and the list refetches underneath the PM.
+    uploads = 0;
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /^remove$/i }),
+      ).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    // Not <body>. That is the whole assertion.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /^remove$/i }),
+    );
+  });
+
+  it("rename hands focus back to Save when the name becomes valid", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    const save = await screen.findByRole("button", { name: /^save$/i });
+    await user.click(save);
+    const reason = document.getElementById(
+      save.getAttribute("aria-describedby") as string,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+
+    // Typing clears the block, which unmounts the paragraph holding focus.
+    await user.type(await screen.findByLabelText(/project name/i), " East");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /^save$/i }),
+      ).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});

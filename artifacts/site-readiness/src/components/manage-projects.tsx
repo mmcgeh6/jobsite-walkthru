@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -185,6 +185,12 @@ function ProjectRow({
   // can fire on this control, because both elevate utilities in index.css
   // exclude [aria-disabled="true"] and that is set on the same condition.
   const reasonRef = useRef<HTMLParagraphElement>(null);
+  // The reason is conditionally rendered, so focusing it creates a focus-LOSS
+  // path: if the block clears while the PM stands on it, the element unmounts
+  // and focus falls to <body>. The query client refetches on window focus with
+  // no staleTime, so an upload finishing while the PM is in another app is
+  // enough to trigger it. Proven by review. Same class as PR #68.
+  const focusOnReason = useRef(false);
   const queryClient = useQueryClient();
 
   const { mutate, isPending, isError, error, reset } = useDeleteProject({
@@ -235,6 +241,16 @@ function ProjectRow({
         : null;
   const blockedByReports = project.report_count > 0;
   const disabled = blockedByReports || blockedReason !== null || isPending;
+  // A reason EXISTS only for the two blocked cases. In flight there is nothing
+  // to focus, so a delivered tap could only no-op.
+  const hasReason = blockedByReports || blockedReason !== null;
+
+  useEffect(() => {
+    if (hasReason) return;
+    if (!focusOnReason.current) return;
+    focusOnReason.current = false;
+    removeRef.current?.focus();
+  }, [hasReason]);
 
   return (
     <div className="border-2 border-border p-3 space-y-2">
@@ -287,7 +303,13 @@ function ProjectRow({
             // control refuses and has a reason to give.
             className={
               "rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0" +
-              (disabled ? " opacity-50" : "")
+              (disabled ? " opacity-50" : "") +
+              // Delivered only when there is a reason to answer with. While the
+              // write is in flight there is none, so the tap is swallowed the
+              // way a double-submit should be. Raised by review: gating this on
+              // the whole disabled condition sent the in-flight tap to a
+              // handler whose focus call was a silent no-op.
+              (disabled && !hasReason ? " pointer-events-none" : "")
             }
           >
             <Trash2 className="w-3 h-3 mr-2" aria-hidden="true" />
@@ -306,6 +328,12 @@ function ProjectRow({
             id={reasonId}
             ref={reasonRef}
             tabIndex={-1}
+            onFocus={() => {
+              focusOnReason.current = true;
+            }}
+            onBlur={() => {
+              focusOnReason.current = false;
+            }}
             className="text-xs font-mono text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary"
           >
             {project.report_count}{" "}
@@ -332,6 +360,12 @@ function ProjectRow({
           id={reasonId}
           ref={reasonRef}
           tabIndex={-1}
+          onFocus={() => {
+            focusOnReason.current = true;
+          }}
+          onBlur={() => {
+            focusOnReason.current = false;
+          }}
           className="text-xs font-mono text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary"
         >
           {blockedReason}

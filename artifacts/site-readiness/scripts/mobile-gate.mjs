@@ -1081,14 +1081,19 @@ await page
     `(${removeCount})`,
   );
 
-  // aria-disabled, NOT isDisabled(). Playwright's isDisabled does not consider
-  // aria-disabled, so it reports every one of these as enabled and a check
-  // built on it is green whatever the component does.
+  // getAttribute("aria-disabled"), not isDisabled(). Two earlier versions of
+  // this comment gave reasons that were MEASURED FALSE, so here is what was
+  // actually observed on the playwright this machine runs (1.56.0):
+  // isDisabled() returns TRUE for an aria-disabled control, and such a control
+  // also fails the actionability check, so .tap() on one times out after 30s
+  // with "element is not enabled".
   //
-  // An earlier version of this comment also claimed the control disables
-  // pointer events, which THIS SAME PASS removed, and which the assertion
-  // below deliberately proves is not the case. Naming a class in prose here
-  // for the reason the components do: Tailwind scans comments as source.
+  // Reading the attribute is still the right call, because it is
+  // version-independent and this file must survive a playwright bump it does
+  // not pin. But note the real constraint it implies: this browser gate
+  // structurally CANNOT tap these controls without force, so the answer to a
+  // refused tap (focus moving to the reason) is pinned in
+  // project-management.test.tsx rather than here.
   const states = [];
   for (let i = 0; i < removeCount; i += 1) {
     const b = removes.nth(i);

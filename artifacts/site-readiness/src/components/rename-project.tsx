@@ -58,6 +58,14 @@ export function RenameProjectSection({ report }: { report: Report }) {
   // The refusal has to ANSWER a tap, and focus is what answers it. See the
   // comment on the Save button for why a press tint cannot.
   const blockedRef = useRef<HTMLParagraphElement>(null);
+  const saveRef = useRef<HTMLButtonElement>(null);
+  // The reason is conditionally rendered, so focusing it creates a focus-LOSS
+  // path that did not exist before: if the block clears while the PM is standing
+  // on it, the element unmounts and focus falls to the document body. That is
+  // not hypothetical here, the query client refetches on window focus with no
+  // staleTime, so switching apps and back is enough. Proven by review with a
+  // test that flips the fixture underneath. Same class as PR #68.
+  const focusOnReason = useRef(false);
 
   // The blast radius comes from the project list, which is already the source
   // for the picker and is cached. Report does not carry the count and should
@@ -129,6 +137,17 @@ export function RenameProjectSection({ report }: { report: Report }) {
         : unchanged
           ? "The name has not changed."
           : null;
+
+  // Hand focus back when the reason disappears from under it. Without this the
+  // PM is left on <body>, which on a phone means the next swipe scrolls the
+  // page instead of moving through the form.
+  const reasonShowing = Boolean(blocked) && !isPending;
+  useEffect(() => {
+    if (reasonShowing) return;
+    if (!focusOnReason.current) return;
+    focusOnReason.current = false;
+    saveRef.current?.focus();
+  }, [reasonShowing]);
 
   /**
    * Mounted ALWAYS, and its text changes later. Not rendered on success.
@@ -297,6 +316,12 @@ export function RenameProjectSection({ report }: { report: Report }) {
           <p
             id={blockedId}
             ref={blockedRef}
+            onFocus={() => {
+              focusOnReason.current = true;
+            }}
+            onBlur={() => {
+              focusOnReason.current = false;
+            }}
             // tabIndex -1 so a refused submit can move focus here without
             // adding a stop to the tab order. focus: rather than
             // focus-visible:, because programmatic focus does not always
@@ -311,6 +336,7 @@ export function RenameProjectSection({ report }: { report: Report }) {
         <div className="flex flex-wrap gap-2">
           <Button
             type="submit"
+            ref={saveRef}
             // aria-disabled rather than disabled, so the control keeps its
             // accessible name and its reason while a request is in flight.
             aria-disabled={Boolean(blocked) || isPending}
@@ -334,7 +360,17 @@ export function RenameProjectSection({ report }: { report: Report }) {
             // forbids.
             className={
               "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
-              (blocked || isPending ? " opacity-50" : "")
+              (blocked || isPending ? " opacity-50" : "") +
+              // Pointer events are disabled ONLY while the write is in flight,
+              // where there is no reason paragraph to focus and the handler
+              // therefore has nothing to answer with. A tap there is a
+              // double-submit to swallow, and this button already shows a
+              // spinner and reads "Saving" while it happens. When the control
+              // is blocked the tap IS delivered, because then the answer
+              // exists. Raised by review: gating delivery on the whole disabled
+              // condition made the in-flight tap reach a handler that could
+              // only no-op.
+              (isPending ? " pointer-events-none" : "")
             }
           >
             {isPending && (

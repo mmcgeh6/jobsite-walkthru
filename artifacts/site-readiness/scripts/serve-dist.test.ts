@@ -213,6 +213,17 @@ describe("the SPA fallback still works", () => {
 
 describe("an unreadable file does not kill the process", () => {
   it("answers, or closes, without an unhandled stream error", async () => {
+    // chmod 000 does not deny root, and plenty of dev shells and CI images run
+    // as root, where this would pass without ever reaching the listener it
+    // exists to protect. Fail loudly there rather than measure green.
+    if (process.getuid?.() === 0) {
+      throw new Error(
+        "This case is meaningless as root: chmod 000 does not deny uid 0, so " +
+          "the read succeeds and no stream error is ever emitted. Run the " +
+          "suite as a normal user, or replace the fixture with a failure mode " +
+          "that does not depend on permissions.",
+      );
+    }
     // The header is already sent by the time the read starts, so there is no
     // status left to answer with; the requirement is only that the process
     // survives. Without the error listener the stream throws an unhandled
