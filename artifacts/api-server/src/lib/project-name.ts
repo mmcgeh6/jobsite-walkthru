@@ -50,5 +50,31 @@ export function normaliseProjectName(raw: unknown): ProjectNameResult {
       error: `Project name must be ${MAX_PROJECT_NAME_LENGTH} characters or fewer`,
     };
   }
+  // Control characters. This function is the single gate for a value that
+  // reaches the PDF cover, a filename slug, the picker, and the log line the
+  // rename designates as the only record of the old name, and it validated
+  // LENGTH only.
+  //
+  // The two that matter are measured rather than imagined. A NUL byte reaches
+  // Postgres, which refuses it in text, so a 400-class input becomes a 500:
+  // confirmed against production, where a name carrying one answered
+  // "500 Failed to rename project" before this check existed. A newline forges
+  // lines in the log under a pretty printer.
+  //
+  // Tested on the TRIMMED value on purpose: a name that is only a tab already
+  // reads as empty above, so what is left to catch is a control character in
+  // the MIDDLE, which trimming never reaches.
+  //
+  // Written with escapes rather than literal bytes, deliberately. An earlier
+  // attempt at this check was silently dropped by the editing tooling, which
+  // strips control characters from a patch, and it shipped in a commit that
+  // claimed it existed. Production is what caught that.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    return {
+      ok: false,
+      error: "Project name cannot contain control characters",
+    };
+  }
   return { ok: true, name };
 }
