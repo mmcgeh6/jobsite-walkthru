@@ -1596,13 +1596,154 @@ check(
       : "(not found)",
   );
 
+  // `every` on an empty array is TRUE, so the count is asserted alongside it.
+  // Without that this passes identically on a run where the route never fired
+  // and the page therefore never probed the session at all, which is the same
+  // vacuous shape this pass removed from three other sections.
   check(
     "the sign in screen logs nothing but the session probe we refused",
-    loginErrors.every((e) => /401/.test(e)),
+    loginErrors.length > 0 && loginErrors.every((e) => /401/.test(e)),
     `(${loginErrors.length ? loginErrors.join(" | ") : "none"})`,
   );
 
   await loginPage.close();
+}
+
+// ─── The screen for a URL this app does not serve ──────────────────────────
+//
+// FOUND BY OPENING IT. Every other section here was written against a surface
+// somebody had already decided to protect; this one exists because a QA pass
+// typed a wrong path and got the Replit scaffold's page, which asked the
+// reader "Did you forget to add the page to the router?" and offered no link
+// anywhere. That question was shipped to a client's field tool.
+//
+// A real user reaches this page by a truncated link, a bookmark to a deleted
+// report, or a mistyped path, and this is the ONE screen in the product with
+// no header, so a page without a link back is a dead end rather than an
+// inconvenience. All three assertions below are about that reader.
+//
+// The colour assertion compares against a PROBE rather than a literal. A
+// hard-coded hex passes the day it is written and then silently disagrees with
+// the theme; resolving `var(--destructive)` in the same browser that painted
+// the heading is a comparison the stylesheet cannot drift away from.
+{
+  const lostPage = await ctx.newPage();
+  const unknownPath = "/a-link-that-was-truncated";
+
+  // Signed out is the realistic case for a shared link, and this page makes no
+  // API call of its own, so the probe is all there is to answer.
+  await lostPage.route("**/api/**", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "Not signed in" }),
+    }),
+  );
+
+  await lostPage.goto(`${base}${unknownPath}`, { waitUntil: "networkidle" });
+  const heading = lostPage.getByRole("heading", { name: /page not found/i });
+  await heading.waitFor({ state: "visible", timeout: 15000 });
+  await lostPage.screenshot({ path: `${OUT}/17-not-found.png` });
+
+  const bodyText = await lostPage.evaluate(() => document.body.innerText);
+  check(
+    "the not found screen says nothing about routers or developers",
+    !/router|developer|forgot|forget/i.test(bodyText),
+    `(${bodyText.replace(/\s+/g, " ").slice(0, 90)})`,
+  );
+
+  const home = lostPage.getByRole("link", { name: /return to dashboard/i });
+  const homeBox = await home.boundingBox().catch(() => null);
+  check(
+    "the not found screen offers a way back, at the touch floor",
+    Boolean(
+      homeBox &&
+      homeBox.height >= MIN_TOUCH_TARGET_PX &&
+      homeBox.width >= MIN_TOUCH_TARGET_PX,
+    ),
+    homeBox
+      ? `(${homeBox.width.toFixed(0)}x${homeBox.height.toFixed(0)})`
+      : "(no link at all)",
+  );
+
+  // `.getAttribute` on a locator that matches nothing THROWS, and a throw here
+  // is not a failed check: it ends the run, so a page that lost its only link
+  // reports one finding and takes every assertion after it down with it. Both
+  // remaining checks read the href once, defensively, and record what they saw.
+  const homeHref = await home.getAttribute("href").catch(() => null);
+  check(
+    "the way back points at the dashboard",
+    homeHref === "/",
+    `(href ${homeHref === null ? "no link to read" : homeHref})`,
+  );
+
+  // The heading's colour against the theme token, resolved by the browser.
+  //
+  // THE PROBE IS SEEDED WITH A SENTINEL FIRST, and that is not ceremony. The
+  // first version of this asked for `var(--destructive)`, which in this theme
+  // holds bare HSL COMPONENTS (`0 72% 42%`) rather than a colour, so the
+  // declaration was invalid, the span kept its inherited near-black, and the
+  // check compared the heading against body text. It failed here, loudly, on a
+  // page that was correctly themed. Had the inherited colour happened to match,
+  // it would have PASSED while measuring nothing at all. Seeding magenta means
+  // an unresolved token is reported as an unresolved token.
+  const themedHeading = await lostPage.evaluate(() => {
+    const SENTINEL = "rgb(255, 0, 255)";
+    const probe = document.createElement("span");
+    probe.style.color = SENTINEL;
+    document.body.appendChild(probe);
+    probe.style.color = "hsl(var(--destructive))";
+    const token = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      token,
+      resolved: token !== SENTINEL,
+      heading: getComputedStyle(document.querySelector("h1")).color,
+    };
+  });
+  check(
+    "the not found screen is painted in this product's colours",
+    themedHeading.resolved && themedHeading.token === themedHeading.heading,
+    themedHeading.resolved
+      ? `(heading ${themedHeading.heading} vs --destructive ${themedHeading.token})`
+      : "(the token did not resolve, so nothing was compared)",
+  );
+
+  check(
+    "no horizontal overflow on the not found screen",
+    !(await lostPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The link is only a way back if tapping it leaves. A signed-out user lands
+  // on the sign in screen rather than the dashboard, so what is asserted is
+  // that this page is behind them, not which page is in front.
+  //
+  // Guarded on the link existing for the same reason the href read is: with no
+  // link there is nothing to tap, and an unguarded `tap()` would throw and end
+  // the run rather than report. The failure is recorded either way.
+  let left = false;
+  let landedOn = "did not move";
+  if (homeHref !== null) {
+    await home.tap();
+    await lostPage
+      .waitForFunction(
+        (stale) => window.location.pathname !== stale,
+        unknownPath,
+        { timeout: 10000 },
+      )
+      .catch(() => {});
+    landedOn = new URL(lostPage.url()).pathname;
+    left = !(await heading.isVisible().catch(() => false));
+  }
+  check(
+    "tapping it actually leaves the dead end",
+    left,
+    `(now at ${landedOn})`,
+  );
+
+  await lostPage.close();
 }
 
 await page.getByRole("button", { name: /edit finding 1/i }).click();
