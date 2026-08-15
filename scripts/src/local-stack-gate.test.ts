@@ -1,16 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
  * The local stack is a script rather than a module, so it is tested the way
- * `check-render-config` tests its gate: as a PROCESS, by its exit code.
+ * `check-render-config` tests its gate: as a PROCESS, by its exit code and its
+ * output. They are process tests rather than unit tests because every defect
+ * they pin lived in process behaviour: which database a run writes to, whether
+ * it writes at all, and what code a caller actually observes.
  *
- * Both cases here come from a cross-model review of the first version, and both
- * were real. They are process tests rather than unit tests because the defects
- * lived in process behaviour: which database a run writes to, and what code a
- * caller actually observes.
+ * Every case here came from a review round finding something real, so the list
+ * grows; do not treat any count written in prose as current.
  */
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -18,6 +21,20 @@ const REPO_ROOT = path.resolve(
 );
 const STACK = path.join(REPO_ROOT, "scripts/local-stack.mjs");
 const SEED = path.join(REPO_ROOT, "scripts/local-stack-seed.mjs");
+
+/**
+ * A throwaway data directory, so no test in this file can reach the developer's
+ * own stack even if the subject regresses.
+ *
+ * CONTAINMENT, NOT TIDINESS. The seed defaults `DATA_DIR` to
+ * `<repo>/.local-stack`, which is the developer's real one, and the first
+ * version of this file DID write there: measured on 2026-08-15, projects went 4
+ * to 5 and findings 20 to 25 on a single run. That was fixed by making the seed
+ * exit earlier, which means containment rested entirely on the thing under
+ * test. This is the structural half, and it is what lets a dry-run test assert
+ * on the FILESYSTEM rather than on the transcript.
+ */
+const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), "local-stack-tests-"));
 
 /** Run a script with a clean-ish env, never inheriting the developer's .env. */
 function run(
@@ -28,8 +45,18 @@ function run(
   return spawnSync(process.execPath, [script, ...args], {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    timeout: 60_000,
-    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...env },
+    // Deliberately short, and deliberately shorter than vitest's own budget.
+    // `spawnSync` BLOCKS the worker thread, so vitest cannot preempt it and its
+    // 5s default `testTimeout` is inert here; whatever is set on this line is
+    // the real bound on a hang. Every case in this file is measured in tens of
+    // milliseconds, so this is still around a hundredfold headroom.
+    timeout: 4_000,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "",
+      LOCAL_STACK_DATA_DIR: path.join(SCRATCH, "data"),
+      ...env,
+    },
   });
 }
 
@@ -75,16 +102,32 @@ describe("local-stack seeding refuses a database that is not its own", () => {
   });
 
   /**
-   * The half the assertion above cannot see. It proves what the seed WOULD do,
-   * and a dry run that quietly wrote anyway would satisfy every line of it.
+   * The half the assertion above cannot see: what the seed DID, not what it
+   * said.
+   *
+   * THIS TEST USED TO BE HOLLOW, and its own docstring admitted it while
+   * reading as if it were a strength. It asserted the absence of two stdout
+   * strings, which separates "did not SAY Seeded" from "said Seeded" and says
+   * nothing whatsoever about writing. Measured by mutation: adding a
+   * `mkdirSync` plus `writeFileSync` inside the seed's dry-run branch, before
+   * its `process.exit(0)`, left the whole file GREEN and put the write in the
+   * developer's real `.local-stack`.
+   *
+   * So it asserts the filesystem now. `LOCAL_STACK_DATA_DIR` points at a path
+   * that does not exist, and the real seed path would have to CREATE it
+   * (`fs.mkdirSync(reportDir, { recursive: true })`), which makes its continued
+   * absence the observation.
    */
   it("writes nothing at all on a dry run", () => {
-    const result = run(SEED, {}, ["--dry-run"]);
+    const dataDir = path.join(SCRATCH, "dry-run-must-not-create-this");
+    expect(fs.existsSync(dataDir)).toBe(false);
+
+    const result = run(SEED, { LOCAL_STACK_DATA_DIR: dataDir }, ["--dry-run"]);
 
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("nothing was written");
-    // The words the real path prints once it has inserted. Their absence is
-    // what separates "did not write" from "did not say".
+    // The observation. Everything below is corroboration, not the assertion.
+    expect(fs.existsSync(dataDir)).toBe(false);
     expect(result.stdout).not.toMatch(/Seeded\./);
     expect(result.stdout).not.toMatch(/sign in/);
   });
@@ -164,12 +207,108 @@ describe("local-stack seeding refuses a database that is not its own", () => {
 
     expect(result.status).toBe(2);
     expect(result.stderr).not.toMatch(/refusing to seed/i);
-    // The printed target and the address the connection actually tried are one
-    // string, built by one function. Asserting both here is what stops the dry
-    // run drifting into a description of something the real run does not do:
-    // if they ever diverge, the two `localhost:1` below stop agreeing.
     expect(result.stdout).toContain("target localhost:1");
     expect(result.stderr).toContain("cannot reach the database at localhost:1");
+
+    /**
+     * THE ONE ASSERTION HERE THE SEED DOES NOT AUTHOR, and the reason the two
+     * above are not enough on their own.
+     *
+     * A previous version of this comment claimed those two strings agreeing
+     * proved the printed target matches where the connection really went. They
+     * cannot disagree: both are the same `describeTarget()` call, printed
+     * twice. Measured by mutation: repointing the real client at
+     * `127.0.0.1:2` left both of them green while the process connected
+     * somewhere else entirely.
+     *
+     * `ECONNREFUSED 127.0.0.1:1` comes from the OS through pg. It is the only
+     * thing in this output that reports where the socket actually went, so it
+     * is what makes the pair above mean anything. The seed now builds ONE
+     * client for the guard, the printed line and the connection, and this is
+     * what holds that together from the outside.
+     */
+    expect(result.stderr).toContain("ECONNREFUSED 127.0.0.1:1");
+  });
+
+  /**
+   * The bypass a security review found after the `?host=` one was closed, and
+   * the worst of the three because it ENDED IN A REASSURING MESSAGE.
+   *
+   * `new URL()` accepts an opaque scheme, so a connection string pasted without
+   * its `postgres://` prefix parses: the "scheme" becomes the username and the
+   * hostname comes out empty, at which point pg falls back to its own default
+   * of `localhost`. The loopback guard then approved it, the run retargeted at
+   * whatever sits on loopback:5432, and the target line printed
+   * `localhost:5432/unter2@prod.example.com:5432/tmeprod`, with the tail of the
+   * password inside the database name.
+   */
+  it("refuses a connection string that is missing its postgres:// scheme", () => {
+    const result = run(
+      SEED,
+      { LOCAL_STACK_DATABASE_URL: "dbuser:hunter2@prod.example.com:5432/db" },
+      ["--dry-run"],
+    );
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/must start with postgres:\/\//i);
+    // It must not have been resolved to pg's localhost default and waved past.
+    expect(result.stdout).not.toContain("target ");
+    // And the refusal must not repeat any part of what was pasted. The scheme
+    // is the USERNAME in this exact failure, so echoing "the scheme" leaks it.
+    expect(result.stderr).not.toContain("hunter2");
+    expect(result.stderr).not.toContain("dbuser");
+    expect(result.stderr).not.toContain("prod.example.com");
+  });
+
+  /**
+   * The malformed path had no test at all, and it was echoing the raw value.
+   *
+   * A string reaches here precisely because a human pasted it, which is exactly
+   * when it is a real deployed credential rather than the `postgres:postgres`
+   * default. A single underscore in the username is enough: `_` is not legal in
+   * a URL scheme, so an ordinary Render connection string lands here.
+   */
+  it("names a malformed URL without repeating it", () => {
+    const result = run(
+      SEED,
+      {
+        LOCAL_STACK_DATABASE_URL:
+          "tme_user:Rw9xQ2vLp0@dpg-abc123.oregon-postgres.render.com:5432/tme_prod",
+      },
+      ["--dry-run"],
+    );
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/is not a URL/i);
+    expect(result.stderr).not.toContain("Rw9xQ2vLp0");
+    expect(result.stderr).not.toContain("tme_user");
+    expect(result.stderr).not.toContain("oregon-postgres.render.com");
+    // Refused for being malformed, not mistaken for a host pg guessed out of
+    // it: pg reads this shape as a host of "base" if it is asked at all.
+    expect(result.stderr).not.toContain("refusing to seed base");
+  });
+
+  /**
+   * `new Client()` is not an inert constructor. pg reads `sslcert`, `sslkey`
+   * and `sslrootcert` with `readFileSync` while parsing the string, so building
+   * it outside a guard turned a missing file into an uncaught ENOENT with a raw
+   * stack trace and exit 1, breaking the header's promise of exit 2 on any
+   * failure. It also meant a `--dry-run`, documented as opening nothing, did a
+   * FILE READ.
+   */
+  it("exits 2 with a message when the connection settings cannot be read", () => {
+    const result = run(
+      SEED,
+      {
+        LOCAL_STACK_DATABASE_URL:
+          "postgres://u:pw@db.example.com:5432/x?sslrootcert=/nope/missing.pem",
+      },
+      ["--dry-run"],
+    );
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/could not read the connection settings/i);
+    expect(result.stderr).not.toContain("at Object.openSync");
   });
 
   /**
