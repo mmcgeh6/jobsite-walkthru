@@ -20,6 +20,16 @@
  * job-site footage is client data and does not belong in a fixture.
  *
  * Exits 2 on any failure, never 0.
+ *
+ * `--dry-run` resolves the target, applies the loopback guard, prints the
+ * database this run WOULD write to, and exits 0 without opening a connection.
+ * It exists because the alternative way to ask "which database is this pointed
+ * at" is to run the thing and read what happened, and by then it has written.
+ * It is also what lets the guard be tested: a test that inferred the refusal
+ * from a failed connection passed only while nothing was listening on the
+ * stack's port, and on a machine where the stack WAS running it inserted a
+ * fixture project, report and five screenshots into the developer's database
+ * on every run of the suite.
  */
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -31,6 +41,26 @@ const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
+
+/**
+ * Declared here, at the top, and not beside the code that reads it.
+ *
+ * `const` is not hoisted, and the validation in this file runs at module load.
+ * A `die()` that reached a `const` declared further down printed the right
+ * message and then died of a ReferenceError with exit 1, which is how the
+ * contract got broken by the code meant to enforce it. Same trap, same fix.
+ *
+ * An unrecognised argument is refused rather than ignored, because the failure
+ * mode of ignoring it is a typo like `--dry-runn` seeding for real.
+ */
+const ARGS = process.argv.slice(2);
+const DRY_RUN = ARGS.includes("--dry-run");
+{
+  const unknown = ARGS.filter((a) => a !== "--dry-run");
+  if (unknown.length) {
+    die(`unrecognised argument ${JSON.stringify(unknown[0])}. Only --dry-run.`);
+  }
+}
 /**
  * pnpm's node_modules is strict, so a module resolves only from the package
  * that declares it. Resolving everything from one place fails at run time with
@@ -105,6 +135,27 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
   }
 }
 
+/**
+ * The one description of the target, used by the line printed below AND by the
+ * connection-failure message, so the two cannot drift apart.
+ *
+ * If they were written separately, a change to the resolution could move the
+ * connection while the printed line kept saying the old thing, and the printed
+ * line is exactly what a test would then be believing. Credentials are dropped:
+ * the default URL carries `postgres:postgres`, and a value printed on every run
+ * is a value that ends up in a terminal recording or a pasted log.
+ */
+function describeTarget() {
+  const url = new URL(DATABASE_URL);
+  return `${url.hostname}:${url.port || "5432"}${url.pathname}`;
+}
+
+console.log(`local-stack-seed: target ${describeTarget()}`);
+if (DRY_RUN) {
+  console.log("local-stack-seed: dry run, nothing was written");
+  process.exit(0);
+}
+
 const EMAIL = process.env.LOCAL_STACK_EMAIL ?? "qa@local.test";
 const PASSWORD = process.env.LOCAL_STACK_PASSWORD ?? "local-stack-password";
 
@@ -168,7 +219,7 @@ try {
   await client.connect();
 } catch (err) {
   die(
-    `cannot reach the database at ${DATABASE_URL}\n  Is scripts/local-stack.mjs running? (${err.message})`,
+    `cannot reach the database at ${describeTarget()}\n  Is scripts/local-stack.mjs running? (${err.message})`,
   );
 }
 

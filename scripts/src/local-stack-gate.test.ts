@@ -20,8 +20,12 @@ const STACK = path.join(REPO_ROOT, "scripts/local-stack.mjs");
 const SEED = path.join(REPO_ROOT, "scripts/local-stack-seed.mjs");
 
 /** Run a script with a clean-ish env, never inheriting the developer's .env. */
-function run(script: string, env: Record<string, string> = {}) {
-  return spawnSync(process.execPath, [script], {
+function run(
+  script: string,
+  env: Record<string, string> = {},
+  args: string[] = [],
+) {
+  return spawnSync(process.execPath, [script, ...args], {
     cwd: REPO_ROOT,
     encoding: "utf8",
     timeout: 60_000,
@@ -31,45 +35,127 @@ function run(script: string, env: Record<string, string> = {}) {
 
 describe("local-stack seeding refuses a database that is not its own", () => {
   /**
-   * The defect this pins: the seed used to prefer `process.env.DATABASE_URL`.
-   * `scripts/_load-env.sh` puts the repository .env into the environment for
-   * the dev scripts, so a developer who had pointed that at a deployed database
-   * would have had a fixture user and a fake report inserted into it. The whole
-   * harness exists to keep test data away from real systems.
+   * WHY THESE ASK FOR `--dry-run` RATHER THAN LETTING THE SEED RUN.
+   *
+   * The first version of this block proved the guard by expecting a CONNECTION
+   * FAILURE: run the seed with a remote `DATABASE_URL`, and if it exited 2
+   * having named loopback, it must have ignored the remote address. That reads
+   * the wrong signal. It is not the refusal that produced the 2, it is nothing
+   * listening on 127.0.0.1:55432, so the assertion held only while the
+   * developer was NOT running the harness this repository ships.
+   *
+   * Both halves of that were measured on 2026-08-15, and the second is the one
+   * that matters. With the stack up the seed CONNECTED and exited 0, so the
+   * test failed. It also succeeded: one run of this single test inserted a
+   * project, a report and five findings into the developer's database and wrote
+   * five JPEGs to disk. Counted before and after, projects went 4 to 5 and
+   * findings 20 to 25. A test that mutates the machine it is measuring is worse
+   * than a test that fails on it.
+   *
+   * `--dry-run` resolves the target and applies the guard without opening a
+   * connection, so what these assert is the decision itself rather than a
+   * side effect of it, and the result is the same whether or not anything is
+   * listening on any port.
    */
   it("ignores DATABASE_URL entirely, even when it points somewhere remote", () => {
-    const result = run(SEED, {
-      DATABASE_URL: "postgres://user:pw@db.example.com:5432/production",
-    });
+    const result = run(
+      SEED,
+      { DATABASE_URL: "postgres://user:pw@db.example.com:5432/production" },
+      ["--dry-run"],
+    );
 
-    // It must not have tried the remote host. With nothing listening on the
-    // local stack's port, the honest outcome is a connection failure naming
-    // loopback, not a refusal naming example.com and not a successful insert.
-    expect(result.status).toBe(2);
+    // Exit 0 is load-bearing here and is NOT the old 2. A dry run that refused
+    // would exit 2 naming the host it refused, so asserting 0 plus the target
+    // line rules out both failure shapes: the remote host was neither used nor
+    // refused, because it was never consulted.
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("target 127.0.0.1:55432");
+    expect(result.stdout).not.toContain("db.example.com");
     expect(result.stderr).not.toContain("db.example.com");
-    expect(result.stderr).toContain("127.0.0.1");
+  });
+
+  /**
+   * The half the assertion above cannot see. It proves what the seed WOULD do,
+   * and a dry run that quietly wrote anyway would satisfy every line of it.
+   */
+  it("writes nothing at all on a dry run", () => {
+    const result = run(SEED, {}, ["--dry-run"]);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("nothing was written");
+    // The words the real path prints once it has inserted. Their absence is
+    // what separates "did not write" from "did not say".
+    expect(result.stdout).not.toMatch(/Seeded\./);
+    expect(result.stdout).not.toMatch(/sign in/);
+  });
+
+  /**
+   * A typo must not seed. `--dry-runn` silently ignored is the same accident
+   * the flag was added to prevent, arriving through the flag itself.
+   */
+  it("refuses an argument it does not recognise rather than seeding", () => {
+    const result = run(SEED, {}, ["--dry-runn"]);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/unrecognised argument/i);
+    expect(result.stdout).not.toContain("target ");
   });
 
   it("refuses a LOCAL_STACK_DATABASE_URL whose host is not loopback", () => {
-    const result = run(SEED, {
-      LOCAL_STACK_DATABASE_URL:
-        "postgres://user:pw@db.example.com:5432/production",
-    });
+    // Asked as a dry run for the same reason as above, and the refusal is
+    // reached before any connection either way, so this measures the guard.
+    const result = run(
+      SEED,
+      {
+        LOCAL_STACK_DATABASE_URL:
+          "postgres://user:pw@db.example.com:5432/production",
+      },
+      ["--dry-run"],
+    );
 
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/refusing to seed/i);
     expect(result.stderr).toMatch(/not loopback/i);
+    // A refusal that still announced the target would mean the guard ran after
+    // the resolution was already published, which is the order that lets a
+    // later edit connect first and refuse second.
+    expect(result.stdout).not.toContain("target ");
   });
 
   it("accepts an explicitly local override", () => {
-    // Nothing is listening, so this fails to CONNECT rather than being refused.
-    // The distinction is the whole point: the guard must not reject loopback.
+    // Deliberately NOT a dry run: this is the one case that exercises the real
+    // connection path, and port 1 cannot be bound without root, so it fails to
+    // CONNECT rather than being refused and it cannot write. The distinction is
+    // the whole point: the guard must not reject loopback.
     const result = run(SEED, {
       LOCAL_STACK_DATABASE_URL: "postgres://postgres:postgres@localhost:1/x",
     });
 
     expect(result.status).toBe(2);
     expect(result.stderr).not.toMatch(/refusing to seed/i);
+    // The printed target and the address the connection actually tried are one
+    // string, built by one function. Asserting both here is what stops the dry
+    // run drifting into a description of something the real run does not do:
+    // if they ever diverge, the two `localhost:1` below stop agreeing.
+    expect(result.stdout).toContain("target localhost:1");
+    expect(result.stderr).toContain("cannot reach the database at localhost:1");
+  });
+
+  /**
+   * Credentials. The default URL carries `postgres:postgres`, and this line is
+   * printed on EVERY run, including the ones a developer pastes into a card.
+   */
+  it("prints the target without the credentials in the URL", () => {
+    const result = run(
+      SEED,
+      { LOCAL_STACK_DATABASE_URL: "postgres://someone:hunter2@127.0.0.1:1/x" },
+      ["--dry-run"],
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("target 127.0.0.1:1");
+    expect(result.stdout).not.toContain("hunter2");
+    expect(result.stdout).not.toContain("someone");
   });
 });
 
