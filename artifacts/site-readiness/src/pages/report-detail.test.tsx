@@ -3,7 +3,12 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Finding, Report } from "@workspace/api-client-react";
 import { getGetReportQueryKey } from "@workspace/api-client-react";
-import { renderWithClient, stubFetch, jsonResponse } from "@/test/utils";
+import {
+  renderWithClient,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+} from "@/test/utils";
 import { ReportDetail } from "./report-detail";
 
 // What this file protects: that the page renders the findings the server sent,
@@ -334,5 +339,64 @@ describe("ReportDetail finding added date", () => {
     // The chip does not.
     expect(screen.queryByText(/February 31/)).not.toBeInTheDocument();
     expect(document.querySelector("time")).toBeNull();
+  });
+});
+
+/**
+ * THE OTHER HALF OF THE HOIST IN CARD 86bbetba6, and the reason it is here
+ * rather than only beside the component.
+ *
+ * This screen is the one that was left broken. PR #77 fixed the not-found
+ * screen's way back, measured its contrast, and deliberately did not touch this
+ * copy. Without an assertion on THIS page, reverting it to a private copy of
+ * the red box passes every test in the package, and only the browser gate,
+ * which is not in CI, would notice. That is precisely the state the card was
+ * opened to end, so a test that lives only next to the shared component cannot
+ * be the guard.
+ */
+describe("the report screen's error state", () => {
+  it("renders the shared error panel rather than a copy of its own", async () => {
+    stubFetch((url) => {
+      if (url.startsWith("/api/reports/5")) return errorResponse(404, "gone");
+      return jsonResponse({});
+    });
+
+    renderWithClient(<ReportDetail />);
+
+    // h1, and this assertion is what caught the level being wrong. The loaded
+    // report renders the page's only h1, the report title; this branch replaces
+    // it, so an h2 here leaves the document with no h1 at all.
+    const errorHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: /error loading report/i,
+    });
+    expect(errorHeading).toBeInTheDocument();
+
+    // The three properties that make it the shared panel and not a lookalike.
+    // Asserted POSITIVELY on what the filled variant paints: the copy this
+    // replaced used the outline variant, which paints no surface and measured
+    // 4.00 against a 4.50 floor while pressed.
+    const back = screen.getByRole("link", { name: /return to dashboard/i });
+    expect(back).toHaveAttribute("data-error-panel", "back");
+    expect(back.className).toMatch(/\bbg-primary\b/);
+    expect(back.className).toMatch(/\bmin-h-11\b/);
+  });
+
+  it("moves focus to the error heading when it replaces the loading state", async () => {
+    stubFetch((url) => {
+      if (url.startsWith("/api/reports/5")) return errorResponse(404, "gone");
+      return jsonResponse({});
+    });
+
+    renderWithClient(<ReportDetail />);
+
+    const errorHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: /error loading report/i,
+    });
+    // Without this a reader who was waiting on "Loading Report Data" is left
+    // with silence, and a keyboard user has to tab through Layout's header to
+    // reach the only control on the screen.
+    await waitFor(() => expect(errorHeading).toHaveFocus());
   });
 });

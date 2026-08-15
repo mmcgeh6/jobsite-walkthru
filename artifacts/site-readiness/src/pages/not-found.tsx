@@ -1,6 +1,4 @@
-import { Link } from "wouter";
-import { Button } from "@/components/ui/button";
-import { AlertCircle } from "lucide-react";
+import { ErrorPanel } from "@/components/error-panel";
 
 /**
  * The screen for a URL this app does not serve.
@@ -30,18 +28,10 @@ import { AlertCircle } from "lucide-react";
  *   is not this product's, so on the one occasion a user sees this page it
  *   looked like a different application.
  *
- * THE WAY BACK IS A FILLED BUTTON, not the outline one the report-detail error
- * box uses, and that is a contrast decision rather than a style preference.
- * Inside this tinted box an outline button paints no surface, so its label
- * inherits `text-destructive` and sits on the box itself. Measured: red on the
- * composited box is 5.05:1 at rest, but the press overlay is `currentColor` at
- * `--elevate-2` (0.15), which moves the surface to rgb(230,195,195) and the
- * label to 4.00:1, under the 4.50 floor `index.css` pins for exactly this. A
- * filled button carries its own surface and its own label colour, so the box
- * behind it stops mattering. `report-detail.tsx`'s error box has the same
- * outline-on-tint shape and the same measured problem; it is tracked
- * separately rather than fixed here, because fixing it properly means hoisting
- * one shared component and re-measuring both.
+ * THE BOX AND ITS WAY BACK NOW LIVE IN `components/error-panel.tsx`, shared
+ * with the report screen's error state. They were two copies that had already
+ * drifted on the thing that mattered, the contrast of the way back under a
+ * press; the reasoning is on the component.
  *
  * Deliberately NOT wrapped in `Layout`: `Layout` calls `useGetReportStats()`
  * unconditionally, and that endpoint is auth-required, so wrapping this route
@@ -52,23 +42,11 @@ import { AlertCircle } from "lucide-react";
 export default function NotFound() {
   return (
     <div className="min-h-screen w-full flex items-center justify-center bg-background px-4">
-      <div className="w-full max-w-md bg-destructive/10 text-destructive border-2 border-destructive p-8 text-center">
-        <div className="flex justify-center mb-4">
-          <AlertCircle className="h-8 w-8" aria-hidden="true" />
-        </div>
-        <h1 className="text-2xl font-bold uppercase tracking-wider mb-2">
-          Page Not Found
-        </h1>
-        <p className="font-mono text-sm">
+      <div className="w-full max-w-md">
+        <ErrorPanel heading="Page Not Found">
           This link does not open anything in the site readiness tool. It was
           probably mistyped, or cut short when it was shared.
-        </p>
-        <Button
-          asChild
-          className="mt-6 min-h-11 min-w-11 rounded-none font-bold uppercase"
-        >
-          <Link href="/">Return to Dashboard</Link>
-        </Button>
+        </ErrorPanel>
       </div>
     </div>
   );

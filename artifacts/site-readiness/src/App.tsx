@@ -13,16 +13,31 @@ import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
 import { RequireAuth, isUnauthorized } from "@/lib/auth";
+import { shouldRetryQuery } from "@/lib/query-retry";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
 const AUTH_MUTATION_KEYS = new Set(["login", "logout"]);
 const ME_QUERY_KEY = getGetCurrentUserQueryKey()[0];
 
-// A 401 from any report query/mutation means the session lapsed while the app
-// was open. Re-fetch /auth/me; it will 401 too, flip the guard, and bounce the
-// user to /login. Skip the /auth/me query itself to avoid a refetch loop.
-const queryClient = new QueryClient({
+/**
+ * Exported so a test can read the policy this app actually runs with.
+ *
+ * The test harness in `src/test/utils.tsx` builds its OWN client with
+ * `retry: false`, which is right for component tests and means no component
+ * test can observe this default. A retry policy asserted through that harness
+ * would be asserting the harness.
+ */
+export const queryClient = new QueryClient({
+  // Without this the React Query default applies: three retries with
+  // exponential backoff, so a dead report link showed a loading bar for 7.1
+  // seconds and asked a 404 endpoint four times: the first request plus three
+  // retries. See lib/query-retry.ts.
+  defaultOptions: { queries: { retry: shouldRetryQuery } },
+  // A 401 from any report query/mutation means the session lapsed while the
+  // app was open. Re-fetch /auth/me; it will 401 too, flip the guard, and
+  // bounce the user to /login. Skip the /auth/me query itself to avoid a
+  // refetch loop.
   queryCache: new QueryCache({
     onError: (error, query) => {
       if (isUnauthorized(error) && query.queryKey[0] !== ME_QUERY_KEY) {
