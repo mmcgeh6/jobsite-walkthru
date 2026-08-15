@@ -1477,12 +1477,21 @@ check(
 // the only console error this page may produce is the 401 we asked for.
 {
   const loginPage = await ctx.newPage();
+  // Each entry carries WHERE it came from, not only what it said. This section
+  // refuses two endpoints with 401: the session probe on load, and the sign in
+  // attempt further down. A check that only matches the number therefore
+  // cannot tell them apart, and would be satisfied entirely by the refused
+  // sign in on a run where the probe never fired at all.
   const loginErrors = [];
   loginPage.on(
     "console",
-    (m) => m.type() === "error" && loginErrors.push(m.text()),
+    (m) =>
+      m.type() === "error" &&
+      loginErrors.push({ text: m.text(), url: m.location()?.url ?? "" }),
   );
-  loginPage.on("pageerror", (e) => loginErrors.push(String(e)));
+  loginPage.on("pageerror", (e) =>
+    loginErrors.push({ text: String(e), url: "" }),
+  );
 
   await loginPage.route("**/api/**", (route) => {
     const u = new URL(route.request().url());
@@ -1596,14 +1605,20 @@ check(
       : "(not found)",
   );
 
-  // `every` on an empty array is TRUE, so the count is asserted alongside it.
-  // Without that this passes identically on a run where the route never fired
-  // and the page therefore never probed the session at all, which is the same
-  // vacuous shape this pass removed from three other sections.
+  // Two claims, and they need each other. `every` on an empty array is TRUE,
+  // so on its own this passes on a run where nothing was ever requested. And a
+  // bare count is satisfied by the refused SIGN IN a few lines up, which is
+  // also a 401, so on its own it passes on a run where the session probe never
+  // fired. The positive half therefore names the endpoint.
+  const probeRefused = loginErrors.some(
+    (e) => /\/api\/auth\/me/.test(e.url) && /401/.test(e.text),
+  );
   check(
     "the sign in screen logs nothing but the session probe we refused",
-    loginErrors.length > 0 && loginErrors.every((e) => /401/.test(e)),
-    `(${loginErrors.length ? loginErrors.join(" | ") : "none"})`,
+    probeRefused && loginErrors.every((e) => /401/.test(e.text)),
+    loginErrors.length
+      ? `(${loginErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
+      : "(nothing was logged at all)",
   );
 
   await loginPage.close();
