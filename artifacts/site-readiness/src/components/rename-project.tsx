@@ -38,6 +38,15 @@ const MAX_NAME = 120;
 export function RenameProjectSection({ report }: { report: Report }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(report.project_name);
+  /**
+   * What to say after a rename lands, for a screen reader.
+   *
+   * The success moves focus back to the Rename control, which announces that
+   * BUTTON rather than what happened. Without this a screen reader user hears
+   * "Rename, button" and has no way to tell a save that landed from one that
+   * silently did not.
+   */
+  const [renamedNote, setRenamedNote] = useState<string | null>(null);
   const editRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastProjectName = useRef(report.project_name);
@@ -87,6 +96,7 @@ export function RenameProjectSection({ report }: { report: Report }) {
           queryKey: getListReportJobsQueryKey(),
         });
         setEditing(false);
+        setRenamedNote(`Project renamed to ${trimmed}.`);
         // Back to the control that opened this, which React is about to
         // re-render in place of the form. Without it focus lands on <body>.
         requestAnimationFrame(() => editRef.current?.focus());
@@ -116,33 +126,53 @@ export function RenameProjectSection({ report }: { report: Report }) {
           ? "The name has not changed."
           : null;
 
+  /**
+   * Mounted ALWAYS, and its text changes later. Not rendered on success.
+   *
+   * report-detail.tsx documents this repo having shipped the other way once: a
+   * live region that appears WITH its content is frequently missed, because the
+   * announcement depends on the region already being observed when the text
+   * arrives. It also has to sit outside the branch below, because the two
+   * branches render different element types and React would remount it.
+   */
+  const announcement = (
+    <p data-live="project-renamed" aria-live="polite" className="sr-only">
+      {renamedNote ?? ""}
+    </p>
+  );
+
   if (!editing) {
     return (
-      <div className="space-y-1">
-        <div className="flex items-start justify-between gap-2">
-          <Label className="font-bold uppercase text-xs tracking-wider text-muted-foreground">
-            Project
-          </Label>
-          <Button
-            type="button"
-            ref={editRef}
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setDraft(report.project_name);
-              reset();
-              setEditing(true);
-            }}
-            className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0"
-          >
-            <Pencil className="w-3 h-3 mr-2" aria-hidden="true" />
-            Rename
-          </Button>
-        </div>
-        {/* break-words because this is free text a PM typed on a phone, and the
+      <>
+        {announcement}
+        <div className="space-y-1">
+          <div className="flex items-start justify-between gap-2">
+            <Label className="font-bold uppercase text-xs tracking-wider text-muted-foreground">
+              Project
+            </Label>
+            <Button
+              type="button"
+              ref={editRef}
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setDraft(report.project_name);
+                reset();
+                setEditing(true);
+              }}
+              className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0"
+            >
+              <Pencil className="w-3 h-3 mr-2" aria-hidden="true" />
+              Rename
+            </Button>
+          </div>
+          {/* break-words because this is free text a PM typed on a phone, and the
             sidebar is one narrow column at 390px. */}
-        <p className="text-sm font-medium break-words">{report.project_name}</p>
-      </div>
+          <p className="text-sm font-medium break-words">
+            {report.project_name}
+          </p>
+        </div>
+      </>
     );
   }
 
@@ -153,123 +183,132 @@ export function RenameProjectSection({ report }: { report: Report }) {
     report.dropbox_sync?.state === "stuck";
 
   return (
-    <form
-      className="space-y-2"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (blocked || isPending) return;
-        mutate({ projectId: report.project_id, data: { name: trimmed } });
-      }}
-    >
-      <Label
-        htmlFor={inputId}
-        className="font-bold uppercase text-xs tracking-wider"
+    <>
+      {announcement}
+      <form
+        className="space-y-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (blocked || isPending) return;
+          mutate({ projectId: report.project_id, data: { name: trimmed } });
+        }}
       >
-        Project Name
-      </Label>
-      <Input
-        id={inputId}
-        ref={inputRef}
-        // Focused on the TRANSITION into edit mode, which is what autoFocus
-        // does correctly here: the PM asked for this field by tapping Rename.
-        // The picker refuses autoFocus for the opposite case, where the
-        // keyboard would cover the video on mount.
-        autoFocus
-        autoComplete="off"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        aria-describedby={`${consequencesId}${isError ? ` ${errorId}` : ""}`}
-        disabled={isPending}
-        className="font-mono bg-background border-2 focus-visible:ring-0 focus-visible:border-primary rounded-none min-w-0 touch-manipulation"
-      />
+        <Label
+          htmlFor={inputId}
+          className="font-bold uppercase text-xs tracking-wider"
+        >
+          Project Name
+        </Label>
+        <Input
+          id={inputId}
+          ref={inputRef}
+          // Focused on the TRANSITION into edit mode, which is what autoFocus
+          // does correctly here: the PM asked for this field by tapping Rename.
+          // The picker refuses autoFocus for the opposite case, where the
+          // keyboard would cover the video on mount.
+          autoFocus
+          autoComplete="off"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          aria-describedby={`${consequencesId}${isError ? ` ${errorId}` : ""}`}
+          disabled={isPending}
+          className="font-mono bg-background border-2 focus-visible:ring-0 focus-visible:border-primary rounded-none min-w-0 touch-manipulation"
+        />
 
-      {/* Everything a rename reaches, before the tap rather than after it. */}
-      <div
-        id={consequencesId}
-        className="text-xs font-mono border-2 border-border bg-muted/40 p-3 space-y-2"
-      >
-        <p className="break-words">
-          {reportCount === null
-            ? "Renames this project everywhere it appears, for everyone."
-            : reportCount === 1
-              ? "Renames this project on this report, for everyone."
-              : `Renames this project on all ${reportCount} of its reports, for everyone.`}
-        </p>
-        {/* The escape hatch for the two cases a rename does NOT fix, and which
+        {/* Everything a rename reaches, before the tap rather than after it. */}
+        <div
+          id={consequencesId}
+          className="text-xs font-mono border-2 border-border bg-muted/40 p-3 space-y-2"
+        >
+          <p className="break-words">
+            {reportCount === null
+              ? "Renames this project everywhere it appears, for everyone."
+              : reportCount === 1
+                ? "Renames this project on this report, for everyone."
+                : `Renames this project on all ${reportCount} of its reports, for everyone.`}
+          </p>
+          {/* The escape hatch for the two cases a rename does NOT fix, and which
             the picker's own duplicate warning says are expected: filing under
             the wrong jobsite, and creating a near-duplicate of one that already
             existed. Renaming in either case silently relabels somebody else's
             reports. Only shown when there is somebody else to affect. */}
-        {reportCount !== null && reportCount > 1 && (
-          <p className="text-muted-foreground">
-            Filed under the wrong project? That cannot be changed yet.
-          </p>
-        )}
-        {/* Dropbox, branched on what this report's delivery actually is. A
+          {reportCount !== null && reportCount > 1 && (
+            <p className="text-muted-foreground">
+              Filed under the wrong project? That cannot be changed yet.
+            </p>
+          )}
+          {/* Dropbox, branched on what this report's delivery actually is. A
             caveat about a delivery that is not happening is noise on a phone,
             so the `off` and `excluded` states get nothing. */}
-        {delivered ? (
-          <p className="text-muted-foreground">
-            Dropbox keeps the copy it already has, under the old name.
+          {delivered ? (
+            <p className="text-muted-foreground">
+              Dropbox keeps the copy it already has, under the old name.
+            </p>
+          ) : queued ? (
+            <p className="text-muted-foreground">
+              Not sent to Dropbox yet, so it will file under the new name.
+            </p>
+          ) : null}
+        </div>
+
+        {isError && (
+          <p
+            id={errorId}
+            role="alert"
+            className="text-xs font-mono text-destructive flex items-start gap-1.5"
+          >
+            <AlertCircle
+              className="w-3 h-3 mt-0.5 shrink-0"
+              aria-hidden="true"
+            />
+            {isNotFound(error)
+              ? "This project no longer exists. Refresh to see the current list."
+              : // Renaming is idempotent, so "try again" is safe advice here in a
+                // way it is not on a delete. Said explicitly because the fetch
+                // wrapper has no timeout and no retry, so a lost answer is
+                // indistinguishable from a refusal.
+                "Could not rename this project. Check your signal and try again."}
           </p>
-        ) : queued ? (
-          <p className="text-muted-foreground">
-            Not sent to Dropbox yet, so it will file under the new name.
-          </p>
-        ) : null}
-      </div>
+        )}
 
-      {isError && (
-        <p
-          id={errorId}
-          role="alert"
-          className="text-xs font-mono text-destructive flex items-start gap-1.5"
-        >
-          <AlertCircle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
-          {isNotFound(error)
-            ? "This project no longer exists. Refresh to see the current list."
-            : // Renaming is idempotent, so "try again" is safe advice here in a
-              // way it is not on a delete. Said explicitly because the fetch
-              // wrapper has no timeout and no retry, so a lost answer is
-              // indistinguishable from a refusal.
-              "Could not rename this project. Check your signal and try again."}
-        </p>
-      )}
+        {blocked && !isPending && (
+          <p className="text-xs font-mono text-muted-foreground">{blocked}</p>
+        )}
 
-      {blocked && !isPending && (
-        <p className="text-xs font-mono text-muted-foreground">{blocked}</p>
-      )}
-
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="submit"
-          // aria-disabled rather than disabled, so the control keeps its
-          // accessible name and its reason while a request is in flight.
-          aria-disabled={Boolean(blocked) || isPending}
-          className={
-            "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
-            (blocked || isPending ? " opacity-50 pointer-events-none" : "")
-          }
-        >
-          {isPending && (
-            <Loader2 className="w-3 h-3 mr-2 animate-spin" aria-hidden="true" />
-          )}
-          {isPending ? "Saving" : "Save"}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => {
-            setEditing(false);
-            setDraft(report.project_name);
-            reset();
-            requestAnimationFrame(() => editRef.current?.focus());
-          }}
-          className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
-        >
-          Cancel
-        </Button>
-      </div>
-    </form>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="submit"
+            // aria-disabled rather than disabled, so the control keeps its
+            // accessible name and its reason while a request is in flight.
+            aria-disabled={Boolean(blocked) || isPending}
+            className={
+              "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
+              (blocked || isPending ? " opacity-50 pointer-events-none" : "")
+            }
+          >
+            {isPending && (
+              <Loader2
+                className="w-3 h-3 mr-2 animate-spin"
+                aria-hidden="true"
+              />
+            )}
+            {isPending ? "Saving\u2026" : "Save"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setEditing(false);
+              setDraft(report.project_name);
+              reset();
+              requestAnimationFrame(() => editRef.current?.focus());
+            }}
+            className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+          >
+            Cancel
+          </Button>
+        </div>
+      </form>
+    </>
   );
 }

@@ -43,6 +43,17 @@ export function ManageProjectsSection({
   onShowProject: (projectId: number) => void;
 }) {
   const [open, setOpen] = useState(false);
+  /**
+   * What was just removed, for a screen reader.
+   *
+   * The row and the button inside it unmount together, so the component that
+   * did the work cannot announce it and focus has nowhere to land but the
+   * heading. A sighted PM sees the row go; without this a screen reader user
+   * gets silence and a list one item shorter, which is indistinguishable from a
+   * removal that failed. Same rule as report-detail.tsx: the region is mounted
+   * with the panel and its TEXT changes later, never rendered on success.
+   */
+  const [removedNote, setRemovedNote] = useState<string | null>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const panelId = useId();
@@ -69,6 +80,9 @@ export function ManageProjectsSection({
 
   return (
     <div id={panelId} className="w-full border-2 border-border bg-card p-4">
+      <p aria-live="polite" className="sr-only">
+        {removedNote ?? ""}
+      </p>
       <div className="flex items-center justify-between gap-2 mb-3">
         <h3
           ref={headingRef}
@@ -96,7 +110,7 @@ export function ManageProjectsSection({
       {isLoading && (
         <p className="text-xs font-mono text-muted-foreground flex items-center gap-2">
           <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-          Loading projects...
+          Loading projects…
         </p>
       )}
 
@@ -135,7 +149,18 @@ export function ManageProjectsSection({
       <ul className="[&>li+li]:mt-2">
         {projects?.map((project) => (
           <li key={project.id}>
-            <ProjectRow project={project} onShowProject={onShowProject} />
+            <ProjectRow
+              project={project}
+              onShowProject={onShowProject}
+              onRemoved={(name) => {
+                setRemovedNote(`Removed ${name}.`);
+                // To the heading, never to a neighbouring Remove control: the
+                // row that was focused is gone, and landing focus on another
+                // destructive button straight after a destructive action is how
+                // the second one happens by reflex.
+                requestAnimationFrame(() => headingRef.current?.focus());
+              }}
+            />
           </li>
         ))}
       </ul>
@@ -146,9 +171,11 @@ export function ManageProjectsSection({
 function ProjectRow({
   project,
   onShowProject,
+  onRemoved,
 }: {
   project: Project;
   onShowProject: (projectId: number) => void;
+  onRemoved: (name: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const removeRef = useRef<HTMLButtonElement>(null);
@@ -164,6 +191,7 @@ function ProjectRow({
         // that no longer exists.
         queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
         queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        onRemoved(project.name);
       },
     },
   });
@@ -220,17 +248,26 @@ function ProjectRow({
           from "I cannot remove this" to the reports, which is also where the
           rename control lives. */}
       {blockedByReports && (
-        <p id={reasonId} className="text-xs font-mono text-muted-foreground">
-          {project.report_count}{" "}
-          {project.report_count === 1 ? "report" : "reports"}.{" "}
-          <button
+        <div className="space-y-1">
+          <p id={reasonId} className="text-xs font-mono text-muted-foreground">
+            {project.report_count}{" "}
+            {project.report_count === 1 ? "report" : "reports"}.
+          </p>
+          {/* Its own control on its own line rather than a link inside the
+              sentence. Inline it could not carry the 44px floor without
+              wrecking the line box, and this is a real touch target on a phone:
+              it is the whole path from "I cannot remove this" to the reports,
+              which is where the rename control lives. */}
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             onClick={() => onShowProject(project.id)}
-            className="underline underline-offset-2 font-mono uppercase"
+            className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation -ml-2"
           >
-            Show them
-          </button>
-        </p>
+            Show These Reports
+          </Button>
+        </div>
       )}
       {blockedReason && (
         <p id={reasonId} className="text-xs font-mono text-muted-foreground">
@@ -285,7 +322,7 @@ function ProjectRow({
                   aria-hidden="true"
                 />
               )}
-              {isPending ? "Removing" : "Remove"}
+              {isPending ? "Removing\u2026" : "Remove"}
             </Button>
           </div>
         </div>

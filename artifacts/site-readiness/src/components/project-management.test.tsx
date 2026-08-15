@@ -191,6 +191,24 @@ describe("renaming a project from the report it is wrong on", () => {
     });
   });
 
+  it("announces the rename, because focus lands on a button that says Rename", async () => {
+    const user = await openEditor();
+    const input = screen.getByLabelText(/project name/i);
+    await user.clear(input);
+    await user.type(input, "Perry's - Katy");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // Without this a screen reader user hears "Rename, button" and cannot tell
+    // a save that landed from one that silently did not. The region is named
+    // rather than found by position: the report page carries a second polite
+    // region for finding deletion.
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-live="project-renamed"]')?.textContent,
+      ).toBe("Project renamed to Perry's - Katy.");
+    });
+  });
+
   it("returns focus to the Rename control when the edit is cancelled", async () => {
     const user = await openEditor();
     await user.click(screen.getByRole("button", { name: /cancel/i }));
@@ -250,7 +268,9 @@ describe("managing the project list from the dashboard", () => {
       <ManageProjectsSection onShowProject={(id) => shown.push(id)} />,
     );
     await user.click(screen.getByRole("button", { name: /manage projects/i }));
-    await user.click(await screen.findByRole("button", { name: /show them/i }));
+    await user.click(
+      await screen.findByRole("button", { name: /show these reports/i }),
+    );
 
     // The whole path from "I cannot remove this" to "here is where you rename
     // it", which is otherwise the PM's memory.
@@ -299,6 +319,20 @@ describe("managing the project list from the dashboard", () => {
     await waitFor(() => {
       const del = fetchStub.calls.find((c) => c.method === "DELETE");
       expect(del?.url).toContain("/api/projects/4");
+    });
+  });
+
+  it("announces a removal, because the row it happened on is gone", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    await waitFor(() => {
+      expect(document.querySelector('[aria-live="polite"]')?.textContent).toBe(
+        "Removed Perry's - Cypress Wood.",
+      );
     });
   });
 

@@ -203,7 +203,10 @@ describe("deleting a finding", () => {
     // A sighted PM sees the card go. Without this a screen reader user gets
     // silence and a list that is one shorter than it was.
     await waitFor(() => {
-      const live = container.querySelector('[aria-live="polite"].sr-only');
+      // Named, not positional. The sidebar's rename control adds a second
+      // polite region to this page, and the first-match query this used to be
+      // read that one instead and asserted against an empty string.
+      const live = container.querySelector('[data-live="finding-deleted"]');
       // The trailing count makes each announcement a distinct string. Two
       // deletions can otherwise produce identical text, which React leaves as
       // the same text node, so the live region observes no change and the

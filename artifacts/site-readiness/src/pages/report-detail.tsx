@@ -463,7 +463,11 @@ export function ReportDetail() {
             entirely: a card disappearing, and the list shrinking under a filter.
             polite rather than assertive, because neither interrupts anything the
             PM is in the middle of. */}
-          <p aria-live="polite" className="sr-only">
+          {/* data-live names WHICH announcement this is. There are two polite
+            regions on this page now that a jobsite can be renamed from the
+            sidebar, and a positional query for the first one silently reads the
+            wrong region. Named rather than ordered. */}
+          <p data-live="finding-deleted" aria-live="polite" className="sr-only">
             {deletedNote}
           </p>
 
