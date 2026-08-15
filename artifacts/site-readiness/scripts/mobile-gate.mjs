@@ -731,20 +731,70 @@ check(
 // and is skipped by every Tab press, so a .focus() based assertion passes on
 // precisely the defect this card was opened for. Walking from the top of the
 // document is the only thing that proves the tab order contains it.
-// The reset is deterministic, not a hope. `document.body.focus()` alone is a
-// no-op, because body carries no tabindex, so the walk would silently start
-// from wherever the previous section left focus (the Select trigger at
-// #report-owner, which sits AFTER the dropzone in tab order) and have to wrap
-// the whole document inside the 30-press budget. A false failure waiting to
-// happen rather than a hollow pass, but the fix is one attribute.
-await page.evaluate(() => {
-  document.activeElement?.blur();
+//
+// THE RESET IS ONE ROUND TRIP AND ONE ASSERTION THAT CAN TELL TWO STATES
+// APART, and both of those are the fix for card 86bbetbay. Read this before
+// simplifying it back.
+//
+// It failed at random: twice in roughly twenty runs during PR #77, reporting
+// only that the walk did not start from a known point. It could NOT be
+// reproduced afterwards, across fifteen consecutive clean runs, nine on an idle
+// machine and six under a full CPU load, with the reset instrumented. What the
+// instrument did find is a defect that needed no race at all.
+//
+// THE OLD ASSERTION PASSED ON THE STATE IT EXISTED TO EXCLUDE.
+// `document.activeElement === document.body` is true when body HOLDS focus and
+// equally true when NOTHING does, because activeElement falls back to body in a
+// document with no focused element. Those are different starting points and
+// they produce different walks: measured here, the dropzone is 3 tab stops from
+// a focused body and 7 from a merely blurred one. Deleting the tabindex line,
+// or deleting the focus() call, both measured green against the old assertion
+// and moved the walk to 7. `body.matches(":focus")` is what separates them.
+//
+// The reset and the check also used to be two separate `page.evaluate` calls,
+// so a round trip sat between doing the thing and reading the result, and
+// anything that moved focus inside that window left no trace. They are one call
+// now, which is the only part of this that speaks to the original flake.
+//
+// A retry loop and a two-frame hold were written here and then REMOVED, because
+// they could not be shown to do anything: an asynchronous focus steal injected
+// at 0, 16, 32 and 60ms was absorbed identically with and without them. An
+// unprovable guard is not defence, it is furniture.
+//
+// The line below is the one exception, kept deliberately and labelled as
+// precautionary. The new assertion carries a precondition the old one did not:
+// `:focus` matches NOTHING in a page whose window is backgrounded, so this page
+// has to be the front one when the reset runs, and nothing earlier in this
+// script guarantees the harness left it that way. Deleting it still measures
+// green here, because this window is frontmost anyway. It stays where the retry
+// loop went because the mechanism is documented browser behaviour rather than a
+// guess, and because the sections that open further pages and a second browser
+// context are one reordering away from sitting above this one.
+await page.bringToFront();
+const resetLandedOn = await page.evaluate(() => {
+  // Body carries no tabindex of its own, so focusing it is a no-op without
+  // this. The blur on the next line empties the focus either way, so what the
+  // tabindex changes is not WHERE the walk begins but whether body is FOCUSED
+  // or merely the fallback, which is the 3-versus-7 difference measured above.
   document.body.setAttribute("tabindex", "-1");
+  document.activeElement?.blur();
   document.body.focus();
+
+  const el = document.activeElement;
+  if (el === document.body && document.body.matches(":focus")) return "BODY";
+  // Three failure shapes, named apart because they call for different
+  // answers. A failure that does not say which one it is leaves re-running as
+  // the only available response, which is the habit that makes a real failure
+  // easy to ignore.
+  if (!document.hasFocus()) return "no one (the document is not focused)";
+  if (el === document.body)
+    return "no one (body is the fallback, not the focus)";
+  return `${el?.tagName ?? "nothing"}#${el?.id || "(no id)"}`;
 });
 check(
   "the tab walk starts from a known point",
-  await page.evaluate(() => document.activeElement === document.body),
+  resetLandedOn === "BODY",
+  resetLandedOn === "BODY" ? "" : `(focus was held by ${resetLandedOn})`,
 );
 let tabsUsed = 0;
 let dropzoneReached = false;
@@ -759,6 +809,32 @@ check(
   "the dropzone is reachable by Tab",
   dropzoneReached,
   dropzoneReached ? `(${tabsUsed} tab stops in)` : "(never focused in 30 tabs)",
+);
+
+// The 30-press budget is a hang guard, not a measurement, and on its own it
+// hides the thing this section is about: from a focused body the dropzone is 3
+// stops away, from a merely blurred one it is 7, and BOTH pass a 30-press
+// budget silently. That number is the only place the reset's effect is visible
+// as a quantity, so it is asserted rather than merely printed.
+//
+// It fails loudly when the tab order genuinely changes, which is the point: a
+// control added before the dropzone is worth a deliberate look, and the failure
+// prints the count. Same shape as the ring-offset constant below.
+// The count is state-dependent by design: the stops before the dropzone are the
+// header link and Sign Out, and Sign Out only renders when someone is signed in,
+// so 2 and 3 are both legitimate. The cap allows one more than the measurement.
+const MAX_TAB_STOPS_TO_DROPZONE = 4;
+check(
+  "the dropzone is where the reset says it should be in the tab order",
+  dropzoneReached && tabsUsed <= MAX_TAB_STOPS_TO_DROPZONE,
+  // The detail is conditional, because an unconditional one reports the wrong
+  // cause. When the walk never reaches the dropzone at all, `tabsUsed` is the
+  // 30-press hang budget rather than a position, and printing "30 of at most 4"
+  // beside a hint about the reset states one fault twice and misnames it. Both
+  // live causes are named, since the check above already tells them apart.
+  !dropzoneReached
+    ? "(never reached the dropzone, so there is no position to judge)"
+    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 7)`,
 );
 
 // The focus ring, read as PIXELS rather than as a computed style, for the same
