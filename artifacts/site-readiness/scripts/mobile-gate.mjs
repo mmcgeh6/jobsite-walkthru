@@ -1393,6 +1393,150 @@ check(
   );
 }
 
+// ─── The sign in screen (card 86bb0vkqd) ───────────────────────────────────
+//
+// A SECOND PAGE, not a second context. Routing in this file is per page, so a
+// new page needs its own handler, and being in the same context is what makes
+// it inherit the 390x844 viewport, the device scale and the touch emulation. A
+// fresh context created without those measures a 1280x720 desktop, where every
+// touch-target and overflow assertion passes for free.
+//
+// It also gets its OWN error array. The whole point is to render the page a
+// signed-out PM sees, which means answering the session probe with a 401, and
+// Chromium logs a failed resource load as a console error. Feeding that into
+// the shared array would fail the aggregate assertion below deterministically.
+// Asserting against its own array is both robust to that and a truer statement:
+// the only console error this page may produce is the 401 we asked for.
+{
+  const loginPage = await ctx.newPage();
+  const loginErrors = [];
+  loginPage.on(
+    "console",
+    (m) => m.type() === "error" && loginErrors.push(m.text()),
+  );
+  loginPage.on("pageerror", (e) => loginErrors.push(String(e)));
+
+  await loginPage.route("**/api/**", (route) => {
+    const u = new URL(route.request().url());
+    // 401 rather than a 200 carrying a null user: the contract requires a
+    // non-null user on that response, so faking one would be a fixture
+    // violation of exactly the kind this pass just removed.
+    if (u.pathname === "/api/auth/me") {
+      return route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Not signed in" }),
+      });
+    }
+    if (u.pathname === "/api/auth/login") {
+      return route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Invalid email or password." }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: "{}",
+    });
+  });
+
+  await loginPage.goto(`${base}/login`, { waitUntil: "networkidle" });
+  await loginPage
+    .getByLabel(/^email$/i)
+    .waitFor({ state: "visible", timeout: 15000 });
+  await loginPage.screenshot({ path: `${OUT}/15-login.png` });
+
+  for (const [label, locator] of [
+    ["email field", loginPage.getByLabel(/^email$/i)],
+    ["password field", loginPage.getByLabel(/^password$/i)],
+    ["sign in button", loginPage.getByRole("button", { name: /sign in/i })],
+  ]) {
+    const box = await locator.boundingBox();
+    check(
+      `login ${label} >= ${MIN_TOUCH_TARGET_PX}px and inside the viewport`,
+      Boolean(
+        box &&
+        box.height >= MIN_TOUCH_TARGET_PX &&
+        box.x >= 0 &&
+        box.x + box.width <= VIEWPORT.width,
+      ),
+      box
+        ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+        : "(not found)",
+    );
+  }
+
+  check(
+    "the sign in screen does not push the page sideways",
+    !(await loginPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The whole form fits above the fold on a 390x844 phone. Not decoration: the
+  // PM has to see the button they are about to press without scrolling past
+  // the fields they just filled.
+  const submitBox = await loginPage
+    .getByRole("button", { name: /sign in/i })
+    .boundingBox();
+  check(
+    "the sign in button is on screen without scrolling",
+    Boolean(submitBox && submitBox.y + submitBox.height <= VIEWPORT.height),
+    submitBox
+      ? `(bottom at y=${(submitBox.y + submitBox.height).toFixed(0)} of ${VIEWPORT.height})`
+      : "(not found)",
+  );
+
+  // An empty submit mounts BOTH field errors, not one: handleSubmit populates
+  // both keys and only then returns. An earlier draft of this section asserted
+  // the opposite and would have been wrong.
+  await loginPage.getByRole("button", { name: /sign in/i }).click();
+  await loginPage.waitForTimeout(200);
+  check(
+    "an empty submit says what is missing, for both fields at once",
+    (await loginPage.getByText(/enter your email/i).isVisible()) &&
+      (await loginPage.getByText(/enter your password/i).isVisible()),
+  );
+
+  await loginPage.getByLabel(/^email$/i).fill("pm@tmeco.com");
+  await loginPage.getByLabel(/^password$/i).fill("wrong");
+  await loginPage.getByRole("button", { name: /sign in/i }).click();
+  await loginPage
+    .getByText(/invalid email or password/i)
+    .waitFor({ state: "visible", timeout: 10000 });
+  await loginPage.screenshot({ path: `${OUT}/16-login-refused.png` });
+
+  check(
+    "a refused sign in stays on screen and does not push the page sideways",
+    !(await loginPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The refusal must not push the button the PM is about to press again off
+  // the screen, which is what an error block rendered above it would do.
+  const afterBox = await loginPage
+    .getByRole("button", { name: /sign in/i })
+    .boundingBox();
+  check(
+    "the button stays on screen after the refusal",
+    Boolean(afterBox && afterBox.y + afterBox.height <= VIEWPORT.height),
+    afterBox
+      ? `(bottom at y=${(afterBox.y + afterBox.height).toFixed(0)} of ${VIEWPORT.height})`
+      : "(not found)",
+  );
+
+  check(
+    "the sign in screen logs nothing but the session probe we refused",
+    loginErrors.every((e) => /401/.test(e)),
+    `(${loginErrors.length ? loginErrors.join(" | ") : "none"})`,
+  );
+
+  await loginPage.close();
+}
+
 await page.getByRole("button", { name: /edit finding 1/i }).click();
 await page.waitForTimeout(200);
 await page.getByLabel(/^location$/i).fill("West bay");
