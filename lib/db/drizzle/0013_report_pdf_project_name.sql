@@ -1,0 +1,50 @@
+-- Card 86bb4p7af: which jobsite name was drawn on the stored PDF.
+--
+-- One statement, and as with 0012 the interesting part is the statement that is
+-- NOT here.
+--
+-- WHY THE COLUMN EXISTS. A report's jobsite name is not on the report row. It
+-- is joined from `projects`, drawn on the cover of the PDF, and baked into the
+-- filename the browser saves. Until now `reports` had no way to notice that
+-- name move, so renaming a jobsite would have left every document already
+-- generated for it serving the old name for ever, from a file that the
+-- freshness check in ensure-fresh-pdf.ts called current. Renaming a jobsite is
+-- the whole point of the card this belongs to, so shipping it without this
+-- column would have shipped a rename that lies on the deliverable.
+--
+-- WHAT IS DELIBERATELY ABSENT: a backfill.
+--
+--   -- NOT THIS:
+--   -- UPDATE "reports" SET "pdf_project_name" = p."name"
+--   --   FROM "projects" p WHERE p."id" = "reports"."project_id"
+--   --   AND "pdf_path" IS NOT NULL;
+--
+-- That statement is tempting because it looks like it saves one render per
+-- report, and because migration 0007 did exactly this shape for pdf_revision.
+-- It is wrong here for the reason 0012 gives about its own column: it claims
+-- the bytes on disk carry a name that nothing has looked at. A row rendered
+-- before this column existed genuinely cannot say which name is on its file,
+-- and the file may well predate the current one. Null is the honest value, it
+-- never equals a name, and every stored PDF therefore rebuilds once on its next
+-- download. Ten reports in production, rebuilt lazily, only if somebody opens
+-- them. That is the whole cost.
+--
+-- The one direction that could produce a lie is a writer that stamps this
+-- column WITHOUT rendering. There is exactly one writer, in
+-- ensure-fresh-pdf.ts, and it stamps in the same statement that records the
+-- path it just wrote. Do not add a second.
+--
+-- EXPAND-SAFE, and the deploy window is worth spelling out because Render runs
+-- migrations BEFORE the new image goes live. The old image's writer does not
+-- name this column, so anything it renders in that window leaves null, which
+-- the new image reads as "cannot vouch for this file" and rebuilds. Stale but
+-- honest, in both directions, including a rollback.
+--
+-- RESTORE SQL, required by the deploy rule in CLAUDE.md because Render's
+-- rollback button does not revert schema:
+--
+--   ALTER TABLE "reports" DROP COLUMN "pdf_project_name";
+--
+-- Dropping it loses only the knowledge of which name each stored file carries,
+-- which is what the situation was before this migration. Nothing else reads it.
+ALTER TABLE "reports" ADD COLUMN "pdf_project_name" text;
