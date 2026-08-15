@@ -41,6 +41,20 @@ import { AlertCircle } from "lucide-react";
  * The icon is decorative and `aria-hidden`: the heading already says what
  * happened, and an announced "alert circle" before it is noise.
  *
+ * IT ANNOUNCES ITSELF. On the report screen this box REPLACES a loading
+ * state, so without a live region a screen reader user hears the loading
+ * message, then silence, and is left on a page that has quietly changed under
+ * them. The alert role carries an assertive live region, which is the right
+ * strength here: this is not a background update, it is the answer to the thing
+ * they asked for.
+ *
+ * The heading is balanced rather than left to break where it runs out of room.
+ * On a 390px screen an uppercase three-word heading with wide tracking wraps,
+ * and the default break leaves one word alone on the second line. Class names
+ * are described rather than quoted anywhere in this file's comments: Tailwind
+ * v4 scans source files as plain text, comments included, so a class name
+ * written inside one becomes a real rule in the shipped stylesheet.
+ *
  * `data-error-panel="back"` is how the browser gate finds this control, and it
  * is load-bearing rather than decoration. The obvious selector, `a[href="/"]`,
  * is AMBIGUOUS on the report screen: that one renders inside `Layout`, whose
@@ -61,11 +75,14 @@ export function ErrorPanel({
   const Heading = headingLevel === 1 ? "h1" : "h2";
 
   return (
-    <div className="bg-destructive/10 text-destructive border-2 border-destructive p-8 text-center">
+    <div
+      role="alert"
+      className="bg-destructive/10 text-destructive border-2 border-destructive p-8 text-center"
+    >
       <div className="flex justify-center mb-4">
         <AlertCircle className="h-8 w-8" aria-hidden="true" />
       </div>
-      <Heading className="text-2xl font-bold uppercase tracking-wider mb-2">
+      <Heading className="text-2xl font-bold uppercase tracking-wider text-balance mb-2">
         {heading}
       </Heading>
       <p className="font-mono text-sm">{children}</p>

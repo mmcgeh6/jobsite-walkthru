@@ -150,7 +150,7 @@ export function ReportDetail() {
         <div className="flex-1 flex flex-col items-center justify-center p-12 text-muted-foreground">
           <Loader2 className="w-12 h-12 animate-spin mb-4 text-primary" />
           <p className="font-mono font-bold uppercase tracking-wider">
-            Loading Report Data...
+            Loading Report Data…
           </p>
         </div>
       </Layout>

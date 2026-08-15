@@ -98,6 +98,19 @@ describe("the shared error panel", () => {
   });
 
   /**
+   * On the report screen this box REPLACES a loading state, so without a live
+   * region a screen reader user hears the loading message and then silence.
+   * Found by the design-guideline audit, not by the card.
+   */
+  it("announces itself when it replaces what the reader was waiting for", () => {
+    render(<ErrorPanel heading="Heads Up">Something happened.</ErrorPanel>);
+
+    const panel = screen.getByRole("alert");
+    expect(panel).toHaveTextContent(/heads up/i);
+    expect(panel).toHaveTextContent(/something happened/i);
+  });
+
+  /**
    * The hoist is only real if the screens use it. Without this, the component
    * can be perfect while `report-detail.tsx` still renders its own copy, which
    * is exactly the state this card was opened to end.
