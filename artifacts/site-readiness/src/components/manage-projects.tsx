@@ -1,8 +1,12 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isConflict, isNotFound } from "@/lib/api-errors";
+import {
+  idsWithSharedNames,
+  formatAddedOn,
+} from "@/lib/duplicate-project-names";
 import {
   useListProjects,
   useDeleteProject,
@@ -60,6 +64,14 @@ export function ManageProjectsSection({
   const panelId = useId();
 
   const { data: projects, isLoading, isError, refetch } = useListProjects();
+  /**
+   * Which rows carry a name another jobsite also uses (card 86bbetbae). Over
+   * the whole loaded list, so the mark does not depend on what is on screen.
+   */
+  const sharedNameIds = useMemo(
+    () => idsWithSharedNames(projects ?? []),
+    [projects],
+  );
 
   if (!open) {
     return (
@@ -152,6 +164,7 @@ export function ManageProjectsSection({
           <li key={project.id}>
             <ProjectRow
               project={project}
+              shareName={sharedNameIds.has(project.id)}
               onShowProject={onShowProject}
               onRemoved={(name) => {
                 setRemovedNote(`Removed ${name}.`);
@@ -171,19 +184,41 @@ export function ManageProjectsSection({
 
 function ProjectRow({
   project,
+  shareName,
   onShowProject,
   onRemoved,
 }: {
+  shareName: boolean;
   project: Project;
   onShowProject: (projectId: number) => void;
   onRemoved: (name: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const removeRef = useRef<HTMLButtonElement>(null);
+  /**
+   * Where focus goes when the confirmation appears.
+   *
+   * This was the last of the product's three destructive confirmations without
+   * it. The other two, the report delete and the finding delete, already move
+   * focus into their confirm button and point its `aria-describedby` at the
+   * question, which is what announces it; both carry a note saying an assertive
+   * region on top of that would either speak twice or be cancelled by the focus
+   * move. This one is now the same.
+   *
+   * It is not only an announcement. The Remove trigger UNMOUNTS when the
+   * confirmation replaces it, so without somewhere to send focus it falls to
+   * <body> and a keyboard user is dropped at the top of the page, on the one
+   * action in this panel that cannot be undone. Measured before the fix: the
+   * active element was the document body.
+   */
+  const confirmRef = useRef<HTMLButtonElement>(null);
   const reasonId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
   // exclude [aria-disabled="true"] and that is set on the same condition.
+  useEffect(() => {
+    if (confirming) confirmRef.current?.focus();
+  }, [confirming]);
   const reasonRef = useRef<HTMLParagraphElement>(null);
   // The reason is conditionally rendered, so focusing it creates a focus-LOSS
   // path: if the block clears while the PM stands on it, the element unmounts
@@ -258,9 +293,17 @@ function ProjectRow({
         {/* min-w-0 and break-words: an unbroken jobsite name a PM typed would
             otherwise push this row wider than a 390px screen, and there is no
             overflow-hidden here to clip it. */}
-        <p className="text-sm font-medium break-words min-w-0">
-          {project.name}
-        </p>
+        <div className="min-w-0">
+          <p className="text-sm font-medium break-words">{project.name}</p>
+          {shareName && formatAddedOn(project.created_at) && (
+            /* Only when another jobsite carries this name. The report count
+               below already differs sometimes, but two sites with the same name
+               and the same count are exactly the pair this is for. */
+            <p className="text-xs font-mono text-muted-foreground">
+              Added {formatAddedOn(project.created_at)}
+            </p>
+          )}
+        </div>
         {!confirming && (
           <Button
             type="button"
@@ -396,6 +439,7 @@ function ProjectRow({
             </Button>
             <Button
               type="button"
+              ref={confirmRef}
               variant="destructive"
               aria-describedby={reasonId}
               aria-disabled={isPending}

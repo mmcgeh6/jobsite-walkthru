@@ -372,6 +372,87 @@ describe("managing the project list from the dashboard", () => {
     expect(await screen.findByText(/check your signal/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
   });
+
+  /**
+   * THE ONE REAL GAP FROM CARD 86bbetb9z, and the card overstated it.
+   *
+   * That card says all three destructive confirmations in this product are
+   * silent to a screen reader, with no announcement and no focus change. Two of
+   * them are not: the report delete and the finding delete both move focus into
+   * their confirm button and point its `aria-describedby` at the question, and
+   * both carry a note explaining that an assertive region on top of that would
+   * either speak twice or be cancelled by the focus move. Only this one, the
+   * jobsite removal, was left behind.
+   *
+   * It matters more than a missing announcement alone. The Remove trigger
+   * UNMOUNTS when the confirmation replaces it, so focus does not merely stay
+   * put, it falls to the document body. A keyboard user is dropped at the top
+   * of the page, on the one action in this panel that cannot be undone.
+   * Measured before the fix: the active element was the document body.
+   */
+  it("moves focus into the confirm button, so the question is announced", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    // The confirm button carries the same label as the trigger, so what
+    // identifies it here is that it is described by the question.
+    await waitFor(() => {
+      const confirm = screen.getByRole("button", { name: /^remove$/i });
+      expect(confirm).toHaveFocus();
+      expect(confirm).toHaveAttribute("aria-describedby");
+    });
+  });
+
+  it("does not drop focus to the document when the trigger unmounts", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    // The half that names the failure. Without the focus move this is exactly
+    // where focus lands, and a test asserting only that the confirmation
+    // appeared would pass while the keyboard user sat at the top of the page.
+    await screen.findByText(/this cannot be undone/i);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  /**
+   * CARD 86bbetbae, the manage panel's half. Two jobsites may share a name by
+   * design (the API contract says so), and this panel puts a Remove button next
+   * to each, so a pair that reads identically is a pair where the wrong one can
+   * be removed permanently.
+   *
+   * The fixture is the point: a list of uniquely named jobsites would pass with
+   * the feature deleted.
+   */
+  it("tells two same-named jobsites apart, and leaves a unique one plain", async () => {
+    await openPanel([
+      project({
+        id: 7,
+        name: "Perry's",
+        created_at: "2026-03-04T15:00:00.000Z",
+      }),
+      project({
+        id: 8,
+        name: "Perry's",
+        created_at: "2026-09-12T15:00:00.000Z",
+      }),
+      project({
+        id: 9,
+        name: "Katy Mills",
+        created_at: "2026-03-04T15:00:00.000Z",
+      }),
+    ]);
+
+    const added = await screen.findAllByText(/^Added /);
+    // Exactly the two that collide, and they do not read the same.
+    expect(added).toHaveLength(2);
+    expect(added[0].textContent).not.toBe(added[1].textContent);
+  });
 });
 
 // A refusing control has two jobs a shared primitive cannot do for it: say WHY
