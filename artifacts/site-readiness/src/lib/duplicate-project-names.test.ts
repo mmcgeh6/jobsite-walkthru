@@ -160,6 +160,48 @@ describe("the label each colliding row actually shows", () => {
     expect(labels.get(1)).toMatch(/Mar 4, 2026/);
   });
 
+  it("falls back again when two rows share the minute", () => {
+    // Reachable because created_at carries sub-minute precision. Found by a
+    // second review round after the minute rung had already fixed the
+    // same-afternoon case.
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:10.000Z"),
+      withDate(2, "Perry's", "2026-03-04T15:00:40.000Z"),
+    ]);
+
+    expect(labels.get(1)).not.toBe(labels.get(2));
+  });
+
+  it("still separates two rows created in the same second", () => {
+    // The last rung. The id means nothing to a project manager, which is why it
+    // is last, but it is what the API contract says clients must key on, and a
+    // visible discriminator beats two identical sentences at the step that
+    // cannot be undone.
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:10.000Z"),
+      withDate(2, "Perry's", "2026-03-04T15:00:10.000Z"),
+    ]);
+
+    expect(labels.get(1)).not.toBe(labels.get(2));
+    expect(labels.get(1)).toMatch(/#1/);
+    expect(labels.get(2)).toMatch(/#2/);
+  });
+
+  it("never leaves two colliding rows reading the same, whatever the data", () => {
+    // The property the ladder exists for, asserted as a property rather than as
+    // one more example: every rung above is a case that once got through.
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:10.000Z"),
+      withDate(2, "Perry's", "2026-03-04T15:00:10.000Z"),
+      withDate(3, "Perry's", "2026-03-04T15:00:10.000Z"),
+      withDate(4, "Perry's", "not a date at all"),
+    ]);
+
+    const shown = [1, 2, 3, 4].map((id) => labels.get(id));
+    expect(shown.every(Boolean)).toBe(true);
+    expect(new Set(shown).size).toBe(4);
+  });
+
   it("leaves a uniquely named project out of the map entirely", () => {
     const labels = disambiguatorsFor([
       withDate(1, "Perry's", "2026-03-04T15:00:00.000Z"),

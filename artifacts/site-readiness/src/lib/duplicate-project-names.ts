@@ -109,8 +109,8 @@ export function formatAddedOn(createdAt: string): string | null {
   }).format(at);
 }
 
-/** The same instant with a time, for when the day alone does not separate. */
-function formatAddedAt(createdAt: string): string | null {
+/** The same instant at a chosen precision, for when the day does not separate. */
+function formatAddedAt(createdAt: string, withSeconds: boolean): string | null {
   const at = new Date(createdAt);
   if (Number.isNaN(at.getTime())) return null;
   return new Intl.DateTimeFormat(undefined, {
@@ -119,24 +119,30 @@ function formatAddedAt(createdAt: string): string | null {
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
+    ...(withSeconds ? { second: "2-digit" } : {}),
   }).format(at);
 }
 
 /**
  * A label per colliding project, chosen so that rows sharing a name read
- * differently WHENEVER THE DATA ALLOWS IT.
+ * differently WHENEVER THE DATA ALLOWS IT, and always when it does at all.
  *
- * The day alone is not always enough, and an earlier version of this module
- * said two same-named jobsites added the same afternoon were "genuinely
- * indistinguishable from anything this screen knows". That was wrong, and a
- * review said so: the instants differ, only the rendering had thrown the
- * difference away. So the day is tried first, and the moment two members of one
- * name group render the same day, that group falls back to the day AND time.
+ * A LADDER, because each rung was a real collision rather than a hypothetical.
+ * The day alone came first, and an earlier version of this module called two
+ * same-named jobsites added the same afternoon "genuinely indistinguishable
+ * from anything this screen knows". That was wrong twice over, and two review
+ * rounds said so: the instants differ, and only the rendering was throwing the
+ * difference away. Minutes fixed the afternoon case and left the same-minute
+ * case, which is reachable because `created_at` carries sub-minute precision.
+ *
+ * So the rungs are day, then minute, then second, then the id. The id is not
+ * meaningful to a project manager and is deliberately last, but it is the thing
+ * the API contract says clients must key on, and a visible discriminator beats
+ * two rows that read identically at the step that cannot be undone.
  *
  * It matters most where it is least visible. In the manage panel this label
  * feeds the Remove button's accessible name, the confirmation question and the
- * announcement afterwards, so two rows sharing a day meant an identical
- * sentence at the one step that cannot be undone.
+ * announcement afterwards.
  *
  * Projects whose name nobody else shares are absent from the map: the detail is
  * shown only where it is needed.
@@ -152,16 +158,34 @@ export function disambiguatorsFor(
     else groups.set(key, [project]);
   }
 
+  const allDistinct = (values: (string | null)[]) =>
+    values.every((v) => v !== null) && new Set(values).size === values.length;
+
   const labels = new Map<number, string>();
   for (const group of groups.values()) {
     if (group.length < 2) continue;
-    const days = group.map((p) => formatAddedOn(p.created_at));
-    const dayIsEnough =
-      days.every((d) => d !== null) && new Set(days).size === days.length;
+
+    const rungs: (string | null)[][] = [
+      group.map((p) => formatAddedOn(p.created_at)),
+      group.map((p) => formatAddedAt(p.created_at, false)),
+      group.map((p) => formatAddedAt(p.created_at, true)),
+    ];
+    let chosen = rungs.find(allDistinct);
+
+    if (!chosen) {
+      // The last rung. Built from the most precise rendering that parsed, so
+      // the id qualifies a real moment rather than replacing it, and falling
+      // back to the name keeps a label on a row whose timestamp is unreadable.
+      const finest = rungs[2].map(
+        (v, i) => v ?? rungs[1][i] ?? rungs[0][i] ?? null,
+      );
+      chosen = group.map((p, i) =>
+        finest[i] ? `${finest[i]}, #${p.id}` : `#${p.id}`,
+      );
+    }
+
     for (const [i, project] of group.entries()) {
-      const label = dayIsEnough
-        ? days[i]
-        : (formatAddedAt(project.created_at) ?? days[i]);
+      const label = chosen[i];
       if (label) labels.set(project.id, label);
     }
   }
