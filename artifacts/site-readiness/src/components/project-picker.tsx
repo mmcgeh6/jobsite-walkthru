@@ -28,6 +28,7 @@ import { cn } from "@/lib/utils";
 import {
   idsWithSharedNames,
   formatAddedOn,
+  normaliseProjectName,
 } from "@/lib/duplicate-project-names";
 
 // What the parent needs to send to /generate. Exactly one of the two, which
@@ -76,12 +77,16 @@ export function ProjectPicker({
   // collision is legal and must not block. It is still worth surfacing, because
   // the far more common case is a PM about to create a second row for a site
   // that is already in the list.
+  // Through the SAME rule the row marking uses. This used to hand-roll its own
+  // trim-and-lowercase, so the two agreed only by coincidence of spelling:
+  // widening one without the other would have this warn about a duplicate while
+  // neither row got a disambiguator, or the reverse. That is the repository's
+  // own "fix one twin, leave the other" failure, and nothing greps them
+  // together.
   const duplicateOf = useMemo(() => {
-    const trimmed = draftName.trim().toLowerCase();
-    if (!trimmed) return null;
-    return (
-      projects.find((p) => p.name.trim().toLowerCase() === trimmed) ?? null
-    );
+    const key = normaliseProjectName(draftName);
+    if (!key) return null;
+    return projects.find((p) => normaliseProjectName(p.name) === key) ?? null;
   }, [draftName, projects]);
 
   const commitDraft = (name: string) => {

@@ -34,6 +34,28 @@ describe("which jobsites need telling apart", () => {
     expect(shared).toEqual(new Set([1, 2, 3]));
   });
 
+  it("folds the apostrophe iOS substitutes for the one that was typed", () => {
+    // Smart punctuation is on by default on iOS, and this product is used on
+    // phones. The picker's own placeholder reads with the curly form while
+    // every fixture in the repository uses the straight one, so the same
+    // jobsite typed on a laptop and on a phone is two keys, the rows look
+    // identical, and NEITHER is marked. That is the defect this module exists
+    // to prevent, arriving through the input it is most likely to see.
+    const shared = idsWithSharedNames([
+      p(1, "Perry's"),
+      p(2, "Perry\u2019s"),
+      p(3, "Katy Mills"),
+    ]);
+
+    expect(shared).toEqual(new Set([1, 2]));
+  });
+
+  it("treats a doubled internal space as the same name", () => {
+    expect(
+      idsWithSharedNames([p(1, "Katy  Mills"), p(2, "Katy Mills")]),
+    ).toEqual(new Set([1, 2]));
+  });
+
   it("handles three or more sharing one name", () => {
     const shared = idsWithSharedNames([
       p(1, "Perry's"),
@@ -66,6 +88,18 @@ describe("the date shown to tell them apart", () => {
     // that would be identical under a UTC-pinned suite, which is why the suite
     // is not pinned to UTC.
     expect(formatAddedOn("2026-07-02T02:00:00.000Z")).toBe("Jul 1, 2026");
+  });
+
+  it("reads a date-only string as UTC midnight, which the local day may precede", () => {
+    // NOT the shape this receives in production: the server sends
+    // `createdAt.toISOString()`. It is pinned because the generated type is a
+    // bare string with no format, so nothing stops a date-only value arriving,
+    // and because the browser gate's shared project fixture uses exactly this
+    // shape. `new Date("2026-07-01")` is UTC midnight, which in Chicago is the
+    // evening of 30 June. Harmless for a disambiguator, whose only job is to
+    // DIFFER between two rows, and recorded so the next reader does not have to
+    // rediscover it while chasing an off-by-one.
+    expect(formatAddedOn("2026-07-01")).toBe("Jun 30, 2026");
   });
 
   it("returns null rather than throwing on something it cannot read", () => {

@@ -30,16 +30,36 @@ interface NamedProject {
 }
 
 /**
- * Compared case-insensitively and trimmed, which is WIDER than exact equality
+ * Compared case-insensitively, trimmed, with quote forms folded and internal
+ * whitespace collapsed, which is WIDER than exact equality
  * and deliberately so. The problem being solved is two rows a human cannot tell
  * apart at a glance on a phone, and trailing whitespace is invisible while a
  * difference in case is nearly so in a list of short names. Being wider errs
  * toward showing a date on two rows that were already distinguishable, which
  * costs a line; being narrower errs toward leaving two identical-looking rows
  * unmarked, which is the defect.
+ *
+ * EXPORTED because the picker's create-mode warning applies the same rule when
+ * it tells a PM that a jobsite with that name already exists. That check used to
+ * hand-roll its own trim-and-lowercase, so the two agreed only by coincidence of
+ * spelling: widening one without the other would have the picker warn about a
+ * duplicate and then mark neither row, or the reverse. One rule, one place.
  */
-function normalise(name: string): string {
-  return name.trim().toLowerCase();
+export function normaliseProjectName(name: string): string {
+  return (
+    name
+      .normalize("NFC")
+      // iOS turns a typed apostrophe into U+2019 by default, and this product
+      // is used on phones. This component's own placeholder reads "Perry\u2019s"
+      // while every fixture in the repository uses the straight form, so
+      // "Perry's" from a laptop and the same name from a phone are two keys for
+      // one jobsite: the rows look identical and NEITHER gets marked, which is
+      // the exact defect this module exists to prevent.
+      .replace(/[\u2018\u2019\u02BC]/g, "'")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase()
+  );
 }
 
 /**
@@ -49,7 +69,7 @@ function normalise(name: string): string {
 export function idsWithSharedNames(projects: NamedProject[]): Set<number> {
   const seen = new Map<string, number[]>();
   for (const project of projects) {
-    const key = normalise(project.name);
+    const key = normaliseProjectName(project.name);
     const ids = seen.get(key);
     if (ids) ids.push(project.id);
     else seen.set(key, [project.id]);

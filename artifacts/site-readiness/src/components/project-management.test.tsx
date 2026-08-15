@@ -390,6 +390,49 @@ describe("managing the project list from the dashboard", () => {
    * of the page, on the one action in this panel that cannot be undone.
    * Measured before the fix: the active element was the document body.
    */
+  /**
+   * The detail has to reach the DESTRUCTIVE MOMENT, not just the row. Raised by
+   * review: the row carried the date while the Remove button's accessible name
+   * stayed "Remove" for both colliding jobsites, the confirmation read the same
+   * sentence for both, and so did the announcement. Anyone reading only the
+   * question still got an identical sentence at the one step that cannot be
+   * undone.
+   *
+   * The fixture uses two REMOVABLE colliding rows, which the disambiguation
+   * test above does not: with reports filed, Remove is disabled and the
+   * destructive path is never reached at all.
+   */
+  it("names which of two same-named jobsites is about to be removed", async () => {
+    const user = await openPanel([
+      project({
+        id: 7,
+        name: "Perry's",
+        created_at: "2026-03-04T15:00:00.000Z",
+        report_count: 0,
+        active_upload_count: 0,
+      }),
+      project({
+        id: 8,
+        name: "Perry's",
+        created_at: "2026-09-12T15:00:00.000Z",
+        report_count: 0,
+        active_upload_count: 0,
+      }),
+    ]);
+
+    // Two Remove triggers, and they must not share one accessible name.
+    const triggers = await screen.findAllByRole("button", { name: /^Remove/ });
+    expect(triggers).toHaveLength(2);
+    expect(triggers[0].getAttribute("aria-label")).not.toBe(
+      triggers[1].getAttribute("aria-label"),
+    );
+
+    await user.click(triggers[0]);
+
+    const question = await screen.findByText(/this cannot be undone/i);
+    expect(question.textContent).toMatch(/added /i);
+  });
+
   it("moves focus into the confirm button, so the question is announced", async () => {
     const user = await openPanel([
       project({ report_count: 0, active_upload_count: 0 }),

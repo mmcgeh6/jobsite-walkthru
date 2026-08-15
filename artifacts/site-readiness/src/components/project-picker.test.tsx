@@ -657,6 +657,27 @@ describe("telling two jobsites with the same name apart", () => {
     expect(unique?.textContent).not.toMatch(/Added /);
   });
 
+  it("keeps the mark when a search narrows the list to one of the pair", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup();
+
+    await user.click(await findLoadedTrigger());
+    // cmdk searches the item value, which is `${name} ${id}`, so this narrows
+    // to exactly one of the colliding pair.
+    await user.type(screen.getByPlaceholderText(/search/i), "Perry's 7");
+
+    await waitFor(async () => {
+      const visible = await screen.findAllByRole("option");
+      expect(visible).toHaveLength(1);
+    });
+
+    // The collision set is computed over the WHOLE list on purpose. Computed
+    // over the filtered view, the surviving row would lose its mark at exactly
+    // the moment the PM can no longer see the other one to compare against, and
+    // this is the assertion that makes that comment more than a claim.
+    expect(screen.getByRole("option").textContent).toMatch(/Added /);
+  });
+
   it("still selects the right one of the two by id", async () => {
     stubFetch(() => jsonResponse(SAME_NAME));
     const { user, onChange } = setup();

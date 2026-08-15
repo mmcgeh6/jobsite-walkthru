@@ -212,13 +212,28 @@ function ProjectRow({
    * active element was the document body.
    */
   const confirmRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirming) confirmRef.current?.focus();
+  }, [confirming]);
+
+  /**
+   * The detail that tells this jobsite from another of the same name, computed
+   * once and used everywhere the name is spoken.
+   *
+   * IT HAS TO REACH THE DESTRUCTIVE MOMENT, not just the row. Raised by review:
+   * the row carried the date while the Remove button's accessible name stayed
+   * "Remove" for both, the confirmation read the same sentence for both, and so
+   * did the announcement afterwards. A keyboard or screen-reader user moving
+   * button to button, or anyone reading only the question, still got an
+   * identical sentence at the one step that cannot be undone, which is exactly
+   * the risk this card was opened for.
+   */
+  const addedOn = shareName ? formatAddedOn(project.created_at) : null;
+  const named = addedOn ? `${project.name} (added ${addedOn})` : project.name;
   const reasonId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
   // exclude [aria-disabled="true"] and that is set on the same condition.
-  useEffect(() => {
-    if (confirming) confirmRef.current?.focus();
-  }, [confirming]);
   const reasonRef = useRef<HTMLParagraphElement>(null);
   // The reason is conditionally rendered, so focusing it creates a focus-LOSS
   // path: if the block clears while the PM stands on it, the element unmounts
@@ -258,7 +273,7 @@ function ProjectRow({
         queryClient.invalidateQueries({
           queryKey: getListReportJobsQueryKey(),
         });
-        onRemoved(project.name);
+        onRemoved(named);
       },
     },
   });
@@ -295,12 +310,12 @@ function ProjectRow({
             overflow-hidden here to clip it. */}
         <div className="min-w-0">
           <p className="text-sm font-medium break-words">{project.name}</p>
-          {shareName && formatAddedOn(project.created_at) && (
+          {addedOn && (
             /* Only when another jobsite carries this name. The report count
                below already differs sometimes, but two sites with the same name
                and the same count are exactly the pair this is for. */
             <p className="text-xs font-mono text-muted-foreground">
-              Added {formatAddedOn(project.created_at)}
+              Added {addedOn}
             </p>
           )}
         </div>
@@ -318,6 +333,9 @@ function ProjectRow({
             aria-describedby={
               blockedByReports || blockedReason ? reasonId : undefined
             }
+            // Two colliding rows would otherwise present one accessible name to
+            // a screen reader moving button to button.
+            aria-label={addedOn ? `Remove ${named}` : undefined}
             onClick={() => {
               if (disabled) {
                 // Not a bare return. A refused tap that changes nothing on
@@ -421,8 +439,7 @@ function ProjectRow({
             id={reasonId}
             className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
           >
-            Remove {project.name}? Nothing is filed under it. This cannot be
-            undone.
+            Remove {named}? Nothing is filed under it. This cannot be undone.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
