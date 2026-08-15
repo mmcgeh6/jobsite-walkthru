@@ -1,0 +1,188 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+// @ts-expect-error -- a plain .mjs sibling with no types; this file is not
+// typechecked either (tsconfig includes only src/** and excludes *.test.ts),
+// so the import is checked by the test run rather than by tsc.
+import { createHandler, resolveFile } from "./serve-dist.mjs";
+
+// The file server behind the mobile gate used to join a request path onto the
+// build directory with no confinement, so a crafted request read files outside
+// it. This file is the only thing that can catch that: the gate is manual, and
+// nothing in CI runs it.
+//
+// THE TRAP THIS FILE EXISTS TO AVOID, measured rather than reasoned:
+//
+//   request                            unguarded    guarded
+//   /../secret.txt                     SHELL        SHELL     <- inert!
+//   /%2e%2e/secret.txt                 SHELL        SHELL     <- inert!
+//   /..%2fsecret.txt                   SECRET       SHELL
+//   /..%2fdist-evil%2fsecret.txt       SIBLING      SHELL
+//
+// `new URL(req.url, "http://x")` is ITSELF a normalizer: it removes `..`
+// segments before decodeURIComponent ever runs, and the WHATWG parser treats
+// `%2e` as a dot for that purpose. So the readable spelling of a traversal,
+// which is what anyone writes first, passes against completely unguarded code.
+// Only an ENCODED separator survives to reach the handler.
+//
+// The `%2F` in the two live cases below is therefore load-bearing. Do not
+// "simplify" it to a readable `../`. The inert spelling is kept as its own
+// case, asserting the shell, so that a later simplification is caught by a
+// failing test rather than by silently disarming this file.
+//
+// Every escape target must also EXIST on disk at the right depth. DIST is
+// <root>/dist, so ONE `..` reaches <root>/secret.txt; two overshoots into a
+// directory holding nothing, the SPA fallback fires for an unrelated reason,
+// and all of these measure green against unguarded code. A first draft of this
+// fixture made exactly that mistake.
+
+let root: string;
+let DIST: string;
+let server: http.Server;
+let base: string;
+
+const SHELL = "<!doctype html><title>shell</title>";
+const SECRET = "outside-the-build-directory";
+const SIBLING = "in-a-directory-that-shares-the-prefix";
+const DOTDOT_NAME = "a-real-file-whose-name-starts-with-dots";
+
+beforeAll(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "serve-dist-"));
+  DIST = path.join(root, "dist");
+  fs.mkdirSync(DIST);
+  fs.writeFileSync(path.join(DIST, "index.html"), SHELL);
+  fs.writeFileSync(path.join(DIST, "app.js"), "console.log(1)");
+  fs.mkdirSync(path.join(DIST, "assets"));
+  // A legitimate file inside DIST whose name begins with two dots. This is the
+  // case that makes a bare rel.startsWith("..") wrong, as opposed to merely
+  // less precise: without the separator in the check, this file is unreachable.
+  fs.writeFileSync(path.join(DIST, "..legit.js"), DOTDOT_NAME);
+  fs.writeFileSync(path.join(root, "secret.txt"), SECRET);
+  fs.mkdirSync(path.join(root, "dist-evil"));
+  fs.writeFileSync(path.join(root, "dist-evil", "secret.txt"), SIBLING);
+
+  server = http.createServer(createHandler(DIST));
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const addr = server.address() as { port: number };
+  base = `http://127.0.0.1:${addr.port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+const get = async (p: string) => {
+  const res = await fetch(base + p);
+  return { body: await res.text(), type: res.headers.get("content-type") };
+};
+
+describe("the escape is refused, and the bytes prove it", () => {
+  // Both directions on every case. Asserting only "is the shell" would pass on
+  // a handler that returns the shell for everything, including app.js.
+  it("an encoded traversal out of the build folder gets the shell", async () => {
+    const { body } = await get("/..%2fsecret.txt");
+    expect(body).toBe(SHELL);
+    expect(body).not.toBe(SECRET);
+  });
+
+  it("a sibling directory sharing the prefix gets the shell", async () => {
+    // startsWith(DIST) accepts this one. path.relative does not.
+    const { body } = await get("/..%2fdist-evil%2fsecret.txt");
+    expect(body).toBe(SHELL);
+    expect(body).not.toBe(SIBLING);
+  });
+
+  it("the readable spelling is inert, and is here so it stays that way", async () => {
+    // Passes against unguarded code. Its value is that replacing the %2f above
+    // with this spelling makes those tests keep passing while proving nothing,
+    // and this case documents why.
+    const { body } = await get("/../secret.txt");
+    expect(body).toBe(SHELL);
+  });
+
+  it("an absolute-looking path does not escape", async () => {
+    const { body } = await get("/..%2f..%2f..%2fetc%2fhostname");
+    expect(body).toBe(SHELL);
+  });
+});
+
+describe("the guard does not over-clamp", () => {
+  it("serves a real file whose name starts with two dots", async () => {
+    // Fails if the check is rel.startsWith("..") without the separator.
+    const { body } = await get("/..legit.js");
+    expect(body).toBe(DOTDOT_NAME);
+  });
+
+  it("serves a normal asset unchanged", async () => {
+    const { body, type } = await get("/app.js");
+    expect(body).toBe("console.log(1)");
+    expect(type).toBe("text/javascript");
+  });
+});
+
+describe("the SPA fallback still works", () => {
+  it("the root is the shell", async () => {
+    // rel === "" for the root. Without that condition it is a directory and
+    // takes the other branch, so this passes either way; it is here because
+    // rel === "" is one of the four conditions and would otherwise be untested.
+    expect((await get("/")).body).toBe(SHELL);
+  });
+
+  it("an unknown client route is the shell", async () => {
+    expect((await get("/reports/12")).body).toBe(SHELL);
+  });
+
+  it("a directory inside the build folder is the shell", async () => {
+    expect((await get("/assets")).body).toBe(SHELL);
+  });
+
+  it("a clamped request for a .js path is labelled text/html, not javascript", async () => {
+    // The content type comes from the RESOLVED file, not the requested one.
+    // Getting this backwards ships the app shell labelled as JavaScript, which
+    // is how a page boots as plain text.
+    const { body, type } = await get("/..%2fnope.js");
+    expect(body).toBe(SHELL);
+    expect(type).toBe("text/html");
+  });
+});
+
+describe("a malformed percent sequence does not kill the process", () => {
+  it("answers the shell instead of throwing", async () => {
+    // decodeURIComponent throws URIError here. In the gate that throw was
+    // UNCAUGHT: `GET /%` ended the run with no summary. Measured.
+    const { body } = await get("/%");
+    expect(body).toBe(SHELL);
+  });
+});
+
+describe("resolveFile reports WHICH rule fired", () => {
+  // Every rejection ends at the same bytes, so the byte assertions above cannot
+  // tell the four conditions apart. Without these, three of the four could be
+  // deleted and the suite would stay green.
+  it("flags an escape as clamped", () => {
+    expect(resolveFile(DIST, "/..%2fsecret.txt").clamped).toBe(true);
+  });
+
+  it("flags the empty relative path as clamped", () => {
+    expect(resolveFile(DIST, "/").clamped).toBe(true);
+  });
+
+  it("flags a malformed sequence as clamped", () => {
+    expect(resolveFile(DIST, "/%").clamped).toBe(true);
+  });
+
+  it("does NOT flag the SPA fallback as clamped", () => {
+    // The fallback and the clamp end at the same file. Conflating them would
+    // make "clamped" mean "served the shell", which is not a guard.
+    expect(resolveFile(DIST, "/reports/12").clamped).toBe(false);
+  });
+
+  it("does NOT flag a real dotted filename as clamped", () => {
+    expect(resolveFile(DIST, "/..legit.js").clamped).toBe(false);
+  });
+});

@@ -26,7 +26,13 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
-    include: ["src/**/*.test.{ts,tsx}"],
+    // `scripts/**` is here for serve-dist.test.ts, which covers the static file
+    // server behind the manual browser gate. That server is the one piece of
+    // gate machinery a normal test CAN reach, and leaving it out of this glob
+    // meant its only possible check was a person running the gate by hand.
+    // Scoped: this config sets no `root`, and the repo's test script is
+    // `pnpm -r --if-present run test`, so each package runs its own config.
+    include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.{ts,tsx}"],
     // Vitest's default is 5000ms, and it assumes a test does almost nothing.
     // These do not. Measured on an idle 4-core box, the slowest test here is
     // ~1.0s alone and ~1.7s when the root `pnpm run test` has all three

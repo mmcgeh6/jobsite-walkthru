@@ -32,6 +32,7 @@ import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { createHandler } from "./serve-dist.mjs";
 
 const VIEWPORT = { width: 390, height: 844 };
 const MIN_TOUCH_TARGET_PX = 44;
@@ -135,29 +136,10 @@ if (!fs.existsSync(DIST) && !process.env.TARGET_BASE) {
 
 fs.mkdirSync(OUT, { recursive: true });
 
-const MIME = {
-  ".html": "text/html",
-  ".js": "text/javascript",
-  ".css": "text/css",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".json": "application/json",
-};
-
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, "http://x");
-  let file = path.join(DIST, decodeURIComponent(url.pathname));
-  // SPA fallback: every unknown path is the app shell.
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    file = path.join(DIST, "index.html");
-  }
-  res.writeHead(200, {
-    "content-type": MIME[path.extname(file)] ?? "application/octet-stream",
-  });
-  fs.createReadStream(file).pipe(res);
-});
+// The handler and its MIME table live in ./serve-dist.mjs so that vitest can
+// import them. It used to be inline here, which meant the only thing that could
+// have caught its path traversal was a person running this gate by hand.
+const server = http.createServer(createHandler(DIST));
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base =
   process.env.TARGET_BASE ?? `http://127.0.0.1:${server.address().port}`;
