@@ -32,6 +32,14 @@ export default defineConfig({
     // meant its only possible check was a person running the gate by hand.
     // Scoped: this config sets no `root`, and the repo's test script is
     // `pnpm -r --if-present run test`, so each package runs its own config.
+    //
+    // ONE CONSEQUENCE WORTH KNOWING: a test under scripts/ RUNS but is not
+    // TYPECHECKED. tsconfig.json includes only `src/**/*`, and excludes
+    // `**/*.test.ts` on top of that, so CLAUDE.md's "test files ARE
+    // typechecked" holds for .test.tsx and has never held for .test.ts.
+    // interaction-feedback.test.ts and custom-property-syntax.test.ts are
+    // already in that position; widening the tsconfig would pull those in as a
+    // separate change.
     include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.{ts,tsx}"],
     // Vitest's default is 5000ms, and it assumes a test does almost nothing.
     // These do not. Measured on an idle 4-core box, the slowest test here is

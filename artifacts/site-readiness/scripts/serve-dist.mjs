@@ -73,20 +73,43 @@ export function resolveFile(dist, pathname) {
   }
 
   // The check above is LEXICAL: it compares strings and never touches the
-  // filesystem, so a symlink sitting inside dist and pointing outside it passes
-  // every one of those conditions and then gets followed by the read below.
-  // lstat rather than stat, because stat resolves the link and would report the
-  // target. Vite emits no symlinks into a build, so this refuses nothing real.
+  // filesystem, so any symlink on the path escapes it and then gets followed by
+  // the read. So the containment decision is made a SECOND time, on the paths
+  // the filesystem actually resolves to.
   //
-  // Deliberately NOT solved with realpath on the candidate alone: dist is
-  // compared lexically, so realpath-ing one side and not the other makes every
-  // request mismatch on a machine where any parent directory is a link, the
-  // whole build falls through to the shell, the JS bundle ships as text/html
-  // and the gate fails around a hundred assertions with no obvious cause.
-  if (fs.lstatSync(candidate).isSymbolicLink()) {
+  // An earlier version of this used lstat on `candidate` alone. That covers a
+  // symlinked FILE and misses a symlinked DIRECTORY, which is the same escape
+  // one level up. Measured against this module: with `dist/assets` linked to a
+  // sibling directory, `/assets/creds.env` resolved outside the build folder
+  // and reported `clamped: false`. Two independent reviewers found it; the leaf
+  // check looked complete and was not.
+  //
+  // BOTH sides are realpath'd, and that is the load-bearing part. Resolving the
+  // candidate while comparing against a lexical `dist` makes every request
+  // mismatch on any machine where a parent directory is a link: the whole build
+  // falls through to the shell, the bundle ships as text/html, and the gate
+  // fails around a hundred assertions with no obvious cause.
+  //
+  // This also closes the window between the check and the read, because the
+  // resolved path is what gets streamed.
+  let realFile;
+  let realDist;
+  try {
+    realFile = fs.realpathSync(candidate);
+    realDist = fs.realpathSync(dist);
+  } catch {
     return { file: path.join(dist, "index.html"), clamped: true };
   }
-  return { file: candidate, clamped: false };
+  const realRel = path.relative(realDist, realFile);
+  if (
+    realRel === "" ||
+    realRel === ".." ||
+    realRel.startsWith(".." + path.sep) ||
+    path.isAbsolute(realRel)
+  ) {
+    return { file: path.join(dist, "index.html"), clamped: true };
+  }
+  return { file: realFile, clamped: false };
 }
 
 /** The gate's request handler. `dist` is passed in; this module derives nothing. */

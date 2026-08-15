@@ -181,6 +181,10 @@ function ProjectRow({
   const [confirming, setConfirming] = useState(false);
   const removeRef = useRef<HTMLButtonElement>(null);
   const reasonId = useId();
+  // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
+  // can fire on this control, because both elevate utilities in index.css
+  // exclude [aria-disabled="true"] and that is set on the same condition.
+  const reasonRef = useRef<HTMLParagraphElement>(null);
   const queryClient = useQueryClient();
 
   const { mutate, isPending, isError, error, reset } = useDeleteProject({
@@ -248,19 +252,39 @@ function ProjectRow({
             variant="ghost"
             size="sm"
             aria-disabled={disabled}
-            aria-describedby={disabled ? reasonId : undefined}
+            // Gated on a reason EXISTING, not on `disabled`. `disabled` also
+            // covers the in-flight case, and no reason paragraph renders then,
+            // so the old spelling pointed at an id that was not in the document
+            // and a screen reader read no reason at all. Raised by review.
+            aria-describedby={
+              blockedByReports || blockedReason ? reasonId : undefined
+            }
             onClick={() => {
-              if (disabled) return;
+              if (disabled) {
+                // Not a bare return. A refused tap that changes nothing on
+                // screen is indistinguishable from a broken control on a
+                // phone. Focus rings the reason and announces it at once.
+                reasonRef.current?.focus();
+                return;
+              }
               reset();
               setConfirming(true);
             }}
             // The utility that disables pointer events is deliberately absent
             // (named in prose because Tailwind scans comments as source and
-            // would emit the rule). A 44px target that swallows the touch in
-            // silence gives the PM no press tint and no movement, which reads
-            // as a broken app rather than a refusal. The refusal is enforced by
-            // the early return in onClick above, which is now the only thing
-            // enforcing it and therefore has its own test.
+            // would emit the rule), so the tap reaches the handler and the
+            // handler answers it by focusing the reason. Delivering the tap on
+            // its own would buy nothing: both elevate utilities exclude
+            // [aria-disabled="true"], which is set here on the same condition,
+            // so no press tint can fire on this control at all.
+            //
+            // NOT swept to every dimmed control in the app, and that is a
+            // decision rather than an oversight. The in-flight controls (the
+            // confirm button below, delete-report, the report editors) keep the
+            // utility: a second tap DURING a write is a double-submit to
+            // prevent, not a refusal to explain, and those already answer with
+            // a spinner and a changed label. This applies only where the
+            // control refuses and has a reason to give.
             className={
               "rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0" +
               (disabled ? " opacity-50" : "")
@@ -278,7 +302,12 @@ function ProjectRow({
           rename control lives. */}
       {blockedByReports && (
         <div className="space-y-1">
-          <p id={reasonId} className="text-xs font-mono text-muted-foreground">
+          <p
+            id={reasonId}
+            ref={reasonRef}
+            tabIndex={-1}
+            className="text-xs font-mono text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+          >
             {project.report_count}{" "}
             {project.report_count === 1 ? "report" : "reports"}.
           </p>
@@ -299,7 +328,12 @@ function ProjectRow({
         </div>
       )}
       {blockedReason && (
-        <p id={reasonId} className="text-xs font-mono text-muted-foreground">
+        <p
+          id={reasonId}
+          ref={reasonRef}
+          tabIndex={-1}
+          className="text-xs font-mono text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+        >
           {blockedReason}
         </p>
       )}

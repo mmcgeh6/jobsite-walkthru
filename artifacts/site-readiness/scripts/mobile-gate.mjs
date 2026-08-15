@@ -1032,9 +1032,10 @@ await page
 // closed again with Done before leaving.
 //
 // jsdom already proves this component renders the right words. What it cannot
-// prove is that three bordered rows of blocked jobsites, each carrying a reason
-// and its own 44px control, still fit a 390px column, and that the disabled
-// Remove announces WHY rather than just refusing.
+// prove is that three bordered rows, TWO of them refusing with a reason and its
+// own 44px control and one still enabled, fit a 390px column. The mix is what
+// makes the assertions mean anything: an all-refusing fixture cannot tell a
+// working guard from a component that refuses everything.
 {
   const toggle = page.getByRole("button", { name: /manage projects/i });
   const toggleBox = await toggle.boundingBox();
@@ -1052,7 +1053,14 @@ await page
   );
 
   await toggle.click();
-  await page.waitForTimeout(300);
+  // Wait on the rows, not on a stopwatch. `count()` does NOT auto-wait, and
+  // these rows arrive through a routed fetch plus a render, so a fixed sleep is
+  // a race: on a loaded machine the count reads 0 and the predicates below go
+  // vacuously true. Same hazard the Dropbox block further down calls out.
+  await page
+    .getByRole("button", { name: /^remove$/i })
+    .first()
+    .waitFor({ state: "visible", timeout: 10000 });
   await page.screenshot({ path: `${OUT}/12-manage-jobsites.png` });
 
   check(
@@ -1074,9 +1082,13 @@ await page
   );
 
   // aria-disabled, NOT isDisabled(). Playwright's isDisabled does not consider
-  // aria-disabled, so it reports these as enabled; and the control carries
-  // pointer-events-none, so click() would burn the full actionability timeout
-  // instead of failing. Both of those turn a real defect into a green run.
+  // aria-disabled, so it reports every one of these as enabled and a check
+  // built on it is green whatever the component does.
+  //
+  // An earlier version of this comment also claimed the control disables
+  // pointer events, which THIS SAME PASS removed, and which the assertion
+  // below deliberately proves is not the case. Naming a class in prose here
+  // for the reason the components do: Tailwind scans comments as source.
   const states = [];
   for (let i = 0; i < removeCount; i += 1) {
     const b = removes.nth(i);
@@ -1086,9 +1098,14 @@ await page
       box: await b.boundingBox(),
     });
   }
+  // Every predicate below carries the POPULATION SIZE, because `.every()` on an
+  // empty array is true. Without it, reverting the fixture correction prints one
+  // FAIL for the count and three PASSes for a panel nothing was measured in,
+  // which is the exact false green this pass exists to remove.
   check(
     "two jobsites refuse removal and one allows it",
-    states.filter((s) => s.ariaDisabled === "true").length === 2 &&
+    states.length === 3 &&
+      states.filter((s) => s.ariaDisabled === "true").length === 2 &&
       states.filter((s) => s.ariaDisabled !== "true").length === 1,
     `(${states.map((s) => s.ariaDisabled ?? "false").join(", ")})`,
   );
@@ -1096,38 +1113,44 @@ await page
   // A refusal the PM cannot read is the same as a control that does nothing.
   check(
     "every refusing Remove names the reason it refuses",
-    states
-      .filter((s) => s.ariaDisabled === "true")
-      .every((s) => Boolean(s.describedBy)),
+    states.filter((s) => s.ariaDisabled === "true").length === 2 &&
+      states
+        .filter((s) => s.ariaDisabled === "true")
+        .every((s) => Boolean(s.describedBy)),
     `(describedby: ${states.map((s) => s.describedBy ?? "none").join(", ")})`,
   );
 
   check(
     "every Remove is a real touch target, refusing or not",
-    states.every(
-      (s) =>
-        s.box &&
-        s.box.height >= MIN_TOUCH_TARGET_PX &&
-        s.box.width >= MIN_TOUCH_TARGET_PX &&
-        s.box.x >= 0 &&
-        s.box.x + s.box.width <= VIEWPORT.width,
-    ),
+    states.length === 3 &&
+      states.every(
+        (s) =>
+          s.box &&
+          s.box.height >= MIN_TOUCH_TARGET_PX &&
+          s.box.width >= MIN_TOUCH_TARGET_PX &&
+          s.box.x >= 0 &&
+          s.box.x + s.box.width <= VIEWPORT.width,
+      ),
     `(${states.map((s) => (s.box ? `${s.box.width.toFixed(0)}x${s.box.height.toFixed(0)}` : "none")).join(", ")})`,
   );
 
-  // THE TAP HAS TO REACH THE CONTROL. Raised by cross-model review, and it is
-  // the half a vitest test cannot hold: those tests prove the handler's early
-  // return refuses the write, which stays true if the utility that disables
-  // pointer events is put back. With it back the control is 44px and silently
-  // eats the touch, giving no press tint and no movement, which reads as a
-  // broken app rather than a refusal. Computed style in a real browser is the
-  // only place that distinction exists.
+  // THE TAP HAS TO REACH THE CONTROL, and then the control has to ANSWER it.
+  // Only the first half lives here: computed style in a real browser is the
+  // only place "the touch was delivered" exists, and a vitest test stays green
+  // with the pointer-events utility put back. The ANSWER, focus moving to the
+  // reason, is pinned in project-management.test.tsx, where jsdom can hold it.
+  //
+  // Worth stating why delivery alone is not the point, because the first
+  // version of this work got it wrong: both elevate utilities exclude
+  // aria-disabled controls, so no press tint can fire on these no matter what
+  // pointer events do. Delivering the tap only matters because the handler
+  // answers it.
   const pointerEvents = await removes.evaluateAll((els) =>
     els.map((el) => getComputedStyle(el).pointerEvents),
   );
   check(
     "a refusing Remove still receives the tap rather than swallowing it",
-    pointerEvents.every((v) => v !== "none"),
+    pointerEvents.length === 3 && pointerEvents.every((v) => v !== "none"),
     `(${pointerEvents.join(", ")})`,
   );
 
@@ -1297,6 +1320,17 @@ check(
   // The fixture now puts 3 reports on project 1 and a delivered Dropbox copy on
   // this report, which is what makes the LONGEST variant render: without those
   // the shortest one renders and this measures the easy case.
+  // The one fixture value in this pass that nothing observed. Without an
+  // assertion, deleting `added_on` again returns the page to rendering no Added
+  // chip, silently, which is how it went unnoticed for a month.
+  check(
+    "a finding carries the day it was added",
+    await page
+      .getByText(/^Added/)
+      .first()
+      .isVisible(),
+  );
+
   check(
     "the rename consequences say what the rename reaches",
     (await page.getByText(/all 3 of its reports/i).isVisible()) &&

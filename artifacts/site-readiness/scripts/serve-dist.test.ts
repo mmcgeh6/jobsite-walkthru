@@ -64,6 +64,13 @@ beforeAll(async () => {
   // approves this path completely: it never touches the filesystem, so the
   // string looks like a normal file in dist. Only lstat catches it.
   fs.symlinkSync(path.join(root, "secret.txt"), path.join(DIST, "leak.txt"));
+  // A symlinked DIRECTORY inside the build folder. This is the same escape one
+  // level up, and the leaf-only check that shipped first missed it entirely:
+  // measured, /linkdir/secret.txt resolved outside dist and reported clamped
+  // false. Both reviewers who found it had to build this fixture to see it.
+  fs.mkdirSync(path.join(root, "outside"));
+  fs.writeFileSync(path.join(root, "outside", "secret.txt"), SECRET);
+  fs.symlinkSync(path.join(root, "outside"), path.join(DIST, "linkdir"));
   fs.mkdirSync(path.join(root, "dist-evil"));
   fs.writeFileSync(path.join(root, "dist-evil", "secret.txt"), SIBLING);
 
@@ -118,6 +125,14 @@ describe("the escape is refused, and the bytes prove it", () => {
     expect(body).not.toBe(SECRET);
   });
 
+  it("a symlinked DIRECTORY inside the build folder is not followed either", async () => {
+    // The case the leaf-only check missed. Nothing about the requested path is
+    // suspicious: every segment is inside dist as a string.
+    const { body } = await get("/linkdir/secret.txt");
+    expect(body).toBe(SHELL);
+    expect(body).not.toBe(SECRET);
+  });
+
   it("an absolute-looking path does not escape", async () => {
     const { body } = await get("/..%2f..%2f..%2fetc%2fhostname");
     expect(body).toBe(SHELL);
@@ -125,6 +140,38 @@ describe("the escape is refused, and the bytes prove it", () => {
 });
 
 describe("the guard does not over-clamp", () => {
+  it("serves normally when the build folder itself sits under a symlink", async () => {
+    // THE REASON BOTH SIDES ARE REALPATH'D. Resolving the candidate while
+    // comparing against a lexical `dist` looks equivalent and is not: reached
+    // through a symlinked parent, every real asset resolves outside the string
+    // it is compared to, so the whole build falls through to the app shell and
+    // the bundle ships labelled text/html.
+    //
+    // This case exists because the mutation survived without it. On a machine
+    // where the temp directory is not itself a link the two spellings are
+    // byte-identical, so nothing else here can tell them apart. macOS, where
+    // /tmp is a link to /private/tmp, is the common case that would break.
+    const linked = path.join(root, "linked-root");
+    fs.symlinkSync(root, linked);
+    const linkedDist = path.join(linked, "dist");
+
+    const viaLink = http.createServer(createHandler(linkedDist));
+    await new Promise<void>((resolve) =>
+      viaLink.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (viaLink.address() as { port: number }).port;
+    try {
+      const asset = await fetch(`http://127.0.0.1:${port}/app.js`);
+      expect(await asset.text()).toBe("console.log(1)");
+      // And the escape is still refused through the same symlinked view.
+      const escape = await fetch(`http://127.0.0.1:${port}/..%2fsecret.txt`);
+      expect(await escape.text()).toBe(SHELL);
+    } finally {
+      await new Promise<void>((resolve) => viaLink.close(() => resolve()));
+      fs.rmSync(linked, { force: true });
+    }
+  });
+
   it("serves a real file whose name starts with two dots", async () => {
     // Fails if the check is rel.startsWith("..") without the separator.
     const { body } = await get("/..legit.js");
@@ -195,6 +242,30 @@ describe("a malformed percent sequence does not kill the process", () => {
   });
 });
 
+describe("the gate actually uses this module", () => {
+  // Without this, re-inlining a handler in mobile-gate.mjs leaves all of the
+  // above green while the gate's server is unguarded again. This repo has been
+  // bitten by that exact shape before: a new harness satisfying a guard about
+  // the old one, and deleting the old one staying green.
+  const gate = fs.readFileSync(
+    path.join(import.meta.dirname, "mobile-gate.mjs"),
+    "utf8",
+  );
+
+  it("imports the handler from here", () => {
+    expect(gate).toMatch(
+      /import \{[^}]*createHandler[^}]*\}\s*from\s*"\.\/serve-dist\.mjs"/,
+    );
+  });
+
+  it("does not build a request handler of its own", () => {
+    // Assembled at run time so this file does not contain the literal it
+    // forbids, which would match itself if the scan is ever widened.
+    const inline = "http.createServer((" + "req, res)";
+    expect(gate).not.toContain(inline);
+  });
+});
+
 describe("resolveFile reports WHICH rule fired", () => {
   // Every rejection ends at the same bytes, so the byte assertions above cannot
   // tell the four conditions apart. Without these, three of the four could be
@@ -209,6 +280,16 @@ describe("resolveFile reports WHICH rule fired", () => {
 
   it("flags a symlink out of the tree as clamped, not as a fallback", () => {
     expect(resolveFile(DIST, "/leak.txt").clamped).toBe(true);
+  });
+
+  it("flags a symlinked directory as clamped", () => {
+    expect(resolveFile(DIST, "/linkdir/secret.txt").clamped).toBe(true);
+  });
+
+  it("flags a bare parent reference as clamped", () => {
+    // rel === ".." exactly, which no byte-level case above reaches. Without it
+    // the escape check can be rewritten as two conditions and stay green.
+    expect(resolveFile(DIST, "/..%2f").clamped).toBe(true);
   });
 
   it("flags a malformed sequence as clamped", () => {
