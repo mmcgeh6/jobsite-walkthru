@@ -43,9 +43,7 @@ export default function NotFound() {
   return (
     <div className="min-h-screen w-full flex items-center justify-center bg-background px-4">
       <div className="w-full max-w-md">
-        {/* h1: this route renders outside Layout, so this is the document's
-            only heading. */}
-        <ErrorPanel heading="Page Not Found" headingLevel={1}>
+        <ErrorPanel heading="Page Not Found">
           This link does not open anything in the site readiness tool. It was
           probably mistyped, or cut short when it was shared.
         </ErrorPanel>

@@ -36,24 +36,16 @@ describe("the shared error panel", () => {
     ).toHaveAttribute("href", "/");
   });
 
-  it("takes the heading level from its caller", () => {
-    // Not cosmetic. The not-found route renders outside Layout and holds the
-    // document's only heading; the report screen is a section inside one. A
-    // fixed tag would put a wrong level on one of them, and heading level is
-    // how a screen reader user navigates a page.
-    const { unmount } = render(
-      <ErrorPanel heading="Top Level" headingLevel={1}>
-        m
-      </ErrorPanel>,
-    );
+  it("carries the document's h1, because it stands in for a whole page", () => {
+    // This took a level prop once, and the report screen passed h2 on the
+    // reasoning that the box sits inside Layout. It does not sit inside a page,
+    // it REPLACES one, and the content it replaces includes that screen's own
+    // h1, the report title. The h2 therefore left the document with no h1 at
+    // all, which is worse than either option the prop was offering.
+    render(<ErrorPanel heading="Top Level">m</ErrorPanel>);
+
     expect(
       screen.getByRole("heading", { level: 1, name: /top level/i }),
-    ).toBeInTheDocument();
-    unmount();
-
-    render(<ErrorPanel heading="Section Level">m</ErrorPanel>);
-    expect(
-      screen.getByRole("heading", { level: 2, name: /section level/i }),
     ).toBeInTheDocument();
   });
 

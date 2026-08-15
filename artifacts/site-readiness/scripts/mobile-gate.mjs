@@ -111,34 +111,45 @@ async function measurePressedWayBack(target) {
     await cdp.detach();
     return null;
   }
-  await cdp.send("CSS.forcePseudoState", {
-    nodeId,
-    forcedPseudoClasses: ["hover", "active"],
-  });
-  // 6% across is inside the 16px padding on a control ~199px wide, so it is
-  // the pressed surface rather than any glyph.
-  const fill = await pixelAt(target, '[data-error-panel="back"]', 0.06, 0.5);
-  const fillLum = relLum(fill);
-  let label = fill;
-  let best = 0;
-  for (let i = 0; i <= 24; i++) {
-    // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
-    const xFrac = 0.12 + (0.76 * i) / 24;
-    const sample = await pixelAt(
-      target,
-      '[data-error-panel="back"]',
-      xFrac,
-      0.5,
-    );
-    const distance = Math.abs(relLum(sample) - fillLum);
-    if (distance > best) {
-      best = distance;
-      label = sample;
+  // THE FORCED STATE AND THE SESSION ARE RELEASED IN A FINALLY. A throw part
+  // way through the scan would otherwise leave this control stuck in hover and
+  // active for the rest of the run, and leak the session; every later
+  // measurement on that page would then be reading a pressed button, which is
+  // the kind of failure that reads as a product bug rather than an instrument
+  // one. Raised by a review bot.
+  try {
+    await cdp.send("CSS.forcePseudoState", {
+      nodeId,
+      forcedPseudoClasses: ["hover", "active"],
+    });
+    // 6% across is inside the 16px padding on a control ~199px wide, so it is
+    // the pressed surface rather than any glyph.
+    const fill = await pixelAt(target, '[data-error-panel="back"]', 0.06, 0.5);
+    const fillLum = relLum(fill);
+    let label = fill;
+    let best = 0;
+    for (let i = 0; i <= 24; i++) {
+      // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
+      const xFrac = 0.12 + (0.76 * i) / 24;
+      const sample = await pixelAt(
+        target,
+        '[data-error-panel="back"]',
+        xFrac,
+        0.5,
+      );
+      const distance = Math.abs(relLum(sample) - fillLum);
+      if (distance > best) {
+        best = distance;
+        label = sample;
+      }
     }
+    return ratio(fill, label);
+  } finally {
+    await cdp
+      .send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] })
+      .catch(() => {});
+    await cdp.detach().catch(() => {});
   }
-  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
-  await cdp.detach();
-  return ratio(fill, label);
 }
 
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");

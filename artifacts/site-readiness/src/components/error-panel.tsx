@@ -39,11 +39,17 @@ import { AlertCircle } from "lucide-react";
  * replaces the page content inside `Layout`, so without it a keyboard user has
  * to tab through the header to reach the only control on screen.
  *
- * The heading LEVEL is a prop rather than a fixed tag. The not-found route
- * renders outside `Layout` and carries no other heading, so its box holds the
- * document's only h1; the report screen sits inside `Layout` and is a section
- * of a page, so it takes h2. Hard-coding either would put a wrong level on the
- * other screen, and a heading level is how a screen reader user navigates.
+ * THE HEADING IS ALWAYS AN H1, and an earlier version of this got it wrong in
+ * a way worth recording. It took the level as a prop and the report screen
+ * passed h2, reasoning that the box sits inside `Layout` and is therefore a
+ * section of a page. It is not a section: it REPLACES the page's content, and
+ * the content it replaces includes that screen's own h1, the report title. So
+ * the h2 left the document with no h1 at all, which is worse than either
+ * choice the prop was offering. `Layout` contributes no heading of its own.
+ *
+ * Both screens use this box the same way, to stand in for a whole page, so
+ * there is nothing left for the prop to vary and it is gone. Raised by a review
+ * bot, and confirmed by finding the h1 it replaces.
  *
  * The icon is decorative and hidden from assistive technology: the heading
  * already says what happened, and an announced "alert circle" before it is
@@ -70,14 +76,11 @@ import { AlertCircle } from "lucide-react";
  */
 export function ErrorPanel({
   heading,
-  headingLevel = 2,
   children,
 }: {
   heading: string;
-  headingLevel?: 1 | 2;
   children: React.ReactNode;
 }) {
-  const Heading = headingLevel === 1 ? "h1" : "h2";
   const headingRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
@@ -89,7 +92,7 @@ export function ErrorPanel({
       <div className="flex justify-center mb-4">
         <AlertCircle className="h-8 w-8" aria-hidden="true" />
       </div>
-      <Heading
+      <h1
         ref={headingRef}
         // Focusable only programmatically: a destination for the focus move
         // above, never a stop in the tab order.
@@ -97,7 +100,7 @@ export function ErrorPanel({
         className="text-2xl font-bold uppercase tracking-wider text-balance break-words mb-2"
       >
         {heading}
-      </Heading>
+      </h1>
       <p className="font-mono text-sm break-words">{children}</p>
       <Button
         asChild

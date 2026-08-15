@@ -161,7 +161,8 @@ export function ReportDetail() {
     return (
       <Layout>
         <div className="container mx-auto px-4 py-12 max-w-3xl">
-          {/* h2: this screen sits inside Layout and is a section of a page. */}
+          {/* This stands in for the whole page, including the h1 at the top
+              of the loaded report, so the panel carries the document's h1. */}
           <ErrorPanel heading="Error Loading Report">
             The requested report could not be found or an error occurred.
           </ErrorPanel>

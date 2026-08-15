@@ -363,9 +363,11 @@ describe("the report screen's error state", () => {
 
     renderWithClient(<ReportDetail />);
 
-    // h2, not h1: this screen sits inside Layout and is a section of a page.
+    // h1, and this assertion is what caught the level being wrong. The loaded
+    // report renders the page's only h1, the report title; this branch replaces
+    // it, so an h2 here leaves the document with no h1 at all.
     const errorHeading = await screen.findByRole("heading", {
-      level: 2,
+      level: 1,
       name: /error loading report/i,
     });
     expect(errorHeading).toBeInTheDocument();
@@ -389,7 +391,7 @@ describe("the report screen's error state", () => {
     renderWithClient(<ReportDetail />);
 
     const errorHeading = await screen.findByRole("heading", {
-      level: 2,
+      level: 1,
       name: /error loading report/i,
     });
     // Without this a reader who was waiting on "Loading Report Data" is left
