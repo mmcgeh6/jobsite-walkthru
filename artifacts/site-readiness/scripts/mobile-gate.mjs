@@ -32,6 +32,7 @@ import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { createHandler } from "./serve-dist.mjs";
 
 const VIEWPORT = { width: 390, height: 844 };
 const MIN_TOUCH_TARGET_PX = 44;
@@ -57,6 +58,13 @@ const ratio = (a, b) => {
   const [hi, lo] = [relLum(a), relLum(b)].sort((x, y) => y - x);
   return (hi + 0.05) / (lo + 0.05);
 };
+
+// Hoisted for the same temporal-dead-zone reason as the helpers above, and for
+// a second one: this floor is no longer only the interaction-feedback
+// section's. The not found screen asserts it too, roughly 600 lines earlier,
+// after a review found its way-back control at 4.00 while pressed. A duplicate
+// literal in the earlier section would let one copy drift.
+const LABEL_FLOOR = 4.5;
 
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
@@ -135,29 +143,10 @@ if (!fs.existsSync(DIST) && !process.env.TARGET_BASE) {
 
 fs.mkdirSync(OUT, { recursive: true });
 
-const MIME = {
-  ".html": "text/html",
-  ".js": "text/javascript",
-  ".css": "text/css",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".json": "application/json",
-};
-
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, "http://x");
-  let file = path.join(DIST, decodeURIComponent(url.pathname));
-  // SPA fallback: every unknown path is the app shell.
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    file = path.join(DIST, "index.html");
-  }
-  res.writeHead(200, {
-    "content-type": MIME[path.extname(file)] ?? "application/octet-stream",
-  });
-  fs.createReadStream(file).pipe(res);
-});
+// The handler and its MIME table live in ./serve-dist.mjs so that vitest can
+// import them. It used to be inline here, which meant the only thing that could
+// have caught its path traversal was a person running this gate by hand.
+const server = http.createServer(createHandler(DIST));
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base =
   process.env.TARGET_BASE ?? `http://127.0.0.1:${server.address().port}`;
@@ -221,6 +210,12 @@ let REPORT_DETAIL = {
       status: "NOT READY",
       trade: "Concrete",
       screenshot_url: null,
+      // Required by the contract since PR #53. It was missing here, so this
+      // page has been measured with no Added chip ever since: report-detail
+      // renders one from this field and its own comment says the null branch
+      // "only fires if the contract broke". Nothing could see that, because
+      // nothing compares this fixture to the schema.
+      added_on: "2026-07-14",
     },
   ],
   action_items_for_gc: ["Cure the slab before Friday"],
@@ -232,6 +227,39 @@ let REPORT_DETAIL = {
   updated_at: "2026-07-14T09:30:00Z",
   updated_by: null,
   updated_by_name: null,
+  // Absent until now, and dropbox-delivery.tsx returns null without it, so the
+  // whole panel rendered NOTHING and a section written against the old fixture
+  // would have measured an empty region and passed.
+  //
+  // This absence was legal, unlike the two contract violations above: the field
+  // is optional and the component documents its absence as a valid old-server
+  // state. It was simply the one legal shape that renders nothing.
+  //
+  // `stuck` is the ONLY state with can_push true, so it is the only one from
+  // which the push control can be exercised at all. next_attempt_at is null
+  // because the spec requires that on this state.
+  dropbox_sync: {
+    state: "stuck",
+    synced_at: "2026-07-14T11:00:00Z",
+    has_stale_copy: true,
+    next_attempt_at: null,
+    can_push: true,
+    push_unavailable_reason: null,
+  },
+};
+
+// The state the push flips REPORT_DETAIL into. synced_at is deliberately
+// IDENTICAL to the pushable state above: rename-project derives `delivered`
+// from it, so keeping it stable means the rename consequences block renders the
+// same paragraph on both sides of the transition and rename can be measured
+// without the section order mattering.
+const DROPBOX_SYNC_QUEUED = {
+  state: "pending",
+  synced_at: "2026-07-14T11:00:00Z",
+  has_stale_copy: true,
+  next_attempt_at: "2026-07-14T11:30:00Z",
+  can_push: false,
+  push_unavailable_reason: "A delivery is already queued for this report.",
 };
 const patchRequests = [];
 const createRequests = [];
@@ -299,6 +327,9 @@ await page.route("**/api/**", (route) => {
           status: "NOT READY",
           trade: null,
           screenshot_url: null,
+          // Required, same as the seeded finding above. Missing here too, so
+          // the finding this gate ADDS also rendered with no Added chip.
+          added_on: "2026-07-20",
         },
       ],
       revision: REPORT_DETAIL.revision + 1,
@@ -364,6 +395,32 @@ await page.route("**/api/**", (route) => {
     }
   }
 
+  // The Dropbox push. Explicit rather than left to the `default: json([])` arm
+  // at the bottom, and that is not tidiness: customFetch throws only on
+  // !response.ok, so an empty array with a 200 reads as SUCCESS, and the panel
+  // renders fallback success copy for an unknown state. An assertion on
+  // "Recorded" would then pass while the panel never changed at all.
+  //
+  // 202, not 200, because that is the only success the contract defines for
+  // this endpoint, and the json() helper writes 200. Reaching for it here would
+  // reintroduce a smaller copy of the exact fixture defect this pass fixes.
+  //
+  // REPORT_DETAIL is replaced WHOLE, matching the three existing mutations in
+  // this handler. An in-place property write can be clobbered by an overlapping
+  // PATCH whose spread captured the pre-mutation object. `revision` is
+  // untouched, because two later assertions PATCH with an expected_revision.
+  if (
+    route.request().method() === "POST" &&
+    url.pathname === "/api/reports/12/dropbox-sync"
+  ) {
+    REPORT_DETAIL = { ...REPORT_DETAIL, dropbox_sync: DROPBOX_SYNC_QUEUED };
+    return route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify(DROPBOX_SYNC_QUEUED),
+    });
+  }
+
   if (url.pathname === "/api/reports/12") return json(REPORT_DETAIL);
 
   switch (url.pathname) {
@@ -371,15 +428,42 @@ await page.route("**/api/**", (route) => {
       return json({
         user: { id: 3, email: "qa@example.test", name: "Dana Cruz" },
       });
+    // report_count and active_upload_count became REQUIRED on Project in
+    // PR #75 and were missing here. manage-projects reads `report_count > 0`,
+    // and `undefined > 0` is false, so every jobsite looked deletable and
+    // neither blocked state was reachable. Rename reads the same field and
+    // rendered its SHORTEST consequences block, which is the opposite of the
+    // one that threatens a 390px column.
+    //
+    // The values are pinned per jobsite rather than chosen for realism, because
+    // each one makes a specific state reachable:
+    //   1  blocked by reports, AND > 1 so rename renders its longest variant.
+    //      It has to be project 1: that is the id REPORT_DETAIL is filed under.
+    //   2  blocked by an upload, so the OTHER disabled reason is reachable.
+    //   3  removable, so an enabled Remove control still exists to measure.
     case "/api/projects":
       return json([
-        { id: 1, name: "Perry's - Cypress Wood", created_at: "2026-07-01" },
+        {
+          id: 1,
+          name: "Perry's - Cypress Wood",
+          created_at: "2026-07-01",
+          report_count: 3,
+          active_upload_count: 0,
+        },
         {
           id: 2,
           name: "Willow Creek Bldg 3 - North Elevation Phase Two",
           created_at: "2026-07-02",
+          report_count: 0,
+          active_upload_count: 1,
         },
-        { id: 3, name: "136 30th Street", created_at: "2026-07-03" },
+        {
+          id: 3,
+          name: "136 30th Street",
+          created_at: "2026-07-03",
+          report_count: 0,
+          active_upload_count: 0,
+        },
       ]);
     case "/api/reports/owners":
       return json({
@@ -944,6 +1028,180 @@ await page
   .locator('[data-dropzone="empty"]')
   .waitFor({ state: "visible", timeout: 5000 });
 
+// ─── Manage jobsites (card 86bb0vkqd) ──────────────────────────────────────
+//
+// PLACEMENT IS LOAD-BEARING, in both directions. This component is mounted
+// only on `/` (home.tsx), and this run never returns to `/` after the
+// navigation below, so it has to be measured here. It also sits directly ABOVE
+// the filter bar, and the open panel is full width, so measuring it earlier
+// would push the owner filter down under the popover-containment assertion
+// that has already run. Hence: last thing on the home page, and the panel is
+// closed again with Done before leaving.
+//
+// jsdom already proves this component renders the right words. What it cannot
+// prove is that three bordered rows, TWO of them refusing with a reason and its
+// own 44px control and one still enabled, fit a 390px column. The mix is what
+// makes the assertions mean anything: an all-refusing fixture cannot tell a
+// working guard from a component that refuses everything.
+{
+  const toggle = page.getByRole("button", { name: /manage projects/i });
+  const toggleBox = await toggle.boundingBox();
+  check(
+    `the Manage Projects toggle is a real touch target`,
+    Boolean(
+      toggleBox &&
+      toggleBox.height >= MIN_TOUCH_TARGET_PX &&
+      toggleBox.x >= 0 &&
+      toggleBox.x + toggleBox.width <= VIEWPORT.width,
+    ),
+    toggleBox
+      ? `(${toggleBox.width.toFixed(0)}x${toggleBox.height.toFixed(0)} at x=${toggleBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await toggle.click();
+  // Wait on the rows, not on a stopwatch. `count()` does NOT auto-wait, and
+  // these rows arrive through a routed fetch plus a render, so a fixed sleep is
+  // a race: on a loaded machine the count reads 0 and the predicates below go
+  // vacuously true. Same hazard the Dropbox block further down calls out.
+  await page
+    .getByRole("button", { name: /^remove$/i })
+    .first()
+    .waitFor({ state: "visible", timeout: 10000 });
+  await page.screenshot({ path: `${OUT}/12-manage-jobsites.png` });
+
+  check(
+    "opening the panel does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The fixture makes both refusals reachable on purpose: project 1 is blocked
+  // by reports, project 2 by an upload. Before the fixture was corrected, every
+  // row looked removable and neither of these existed to measure.
+  const removes = page.getByRole("button", { name: /^remove$/i });
+  const removeCount = await removes.count();
+  check(
+    "every jobsite row carries a Remove control",
+    removeCount === 3,
+    `(${removeCount})`,
+  );
+
+  // getAttribute("aria-disabled"), not isDisabled(). Two earlier versions of
+  // this comment gave reasons that were MEASURED FALSE, so here is what was
+  // actually observed on the playwright this machine runs (1.56.0):
+  // isDisabled() returns TRUE for an aria-disabled control, and such a control
+  // also fails the actionability check, so .tap() on one times out after 30s
+  // with "element is not enabled".
+  //
+  // Reading the attribute is still the right call, because it is
+  // version-independent and this file must survive a playwright bump it does
+  // not pin. But note the real constraint it implies: this browser gate
+  // structurally CANNOT tap these controls without force, so the answer to a
+  // refused tap (focus moving to the reason) is pinned in
+  // project-management.test.tsx rather than here.
+  const states = [];
+  for (let i = 0; i < removeCount; i += 1) {
+    const b = removes.nth(i);
+    states.push({
+      ariaDisabled: await b.getAttribute("aria-disabled"),
+      describedBy: await b.getAttribute("aria-describedby"),
+      box: await b.boundingBox(),
+    });
+  }
+  // Every predicate below carries the POPULATION SIZE, because `.every()` on an
+  // empty array is true. Without it, reverting the fixture correction prints one
+  // FAIL for the count and three PASSes for a panel nothing was measured in,
+  // which is the exact false green this pass exists to remove.
+  check(
+    "two jobsites refuse removal and one allows it",
+    states.length === 3 &&
+      states.filter((s) => s.ariaDisabled === "true").length === 2 &&
+      states.filter((s) => s.ariaDisabled !== "true").length === 1,
+    `(${states.map((s) => s.ariaDisabled ?? "false").join(", ")})`,
+  );
+
+  // A refusal the PM cannot read is the same as a control that does nothing.
+  check(
+    "every refusing Remove names the reason it refuses",
+    states.filter((s) => s.ariaDisabled === "true").length === 2 &&
+      states
+        .filter((s) => s.ariaDisabled === "true")
+        .every((s) => Boolean(s.describedBy)),
+    `(describedby: ${states.map((s) => s.describedBy ?? "none").join(", ")})`,
+  );
+
+  check(
+    "every Remove is a real touch target, refusing or not",
+    states.length === 3 &&
+      states.every(
+        (s) =>
+          s.box &&
+          s.box.height >= MIN_TOUCH_TARGET_PX &&
+          s.box.width >= MIN_TOUCH_TARGET_PX &&
+          s.box.x >= 0 &&
+          s.box.x + s.box.width <= VIEWPORT.width,
+      ),
+    `(${states.map((s) => (s.box ? `${s.box.width.toFixed(0)}x${s.box.height.toFixed(0)}` : "none")).join(", ")})`,
+  );
+
+  // THE TAP HAS TO REACH THE CONTROL, and then the control has to ANSWER it.
+  // Only the first half lives here: computed style in a real browser is the
+  // only place "the touch was delivered" exists, and a vitest test stays green
+  // with the pointer-events utility put back. The ANSWER, focus moving to the
+  // reason, is pinned in project-management.test.tsx, where jsdom can hold it.
+  //
+  // Worth stating why delivery alone is not the point, because the first
+  // version of this work got it wrong: both elevate utilities exclude
+  // aria-disabled controls, so no press tint can fire on these no matter what
+  // pointer events do. Delivering the tap only matters because the handler
+  // answers it.
+  const pointerEvents = await removes.evaluateAll((els) =>
+    els.map((el) => getComputedStyle(el).pointerEvents),
+  );
+  check(
+    "a refusing Remove still receives the tap rather than swallowing it",
+    pointerEvents.length === 3 && pointerEvents.every((v) => v !== "none"),
+    `(${pointerEvents.join(", ")})`,
+  );
+
+  // The escape hatch from "I cannot remove this" to the reports that block it.
+  const show = page
+    .getByRole("button", { name: /show these reports/i })
+    .first();
+  const showBox = await show.boundingBox();
+  check(
+    "the route out of a refusal is a real touch target",
+    Boolean(
+      showBox &&
+      showBox.height >= MIN_TOUCH_TARGET_PX &&
+      showBox.x >= 0 &&
+      showBox.x + showBox.width <= VIEWPORT.width,
+    ),
+    showBox
+      ? `(${showBox.width.toFixed(0)}x${showBox.height.toFixed(0)} at x=${showBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // A long jobsite name a PM typed is the thing most likely to break the row,
+  // and the fixture carries one at 46 characters for exactly this.
+  check(
+    "a long jobsite name does not push the panel sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  await page.getByRole("button", { name: /^done$/i }).click();
+  await page.waitForTimeout(200);
+  check(
+    "closing the panel returns to the bare toggle",
+    (await page.getByRole("button", { name: /manage projects/i }).count()) ===
+      1 && (await removes.count()) === 0,
+  );
+}
+
 // ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
 //
 // Everything below is what jsdom cannot answer: whether a control a PM has to
@@ -1036,6 +1294,593 @@ check(
   "the page shows the revision the next downloaded PDF will carry",
   await page.getByText(/^2, edited/).isVisible(),
 );
+
+// ─── Rename a jobsite, and Dropbox delivery (card 86bb0vkqd) ───────────────
+//
+// PLACEMENT, both bounds load-bearing. Not before this line: the summary flow
+// above reads `getByRole("textbox").first()` twice, and an open rename editor
+// would win that locator. Not after the delete-finding flow below either: that
+// flow uses a bare /^cancel$/i button name, and rename's own Cancel is named
+// exactly "Cancel", which makes the locator ambiguous under strict mode.
+// Rename is therefore opened and CLOSED again inside this block.
+//
+// Rename is measured BEFORE the Dropbox push, deliberately: the push triggers a
+// refetch that re-renders this whole column with a new report object, and a
+// boundingBox() read that straddles it measures neither state.
+{
+  const renameOpen = page.getByRole("button", { name: /^rename$/i });
+  const renameBox = await renameOpen.boundingBox();
+  check(
+    "the Rename control is a real touch target",
+    Boolean(
+      renameBox &&
+      renameBox.height >= MIN_TOUCH_TARGET_PX &&
+      renameBox.width >= MIN_TOUCH_TARGET_PX &&
+      renameBox.x >= 0 &&
+      renameBox.x + renameBox.width <= VIEWPORT.width,
+    ),
+    renameBox
+      ? `(${renameBox.width.toFixed(0)}x${renameBox.height.toFixed(0)} at x=${renameBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await renameOpen.click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `${OUT}/13-rename.png` });
+
+  // The consequences block is the reason this card cares about rename at all.
+  // The fixture now puts 3 reports on project 1 and a delivered Dropbox copy on
+  // this report, which is what makes the LONGEST variant render: without those
+  // the shortest one renders and this measures the easy case.
+  // The one fixture value in this pass that nothing observed. Without an
+  // assertion, deleting `added_on` again returns the page to rendering no Added
+  // chip, silently, which is how it went unnoticed for a month.
+  check(
+    "a finding carries the day it was added",
+    await page
+      .getByText(/^Added/)
+      .first()
+      .isVisible(),
+  );
+
+  check(
+    "the rename consequences say what the rename reaches",
+    (await page.getByText(/all 3 of its reports/i).isVisible()) &&
+      (await page.getByText(/filed under the wrong project/i).isVisible()) &&
+      (await page.getByText(/dropbox keeps the copy/i).isVisible()),
+  );
+
+  check(
+    "the longest consequences block does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // Save is refused while the name is unchanged, and the refusal is on screen.
+  // The wiring half of this is what the shared primitives cannot give you: a
+  // reason a sighted PM can read is not the same as a reason a screen reader
+  // can reach, and this control has to do both.
+  // Scoped to the rename form. Its Save is named just "Save", and the page
+  // also carries "Save Summary" and "Save Finding"; an unscoped /^save$/i is
+  // one copy change away from resolving to the wrong control.
+  const renameForm = page
+    .locator("form")
+    .filter({ has: page.getByLabel(/project name/i) });
+  const save = renameForm.getByRole("button", { name: /^save$/i });
+  check(
+    "the refused Save names the reason it refuses",
+    Boolean(await save.getAttribute("aria-describedby")),
+    `(aria-disabled=${await save.getAttribute("aria-disabled")}, describedby=${(await save.getAttribute("aria-describedby")) ?? "NONE"})`,
+  );
+
+  check(
+    "the refused Save still receives the tap rather than swallowing it",
+    (await save.evaluate((el) => getComputedStyle(el).pointerEvents)) !==
+      "none",
+    `(${await save.evaluate((el) => getComputedStyle(el).pointerEvents)})`,
+  );
+
+  const saveBox = await save.boundingBox();
+  check(
+    "the Save control is a real touch target while refusing",
+    Boolean(
+      saveBox &&
+      saveBox.height >= MIN_TOUCH_TARGET_PX &&
+      saveBox.x >= 0 &&
+      saveBox.x + saveBox.width <= VIEWPORT.width,
+    ),
+    saveBox
+      ? `(${saveBox.width.toFixed(0)}x${saveBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await renameForm.getByRole("button", { name: /^cancel$/i }).click();
+  await page.waitForTimeout(200);
+  check(
+    "cancelling rename closes the editor",
+    (await page.getByLabel(/project name/i).count()) === 0,
+  );
+}
+
+{
+  // Dropbox delivery. The panel rendered NOTHING before the fixture carried a
+  // dropbox_sync, so none of this was reachable.
+  const push = page.getByRole("button", { name: /send (again|to dropbox)/i });
+  const pushBox = await push.boundingBox();
+  check(
+    "the Dropbox control is a real touch target",
+    Boolean(
+      pushBox &&
+      pushBox.height >= MIN_TOUCH_TARGET_PX &&
+      pushBox.x >= 0 &&
+      pushBox.x + pushBox.width <= VIEWPORT.width,
+    ),
+    pushBox
+      ? `(${pushBox.width.toFixed(0)}x${pushBox.height.toFixed(0)} at x=${pushBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  check(
+    "the delivery panel does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  await push.click();
+
+  // WAIT ON STATE, NOT ON TIME. The mutation's onSuccess fires an invalidate it
+  // does not await, so there are three observable moments and the middle one is
+  // a panel that contradicts itself: the live region already says "Queued"
+  // while the panel still reads the old state and the button is still enabled.
+  // A fixed timeout lands in whichever one the machine feels like.
+  await push.waitFor({ state: "attached" });
+  await page.waitForFunction(
+    () => {
+      const b = [...document.querySelectorAll("button")].find((el) =>
+        /send (again|to dropbox)/i.test(el.textContent ?? ""),
+      );
+      // The missing-button case has to be FALSE, explicitly. An earlier version
+      // read `b?.getAttribute("disabled") !== null`, and on a missing button
+      // that is `undefined !== null`, which is true: the wait would satisfy
+      // instantly if the panel disappeared, and every assertion after it would
+      // measure a page with no panel and pass. Raised by review.
+      if (!b) return false;
+      return b.disabled === true;
+    },
+    { timeout: 10000 },
+  );
+  await page.screenshot({ path: `${OUT}/14-dropbox-queued.png` });
+
+  check(
+    "after a push the control refuses, and says why on screen",
+    Boolean(await push.getAttribute("aria-describedby")) ||
+      (await page.getByText(/already queued/i).isVisible()),
+    `(describedby=${(await push.getAttribute("aria-describedby")) ?? "none"})`,
+  );
+
+  check(
+    "the queued panel still does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+}
+
+// ─── The sign in screen (card 86bb0vkqd) ───────────────────────────────────
+//
+// A SECOND PAGE, not a second context. Routing in this file is per page, so a
+// new page needs its own handler, and being in the same context is what makes
+// it inherit the 390x844 viewport, the device scale and the touch emulation. A
+// fresh context created without those measures a 1280x720 desktop, where every
+// touch-target and overflow assertion passes for free.
+//
+// It also gets its OWN error array. The whole point is to render the page a
+// signed-out PM sees, which means answering the session probe with a 401, and
+// Chromium logs a failed resource load as a console error. Feeding that into
+// the shared array would fail the aggregate assertion below deterministically.
+// Asserting against its own array is both robust to that and a truer statement:
+// the only console error this page may produce is the 401 we asked for.
+{
+  const loginPage = await ctx.newPage();
+  // Each entry carries WHERE it came from, not only what it said. This section
+  // refuses two endpoints with 401: the session probe on load, and the sign in
+  // attempt further down. A check that only matches the number therefore
+  // cannot tell them apart, and would be satisfied entirely by the refused
+  // sign in on a run where the probe never fired at all.
+  const loginErrors = [];
+  //
+  // The KIND is recorded too, because the two are not equally forgivable. A
+  // console error carrying a 401 is the refusal we asked for. A `pageerror` is
+  // an uncaught exception, which is a crash whatever its message says, and
+  // "Error: Request failed with status code 401" is a plausible shape for an
+  // unhandled rejection out of the very auth path this section refuses. Under
+  // a text-only rule that crash would satisfy the assertion.
+  loginPage.on(
+    "console",
+    (m) =>
+      m.type() === "error" &&
+      loginErrors.push({
+        kind: "console",
+        text: m.text(),
+        url: m.location()?.url ?? "",
+      }),
+  );
+  loginPage.on("pageerror", (e) =>
+    loginErrors.push({ kind: "pageerror", text: String(e), url: "" }),
+  );
+
+  await loginPage.route("**/api/**", (route) => {
+    const u = new URL(route.request().url());
+    // 401 rather than a 200 carrying a null user: the contract requires a
+    // non-null user on that response, so faking one would be a fixture
+    // violation of exactly the kind this pass just removed.
+    if (u.pathname === "/api/auth/me") {
+      return route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Not signed in" }),
+      });
+    }
+    if (u.pathname === "/api/auth/login") {
+      return route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Invalid email or password." }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: "{}",
+    });
+  });
+
+  await loginPage.goto(`${base}/login`, { waitUntil: "networkidle" });
+  await loginPage
+    .getByLabel(/^email$/i)
+    .waitFor({ state: "visible", timeout: 15000 });
+  await loginPage.screenshot({ path: `${OUT}/15-login.png` });
+
+  for (const [label, locator] of [
+    ["email field", loginPage.getByLabel(/^email$/i)],
+    ["password field", loginPage.getByLabel(/^password$/i)],
+    ["sign in button", loginPage.getByRole("button", { name: /sign in/i })],
+  ]) {
+    const box = await locator.boundingBox();
+    check(
+      `login ${label} >= ${MIN_TOUCH_TARGET_PX}px and inside the viewport`,
+      Boolean(
+        box &&
+        box.height >= MIN_TOUCH_TARGET_PX &&
+        box.x >= 0 &&
+        box.x + box.width <= VIEWPORT.width,
+      ),
+      box
+        ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)})`
+        : "(not found)",
+    );
+  }
+
+  check(
+    "the sign in screen does not push the page sideways",
+    !(await loginPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The whole form fits above the fold on a 390x844 phone. Not decoration: the
+  // PM has to see the button they are about to press without scrolling past
+  // the fields they just filled.
+  const submitBox = await loginPage
+    .getByRole("button", { name: /sign in/i })
+    .boundingBox();
+  check(
+    "the sign in button is on screen without scrolling",
+    Boolean(submitBox && submitBox.y + submitBox.height <= VIEWPORT.height),
+    submitBox
+      ? `(bottom at y=${(submitBox.y + submitBox.height).toFixed(0)} of ${VIEWPORT.height})`
+      : "(not found)",
+  );
+
+  // An empty submit mounts BOTH field errors, not one: handleSubmit populates
+  // both keys and only then returns. An earlier draft of this section asserted
+  // the opposite and would have been wrong.
+  await loginPage.getByRole("button", { name: /sign in/i }).click();
+  await loginPage.waitForTimeout(200);
+  check(
+    "an empty submit says what is missing, for both fields at once",
+    (await loginPage.getByText(/enter your email/i).isVisible()) &&
+      (await loginPage.getByText(/enter your password/i).isVisible()),
+  );
+
+  await loginPage.getByLabel(/^email$/i).fill("pm@tmeco.com");
+  await loginPage.getByLabel(/^password$/i).fill("wrong");
+  await loginPage.getByRole("button", { name: /sign in/i }).click();
+  await loginPage
+    .getByText(/invalid email or password/i)
+    .waitFor({ state: "visible", timeout: 10000 });
+  await loginPage.screenshot({ path: `${OUT}/16-login-refused.png` });
+
+  check(
+    "a refused sign in stays on screen and does not push the page sideways",
+    !(await loginPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The refusal must not push the button the PM is about to press again off
+  // the screen, which is what an error block rendered above it would do.
+  const afterBox = await loginPage
+    .getByRole("button", { name: /sign in/i })
+    .boundingBox();
+  check(
+    "the button stays on screen after the refusal",
+    Boolean(afterBox && afterBox.y + afterBox.height <= VIEWPORT.height),
+    afterBox
+      ? `(bottom at y=${(afterBox.y + afterBox.height).toFixed(0)} of ${VIEWPORT.height})`
+      : "(not found)",
+  );
+
+  // Two claims, and they need each other. `every` on an empty array is TRUE,
+  // so on its own this passes on a run where nothing was ever requested. And a
+  // bare count is satisfied by the refused SIGN IN a few lines up, which is
+  // also a 401, so on its own it passes on a run where the session probe never
+  // fired. The positive half therefore names the endpoint.
+  const probeRefused = loginErrors.some(
+    (e) => /\/api\/auth\/me/.test(e.url) && /401/.test(e.text),
+  );
+  check(
+    "the sign in screen logs nothing but the two 401s we asked for, one of them the session probe",
+    probeRefused &&
+      loginErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
+    loginErrors.length
+      ? `(${loginErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
+      : "(nothing was logged at all)",
+  );
+
+  await loginPage.close();
+}
+
+// ─── The screen for a URL this app does not serve ──────────────────────────
+//
+// FOUND BY OPENING IT. Every other section here was written against a surface
+// somebody had already decided to protect; this one exists because a QA pass
+// typed a wrong path and got the Replit scaffold's page, which asked the
+// reader "Did you forget to add the page to the router?" and offered no link
+// anywhere. That question was shipped to a client's field tool.
+//
+// A real user reaches this page by a truncated link or a mistyped path. NOT by
+// a bookmark to a deleted report: `/reports/:id` matches its own route
+// whatever the id, so that case renders report-detail's own error instead.
+// This route renders outside `Layout`, so it carries no header and no
+// navigation, which makes a page without a link back a dead end rather than an
+// inconvenience. Every assertion below is about that reader: the copy, the way
+// back and whether it can be seen, the theme, and that tapping it works.
+//
+// The colour assertion compares against a PROBE rather than a literal. A
+// hard-coded hex passes the day it is written and then silently disagrees with
+// the theme; resolving `hsl(var(--destructive))` in the same browser that
+// painted the heading is a comparison the stylesheet cannot drift away from.
+// It pins the HEADING's colour specifically; the box fill and border are not
+// sampled, so this is not a claim that every colour on the page is a token.
+{
+  const lostPage = await ctx.newPage();
+  const unknownPath = "/a-link-that-was-truncated";
+
+  // Signed out is the realistic case for a shared link, and this page makes no
+  // API call of its own, so the probe is all there is to answer.
+  await lostPage.route("**/api/**", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "Not signed in" }),
+    }),
+  );
+
+  await lostPage.goto(`${base}${unknownPath}`, { waitUntil: "networkidle" });
+  const heading = lostPage.getByRole("heading", { name: /page not found/i });
+  await heading.waitFor({ state: "visible", timeout: 15000 });
+  await lostPage.screenshot({ path: `${OUT}/17-not-found.png` });
+
+  const bodyText = await lostPage.evaluate(() => document.body.innerText);
+  check(
+    "the not found screen says nothing about routers or developers",
+    !/router|developer|forgot|forget/i.test(bodyText),
+    `(${bodyText.replace(/\s+/g, " ").slice(0, 90)})`,
+  );
+
+  const home = lostPage.getByRole("link", { name: /return to dashboard/i });
+  const homeBox = await home.boundingBox().catch(() => null);
+  check(
+    "the not found screen offers a way back, at the touch floor",
+    Boolean(
+      homeBox &&
+      homeBox.height >= MIN_TOUCH_TARGET_PX &&
+      homeBox.width >= MIN_TOUCH_TARGET_PX,
+    ),
+    homeBox
+      ? `(${homeBox.width.toFixed(0)}x${homeBox.height.toFixed(0)})`
+      : "(no link at all)",
+  );
+
+  // `.getAttribute` on a locator that matches nothing THROWS, and a throw here
+  // is not a failed check: it ends the run, so a page that lost its only link
+  // reports one finding and takes every assertion after it down with it. The
+  // href is therefore read ONCE, guarded, and the two checks that need it (the
+  // destination assertion and the tap) consult that value rather than touching
+  // the locator again.
+  const homeHref = await home.getAttribute("href").catch(() => null);
+  check(
+    "the way back points at the dashboard",
+    homeHref === "/",
+    `(href ${homeHref === null ? "no link to read" : homeHref})`,
+  );
+
+  // The heading's colour against the theme token, resolved by the browser.
+  //
+  // THE PROBE IS SEEDED WITH A SENTINEL FIRST, and that is not ceremony. The
+  // first version of this asked for `var(--destructive)`, which in this theme
+  // holds bare HSL COMPONENTS (`0 72% 42%`) rather than a colour, so the
+  // declaration was invalid, the span kept its inherited near-black, and the
+  // check compared the heading against body text. It failed here, loudly, on a
+  // page that was correctly themed. Had the inherited colour happened to match,
+  // it would have PASSED while measuring nothing at all. Seeding magenta means
+  // an unresolved token is reported as an unresolved token.
+  const themedHeading = await lostPage.evaluate(() => {
+    const SENTINEL = "rgb(255, 0, 255)";
+    const probe = document.createElement("span");
+    probe.style.color = SENTINEL;
+    document.body.appendChild(probe);
+    probe.style.color = "hsl(var(--destructive))";
+    const token = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      token,
+      resolved: token !== SENTINEL,
+      // Read defensively. `getByRole("heading")` above matches ANY level, so a
+      // regression from h1 to h2 sails past the wait and would then throw
+      // inside this evaluate, ending the run instead of reporting.
+      heading: document.querySelector("h1")
+        ? getComputedStyle(document.querySelector("h1")).color
+        : null,
+    };
+  });
+  check(
+    "the not found screen is painted in this product's colours",
+    themedHeading.resolved &&
+      themedHeading.heading !== null &&
+      themedHeading.token === themedHeading.heading,
+    !themedHeading.resolved
+      ? "(the token did not resolve, so nothing was compared)"
+      : themedHeading.heading === null
+        ? "(no h1 on the page, so nothing was compared)"
+        : `(heading ${themedHeading.heading} vs --destructive ${themedHeading.token})`,
+  );
+
+  // THE WAY BACK HAS TO STAY READABLE WHILE IT IS BEING PRESSED, and this is
+  // the check that was missing when a review found the first version of this
+  // page at 4.00 against a 4.50 floor. The control sat inside a
+  // `bg-destructive/10` box wearing the outline variant, which paints no
+  // surface of its own, so its label inherited the box's red and the press
+  // overlay (`currentColor` at `--elevate-2`) closed the gap between the two.
+  //
+  // Forced through CDP rather than held with the mouse, matching the
+  // interaction-feedback section: `:hover` and `:active` together are what a
+  // real press is, and forcing `:active` alone measures a state no pointer
+  // user is ever in.
+  //
+  // THE LABEL IS FOUND BY SCANNING, not by sampling the centre, and the
+  // difference is not pedantry. A single sample at 0.5 measured 4.00 here on a
+  // control whose real contrast is above 11, because on a label this long the
+  // exact centre falls on a subpixel-antialiased glyph EDGE: rgb(80,62,56)
+  // against a rgb(56,56,56) fill. The first version of this check failed a
+  // correctly built page for that reason. `readButton` gets away with one
+  // centre sample because its harness labels are short enough that the middle
+  // lands on a stroke; nothing guarantees that here.
+  //
+  // So the band is scanned and the pixel FURTHEST in luminance from the fill
+  // wins. That is the label's own colour by construction, and an edge pixel
+  // can only ever understate it, so the measurement is conservative in the
+  // safe direction: it can fail a good control, never pass a bad one.
+  const lostCdp = await lostPage.context().newCDPSession(lostPage);
+  await lostCdp.send("DOM.enable");
+  await lostCdp.send("CSS.enable");
+  const { root: lostRoot } = await lostCdp.send("DOM.getDocument");
+  const { nodeId: backNodeId } = await lostCdp.send("DOM.querySelector", {
+    nodeId: lostRoot.nodeId,
+    selector: 'a[href="/"]',
+  });
+  let pressedLabelContrast = null;
+  if (backNodeId) {
+    await lostCdp.send("CSS.forcePseudoState", {
+      nodeId: backNodeId,
+      forcedPseudoClasses: ["hover", "active"],
+    });
+    // 6% across is inside the 16px padding on a control ~199px wide, so it is
+    // the pressed surface rather than any glyph.
+    const fill = await pixelAt(lostPage, 'a[href="/"]', 0.06, 0.5);
+    const fillLum = relLum(fill);
+    let label = fill;
+    let best = 0;
+    for (let i = 0; i <= 24; i++) {
+      // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
+      const xFrac = 0.12 + (0.76 * i) / 24;
+      const sample = await pixelAt(lostPage, 'a[href="/"]', xFrac, 0.5);
+      const distance = Math.abs(relLum(sample) - fillLum);
+      if (distance > best) {
+        best = distance;
+        label = sample;
+      }
+    }
+    await lostCdp.send("CSS.forcePseudoState", {
+      nodeId: backNodeId,
+      forcedPseudoClasses: [],
+    });
+    pressedLabelContrast = ratio(fill, label);
+  }
+  await lostCdp.detach();
+  check(
+    "the way back stays readable while it is pressed",
+    pressedLabelContrast !== null && pressedLabelContrast >= LABEL_FLOOR,
+    pressedLabelContrast === null
+      ? "(no link to measure)"
+      : `contrast ${pressedLabelContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
+  check(
+    "no horizontal overflow on the not found screen",
+    !(await lostPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The link is only a way back if tapping it leaves. A signed-out user lands
+  // on the sign in screen rather than the dashboard, so what is asserted is
+  // that this page is behind them, not which page is in front.
+  //
+  // Guarded on the link existing for the same reason the href read is: with no
+  // link there is nothing to tap, and an unguarded `tap()` would throw and end
+  // the run rather than report. The failure is recorded either way.
+  //
+  // THE PROBE'S OWN FAILURE MUST READ AS FAILURE, and the first version of
+  // this got it exactly backwards: `!(await heading.isVisible().catch(() =>
+  // false))` turns a broken instrument into a pass. `isVisible` is an
+  // immediate, non-retrying check, and it rejects with "Execution context was
+  // destroyed" precisely when it is called in the window this code calls it
+  // in, right after a tap that navigates. So the one assertion proving the
+  // dead end is escapable reported green both when the user got out and when
+  // the measurement fell over. `.catch(() => true)` now reads as "assume the
+  // heading is still there unless proven otherwise".
+  //
+  // The pathname is a SECOND, independent witness, read off the page's own URL
+  // rather than through a query the navigation can destroy, so the two cannot
+  // fail silently in the same way. It was already being collected and was only
+  // being printed.
+  let left = false;
+  let landedOn = "did not move";
+  if (homeHref !== null) {
+    await home.tap().catch(() => {});
+    await lostPage
+      .waitForFunction(
+        (stale) => window.location.pathname !== stale,
+        unknownPath,
+        { timeout: 10000 },
+      )
+      .catch(() => {});
+    landedOn = new URL(lostPage.url()).pathname;
+    const stillThere = await heading.isVisible().catch(() => true);
+    left = landedOn !== unknownPath && !stillThere;
+  }
+  check(
+    "tapping it actually leaves the dead end",
+    left,
+    `(now at ${landedOn})`,
+  );
+
+  await lostPage.close();
+}
 
 await page.getByRole("button", { name: /edit finding 1/i }).click();
 await page.waitForTimeout(200);
@@ -1476,7 +2321,6 @@ console.log("\n-- interaction feedback (hover / press) --");
 // The theme's own numbers, restated here so a drift in either place shows up as
 // a failure rather than as two files quietly agreeing on the wrong thing.
 const PRESS_FLOOR = 1.2;
-const LABEL_FLOOR = 4.5;
 // Deliberately lower than the press floor. Hover is a pointer-device hint and
 // does not exist on a phone, which is the device this product is used on. It is
 // still a real number rather than "greater than 1", so a tint that rounds to

@@ -373,3 +373,246 @@ describe("managing the project list from the dashboard", () => {
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
   });
 });
+
+// A refusing control has two jobs a shared primitive cannot do for it: say WHY
+// on screen, and reach that reason from the control itself. Both of these were
+// broken in rename and correct in manage-projects on the same day, which is why
+// they are tested here rather than assumed from the primitives.
+describe("a control that refuses says why, and the refusal holds", () => {
+  beforeEach(() => {
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([project()]);
+      }
+      return jsonResponse(project());
+    });
+  });
+
+  it("rename's refused Save is wired to the reason a PM can read", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    const save = await screen.findByRole("button", { name: /^save$/i });
+    expect(save).toHaveAttribute("aria-disabled", "true");
+
+    // The wiring, not just the presence of text. `blockedId` was declared and
+    // never used for a day: the reason rendered, the button announced itself as
+    // disabled, and nothing connected them.
+    const describedBy = save.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const reason = document.getElementById(describedBy as string);
+    expect(reason).toBeInTheDocument();
+    expect(reason).toHaveTextContent(/name has not changed/i);
+  });
+
+  it("rename refuses the submit itself, not just with a class", async () => {
+    // The utility that disables pointer events was removed so a tap gives the
+    // PM a press tint instead of silence, which makes the handler's early
+    // return the ONLY thing refusing the write. This is that test.
+    //
+    // IT PROVES THE RECORDER IS LIVE FIRST, and that is not ceremony. The
+    // obvious version of this test clicks the refused Save and waits for "no
+    // write happened", which is true the instant the click returns and long
+    // before any request could have been sent. Written that way it passed with
+    // the guard DELETED. So: make a real rename, watch it land, then go back to
+    // the refused state and show the count does not move again.
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    // RecordedCall carries `method` directly. Reading it off a nested `init`
+    // yields undefined, defaults to "GET", and pins this counter at zero, which
+    // is the second reason the first version of this test could never fail.
+    const writes = () =>
+      fetchStub.calls.filter((c) => c.method !== "GET").length;
+
+    const field = await screen.findByLabelText(/project name/i);
+    await user.clear(field);
+    await user.type(field, "Perry's - Cypress Wood East");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writes()).toBe(1));
+
+    // Back into the refused state, with a recorder now known to work.
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+    const field2 = await screen.findByLabelText(/project name/i);
+    await user.clear(field2);
+    await user.type(field2, "Perry's - Cypress Wood");
+    const save = screen.getByRole("button", { name: /^save$/i });
+    await waitFor(() => expect(save).toHaveAttribute("aria-disabled", "true"));
+    await user.click(save);
+    await waitFor(() => expect(writes()).toBe(1));
+  });
+
+  it("manage's refused Remove is wired to its reason and refuses the click", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    const describedBy = remove.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy as string)).toBeInTheDocument();
+
+    // Same reasoning as rename: with pointer events restored, the guard in the
+    // handler is what stops the confirmation appearing on a blocked jobsite.
+    await user.click(remove);
+    await waitFor(() => {
+      expect(screen.queryByText(/this cannot be undone/i)).toBeNull();
+    });
+  });
+});
+
+// A refusal that changes nothing on screen is a broken control, not a refusal.
+// These pin the ANSWER, which is the half the earlier version of this work got
+// wrong: it delivered the tap and relied on a press tint that cannot fire,
+// because both elevate utilities exclude aria-disabled controls.
+describe("a refused tap answers rather than doing nothing", () => {
+  beforeEach(() => {
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([project()]);
+      }
+      return jsonResponse(project());
+    });
+  });
+
+  it("rename moves focus to the reason when Save refuses", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    const save = await screen.findByRole("button", { name: /^save$/i });
+    const reason = document.getElementById(
+      save.getAttribute("aria-describedby") as string,
+    );
+    expect(reason).not.toBe(document.activeElement);
+
+    await user.click(save);
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+  });
+
+  it("manage moves focus to the reason when Remove refuses", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    const reason = document.getElementById(
+      remove.getAttribute("aria-describedby") as string,
+    );
+    expect(reason).not.toBe(document.activeElement);
+
+    await user.click(remove);
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+  });
+
+  it("manage does not point at a reason that is not on the page", async () => {
+    // THE CASE THAT SEPARATES THE TWO SPELLINGS. Gating the attribute on
+    // `disabled` looks equivalent, and is, everywhere except here: `disabled`
+    // also covers the in-flight write, and no reason paragraph renders then.
+    // So during a delete the button announced itself unavailable and pointed at
+    // an id that was not in the document, and a screen reader read no reason.
+    //
+    // It needs a REMOVABLE project and a write that never lands. With a blocked
+    // project the two spellings agree, which is why the first version of this
+    // test passed against the old code.
+    const user = userEvent.setup();
+    fetchStub = stubFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (url.startsWith(PROJECTS_URL) && method === "GET") {
+        return jsonResponse([project({ report_count: 0 })]);
+      }
+      if (method === "DELETE") return new Promise<Response>(() => {});
+      return jsonResponse(project({ report_count: 0 }));
+    });
+    renderWithClient(<ManageProjectsSection onShowProject={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    // Both the row control and the confirm control are named "Remove", and the
+    // row one is unmounted while confirming, so the same query drives both taps.
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+    await screen.findByText(/this cannot be undone/i);
+    await user.click(await screen.findByRole("button", { name: /^remove$/i }));
+
+    // The write is in flight and never resolves, so the row is back to its
+    // Remove control with isPending true.
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    await waitFor(() =>
+      expect(remove).toHaveAttribute("aria-disabled", "true"),
+    );
+    const described = remove.getAttribute("aria-describedby");
+    if (described !== null) {
+      expect(document.getElementById(described)).toBeInTheDocument();
+    }
+  });
+});
+
+// Focusing a conditionally rendered element creates a focus-LOSS path that did
+// not exist before it. The repo has shipped that exact regression once already.
+// The trigger here is ordinary: the query client refetches on window focus with
+// no staleTime, so an upload finishing while the PM is in another app clears
+// the block and unmounts the paragraph they are standing on.
+describe("focus does not fall to the document when the reason clears", () => {
+  it("manage hands focus back to Remove when the block lifts", async () => {
+    const user = userEvent.setup();
+    let uploads = 1;
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([
+          project({ report_count: 0, active_upload_count: uploads }),
+        ]);
+      }
+      return jsonResponse(project({ report_count: 0 }));
+    });
+    const { queryClient } = renderWithClient(
+      <ManageProjectsSection onShowProject={() => {}} />,
+    );
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    await user.click(remove);
+    const reason = document.getElementById(
+      remove.getAttribute("aria-describedby") as string,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+
+    // The upload finishes and the list refetches underneath the PM.
+    uploads = 0;
+    await queryClient.invalidateQueries();
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /^remove$/i }),
+      ).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    // Not <body>. That is the whole assertion.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /^remove$/i }),
+    );
+  });
+
+  it("rename hands focus back to Save when the name becomes valid", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    const save = await screen.findByRole("button", { name: /^save$/i });
+    await user.click(save);
+    const reason = document.getElementById(
+      save.getAttribute("aria-describedby") as string,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(reason));
+
+    // Typing clears the block, which unmounts the paragraph holding focus.
+    await user.type(await screen.findByLabelText(/project name/i), " East");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /^save$/i }),
+      ).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});

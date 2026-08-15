@@ -55,6 +55,17 @@ export function RenameProjectSection({ report }: { report: Report }) {
   const consequencesId = useId();
   const errorId = useId();
   const blockedId = useId();
+  // The refusal has to ANSWER a tap, and focus is what answers it. See the
+  // comment on the Save button for why a press tint cannot.
+  const blockedRef = useRef<HTMLParagraphElement>(null);
+  const saveRef = useRef<HTMLButtonElement>(null);
+  // The reason is conditionally rendered, so focusing it creates a focus-LOSS
+  // path that did not exist before: if the block clears while the PM is standing
+  // on it, the element unmounts and focus falls to the document body. That is
+  // not hypothetical here, the query client refetches on window focus with no
+  // staleTime, so switching apps and back is enough. Proven by review with a
+  // test that flips the fixture underneath. Same class as PR #68.
+  const focusOnReason = useRef(false);
 
   // The blast radius comes from the project list, which is already the source
   // for the picker and is cached. Report does not carry the count and should
@@ -127,6 +138,17 @@ export function RenameProjectSection({ report }: { report: Report }) {
           ? "The name has not changed."
           : null;
 
+  // Hand focus back when the reason disappears from under it. Without this the
+  // PM is left on <body>, which on a phone means the next swipe scrolls the
+  // page instead of moving through the form.
+  const reasonShowing = Boolean(blocked) && !isPending;
+  useEffect(() => {
+    if (reasonShowing) return;
+    if (!focusOnReason.current) return;
+    focusOnReason.current = false;
+    saveRef.current?.focus();
+  }, [reasonShowing]);
+
   /**
    * Mounted ALWAYS, and its text changes later. Not rendered on success.
    *
@@ -190,7 +212,15 @@ export function RenameProjectSection({ report }: { report: Report }) {
         className="space-y-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (blocked || isPending) return;
+          if (isPending) return;
+          if (blocked) {
+            // Do not just return. A refused submit that changes nothing on
+            // screen is the PM tapping a 44px control and getting silence,
+            // which reads as a broken app rather than a refusal. Focus puts a
+            // visible ring on the reason AND announces it, in one move.
+            blockedRef.current?.focus();
+            return;
+          }
           mutate({ projectId: report.project_id, data: { name: trimmed } });
         }}
       >
@@ -283,18 +313,64 @@ export function RenameProjectSection({ report }: { report: Report }) {
         )}
 
         {blocked && !isPending && (
-          <p className="text-xs font-mono text-muted-foreground">{blocked}</p>
+          <p
+            id={blockedId}
+            ref={blockedRef}
+            onFocus={() => {
+              focusOnReason.current = true;
+            }}
+            onBlur={() => {
+              focusOnReason.current = false;
+            }}
+            // tabIndex -1 so a refused submit can move focus here without
+            // adding a stop to the tab order. focus: rather than
+            // focus-visible:, because programmatic focus does not always
+            // satisfy focus-visible and the ring is the whole point.
+            tabIndex={-1}
+            className="text-xs font-mono text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+          >
+            {blocked}
+          </p>
         )}
 
         <div className="flex flex-wrap gap-2">
           <Button
             type="submit"
+            ref={saveRef}
             // aria-disabled rather than disabled, so the control keeps its
             // accessible name and its reason while a request is in flight.
             aria-disabled={Boolean(blocked) || isPending}
+            // The reason, wired. This was declared and never used: the comment
+            // above claimed the control "keeps its reason" while nothing
+            // linked them, so a screen reader reached a refusing button with no
+            // explanation. manage-projects.tsx got this right on the same day;
+            // this file did not, and no test could see the difference.
+            aria-describedby={blocked && !isPending ? blockedId : undefined}
+            // The utility that disables pointer events is deliberately NOT in
+            // this list (named in prose because Tailwind scans comments as
+            // source and would emit the rule), so the tap reaches the handler.
+            //
+            // AND THAT ALONE BUYS NOTHING, which an earlier version of this
+            // comment got wrong. Both elevate utilities in index.css exclude
+            // [aria-disabled="true"], and this control sets that on the same
+            // condition as the dimming, so no press tint can ever fire here.
+            // Delivering the tap only matters because the handler now ANSWERS
+            // it by focusing the reason. Raised by review after the first
+            // version shipped a comment promising feedback the stylesheet
+            // forbids.
             className={
               "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
-              (blocked || isPending ? " opacity-50 pointer-events-none" : "")
+              (blocked || isPending ? " opacity-50" : "") +
+              // Pointer events are disabled ONLY while the write is in flight,
+              // where there is no reason paragraph to focus and the handler
+              // therefore has nothing to answer with. A tap there is a
+              // double-submit to swallow, and this button already shows a
+              // spinner and reads "Saving" while it happens. When the control
+              // is blocked the tap IS delivered, because then the answer
+              // exists. Raised by review: gating delivery on the whole disabled
+              // condition made the in-flight tap reach a handler that could
+              // only no-op.
+              (isPending ? " pointer-events-none" : "")
             }
           >
             {isPending && (
