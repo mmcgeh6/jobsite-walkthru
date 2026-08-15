@@ -373,3 +373,93 @@ describe("managing the project list from the dashboard", () => {
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
   });
 });
+
+// A refusing control has two jobs a shared primitive cannot do for it: say WHY
+// on screen, and reach that reason from the control itself. Both of these were
+// broken in rename and correct in manage-projects on the same day, which is why
+// they are tested here rather than assumed from the primitives.
+describe("a control that refuses says why, and the refusal holds", () => {
+  beforeEach(() => {
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([project()]);
+      }
+      return jsonResponse(project());
+    });
+  });
+
+  it("rename's refused Save is wired to the reason a PM can read", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    const save = await screen.findByRole("button", { name: /^save$/i });
+    expect(save).toHaveAttribute("aria-disabled", "true");
+
+    // The wiring, not just the presence of text. `blockedId` was declared and
+    // never used for a day: the reason rendered, the button announced itself as
+    // disabled, and nothing connected them.
+    const describedBy = save.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const reason = document.getElementById(describedBy as string);
+    expect(reason).toBeInTheDocument();
+    expect(reason).toHaveTextContent(/name has not changed/i);
+  });
+
+  it("rename refuses the submit itself, not just with a class", async () => {
+    // The utility that disables pointer events was removed so a tap gives the
+    // PM a press tint instead of silence, which makes the handler's early
+    // return the ONLY thing refusing the write. This is that test.
+    //
+    // IT PROVES THE RECORDER IS LIVE FIRST, and that is not ceremony. The
+    // obvious version of this test clicks the refused Save and waits for "no
+    // write happened", which is true the instant the click returns and long
+    // before any request could have been sent. Written that way it passed with
+    // the guard DELETED. So: make a real rename, watch it land, then go back to
+    // the refused state and show the count does not move again.
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+
+    // RecordedCall carries `method` directly. Reading it off a nested `init`
+    // yields undefined, defaults to "GET", and pins this counter at zero, which
+    // is the second reason the first version of this test could never fail.
+    const writes = () =>
+      fetchStub.calls.filter((c) => c.method !== "GET").length;
+
+    const field = await screen.findByLabelText(/project name/i);
+    await user.clear(field);
+    await user.type(field, "Perry's - Cypress Wood East");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writes()).toBe(1));
+
+    // Back into the refused state, with a recorder now known to work.
+    await user.click(screen.getByRole("button", { name: /^rename$/i }));
+    const field2 = await screen.findByLabelText(/project name/i);
+    await user.clear(field2);
+    await user.type(field2, "Perry's - Cypress Wood");
+    const save = screen.getByRole("button", { name: /^save$/i });
+    await waitFor(() => expect(save).toHaveAttribute("aria-disabled", "true"));
+    await user.click(save);
+    await waitFor(() => expect(writes()).toBe(1));
+  });
+
+  it("manage's refused Remove is wired to its reason and refuses the click", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    const remove = await screen.findByRole("button", { name: /^remove$/i });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    const describedBy = remove.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy as string)).toBeInTheDocument();
+
+    // Same reasoning as rename: with pointer events restored, the guard in the
+    // handler is what stops the confirmation appearing on a blocked jobsite.
+    await user.click(remove);
+    await waitFor(() => {
+      expect(screen.queryByText(/this cannot be undone/i)).toBeNull();
+    });
+  });
+});

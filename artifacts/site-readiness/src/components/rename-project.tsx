@@ -283,7 +283,9 @@ export function RenameProjectSection({ report }: { report: Report }) {
         )}
 
         {blocked && !isPending && (
-          <p className="text-xs font-mono text-muted-foreground">{blocked}</p>
+          <p id={blockedId} className="text-xs font-mono text-muted-foreground">
+            {blocked}
+          </p>
         )}
 
         <div className="flex flex-wrap gap-2">
@@ -292,9 +294,22 @@ export function RenameProjectSection({ report }: { report: Report }) {
             // aria-disabled rather than disabled, so the control keeps its
             // accessible name and its reason while a request is in flight.
             aria-disabled={Boolean(blocked) || isPending}
+            // The reason, wired. This was declared and never used: the comment
+            // above claimed the control "keeps its reason" while nothing
+            // linked them, so a screen reader reached a refusing button with no
+            // explanation. manage-projects.tsx got this right on the same day;
+            // this file did not, and no test could see the difference.
+            aria-describedby={blocked && !isPending ? blockedId : undefined}
+            // The utility that disables pointer events is deliberately NOT in
+            // this list (named in prose because Tailwind scans comments as
+            // source and would emit the rule). A 44px target that swallows the
+            // touch in silence is worse than a smaller one that answers: no
+            // press tint, no movement, nothing. The refusal is enforced by the
+            // early return in onSubmit above, which is now the ONLY thing
+            // enforcing it and therefore has its own test.
             className={
               "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
-              (blocked || isPending ? " opacity-50 pointer-events-none" : "")
+              (blocked || isPending ? " opacity-50" : "")
             }
           >
             {isPending && (

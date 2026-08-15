@@ -1021,6 +1021,136 @@ await page
   .locator('[data-dropzone="empty"]')
   .waitFor({ state: "visible", timeout: 5000 });
 
+// ─── Manage jobsites (card 86bb0vkqd) ──────────────────────────────────────
+//
+// PLACEMENT IS LOAD-BEARING, in both directions. This component is mounted
+// only on `/` (home.tsx), and this run never returns to `/` after the
+// navigation below, so it has to be measured here. It also sits directly ABOVE
+// the filter bar, and the open panel is full width, so measuring it earlier
+// would push the owner filter down under the popover-containment assertion
+// that has already run. Hence: last thing on the home page, and the panel is
+// closed again with Done before leaving.
+//
+// jsdom already proves this component renders the right words. What it cannot
+// prove is that three bordered rows of blocked jobsites, each carrying a reason
+// and its own 44px control, still fit a 390px column, and that the disabled
+// Remove announces WHY rather than just refusing.
+{
+  const toggle = page.getByRole("button", { name: /manage projects/i });
+  const toggleBox = await toggle.boundingBox();
+  check(
+    `the Manage Projects toggle is a real touch target`,
+    Boolean(
+      toggleBox &&
+      toggleBox.height >= MIN_TOUCH_TARGET_PX &&
+      toggleBox.x >= 0 &&
+      toggleBox.x + toggleBox.width <= VIEWPORT.width,
+    ),
+    toggleBox
+      ? `(${toggleBox.width.toFixed(0)}x${toggleBox.height.toFixed(0)} at x=${toggleBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await toggle.click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `${OUT}/12-manage-jobsites.png` });
+
+  check(
+    "opening the panel does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The fixture makes both refusals reachable on purpose: project 1 is blocked
+  // by reports, project 2 by an upload. Before the fixture was corrected, every
+  // row looked removable and neither of these existed to measure.
+  const removes = page.getByRole("button", { name: /^remove$/i });
+  const removeCount = await removes.count();
+  check(
+    "every jobsite row carries a Remove control",
+    removeCount === 3,
+    `(${removeCount})`,
+  );
+
+  // aria-disabled, NOT isDisabled(). Playwright's isDisabled does not consider
+  // aria-disabled, so it reports these as enabled; and the control carries
+  // pointer-events-none, so click() would burn the full actionability timeout
+  // instead of failing. Both of those turn a real defect into a green run.
+  const states = [];
+  for (let i = 0; i < removeCount; i += 1) {
+    const b = removes.nth(i);
+    states.push({
+      ariaDisabled: await b.getAttribute("aria-disabled"),
+      describedBy: await b.getAttribute("aria-describedby"),
+      box: await b.boundingBox(),
+    });
+  }
+  check(
+    "two jobsites refuse removal and one allows it",
+    states.filter((s) => s.ariaDisabled === "true").length === 2 &&
+      states.filter((s) => s.ariaDisabled !== "true").length === 1,
+    `(${states.map((s) => s.ariaDisabled ?? "false").join(", ")})`,
+  );
+
+  // A refusal the PM cannot read is the same as a control that does nothing.
+  check(
+    "every refusing Remove names the reason it refuses",
+    states
+      .filter((s) => s.ariaDisabled === "true")
+      .every((s) => Boolean(s.describedBy)),
+    `(describedby: ${states.map((s) => s.describedBy ?? "none").join(", ")})`,
+  );
+
+  check(
+    "every Remove is a real touch target, refusing or not",
+    states.every(
+      (s) =>
+        s.box &&
+        s.box.height >= MIN_TOUCH_TARGET_PX &&
+        s.box.width >= MIN_TOUCH_TARGET_PX &&
+        s.box.x >= 0 &&
+        s.box.x + s.box.width <= VIEWPORT.width,
+    ),
+    `(${states.map((s) => (s.box ? `${s.box.width.toFixed(0)}x${s.box.height.toFixed(0)}` : "none")).join(", ")})`,
+  );
+
+  // The escape hatch from "I cannot remove this" to the reports that block it.
+  const show = page
+    .getByRole("button", { name: /show these reports/i })
+    .first();
+  const showBox = await show.boundingBox();
+  check(
+    "the route out of a refusal is a real touch target",
+    Boolean(
+      showBox &&
+      showBox.height >= MIN_TOUCH_TARGET_PX &&
+      showBox.x >= 0 &&
+      showBox.x + showBox.width <= VIEWPORT.width,
+    ),
+    showBox
+      ? `(${showBox.width.toFixed(0)}x${showBox.height.toFixed(0)} at x=${showBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // A long jobsite name a PM typed is the thing most likely to break the row,
+  // and the fixture carries one at 46 characters for exactly this.
+  check(
+    "a long jobsite name does not push the panel sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  await page.getByRole("button", { name: /^done$/i }).click();
+  await page.waitForTimeout(200);
+  check(
+    "closing the panel returns to the bare toggle",
+    (await page.getByRole("button", { name: /manage projects/i }).count()) ===
+      1 && (await removes.count()) === 0,
+  );
+}
+
 // ─── The report detail page, now that it is editable (card 86bb0vk6y) ───────
 //
 // Everything below is what jsdom cannot answer: whether a control a PM has to
@@ -1113,6 +1243,155 @@ check(
   "the page shows the revision the next downloaded PDF will carry",
   await page.getByText(/^2, edited/).isVisible(),
 );
+
+// ─── Rename a jobsite, and Dropbox delivery (card 86bb0vkqd) ───────────────
+//
+// PLACEMENT, both bounds load-bearing. Not before this line: the summary flow
+// above reads `getByRole("textbox").first()` twice, and an open rename editor
+// would win that locator. Not after the delete-finding flow below either: that
+// flow uses a bare /^cancel$/i button name, and rename's own Cancel is named
+// exactly "Cancel", which makes the locator ambiguous under strict mode.
+// Rename is therefore opened and CLOSED again inside this block.
+//
+// Rename is measured BEFORE the Dropbox push, deliberately: the push triggers a
+// refetch that re-renders this whole column with a new report object, and a
+// boundingBox() read that straddles it measures neither state.
+{
+  const renameOpen = page.getByRole("button", { name: /^rename$/i });
+  const renameBox = await renameOpen.boundingBox();
+  check(
+    "the Rename control is a real touch target",
+    Boolean(
+      renameBox &&
+      renameBox.height >= MIN_TOUCH_TARGET_PX &&
+      renameBox.width >= MIN_TOUCH_TARGET_PX &&
+      renameBox.x >= 0 &&
+      renameBox.x + renameBox.width <= VIEWPORT.width,
+    ),
+    renameBox
+      ? `(${renameBox.width.toFixed(0)}x${renameBox.height.toFixed(0)} at x=${renameBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await renameOpen.click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `${OUT}/13-rename.png` });
+
+  // The consequences block is the reason this card cares about rename at all.
+  // The fixture now puts 3 reports on project 1 and a delivered Dropbox copy on
+  // this report, which is what makes the LONGEST variant render: without those
+  // the shortest one renders and this measures the easy case.
+  check(
+    "the rename consequences say what the rename reaches",
+    (await page.getByText(/all 3 of its reports/i).isVisible()) &&
+      (await page.getByText(/filed under the wrong project/i).isVisible()) &&
+      (await page.getByText(/dropbox keeps the copy/i).isVisible()),
+  );
+
+  check(
+    "the longest consequences block does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // Save is refused while the name is unchanged, and the refusal is on screen.
+  // The wiring half of this is what the shared primitives cannot give you: a
+  // reason a sighted PM can read is not the same as a reason a screen reader
+  // can reach, and this control has to do both.
+  // Scoped to the rename form. Its Save is named just "Save", and the page
+  // also carries "Save Summary" and "Save Finding"; an unscoped /^save$/i is
+  // one copy change away from resolving to the wrong control.
+  const renameForm = page
+    .locator("form")
+    .filter({ has: page.getByLabel(/project name/i) });
+  const save = renameForm.getByRole("button", { name: /^save$/i });
+  check(
+    "the refused Save names the reason it refuses",
+    Boolean(await save.getAttribute("aria-describedby")),
+    `(aria-disabled=${await save.getAttribute("aria-disabled")}, describedby=${(await save.getAttribute("aria-describedby")) ?? "NONE"})`,
+  );
+
+  const saveBox = await save.boundingBox();
+  check(
+    "the Save control is a real touch target while refusing",
+    Boolean(
+      saveBox &&
+      saveBox.height >= MIN_TOUCH_TARGET_PX &&
+      saveBox.x >= 0 &&
+      saveBox.x + saveBox.width <= VIEWPORT.width,
+    ),
+    saveBox
+      ? `(${saveBox.width.toFixed(0)}x${saveBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await renameForm.getByRole("button", { name: /^cancel$/i }).click();
+  await page.waitForTimeout(200);
+  check(
+    "cancelling rename closes the editor",
+    (await page.getByLabel(/project name/i).count()) === 0,
+  );
+}
+
+{
+  // Dropbox delivery. The panel rendered NOTHING before the fixture carried a
+  // dropbox_sync, so none of this was reachable.
+  const push = page.getByRole("button", { name: /send (again|to dropbox)/i });
+  const pushBox = await push.boundingBox();
+  check(
+    "the Dropbox control is a real touch target",
+    Boolean(
+      pushBox &&
+      pushBox.height >= MIN_TOUCH_TARGET_PX &&
+      pushBox.x >= 0 &&
+      pushBox.x + pushBox.width <= VIEWPORT.width,
+    ),
+    pushBox
+      ? `(${pushBox.width.toFixed(0)}x${pushBox.height.toFixed(0)} at x=${pushBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  check(
+    "the delivery panel does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  await push.click();
+
+  // WAIT ON STATE, NOT ON TIME. The mutation's onSuccess fires an invalidate it
+  // does not await, so there are three observable moments and the middle one is
+  // a panel that contradicts itself: the live region already says "Queued"
+  // while the panel still reads the old state and the button is still enabled.
+  // A fixed timeout lands in whichever one the machine feels like.
+  await push.waitFor({ state: "attached" });
+  await page.waitForFunction(
+    () => {
+      const b = [...document.querySelectorAll("button")].find((el) =>
+        /send (again|to dropbox)/i.test(el.textContent ?? ""),
+      );
+      return b?.getAttribute("disabled") !== null || b?.disabled === true;
+    },
+    { timeout: 10000 },
+  );
+  await page.screenshot({ path: `${OUT}/14-dropbox-queued.png` });
+
+  check(
+    "after a push the control refuses, and says why on screen",
+    Boolean(await push.getAttribute("aria-describedby")) ||
+      (await page.getByText(/already queued/i).isVisible()),
+    `(describedby=${(await push.getAttribute("aria-describedby")) ?? "none"})`,
+  );
+
+  check(
+    "the queued panel still does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+}
 
 await page.getByRole("button", { name: /edit finding 1/i }).click();
 await page.waitForTimeout(200);

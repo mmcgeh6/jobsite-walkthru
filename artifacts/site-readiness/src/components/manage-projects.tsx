@@ -254,9 +254,16 @@ function ProjectRow({
               reset();
               setConfirming(true);
             }}
+            // The utility that disables pointer events is deliberately absent
+            // (named in prose because Tailwind scans comments as source and
+            // would emit the rule). A 44px target that swallows the touch in
+            // silence gives the PM no press tint and no movement, which reads
+            // as a broken app rather than a refusal. The refusal is enforced by
+            // the early return in onClick above, which is now the only thing
+            // enforcing it and therefore has its own test.
             className={
               "rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0" +
-              (disabled ? " opacity-50 pointer-events-none" : "")
+              (disabled ? " opacity-50" : "")
             }
           >
             <Trash2 className="w-3 h-3 mr-2" aria-hidden="true" />
