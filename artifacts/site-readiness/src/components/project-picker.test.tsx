@@ -14,7 +14,17 @@ import {
 const PROJECTS_URL = "/api/projects";
 
 function project(id: number, name: string): Project {
-  return { id, name, created_at: "2026-07-01T12:00:00.000Z" };
+  // The counts are required by the contract and are not optional here even
+  // though the picker never reads them: they exist so the manage section can
+  // decide whether a jobsite is deletable. A fixture that omits them stops
+  // compiling, which is how this file learned about them.
+  return {
+    id,
+    name,
+    created_at: "2026-07-01T12:00:00.000Z",
+    report_count: 1,
+    active_upload_count: 0,
+  };
 }
 
 const PROJECTS = [

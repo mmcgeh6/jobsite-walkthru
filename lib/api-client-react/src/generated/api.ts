@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.12.0
+ * OpenAPI spec version: 0.13.0
  */
 import {
   useMutation,
@@ -30,6 +30,7 @@ import type {
   ListReportsParams,
   LoginInput,
   Project,
+  ProjectRenameInput,
   ProofreadInput,
   ProofreadResult,
   Report,
@@ -430,6 +431,161 @@ export function useListProjects<TData = Awaited<ReturnType<typeof listProjects>>
 
 
 
+
+export const getRenameProjectUrl = (projectId: number,) => {
+
+
+
+
+  return `/api/projects/${projectId}`
+}
+
+/**
+ * The repair for a mistyped jobsite, and the reason this pair of operations exists. A jobsite is created inside its first report's own transaction and there is no create endpoint, so a typo always arrives attached to a real report. Deleting is refused in exactly that case, which leaves renaming as the only thing that fixes it.
+The name is read through a join everywhere it is shown, never copied, so the app and the API reflect a rename immediately. Stored PDFs do not: the jobsite name is drawn on the cover and baked into the filename the browser saves. This operation therefore marks every stored PDF in the jobsite as no longer matching its inputs, and each one is rebuilt on its next download rather than eagerly. A jobsite with reports nobody opens costs nothing.
+It does that through reports.pdf_project_name, a column compared exactly the way pdf_layout_version is, and NOT by moving reports.revision. That distinction is load-bearing twice over. revision is the optimistic lock token patchReport and deleteReport compare expected_revision against, so moving it would answer a PM whose edit form was already open with "somebody else edited this report" when nobody had. And the Dropbox sweeper treats any report whose synced revision differs as owed a delivery, so one rename would push every report in the jobsite through a fresh render and a fresh upload into the client's account.
+WHAT THIS DOES NOT REACH IS THE CLIENT'S DROPBOX FOLDER. The path is computed once, on a report's first delivery, and reused for ever, so a report already delivered keeps its old folder and filename while later reports for the same jobsite file under the new name. One jobsite ends up in two folders in the general contractor's Dropbox, and nothing here can merge them. That is disclosed to the PM before the tap rather than discovered by a contractor later. Unifying the folders is a product decision about the client's own storage and is deliberately not made here.
+Renaming does not merge two jobsites and does not move a report to a different one. A PM who filed under the wrong jobsite, or who created a near-duplicate of one that already existed, is not helped by this and is told so, because renaming in that situation silently relabels every other report filed under the same jobsite.
+ANY signed-in user may rename ANY jobsite, matching patchReport, deleteFinding and deleteReport. This product has no role system. Written down as a decision rather than left as an omission.
+
+ * @summary Correct a jobsite's name
+ */
+export const renameProject = async (projectId: number,
+    projectRenameInput: ProjectRenameInput, options?: RequestInit): Promise<Project> => {
+
+  return customFetch<Project>(getRenameProjectUrl(projectId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      projectRenameInput,)
+  }
+);}
+
+
+
+
+export const getRenameProjectMutationOptions = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof renameProject>>, TError,{projectId: number;data: BodyType<ProjectRenameInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof renameProject>>, TError,{projectId: number;data: BodyType<ProjectRenameInput>}, TContext> => {
+
+const mutationKey = ['renameProject'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof renameProject>>, {projectId: number;data: BodyType<ProjectRenameInput>}> = (props) => {
+          const {projectId,data} = props ?? {};
+
+          return  renameProject(projectId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RenameProjectMutationResult = NonNullable<Awaited<ReturnType<typeof renameProject>>>
+    export type RenameProjectMutationBody = BodyType<ProjectRenameInput>
+    export type RenameProjectMutationError = ErrorType<void | UnauthorizedResponse | ErrorResponse>
+
+    /**
+ * @summary Correct a jobsite's name
+ */
+export const useRenameProject = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof renameProject>>, TError,{projectId: number;data: BodyType<ProjectRenameInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof renameProject>>,
+        TError,
+        {projectId: number;data: BodyType<ProjectRenameInput>},
+        TContext
+      > => {
+      return useMutation(getRenameProjectMutationOptions(options));
+    }
+
+export const getDeleteProjectUrl = (projectId: number,) => {
+
+
+
+
+  return `/api/projects/${projectId}`
+}
+
+/**
+ * For the jobsite left behind after its reports were removed. That is the only state this can reach, and it is a real one: reports can be deleted now, and doing so is what strands a jobsite in the picker with nothing under it.
+REFUSED, never cascading, while a report or an unfinished upload points at it. Both relationships are RESTRICT in the schema, so the database is the thing enforcing this and the operation only turns its refusal into a sentence a project manager can act on. Archiving was considered and rejected: it would mean a schema change plus a filter on every read path, for a jobsite nobody would ever see again anyway, and the case it was proposed for is the typo, which renameProject fixes.
+Uploads that FAILED are removed along with the jobsite, inside the same transaction. They are debris rather than work: nothing can retry one, and the endpoint that dismisses them is scoped to the PM who created it and to a status of failed, so an upload that failed before this product had accounts can be dismissed by nobody at all. Without this sweep, one such row would make its jobsite permanently undeletable, and one PM's failed upload would block every other PM, which contradicts this API having no ownership rules anywhere else. Uploads that are QUEUED or RUNNING still refuse, because those are live work with a report coming.
+Nothing is sent to Dropbox and nothing is removed from it. A jobsite this operation will accept has no reports, so by construction it has no delivered documents; the folder named after it in the client's Dropbox, if one was ever created, stays.
+ANY signed-in user may delete ANY empty jobsite. Same reasoning as deleteReport, and a narrower blast radius: there is nothing filed under it to lose.
+
+ * @summary Remove a jobsite that has nothing filed under it
+ */
+export const deleteProject = async (projectId: number, options?: RequestInit): Promise<void> => {
+
+  return customFetch<void>(getDeleteProjectUrl(projectId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+);}
+
+
+
+
+export const getDeleteProjectMutationOptions = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext> => {
+
+const mutationKey = ['deleteProject'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteProject>>, {projectId: number}> = (props) => {
+          const {projectId} = props ?? {};
+
+          return  deleteProject(projectId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteProjectMutationResult = NonNullable<Awaited<ReturnType<typeof deleteProject>>>
+
+    export type DeleteProjectMutationError = ErrorType<void | UnauthorizedResponse | ErrorResponse>
+
+    /**
+ * @summary Remove a jobsite that has nothing filed under it
+ */
+export const useDeleteProject = <TError = ErrorType<void | UnauthorizedResponse | ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteProject>>, TError,{projectId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof deleteProject>>,
+        TError,
+        {projectId: number},
+        TContext
+      > => {
+      return useMutation(getDeleteProjectMutationOptions(options));
+    }
 
 export const getListReportJobsUrl = () => {
 

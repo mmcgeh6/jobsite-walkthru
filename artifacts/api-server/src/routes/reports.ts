@@ -39,6 +39,8 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
+import { parsePathId } from "../lib/route-params";
+import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
 import {
   canRequestDropboxPush,
   deriveDropboxSyncStatus,
@@ -67,12 +69,6 @@ import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
 const router = Router();
-
-// A jobsite name has to fit in a filename. report-filenames.ts slugifies it into
-// `report-<id>-<slug>-site-readiness.pdf`, and most filesystems cap a single name
-// at 255 bytes. 120 leaves room for the id and the suffix while being far longer
-// than any real name ("Perry's - Cypress Wood - Bldg 2" is 31).
-const MAX_PROJECT_NAME_LENGTH = 120;
 
 /**
  * Make a user's search text safe to drop inside a LIKE/ILIKE pattern.
@@ -753,15 +749,6 @@ function streamFile(
  * exist. That was survivable while every such route was a read; it is not once
  * the same parsing decides which row an edit writes to.
  */
-function parsePathId(raw: unknown): number | null {
-  const value = String(raw);
-  if (!/^\d+$/.test(value)) return null;
-  const parsed = Number(value);
-  // Postgres int4. Beyond this the query is a guaranteed database error, which
-  // would surface as a 500 for what is really a malformed request.
-  if (parsed < 1 || parsed > 2147483647) return null;
-  return parsed;
-}
 
 // GET /api/reports/:reportId
 router.get("/:reportId", async (req: Request, res: Response) => {

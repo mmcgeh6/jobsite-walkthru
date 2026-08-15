@@ -75,12 +75,20 @@ vi.mock("@workspace/db", () => {
       delete: () => c,
       update: () => c,
       transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+      // Built at module load by routes/projects.ts, so its absence fails this
+      // whole suite's import rather than a test.
+      $count: () => ({}),
     },
     usersTable: {},
     sessionsTable: {},
     reportsTable: {},
     findingsTable: {},
     projectsTable: {},
+    // Needed even though nothing here queries it: this file mounts the whole
+    // router, and routes/projects.ts builds its count subqueries at module
+    // load, so an export missing from this mock fails the IMPORT rather than a
+    // test. That is why the failure reads as the entire suite collapsing.
+    reportJobsTable: {},
   };
 });
 

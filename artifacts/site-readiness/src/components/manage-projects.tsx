@@ -1,0 +1,373 @@
+import { useId, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { isConflict, isNotFound } from "@/lib/api-errors";
+import {
+  useListProjects,
+  useDeleteProject,
+  getListProjectsQueryKey,
+  getListReportsQueryKey,
+  getListReportJobsQueryKey,
+  type Project,
+} from "@workspace/api-client-react";
+
+/**
+ * Rename and removal for the jobsite list, inline on the dashboard.
+ * Card 86bb4p7af.
+ *
+ * NOT A MODAL, and that is a repo decision rather than a preference. There are
+ * no call sites for `ui/dialog`, `ui/alert-dialog`, `ui/sheet` or `ui/drawer`
+ * anywhere outside `components/ui/`, and `report-editors.tsx` refuses one in
+ * writing for the finding delete: "a dialog on a phone is heavier, easier to
+ * dismiss by reflex, and untestable in jsdom... introducing one here would
+ * leave two confirmation patterns for a PM to learn." This is the third
+ * destructive control in the product and it uses the same two-tap shape as the
+ * other two.
+ *
+ * On Recent Inspections rather than beside the picker. The picker lives inside
+ * the upload card, which collapses to one column at 390px, so a control next to
+ * it would sit between the jobsite a PM just chose and the Generate button they
+ * are reaching for. This section sits below that card, next to the filter bar
+ * that already renders the same names.
+ *
+ * REMOVE IS THE NARROW HALF. A jobsite is created inside its first report's own
+ * transaction, so one only becomes empty after every report on it was deleted.
+ * The far more common repair, a mistyped name, is a rename, and that lives on
+ * the report itself where a PM notices it. The disabled reason below is what
+ * connects the two: it offers to show the reports that are in the way, which is
+ * where the rename control is.
+ */
+export function ManageProjectsSection({
+  onShowProject,
+}: {
+  onShowProject: (projectId: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  /**
+   * What was just removed, for a screen reader.
+   *
+   * The row and the button inside it unmount together, so the component that
+   * did the work cannot announce it and focus has nowhere to land but the
+   * heading. A sighted PM sees the row go; without this a screen reader user
+   * gets silence and a list one item shorter, which is indistinguishable from a
+   * removal that failed. Same rule as report-detail.tsx: the region is mounted
+   * with the panel and its TEXT changes later, never rendered on success.
+   */
+  const [removedNote, setRemovedNote] = useState<string | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const panelId = useId();
+
+  const { data: projects, isLoading, isError, refetch } = useListProjects();
+
+  if (!open) {
+    return (
+      <Button
+        type="button"
+        ref={toggleRef}
+        variant="outline"
+        size="sm"
+        aria-expanded={false}
+        aria-controls={panelId}
+        onClick={() => setOpen(true)}
+        className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0"
+      >
+        <Settings2 className="w-3 h-3 mr-2" aria-hidden="true" />
+        Manage Projects
+      </Button>
+    );
+  }
+
+  return (
+    <div id={panelId} className="w-full border-2 border-border bg-card p-4">
+      <p aria-live="polite" className="sr-only">
+        {removedNote ?? ""}
+      </p>
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <h3
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-sm font-bold uppercase tracking-wider outline-none"
+        >
+          Manage Projects
+        </h3>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-expanded
+          aria-controls={panelId}
+          onClick={() => {
+            setOpen(false);
+            requestAnimationFrame(() => toggleRef.current?.focus());
+          }}
+          className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"
+        >
+          Done
+        </Button>
+      </div>
+
+      {isLoading && (
+        <p className="text-xs font-mono text-muted-foreground flex items-center gap-2">
+          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+          Loading projects…
+        </p>
+      )}
+
+      {/* The picker's error shape, because the failure here is the same one:
+          jobsite cellular. A Retry, and a sentence naming the likely cause. */}
+      {isError && (
+        <div className="border-2 border-destructive bg-destructive/10 p-3 space-y-2">
+          <p className="text-xs font-mono text-destructive flex items-start gap-1.5">
+            <AlertCircle
+              className="w-3 h-3 mt-0.5 shrink-0"
+              aria-hidden="true"
+            />
+            Could not load projects. Check your signal.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => refetch()}
+            className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {!isLoading && !isError && projects?.length === 0 && (
+        <p className="text-xs font-mono text-muted-foreground">
+          No projects yet. One is created with your first walkthrough.
+        </p>
+      )}
+
+      {/* 8px of separation between rows, on the container and targeted at a row
+          that FOLLOWS a row. Height alone does not stop an adjacent mis-tap,
+          and the adjacent action here removes a different jobsite. */}
+      <ul className="[&>li+li]:mt-2">
+        {projects?.map((project) => (
+          <li key={project.id}>
+            <ProjectRow
+              project={project}
+              onShowProject={onShowProject}
+              onRemoved={(name) => {
+                setRemovedNote(`Removed ${name}.`);
+                // To the heading, never to a neighbouring Remove control: the
+                // row that was focused is gone, and landing focus on another
+                // destructive button straight after a destructive action is how
+                // the second one happens by reflex.
+                requestAnimationFrame(() => headingRef.current?.focus());
+              }}
+            />
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ProjectRow({
+  project,
+  onShowProject,
+  onRemoved,
+}: {
+  project: Project;
+  onShowProject: (projectId: number) => void;
+  onRemoved: (name: string) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const removeRef = useRef<HTMLButtonElement>(null);
+  const reasonId = useId();
+  const queryClient = useQueryClient();
+
+  const { mutate, isPending, isError, error, reset } = useDeleteProject({
+    mutation: {
+      onError: (err) => {
+        // Both refusals are the server telling us the world moved, so both have
+        // to refetch. A 404 means somebody already removed it, and leaving the
+        // row on screen with a live Remove button while saying "already
+        // removed" is worse than saying nothing. A 409 means something was
+        // filed under it since this list was fetched, so the counts on screen
+        // are stale and the control would stay enabled on a jobsite that will
+        // refuse again. The 409 half was raised by CodeRabbit.
+        if (isNotFound(err) || isConflict(err)) {
+          queryClient.invalidateQueries({
+            queryKey: getListProjectsQueryKey(),
+          });
+        }
+      },
+      onSuccess: () => {
+        // The picker and the filter bar both offer this name, and neither is
+        // this component. The filter bar in particular holds its options behind
+        // a five minute staleTime, so without this it keeps offering a jobsite
+        // that no longer exists.
+        queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
+        queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        // The removal also sweeps this project's FAILED uploads, server side.
+        // Without this the upload panel keeps offering a row the server has
+        // already deleted, and dismissing it answers 404. Easy to miss because
+        // that panel is a different component and usually off screen.
+        queryClient.invalidateQueries({
+          queryKey: getListReportJobsQueryKey(),
+        });
+        onRemoved(project.name);
+      },
+    },
+  });
+
+  // Both blockers, not just reports. `report_jobs.project_id` is RESTRICT too,
+  // so deciding on the report count alone would show an ENABLED Remove on a
+  // jobsite whose only blocker is an upload still running, and the server would
+  // then refuse it. The reason and the refusal have to be computed from the
+  // same set.
+  const blockedReason =
+    project.report_count > 0
+      ? null // handled below, because this one carries a link
+      : project.active_upload_count > 0
+        ? "An upload for this project is still processing."
+        : null;
+  const blockedByReports = project.report_count > 0;
+  const disabled = blockedByReports || blockedReason !== null || isPending;
+
+  return (
+    <div className="border-2 border-border p-3 space-y-2">
+      <div className="flex items-start justify-between gap-2">
+        {/* min-w-0 and break-words: an unbroken jobsite name a PM typed would
+            otherwise push this row wider than a 390px screen, and there is no
+            overflow-hidden here to clip it. */}
+        <p className="text-sm font-medium break-words min-w-0">
+          {project.name}
+        </p>
+        {!confirming && (
+          <Button
+            type="button"
+            ref={removeRef}
+            variant="ghost"
+            size="sm"
+            aria-disabled={disabled}
+            aria-describedby={disabled ? reasonId : undefined}
+            onClick={() => {
+              if (disabled) return;
+              reset();
+              setConfirming(true);
+            }}
+            className={
+              "rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation shrink-0" +
+              (disabled ? " opacity-50 pointer-events-none" : "")
+            }
+          >
+            <Trash2 className="w-3 h-3 mr-2" aria-hidden="true" />
+            Remove
+          </Button>
+        )}
+      </div>
+
+      {/* Why the control is unavailable, always visible, never a tooltip. The
+          reports case carries a way out: applying the filter is how a PM gets
+          from "I cannot remove this" to the reports, which is also where the
+          rename control lives. */}
+      {blockedByReports && (
+        <div className="space-y-1">
+          <p id={reasonId} className="text-xs font-mono text-muted-foreground">
+            {project.report_count}{" "}
+            {project.report_count === 1 ? "report" : "reports"}.
+          </p>
+          {/* Its own control on its own line rather than a link inside the
+              sentence. Inline it could not carry the 44px floor without
+              wrecking the line box, and this is a real touch target on a phone:
+              it is the whole path from "I cannot remove this" to the reports,
+              which is where the rename control lives. */}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => onShowProject(project.id)}
+            className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation -ml-2"
+          >
+            Show These Reports
+          </Button>
+        </div>
+      )}
+      {blockedReason && (
+        <p id={reasonId} className="text-xs font-mono text-muted-foreground">
+          {blockedReason}
+        </p>
+      )}
+
+      {confirming && (
+        <div className="space-y-2">
+          <p
+            id={reasonId}
+            className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
+          >
+            Remove {project.name}? Nothing is filed under it. This cannot be
+            undone.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setConfirming(false);
+                reset();
+                requestAnimationFrame(() => removeRef.current?.focus());
+              }}
+              className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              aria-describedby={reasonId}
+              aria-disabled={isPending}
+              onClick={() => {
+                if (isPending) return;
+                // Cleared BEFORE the write, never in onSuccess. A primed button
+                // surviving a failure turns the retry tap into a removal the PM
+                // never confirmed. Same ordering as the other two destructive
+                // controls, and it was measured on card 86bb0vkb3.
+                setConfirming(false);
+                mutate({ projectId: project.id });
+              }}
+              className={
+                "rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation" +
+                (isPending ? " opacity-50 pointer-events-none" : "")
+              }
+            >
+              {isPending && (
+                <Loader2
+                  className="w-3 h-3 mr-2 animate-spin"
+                  aria-hidden="true"
+                />
+              )}
+              {isPending ? "Removing\u2026" : "Remove"}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {isError && (
+        <p
+          role="alert"
+          className="text-xs font-mono text-destructive flex items-start gap-1.5"
+        >
+          <AlertCircle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+          {isConflict(error)
+            ? // The server counted at the moment it refused, which is later
+              // than the count this row is showing. Say what it said rather
+              // than repeating a number that has just been proven stale.
+              "Something was filed under this project while you were looking. Refresh to see it."
+            : isNotFound(error)
+              ? "This project was already removed."
+              : // Deleting is not idempotent, so this cannot say "try again"
+                // the way the rename can: the request may have landed.
+                "Could not remove this project. Refresh to see whether it went."}
+        </p>
+      )}
+    </div>
+  );
+}

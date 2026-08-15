@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.12.0
+ * OpenAPI spec version: 0.13.0
  */
 
 export interface Project {
@@ -11,4 +11,8 @@ export interface Project {
   /** Not unique. Several distinct jobsites share a name (there are multiple locations called "Perry's"), so PMs disambiguate manually, e.g. "Perry's - Cypress Wood". Clients must key on id, never name. */
   name: string;
   created_at: string;
+  /** How many reports are filed under this jobsite. A client needs it to know whether deleteProject can be offered at all, and to say why not when it cannot. Counting client-side would mean listing every report from a phone on a jobsite connection. */
+  report_count: number;
+  /** Uploads still queued or running for this jobsite. Counted separately from report_count because it blocks deletion for a different reason and needs a different sentence: an upload in flight will become a report, and telling a PM that reports are in the way when the real blocker is a stuck upload sends them looking for something that does not exist. Uploads that FAILED are deliberately NOT counted here: deleteProject removes them, so they never block. */
+  active_upload_count: number;
 }

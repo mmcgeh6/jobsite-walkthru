@@ -27,6 +27,7 @@ import {
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
+import { ManageProjectsSection } from "@/components/manage-projects";
 import { useCurrentUser } from "@/lib/auth";
 import {
   EMPTY_FILTERS,
@@ -533,10 +534,26 @@ export function Home() {
 
         {/* History Section */}
         <section>
-          <div className="mb-6 border-b-2 border-primary pb-2">
+          {/* Wraps rather than sharing a row unconditionally: at 390px the
+              heading and the Manage control do not fit side by side, and the
+              control is the one that gives way. */}
+          <div className="mb-6 border-b-2 border-primary pb-2 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xl font-bold tracking-tight uppercase">
               Recent Inspections
             </h2>
+            {/* Here rather than beside the project picker. The picker is inside
+                the upload card, which is one column on a phone, so a control
+                next to it would sit between the jobsite a PM just chose and the
+                Generate button. This is below that card, next to the filter bar
+                that already renders the same names. */}
+            <ManageProjectsSection
+              // `filters` is derived from the URL on every render, so spreading
+              // it is reading the current value rather than a stale closure.
+              // setFilters takes a whole ReportFilters, not an updater.
+              onShowProject={(projectId) =>
+                setFilters({ ...filters, projectId })
+              }
+            />
           </div>
 
           <div className="mb-6">

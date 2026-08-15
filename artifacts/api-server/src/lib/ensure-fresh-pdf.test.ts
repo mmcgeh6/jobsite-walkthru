@@ -32,12 +32,16 @@ interface Store {
   pdfPath: string | null;
   pdfRevision: number | null;
   pdfLayoutVersion: string | null;
+  // Mirrors the column added by 0013. Present here rather than left optional
+  // because a fixture that omits it would be describing a row shape the
+  // database cannot produce, and typecheck is what says so.
+  pdfProjectName: string | null;
   revision: number;
   projectName: string;
 }
 
 let store: Store | null = null;
-const updates: Array<Record<string, unknown>> = [];
+const updates: Array<Partial<Store> & Record<string, unknown>> = [];
 
 vi.mock("@workspace/db", () => {
   const chain: Record<string, unknown> = {};
@@ -67,9 +71,11 @@ vi.mock("@workspace/db", () => {
   };
 });
 
+let documentProjectName = "Perry's - Katy";
+
 const documentFor = (revision: number) => ({
   reportId: 5,
-  projectName: "Perry's - Katy",
+  projectName: documentProjectName,
   walkthroughDate: null,
   summary: "summary",
   overallStatus: "NOT READY" as const,
@@ -137,6 +143,7 @@ beforeEach(() => {
   documentRevision = 1;
   documentExists = true;
   documentFindings = [];
+  documentProjectName = "Perry's - Katy";
   vi.mocked(generatePdf).mockClear();
   vi.mocked(logger.error).mockClear();
   fs.mkdirSync(pdfsDir, { recursive: true });
@@ -157,6 +164,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -176,6 +184,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -190,6 +199,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 4,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
     });
   });
 
@@ -210,6 +220,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -221,6 +232,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 5,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
     });
   });
 
@@ -235,6 +247,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: "a99999999999999e",
+      pdfProjectName: documentProjectName,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -249,7 +262,79 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
     });
+  });
+
+  it("rebuilds when the JOBSITE has been renamed since the file was written", async () => {
+    // Card 86bb4p7af, and the reason the rename endpoint is allowed to touch
+    // one row. Nothing about this report changed: same revision, same renderer,
+    // file on disk. What changed is a value the report does not own, on another
+    // table, that is drawn on its cover and baked into its filename.
+    fs.writeFileSync(storedPath, "%PDF naming the old jobsite");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: "Perry's - Cyprus Wood",
+      revision: 3,
+      projectName: "Perry's - Cypress Wood",
+    };
+    documentProjectName = "Perry's - Cypress Wood";
+    documentRevision = 3;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
+    expect(result).toBe(storedPath);
+    // The revision must NOT move. It is the optimistic lock token patchReport
+    // and deleteReport compare against, and it is what the Dropbox sweeper
+    // reads to decide a report is owed a delivery. A rename that bumped it
+    // would answer a PM's open edit form with "somebody else edited this" and
+    // push every report in the jobsite back through the sweeper.
+    expect(updates[0]).toEqual({
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: "Perry's - Cypress Wood",
+    });
+  });
+
+  it("stamps the RAW name, so a jobsite with a trailing space does not re-render for ever", async () => {
+    // The mutation this file exists to catch. pdf-generator draws
+    // `document.projectName.trim() || "Unnamed Project"`, so stamping that
+    // display value while comparing against the stored name would leave any
+    // jobsite whose name has surrounding whitespace permanently unfresh: every
+    // download would run a full pdfkit render, silently, logging nothing.
+    //
+    // Two calls, because one cannot see it. The first render is legitimate;
+    // the second is the one that must not happen.
+    documentProjectName = "Perry's - Katy ";
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+      pdfProjectName: null,
+      revision: 3,
+      projectName: "Perry's - Katy ",
+    };
+    documentRevision = 3;
+
+    await ensureFreshPdf(5);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+
+    // Whatever it stamped is now the state, exactly as the database would hold
+    // it. Trim either side of the comparison and this second call renders.
+    store = {
+      ...store,
+      pdfLayoutVersion: updates[0]?.pdfLayoutVersion ?? null,
+      pdfProjectName: updates[0]?.pdfProjectName ?? null,
+    };
+
+    await ensureFreshPdf(5);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
   });
 
   it("rebuilds a file rendered before the column existed", async () => {
@@ -264,6 +349,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -285,6 +371,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -308,6 +395,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 3,
       projectName: "Perry's - Katy",
     };
@@ -326,6 +414,7 @@ describe("deciding whether the stored file is still the right answer", () => {
       pdfPath: null,
       pdfRevision: null,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -354,6 +443,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -375,6 +465,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -395,6 +486,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -419,6 +511,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 4,
       pdfLayoutVersion: "a99999999999999e",
+      pdfProjectName: documentProjectName,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -446,6 +539,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -475,6 +569,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: outsidePath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -504,6 +599,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 4,
       pdfLayoutVersion: "a99999999999999e",
+      pdfProjectName: documentProjectName,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -523,6 +619,67 @@ describe("never writing onto the file someone might be downloading", () => {
     expect(updates).toHaveLength(0);
   });
 
+  it("still rebuilds when the JOBSITE was RENAMED, even with screenshots missing", async () => {
+    // The third arm of the same decision, and the one that is easy to get
+    // wrong by leaving `contentUnchanged` reading only the revision. A rename
+    // puts the wrong jobsite on the cover of a document going to a general
+    // contractor, which is the file "saying something the app does not" that
+    // the decline above exists to distinguish from a renderer change.
+    //
+    // Getting it wrong is not a near miss. `isFresh` would refuse this file
+    // for ever while this branch refused to replace it, so every download
+    // would re-read the document, stat every screenshot and log a warning,
+    // permanently, and the report would keep the old name anyway.
+    fs.writeFileSync(storedPath, "%PDF naming the old jobsite, with photos");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: "Perry's - Cyprus Wood",
+      revision: 4,
+      projectName: "Perry's - Cypress Wood",
+    };
+    documentProjectName = "Perry's - Cypress Wood";
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
+    expect(updates[0]?.pdfProjectName).toBe("Perry's - Cypress Wood");
+  });
+
+  it("does NOT destroy a good file when the name is UNKNOWN and screenshots are missing", async () => {
+    // Null is what every report in production holds the moment this ships, so
+    // this is the common case rather than an edge one. Reading null as a rename
+    // would re-render the first time anybody downloads such a report, dropping
+    // images the stored file still has, to correct a name that may never have
+    // changed. `isFresh` still refuses the file, so it rebuilds properly once
+    // the frames are back. Raised by CodeRabbit.
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: null,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    expect(updates).toHaveLength(0);
+  });
+
   it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {
     // The other half of the same decision, and the reason the refusal above is
     // conditional rather than blanket. A content change means the new document
@@ -534,6 +691,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 4,
       projectName: "Perry's - Katy",
     };
@@ -560,6 +718,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -583,6 +742,7 @@ describe("never writing onto the file someone might be downloading", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -604,6 +764,7 @@ describe("two people downloading the same stale report at once", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -641,6 +802,7 @@ describe("two people downloading the same stale report at once", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -678,6 +840,7 @@ describe("two people downloading the same stale report at once", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
     });
   });
 
@@ -689,6 +852,7 @@ describe("two people downloading the same stale report at once", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -704,6 +868,7 @@ describe("two people downloading the same stale report at once", () => {
       pdfPath: storedPath,
       pdfRevision: 3,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
     });
   });
 });
@@ -715,6 +880,7 @@ describe("when the render cannot be done at all", () => {
       pdfPath: storedPath,
       pdfRevision: 1,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
       revision: 2,
       projectName: "Perry's - Katy",
     };
@@ -733,6 +899,7 @@ describe("when the render cannot be done at all", () => {
       pdfPath: null,
       pdfRevision: null,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -746,6 +913,7 @@ describe("when the render cannot be done at all", () => {
       pdfPath: null,
       pdfRevision: null,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -776,6 +944,7 @@ describe("isRenderInFlight", () => {
       pdfPath: null,
       pdfRevision: null,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 1,
       projectName: "Perry's - Katy",
     };
@@ -811,6 +980,7 @@ describe("isRenderInFlight", () => {
       pdfPath: null,
       pdfRevision: null,
       pdfLayoutVersion: null,
+      pdfProjectName: documentProjectName,
       revision: 1,
       projectName: "Perry's - Katy",
     };

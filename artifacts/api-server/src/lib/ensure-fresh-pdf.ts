@@ -170,6 +170,7 @@ interface ReportPdfState {
   pdfPath: string | null;
   pdfRevision: number | null;
   pdfLayoutVersion: string | null;
+  pdfProjectName: string | null;
   revision: number;
   projectName: string;
 }
@@ -180,6 +181,7 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
       pdfPath: reportsTable.pdfPath,
       pdfRevision: reportsTable.pdfRevision,
       pdfLayoutVersion: reportsTable.pdfLayoutVersion,
+      pdfProjectName: reportsTable.pdfProjectName,
       revision: reportsTable.revision,
       projectName: projectsTable.name,
     })
@@ -193,12 +195,28 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
 /**
  * Is the file on disk the one THIS BUILD would produce from the current rows?
  *
- * All four conditions matter and none implies another. pdfPath being set says a
+ * All five conditions matter and none implies another. pdfPath being set says a
  * render has happened at all; pdfRevision matching revision says the content
  * has not changed since; pdfLayoutVersion matching says the renderer has not
- * changed since; and existsSync says the file survived, which it has not when a
+ * changed since; pdfProjectName matching says the JOBSITE NAME has not changed
+ * since; and existsSync says the file survived, which it has not when a
  * report was created before the mounted disk existed or someone cleaned up by
  * hand.
+ *
+ * The name is a fourth axis because it is the one value on the deliverable that
+ * this row does not own. It lives on `projects`, is joined in above, is drawn
+ * on the cover, and goes into the filename the browser saves. Nothing else here
+ * moves when a PM corrects a jobsite name, so without this condition a rename
+ * changes the app and leaves every stored document contradicting it. Card
+ * 86bb4p7af.
+ *
+ * Compared RAW on both sides, and that is not a detail. pdf-generator draws
+ * `document.projectName.trim() || "Unnamed Project"`, so stamping that display
+ * value while comparing against the column would make any jobsite whose name
+ * has a leading or trailing space fail this check for ever: every download
+ * would run a full render, silently, with nothing logged. Both sides are the
+ * stored value. `ensure-fresh-pdf.test.ts` mutates one side to `.trim()` and
+ * expects red.
  *
  * The layout condition is the one that was missing, and its absence was not
  * theoretical. Content and renderer are independent axes, so a report nobody
@@ -219,6 +237,7 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
     state.pdfPath !== null &&
     state.pdfRevision === state.revision &&
     state.pdfLayoutVersion === PDF_LAYOUT_VERSION &&
+    state.pdfProjectName === state.projectName &&
     servableStoredFile(state.pdfPath) !== null
   );
 }
@@ -323,7 +342,31 @@ async function regenerate(
   // stored file is the better deliverable, full stop. Nothing is lost by
   // declining, because the row stays stale and the report rebuilds the moment
   // the frames come back or a PM edits it.
-  const contentUnchanged = state.pdfRevision === state.revision;
+  //
+  // The name counts as content, and the paragraph above is why. A rename makes
+  // the stored file "say something the app does not": it puts the wrong jobsite
+  // on the cover of a document going to a general contractor. So a rename must
+  // re-render even at the cost of the missing images, exactly as a content edit
+  // does, and only a renderer change on its own still declines. Getting this
+  // wrong is not a near miss: `isFresh` would refuse this file for ever while
+  // this branch refused to replace it, so every download would re-read the
+  // document, stat every screenshot and log a warning, permanently, and the
+  // report would keep the old name anyway. Card 86bb4p7af.
+  //
+  // NULL IS "CANNOT TELL", NOT "CHANGED", and only here. `isFresh` above reads
+  // null strictly, as "built by a renderer this process cannot vouch for", and
+  // rebuilds. This branch must not, because null is what EVERY report in
+  // production holds the moment this ships: reading it as a rename would make
+  // the first download of any report with missing frames re-render without
+  // them, destroying a good deliverable to fix a name that may not even have
+  // changed. That is exactly the loss migration 0007 refused to take and this
+  // branch exists to prevent, arriving through a new door. The stored file is
+  // kept, the row stays stale, and it rebuilds the moment the frames come back
+  // or a PM edits it. Raised by CodeRabbit.
+  const nameDefinitelyChanged =
+    state.pdfProjectName !== null && state.pdfProjectName !== state.projectName;
+  const contentUnchanged =
+    state.pdfRevision === state.revision && !nameDefinitelyChanged;
   if (
     missingScreenshots.length > 0 &&
     contentUnchanged &&
@@ -392,12 +435,42 @@ async function regenerate(
   // version is a compile-time constant of the process that just did the
   // drawing, so the file on disk was produced by this build by construction.
   // The one deploy that could make it wrong replaces the process.
+  //
+  // pdfProjectName takes `document.projectName`, for the same reason
+  // `document.revision` is used above and NOT the current row: the document is
+  // what was drawn. A rename landing while pdfkit was streaming would otherwise
+  // be recorded as though this file carried it. Writing what actually went into
+  // the file leaves the column below the current name, which correctly marks it
+  // stale and rebuilds on the next request.
+  //
+  // The RAW value, never `.trim()`. pdf-generator draws the trimmed form, but
+  // `isFresh` compares this against the stored jobsite name, so trimming here
+  // would make any name with surrounding whitespace permanently unfresh and put
+  // a full render on every single download.
+  //
+  // ACCEPTED RACE, stated rather than closed. A rename landing while pdfkit is
+  // streaming means this request serves bytes carrying the OLD jobsite name,
+  // and the download route's filename came from a read taken earlier still, so
+  // the two can disagree for that one response. The row is left correctly
+  // stale, so the very next download is right. Closing it would mean re-reading
+  // freshness after every render and re-rendering on a mismatch, which is a
+  // second database round trip on every download plus a loop that a jobsite
+  // being renamed twice could keep alive. Raised by cross-model review; the
+  // trade is one wrong filename against a render loop. If it ever matters, the
+  // fix is to compare once and answer 409, not to re-render.
+  //
+  // This is the ONLY statement in the codebase that writes any of these four
+  // columns. report-pipeline.ts writes `pdfPath: null` on insert and then calls
+  // this function; leaving exactly one renderer was the point of that change,
+  // and a defensive stamp added there would be the second writer this column's
+  // migration comment warns about.
   await db
     .update(reportsTable)
     .set({
       pdfPath: targetPath,
       pdfRevision: document.revision,
       pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: document.projectName,
     })
     .where(eq(reportsTable.id, reportId));
 
@@ -448,6 +521,12 @@ async function renderOnce(reportId: number): Promise<string | null> {
         storedPath: current.pdfPath,
         revisionStale: current.pdfRevision !== current.revision,
         layoutStale: current.pdfLayoutVersion !== PDF_LAYOUT_VERSION,
+        // The third axis, and it needs naming here for the same reason the
+        // other two do: a name-stale fallback is INVISIBLE on the page it
+        // serves. The revision line matches perfectly and only the jobsite on
+        // the cover is wrong, so this field is the only place an operator can
+        // learn which axis failed to rebuild.
+        nameStale: current.pdfProjectName !== current.projectName,
       },
       "could not regenerate report PDF; serving the stale file if one exists",
     );

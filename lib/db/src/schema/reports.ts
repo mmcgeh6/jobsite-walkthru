@@ -150,6 +150,37 @@ export const reportsTable = pgTable(
     // Null never equals the constant, so each repairs itself on next download.
     // Rows rendered by the old image during a deploy window land here too.
     pdfLayoutVersion: text("pdf_layout_version"),
+
+    // The jobsite name that was DRAWN on the stored PDF, so that renaming a
+    // jobsite makes every document filed under it stale.
+    //
+    // A third axis, independent of the two above and of each other. `revision`
+    // moves when the report's own content changes; `pdf_layout_version` moves
+    // when the renderer changes; this moves when a value the report does not
+    // own changes underneath it. The name is not on this row at all, it is
+    // joined from `projects`, and until this column existed nothing here could
+    // notice it move. It is drawn on the cover and it is baked into the
+    // filename the browser saves, so a renamed jobsite otherwise served the old
+    // name for ever, from a file the freshness check called current.
+    //
+    // Deliberately NOT solved by bumping `revision` on every report in the
+    // jobsite, which is the obvious cheap alternative and is wrong twice.
+    // `revision` is the optimistic lock token that patchReport and deleteReport
+    // compare `expected_revision` against, so a rename would answer a PM whose
+    // edit form was already open with "somebody else edited this report" when
+    // nobody had. And the Dropbox sweeper treats a report whose synced revision
+    // differs as owed a delivery, so one rename would push every report in the
+    // jobsite through a fresh render and a fresh upload into the client's own
+    // storage. An exact comparison here costs one column and moves neither.
+    //
+    // Nullable permanently, same meaning as `pdf_layout_version`: a row
+    // rendered before this existed cannot say which name is on its file, and
+    // null never equals a name, so it rebuilds once on next download. There is
+    // NO BACKFILL, and adding one later would be a mistake rather than an
+    // optimisation: `SET pdf_project_name = (that project's name)` claims the
+    // stored bytes carry a name nothing has looked at. Migration 0007 did
+    // exactly that for `pdf_revision`, which is why this says so out loud.
+    pdfProjectName: text("pdf_project_name"),
   },
   // "My reports" (card 86bb0vk3r) filters the list on created_by, and both
   // "move reports between projects" (86bb0vkvw) and the project filter in

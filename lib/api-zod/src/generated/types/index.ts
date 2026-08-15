@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.12.0
+ * OpenAPI spec version: 0.13.0
  */
 
 export * from './authUser';
@@ -24,6 +24,7 @@ export * from './listReportsParams';
 export * from './listReportsSort';
 export * from './loginInput';
 export * from './project';
+export * from './projectRenameInput';
 export * from './proofreadEdit';
 export * from './proofreadEditField';
 export * from './proofreadInput';
