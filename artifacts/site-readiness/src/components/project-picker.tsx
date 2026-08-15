@@ -25,6 +25,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import {
+  idsWithSharedNames,
+  formatAddedOn,
+} from "@/lib/duplicate-project-names";
 
 // What the parent needs to send to /generate. Exactly one of the two, which
 // mirrors the API contract: the server rejects both and neither with a 400.
@@ -57,6 +61,16 @@ export function ProjectPicker({
     isError,
     refetch,
   } = useListProjects();
+
+  /**
+   * Which rows need a second line to tell them apart (card 86bbetbae).
+   *
+   * Computed over the WHOLE list rather than the filtered view, on purpose. A
+   * search narrowing the list to one "Perry's" would otherwise drop the mark
+   * from the row that is still ambiguous the moment the search is cleared, and
+   * the PM is choosing between things they can no longer both see.
+   */
+  const sharedNameIds = useMemo(() => idsWithSharedNames(projects), [projects]);
 
   // Names are not unique by design (several jobsites are called "Perry's"), so a
   // collision is legal and must not block. It is still worth surfacing, because
@@ -294,7 +308,32 @@ export function ProjectPicker({
                           )}
                           aria-hidden="true"
                         />
-                        <span className="truncate min-w-0">{project.name}</span>
+                        <span className="flex flex-col min-w-0 text-left">
+                          <span className="truncate">{project.name}</span>
+                          {sharedNameIds.has(project.id) &&
+                            formatAddedOn(project.created_at) && (
+                              /* Only on the rows that collide. On every row this
+                                 would be noise in the control a PM uses most,
+                                 and vertical space on a 390px screen.
+
+                                 The COUNT is here as well as the date because
+                                 the date alone does not always separate them:
+                                 two jobsites entered the same afternoon render
+                                 the same day. Two that share a name, a day AND
+                                 a report count are genuinely indistinguishable
+                                 from anything this screen knows, and the answer
+                                 there is the one the API contract already
+                                 gives, which is that PMs name them apart. */
+                              <span className="text-xs text-muted-foreground">
+                                Added {formatAddedOn(project.created_at)} (
+                                {project.report_count}{" "}
+                                {project.report_count === 1
+                                  ? "report"
+                                  : "reports"}
+                                )
+                              </span>
+                            )}
+                        </span>
                       </CommandItem>
                     ))}
                   </CommandGroup>

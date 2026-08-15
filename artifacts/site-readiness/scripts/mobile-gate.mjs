@@ -2100,6 +2100,195 @@ check(
   await deadPage.close();
 }
 
+// ─── Two jobsites with the same name, in the picker (card 86bbetbae) ────────
+//
+// Names are not unique BY DESIGN and the API contract says so: several distinct
+// jobsites are called "Perry's", clients must key on id, and PMs disambiguate by
+// naming. What was missing is the other half. Two rows carrying the same name
+// read identically, so a project manager choosing a jobsite for an upload was
+// choosing blind, and a report could be filed against the wrong site.
+//
+// ITS OWN PAGE AND ITS OWN STUB, rather than a colliding pair added to the
+// shared project fixture. Three assertions in the manage-jobsites section
+// depend on that list being exactly three rows, one per reachable state, and
+// widening it to make room for this would have changed what those measure.
+//
+// The fixture sends INSTANTS, matching what the server actually serialises
+// (`createdAt.toISOString()`). The shared fixture above uses date-only strings,
+// which no endpoint produces; a fixture that lies in a way the application
+// cannot is how an afternoon goes missing here.
+{
+  const dupPage = await ctx.newPage();
+  await dupPage.route("**/api/**", (route) => {
+    const url = new URL(route.request().url());
+    if (/\/api\/auth\/me$/.test(url.pathname)) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          user: { id: 3, email: "qa@example.test", name: "Dana Cruz" },
+        }),
+      });
+    }
+    if (/\/api\/projects$/.test(url.pathname)) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify([
+          {
+            id: 71,
+            name: "Perry's",
+            created_at: "2026-03-04T15:00:00.000Z",
+            report_count: 3,
+            active_upload_count: 0,
+          },
+          {
+            id: 72,
+            name: "Perry's",
+            created_at: "2026-09-12T15:00:00.000Z",
+            report_count: 1,
+            active_upload_count: 0,
+          },
+          {
+            id: 73,
+            name: "Katy Mills",
+            created_at: "2026-03-04T15:00:00.000Z",
+            report_count: 2,
+            active_upload_count: 0,
+          },
+        ]),
+      });
+    }
+    // The rest of what the home screen asks for, in the SHAPES it expects.
+    // A single catch-all returning one object shape crashed the page outright
+    // (`l.filter is not a function`) and the picker never rendered, which
+    // presents as a missing element rather than as the fixture being wrong.
+    const empty = {
+      // /api/reports is a bare ARRAY on this endpoint, not a paged envelope,
+      // which the default below already covers. Listed here only as a reminder
+      // that guessing an envelope crashed the page once.
+      "/api/jobs": [],
+      "/api/reports/owners": { owners: [], has_unowned: false },
+      "/api/reports/stats": {
+        total_reports: 0,
+        not_ready_count: 0,
+        partially_ready_count: 0,
+        complete_count: 0,
+        total_findings: 0,
+      },
+    };
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(empty[url.pathname] ?? []),
+    });
+  });
+
+  await dupPage.goto(base, { waitUntil: "networkidle" });
+  const picker = dupPage.locator("#project-picker");
+  await picker.waitFor({ state: "visible", timeout: 15000 });
+  await picker.click();
+
+  const options = dupPage.getByRole("option");
+  await options.first().waitFor({ state: "visible", timeout: 10000 });
+  const optionTexts = await options.allInnerTexts();
+  await dupPage.screenshot({ path: `${OUT}/19-duplicate-names.png` });
+
+  const colliding = optionTexts.filter((t) => /Perry's/.test(t));
+  check(
+    "two jobsites with the same name do not read the same",
+    colliding.length === 2 && colliding[0] !== colliding[1],
+    `(${JSON.stringify(colliding)})`,
+  );
+
+  // The detail is conditional, and this is what proves it rather than assuming
+  // it: a uniquely named jobsite must stay a single plain line.
+  const unique = optionTexts.find((t) => /Katy Mills/.test(t)) ?? "";
+  check(
+    "a uniquely named jobsite is left plain",
+    !/Added /.test(unique),
+    `(${JSON.stringify(unique)})`,
+  );
+
+  // The rows grew a second line. On a 390px screen that is exactly where a
+  // touch target or the column width gets broken, which jsdom cannot see.
+  const optionBoxes = await Promise.all(
+    (await options.all()).map((o) => o.boundingBox()),
+  );
+  check(
+    "the taller rows still clear the touch floor and fit the column",
+    optionBoxes.length === 3 &&
+      optionBoxes.every(
+        (b) =>
+          b &&
+          b.height >= MIN_TOUCH_TARGET_PX &&
+          b.x >= 0 &&
+          b.x + b.width <= VIEWPORT.width,
+      ),
+    `(${optionBoxes.map((b) => (b ? `${b.width.toFixed(0)}x${b.height.toFixed(0)}` : "none")).join(", ")})`,
+  );
+
+  check(
+    "no horizontal overflow with the longer rows",
+    !(await dupPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // THE DETAIL HAS TO BE READABLE, and this passes by 0.08. Measured here:
+  // rgb(102,102,102) on rgb(227,230,232) is 4.580 against the 4.50 floor, at
+  // 12px, on a phone that gets used outdoors. That margin is too thin to leave
+  // to chance, and the colour is a shared token, so this line is a canary for
+  // every muted caption in the product rather than only for this one.
+  //
+  // The background is walked UP from the text rather than read off it: the
+  // element itself is transparent, and reading a transparent background as a
+  // colour is how a contrast check reports a comfortable number about nothing.
+  const detailContrast = await dupPage.evaluate(() => {
+    const relLum = ([r, g, b]) => {
+      const f = (c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const parse = (v) => v.match(/\d+/g).slice(0, 3).map(Number);
+    const option = [...document.querySelectorAll('[role="option"]')].find((o) =>
+      /Added /.test(o.textContent ?? ""),
+    );
+    if (!option) return null;
+    const detail = [...option.querySelectorAll("span")].find((sp) =>
+      /^Added /.test(sp.textContent ?? ""),
+    );
+    if (!detail) return null;
+    let node = detail;
+    let bg = null;
+    while (node && node !== document.documentElement) {
+      const c = getComputedStyle(node).backgroundColor;
+      if (c && !/rgba\(0, 0, 0, 0\)/.test(c)) {
+        bg = c;
+        break;
+      }
+      node = node.parentElement;
+    }
+    if (!bg) return null;
+    const [hi, lo] = [
+      relLum(parse(getComputedStyle(detail).color)),
+      relLum(parse(bg)),
+    ].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  });
+  check(
+    "the disambiguating detail is readable",
+    detailContrast !== null && detailContrast >= LABEL_FLOOR,
+    detailContrast === null
+      ? "(nothing to measure)"
+      : `contrast ${detailContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
+  await dupPage.close();
+}
+
 await page.getByRole("button", { name: /edit finding 1/i }).click();
 await page.waitForTimeout(200);
 await page.getByLabel(/^location$/i).fill("West bay");
