@@ -1,0 +1,316 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  renderWithClient,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+  type FetchStub,
+} from "@/test/utils";
+import { RenameProjectSection } from "./rename-project";
+import { ManageProjectsSection } from "./manage-projects";
+import type { Project, Report } from "@workspace/api-client-react";
+
+// The two surfaces of card 86bb4p7af, tested against a stubbed fetch rather
+// than a mocked client, per the harness rule in CLAUDE.md: a real second
+// request has to arrive for a "sends the rename" assertion to mean anything.
+//
+// What each half is FOR is worth restating, because the two are easy to invert.
+// Rename is the load-bearing operation: a jobsite cannot exist without a report,
+// so a mistyped one always holds the report that created it and is therefore
+// never deletable. Remove only reaches the jobsite left empty after its reports
+// were deleted.
+
+const PROJECTS_URL = "/api/projects";
+
+function project(over: Partial<Project> = {}): Project {
+  return {
+    id: 4,
+    name: "Perry's - Cypress Wood",
+    created_at: "2026-07-01T00:00:00.000Z",
+    report_count: 3,
+    active_upload_count: 0,
+    ...over,
+  };
+}
+
+function report(over: Partial<Report> = {}): Report {
+  return {
+    id: 12,
+    project_id: 4,
+    project_name: "Perry's - Cypress Wood",
+    summary: "s",
+    overall_status: "NOT READY",
+    findings: [],
+    action_items_for_gc: [],
+    created_at: "2026-08-01T00:00:00.000Z",
+    updated_at: "2026-08-01T00:00:00.000Z",
+    revision: 1,
+    ...over,
+  } as Report;
+}
+
+let fetchStub: FetchStub;
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("renaming a project from the report it is wrong on", () => {
+  beforeEach(() => {
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([project()]);
+      }
+      return jsonResponse(project({ name: "Perry's - Cypress Wood" }));
+    });
+  });
+
+  async function openEditor() {
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+    return user;
+  }
+
+  it("names the blast radius before the tap, with the real count", async () => {
+    await openEditor();
+    // Not "renames this project": a PM renaming from one report has to know it
+    // relabels the other two as well, for everyone.
+    expect(
+      await screen.findByText(/all 3 of its reports, for everyone/i),
+    ).toBeInTheDocument();
+  });
+
+  it("offers the wrong-project escape only when other reports would move", async () => {
+    await openEditor();
+    // Rename fixes a typo. It does NOT fix "I filed this under the wrong
+    // jobsite" or "I created a duplicate", and both are expected outcomes the
+    // picker itself warns about, so the one thing worse than not fixing them is
+    // not saying so.
+    expect(
+      await screen.findByText(/filed under the wrong project/i),
+    ).toBeInTheDocument();
+  });
+
+  it("stays silent about the wrong-project case on a jobsite with one report", async () => {
+    fetchStub = stubFetch(() => jsonResponse([project({ report_count: 1 })]));
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+
+    expect(
+      await screen.findByText(/on this report, for everyone/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/filed under the wrong project/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("says Dropbox keeps the old name when the report was already delivered", async () => {
+    const user = userEvent.setup();
+    renderWithClient(
+      <RenameProjectSection
+        report={report({
+          dropbox_sync: {
+            state: "synced",
+            synced_at: "2026-08-13T10:00:00.000Z",
+          } as Report["dropbox_sync"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+
+    // The consequence that reaches outside this product entirely: the folder in
+    // the client's own Dropbox is frozen on first delivery.
+    expect(
+      await screen.findByText(/keeps the copy it already has, under the old/i),
+    ).toBeInTheDocument();
+  });
+
+  it("says the opposite when the report has not been delivered yet", async () => {
+    const user = userEvent.setup();
+    renderWithClient(
+      <RenameProjectSection
+        report={report({
+          dropbox_sync: {
+            state: "pending",
+            synced_at: null,
+          } as unknown as Report["dropbox_sync"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+
+    expect(
+      await screen.findByText(/will file under the new name/i),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing about Dropbox when no delivery is happening", async () => {
+    await openEditor();
+    // `off` and `excluded` are real states, and a caveat about a delivery that
+    // is not happening is noise on a phone.
+    expect(screen.queryByText(/dropbox/i)).not.toBeInTheDocument();
+  });
+
+  it("blocks Save with a visible reason while the name is unchanged", async () => {
+    await openEditor();
+    expect(
+      await screen.findByText(/the name has not changed/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^save$/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("blocks Save on a name that is only whitespace", async () => {
+    const user = await openEditor();
+    await user.clear(screen.getByLabelText(/project name/i));
+    await user.type(screen.getByLabelText(/project name/i), "   ");
+
+    expect(await screen.findByText(/enter a name/i)).toBeInTheDocument();
+  });
+
+  it("sends the TRIMMED name", async () => {
+    const user = await openEditor();
+    const input = screen.getByLabelText(/project name/i);
+    await user.clear(input);
+    await user.type(input, "  Perry's - Katy  ");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      const patch = fetchStub.calls.find((c) => c.method === "PATCH");
+      expect(patch).toBeDefined();
+      // Asserting the BODY, not just that a PATCH happened: a component that
+      // sent the raw value would pass every other assertion in this file.
+      expect(patch?.body).toContain("Perry's - Katy");
+      expect(patch?.body).not.toContain("  Perry's");
+    });
+  });
+
+  it("returns focus to the Rename control when the edit is cancelled", async () => {
+    const user = await openEditor();
+    await user.click(screen.getByRole("button", { name: /cancel/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /rename/i })).toHaveFocus();
+    });
+  });
+
+  it("still renders when the project list fails, rather than taking the page down", async () => {
+    // This control added a SECOND request to a page that needed one. An earlier
+    // version read `projects?.find(...)`, which threw on anything that was not
+    // an array and blanked the whole report page. The count only sharpens a
+    // sentence; losing it must not lose the report.
+    fetchStub = stubFetch(() => errorResponse(500));
+    const user = userEvent.setup();
+    renderWithClient(<RenameProjectSection report={report()} />);
+
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+    expect(
+      await screen.findByText(/renames this project everywhere it appears/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("managing the project list from the dashboard", () => {
+  const noop = () => {};
+
+  async function openPanel(projects: Project[]) {
+    fetchStub = stubFetch((url, init) => {
+      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
+        return jsonResponse(projects);
+      }
+      return new Response(null, { status: 204 });
+    });
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={noop} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    return user;
+  }
+
+  it("refuses to remove a project that has reports, and says how many", async () => {
+    await openPanel([project({ report_count: 3 })]);
+
+    expect(await screen.findByText(/3 reports/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /remove/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("offers a way from the refusal to the reports that caused it", async () => {
+    const shown: number[] = [];
+    fetchStub = stubFetch(() => jsonResponse([project({ report_count: 3 })]));
+    const user = userEvent.setup();
+    renderWithClient(
+      <ManageProjectsSection onShowProject={(id) => shown.push(id)} />,
+    );
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+    await user.click(await screen.findByRole("button", { name: /show them/i }));
+
+    // The whole path from "I cannot remove this" to "here is where you rename
+    // it", which is otherwise the PM's memory.
+    expect(shown).toEqual([4]);
+  });
+
+  it("blames the UPLOAD, not reports, when an upload is what blocks it", async () => {
+    await openPanel([project({ report_count: 0, active_upload_count: 1 })]);
+
+    // The failure this separation exists to prevent: sending a PM to hunt for
+    // reports that are not there. report_jobs.project_id is RESTRICT too, so a
+    // control enabled on the report count alone would offer a removal the
+    // server then refuses.
+    expect(
+      await screen.findByText(/upload for this project is still processing/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/reports\./i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /remove/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("takes two taps to remove an empty project, and sends nothing on the first", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+
+    expect(
+      await screen.findByText(/this cannot be undone/i),
+    ).toBeInTheDocument();
+    // The world, not the button state: a first tap that had already sent the
+    // request would look identical from the confirmation's point of view.
+    expect(fetchStub.calls.some((c) => c.method === "DELETE")).toBe(false);
+  });
+
+  it("sends the removal on the second tap", async () => {
+    const user = await openPanel([
+      project({ report_count: 0, active_upload_count: 0 }),
+    ]);
+    await user.click(await screen.findByRole("button", { name: /remove/i }));
+    const confirm = await screen.findByRole("button", { name: /^remove$/i });
+    await user.click(confirm);
+
+    await waitFor(() => {
+      const del = fetchStub.calls.find((c) => c.method === "DELETE");
+      expect(del?.url).toContain("/api/projects/4");
+    });
+  });
+
+  it("offers a Retry when the list cannot be loaded", async () => {
+    fetchStub = stubFetch(() => errorResponse(500));
+    const user = userEvent.setup();
+    renderWithClient(<ManageProjectsSection onShowProject={noop} />);
+    await user.click(screen.getByRole("button", { name: /manage projects/i }));
+
+    // The failure mode here is jobsite cellular, so the copy names it and the
+    // control is a real way out rather than a dead end.
+    expect(await screen.findByText(/check your signal/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+  });
+});

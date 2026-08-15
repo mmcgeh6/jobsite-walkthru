@@ -28,6 +28,7 @@ import {
 import { StatusBadge } from "@/components/status-badge";
 import { DropboxDelivery } from "@/components/dropbox-delivery";
 import { DeleteReportSection } from "@/components/delete-report";
+import { RenameProjectSection } from "@/components/rename-project";
 import {
   ActionItemsEditor,
   AddFindingSection,
@@ -357,6 +358,11 @@ export function ReportDetail() {
                   read-only page dropped the row entirely, which is fine to
                   read and impossible to edit: a PM correcting a date the model
                   missed had nothing to click. */}
+              {/* Above the rest of the metadata, because the jobsite name is
+                  the thing a PM checks first when a report looks wrong, and
+                  because it is the only value in this panel that belongs to
+                  something other than this report. */}
+              <RenameProjectSection report={report} />
               <div>
                 <span className="text-muted-foreground uppercase text-xs block mb-1">
                   Walkthrough Date

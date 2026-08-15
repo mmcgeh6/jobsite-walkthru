@@ -48,9 +48,16 @@ const PROJECT_ANY = "all";
 /**
  * How long the project and owner option lists stay fresh.
  *
- * Both change only when a report or a project is created, and job-status-panel
+ * They change when a report or a project is created, and job-status-panel
  * invalidates both keys at exactly that moment. Without this they are stale on
  * arrival, so every window focus on a phone re-issues them alongside the list.
+ *
+ * Creation stopped being the only moment on card 86bb4p7af: a project can now
+ * be RENAMED and DELETED, and either leaves this list holding a name that no
+ * longer exists, for up to five minutes, on the one control a PM uses to find a
+ * report. Both operations invalidate listProjects themselves, which is what
+ * keeps this staleTime safe. Do not add a third writer without doing the same;
+ * this comment said "only when created" for exactly one card too long.
  */
 const OPTIONS_STALE_TIME_MS = 5 * 60 * 1000;
 
