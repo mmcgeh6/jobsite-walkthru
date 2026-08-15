@@ -1115,6 +1115,22 @@ await page
     `(${states.map((s) => (s.box ? `${s.box.width.toFixed(0)}x${s.box.height.toFixed(0)}` : "none")).join(", ")})`,
   );
 
+  // THE TAP HAS TO REACH THE CONTROL. Raised by cross-model review, and it is
+  // the half a vitest test cannot hold: those tests prove the handler's early
+  // return refuses the write, which stays true if the utility that disables
+  // pointer events is put back. With it back the control is 44px and silently
+  // eats the touch, giving no press tint and no movement, which reads as a
+  // broken app rather than a refusal. Computed style in a real browser is the
+  // only place that distinction exists.
+  const pointerEvents = await removes.evaluateAll((els) =>
+    els.map((el) => getComputedStyle(el).pointerEvents),
+  );
+  check(
+    "a refusing Remove still receives the tap rather than swallowing it",
+    pointerEvents.every((v) => v !== "none"),
+    `(${pointerEvents.join(", ")})`,
+  );
+
   // The escape hatch from "I cannot remove this" to the reports that block it.
   const show = page
     .getByRole("button", { name: /show these reports/i })
@@ -1310,6 +1326,13 @@ check(
     "the refused Save names the reason it refuses",
     Boolean(await save.getAttribute("aria-describedby")),
     `(aria-disabled=${await save.getAttribute("aria-disabled")}, describedby=${(await save.getAttribute("aria-describedby")) ?? "NONE"})`,
+  );
+
+  check(
+    "the refused Save still receives the tap rather than swallowing it",
+    (await save.evaluate((el) => getComputedStyle(el).pointerEvents)) !==
+      "none",
+    `(${await save.evaluate((el) => getComputedStyle(el).pointerEvents)})`,
   );
 
   const saveBox = await save.boundingBox();

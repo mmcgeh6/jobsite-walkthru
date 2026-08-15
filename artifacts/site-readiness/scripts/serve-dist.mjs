@@ -71,6 +71,21 @@ export function resolveFile(dist, pathname) {
   if (!fs.existsSync(candidate) || fs.statSync(candidate).isDirectory()) {
     return { file: path.join(dist, "index.html"), clamped: false };
   }
+
+  // The check above is LEXICAL: it compares strings and never touches the
+  // filesystem, so a symlink sitting inside dist and pointing outside it passes
+  // every one of those conditions and then gets followed by the read below.
+  // lstat rather than stat, because stat resolves the link and would report the
+  // target. Vite emits no symlinks into a build, so this refuses nothing real.
+  //
+  // Deliberately NOT solved with realpath on the candidate alone: dist is
+  // compared lexically, so realpath-ing one side and not the other makes every
+  // request mismatch on a machine where any parent directory is a link, the
+  // whole build falls through to the shell, the JS bundle ships as text/html
+  // and the gate fails around a hundred assertions with no obvious cause.
+  if (fs.lstatSync(candidate).isSymbolicLink()) {
+    return { file: path.join(dist, "index.html"), clamped: true };
+  }
   return { file: candidate, clamped: false };
 }
 

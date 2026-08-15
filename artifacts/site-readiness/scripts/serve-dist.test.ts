@@ -60,6 +60,10 @@ beforeAll(async () => {
   // less precise: without the separator in the check, this file is unreachable.
   fs.writeFileSync(path.join(DIST, "..legit.js"), DOTDOT_NAME);
   fs.writeFileSync(path.join(root, "secret.txt"), SECRET);
+  // A symlink INSIDE the build folder pointing outside it. The lexical check
+  // approves this path completely: it never touches the filesystem, so the
+  // string looks like a normal file in dist. Only lstat catches it.
+  fs.symlinkSync(path.join(root, "secret.txt"), path.join(DIST, "leak.txt"));
   fs.mkdirSync(path.join(root, "dist-evil"));
   fs.writeFileSync(path.join(root, "dist-evil", "secret.txt"), SIBLING);
 
@@ -103,6 +107,15 @@ describe("the escape is refused, and the bytes prove it", () => {
     // and this case documents why.
     const { body } = await get("/../secret.txt");
     expect(body).toBe(SHELL);
+  });
+
+  it("a symlink inside the build folder is not followed out of it", async () => {
+    // Raised by cross-model review. The four lexical conditions all pass here,
+    // because the path really is inside dist; the escape happens when the read
+    // follows the link. A guard that only compares strings cannot see it.
+    const { body } = await get("/leak.txt");
+    expect(body).toBe(SHELL);
+    expect(body).not.toBe(SECRET);
   });
 
   it("an absolute-looking path does not escape", async () => {
@@ -170,6 +183,10 @@ describe("resolveFile reports WHICH rule fired", () => {
 
   it("flags the empty relative path as clamped", () => {
     expect(resolveFile(DIST, "/").clamped).toBe(true);
+  });
+
+  it("flags a symlink out of the tree as clamped, not as a fallback", () => {
+    expect(resolveFile(DIST, "/leak.txt").clamped).toBe(true);
   });
 
   it("flags a malformed sequence as clamped", () => {
