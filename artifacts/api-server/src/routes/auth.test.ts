@@ -75,6 +75,9 @@ vi.mock("@workspace/db", () => {
       delete: () => c,
       update: () => c,
       transaction: async (fn: (tx: unknown) => unknown) => fn(c),
+      // Built at module load by routes/projects.ts, so its absence fails this
+      // whole suite's import rather than a test.
+      $count: () => ({}),
     },
     usersTable: {},
     sessionsTable: {},

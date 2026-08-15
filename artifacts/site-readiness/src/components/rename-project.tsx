@@ -239,14 +239,24 @@ export function RenameProjectSection({ report }: { report: Report }) {
           )}
           {/* Dropbox, branched on what this report's delivery actually is. A
             caveat about a delivery that is not happening is noise on a phone,
-            so the `off` and `excluded` states get nothing. */}
+            so the `off` and `excluded` states get nothing.
+
+            The undelivered line says "unless a delivery is already under way"
+            because that is a real race rather than a hedge: the sweeper reads
+            the jobsite name when it picks a report up and freezes the Dropbox
+            folder from that value after it claims, so a rename landing in
+            between files under the OLD name anyway. A flat "it will file under
+            the new name" is false in exactly that window, and it is the same
+            window deleteReport's own copy already declines to pretend away.
+            Raised by cross-model review. */}
           {delivered ? (
             <p className="text-muted-foreground">
               Dropbox keeps the copy it already has, under the old name.
             </p>
           ) : queued ? (
             <p className="text-muted-foreground">
-              Not sent to Dropbox yet, so it will file under the new name.
+              Not sent to Dropbox yet. The new name reaches it unless a delivery
+              is already under way.
             </p>
           ) : null}
         </div>

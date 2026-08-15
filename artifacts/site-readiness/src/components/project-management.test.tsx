@@ -144,7 +144,7 @@ describe("renaming a project from the report it is wrong on", () => {
     await user.click(await screen.findByRole("button", { name: /rename/i }));
 
     expect(
-      await screen.findByText(/will file under the new name/i),
+      await screen.findByText(/new name reaches it unless a delivery/i),
     ).toBeInTheDocument();
   });
 
@@ -237,10 +237,28 @@ describe("renaming a project from the report it is wrong on", () => {
 describe("managing the project list from the dashboard", () => {
   const noop = () => {};
 
+  /**
+   * The stub REMOVES the project on a successful DELETE, so a later GET
+   * describes a different world.
+   *
+   * An earlier version returned the same list for ever. Every assertion here
+   * still passed, including one whose name said "the row it happened on is
+   * gone", while the row stayed on screen: the component invalidates the list,
+   * the refetch returns the deleted project, and nothing noticed. A fixture
+   * that cannot change is a fixture that excuses the invalidation it exists to
+   * prove. Caught by cross-model review.
+   */
   async function openPanel(projects: Project[]) {
+    let live = [...projects];
     fetchStub = stubFetch((url, init) => {
-      if (url.startsWith(PROJECTS_URL) && (init?.method ?? "GET") === "GET") {
-        return jsonResponse(projects);
+      const method = init?.method ?? "GET";
+      if (url.startsWith(PROJECTS_URL) && method === "GET") {
+        return jsonResponse(live);
+      }
+      if (method === "DELETE") {
+        const id = Number(url.split("/").pop());
+        live = live.filter((p) => p.id !== id);
+        return new Response(null, { status: 204 });
       }
       return new Response(null, { status: 204 });
     });
@@ -333,6 +351,13 @@ describe("managing the project list from the dashboard", () => {
       expect(document.querySelector('[aria-live="polite"]')?.textContent).toBe(
         "Removed Perry's - Cypress Wood.",
       );
+    });
+    // And the row really is gone, which is the half the announcement claims.
+    // Asserting only the text passes against a component that never refetches.
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Perry's - Cypress Wood"),
+      ).not.toBeInTheDocument();
     });
   });
 

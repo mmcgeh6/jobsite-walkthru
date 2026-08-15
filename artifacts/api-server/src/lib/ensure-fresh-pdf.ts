@@ -436,6 +436,17 @@ async function regenerate(
   // would make any name with surrounding whitespace permanently unfresh and put
   // a full render on every single download.
   //
+  // ACCEPTED RACE, stated rather than closed. A rename landing while pdfkit is
+  // streaming means this request serves bytes carrying the OLD jobsite name,
+  // and the download route's filename came from a read taken earlier still, so
+  // the two can disagree for that one response. The row is left correctly
+  // stale, so the very next download is right. Closing it would mean re-reading
+  // freshness after every render and re-rendering on a mismatch, which is a
+  // second database round trip on every download plus a loop that a jobsite
+  // being renamed twice could keep alive. Raised by cross-model review; the
+  // trade is one wrong filename against a render loop. If it ever matters, the
+  // fix is to compare once and answer 409, not to re-render.
+  //
   // This is the ONLY statement in the codebase that writes any of these four
   // columns. report-pipeline.ts writes `pdfPath: null` on insert and then calls
   // this function; leaving exactly one renderer was the point of that change,
@@ -498,6 +509,12 @@ async function renderOnce(reportId: number): Promise<string | null> {
         storedPath: current.pdfPath,
         revisionStale: current.pdfRevision !== current.revision,
         layoutStale: current.pdfLayoutVersion !== PDF_LAYOUT_VERSION,
+        // The third axis, and it needs naming here for the same reason the
+        // other two do: a name-stale fallback is INVISIBLE on the page it
+        // serves. The revision line matches perfectly and only the jobsite on
+        // the cover is wrong, so this field is the only place an operator can
+        // learn which axis failed to rebuild.
+        nameStale: current.pdfProjectName !== current.projectName,
       },
       "could not regenerate report PDF; serving the stale file if one exists",
     );

@@ -5,7 +5,7 @@ import {
   reportsTable,
   reportJobsTable,
 } from "@workspace/db";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { RenameProjectBody } from "@workspace/api-zod";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { parsePathId } from "../lib/route-params";
@@ -16,10 +16,10 @@ const router = Router();
 /**
  * The two foreign keys that can refuse a project delete.
  *
- * Both are `ON DELETE restrict`, so Postgres raises 23503 for either and the
- * ONLY thing that distinguishes them is this name. The messages are identical
- * in shape, and telling a PM that reports are in the way when the real blocker
- * is a stuck upload sends them looking for something that does not exist.
+ * Both are `ON DELETE restrict`, so a refusal from either is the same SQLSTATE
+ * and the ONLY thing that distinguishes them is this name. Telling a PM that
+ * reports are in the way when the real blocker is a stuck upload sends them
+ * looking for something that does not exist.
  *
  * Written as constants and asserted in `projects.test.ts` against the migration
  * files, because a name typed from memory would be wrong in the direction that
@@ -40,37 +40,39 @@ const REPORT_JOBS_FK = "report_jobs_project_id_projects_id_fk";
 const ACTIVE_JOB_STATUSES = ["queued", "running"] as const;
 
 /**
- * Counts as SCALAR SUBQUERIES, never as joins.
+ * Counts as CORRELATED SUBQUERIES, built with `db.$count`, never as joins and
+ * never as a hand-written `sql` template.
  *
- * Joining `reports` and `report_jobs` onto `projects` in one statement
- * multiplies them: a jobsite with 3 reports and 2 job rows would report 6 and
- * 6. `count(DISTINCT ...)` would also work and is harder to read. This is
- * invisible to any test that seeds one of each, which is why `projects.test.ts`
- * seeds TWO of each and asserts 2 and 2.
+ * Two independent traps, and the second one is why this is not a raw template.
  *
- * Cast to int because `count()` is bigint, and node-postgres hands bigint back
- * as a STRING. Without the cast the contract says integer and the wire carries
- * "3", which no consumer would notice until it compared one.
+ * ONE. Joining `reports` and `report_jobs` onto `projects` in a single
+ * statement multiplies them: a jobsite with 3 reports and 2 job rows reports 6
+ * and 6. Subqueries do not. This is invisible to any test that seeds one of
+ * each, which is why the live suite seeds TWO of each.
+ *
+ * TWO, and this shipped before it was caught. drizzle renders a column
+ * reference inside a raw `sql` template UNQUALIFIED. Written by hand as
+ * `where ${reportJobsTable.projectId} = ${projectsTable.id}`, the statement came
+ * out as `where "project_id" = "id"`, and inside the subquery BOTH names
+ * resolve to the subquery's own table. So it counted reports whose project_id
+ * happened to equal their own id: two reports on project 1 counted as one, and
+ * the number was plausible enough to read as correct in production. `$count`
+ * emits `where "reports"."project_id" = "projects"."id"`, which is the whole
+ * difference. `projects-count-sql.test.ts` renders both statements and fails on
+ * an unqualified comparison, because nothing else can see this.
  */
-const reportCount = sql<number>`cast((
-  select count(*) from ${reportsTable}
-   where ${reportsTable.projectId} = ${projectsTable.id}
-) as int)`;
+const reportCount = db.$count(
+  reportsTable,
+  eq(reportsTable.projectId, projectsTable.id),
+);
 
-// `sql.join`, not the array interpolated directly. Dropping an array into a
-// template gives drizzle one parameter holding a Postgres array, so the
-// statement becomes `status in $1` and matches nothing; the count comes back 0
-// for every jobsite and the delete control is offered on one that will refuse.
-// Note that these fragments are built at MODULE LOAD, not per request, so a
-// mistake here fails the import of this file rather than one route.
-const activeUploadCount = sql<number>`cast((
-  select count(*) from ${reportJobsTable}
-   where ${reportJobsTable.projectId} = ${projectsTable.id}
-     and ${reportJobsTable.status} in (${sql.join(
-       ACTIVE_JOB_STATUSES.map((status) => sql`${status}`),
-       sql`, `,
-     )})
-) as int)`;
+const activeUploadCount = db.$count(
+  reportJobsTable,
+  and(
+    eq(reportJobsTable.projectId, projectsTable.id),
+    inArray(reportJobsTable.status, [...ACTIVE_JOB_STATUSES]),
+  ),
+);
 
 const projectColumns = {
   id: projectsTable.id,
@@ -158,17 +160,42 @@ router.patch(
         return;
       }
 
-      // Read the old name in the same statement that replaces it, rather than
-      // before it. This is the only record of what the jobsite used to be
-      // called: the column is overwritten, and the audit line below is the one
-      // place a person can later find out what a report's cover used to say.
-      const [renamed] = await db
-        .update(projectsTable)
-        .set({ name: parsed.name })
-        .where(eq(projectsTable.id, projectId))
-        .returning({ id: projectsTable.id, name: projectsTable.name });
+      // One transaction for three statements, and each is here for its own
+      // reason.
+      //
+      // The OLD NAME is read first because Postgres cannot return it: RETURNING
+      // yields the row after the update. It is the only record of what the
+      // jobsite used to be called, since the column is overwritten, and the
+      // audit line below is the one place a person can later find out what a
+      // report's cover used to say. An earlier version of this comment claimed
+      // the update itself preserved it, which was simply false; caught by
+      // cross-model review.
+      //
+      // The COUNTS are read inside the same transaction rather than after it.
+      // Read afterwards, a concurrent delete landing in between returns no row,
+      // and the route then answers 500 for a rename that actually committed.
+      const outcome = await db.transaction(async (tx) => {
+        const [before] = await tx
+          .select({ name: projectsTable.name })
+          .from(projectsTable)
+          .where(eq(projectsTable.id, projectId));
 
-      if (!renamed) {
+        if (!before) return null;
+
+        await tx
+          .update(projectsTable)
+          .set({ name: parsed.name })
+          .where(eq(projectsTable.id, projectId));
+
+        const [withCounts] = await tx
+          .select(projectColumns)
+          .from(projectsTable)
+          .where(eq(projectsTable.id, projectId));
+
+        return { previousName: before.name, withCounts };
+      });
+
+      if (!outcome) {
         // A plain 404, unlike deleteReport which folds this into a 409. There
         // is no revision on a project, so there is no stale-token case to be
         // confused with: the jobsite is simply not there.
@@ -176,26 +203,22 @@ router.patch(
         return;
       }
 
-      const [withCounts] = await db
-        .select(projectColumns)
-        .from(projectsTable)
-        .where(eq(projectsTable.id, projectId));
-
       req.log.info(
         {
           projectId,
           renamedBy: req.user?.id ?? null,
+          previousName: outcome.previousName,
           newName: parsed.name,
           // How many stored PDFs this just invalidated. Not "how many were
           // rebuilt": nothing is rebuilt here, each one is redrawn lazily the
           // next time somebody downloads it, and a jobsite whose reports nobody
           // opens costs nothing.
-          reportsAffected: withCounts?.reportCount ?? 0,
+          reportsAffected: outcome.withCounts.reportCount,
         },
         "renamed a project",
       );
 
-      res.json(projectResponse(withCounts));
+      res.json(projectResponse(outcome.withCounts));
     } catch (err) {
       req.log.error({ err, projectId }, "Failed to rename project");
       res.status(500).json({ error: "Failed to rename project" });
@@ -219,14 +242,59 @@ class RollbackWith extends Error {
   }
 }
 
-/** The constraint name off a pg error, without casting an `unknown`. */
+/**
+ * The two SQLSTATEs a refusal can arrive as, and getting this wrong is silent.
+ *
+ * `23503` is foreign_key_violation, which is the one everybody reaches for.
+ * `23001` is restrict_violation, and it is what Postgres actually raises for an
+ * explicit `ON DELETE RESTRICT` because that is checked immediately rather than
+ * at the end of the statement. Both of this route's foreign keys are RESTRICT,
+ * so `23001` is the code every real refusal carries and `23503` is the one that
+ * never fires today.
+ *
+ * Accepting only `23503` was shipped and measured: every 409 fell through to a
+ * 500 saying "Failed to delete project", so the whole point of the operation,
+ * telling a PM WHY it refused, did not work at all. Nothing under `pnpm test`
+ * could see it, because the fake database raises whatever the fixture says and
+ * the fixture said 23503. Found by running the real route against a real
+ * driver; `projects.live-test.ts` is what keeps it fixed, and the fixture in
+ * `projects.test.ts` now uses the code Postgres really sends.
+ *
+ * Both are accepted rather than just the one that fires, because a future
+ * migration that recreates either key as NO ACTION would move it to 23503 and
+ * the failure would be exactly this again.
+ */
+const REFUSAL_CODES = new Set(["23001", "23503"]);
+
+/**
+ * The constraint name off a refusal, WALKING THE CAUSE CHAIN.
+ *
+ * drizzle wraps what the driver threw. What arrives here is a plain `Error`
+ * reading "Failed query: delete from ..." with no `code` and no `constraint`,
+ * and the real `pg` `DatabaseError` hangs off `.cause`. Reading only the top
+ * error therefore finds nothing, and every refusal answers 500.
+ *
+ * That is measured, not defensive, and it is worth stating because a review of
+ * this change asserted the opposite: that drizzle's node-postgres session never
+ * wraps and the raw error propagates. True of some versions, false of the one
+ * installed here. `projects.live-test.ts` is what settled it, by running the
+ * real route against a real driver.
+ *
+ * Bounded rather than a `while (err.cause)`: a cycle in a cause chain is rare
+ * but a hang in an error path is worse than a missed 409.
+ */
 function violatedConstraint(err: unknown): string | null {
-  if (typeof err !== "object" || err === null) return null;
-  if (!("code" in err) || (err as { code?: unknown }).code !== "23503") {
-    return null;
+  let current: unknown = err;
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (typeof current !== "object" || current === null) return null;
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && REFUSAL_CODES.has(code)) {
+      const constraint = (current as { constraint?: unknown }).constraint;
+      return typeof constraint === "string" ? constraint : null;
+    }
+    current = (current as { cause?: unknown }).cause;
   }
-  const constraint = (err as { constraint?: unknown }).constraint;
-  return typeof constraint === "string" ? constraint : null;
+  return null;
 }
 
 // DELETE /api/projects/:projectId

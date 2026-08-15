@@ -8,6 +8,7 @@ import {
   useDeleteProject,
   getListProjectsQueryKey,
   getListReportsQueryKey,
+  getListReportJobsQueryKey,
   type Project,
 } from "@workspace/api-client-react";
 
@@ -184,6 +185,17 @@ function ProjectRow({
 
   const { mutate, isPending, isError, error, reset } = useDeleteProject({
     mutation: {
+      onError: (err) => {
+        // A 404 is the server saying somebody else already removed it. That is
+        // new information about the world, so the list has to refetch: telling
+        // a PM "this was already removed" while the row stays on screen with a
+        // live Remove button is worse than not telling them.
+        if (isNotFound(err)) {
+          queryClient.invalidateQueries({
+            queryKey: getListProjectsQueryKey(),
+          });
+        }
+      },
       onSuccess: () => {
         // The picker and the filter bar both offer this name, and neither is
         // this component. The filter bar in particular holds its options behind
@@ -191,6 +203,13 @@ function ProjectRow({
         // that no longer exists.
         queryClient.invalidateQueries({ queryKey: getListProjectsQueryKey() });
         queryClient.invalidateQueries({ queryKey: getListReportsQueryKey() });
+        // The removal also sweeps this project's FAILED uploads, server side.
+        // Without this the upload panel keeps offering a row the server has
+        // already deleted, and dismissing it answers 404. Easy to miss because
+        // that panel is a different component and usually off screen.
+        queryClient.invalidateQueries({
+          queryKey: getListReportJobsQueryKey(),
+        });
         onRemoved(project.name);
       },
     },

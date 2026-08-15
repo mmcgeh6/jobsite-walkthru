@@ -17,10 +17,18 @@ import path from "path";
 //
 // It is NOT enough for anything the database itself decides: whether the two
 // count subqueries multiply each other, whether those constraint names exist,
-// whether a failed job row really goes with its project. Those are verified
-// against a real driver by the local-stack harness, and the constraint names
-// are additionally pinned against the migration files below so a rename in a
-// future migration cannot pass unnoticed.
+// whether a failed job row really goes with its project. Those live in
+// `projects.live-test.ts`, which does NOT run under `pnpm test` and is not
+// meant to: it needs a database, so it runs from
+// `scripts/projects-live-gate.mjs`, listed with the other manual gates in
+// CLAUDE.md. That is a deliberate split, not missing coverage, and it is worth
+// knowing that the gate found THREE bugs this file was green over: the wrong
+// SQLSTATE for a RESTRICT refusal, drizzle wrapping the driver error, and a
+// correlated subquery rendering unqualified.
+//
+// The constraint names are additionally pinned against the migration files
+// below, so a rename in a future migration cannot pass unnoticed even without
+// the gate.
 
 let queryResults: unknown[][] = [];
 let queryIndex = 0;
@@ -111,6 +119,12 @@ vi.mock("@workspace/db", () => {
     resolve(queryResults[queryIndex++] ?? []);
   };
   const db = c as unknown as Record<string, unknown>;
+  // `$count` builds the two correlated count subqueries at MODULE LOAD, so a
+  // mock without it fails the import of the route rather than one test. The
+  // shape it returns does not matter here: results come from `queryResults`,
+  // and what the statement actually renders is pinned by
+  // `projects-count-sql.test.ts` and executed by the live gate.
+  db.$count = () => ({ __col: "count" });
   // The transaction runs its callback against the same chain, and rethrows so
   // the route's own .catch sees whatever the callback threw. That is the whole
   // contract the route depends on.
@@ -166,10 +180,20 @@ beforeEach(() => {
   logCalls.length = 0;
 });
 
-/** A 23503 shaped the way node-postgres shapes one. */
-function foreignKeyViolation(constraint: string) {
+/**
+ * A refusal shaped the way node-postgres shapes one.
+ *
+ * The default code is `23001`, restrict_violation, which is what Postgres
+ * ACTUALLY raises for an explicit `ON DELETE RESTRICT` and therefore the only
+ * one either of this route's foreign keys can produce. This fixture used to say
+ * `23503` and every test here passed while the real route answered 500 to every
+ * refusal, because a fake database raises whatever the fixture invents. Verified
+ * against a real driver in `projects.live-test.ts`; the code here is pinned to
+ * what that measured.
+ */
+function foreignKeyViolation(constraint: string, code = "23001") {
   return Object.assign(new Error("update or delete on table violates"), {
-    code: "23503",
+    code,
     constraint,
     table: "projects",
   });
@@ -239,7 +263,12 @@ describe("GET /api/projects", () => {
 });
 
 describe("PATCH /api/projects/:projectId", () => {
-  const renamed = [{ id: 4, name: "Perry's - Cypress Wood" }];
+  // Three statements, in one transaction: read the OLD name (Postgres cannot
+  // return it, RETURNING yields the row after the update), update, then read
+  // the counts. The scripted results are positional, so this list IS the
+  // statement order.
+  const before = [{ name: "Perrys - Cyprus Wood" }];
+  const updated: unknown[] = [];
   const withCounts = [
     {
       id: 4,
@@ -249,9 +278,10 @@ describe("PATCH /api/projects/:projectId", () => {
       activeUploadCount: 0,
     },
   ];
+  const renameFlow = [before, updated, withCounts];
 
   it("stores the TRIMMED name and answers with the refreshed counts", async () => {
-    queryResults = [renamed, withCounts];
+    queryResults = renameFlow;
 
     const res = await request(app)
       .patch("/4")
@@ -274,7 +304,7 @@ describe("PATCH /api/projects/:projectId", () => {
   it("measures the 120 limit on the TRIMMED value, so leading spaces do not buy length", async () => {
     // 118 spaces plus 3 characters: over the cap raw, under it trimmed. The
     // version that measures the raw string rejects this.
-    queryResults = [renamed, withCounts];
+    queryResults = renameFlow;
 
     const res = await request(app)
       .patch("/4")
@@ -300,6 +330,7 @@ describe("PATCH /api/projects/:projectId", () => {
   });
 
   it("answers 404 rather than 409 when the jobsite is not there", async () => {
+    // The FIRST statement finds nothing, so the update never runs.
     queryResults = [[]];
 
     const res = await request(app).patch("/4").send({ name: "Fine" });
@@ -308,7 +339,7 @@ describe("PATCH /api/projects/:projectId", () => {
   });
 
   it("NEVER touches reports: the statement names projects and nothing else", async () => {
-    queryResults = [renamed, withCounts];
+    queryResults = renameFlow;
 
     await request(app).patch("/4").send({ name: "Fine" });
 
@@ -321,7 +352,7 @@ describe("PATCH /api/projects/:projectId", () => {
   });
 
   it("records how many stored PDFs it invalidated", async () => {
-    queryResults = [renamed, withCounts];
+    queryResults = renameFlow;
 
     await request(app).patch("/4").send({ name: "Fine" });
 
@@ -330,6 +361,7 @@ describe("PATCH /api/projects/:projectId", () => {
     expect(line?.payload).toMatchObject({
       projectId: 4,
       renamedBy: 7,
+      previousName: "Perrys - Cyprus Wood",
       newName: "Fine",
       reportsAffected: 3,
     });
@@ -379,6 +411,18 @@ describe("DELETE /api/projects/:projectId", () => {
     // The failure this separation exists to prevent: sending a PM to look for
     // reports that are not there.
     expect(res.body.error).not.toContain("reports");
+  });
+
+  it("also handles 23503, in case a future migration makes either key NO ACTION", async () => {
+    queryResults = [[]];
+    throwOnDelete = foreignKeyViolation(
+      "reports_project_id_projects_id_fk",
+      "23503",
+    );
+
+    const res = await request(app).delete("/4");
+
+    expect(res.status).toBe(409);
   });
 
   it("does NOT claim reports exist when an unknown constraint refuses", async () => {
