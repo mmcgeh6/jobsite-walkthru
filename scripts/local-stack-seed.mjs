@@ -196,14 +196,27 @@ const { RESOLVED, client } = (() => {
         `  The value is not repeated here: it may carry a password.`,
     );
   }
-  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
-    // The scheme is NOT echoed either. In the exact case this catches, a
-    // string pasted without its `postgres://` prefix, the "scheme" node parses
-    // out is the USERNAME.
+  // THE PREFIX AND THE HOST, not `parsed.protocol`. Checking the protocol
+  // alone was a half-fix and a red team walked straight through it: ONE MISSING
+  // SLASH keeps the protocol intact and moves the whole authority into the path.
+  //
+  //   postgres:/tme_user:hunter2@dpg-abc.oregon-postgres.render.com:5432/db
+  //     parsed.protocol  ->  "postgres:"   (passes a protocol check)
+  //     parsed.host      ->  ""
+  //     pg resolves      ->  "localhost"   (its own default)
+  //
+  // which is the same reassuring-localhost failure as the no-scheme paste, one
+  // slash away from a correct Render URL, and it printed the whole password.
+  // Requiring a host also refuses `postgres:///db`, which silently resolved to
+  // loopback on pg's default port rather than the stack's.
+  //
+  // Nothing from the value is echoed. In these failures the parts node hands
+  // back are the pasted USERNAME and PASSWORD.
+  if (!/^postgres(ql)?:\/\//i.test(DATABASE_URL) || parsed.host === "") {
     die(
-      `LOCAL_STACK_DATABASE_URL must start with postgres:// or postgresql://.\n` +
-        `  Without a scheme, pg falls back to its own defaults, so this guard\n` +
-        `  would approve a string that actually names a remote host.`,
+      `LOCAL_STACK_DATABASE_URL must start with postgres:// or postgresql://\n` +
+        `  and name a host. Without both, pg falls back to its own defaults, so\n` +
+        `  this guard would approve a string that actually names a remote one.`,
     );
   }
   let built;
@@ -211,9 +224,11 @@ const { RESOLVED, client } = (() => {
     built = new Client({
       connectionString: DATABASE_URL,
       // Bounds the connect itself. A host that DROPs rather than refuses would
-      // otherwise never reject, and the suite's per-process timeout would be
-      // the only thing that ever noticed.
-      connectionTimeoutMillis: 10_000,
+      // otherwise never reject. Kept BELOW the per-process timeout the test
+      // harness uses (4s), so this message is what a developer sees rather than
+      // a SIGTERM with no explanation; loopback needs milliseconds, so the only
+      // thing this shortens is the wait for bad news.
+      connectionTimeoutMillis: 3_000,
     });
   } catch (err) {
     die(`could not read the connection settings: ${err.message}`);
@@ -312,8 +327,21 @@ const FINDINGS = [
 try {
   await client.connect();
 } catch (err) {
+  /**
+   * FLATTENED, because `err.message` is the EMPTY STRING for the most common
+   * failure on a dual-stack machine.
+   *
+   * Where `localhost` resolves to both ::1 and 127.0.0.1 (stock macOS and stock
+   * Debian; not this WSL box and not GitHub's ubuntu runners), Node's Happy
+   * Eyeballs rejects with an AggregateError whose own message is empty and
+   * whose per-address reasons live only on `.errors`. Unflattened, a developer
+   * whose stack is simply not running was told
+   * "Is scripts/local-stack.mjs running? ()".
+   */
+  const reason =
+    err.errors?.map((e) => e.message).join("; ") || err.message || String(err);
   die(
-    `cannot reach the database at ${describeTarget()}\n  Is scripts/local-stack.mjs running? (${err.message})`,
+    `cannot reach the database at ${describeTarget()}\n  Is scripts/local-stack.mjs running? (${reason})`,
   );
 }
 

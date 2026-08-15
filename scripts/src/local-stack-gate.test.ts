@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -23,8 +23,8 @@ const STACK = path.join(REPO_ROOT, "scripts/local-stack.mjs");
 const SEED = path.join(REPO_ROOT, "scripts/local-stack-seed.mjs");
 
 /**
- * A throwaway data directory, so no test in this file can reach the developer's
- * own stack even if the subject regresses.
+ * A throwaway data directory, so no test here can write FILES into the
+ * developer's own stack even if the subject regresses.
  *
  * CONTAINMENT, NOT TIDINESS. The seed defaults `DATA_DIR` to
  * `<repo>/.local-stack`, which is the developer's real one, and the first
@@ -33,8 +33,31 @@ const SEED = path.join(REPO_ROOT, "scripts/local-stack-seed.mjs");
  * exit earlier, which means containment rested entirely on the thing under
  * test. This is the structural half, and it is what lets a dry-run test assert
  * on the FILESYSTEM rather than on the transcript.
+ *
+ * IT CONTAINS THE FILESYSTEM AND NOT THE DATABASE, and that distinction is the
+ * whole reason the tests below that do not pass `--dry-run` also pass a
+ * `LOCAL_STACK_DATABASE_URL` on port 1. This directory only redirects the
+ * JPEGs; the default connection string still points at 127.0.0.1:55432, which
+ * is the live stack. Measured while mutation-testing this very branch: the
+ * mutant that makes the argument guard ignore an unrecognised flag ran the seed
+ * for real and put six more projects into the developer's database, because the
+ * test that exists to kill that mutant carried no database override.
  */
 const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), "local-stack-tests-"));
+
+/**
+ * A loopback address nothing can be listening on: port 1 needs root to bind.
+ * Passes the seed's loopback guard, so the code path under test is unchanged,
+ * and cannot reach a database, so a regression fails to connect instead of
+ * writing.
+ */
+const UNREACHABLE_LOOPBACK = "postgres://postgres:postgres@localhost:1/x";
+
+afterAll(() => {
+  // mkdtempSync leaves a directory per run otherwise, on every `pnpm run test`,
+  // for ever. Thirteen had already accumulated in os.tmpdir() on this machine.
+  fs.rmSync(SCRATCH, { recursive: true, force: true });
+});
 
 /** Run a script with a clean-ish env, never inheriting the developer's .env. */
 function run(
@@ -42,22 +65,50 @@ function run(
   env: Record<string, string> = {},
   args: string[] = [],
 ) {
-  return spawnSync(process.execPath, [script, ...args], {
+  const result = spawnSync(process.execPath, [script, ...args], {
     cwd: REPO_ROOT,
     encoding: "utf8",
     // Deliberately short, and deliberately shorter than vitest's own budget.
     // `spawnSync` BLOCKS the worker thread, so vitest cannot preempt it and its
     // 5s default `testTimeout` is inert here; whatever is set on this line is
     // the real bound on a hang. Every case in this file is measured in tens of
-    // milliseconds, so this is still around a hundredfold headroom.
+    // milliseconds, so this is still around a hundredfold headroom. The seed's
+    // own `connectionTimeoutMillis` is kept below it, so a slow connect reports
+    // the script's message rather than being killed from out here.
     timeout: 4_000,
     env: {
       PATH: process.env.PATH ?? "",
       HOME: process.env.HOME ?? "",
       LOCAL_STACK_DATA_DIR: path.join(SCRATCH, "data"),
+      // The database half of the containment, and it is not belt-and-braces.
+      // Measured: with only the data directory redirected, a mutant that made
+      // `--dry-run` fall through to the seeding path still wrote two projects
+      // into the live stack, because every dry-run case resolves the DEFAULT
+      // connection string and that is 127.0.0.1:55432. Moving the default port
+      // to 1, which cannot be bound without root, makes the whole file
+      // unreachable rather than only unwritable.
+      //
+      // WHAT THIS TRADES AWAY, said plainly: no test here asserts that the real
+      // default port is 55432 any more. That is the cost of not being able to
+      // touch it, and it is the right way round: a wrong default is a loud
+      // failure the first time anyone runs the stack, while a test that seeds a
+      // developer's database is silent.
+      LOCAL_STACK_DB_PORT: "1",
       ...env,
     },
   });
+
+  // A timeout or a spawn failure leaves `status` null and `signal` SIGTERM, and
+  // every assertion below then reads "expected null to be 2" with nothing
+  // anywhere naming the timeout. Fail on the real reason instead.
+  if (result.error) {
+    throw new Error(
+      `${path.basename(script)} did not run to completion: ` +
+        `${(result.error as NodeJS.ErrnoException).code ?? "error"} ` +
+        `(signal ${result.signal ?? "none"}). ${result.error.message}`,
+    );
+  }
+  return result;
 }
 
 describe("local-stack seeding refuses a database that is not its own", () => {
@@ -95,8 +146,12 @@ describe("local-stack seeding refuses a database that is not its own", () => {
     // would exit 2 naming the host it refused, so asserting 0 plus the target
     // line rules out both failure shapes: the remote host was neither used nor
     // refused, because it was never consulted.
+    //
+    // The port is 1 because `run()` sets it there for containment, not because
+    // it is the product default. What this proves is unchanged: the host came
+    // from the built-in loopback template rather than from `DATABASE_URL`.
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("target 127.0.0.1:55432");
+    expect(result.stdout).toContain("target 127.0.0.1:1");
     expect(result.stdout).not.toContain("db.example.com");
     expect(result.stderr).not.toContain("db.example.com");
   });
@@ -137,7 +192,17 @@ describe("local-stack seeding refuses a database that is not its own", () => {
    * the flag was added to prevent, arriving through the flag itself.
    */
   it("refuses an argument it does not recognise rather than seeding", () => {
-    const result = run(SEED, {}, ["--dry-runn"]);
+    // NOT a dry run, deliberately: the point is that the guard stops a typo
+    // BEFORE the seeding path. That makes this the one case here that would
+    // write for real if the guard regressed, so it is the one that most needs a
+    // database it cannot reach. Measured while mutation-testing this branch:
+    // without this override, the very mutant this test exists to kill seeded the
+    // developer's live stack six times over.
+    const result = run(
+      SEED,
+      { LOCAL_STACK_DATABASE_URL: UNREACHABLE_LOOPBACK },
+      ["--dry-runn"],
+    );
 
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/unrecognised argument/i);
@@ -227,7 +292,11 @@ describe("local-stack seeding refuses a database that is not its own", () => {
      * client for the guard, the printed line and the connection, and this is
      * what holds that together from the outside.
      */
-    expect(result.stderr).toContain("ECONNREFUSED 127.0.0.1:1");
+    // Either address family. Where `localhost` resolves to both ::1 and
+    // 127.0.0.1 (stock macOS, stock Debian, but not this box and not GitHub's
+    // ubuntu runners), Node's Happy Eyeballs reports both, and a check pinned to
+    // one of them is red on those machines only.
+    expect(result.stderr).toMatch(/ECONNREFUSED (?:127\.0\.0\.1|\[?::1\]?):1/);
   });
 
   /**
@@ -258,6 +327,34 @@ describe("local-stack seeding refuses a database that is not its own", () => {
     expect(result.stderr).not.toContain("hunter2");
     expect(result.stderr).not.toContain("dbuser");
     expect(result.stderr).not.toContain("prod.example.com");
+  });
+
+  /**
+   * The half the check above missed on its first attempt, found by a red team
+   * after the no-scheme case was closed.
+   *
+   * ONE MISSING SLASH keeps `parsed.protocol` equal to "postgres:" and moves
+   * the entire authority into the path, so a check written against the protocol
+   * passes and pg falls back to its own `localhost` default. It is the same
+   * reassuring-localhost failure as the case above, one keystroke away from a
+   * correct Render URL, and it printed the whole password on stdout. The empty
+   * authority form is refused for the same reason: it silently resolves to
+   * loopback on pg's default port rather than the stack's.
+   */
+  it.each([
+    [
+      "a dropped slash after the scheme",
+      "postgres:/tme_user:Rw9xQ2vLp0@dpg-abc.oregon-postgres.render.com:5432/db",
+    ],
+    ["no authority at all", "postgres:///somedb"],
+  ])("refuses %s", (_name, url) => {
+    const result = run(SEED, { LOCAL_STACK_DATABASE_URL: url }, ["--dry-run"]);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/must start with postgres:\/\//i);
+    expect(result.stdout).not.toContain("target ");
+    expect(result.stdout).not.toContain("Rw9xQ2vLp0");
+    expect(result.stderr).not.toContain("Rw9xQ2vLp0");
   });
 
   /**
