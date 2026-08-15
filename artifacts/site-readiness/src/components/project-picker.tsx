@@ -233,21 +233,30 @@ export function ProjectPicker({
                 // pushing the chevron off the edge of a phone screen.
                 <span
                   className={cn(
-                    "truncate min-w-0 text-left",
+                    "flex flex-col min-w-0 text-left",
                     !value && "text-muted-foreground",
                   )}
                 >
-                  {value?.name ?? "Select a project"}
+                  {/* Truncated INDEPENDENTLY of the detail below. Appending the
+                      detail inside this span put both under one truncation, so
+                      on a long jobsite name the part that says WHICH one it is
+                      became the part that got cut off. Raised by a review bot. */}
+                  <span className="truncate">
+                    {value?.name ?? "Select a project"}
+                  </span>
                   {/* THE DETAIL SURVIVES THE SELECTION, and leaving it out was
-                      the gap a review found. The dropdown closes once a
-                      jobsite is chosen, so without this the form sitting in
-                      front of Generate reads just "Perry's" again and the PM
-                      has no way to check WHICH one is about to receive the
-                      walkthrough. That is the moment the card is really about:
-                      the choice is confirmable right up until it is submitted. */}
+                      the gap a review found. The dropdown closes once a jobsite
+                      is chosen, so without this the form sitting in front of
+                      Generate reads just "Perry's" again and the PM has no way
+                      to check WHICH one is about to receive the walkthrough.
+                      That is the moment the card is really about: the choice is
+                      confirmable right up until it is submitted. */}
                   {value?.kind === "existing" &&
-                    disambiguators.get(value.id) &&
-                    ` (added ${disambiguators.get(value.id)})`}
+                    disambiguators.get(value.id) && (
+                      <span className="truncate text-xs text-muted-foreground">
+                        Added {disambiguators.get(value.id)}
+                      </span>
+                    )}
                 </span>
               )}
               <ChevronsUpDown

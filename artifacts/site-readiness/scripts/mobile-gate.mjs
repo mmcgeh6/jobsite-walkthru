@@ -2286,6 +2286,34 @@ check(
       : `contrast ${detailContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
   );
 
+  // THE CHOICE HAS TO STAY CHECKABLE AFTER THE DROPDOWN CLOSES. Selecting one
+  // of the pair closes the popover, and the form that sits in front of Generate
+  // is the last moment a PM can catch a wrong jobsite. Measured with a LONG
+  // name on purpose: the detail and the name used to share one truncation, so
+  // the part saying WHICH one it is was the part that got cut off.
+  await options.first().click();
+  const trigger = dupPage.locator("#project-picker");
+  await trigger.waitFor({ state: "visible", timeout: 10000 });
+  const triggerText = (await trigger.innerText()).replace(/\s+/g, " ");
+  const triggerBox = await trigger.boundingBox();
+  check(
+    "the chosen jobsite still says which one it is",
+    /Added /.test(triggerText),
+    `(${JSON.stringify(triggerText)})`,
+  );
+  check(
+    "the trigger still fits the column and clears the touch floor",
+    Boolean(
+      triggerBox &&
+      triggerBox.height >= MIN_TOUCH_TARGET_PX &&
+      triggerBox.x >= 0 &&
+      triggerBox.x + triggerBox.width <= VIEWPORT.width,
+    ),
+    triggerBox
+      ? `(${triggerBox.width.toFixed(0)}x${triggerBox.height.toFixed(0)})`
+      : "(no trigger)",
+  );
+
   await dupPage.close();
 }
 
