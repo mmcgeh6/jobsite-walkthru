@@ -20,9 +20,6 @@ import { shouldRetryQuery } from "@/lib/query-retry";
 const AUTH_MUTATION_KEYS = new Set(["login", "logout"]);
 const ME_QUERY_KEY = getGetCurrentUserQueryKey()[0];
 
-// A 401 from any report query/mutation means the session lapsed while the app
-// was open. Re-fetch /auth/me; it will 401 too, flip the guard, and bounce the
-// user to /login. Skip the /auth/me query itself to avoid a refetch loop.
 /**
  * Exported so a test can read the policy this app actually runs with.
  *
@@ -34,8 +31,13 @@ const ME_QUERY_KEY = getGetCurrentUserQueryKey()[0];
 export const queryClient = new QueryClient({
   // Without this the React Query default applies: three retries with
   // exponential backoff, so a dead report link showed a loading bar for 7.1
-  // seconds and asked a 404 endpoint three times. See lib/query-retry.ts.
+  // seconds and asked a 404 endpoint four times: the first request plus three
+  // retries. See lib/query-retry.ts.
   defaultOptions: { queries: { retry: shouldRetryQuery } },
+  // A 401 from any report query/mutation means the session lapsed while the
+  // app was open. Re-fetch /auth/me; it will 401 too, flip the guard, and
+  // bounce the user to /login. Skip the /auth/me query itself to avoid a
+  // refetch loop.
   queryCache: new QueryCache({
     onError: (error, query) => {
       if (isUnauthorized(error) && query.queryKey[0] !== ME_QUERY_KEY) {

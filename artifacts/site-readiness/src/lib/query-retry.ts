@@ -3,8 +3,8 @@
  *
  * THE DEFECT THIS FIXES, measured against a running server. Opening a report
  * that no longer exists showed "LOADING REPORT DATA..." for 7.1 SECONDS and
- * sent THREE requests to an endpoint that had already answered 404 on the
- * first. React Query's default is `retry: 3` with exponential backoff, and this
+ * sent FOUR requests, the first plus three retries, to an endpoint that had
+ * already answered 404 on the first one. React Query's default is `retry: 3` with exponential backoff, and this
  * app set no default at all, so 1s + 2s + 4s of pretending to load stood
  * between a project manager and being told the link was dead. On a job site
  * with a weak signal that wait gets longer, not shorter.
@@ -23,19 +23,17 @@
  * Anything without a status is a transport failure (DNS, a dropped LTE
  * connection, a CORS error) and is exactly what retrying exists for.
  *
- * Read STRUCTURALLY, the way `lib/api-errors.ts` reads its statuses, because
- * `@workspace/api-client-react` does not re-export the error class it throws.
+ * The status is read through `lib/api-errors.ts`, not with a private copy of
+ * the same three lines. That module exists because these readers drifted the
+ * moment there were two of them, and its docstring says so; adding a fourth
+ * while pointing at it would have been the joke writing itself.
  */
+import { statusOf } from "./api-errors";
+
 export const MAX_QUERY_RETRIES = 3;
 
 /** 4xx codes that mean "not now" rather than "no". */
 const RETRYABLE_CLIENT_ERRORS = new Set([408, 429]);
-
-function statusOf(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) return undefined;
-  const status = (error as { status?: unknown }).status;
-  return typeof status === "number" ? status : undefined;
-}
 
 /**
  * A client error the server has already decided: retrying sends the same

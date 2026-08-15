@@ -61,9 +61,11 @@ const ratio = (a, b) => {
 
 // Hoisted for the same temporal-dead-zone reason as the helpers above, and for
 // a second one: this floor is no longer only the interaction-feedback
-// section's. The not found screen asserts it too, roughly 600 lines earlier,
-// after a review found its way-back control at 4.00 while pressed. A duplicate
-// literal in the earlier section would let one copy drift.
+// section's. THREE sections assert it now, the earliest of them long before
+// that one: the not found screen and the report error screen both measure their
+// way back against it, after a review found one of those controls at 4.00 while
+// pressed. A duplicate literal in any of them would let one copy drift, which
+// is the whole failure those two screens were hoisted to end.
 const LABEL_FLOOR = 4.5;
 
 /**
@@ -1908,31 +1910,12 @@ check(
         : `(heading ${themedHeading.heading} vs --destructive ${themedHeading.token})`,
   );
 
-  // THE WAY BACK HAS TO STAY READABLE WHILE IT IS BEING PRESSED, and this is
-  // the check that was missing when a review found the first version of this
-  // page at 4.00 against a 4.50 floor. The control sat inside a
-  // `bg-destructive/10` box wearing the outline variant, which paints no
-  // surface of its own, so its label inherited the box's red and the press
-  // overlay (`currentColor` at `--elevate-2`) closed the gap between the two.
-  //
-  // Forced through CDP rather than held with the mouse, matching the
-  // interaction-feedback section: `:hover` and `:active` together are what a
-  // real press is, and forcing `:active` alone measures a state no pointer
-  // user is ever in.
-  //
-  // THE LABEL IS FOUND BY SCANNING, not by sampling the centre, and the
-  // difference is not pedantry. A single sample at 0.5 measured 4.00 here on a
-  // control whose real contrast is above 11, because on a label this long the
-  // exact centre falls on a subpixel-antialiased glyph EDGE: rgb(80,62,56)
-  // against a rgb(56,56,56) fill. The first version of this check failed a
-  // correctly built page for that reason. `readButton` gets away with one
-  // centre sample because its harness labels are short enough that the middle
-  // lands on a stroke; nothing guarantees that here.
-  //
-  // So the band is scanned and the pixel FURTHEST in luminance from the fill
-  // wins. That is the label's own colour by construction, and an edge pixel
-  // can only ever understate it, so the measurement is conservative in the
-  // safe direction: it can fail a good control, never pass a bad one.
+  // THE WAY BACK HAS TO STAY READABLE WHILE IT IS BEING PRESSED. This is the
+  // check that was missing when a review found this page's control at 4.00
+  // against a 4.50 floor. How the measurement is taken, and why it is forced
+  // through CDP and scanned rather than sampled once, lives on
+  // `measurePressedWayBack`; duplicating that reasoning here is the same
+  // failure the shared component was hoisted to end, moved into comments.
   const pressedLabelContrast = await measurePressedWayBack(lostPage);
   check(
     "the way back stays readable while it is pressed (not found)",
@@ -2055,7 +2038,8 @@ check(
   const msToError = Date.now() - startedAt;
   await deadPage.screenshot({ path: `${OUT}/18-report-error.png` });
 
-  // A 404 is an answer. The old policy sent three requests and took 7.1s to
+  // A 404 is an answer. The old policy sent four requests, the first plus
+  // three retries, and took 7.1s to
   // reach this state; the budget is deliberately far below that and far above
   // the ~200ms a single round trip against a local stub takes, so it fails on
   // a restored retry policy and not on a slow machine.

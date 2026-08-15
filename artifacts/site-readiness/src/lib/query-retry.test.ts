@@ -46,6 +46,16 @@ describe("which failures are worth sending again", () => {
     expect(shouldRetryQuery(0, "a string, somehow")).toBe(true);
   });
 
+  it("caps retries at a number a person on a job site will wait out", () => {
+    // Pinned as a LITERAL, deliberately, and not as the symbol. Every other
+    // assertion here is written in terms of MAX_QUERY_RETRIES, so raising it
+    // from 3 to 10 keeps all of them green while a dropped LTE connection backs
+    // off through ten attempts. React Query's backoff is 2**n seconds, so this
+    // constant is the difference between roughly 7 seconds and roughly 17
+    // minutes. Changing it should be an edit to this line.
+    expect(MAX_QUERY_RETRIES).toBe(3);
+  });
+
   it("gives up after the cap, so a retryable failure cannot loop for ever", () => {
     expect(shouldRetryQuery(MAX_QUERY_RETRIES - 1, { status: 500 })).toBe(true);
     expect(shouldRetryQuery(MAX_QUERY_RETRIES, { status: 500 })).toBe(false);

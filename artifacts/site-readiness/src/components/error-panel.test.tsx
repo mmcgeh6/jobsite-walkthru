@@ -7,12 +7,23 @@ import NotFound from "@/pages/not-found";
  * The box both error screens now share.
  *
  * WHAT THESE CAN AND CANNOT PROVE. jsdom implements no layout and no
- * compositing, so nothing here can measure the contrast of the way back under a
+ * compositing, so nothing here measures the contrast of the way back under a
  * press, which is the defect that caused the hoist. That is measured in
- * `scripts/mobile-gate.mjs`, in a real browser, on BOTH screens. What these
- * pin is the structure that measurement depends on: that the button paints its
- * own surface rather than inheriting the box's colour, and that both screens
- * really do render this component rather than a copy that drifts again.
+ * `scripts/mobile-gate.mjs`, in a real browser, on BOTH screens. What these pin
+ * is the structure that measurement depends on.
+ *
+ * AND THE FIRST VERSION OF THAT PINNING WAS HOLLOW, which is worth recording
+ * because the mistake is not obvious. It asserted the ABSENCE of the outline
+ * variant's classes, naming the two that upstream shadcn emits. This
+ * repository's `components/ui` is a VENDORED FORK whose outline variant emits
+ * neither of them, so the assertions matched nothing in either direction.
+ * Measured: restoring the outline variant left all seven tests green, including
+ * the one whose docstring said it existed for exactly that regression. The
+ * browser gate is not in CI, so that was the only automated protection for this
+ * card, and it was protecting nothing.
+ *
+ * So these assert what the filled variant PAINTS, positively. An absence can be
+ * satisfied by a class name that was never going to be there.
  */
 describe("the shared error panel", () => {
   it("offers a way back to the dashboard", () => {
@@ -59,25 +70,42 @@ describe("the shared error panel", () => {
   });
 
   /**
+   * On the report screen this box replaces the page content, so a reader who
+   * was waiting is left with no idea it changed, and a keyboard user has to tab
+   * through the header to reach the only control on screen.
+   *
+   * Focus rather than a live region, because a live region inserted ALREADY
+   * POPULATED is announced inconsistently, and iOS VoiceOver is the case that
+   * often stays silent. The heading is focusable only programmatically.
+   */
+  it("moves focus to the heading, so the change is not silent", () => {
+    render(<ErrorPanel heading="Heads Up">Something happened.</ErrorPanel>);
+
+    const headingEl = screen.getByRole("heading", { name: /heads up/i });
+    expect(headingEl).toHaveFocus();
+    expect(headingEl).toHaveAttribute("tabindex", "-1");
+  });
+
+  /**
    * THE CONTRAST FIX, pinned at the only level jsdom can see it.
    *
-   * The two copies this replaced used `variant="outline"`, which paints no
-   * background, so the label inherited `text-destructive` and sat on the tinted
-   * box. Measured in a browser: 5.05:1 at rest, but the press overlay is
-   * `currentColor` at 0.15, which took the label to 4.00:1 against a 4.50
-   * floor. A filled button carries its own surface, so the box behind it stops
-   * participating.
+   * The two copies this replaced used the outline variant, which paints no
+   * background, so the label inherited the box's red. Measured in a browser:
+   * 5.05:1 at rest, 4.00:1 while pressed, against a 4.50 floor. A filled button
+   * carries its own surface, so the box behind it stops participating.
    *
-   * Asserting the ABSENCE of the outline classes rather than the presence of a
-   * variant name, because that is the shape of the regression: someone restores
-   * `variant="outline"` for visual consistency with a neighbouring screen.
+   * Asserted POSITIVELY, on what this repository's vendored Button emits for
+   * the filled variant.
    */
   it("keeps a way back that paints its own surface", () => {
     render(<ErrorPanel heading="Heads Up">Something happened.</ErrorPanel>);
 
     const back = screen.getByRole("link", { name: /return to dashboard/i });
-    expect(back.className).not.toMatch(/\bborder-input\b/);
-    expect(back.className).not.toMatch(/\bbg-background\b/);
+    expect(back.className).toMatch(/\bbg-primary\b/);
+    expect(back.className).toMatch(/\btext-primary-foreground\b/);
+    // The fork's outline variant is a bordered, background-less box, and its
+    // border colour custom property is the thing it emits that this one cannot.
+    expect(back.className).not.toMatch(/button-outline/);
     // And the 44px floor, spelled out at the call site because components/ui is
     // a vendored fork that a re-vendor would reset.
     expect(back.className).toMatch(/\bmin-h-11\b/);
@@ -86,34 +114,24 @@ describe("the shared error panel", () => {
 
   /**
    * The hook the browser gate measures through. Losing it does not break the
-   * page, so nothing here would notice: the gate would simply find no control,
-   * report "no link to measure" and keep going as a FAIL. Pinning it here says
-   * out loud that this attribute has a consumer outside this file.
+   * page, so nothing here would notice: the gate would find no control, report
+   * "no link to measure" and fail. Pinning it says out loud that this attribute
+   * has a consumer outside this file.
    */
   it("keeps the hook the browser gate measures the press through", () => {
     render(<ErrorPanel heading="Heads Up">Something happened.</ErrorPanel>);
 
-    const back = screen.getByRole("link", { name: /return to dashboard/i });
-    expect(back).toHaveAttribute("data-error-panel", "back");
+    expect(
+      screen.getByRole("link", { name: /return to dashboard/i }),
+    ).toHaveAttribute("data-error-panel", "back");
   });
 
   /**
-   * On the report screen this box REPLACES a loading state, so without a live
-   * region a screen reader user hears the loading message and then silence.
-   * Found by the design-guideline audit, not by the card.
-   */
-  it("announces itself when it replaces what the reader was waiting for", () => {
-    render(<ErrorPanel heading="Heads Up">Something happened.</ErrorPanel>);
-
-    const panel = screen.getByRole("alert");
-    expect(panel).toHaveTextContent(/heads up/i);
-    expect(panel).toHaveTextContent(/something happened/i);
-  });
-
-  /**
-   * The hoist is only real if the screens use it. Without this, the component
-   * can be perfect while `report-detail.tsx` still renders its own copy, which
-   * is exactly the state this card was opened to end.
+   * The hoist is only real if the screens use it. Without this the component
+   * can be perfect while a page renders its own copy, which is the state this
+   * work was opened to end. The report screen has its own version of this
+   * assertion in `pages/report-detail.test.tsx`, because that is the screen
+   * that was left broken once already.
    */
   it("is what the not found screen renders", () => {
     render(<NotFound />);
@@ -122,7 +140,8 @@ describe("the shared error panel", () => {
       screen.getByRole("heading", { level: 1, name: /page not found/i }),
     ).toBeInTheDocument();
     const back = screen.getByRole("link", { name: /return to dashboard/i });
+    expect(back.className).toMatch(/\bbg-primary\b/);
     expect(back.className).toMatch(/\bmin-h-11\b/);
-    expect(back.className).not.toMatch(/\bborder-input\b/);
+    expect(back).toHaveAttribute("data-error-panel", "back");
   });
 });
