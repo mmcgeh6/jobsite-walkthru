@@ -1395,7 +1395,13 @@ check(
       const b = [...document.querySelectorAll("button")].find((el) =>
         /send (again|to dropbox)/i.test(el.textContent ?? ""),
       );
-      return b?.getAttribute("disabled") !== null || b?.disabled === true;
+      // The missing-button case has to be FALSE, explicitly. An earlier version
+      // read `b?.getAttribute("disabled") !== null`, and on a missing button
+      // that is `undefined !== null`, which is true: the wait would satisfy
+      // instantly if the panel disappeared, and every assertion after it would
+      // measure a page with no panel and pass. Raised by review.
+      if (!b) return false;
+      return b.disabled === true;
     },
     { timeout: 10000 },
   );

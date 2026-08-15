@@ -100,6 +100,12 @@ export function createHandler(dist) {
     res.writeHead(200, {
       "content-type": MIME[path.extname(file)] ?? "application/octet-stream",
     });
-    fs.createReadStream(file).pipe(res);
+    const stream = fs.createReadStream(file);
+    // The header is already written, so there is no status left to answer an
+    // unreadable file with. Destroy the response rather than let an unhandled
+    // stream error take the process down, which is the same failure the
+    // malformed-percent throw used to cause one layer up.
+    stream.on("error", () => res.destroy());
+    stream.pipe(res);
   };
 }

@@ -164,6 +164,28 @@ describe("the SPA fallback still works", () => {
   });
 });
 
+describe("an unreadable file does not kill the process", () => {
+  it("answers, or closes, without an unhandled stream error", async () => {
+    // The header is already sent by the time the read starts, so there is no
+    // status left to answer with; the requirement is only that the process
+    // survives. Without the error listener the stream throws an unhandled
+    // 'error' event, which in node ends the process, and in the gate that is a
+    // mid-run death with no summary. Raised by review.
+    const unreadable = path.join(DIST, "unreadable.txt");
+    fs.writeFileSync(unreadable, "x");
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      await get("/unreadable.txt").catch(() => ({ body: "", type: null }));
+    } finally {
+      fs.chmodSync(unreadable, 0o644);
+      fs.rmSync(unreadable, { force: true });
+    }
+    // Getting here at all is the assertion: the process is still alive and the
+    // server still answers.
+    expect((await get("/")).body).toBe(SHELL);
+  });
+});
+
 describe("a malformed percent sequence does not kill the process", () => {
   it("answers the shell instead of throwing", async () => {
     // decodeURIComponent throws URIError here. In the gate that throw was
