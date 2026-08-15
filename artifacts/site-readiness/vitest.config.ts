@@ -111,6 +111,14 @@ export default defineConfig({
       // production. If a test starts failing because of this line, it has
       // found a real timezone dependency.
       TZ: "America/Chicago",
+      // Pinned for the same reason as TZ, and found the same way: a date test
+      // written against Intl passes here and fails under LC_ALL=en_GB, where
+      // the same instant formats as "1 Jul 2026" rather than "Jul 1, 2026".
+      // CI never sees it (its ICU default is en-US), so it only ever fires on a
+      // developer machine, in a file they did not touch. The PRODUCT stays
+      // locale-adaptive on purpose; this pin belongs to the harness.
+      LC_ALL: "en_US.UTF-8",
+      LANG: "en_US.UTF-8",
     },
   },
 });

@@ -332,8 +332,12 @@ describe("ProjectPicker", () => {
       const { user, onChange } = setup();
 
       await user.click(await findLoadedTrigger());
+      // Matched on the leading name rather than the whole accessible name.
+      // Same-named rows now carry a detail after it, and that detail is part of
+      // the accessible name ON PURPOSE: it is how a screen reader user tells
+      // the two apart, so an anchored exact match would be asserting the defect.
       const options = await screen.findAllByRole("option", {
-        name: /^Perry's$/,
+        name: /^Perry's/,
       });
       expect(options).toHaveLength(2);
 
@@ -353,7 +357,7 @@ describe("ProjectPicker", () => {
       const { user, onChange } = setup();
 
       await user.click(await findLoadedTrigger());
-      await screen.findAllByRole("option", { name: /^Perry's$/ });
+      await screen.findAllByRole("option", { name: /^Perry's/ });
 
       // Keyboard, not a click, and that distinction is the whole test. Clicking
       // works either way because onSelect is bound per item by React, so a
@@ -576,5 +580,139 @@ describe("ProjectPicker", () => {
         screen.getByRole("button", { name: /pick existing/i }),
       ).toBeDisabled();
     });
+  });
+});
+
+/**
+ * CARD 86bbetbae. Two jobsites are allowed to carry the same name, and the API
+ * contract says so in as many words, but nothing on screen told them apart, so
+ * a project manager picking one in the upload flow was picking blind and a
+ * report could be filed against the wrong site.
+ *
+ * DECIDED RATHER THAN ASKED: allow the duplicate and show a distinguishing
+ * detail, because refusing would block a real case (two buildings sharing a
+ * name on different streets) and is the harder thing to undo.
+ *
+ * The fixtures here are the point. A list of uniquely named projects would pass
+ * every assertion below with the feature deleted, which is the shape of test
+ * this repository has been caught writing before.
+ */
+describe("telling two jobsites with the same name apart", () => {
+  const SAME_NAME: Project[] = [
+    {
+      id: 7,
+      name: "Perry's",
+      created_at: "2026-03-04T15:00:00.000Z",
+      report_count: 1,
+      active_upload_count: 0,
+    },
+    {
+      id: 8,
+      name: "Perry's",
+      created_at: "2026-09-12T15:00:00.000Z",
+      report_count: 1,
+      active_upload_count: 0,
+    },
+    {
+      id: 9,
+      name: "Katy Mills",
+      created_at: "2026-03-04T15:00:00.000Z",
+      report_count: 1,
+      active_upload_count: 0,
+    },
+  ];
+
+  it("gives each colliding row a detail that differs", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup();
+
+    await user.click(await findLoadedTrigger());
+
+    const options = await screen.findAllByRole("option");
+    const colliding = options.filter((o) =>
+      /Perry's/.test(o.textContent ?? ""),
+    );
+    expect(colliding).toHaveLength(2);
+
+    // The assertion that matters: the two rows no longer read the same. Both
+    // carry a date, and the dates are different, so the PM can choose.
+    const texts = colliding.map((o) => o.textContent ?? "");
+    expect(texts[0]).not.toBe(texts[1]);
+    expect(texts[0]).toMatch(/Added /);
+    expect(texts[1]).toMatch(/Added /);
+  });
+
+  it("leaves a uniquely named jobsite alone", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup();
+
+    await user.click(await findLoadedTrigger());
+
+    const unique = (await screen.findAllByRole("option")).find((o) =>
+      /Katy Mills/.test(o.textContent ?? ""),
+    );
+    // On every row this would be noise in the control a PM uses most, and
+    // vertical space on a 390px screen. Its absence here is what proves the
+    // detail is conditional rather than decoration.
+    expect(unique?.textContent).not.toMatch(/Added /);
+  });
+
+  it("keeps the mark when a search narrows the list to one of the pair", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup();
+
+    await user.click(await findLoadedTrigger());
+    // cmdk searches the item value, which is `${name} ${id}`, so this narrows
+    // to exactly one of the colliding pair.
+    await user.type(screen.getByPlaceholderText(/search/i), "Perry's 7");
+
+    await waitFor(async () => {
+      const visible = await screen.findAllByRole("option");
+      expect(visible).toHaveLength(1);
+    });
+
+    // The collision set is computed over the WHOLE list on purpose. Computed
+    // over the filtered view, the surviving row would lose its mark at exactly
+    // the moment the PM can no longer see the other one to compare against, and
+    // this is the assertion that makes that comment more than a claim.
+    expect(screen.getByRole("option").textContent).toMatch(/Added /);
+  });
+
+  it("still shows which one was chosen after the dropdown closes", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup({
+      value: { kind: "existing", id: 8, name: "Perry's" },
+    });
+
+    // The dropdown closes on selection, so without this the form sitting in
+    // front of Generate reads just the shared name again and the PM cannot
+    // check WHICH jobsite is about to receive the walkthrough.
+    const trigger = await findLoadedTrigger();
+    await waitFor(() => expect(trigger).toHaveTextContent(/added /i));
+    expect(trigger).toHaveTextContent(/Sep 12, 2026/);
+
+    await user.click(trigger);
+  });
+
+  it("still selects the right one of the two by id", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user, onChange } = setup();
+
+    await user.click(await findLoadedTrigger());
+    const options = await screen.findAllByRole("option");
+    const second = options.filter((o) =>
+      /Perry's/.test(o.textContent ?? ""),
+    )[1];
+    await user.click(second);
+
+    // The disambiguator is useless if picking the row a PM can now identify
+    // still sends the other id.
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith({
+        kind: "existing",
+        id: 8,
+        name: "Perry's",
+      }),
+    );
   });
 });

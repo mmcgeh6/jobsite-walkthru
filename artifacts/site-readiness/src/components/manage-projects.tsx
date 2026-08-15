@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isConflict, isNotFound } from "@/lib/api-errors";
+import { disambiguatorsFor } from "@/lib/duplicate-project-names";
 import {
   useListProjects,
   useDeleteProject,
@@ -60,6 +61,14 @@ export function ManageProjectsSection({
   const panelId = useId();
 
   const { data: projects, isLoading, isError, refetch } = useListProjects();
+  /**
+   * Which rows carry a name another jobsite also uses (card 86bbetbae). Over
+   * the whole loaded list, so the mark does not depend on what is on screen.
+   */
+  const disambiguators = useMemo(
+    () => disambiguatorsFor(projects ?? []),
+    [projects],
+  );
 
   if (!open) {
     return (
@@ -152,6 +161,7 @@ export function ManageProjectsSection({
           <li key={project.id}>
             <ProjectRow
               project={project}
+              addedLabel={disambiguators.get(project.id) ?? null}
               onShowProject={onShowProject}
               onRemoved={(name) => {
                 setRemovedNote(`Removed ${name}.`);
@@ -171,15 +181,53 @@ export function ManageProjectsSection({
 
 function ProjectRow({
   project,
+  addedLabel,
   onShowProject,
   onRemoved,
 }: {
+  addedLabel: string | null;
   project: Project;
   onShowProject: (projectId: number) => void;
   onRemoved: (name: string) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const removeRef = useRef<HTMLButtonElement>(null);
+  /**
+   * Where focus goes when the confirmation appears.
+   *
+   * This was the last of the product's three destructive confirmations without
+   * it. The other two, the report delete and the finding delete, already move
+   * focus into their confirm button and point its `aria-describedby` at the
+   * question, which is what announces it; both carry a note saying an assertive
+   * region on top of that would either speak twice or be cancelled by the focus
+   * move. This one is now the same.
+   *
+   * It is not only an announcement. The Remove trigger UNMOUNTS when the
+   * confirmation replaces it, so without somewhere to send focus it falls to
+   * <body> and a keyboard user is dropped at the top of the page, on the one
+   * action in this panel that cannot be undone. Measured before the fix: the
+   * active element was the document body.
+   */
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirming) confirmRef.current?.focus();
+  }, [confirming]);
+
+  /**
+   * The detail that tells this jobsite from another of the same name, computed
+   * once and used everywhere the name is spoken.
+   *
+   * IT HAS TO REACH THE DESTRUCTIVE MOMENT, not just the row. Raised by review:
+   * the row carried the date while the Remove button's accessible name stayed
+   * "Remove" for both, the confirmation read the same sentence for both, and so
+   * did the announcement afterwards. A keyboard or screen-reader user moving
+   * button to button, or anyone reading only the question, still got an
+   * identical sentence at the one step that cannot be undone, which is exactly
+   * the risk this card was opened for.
+   */
+  const named = addedLabel
+    ? `${project.name} (added ${addedLabel})`
+    : project.name;
   const reasonId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
@@ -223,7 +271,7 @@ function ProjectRow({
         queryClient.invalidateQueries({
           queryKey: getListReportJobsQueryKey(),
         });
-        onRemoved(project.name);
+        onRemoved(named);
       },
     },
   });
@@ -258,9 +306,17 @@ function ProjectRow({
         {/* min-w-0 and break-words: an unbroken jobsite name a PM typed would
             otherwise push this row wider than a 390px screen, and there is no
             overflow-hidden here to clip it. */}
-        <p className="text-sm font-medium break-words min-w-0">
-          {project.name}
-        </p>
+        <div className="min-w-0">
+          <p className="text-sm font-medium break-words">{project.name}</p>
+          {addedLabel && (
+            /* Only when another jobsite carries this name. The report count
+               below already differs sometimes, but two sites with the same name
+               and the same count are exactly the pair this is for. */
+            <p className="text-xs font-mono text-muted-foreground">
+              Added {addedLabel}
+            </p>
+          )}
+        </div>
         {!confirming && (
           <Button
             type="button"
@@ -275,6 +331,9 @@ function ProjectRow({
             aria-describedby={
               blockedByReports || blockedReason ? reasonId : undefined
             }
+            // Two colliding rows would otherwise present one accessible name to
+            // a screen reader moving button to button.
+            aria-label={addedLabel ? `Remove ${named}` : undefined}
             onClick={() => {
               if (disabled) {
                 // Not a bare return. A refused tap that changes nothing on
@@ -378,8 +437,7 @@ function ProjectRow({
             id={reasonId}
             className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 break-words"
           >
-            Remove {project.name}? Nothing is filed under it. This cannot be
-            undone.
+            Remove {named}? Nothing is filed under it. This cannot be undone.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
@@ -396,6 +454,7 @@ function ProjectRow({
             </Button>
             <Button
               type="button"
+              ref={confirmRef}
               variant="destructive"
               aria-describedby={reasonId}
               aria-disabled={isPending}

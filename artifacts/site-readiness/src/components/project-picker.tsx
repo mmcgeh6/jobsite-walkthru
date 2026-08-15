@@ -25,6 +25,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import {
+  disambiguatorsFor,
+  normaliseProjectName,
+} from "@/lib/duplicate-project-names";
 
 // What the parent needs to send to /generate. Exactly one of the two, which
 // mirrors the API contract: the server rejects both and neither with a 400.
@@ -58,16 +62,30 @@ export function ProjectPicker({
     refetch,
   } = useListProjects();
 
+  /**
+   * Which rows need a second line to tell them apart (card 86bbetbae).
+   *
+   * Computed over the WHOLE list rather than the filtered view, on purpose. A
+   * search narrowing the list to one "Perry's" would otherwise drop the mark
+   * from the row that is still ambiguous the moment the search is cleared, and
+   * the PM is choosing between things they can no longer both see.
+   */
+  const disambiguators = useMemo(() => disambiguatorsFor(projects), [projects]);
+
   // Names are not unique by design (several jobsites are called "Perry's"), so a
   // collision is legal and must not block. It is still worth surfacing, because
   // the far more common case is a PM about to create a second row for a site
   // that is already in the list.
+  // Through the SAME rule the row marking uses. This used to hand-roll its own
+  // trim-and-lowercase, so the two agreed only by coincidence of spelling:
+  // widening one without the other would have this warn about a duplicate while
+  // neither row got a disambiguator, or the reverse. That is the repository's
+  // own "fix one twin, leave the other" failure, and nothing greps them
+  // together.
   const duplicateOf = useMemo(() => {
-    const trimmed = draftName.trim().toLowerCase();
-    if (!trimmed) return null;
-    return (
-      projects.find((p) => p.name.trim().toLowerCase() === trimmed) ?? null
-    );
+    const key = normaliseProjectName(draftName);
+    if (!key) return null;
+    return projects.find((p) => normaliseProjectName(p.name) === key) ?? null;
   }, [draftName, projects]);
 
   const commitDraft = (name: string) => {
@@ -215,11 +233,30 @@ export function ProjectPicker({
                 // pushing the chevron off the edge of a phone screen.
                 <span
                   className={cn(
-                    "truncate min-w-0 text-left",
+                    "flex flex-col min-w-0 text-left",
                     !value && "text-muted-foreground",
                   )}
                 >
-                  {value?.name ?? "Select a project"}
+                  {/* Truncated INDEPENDENTLY of the detail below. Appending the
+                      detail inside this span put both under one truncation, so
+                      on a long jobsite name the part that says WHICH one it is
+                      became the part that got cut off. Raised by a review bot. */}
+                  <span className="truncate">
+                    {value?.name ?? "Select a project"}
+                  </span>
+                  {/* THE DETAIL SURVIVES THE SELECTION, and leaving it out was
+                      the gap a review found. The dropdown closes once a jobsite
+                      is chosen, so without this the form sitting in front of
+                      Generate reads just "Perry's" again and the PM has no way
+                      to check WHICH one is about to receive the walkthrough.
+                      That is the moment the card is really about: the choice is
+                      confirmable right up until it is submitted. */}
+                  {value?.kind === "existing" &&
+                    disambiguators.get(value.id) && (
+                      <span className="truncate text-xs text-muted-foreground">
+                        Added {disambiguators.get(value.id)}
+                      </span>
+                    )}
                 </span>
               )}
               <ChevronsUpDown
@@ -294,7 +331,27 @@ export function ProjectPicker({
                           )}
                           aria-hidden="true"
                         />
-                        <span className="truncate min-w-0">{project.name}</span>
+                        <span className="flex flex-col min-w-0 text-left">
+                          <span className="truncate">{project.name}</span>
+                          {disambiguators.get(project.id) && (
+                            /* Only on the rows that collide. On every row this
+                               would be noise in the control a PM uses most, and
+                               vertical space on a 390px screen.
+
+                               The COUNT is here as well as the moment because
+                               it is a second axis: two jobsites added at the
+                               same moment can still differ by how much is filed
+                               under them. */
+                            <span className="text-xs text-muted-foreground">
+                              Added {disambiguators.get(project.id)} (
+                              {project.report_count}{" "}
+                              {project.report_count === 1
+                                ? "report"
+                                : "reports"}
+                              )
+                            </span>
+                          )}
+                        </span>
                       </CommandItem>
                     ))}
                   </CommandGroup>
