@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { idsWithSharedNames, formatAddedOn } from "./duplicate-project-names";
+import {
+  idsWithSharedNames,
+  formatAddedOn,
+  disambiguatorsFor,
+} from "./duplicate-project-names";
 
 const p = (id: number, name: string) => ({ id, name });
 
@@ -115,5 +119,64 @@ describe("the date shown to tell them apart", () => {
     expect(formatAddedOn("2026-07-01T18:00:00.000Z")).not.toBe(
       formatAddedOn("2026-08-01T18:00:00.000Z"),
     );
+  });
+});
+
+describe("the label each colliding row actually shows", () => {
+  const withDate = (id: number, name: string, created_at: string) => ({
+    id,
+    name,
+    created_at,
+  });
+
+  it("uses the day when the days already differ", () => {
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:00.000Z"),
+      withDate(2, "Perry's", "2026-09-12T15:00:00.000Z"),
+    ]);
+
+    expect(labels.get(1)).toBe("Mar 4, 2026");
+    expect(labels.get(2)).toBe("Sep 12, 2026");
+  });
+
+  /**
+   * The case an earlier version of this module called "genuinely
+   * indistinguishable from anything this screen knows". That was wrong, and a
+   * review said so: the instants differ, only the rendering threw the
+   * difference away. It matters most where it is least visible, because this
+   * label feeds the Remove button's accessible name, the confirmation question
+   * and the announcement afterwards.
+   */
+  it("falls back to a time when two rows share a day", () => {
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:00.000Z"),
+      withDate(2, "Perry's", "2026-03-04T19:30:00.000Z"),
+    ]);
+
+    expect(labels.get(1)).not.toBe(labels.get(2));
+    // Both carry a time, not just the one that would otherwise repeat.
+    expect(labels.get(1)).toMatch(/\d/);
+    expect(labels.get(2)).toMatch(/\d/);
+    expect(labels.get(1)).toMatch(/Mar 4, 2026/);
+  });
+
+  it("leaves a uniquely named project out of the map entirely", () => {
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:00.000Z"),
+      withDate(2, "Perry's", "2026-09-12T15:00:00.000Z"),
+      withDate(3, "Katy Mills", "2026-03-04T15:00:00.000Z"),
+    ]);
+
+    expect(labels.has(3)).toBe(false);
+    expect(labels.size).toBe(2);
+  });
+
+  it("groups by the same widened rule, so an iOS apostrophe still collides", () => {
+    const labels = disambiguatorsFor([
+      withDate(1, "Perry's", "2026-03-04T15:00:00.000Z"),
+      withDate(2, "Perry\u2019s", "2026-09-12T15:00:00.000Z"),
+    ]);
+
+    expect(labels.size).toBe(2);
   });
 });

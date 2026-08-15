@@ -26,8 +26,7 @@ import {
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import {
-  idsWithSharedNames,
-  formatAddedOn,
+  disambiguatorsFor,
   normaliseProjectName,
 } from "@/lib/duplicate-project-names";
 
@@ -71,7 +70,7 @@ export function ProjectPicker({
    * from the row that is still ambiguous the moment the search is cleared, and
    * the PM is choosing between things they can no longer both see.
    */
-  const sharedNameIds = useMemo(() => idsWithSharedNames(projects), [projects]);
+  const disambiguators = useMemo(() => disambiguatorsFor(projects), [projects]);
 
   // Names are not unique by design (several jobsites are called "Perry's"), so a
   // collision is legal and must not block. It is still worth surfacing, because
@@ -239,6 +238,16 @@ export function ProjectPicker({
                   )}
                 >
                   {value?.name ?? "Select a project"}
+                  {/* THE DETAIL SURVIVES THE SELECTION, and leaving it out was
+                      the gap a review found. The dropdown closes once a
+                      jobsite is chosen, so without this the form sitting in
+                      front of Generate reads just "Perry's" again and the PM
+                      has no way to check WHICH one is about to receive the
+                      walkthrough. That is the moment the card is really about:
+                      the choice is confirmable right up until it is submitted. */}
+                  {value?.kind === "existing" &&
+                    disambiguators.get(value.id) &&
+                    ` (added ${disambiguators.get(value.id)})`}
                 </span>
               )}
               <ChevronsUpDown
@@ -315,29 +324,24 @@ export function ProjectPicker({
                         />
                         <span className="flex flex-col min-w-0 text-left">
                           <span className="truncate">{project.name}</span>
-                          {sharedNameIds.has(project.id) &&
-                            formatAddedOn(project.created_at) && (
-                              /* Only on the rows that collide. On every row this
-                                 would be noise in the control a PM uses most,
-                                 and vertical space on a 390px screen.
+                          {disambiguators.get(project.id) && (
+                            /* Only on the rows that collide. On every row this
+                               would be noise in the control a PM uses most, and
+                               vertical space on a 390px screen.
 
-                                 The COUNT is here as well as the date because
-                                 the date alone does not always separate them:
-                                 two jobsites entered the same afternoon render
-                                 the same day. Two that share a name, a day AND
-                                 a report count are genuinely indistinguishable
-                                 from anything this screen knows, and the answer
-                                 there is the one the API contract already
-                                 gives, which is that PMs name them apart. */
-                              <span className="text-xs text-muted-foreground">
-                                Added {formatAddedOn(project.created_at)} (
-                                {project.report_count}{" "}
-                                {project.report_count === 1
-                                  ? "report"
-                                  : "reports"}
-                                )
-                              </span>
-                            )}
+                               The COUNT is here as well as the moment because
+                               it is a second axis: two jobsites added at the
+                               same moment can still differ by how much is filed
+                               under them. */
+                            <span className="text-xs text-muted-foreground">
+                              Added {disambiguators.get(project.id)} (
+                              {project.report_count}{" "}
+                              {project.report_count === 1
+                                ? "report"
+                                : "reports"}
+                              )
+                            </span>
+                          )}
                         </span>
                       </CommandItem>
                     ))}

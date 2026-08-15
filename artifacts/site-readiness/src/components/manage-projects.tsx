@@ -3,10 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isConflict, isNotFound } from "@/lib/api-errors";
-import {
-  idsWithSharedNames,
-  formatAddedOn,
-} from "@/lib/duplicate-project-names";
+import { disambiguatorsFor } from "@/lib/duplicate-project-names";
 import {
   useListProjects,
   useDeleteProject,
@@ -68,8 +65,8 @@ export function ManageProjectsSection({
    * Which rows carry a name another jobsite also uses (card 86bbetbae). Over
    * the whole loaded list, so the mark does not depend on what is on screen.
    */
-  const sharedNameIds = useMemo(
-    () => idsWithSharedNames(projects ?? []),
+  const disambiguators = useMemo(
+    () => disambiguatorsFor(projects ?? []),
     [projects],
   );
 
@@ -164,7 +161,7 @@ export function ManageProjectsSection({
           <li key={project.id}>
             <ProjectRow
               project={project}
-              shareName={sharedNameIds.has(project.id)}
+              addedLabel={disambiguators.get(project.id) ?? null}
               onShowProject={onShowProject}
               onRemoved={(name) => {
                 setRemovedNote(`Removed ${name}.`);
@@ -184,11 +181,11 @@ export function ManageProjectsSection({
 
 function ProjectRow({
   project,
-  shareName,
+  addedLabel,
   onShowProject,
   onRemoved,
 }: {
-  shareName: boolean;
+  addedLabel: string | null;
   project: Project;
   onShowProject: (projectId: number) => void;
   onRemoved: (name: string) => void;
@@ -228,8 +225,9 @@ function ProjectRow({
    * identical sentence at the one step that cannot be undone, which is exactly
    * the risk this card was opened for.
    */
-  const addedOn = shareName ? formatAddedOn(project.created_at) : null;
-  const named = addedOn ? `${project.name} (added ${addedOn})` : project.name;
+  const named = addedLabel
+    ? `${project.name} (added ${addedLabel})`
+    : project.name;
   const reasonId = useId();
   // The refusal has to ANSWER a tap. Focus is what answers it: no press tint
   // can fire on this control, because both elevate utilities in index.css
@@ -310,12 +308,12 @@ function ProjectRow({
             overflow-hidden here to clip it. */}
         <div className="min-w-0">
           <p className="text-sm font-medium break-words">{project.name}</p>
-          {addedOn && (
+          {addedLabel && (
             /* Only when another jobsite carries this name. The report count
                below already differs sometimes, but two sites with the same name
                and the same count are exactly the pair this is for. */
             <p className="text-xs font-mono text-muted-foreground">
-              Added {addedOn}
+              Added {addedLabel}
             </p>
           )}
         </div>
@@ -335,7 +333,7 @@ function ProjectRow({
             }
             // Two colliding rows would otherwise present one accessible name to
             // a screen reader moving button to button.
-            aria-label={addedOn ? `Remove ${named}` : undefined}
+            aria-label={addedLabel ? `Remove ${named}` : undefined}
             onClick={() => {
               if (disabled) {
                 // Not a bare return. A refused tap that changes nothing on

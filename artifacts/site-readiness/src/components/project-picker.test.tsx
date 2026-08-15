@@ -678,6 +678,22 @@ describe("telling two jobsites with the same name apart", () => {
     expect(screen.getByRole("option").textContent).toMatch(/Added /);
   });
 
+  it("still shows which one was chosen after the dropdown closes", async () => {
+    stubFetch(() => jsonResponse(SAME_NAME));
+    const { user } = setup({
+      value: { kind: "existing", id: 8, name: "Perry's" },
+    });
+
+    // The dropdown closes on selection, so without this the form sitting in
+    // front of Generate reads just the shared name again and the PM cannot
+    // check WHICH jobsite is about to receive the walkthrough.
+    const trigger = await findLoadedTrigger();
+    await waitFor(() => expect(trigger).toHaveTextContent(/added /i));
+    expect(trigger).toHaveTextContent(/Sep 12, 2026/);
+
+    await user.click(trigger);
+  });
+
   it("still selects the right one of the two by id", async () => {
     stubFetch(() => jsonResponse(SAME_NAME));
     const { user, onChange } = setup();
