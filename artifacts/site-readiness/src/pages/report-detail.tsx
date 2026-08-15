@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
+import { ErrorPanel } from "@/components/error-panel";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
@@ -159,22 +160,11 @@ export function ReportDetail() {
   if (error || !report) {
     return (
       <Layout>
-        <div className="container mx-auto px-4 py-12 max-w-3xl text-center">
-          <div className="bg-destructive/10 text-destructive border-2 border-destructive p-8">
-            <h2 className="text-2xl font-bold uppercase tracking-wider mb-2">
-              Error Loading Report
-            </h2>
-            <p className="font-mono text-sm">
-              The requested report could not be found or an error occurred.
-            </p>
-            <Button
-              asChild
-              className="mt-6 rounded-none font-bold uppercase"
-              variant="outline"
-            >
-              <Link href="/">Return to Dashboard</Link>
-            </Button>
-          </div>
+        <div className="container mx-auto px-4 py-12 max-w-3xl">
+          {/* h2: this screen sits inside Layout and is a section of a page. */}
+          <ErrorPanel heading="Error Loading Report">
+            The requested report could not be found or an error occurred.
+          </ErrorPanel>
         </div>
       </Layout>
     );
