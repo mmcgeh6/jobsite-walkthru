@@ -335,6 +335,25 @@ describe("PATCH /api/projects/:projectId", () => {
     expect(builderCalls).not.toContain("update:projects");
   });
 
+  it.each([
+    ["a NUL byte", "Perry\u0000s - Katy"],
+    ["a newline", "Perry\ns - Katy"],
+  ])("refuses %s in the middle of a name", async (_label, name) => {
+    // Measured against production, not imagined: before this check existed a
+    // name carrying a NUL answered 500, because Postgres refuses it in text and
+    // the value reached the INSERT. A newline forges lines in the log that the
+    // rename designates as the only record of the old name.
+    //
+    // The escapes are written rather than the literal bytes because the literal
+    // bytes do not survive a patch: an earlier version of BOTH this test and
+    // the check it covers was silently dropped by the editing tooling, and
+    // shipped in a commit claiming they existed.
+    const res = await request(app).patch("/4").send({ name });
+
+    expect(res.status).toBe(400);
+    expect(builderCalls).not.toContain("update:projects");
+  });
+
   it("refuses a project id that is not a plain integer", async () => {
     const res = await request(app).patch("/1e2").send({ name: "Fine" });
 
