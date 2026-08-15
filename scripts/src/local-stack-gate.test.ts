@@ -122,6 +122,37 @@ describe("local-stack seeding refuses a database that is not its own", () => {
     expect(result.stdout).not.toContain("target ");
   });
 
+  /**
+   * The hole a cross-model review found in the version above, confirmed against
+   * the real driver before it was fixed.
+   *
+   * `pg` honours a `host` QUERY PARAMETER, and it beats the host in the
+   * authority section. So `postgres://u:pw@localhost/db?host=db.example.com`
+   * reads as `localhost` to `new URL()`, passes a loopback check written that
+   * way, and connects to `db.example.com`. The guard predates the dry run; what
+   * made this urgent is that the dry run would have printed a confident
+   * `localhost` over a run that was seeding someone else's server.
+   *
+   * The fix asks `pg` for `connectionParameters` rather than parsing the query
+   * string here, so this stays true if the driver grows another way to say it.
+   */
+  it("refuses a loopback URL whose query parameter redirects pg elsewhere", () => {
+    const result = run(
+      SEED,
+      {
+        LOCAL_STACK_DATABASE_URL:
+          "postgres://u:pw@localhost/db?host=db.example.com",
+      },
+      ["--dry-run"],
+    );
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/refusing to seed/i);
+    // Naming the host it is really going to, not the one in the URL.
+    expect(result.stderr).toContain("db.example.com");
+    expect(result.stdout).not.toContain("target ");
+  });
+
   it("accepts an explicitly local override", () => {
     // Deliberately NOT a dry run: this is the one case that exercises the real
     // connection path, and port 1 cannot be bound without root, so it fails to

@@ -118,21 +118,50 @@ const DATABASE_URL =
   process.env.LOCAL_STACK_DATABASE_URL ??
   `postgres://postgres:postgres@127.0.0.1:${DB_PORT}/postgres`;
 
+const { Client } = requireFromDb("pg");
+
+/**
+ * ASK `pg` WHERE IT IS GOING. Do not re-derive it from the URL.
+ *
+ * A cross-model review of the first version of this file caught the hole, and
+ * it was then confirmed against the real driver. `pg` honours a `host` QUERY
+ * PARAMETER, and that parameter beats the host in the authority section:
+ *
+ *   postgres://u:pw@localhost/db?host=db.example.com
+ *     new URL(...).hostname  ->  "localhost"      (passes a loopback check)
+ *     pg connects to         ->  "db.example.com" (a real remote database)
+ *
+ * So a guard reading `new URL().hostname` waves that through, and the line
+ * printed below would have reported a reassuring `localhost` over a run that
+ * was seeding someone else's server. The guard predates this change; printing
+ * a confident target on top of it is what made fixing it not optional.
+ *
+ * The answer is not to parse `?host=` here. Re-implementing the driver's own
+ * resolution is how the copy drifts from the thing it is standing in for.
+ * `connectionParameters` is what `pg` will use, asked of `pg`.
+ *
+ * A unix socket path arrives here as the host and is refused, because it is not
+ * in the loopback set. Nothing in this repo connects that way, and a refusal
+ * that names what it saw is the safe direction to be wrong in.
+ */
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-{
-  let host;
+const RESOLVED = (() => {
   try {
-    host = new URL(DATABASE_URL).hostname;
+    // Rejects the genuinely malformed. `pg` is lenient enough to read
+    // "not a url at all" as a host of "base", so this check has to come first.
+    new URL(DATABASE_URL);
   } catch {
     die(`LOCAL_STACK_DATABASE_URL is not a URL: ${DATABASE_URL}`);
   }
-  if (!LOOPBACK.has(host)) {
-    die(
-      `refusing to seed ${host}, which is not loopback.\n` +
-        `  This script writes a fixture user and a fake report. The only database it may\n` +
-        `  ever touch is the local stack's own.`,
-    );
-  }
+  return new Client({ connectionString: DATABASE_URL }).connectionParameters;
+})();
+
+if (!LOOPBACK.has(RESOLVED.host)) {
+  die(
+    `refusing to seed ${RESOLVED.host}, which is not loopback.\n` +
+      `  This script writes a fixture user and a fake report. The only database it may\n` +
+      `  ever touch is the local stack's own.`,
+  );
 }
 
 /**
@@ -146,8 +175,7 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
  * is a value that ends up in a terminal recording or a pasted log.
  */
 function describeTarget() {
-  const url = new URL(DATABASE_URL);
-  return `${url.hostname}:${url.port || "5432"}${url.pathname}`;
+  return `${RESOLVED.host}:${RESOLVED.port}/${RESOLVED.database}`;
 }
 
 console.log(`local-stack-seed: target ${describeTarget()}`);
@@ -164,7 +192,6 @@ function die(message) {
   process.exit(2);
 }
 
-const { Client } = requireFromDb("pg");
 const bcrypt = requireFromApi("bcryptjs");
 const ffmpeg = requireFromApi("ffmpeg-static");
 
