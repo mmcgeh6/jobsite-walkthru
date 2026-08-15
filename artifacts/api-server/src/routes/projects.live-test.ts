@@ -34,13 +34,11 @@ beforeEach(async () => {
   );
   // report_jobs.created_by is a real foreign key, so a seed that invents an id
   // fails the insert rather than the assertion. Found by this file.
-  await db
-    .insert(usersTable)
-    .values({
-      email: "pm@example.com",
-      passwordHash: "x",
-      name: "PM",
-    } as never);
+  await db.insert(usersTable).values({
+    email: "pm@example.com",
+    passwordHash: "x",
+    name: "PM",
+  } as never);
 });
 
 async function seedProject(name: string) {
