@@ -43,15 +43,14 @@ const REPO_ROOT = path.resolve(
 );
 
 /**
- * Declared here, at the top, and not beside the code that reads it.
+ * Parsed here, at the top, because of ORDER rather than of hoisting.
  *
- * `const` is not hoisted, and the validation in this file runs at module load.
- * A `die()` that reached a `const` declared further down printed the right
- * message and then died of a ReferenceError with exit 1, which is how the
- * contract got broken by the code meant to enforce it. Same trap, same fix.
- *
- * An unrecognised argument is refused rather than ignored, because the failure
- * mode of ignoring it is a typo like `--dry-runn` seeding for real.
+ * An unrecognised argument has to be refused before the target line is printed
+ * and before any connection settings are read, so a typo like `--dry-runn`
+ * cannot fall through and seed for real. `die` is a function declaration and so
+ * is hoisted; a `const` would not be, which is the trap that once made a
+ * validation print the right message and then die of a ReferenceError with exit
+ * 1. Nothing here reads a `const` declared below, and it should stay that way.
  */
 const ARGS = process.argv.slice(2);
 const DRY_RUN = ARGS.includes("--dry-run");
@@ -144,23 +143,89 @@ const { Client } = requireFromDb("pg");
  * in the loopback set. Nothing in this repo connects that way, and a refusal
  * that names what it saw is the safe direction to be wrong in.
  */
+/**
+ * WHAT THIS GUARD ENFORCES, stated exactly, because an over-promise here is
+ * worse than a narrow guarantee: the host `pg` resolves must be loopback.
+ *
+ * It does NOT pin the port or the database name, so an explicitly overridden
+ * `LOCAL_STACK_DATABASE_URL` may still name another loopback service, and it
+ * structurally cannot see a forwarded port (`ssh -L 55432:prod-db:5432` reads
+ * as 127.0.0.1 and is the most reassuring string this could print). Both are
+ * accepted: the override exists so a developer can point somewhere else on
+ * their own machine on purpose.
+ */
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const RESOLVED = (() => {
+
+/**
+ * ONE client, built once, used for the guard, the printed target AND the real
+ * connection. Two clients built from the same string is how the printed line
+ * and the connection drift apart while a test watches the wrong one.
+ *
+ * EVERYTHING HERE IS INSIDE THE TRY, and that is not tidiness. `new Client()`
+ * is not an inert constructor: `pg` reads `sslcert`/`sslkey`/`sslrootcert`
+ * query parameters with `readFileSync` while parsing the string. Constructed
+ * outside a guard, `?sslrootcert=/nope/missing.pem` escaped as an uncaught
+ * ENOENT with a raw stack trace and exit 1, which breaks the header's promise
+ * of exit 2 on any failure, and did a FILE READ during a `--dry-run` that
+ * promises to open nothing.
+ *
+ * THE SCHEME IS CHECKED, and skipping it was a real hole rather than a
+ * theoretical one. `new URL()` accepts an opaque scheme, so a string missing
+ * its `postgres://` prefix parses:
+ *
+ *   dbuser:hunter2@prod.example.com:5432/tmeprod
+ *     new URL(...)      ->  scheme "dbuser:", hostname ""
+ *     pg resolves       ->  host "localhost"  (its own default)
+ *
+ * which sails through a loopback check, retargets the run at whatever is on
+ * loopback:5432, and printed `target localhost:5432/unter2@prod.example.com...`
+ * because the password had landed inside the database name. A guard that turns
+ * a pasted remote credential into a reassuring `localhost` is worse than none.
+ *
+ * The raw value is NEVER echoed. The string that reaches the failure path is by
+ * construction one a human pasted, which is exactly when it is a real deployed
+ * credential rather than the `postgres:postgres` default.
+ */
+const { RESOLVED, client } = (() => {
+  let parsed;
   try {
-    // Rejects the genuinely malformed. `pg` is lenient enough to read
-    // "not a url at all" as a host of "base", so this check has to come first.
-    new URL(DATABASE_URL);
+    parsed = new URL(DATABASE_URL);
   } catch {
-    die(`LOCAL_STACK_DATABASE_URL is not a URL: ${DATABASE_URL}`);
+    die(
+      `LOCAL_STACK_DATABASE_URL is not a URL.\n` +
+        `  The value is not repeated here: it may carry a password.`,
+    );
   }
-  return new Client({ connectionString: DATABASE_URL }).connectionParameters;
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    // The scheme is NOT echoed either. In the exact case this catches, a
+    // string pasted without its `postgres://` prefix, the "scheme" node parses
+    // out is the USERNAME.
+    die(
+      `LOCAL_STACK_DATABASE_URL must start with postgres:// or postgresql://.\n` +
+        `  Without a scheme, pg falls back to its own defaults, so this guard\n` +
+        `  would approve a string that actually names a remote host.`,
+    );
+  }
+  let built;
+  try {
+    built = new Client({
+      connectionString: DATABASE_URL,
+      // Bounds the connect itself. A host that DROPs rather than refuses would
+      // otherwise never reject, and the suite's per-process timeout would be
+      // the only thing that ever noticed.
+      connectionTimeoutMillis: 10_000,
+    });
+  } catch (err) {
+    die(`could not read the connection settings: ${err.message}`);
+  }
+  return { RESOLVED: built.connectionParameters, client: built };
 })();
 
 if (!LOOPBACK.has(RESOLVED.host)) {
   die(
     `refusing to seed ${RESOLVED.host}, which is not loopback.\n` +
-      `  This script writes a fixture user and a fake report. The only database it may\n` +
-      `  ever touch is the local stack's own.`,
+      `  This script writes a fixture user and a fake report. The only host it may\n` +
+      `  ever touch is a loopback one.`,
   );
 }
 
@@ -241,7 +306,9 @@ const FINDINGS = [
   ],
 ];
 
-const client = new Client({ connectionString: DATABASE_URL });
+// The same client the guard inspected and `describeTarget()` describes. Do not
+// build a second one here: that is precisely how the printed target starts
+// describing a connection this process is no longer making.
 try {
   await client.connect();
 } catch (err) {
