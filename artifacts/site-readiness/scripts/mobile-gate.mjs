@@ -820,11 +820,21 @@ check(
 // It fails loudly when the tab order genuinely changes, which is the point: a
 // control added before the dropzone is worth a deliberate look, and the failure
 // prints the count. Same shape as the ring-offset constant below.
+// The count is state-dependent by design: the stops before the dropzone are the
+// header link and Sign Out, and Sign Out only renders when someone is signed in,
+// so 2 and 3 are both legitimate. The cap allows one more than the measurement.
 const MAX_TAB_STOPS_TO_DROPZONE = 4;
 check(
   "the dropzone is where the reset says it should be in the tab order",
   dropzoneReached && tabsUsed <= MAX_TAB_STOPS_TO_DROPZONE,
-  `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; 7 is the signature of a reset that only blurred)`,
+  // The detail is conditional, because an unconditional one reports the wrong
+  // cause. When the walk never reaches the dropzone at all, `tabsUsed` is the
+  // 30-press hang budget rather than a position, and printing "30 of at most 4"
+  // beside a hint about the reset states one fault twice and misnames it. Both
+  // live causes are named, since the check above already tells them apart.
+  !dropzoneReached
+    ? "(never reached the dropzone, so there is no position to judge)"
+    : `(${tabsUsed} of at most ${MAX_TAB_STOPS_TO_DROPZONE}; either a control was added ahead of the dropzone, or the reset only blurred, which measures 7)`,
 );
 
 // The focus ring, read as PIXELS rather than as a computed style, for the same
