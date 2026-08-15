@@ -66,6 +66,79 @@ const ratio = (a, b) => {
 // literal in the earlier section would let one copy drift.
 const LABEL_FLOOR = 4.5;
 
+/**
+ * Contrast of the "Return to Dashboard" label against its own fill, WHILE THE
+ * CONTROL IS PRESSED, on whichever page is handed in.
+ *
+ * ONE FUNCTION, TWO SCREENS, and that is the point of the card it comes from
+ * (86bbetba6). The not-found screen and the report error screen render the same
+ * box, and they had already drifted once on exactly this measurement: both used
+ * an outline button, which paints no surface, so the label inherited the box's
+ * red and the press overlay (`currentColor` at `--elevate-2`) closed the gap to
+ * 4.00 against a 4.50 floor. PR #77 fixed one of them. A second copy of this
+ * measurement would have let them drift again in the other direction.
+ *
+ * Forced through CDP rather than held with the mouse, matching the
+ * interaction-feedback section: `:hover` and `:active` TOGETHER are what a real
+ * press is, and forcing `:active` alone measures a state no pointer user is
+ * ever in.
+ *
+ * THE LABEL IS FOUND BY SCANNING, not by sampling the centre, and the
+ * difference is not pedantry. A single sample at 0.5 measured 4.00 on a control
+ * whose real contrast is above 11, because on a label this long the exact
+ * centre falls on a subpixel-antialiased glyph EDGE: rgb(80,62,56) against a
+ * rgb(56,56,56) fill. An earlier version failed a correctly built page for that
+ * reason. The band is scanned and the pixel FURTHEST in luminance from the fill
+ * wins, which is the label's own colour by construction; an edge pixel can only
+ * understate it, so the measurement errs in the safe direction. It can fail a
+ * good control, never pass a bad one.
+ *
+ * Returns null when there is no link to measure, so the caller reports "no link
+ * to measure" rather than a number it did not take.
+ */
+async function measurePressedWayBack(target) {
+  const cdp = await target.context().newCDPSession(target);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
+  const { root } = await cdp.send("DOM.getDocument");
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector: '[data-error-panel="back"]',
+  });
+  if (!nodeId) {
+    await cdp.detach();
+    return null;
+  }
+  await cdp.send("CSS.forcePseudoState", {
+    nodeId,
+    forcedPseudoClasses: ["hover", "active"],
+  });
+  // 6% across is inside the 16px padding on a control ~199px wide, so it is
+  // the pressed surface rather than any glyph.
+  const fill = await pixelAt(target, '[data-error-panel="back"]', 0.06, 0.5);
+  const fillLum = relLum(fill);
+  let label = fill;
+  let best = 0;
+  for (let i = 0; i <= 24; i++) {
+    // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
+    const xFrac = 0.12 + (0.76 * i) / 24;
+    const sample = await pixelAt(
+      target,
+      '[data-error-panel="back"]',
+      xFrac,
+      0.5,
+    );
+    const distance = Math.abs(relLum(sample) - fillLum);
+    if (distance > best) {
+      best = distance;
+      label = sample;
+    }
+  }
+  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+  await cdp.detach();
+  return ratio(fill, label);
+}
+
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
 
@@ -1860,45 +1933,9 @@ check(
   // wins. That is the label's own colour by construction, and an edge pixel
   // can only ever understate it, so the measurement is conservative in the
   // safe direction: it can fail a good control, never pass a bad one.
-  const lostCdp = await lostPage.context().newCDPSession(lostPage);
-  await lostCdp.send("DOM.enable");
-  await lostCdp.send("CSS.enable");
-  const { root: lostRoot } = await lostCdp.send("DOM.getDocument");
-  const { nodeId: backNodeId } = await lostCdp.send("DOM.querySelector", {
-    nodeId: lostRoot.nodeId,
-    selector: 'a[href="/"]',
-  });
-  let pressedLabelContrast = null;
-  if (backNodeId) {
-    await lostCdp.send("CSS.forcePseudoState", {
-      nodeId: backNodeId,
-      forcedPseudoClasses: ["hover", "active"],
-    });
-    // 6% across is inside the 16px padding on a control ~199px wide, so it is
-    // the pressed surface rather than any glyph.
-    const fill = await pixelAt(lostPage, 'a[href="/"]', 0.06, 0.5);
-    const fillLum = relLum(fill);
-    let label = fill;
-    let best = 0;
-    for (let i = 0; i <= 24; i++) {
-      // 0.12 to 0.88 keeps the scan clear of the padding at both ends.
-      const xFrac = 0.12 + (0.76 * i) / 24;
-      const sample = await pixelAt(lostPage, 'a[href="/"]', xFrac, 0.5);
-      const distance = Math.abs(relLum(sample) - fillLum);
-      if (distance > best) {
-        best = distance;
-        label = sample;
-      }
-    }
-    await lostCdp.send("CSS.forcePseudoState", {
-      nodeId: backNodeId,
-      forcedPseudoClasses: [],
-    });
-    pressedLabelContrast = ratio(fill, label);
-  }
-  await lostCdp.detach();
+  const pressedLabelContrast = await measurePressedWayBack(lostPage);
   check(
-    "the way back stays readable while it is pressed",
+    "the way back stays readable while it is pressed (not found)",
     pressedLabelContrast !== null && pressedLabelContrast >= LABEL_FLOOR,
     pressedLabelContrast === null
       ? "(no link to measure)"
@@ -1956,6 +1993,116 @@ check(
   );
 
   await lostPage.close();
+}
+
+// ─── The report screen's error state, the other half of one box (86bbetba6) ──
+//
+// THIS IS THE SCREEN THAT WAS LEFT BROKEN. PR #77 measured the not-found way
+// back at 4.00 against a 4.50 floor, fixed it there, and deliberately did not
+// touch this one, because fixing one of two identical copies is a mistake this
+// project had already made twice. Both now render `components/error-panel.tsx`,
+// and the whole point of asserting it HERE as well as there is that one shared
+// component with one measurement cannot drift apart the way two copies did.
+//
+// Reached by asking for a report id the stub refuses. That is also the honest
+// route for a real user: `/reports/:id` matches whatever id it is given, so a
+// bookmark to a deleted report renders THIS, not the not-found page.
+//
+// The 404 matters twice over. It is also what card 86bbetb55 is about: this
+// screen used to sit behind a loading bar for 7.1 seconds while React Query
+// retried an answered 404 three times. The elapsed time is measured below, so
+// a regression to the default retry policy fails here rather than being
+// noticed by a project manager on a job site.
+{
+  const deadPage = await ctx.newPage();
+  const missingReport = "/reports/404404";
+  let reportRequests = 0;
+
+  await deadPage.route("**/api/**", (route) => {
+    const url = new URL(route.request().url());
+    if (/^\/api\/reports\/404404$/.test(url.pathname)) {
+      reportRequests += 1;
+      return route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Report not found" }),
+      });
+    }
+    // Everything else this page needs (the session probe, Layout's stats) is
+    // answered so the only failure on screen is the one being measured.
+    if (/\/api\/auth\/me$/.test(url.pathname)) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          user: { id: 8, email: "qa@example.test", name: "Dana Cruz" },
+        }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    });
+  });
+
+  const startedAt = Date.now();
+  await deadPage.goto(`${base}${missingReport}`);
+  const deadHeading = deadPage.getByRole("heading", {
+    name: /error loading report/i,
+  });
+  await deadHeading.waitFor({ state: "visible", timeout: 15000 });
+  const msToError = Date.now() - startedAt;
+  await deadPage.screenshot({ path: `${OUT}/18-report-error.png` });
+
+  // A 404 is an answer. The old policy sent three requests and took 7.1s to
+  // reach this state; the budget is deliberately far below that and far above
+  // the ~200ms a single round trip against a local stub takes, so it fails on
+  // a restored retry policy and not on a slow machine.
+  check(
+    "a dead report link says so instead of pretending to load",
+    msToError < 3000,
+    `(${msToError}ms to the error state)`,
+  );
+  check(
+    "and it asks the server once, not four times",
+    reportRequests === 1,
+    `(${reportRequests} request${reportRequests === 1 ? "" : "s"} for a 404)`,
+  );
+
+  // The measurement this section exists for, taken with the SAME function the
+  // not-found screen uses.
+  const deadPressed = await measurePressedWayBack(deadPage);
+  check(
+    "the way back stays readable while it is pressed (report error)",
+    deadPressed !== null && deadPressed >= LABEL_FLOOR,
+    deadPressed === null
+      ? "(no link to measure)"
+      : `contrast ${deadPressed.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
+  const deadBack = deadPage.getByRole("link", { name: /return to dashboard/i });
+  const deadBox = await deadBack.boundingBox().catch(() => null);
+  check(
+    "the report error screen keeps a way back at the touch floor",
+    Boolean(
+      deadBox &&
+      deadBox.height >= MIN_TOUCH_TARGET_PX &&
+      deadBox.width >= MIN_TOUCH_TARGET_PX,
+    ),
+    deadBox
+      ? `(${deadBox.width.toFixed(0)}x${deadBox.height.toFixed(0)})`
+      : "(no link at all)",
+  );
+
+  check(
+    "no horizontal overflow on the report error screen",
+    !(await deadPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  await deadPage.close();
 }
 
 await page.getByRole("button", { name: /edit finding 1/i }).click();
