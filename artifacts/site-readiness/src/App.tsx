@@ -14,7 +14,7 @@ import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
 import { RequireAuth } from "@/lib/auth";
 import { isUnauthorized } from "@/lib/api-errors";
-import { shouldRetryQuery } from "@/lib/query-retry";
+import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
 // expired session), so a global handler must ignore them.
@@ -49,11 +49,17 @@ export const queryClient = new QueryClient({
   // makes both of them read the same thing.
   queryCache: new QueryCache({
     onError: (error, query) => {
-      if (!isUnauthorized(error)) return;
+      // The probe's own failures use the wider test, matching `RequireAuth`:
+      // any answered 4xx means the cache must stop claiming a user. Other
+      // queries keep the narrow 401, because only a 401 from them means the
+      // SESSION lapsed; their 403s and 404s are about the thing being asked
+      // for.
       if (query.queryKey[0] === ME_QUERY_KEY) {
+        if (!isSettledClientError(error)) return;
         queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: null });
         return;
       }
+      if (!isUnauthorized(error)) return;
       queryClient.invalidateQueries({
         queryKey: getGetCurrentUserQueryKey(),
       });

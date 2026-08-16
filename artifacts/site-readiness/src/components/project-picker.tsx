@@ -58,7 +58,7 @@ export function ProjectPicker({
   const [draftName, setDraftName] = useState("");
 
   const projectsQuery = useListProjects();
-  const { data: projects = [], isError, isFetching, refetch } = projectsQuery;
+  const { data: projects = [], isError, refetch } = projectsQuery;
   // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
   // Retry with it, the instant that Retry is pressed.
   const failed = isError || isRetryingAfterFailure(projectsQuery);
@@ -203,7 +203,7 @@ export function ProjectPicker({
           <RetryButton
             variant="outline"
             size="sm"
-            isRetrying={isFetching}
+            isRetrying={isRetryingAfterFailure(projectsQuery)}
             label="Retry"
             onRetry={() => void refetch()}
             className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"

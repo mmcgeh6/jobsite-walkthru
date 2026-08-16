@@ -119,6 +119,24 @@ export type FetchHandler = (
 ) => Response | Promise<Response>;
 
 /**
+ * The same guarded construction the client uses.
+ *
+ * Unguarded, this throws INSIDE an event listener under the one test that stubs
+ * `DOMException` away, jsdom swallows it, and the harness's abort rejection
+ * silently never fires. The test still passed on the client's own guard, but it
+ * passed by hitting the 20 second timeout instead of failing in milliseconds,
+ * which is a harness that has quietly stopped being an instrument.
+ */
+function abortError(): Error {
+  if (typeof DOMException === "function") {
+    return new DOMException("Aborted", "AbortError");
+  }
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
  * Replace global `fetch` for the duration of one test and record what the
  * component asked for.
  *
@@ -176,17 +194,13 @@ export function stubFetch(handler: FetchHandler): FetchStub {
     // kills it. That looks like a broken test and is really a blind harness.
     const signal = init?.signal;
     if (!signal) return result;
-    if (signal.aborted) {
-      return Promise.reject(new DOMException("Aborted", "AbortError"));
-    }
+    if (signal.aborted) return Promise.reject(abortError());
     return Promise.race([
       result,
       new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener(
-          "abort",
-          () => reject(new DOMException("Aborted", "AbortError")),
-          { once: true },
-        );
+        signal.addEventListener("abort", () => reject(abortError()), {
+          once: true,
+        });
       }),
     ]);
   });

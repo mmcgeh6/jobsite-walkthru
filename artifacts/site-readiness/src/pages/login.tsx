@@ -12,7 +12,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AUTH_QUERY_OPTIONS, LOGIN_TIMEOUT_MS } from "@/lib/auth";
-import { isServerError, isTransportFailure } from "@/lib/api-errors";
+import {
+  isServerError,
+  isTransportFailure,
+  isUnauthorized,
+} from "@/lib/api-errors";
 
 /**
  * What went wrong, and how loudly to say it.
@@ -62,6 +66,22 @@ const MAYBE_THE_PASSWORD =
 const SERVER_PROBLEM =
   "Could not sign you in. The server had a problem. Try again in a moment.";
 
+/**
+ * Options for the sign in mutation, exported so a test can read them.
+ *
+ * `networkMode: "always"` is the load bearing one and no component test can
+ * observe it: jsdom reports `navigator.onLine` as true for ever, so the paused
+ * path is unreachable from the suite. Without it React Query PAUSES the
+ * mutation while the browser reports itself offline, the request is never sent,
+ * so no deadline can expire and no error can arrive, and the button reads
+ * "Signing in" until the page is reloaded. Same reasoning, and the same
+ * measurement, as the note on `AUTH_QUERY_OPTIONS` in `lib/auth.tsx`.
+ */
+export const LOGIN_MUTATION_OPTIONS = {
+  request: { timeoutMs: LOGIN_TIMEOUT_MS },
+  mutation: { networkMode: "always" },
+} as const;
+
 export function Login() {
   const [, navigate] = useLocation();
   const queryClient = useQueryClient();
@@ -78,19 +98,14 @@ export function Login() {
    */
   const [problemCount, setProblemCount] = useState(0);
   const consecutiveSignalFailures = useRef(0);
+  /** What was actually sent, so a stale answer about it can be recognised. */
+  const submitted = useRef({ email: "", password: "" });
 
   const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const problemId = useId();
 
-  const login = useLogin({
-    request: { timeoutMs: LOGIN_TIMEOUT_MS },
-    // Without this React Query PAUSES the mutation while the browser reports
-    // itself offline: the request is never sent, so no deadline can expire and
-    // no error can arrive, and the button reads "Signing in" until the page is
-    // reloaded. See the note on the same option in `lib/auth.tsx`.
-    mutation: { networkMode: "always" },
-  });
+  const login = useLogin(LOGIN_MUTATION_OPTIONS);
 
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
@@ -128,6 +143,7 @@ export function Login() {
     }
 
     setProblem(null);
+    submitted.current = { email: email.trim(), password };
 
     login.mutate(
       { data: { email: email.trim(), password } },
@@ -167,6 +183,30 @@ export function Login() {
 
           if (isServerError(error)) {
             showProblem({ text: SERVER_PROBLEM, tone: "signal" });
+            return;
+          }
+
+          // A 401 IS AN ANSWER ABOUT THE CREDENTIALS THAT WERE SENT, so it is
+          // only worth saying while those are still the ones on screen. Scoped
+          // to 401 alone and not to every 4xx: a 429 ("Too many login attempts,
+          // try again in a few minutes") and a 400 are statements about the
+          // ACCOUNT or the request, true whatever is in the fields now, and
+          // swallowing the throttle message is how somebody ends up locked out
+          // for a quarter of an hour with nothing on screen at all. Narrowed by
+          // the security specialist. Making
+          // the fields editable mid request, which is the point of this change,
+          // opened a window where a slow "Invalid email or password" lands
+          // about a password the PM has already corrected. That is the exact
+          // contradiction this card removes, reintroduced by its own fix.
+          // Raised by cross model review, not by a test.
+          //
+          // The transport and 5xx branches above deliberately do NOT do this:
+          // those describe the connection, not what was typed, and stay true
+          // whatever is in the fields now.
+          const credentialsChanged =
+            emailRef.current?.value.trim() !== submitted.current.email ||
+            passwordRef.current?.value !== submitted.current.password;
+          if (isUnauthorized(error) && credentialsChanged) {
             return;
           }
 

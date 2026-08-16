@@ -52,6 +52,10 @@ describe("RequireAuth", () => {
   });
 
   afterEach(() => {
+    // Real timers here rather than at the end of the one test that fakes them:
+    // an assertion throwing before that line would leak frozen timers into
+    // every test after it. login.test.tsx already does this; the twin was left.
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -143,6 +147,51 @@ describe("RequireAuth", () => {
     });
 
     await waitFor(() => expect(window.location.pathname).toBe("/login"));
+  });
+
+  it("fails closed when the server rejects the session with something other than a 401", async () => {
+    // A 403 from a proxy, or a future disabled-account rule. Keyed on a bare
+    // 401 this matched neither the redirect nor the panel, fell through to the
+    // cached-user branch, and rendered the whole app for a session the server
+    // had already rejected. The API only emits 401 today, which is exactly why
+    // no other test here would ever have caught it.
+    const client = createTestQueryClient();
+    client.setQueryData(meKey(), { user: USER });
+    stubFetch(() => errorResponse(403, "forbidden"));
+
+    renderWithClient(
+      <RequireAuth>
+        <p>the report</p>
+      </RequireAuth>,
+      client,
+    );
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: meKey() });
+    });
+
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+  });
+
+  it("does NOT treat a 429 on the probe as an answer about the session", async () => {
+    // The other half: "not now" is not "you are not signed in". Without this,
+    // widening the branch to every 4xx would look correct.
+    stubFetch(() => errorResponse(429, "slow down"));
+
+    renderWithClient(
+      <RequireAuth>
+        <p>the report</p>
+      </RequireAuth>,
+    );
+
+    expect(
+      await screen.findByRole(
+        "heading",
+        { name: /could not check your sign in/i },
+        AFTER_THE_PROBE_GIVES_UP,
+      ),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
   });
 
   it("sends them to the sign in screen when the probe answers with no user", async () => {

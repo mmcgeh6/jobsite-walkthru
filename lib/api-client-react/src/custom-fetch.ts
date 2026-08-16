@@ -238,8 +238,10 @@ export class ApiError<T = unknown> extends Error {
  * 2. THE RETRY POLICY NEEDS TO SEE IT. `shouldRetryQuery` retries anything
  *    without a status, and a deadline expiry is already the sum of the
  *    transport's own retries. Repeating it buys no new information and
- *    multiplies the wait by the retry count, which is how a 6 second budget
- *    becomes a 47 second spinner.
+ *    multiplies the wait by the retry count. Worked through in
+ *    `lib/query-retry.ts`, which owns that arithmetic: under the app default of
+ *    three retries with 1s, 2s and 4s of backoff, a 6 second budget becomes a
+ *    31 second wait.
  *
  * CARRIES NO REQUEST BODY, and that is deliberate rather than minimalism. The
  * body of a login request is a plaintext password; Sentry's LinkedErrors
@@ -392,6 +394,25 @@ async function parseSuccessBody(
   }
 }
 
+/**
+ * An `AbortError` that does not assume `DOMException` exists.
+ *
+ * `DOMException` is a browser global. This client explicitly supports non
+ * browser runtimes (see the React Native notes above), and constructing one
+ * where it is undefined THROWS INSIDE THE ABORT LISTENER, which is the worst
+ * possible place: the rejection never happens, so a request that was being
+ * cancelled or timed out just carries on hanging. The deadline would fail
+ * exactly when it was needed. Raised by cross model review.
+ */
+function abortError(): Error {
+  if (typeof DOMException === "function") {
+    return new DOMException("Aborted", "AbortError");
+  }
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
 async function readResponse<T>(
   response: Response,
   responseType: "json" | "text" | "blob" | "auto",
@@ -449,11 +470,6 @@ async function fetchWithDeadline<T>(
     controller.abort();
   }, timeoutMs);
 
-  if (parent) {
-    if (parent.aborted) forwardAbort();
-    else parent.addEventListener("abort", forwardAbort);
-  }
-
   // THE ABORT IS RACED EXPLICITLY RATHER THAN LEFT TO THE PLATFORM. Passing the
   // signal to `fetch` does tear down a real response stream, but only for a
   // response that `fetch` itself produced, and only on a runtime that
@@ -461,17 +477,33 @@ async function fetchWithDeadline<T>(
   // and it is what covers the body: headers arriving and the body never
   // finishing is the ordinary shape of a stall on bad cellular, and a deadline
   // that ended when `fetch` resolved would miss exactly that.
+  //
+  // THIS IS BUILT BEFORE THE PARENT IS INSPECTED, AND THE ORDER IS THE WHOLE
+  // FIX. `addEventListener("abort")` on a signal that has ALREADY aborted never
+  // fires. With the parent check first, a caller passing an already-spent
+  // signal aborted the controller before this listener existed, so the promise
+  // never settled and the only thing left to end the request was the platform
+  // honouring the signal, which is precisely what the paragraph above says this
+  // must not depend on. Found independently by two reviewers.
+  //
+  // The first repair added a synchronous `if (controller.signal.aborted)` here
+  // as well. Moving the construction up had already made that unreachable, and
+  // a mutation run proved it: deleting the branch changed nothing, which means
+  // it was never doing anything. Reordering is the fix; the guard was cargo.
   const abortedFirst = new Promise<never>((_resolve, reject) => {
-    controller.signal.addEventListener(
-      "abort",
-      () => reject(new DOMException("Aborted", "AbortError")),
-      { once: true },
-    );
+    controller.signal.addEventListener("abort", () => reject(abortError()), {
+      once: true,
+    });
   });
   // Both uses below are `Promise.race`, which attaches a handler, so this
   // rejection is always observed. The extra sink is for the window between
   // them.
   abortedFirst.catch(() => {});
+
+  if (parent) {
+    if (parent.aborted) forwardAbort();
+    else parent.addEventListener("abort", forwardAbort);
+  }
 
   try {
     const response = await Promise.race([

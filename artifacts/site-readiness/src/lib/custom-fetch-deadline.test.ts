@@ -86,6 +86,29 @@ describe("customFetch request deadline", () => {
     ).rejects.toThrow();
   });
 
+  it("rejects a pre-aborted request on a fetch that ignores the signal", async () => {
+    // NOT `stubFetch`, deliberately. That harness honours `init.signal` and
+    // rejects for us, which is right everywhere else in this file and is
+    // exactly what hid this: with the synchronous reject removed, the test
+    // above still passed because the STUB did the aborting. This stub is the
+    // runtime `abortError()` exists for, one whose fetch ignores the signal.
+    //
+    // The defect: `addEventListener("abort")` on an already-aborted signal
+    // never fires, so registering the listener after the parent had already
+    // aborted the controller left nothing to settle the promise and the request
+    // ran on with no deadline at all.
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => {}));
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      customFetch("/api/slow", {
+        signal: controller.signal,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toThrow();
+  });
+
   it("returns the body normally when the response beats the deadline", async () => {
     stubFetch(() => jsonResponse({ ok: true }));
 
@@ -119,6 +142,21 @@ describe("customFetch request deadline", () => {
     // regression would pass every other test in this file.
     expect(set).not.toHaveBeenCalled();
     set.mockRestore();
+  });
+
+  it("still gives up on a runtime with no DOMException", async () => {
+    // `DOMException` is a browser global and this client explicitly supports
+    // non browser runtimes. Constructing one where it is undefined throws
+    // INSIDE the abort listener, so the rejection never happens and the request
+    // that was being timed out just carries on hanging: the deadline would fail
+    // exactly when it is needed. Found by cross model review; jsdom provides
+    // the global, so nothing else here could have seen it.
+    vi.stubGlobal("DOMException", undefined);
+    stubFetch(() => new Promise<Response>(() => {}));
+
+    await expect(
+      customFetch("/api/slow", { timeoutMs: 20 }),
+    ).rejects.toBeInstanceOf(RequestTimeoutError);
   });
 
   it("applies the deadline to the body, not only to the headers", async () => {

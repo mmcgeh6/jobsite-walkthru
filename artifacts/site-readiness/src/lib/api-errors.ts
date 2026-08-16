@@ -52,8 +52,8 @@ export function isConflict(error: unknown): boolean {
  * field when their signal drops for a second.
  *
  * MOVED HERE FROM `lib/auth.tsx`, where it read `.status` off the error itself
- * and was the fifth private copy of the reader this file exists to prevent.
- * Nothing had ever called it.
+ * and was the fifth private copy of the reader this file exists to prevent. Its
+ * two callers, both the 401 cascade in `App.tsx`, now read it from here.
  */
 export function isUnauthorized(error: unknown): boolean {
   return statusOf(error) === 401;

@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RequestTimeoutError } from "@workspace/api-client-react";
-import { Login } from "@/pages/login";
+import { LOGIN_MUTATION_OPTIONS, Login } from "@/pages/login";
 import {
   errorResponse,
   jsonResponse,
@@ -233,6 +233,59 @@ describe("Login", () => {
     );
   });
 
+  it("does not blame a password the PM has already corrected", async () => {
+    // THE WINDOW THIS CHANGE ITSELF OPENED. Making the fields editable mid
+    // request is the point of the card; it also means a slow "Invalid email or
+    // password" can land about a password that is no longer on screen, which is
+    // the exact contradiction the card removes. Found by cross model review.
+    let answer: (r: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+    arrange(() => held);
+    renderWithClient(<Login />);
+
+    await signIn();
+    await screen.findByText(/signing in/i);
+
+    // They spot the typo and fix it while the old request is still in flight.
+    await userEvent.type(screen.getByLabelText(/password/i), "9");
+
+    answer(
+      jsonResponse({ error: "Invalid email or password" }, { status: 401 }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /signing in/i })).toBeNull(),
+    );
+    expect(screen.queryByText("Invalid email or password")).toBeNull();
+  });
+
+  it("still blames the connection even after they retype, because that is not about the password", async () => {
+    // The pair that stops the rule above being written too widely. A dropped
+    // connection describes the connection, not what was typed, and stays true
+    // whatever is in the fields now. Without this, "suppress a stale answer"
+    // would silently swallow every connection failure the moment anyone edited.
+    let fail: (e: unknown) => void = () => {};
+    const held = new Promise<Response>((_resolve, reject) => {
+      fail = reject;
+    });
+    arrange(() => held);
+    renderWithClient(<Login />);
+
+    await signIn();
+    await screen.findByText(/signing in/i);
+
+    await userEvent.type(screen.getByLabelText(/password/i), "9");
+    fail(new TypeError("Failed to fetch"));
+
+    expect(
+      await screen.findByText(
+        "Could not sign you in. Check your signal and try again.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("admits the password might be wrong too, before the lockout hits", async () => {
     // The API throttles at ten failures per fifteen minutes per email, and
     // records one for an attempt that reached it even when the answer did not
@@ -253,6 +306,37 @@ describe("Login", () => {
     expect(
       await screen.findByText(
         "Could not sign you in. Check your signal and try again. If this keeps happening, the password may be wrong too.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("still shows a lockout even after they retype, because it is not about the password", async () => {
+    // The pair that keeps the stale-answer rule narrow. A 429 says the ACCOUNT
+    // is throttled and stays true whatever is in the fields now; swallowing it
+    // is how somebody retypes into a fifteen minute lockout with a blank
+    // screen. Suppressing every 4xx rather than only the 401 passed every other
+    // test in this file. Found by the security specialist.
+    let answer: (r: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+    arrange(() => held);
+    renderWithClient(<Login />);
+
+    await signIn();
+    await screen.findByText(/signing in/i);
+    await userEvent.type(screen.getByLabelText(/password/i), "9");
+
+    answer(
+      jsonResponse(
+        { error: "Too many login attempts. Try again in a few minutes." },
+        { status: 429 },
+      ),
+    );
+
+    expect(
+      await screen.findByText(
+        "Too many login attempts. Try again in a few minutes.",
       ),
     ).toBeInTheDocument();
   });
@@ -306,7 +390,20 @@ describe("Login", () => {
     const stub = arrange(() => jsonResponse({ user: null }));
     renderWithClient(<Login />);
 
+    // Exactly one. `toBeLessThanOrEqual(2)` tolerated precisely the doubling
+    // this test's name forbids, which is the shape of a bound that measures
+    // nothing.
     await waitFor(() => expect(stub.callsTo(ME).length).toBeGreaterThan(0));
-    expect(stub.callsTo(ME).length).toBeLessThanOrEqual(2);
+    expect(stub.callsTo(ME)).toHaveLength(1);
+  });
+
+  it("attempts the sign in even when the browser reports itself offline", () => {
+    // Asserted on the options rather than through a render, because jsdom
+    // reports navigator.onLine as true for ever: the paused path this prevents
+    // is unreachable from a component test, so without this assertion the
+    // option can be deleted with the whole file still green. The twin
+    // assertion for the session probe lives in auth.test.tsx.
+    expect(LOGIN_MUTATION_OPTIONS.mutation.networkMode).toBe("always");
+    expect(LOGIN_MUTATION_OPTIONS.request.timeoutMs).toBeGreaterThan(0);
   });
 });

@@ -64,7 +64,7 @@ export function JobStatusPanel() {
       refetchInterval: polling ? ACTIVE_POLL_MS : false,
     },
   });
-  const { data: jobs = [], isError, isFetching, refetch } = jobsQuery;
+  const { data: jobs = [], isError, refetch } = jobsQuery;
   // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further
@@ -182,7 +182,7 @@ export function JobStatusPanel() {
         <RetryButton
           variant="outline"
           size="sm"
-          isRetrying={isFetching}
+          isRetrying={isRetryingAfterFailure(jobsQuery)}
           label="Retry"
           onRetry={() => void refetch()}
           className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"

@@ -55,18 +55,17 @@ export function isSettledClientError(error: unknown): boolean {
 }
 
 /**
- * The retry predicate React Query calls. Signature is theirs: it is handed the
- * number of failures SO FAR, so `failureCount < MAX` allows that many retries
- * after the first attempt.
- */
-/**
  * Is this query trying again after a failure, with nothing to show meanwhile?
  *
  * THE TRAP THIS EXISTS FOR, and it defeats the obvious spelling. React Query's
  * fetch reducer clears `error` and puts a query with no data back to `pending`
- * the moment a refetch starts:
+ * the moment a refetch starts. Read out of the INSTALLED
+ * `@tanstack/query-core@5.100.9`, because the shorter spelling that is easy to
+ * quote from memory (`!state.dataUpdatedAt`) is the v4 one and is not in this
+ * dependency:
  *
- *   case "fetch": ... !state.dataUpdatedAt && { error: null, status: "pending" }
+ *   // query.js, the "fetch" case, via fetchState()
+ *   ...(data === void 0 && { error: null, status: "pending" })
  *
  * So a panel rendered on `isError` UNMOUNTS ITSELF the instant its own Retry is
  * pressed. What the PM sees is the failure vanishing and a loading state
@@ -86,6 +85,11 @@ export function isRetryingAfterFailure(query: {
   return query.isPending && query.errorUpdateCount > 0;
 }
 
+/**
+ * The retry predicate React Query calls. Signature is theirs: it is handed the
+ * number of failures SO FAR, so `failureCount < MAX` allows that many retries
+ * after the first attempt.
+ */
 export function shouldRetryQuery(
   failureCount: number,
   error: unknown,

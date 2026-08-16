@@ -72,19 +72,10 @@ export function Home() {
   // disabled with "Check your signal" still on screen and no way to retry them,
   // which with an active project filter is a dead end whose only exit is
   // clearing every filter.
-  //
-  // The pending flag is tracked here rather than read off any one query,
-  // because "is the Try again working" is the state of all THREE of these and
-  // no single query knows about the other two. The list's own `isRefetching`
-  // answers a different question, whether the rows on screen are stale.
-  const [retryingEverything, setRetryingEverything] = useState(false);
   const retryEverything = () => {
-    setRetryingEverything(true);
-    void Promise.allSettled([
-      refetchReports(),
-      queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() }),
-      queryClient.refetchQueries({ queryKey: getListReportOwnersQueryKey() }),
-    ]).finally(() => setRetryingEverything(false));
+    refetchReports();
+    queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
+    queryClient.refetchQueries({ queryKey: getListReportOwnersQueryKey() });
   };
 
   const clearFilters = () => {
@@ -590,7 +581,21 @@ export function Home() {
             isLoading={isLoadingReports}
             isError={isReportsError}
             isRefetching={isRowsStale}
-            isRetrying={retryingEverything}
+            // The reports query's own in-flight flag, NOT a local one set
+            // around a Promise.allSettled of the three refetches. That version
+            // could strand: React Query PAUSES an observer refetch while the
+            // browser reports itself offline, and a paused fetch never settles,
+            // so the promise never resolved, the flag never cleared, and the
+            // one recovery control on this screen sat disabled reading
+            // "Retrying…" while nothing was being retried. Which is the dead
+            // button defect this card removes, reintroduced by its own busy
+            // state. Reading the query means a paused fetch shows "Try again",
+            // which is the truth. Found by the performance specialist.
+            //
+            // NOT `isRowsStale`, which answers "are the rows on screen stale":
+            // a different question, true at different times, and false here
+            // because the failure panel has no rows.
+            isRetrying={isFetchingReports}
             filtersActive={hasActiveFilters(filters)}
             onRetry={retryEverything}
             onClearFilters={clearFilters}

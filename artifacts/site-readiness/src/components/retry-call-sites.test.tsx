@@ -5,17 +5,24 @@ import { ManageProjectsSection } from "@/components/manage-projects";
 import { ProjectPicker } from "@/components/project-picker";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { ReportList } from "@/components/report-list";
-import { renderWithClient, stubFetch } from "@/test/utils";
+import { Home } from "@/pages/home";
+import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 
 /**
- * Every surface that offers a Retry, asserted where it actually lives.
+ * The four Retry surfaces driven by their own query, asserted where they live.
+ *
+ * THE OTHER TWO ARE ASSERTED ELSEWHERE, and are listed here so this file cannot
+ * be read as covering everything: the report screen's stale-refresh Retry in
+ * `pages/report-detail-stale.test.tsx`, and the full page session panel in
+ * `lib/auth.test.tsx`. Both are driven by something other than a plain list
+ * query, which is why they are not here.
  *
  * ONE ASSERTION PER CALL SITE, not one for the shared component. The component
  * is tested next door, and a green component says nothing about a call site
  * that forgot to pass `isRetrying`, passed the wrong query's flag, or never
- * adopted it at all. That is the failure mode this file exists for: four of
- * these five rendered identically whether or not a request was in flight, and
- * the fifth already did not, which is how the other four stayed broken.
+ * adopted it at all. That is the failure mode this file exists for: four of the
+ * six rendered identically whether or not a request was in flight, and the one
+ * that did not was already correct, which is how the other four stayed broken.
  *
  * The pattern is the same in each: fail the first request so the error panel
  * appears, then HANG the second, so the in-flight state is a state and not a
@@ -111,5 +118,57 @@ describe("the Retry on every surface that offers one", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Try again" })).toBeNull(),
     );
+  });
+
+  it("says so on the dashboard, through the real page rather than a prop", async () => {
+    // THE ONE THAT WAS ASSERTED AGAINST ITSELF. The ReportList case above
+    // injects `isRetrying` directly, which is exactly the failure this file
+    // says it exists to catch: it cannot see a page that forgot to pass the
+    // prop, passed the wrong query's flag, or wired it to something that never
+    // clears. Driving the real page is what covers the wiring.
+    //
+    // It also covers `isReportsError`, which has to stay true while the retry
+    // is in flight or the panel unmounts with the pressed button inside it.
+    let attempt = 0;
+    stubFetch((url) => {
+      // The list endpoint ONLY. `/api/reports/owners` and `/api/reports/stats`
+      // share its prefix, and a `startsWith` here failed them too, so the page
+      // never rendered at all and the test failed for the wrong reason.
+      if (url.startsWith("/api/auth/me")) {
+        return jsonResponse({
+          user: { id: 3, name: "Dana Cruz", email: "pm@tmeco.com" },
+        });
+      }
+      if (url.startsWith("/api/reports/owners")) {
+        return jsonResponse({ owners: [], has_unowned: false });
+      }
+      if (url.startsWith("/api/reports/stats")) {
+        return jsonResponse({
+          total_reports: 0,
+          not_ready_count: 0,
+          partially_ready_count: 0,
+          complete_count: 0,
+          total_findings: 0,
+        });
+      }
+      if (url === "/api/reports" || url.startsWith("/api/reports?")) {
+        attempt += 1;
+        return attempt === 1
+          ? Promise.reject(new TypeError("Failed to fetch"))
+          : new Promise<Response>(() => {});
+      }
+      return jsonResponse([]);
+    });
+
+    renderWithClient(<Home />);
+
+    const tryAgain = await screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(tryAgain);
+
+    const busy = await screen.findByRole("button", { name: "Retrying…" });
+    expect(busy).toHaveAttribute("aria-busy", "true");
+    // The panel survived its own button. Without the guard the whole failure
+    // state unmounts here and this line finds nothing.
+    expect(screen.getByText(/could not load reports/i)).toBeInTheDocument();
   });
 });

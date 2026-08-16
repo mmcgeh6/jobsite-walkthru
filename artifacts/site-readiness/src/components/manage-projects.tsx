@@ -148,7 +148,7 @@ export function ManageProjectsSection({
           <RetryButton
             variant="outline"
             size="sm"
-            isRetrying={isFetching}
+            isRetrying={isRetryingAfterFailure(projectsQuery)}
             label="Retry"
             onRetry={() => void refetch()}
             className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"

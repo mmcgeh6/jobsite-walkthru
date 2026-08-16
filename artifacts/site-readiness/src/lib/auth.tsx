@@ -9,8 +9,11 @@ import {
 } from "@workspace/api-client-react";
 import { Spinner } from "@/components/ui/spinner";
 import { RetryButton } from "@/components/retry-button";
-import { isUnauthorized } from "@/lib/api-errors";
-import { shouldRetryQuery } from "@/lib/query-retry";
+import {
+  isRetryingAfterFailure,
+  isSettledClientError,
+  shouldRetryQuery,
+} from "@/lib/query-retry";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -18,15 +21,28 @@ import { shouldRetryQuery } from "@/lib/query-retry";
  *
  * THESE NUMBERS ARE THE FEATURE, not tuning. The app default is three retries
  * with React Query's exponential backoff (1s, 2s, 4s), so inheriting it here
- * would make the worst case `4 x deadline + 7s`: a 47 second full page spinner
- * on a 10 second deadline, in place of a bug that at least failed fast. The
+ * would make the worst case `4 x deadline + 7s`: on this 6 second deadline, a
+ * 31 second full page spinner in place of a bug that at least failed fast. The
  * probe therefore carries its OWN budget.
  *
- * Worst case as configured: a deadline expiry is not retried at all
- * (`shouldRetryQuery` declines it, and that file explains why), so it is 6
- * seconds. A dropped connection, which fails immediately rather than hanging,
- * gets one retry after a flat second. Either way the person has a panel with a
- * button in front of them inside about 7 seconds.
+ * WORST CASE AS CONFIGURED IS 13 SECONDS, and an earlier version of this
+ * comment said 7, which was wrong in the way comments are usually wrong: it
+ * described the cases I had thought of. A deadline expiry is not retried at all
+ * (`shouldRetryQuery` declines it), so a hang is 6 seconds, and a connection
+ * that drops instantly and then hangs is about 7. But a failure can be BOTH
+ * slow and not a deadline expiry, which is the case that was missed: a 5xx from
+ * a service still starting up, a TCP reset mid flight, a CORS failure after a
+ * slow preflight. That attempt can burn nearly the whole 6 seconds, get its one
+ * retry after the flat second, and the retry can then hang for 6 more. So
+ * `2 x PROBE_TIMEOUT_MS + PROBE_RETRY_DELAY_MS`. Found by the performance
+ * specialist, which is also why the spinner escalates at 4 seconds rather than
+ * staying silent for whichever of these it turns out to be.
+ *
+ * ONE CASE IS STILL UNBOUNDED and is stated rather than fixed: React Query's
+ * `canContinue` requires `focusManager.isFocused()`, which `networkMode` does
+ * not affect. A phone that locks during the retry delay pauses the retry until
+ * it comes back. That is the platform behaving sensibly, and the person is not
+ * looking at the screen while it happens.
  */
 const PROBE_TIMEOUT_MS = 6_000;
 const PROBE_RETRY_DELAY_MS = 1_000;
@@ -86,8 +102,8 @@ export const AUTH_QUERY_OPTIONS = {
 /**
  * The full page wait, which now says how it is going.
  *
- * IT ESCALATES RATHER THAN SITTING SILENT. Even bounded at about 7 seconds this
- * is the longest thing between a project manager and their work, and a spinner
+ * IT ESCALATES RATHER THAN SITTING SILENT. Even bounded, this is the longest
+ * thing between a project manager and their work, and a spinner
  * with no words is the purest form of the complaint in this card's title. The
  * text CHANGES rather than appearing, because a live region only announces on
  * change; a region mounted already populated is announced inconsistently, which
@@ -218,8 +234,15 @@ function SessionUnavailable({
  * manager out of the report they were writing. The fix is to separate the
  * server ANSWERING "you are not signed in" from never having reached it.
  *
- * 1. A 401 IS CHECKED FIRST, BEFORE CACHED DATA, and that is the branch that
- *    must not move. React Query keeps the previous `data` after a failed
+ * 1. AN ANSWERED 4xx IS CHECKED FIRST, BEFORE CACHED DATA, and that is the
+ *    branch that must not move. It is `isSettledClientError` rather than a bare
+ *    401 check so the gate FAILS CLOSED: the API only ever emits 401 for auth
+ *    today, but a 403 from a proxy or a future disabled-account rule would
+ *    otherwise match neither this branch nor the redirect below, fall through
+ *    to the cached user, and render the whole app for a session the server has
+ *    already rejected. 408 and 429 are deliberately excluded by that predicate,
+ *    because "not now" is not an answer about the session. Raised by the
+ *    security specialist. React Query keeps the previous `data` after a failed
  *    refetch, so putting the "we have a user" branch above this one would
  *    render the whole app for somebody the server has just told us is signed
  *    out. The old code could not have this bug, because it redirected on
@@ -249,19 +272,17 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   const { data, error, errorUpdateCount, isPending, isFetching, refetch } =
     useGetCurrentUser(AUTH_QUERY_OPTIONS);
 
-  if (isUnauthorized(error)) return <Redirect to="/login" />;
+  if (isSettledClientError(error)) return <Redirect to="/login" />;
   if (data?.user) return <>{children}</>;
   if (data) return <Redirect to="/login" />;
 
-  // ONCE THIS HAS FAILED, THE PANEL STAYS UP WHILE IT RETRIES, and reading
-  // `error` alone is not enough to know that. React Query's fetch reducer
-  // clears `error` and puts a query with no data back to `pending` the moment a
-  // refetch starts, so pressing Retry replaced this panel with the full page
-  // spinner: the panel unmounted with the pressed button inside it, focus fell
-  // to <body>, and the PM watched a spinner with no idea whether their tap had
-  // done anything. `errorUpdateCount` is the part that survives the reset.
-  // Caught by a test, not by review.
-  if (error || errorUpdateCount > 0) {
+  // Once this has failed the panel stays up while it retries, which needs more
+  // than `error`: see `isRetryingAfterFailure`, which this diff hoisted for the
+  // four other surfaces with the same problem. Writing the predicate inline
+  // here instead would be the exact "fix one twin, leave the other" this
+  // codebase keeps repeating. Raised by the maintainability specialist, about
+  // this file.
+  if (error || isRetryingAfterFailure({ isPending, errorUpdateCount })) {
     return (
       <SessionUnavailable
         onRetry={() => void refetch()}
@@ -279,14 +300,35 @@ export function useCurrentUser() {
 }
 
 /**
+ * What a sign out that could not reach the server says.
+ *
+ * Exported because `layout.tsx` renders it and a test asserts on it.
+ */
+export const LOGOUT_FAILED =
+  "Could not sign you out. Check your signal and try again.";
+
+/**
  * Logout action: clears the server session, wipes the client query cache (so no
  * previous user's reports linger), and returns to the login screen.
  *
- * IT CARRIES A DEADLINE FOR THE SAME REASON SIGN IN DOES, and the failure it
- * prevents is worse. `onSettled` never runs on a request that hangs, so without
- * one the button reads "Signing out" for ever, the cache is never cleared, and
- * on a shared jobsite phone the previous person's reports stay on screen. The
- * deadline turns that into an ordinary error that settles.
+ * IT CARRIES A DEADLINE FOR THE SAME REASON SIGN IN DOES. Without one the
+ * button reads "Signing out" until the page is reloaded, the cache is never
+ * cleared, and on a shared jobsite phone the previous person's reports stay on
+ * screen.
+ *
+ * IT ONLY CLAIMS TO HAVE WORKED WHEN IT WORKED, and the first version of this
+ * got that wrong in a way that was worse than the bug it fixed. It cleared the
+ * cache and navigated to /login from `onSettled`, which runs on failure too. So
+ * a sign out that timed out showed the sign in screen while the server session
+ * row and the httpOnly cookie were both still alive. The next person to pick up
+ * that phone would navigate to the dashboard, the probe would answer 200 with
+ * the PREVIOUS user, and the gate would render the whole app as them. The
+ * cookie is httpOnly, so once the request has failed there is nothing the
+ * client can do about it: the only honest answer is to say so and stay put.
+ *
+ * Adding the deadline is what made this reachable. Before it, a sign out that
+ * could not reach the server hung visibly for ever, which is bad but not a
+ * false claim. Found by the security specialist.
  */
 export function useLogoutAction() {
   const queryClient = useQueryClient();
@@ -298,11 +340,15 @@ export function useLogoutAction() {
 
   const logout = () =>
     mutation.mutate(undefined, {
-      onSettled: () => {
+      onSuccess: () => {
         queryClient.clear();
         navigate("/login");
       },
     });
 
-  return { logout, isPending: mutation.isPending };
+  return {
+    logout,
+    isPending: mutation.isPending,
+    failed: mutation.isError,
+  };
 }
