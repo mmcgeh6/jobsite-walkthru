@@ -148,7 +148,18 @@ export function ManageProjectsSection({
           <RetryButton
             variant="outline"
             size="sm"
-            isRetrying={isRetryingAfterFailure(projectsQuery)}
+            // `isFetching`, NOT the `isRetryingAfterFailure` helper next
+            // door, and the two are different questions. That helper answers
+            // "may this panel unmount", which needs `isPending` because it is
+            // about a query with NOTHING to show. This answers "is the button
+            // working", and a query that already had data never returns to
+            // pending, so a busy flag built on the helper says nothing on the
+            // surface a PM is most likely to be looking at: a list that was
+            // working a minute ago. Swapping to the helper here to save
+            // re-renders was a correctness regression, caught by the review
+            // bot and pinned by "says so even when the list had already
+            // loaded once".
+            isRetrying={isFetching}
             label="Retry"
             onRetry={() => void refetch()}
             className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"

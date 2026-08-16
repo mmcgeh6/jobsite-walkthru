@@ -64,7 +64,7 @@ export function JobStatusPanel() {
       refetchInterval: polling ? ACTIVE_POLL_MS : false,
     },
   });
-  const { data: jobs = [], isError, refetch } = jobsQuery;
+  const { data: jobs = [], isError, isFetching, refetch } = jobsQuery;
   // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
   // Retry with it, the instant that Retry is pressed.
   // Named showFailure rather than failed: a `failed` already exists further
@@ -182,7 +182,18 @@ export function JobStatusPanel() {
         <RetryButton
           variant="outline"
           size="sm"
-          isRetrying={isRetryingAfterFailure(jobsQuery)}
+          // `isFetching`, NOT the `isRetryingAfterFailure` helper next
+          // door, and the two are different questions. That helper answers
+          // "may this panel unmount", which needs `isPending` because it is
+          // about a query with NOTHING to show. This answers "is the button
+          // working", and a query that already had data never returns to
+          // pending, so a busy flag built on the helper says nothing on the
+          // surface a PM is most likely to be looking at: a list that was
+          // working a minute ago. Swapping to the helper here to save
+          // re-renders was a correctness regression, caught by the review
+          // bot and pinned by "says so even when the list had already
+          // loaded once".
+          isRetrying={isFetching}
           label="Retry"
           onRetry={() => void refetch()}
           className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"

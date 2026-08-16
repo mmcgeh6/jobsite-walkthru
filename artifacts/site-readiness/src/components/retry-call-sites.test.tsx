@@ -65,6 +65,75 @@ describe("the Retry on every surface that offers one", () => {
     await expectSaysItIsRetrying("Retry", "Retrying…");
   });
 
+  /**
+   * The three surfaces whose Retry is driven by their own query, and the case
+   * `isPending` cannot see.
+   *
+   * React Query only returns a query to `pending` when it has NO data. Once a
+   * list has loaded successfully and a later refetch fails, a retry leaves
+   * `isPending` false the whole way through, so a busy flag derived from it
+   * says nothing on exactly the surface a PM is most likely to be looking at:
+   * one that was working a minute ago. Found by the review bot.
+   *
+   * Written as a loop over all three on purpose. Covering one and leaving its
+   * two siblings is the mistake this whole card is about, and a mutation run
+   * proved it: with only the first surface covered, the identical mutant
+   * survived on the other two.
+   */
+  const LOADED_ONCE = [
+    {
+      name: "the manage jobsites panel",
+      key: ["/api/projects"],
+      render: async () => {
+        const r = renderWithClient(
+          <ManageProjectsSection onShowProject={vi.fn()} />,
+        );
+        await userEvent.click(
+          await screen.findByRole("button", { name: /manage projects/i }),
+        );
+        return r;
+      },
+    },
+    {
+      name: "the jobsite picker",
+      key: ["/api/projects"],
+      render: async () =>
+        renderWithClient(<ProjectPicker value={null} onChange={vi.fn()} />),
+    },
+    {
+      name: "the uploads panel",
+      key: ["/api/jobs"],
+      render: async () => renderWithClient(<JobStatusPanel />),
+    },
+  ];
+
+  for (const surface of LOADED_ONCE) {
+    it(`says so on ${surface.name} even when it had already loaded once`, async () => {
+      let attempt = 0;
+      stubFetch(() => {
+        attempt += 1;
+        if (attempt === 1) return jsonResponse([]);
+        if (attempt === 2)
+          return Promise.reject(new TypeError("Failed to fetch"));
+        return new Promise<Response>(() => {});
+      });
+
+      const { queryClient } = await surface.render();
+      // Wait for the FIRST load to have actually landed before breaking it.
+      // Refetching while it is still in flight means the query never held data
+      // and the test measures the ordinary data-less path instead, which is
+      // covered next door. Two of these three failed that way first.
+      await waitFor(() =>
+        expect(queryClient.getQueryState(surface.key)?.status).toBe("success"),
+      );
+
+      // There is data in hand now. Break it.
+      await queryClient.refetchQueries({ queryKey: surface.key });
+
+      await expectSaysItIsRetrying("Retry", "Retrying…");
+    });
+  }
+
   it("says so on the jobsite picker", async () => {
     failThenHang();
     renderWithClient(<ProjectPicker value={null} onChange={vi.fn()} />);
