@@ -40,6 +40,27 @@ const MIN_TOUCH_TARGET_PX = 44;
 // version asserted a looser 6 while the rule shipped 8, so a regression to the
 // value the design notes explicitly reject would have passed.
 const MIN_ROW_GAP_PX = 8;
+/**
+ * How far under a floor a LAID-OUT box may measure before it counts as short.
+ *
+ * Not slack in the design rule. The rule is 44 CSS pixels and the control is
+ * built to it; this is the difference between the rule and the measuring tape.
+ * Chromium stores layout in LayoutUnits of 1/64 px (0.015625), so a row that is
+ * 44 by construction reports a fraction under it whenever its container lands
+ * off a whole pixel.
+ *
+ * Measured, and it cost two red runs to find: the duplicate-name row check
+ * failed intermittently while printing `286x44`, because the detail rounded to
+ * whole pixels and hid the very digits that failed. At full precision it reads
+ * `285.90x43.98`, a shortfall of 0.02, or roughly one LayoutUnit.
+ *
+ * 0.1 rather than a rounder 0.5, which is what the first version used and what
+ * review pushed back on. 0.1 is about six LayoutUnits of headroom, five times
+ * the largest shortfall observed, and still fails anything a tenth of a pixel
+ * short. Half a pixel would have let a control built at 43.5 through, and a
+ * floor that tolerates that is not enforcing 44.
+ */
+const SUBPIXEL_TOLERANCE_PX = 0.1;
 
 // WCAG relative luminance and contrast ratio. Declared up here rather than next
 // to their first use, because they are `const` arrows and the dropzone section
@@ -2013,8 +2034,25 @@ check(
   // habit card 86bbezkmf exists to stop. The font is fetched from Google by
   // `src/index.css`, so this gate is only as reliable as somebody else's server
   // until 86bbf16pb makes it independent of one.
-  const isThirdPartyAsset = (e) =>
-    /^https?:\/\//.test(e.url || "") && !/127\.0\.0\.1|localhost/.test(e.url);
+  // Third party means "not this app", and the only honest way to say that is by
+  // comparing origins against the base this run was pointed at.
+  //
+  // The first version tested for `127.0.0.1|localhost`. Correct for a local
+  // build, and completely wrong under TARGET_BASE: against the deployed bundle
+  // the app itself is on onrender.com, so the DELIBERATE 401 from
+  // `/api/auth/me` was classified as a missing third-party asset and this check
+  // failed on all eight production runs. The check written to stop a flaky gate
+  // blaming the product shipped by blaming the product. Caught by running it
+  // against production rather than by reading it.
+  const baseOrigin = new URL(base).origin;
+  const isThirdPartyAsset = (e) => {
+    if (!/^https?:\/\//.test(e.url || "")) return false;
+    try {
+      return new URL(e.url).origin !== baseOrigin;
+    } catch {
+      return false;
+    }
+  };
   const loginAssetFailures = loginErrors.filter(isThirdPartyAsset);
   const loginRealErrors = loginErrors.filter((e) => !isThirdPartyAsset(e));
   check(
@@ -2577,7 +2615,7 @@ check(
       optionBoxes.every(
         (b) =>
           b &&
-          b.height >= MIN_TOUCH_TARGET_PX &&
+          b.height >= MIN_TOUCH_TARGET_PX - SUBPIXEL_TOLERANCE_PX &&
           b.x >= 0 &&
           b.x + b.width <= VIEWPORT.width,
       ),
