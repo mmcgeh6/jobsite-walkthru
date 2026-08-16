@@ -481,6 +481,18 @@ page.on("response", (r) => {
   if (url.includes("/api/")) return;
   assetFailures.push(`${r.status()} ${url}`);
 });
+// BOTH LISTENERS ARE NEEDED, and the response one alone is the easy mistake.
+// A request that fails at the network layer never produces a response event at
+// all: DNS failure, connection refused, TLS error, or a blocked host. That is
+// precisely the shape this gate is exposed to, since the stylesheet fetches a
+// webfont from a third party, so the collector that exists to catch the font
+// would have been blind to the font being unreachable rather than answering
+// 404. Raised by CodeRabbit.
+page.on("requestfailed", (req) => {
+  const url = req.url();
+  if (url.includes("/api/")) return;
+  assetFailures.push(`${req.failure()?.errorText ?? "request failed"} ${url}`);
+});
 
 const listRequests = [];
 await page.route("**/api/**", (route) => {
@@ -1991,13 +2003,34 @@ check(
   const probeRefused = loginErrors.some(
     (e) => /\/api\/auth\/me/.test(e.url) && /401/.test(e.text),
   );
+  // A third-party asset that did not arrive is separated out rather than
+  // counted as an unexpected console error, and it is asserted on its own line
+  // below.
+  //
+  // WHY, measured: this check failed one run in eight with the webfont's 404 in
+  // its list, and the message it printed was about 401s. That sends the reader
+  // to the sign in path to look for a bug that is not there, which is the exact
+  // habit card 86bbezkmf exists to stop. The font is fetched from Google by
+  // `src/index.css`, so this gate is only as reliable as somebody else's server
+  // until 86bbf16pb makes it independent of one.
+  const isThirdPartyAsset = (e) =>
+    /^https?:\/\//.test(e.url || "") && !/127\.0\.0\.1|localhost/.test(e.url);
+  const loginAssetFailures = loginErrors.filter(isThirdPartyAsset);
+  const loginRealErrors = loginErrors.filter((e) => !isThirdPartyAsset(e));
   check(
     "the sign in screen logs nothing but the two 401s we asked for, one of them the session probe",
     probeRefused &&
-      loginErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
-    loginErrors.length
-      ? `(${loginErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
+      loginRealErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
+    loginRealErrors.length
+      ? `(${loginRealErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
       : "(nothing was logged at all)",
+  );
+  check(
+    "the sign in screen got every third-party asset it asked for",
+    loginAssetFailures.length === 0,
+    loginAssetFailures.length
+      ? `(${loginAssetFailures.map((e) => e.url).join(" | ")}) — an instrument fault, not a sign in defect. See 86bbf16pb.`
+      : "",
   );
 
   await loginPage.close();
