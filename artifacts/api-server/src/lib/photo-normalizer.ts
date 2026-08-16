@@ -191,3 +191,73 @@ export async function normalizePhoto(input: Buffer): Promise<Buffer | null> {
     .jpeg({ quality: JPEG_QUALITY })
     .toBuffer();
 }
+
+/**
+ * The MIME types a client can send that name a format this server accepts.
+ *
+ * Only ever compared against the CLAIMED type, and only to decide what to say
+ * in a rejection. Nothing is admitted on the strength of it: what a file is
+ * comes from `sniffPhotoFormat` reading the bytes, and that does not change.
+ */
+const CLAIMS_AN_ACCEPTED_FORMAT = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/heic",
+  "image/heif",
+]);
+
+/**
+ * What to tell a project manager when their photo will not open. Card 86bb9ap6n.
+ *
+ * THE OLD SENTENCE CONTRADICTED ITSELF IN ITS MOST COMMON CASE. It read `That
+ * file is not a photo this server can read (received "image/heic"). JPEG, PNG
+ * and HEIC are accepted.` An iPhone shoots HEIC by default, so the flagship
+ * rejection told a PM in one breath that their HEIC was unreadable and that
+ * HEIC is accepted. Both halves were true and the sentence was still nonsense,
+ * because the real cause is neither: the file was LABELLED a format we take and
+ * its contents did not decode.
+ *
+ * So the accepted-formats list is now printed only when it is the actual
+ * explanation, which is when the claimed type is not one we take. When the
+ * claim IS one we take, naming the list is the contradiction, and what the PM
+ * needs instead is to know the file itself is the problem.
+ *
+ * The claimed type is still quoted in both branches, and still as a claim
+ * rather than as fact, because "invalid file" is not something a PM standing in
+ * a half-built warehouse can act on.
+ *
+ * THE CLAIM IS UNTRUSTED INPUT AND IS BOUNDED AND CLEANED HERE, not by a
+ * caller. An earlier version of this docstring said truncation was the caller's
+ * job; the only caller did no truncating, and the one bound that existed lived
+ * in the WEB CLIENT, which is not where a guarantee about a server response
+ * belongs. `mimetype` comes from a multipart part header, which busboy caps at
+ * 16KB, so without this an authenticated client could make a 400 body echo 16KB
+ * of text it chose to anything that is not this app's browser: curl, a future
+ * mobile client, an error aggregator, a proxy access log.
+ *
+ * Cleaned as well as bounded. React escapes HTML, so this is not an XSS hole,
+ * but the value passes through terminals and logs where an ESC sequence is
+ * interpreted, and a bidi override (U+202E) reorders the prose AROUND it, so
+ * the sentence a PM reads can be made to say something else. Dropping the
+ * Cc/Cf categories removes both classes at once and leaves every legitimate
+ * MIME type untouched, since those are ASCII by specification. Raised by the
+ * security specialist.
+ */
+const MAX_CLAIM_CHARS = 64;
+
+export function photoRejectionMessage(claimedType: string | undefined): string {
+  // Control characters and format/bidi characters out first, THEN trim: a value
+  // made only of them would otherwise survive as an empty quoted string rather
+  // than falling through to "unknown".
+  const cleaned = (claimedType ?? "").replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+  const bounded =
+    cleaned.length > MAX_CLAIM_CHARS
+      ? `${cleaned.slice(0, MAX_CLAIM_CHARS - 1)}…`
+      : cleaned;
+  const claim = bounded === "" ? "unknown" : bounded;
+  if (CLAIMS_AN_ACCEPTED_FORMAT.has(claim.toLowerCase())) {
+    return `That photo could not be opened. It arrived as "${claim}", which is a format we accept, but the file itself did not decode, so it may be damaged or only partly uploaded.`;
+  }
+  return `That file could not be opened as a photo. It arrived as "${claim}". JPEG, PNG and HEIC are accepted.`;
+}

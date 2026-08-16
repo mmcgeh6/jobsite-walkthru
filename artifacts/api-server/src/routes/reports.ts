@@ -60,7 +60,11 @@ import {
   PHOTO_STAGING_DIR,
   manualPhotoDir,
 } from "../lib/storage-paths";
-import { normalizePhoto, MAX_PHOTO_BYTES } from "../lib/photo-normalizer";
+import {
+  normalizePhoto,
+  photoRejectionMessage,
+  MAX_PHOTO_BYTES,
+} from "../lib/photo-normalizer";
 import { proofreadText, PROOFREAD_TIMEOUT_MS } from "../lib/proofread";
 import { calendarDayAt } from "../lib/report-dates";
 import * as Sentry from "@sentry/node";
@@ -1223,13 +1227,14 @@ router.post(
         const raw = await fs.promises.readFile(stagedPath);
         const normalised = await normalizePhoto(raw);
         if (!normalised) {
-          // Names the type the client claimed, because the bytes said nothing
-          // recognisable and "invalid file" is not something a PM standing in a
-          // half-built warehouse can act on. The claimed type is untrusted, so
-          // it is reported as a claim rather than as fact.
+          // The wording lives in photo-normalizer.ts, next to the knowledge of
+          // which formats are accepted, so the sentence and the list it depends
+          // on cannot drift apart. That drift is exactly what card 86bb9ap6n
+          // was: the sentence recited the accepted formats back at a file that
+          // claimed to BE one of them.
           reject(
             400,
-            `That file is not a photo this server can read (received "${req.file?.mimetype ?? "unknown"}"). JPEG, PNG and HEIC are accepted.`,
+            photoRejectionMessage(req.file?.mimetype),
             "photo_not_readable",
           );
           return;

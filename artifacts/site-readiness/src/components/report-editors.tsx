@@ -1732,7 +1732,22 @@ export function AddFindingSection({ report }: { report: Report }) {
   const sectionLabelId = useId();
   const reasonId = useId();
   const proofreadLabelId = useId();
+  const problemId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const photoControlRef = useRef<HTMLButtonElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * Set when the PM removes a photo the server had just refused.
+   *
+   * The remove button UNMOUNTS as it is pressed: clearing the photo swaps the
+   * whole group back to a file input. So the control holding focus disappears
+   * and focus falls to <body>, dropping a keyboard or screen reader user at the
+   * top of the document at the exact moment they followed the instruction they
+   * were given. A ref rather than state because nothing renders from it; it
+   * only tells the effect below that this particular unmount was the remedy
+   * rather than any other re-render. Raised by CodeRabbit.
+   */
+  const returnFocusToPhotoInput = useRef(false);
   const staleNoticeRef = useRef<HTMLDivElement | null>(null);
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
@@ -1782,6 +1797,48 @@ export function AddFindingSection({ report }: { report: Report }) {
   useEffect(() => {
     if (reviewing) proofreadHeadingRef.current?.focus();
   }, [reviewing]);
+
+  /**
+   * The server's photo rejection, or null. Card 86bb9ap6n.
+   *
+   * Read once, here, because three separate things now depend on it: what the
+   * box says, how it is coloured, and whether focus moves. Computing it three
+   * times is how two of them end up disagreeing.
+   */
+  const photoRejected =
+    isError && !isConflict(error) ? actionableRejection(error) : null;
+
+  /**
+   * SEND THE PM BACK TO THE CONTROL THAT FIXES IT.
+   *
+   * The rejection renders below all six fields and the photo control is the
+   * first one, so on a 390px phone the remedy is a screen away from the reason
+   * with nothing connecting them. This app has already shipped that exact
+   * shape once: a button whose only visible effect was scrolled off screen.
+   *
+   * Focus rather than scrollIntoView, because focus does both jobs: it brings
+   * the control into view AND tells a screen reader user where they now are.
+   * It is also why the box carries no `role="alert"` in this case; see there.
+   */
+  useEffect(() => {
+    if (photoRejected) photoControlRef.current?.focus();
+  }, [photoRejected]);
+
+  /**
+   * Catch the focus the remove button drops when it unmounts itself.
+   *
+   * Keyed on `draft.photo` so it runs in the commit that swapped the group back
+   * to a file input, by which point the input is mounted and its ref is set.
+   * The file input is the right destination rather than the heading: it is the
+   * control that does the next thing the PM was told to do, and focusing a file
+   * input does not open a picker, so nothing is forced on them.
+   */
+  useEffect(() => {
+    if (draft.photo === null && returnFocusToPhotoInput.current) {
+      returnFocusToPhotoInput.current = false;
+      photoInputRef.current?.focus();
+    }
+  }, [draft.photo]);
 
   // Same reasoning for the stale notice. It appears in response to a tap that
   // did NOT save, so a PM who cannot see it is left believing their finding
@@ -1859,6 +1916,26 @@ export function AddFindingSection({ report }: { report: Report }) {
     // because it is the one the PM can see.
     if (proof.phase.kind !== "idle" && proof.phase.kind !== "checking") {
       proof.reset();
+    }
+    // CHANGING THE PHOTO CLEARS THE PHOTO REJECTION, because the rejection was
+    // about the photo that is no longer attached. Without this, following the
+    // instruction the box itself gives (remove it, attach another) left the box
+    // on screen still saying to remove a photo, in the destructive palette, a
+    // hard stop standing over a state the PM had already fixed. The submit
+    // button's aria-describedby went on pointing at that stale text too, and
+    // the box carries no role="alert" on this branch, so nothing announced that
+    // anything had changed. Raised by the design specialist.
+    //
+    // Scoped to `photo` rather than firing on every keystroke: this editor's
+    // OTHER failures are retryable and their message ("you can try again")
+    // stays true while the PM edits the text, so clearing on any change would
+    // take away a notice that is still accurate. `reset` is stable, so calling
+    // it here does not disturb the mutation when there is nothing to clear.
+    if ("photo" in patch && photoRejected) {
+      reset();
+      // Only when the photo is going AWAY. Picking a different one through the
+      // file input leaves focus on that input already.
+      if (!patch.photo) returnFocusToPhotoInput.current = true;
     }
     setDraft((d) => ({ ...d, ...patch }));
   };
@@ -1954,10 +2031,16 @@ export function AddFindingSection({ report }: { report: Report }) {
             <Button
               type="button"
               variant="ghost"
+              ref={photoControlRef}
               onClick={() => set({ photo: null })}
               disabled={isPending}
               className="rounded-none min-h-11 min-w-11 touch-manipulation"
               aria-label={`Remove photo ${draft.photo.name}`}
+              // Only while a photo rejection is on screen. Pointing at a box
+              // that is not rendered would leave a dangling reference, which
+              // some screen readers read as an empty description and others
+              // skip, and neither is what a PM needs from this button normally.
+              aria-describedby={photoRejected ? problemId : undefined}
             >
               <Trash2 className="w-4 h-4" aria-hidden="true" />
             </Button>
@@ -1969,6 +2052,7 @@ export function AddFindingSection({ report }: { report: Report }) {
             </Label>
             <Input
               id={photoId}
+              ref={photoInputRef}
               type="file"
               // Not "image/jpeg,image/png": iOS reports a camera-roll pick as
               // application/octet-stream often enough that a narrow accept list
@@ -2069,8 +2153,52 @@ export function AddFindingSection({ report }: { report: Report }) {
       <div className="mt-4 space-y-2">
         {isError && (
           <div
-            role="alert"
-            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 break-words"
+            id={problemId}
+            // NO role="alert" when the photo was rejected, because focus moves
+            // into the photo control in the same commit and that control's
+            // aria-describedby points here. An assertive region on top of a
+            // focus move either speaks twice or is cut off by it. Exactly the
+            // correction already made on the report delete and the finding
+            // delete; this is the third instance of the same pattern.
+            //
+            // Every OTHER failure in this box leaves focus where it is, so the
+            // live region is the only thing that speaks and it stays.
+            role={photoRejected ? undefined : "alert"}
+            // A handle for scripts/mobile-gate.mjs, which measures this box's
+            // contrast in a real browser. Only present on the rejection branch,
+            // so the gate cannot accidentally measure the amber conflict box
+            // and report a pass for a palette it never looked at. Not a
+            // Tailwind class, so nothing here reaches the stylesheet.
+            data-refused-photo-message={photoRejected ? "" : undefined}
+            className={`text-sm font-medium border-2 p-3 break-words ${
+              // Amber where the PM can carry on and put it right, the
+              // destructive palette where they must change something first.
+              // A refused photo cannot be retried as it is: pressing Add
+              // finding again sends the same bytes and gets the same answer,
+              // which is the definition of a stop rather than a caution.
+              // NO `text-destructive` on the destructive tint, and the honest
+              // reason is margin rather than rescue. Both numbers are measured
+              // by scripts/mobile-gate.mjs against painted pixels: red
+              // foreground on this 10% red ground is 4.927, ordinary foreground
+              // is 14.351, floor 4.5.
+              //
+              // So the red-on-red version PASSES, by 0.4 on 14px text meant to
+              // be read one-handed on a sunlit jobsite. It is not kept because
+              // a floor is a floor and that one is a rounding error away from
+              // it, and because the two delete confirmations already use the
+              // ordinary foreground, so this is the treatment the product
+              // already has rather than a new one.
+              //
+              // TWO EARLIER VERSIONS OF THIS COMMENT QUOTED 3.238 AND CALLED IT
+              // A FAILURE. That number came from the gate's computed-style
+              // reader, which treats a semi-transparent background as opaque
+              // and measured against a colour nowhere on the screen. The same
+              // reader is why error-panel.tsx looked like an unfixed twin and
+              // is not one: measured properly it is 13.887.
+              photoRejected
+                ? "border-destructive bg-destructive/10"
+                : "border-amber-600 bg-amber-50 dark:bg-amber-950/40"
+            }`}
           >
             {isConflict(error) ? (
               // No "load their version" here, unlike the edit path: this
@@ -2087,7 +2215,13 @@ export function AddFindingSection({ report }: { report: Report }) {
                 // one the PM can act on. This is the only editor on the page
                 // that takes a file, so it is the only one that can fail for a
                 // reason the PM can fix but this client cannot name.
-                const rejected = actionableRejection(error);
+                //
+                // Reads the hoisted `photoRejected` rather than calling
+                // actionableRejection a second time. The hoisted value's own
+                // docstring claims it is read once precisely so the wording,
+                // the colour and the focus move cannot disagree, and a second
+                // call here made that claim false the day it was written.
+                const rejected = photoRejected;
                 if (!rejected) {
                   return (
                     <p>
@@ -2107,9 +2241,15 @@ export function AddFindingSection({ report }: { report: Report }) {
                       cannot work, and a diagnosis with no next step is the
                       milder version of the same thing.
                     */}
+                    {/* No direction word. The photo control is the FIRST
+                        field and this box renders after all six, so "below"
+                        pointed the PM the wrong way, and it also contradicted
+                        the focus move, which sends them upward. Directional
+                        copy in a form that reflows is wrong on some viewport
+                        anyway; focus is what locates the control now. */}
                     <p className="mt-2">
-                      Remove the photo below and attach a different one, or add
-                      the finding without a photo.
+                      Remove the photo and attach a different one, or add the
+                      finding without a photo.
                     </p>
                   </>
                 );
@@ -2202,7 +2342,23 @@ export function AddFindingSection({ report }: { report: Report }) {
                 });
             }}
             disabled={save.kind !== "ready" || isPending || checking}
-            aria-describedby={save.kind === "blocked" ? reasonId : undefined}
+            // Two things can describe this button and only one is ever true at
+            // a time: the save is blocked BEFORE a request goes out, and the
+            // photo was refused AFTER one came back. Joining both ids would be
+            // wrong rather than merely redundant, since `blocked` means the
+            // button is disabled and there is no rejection to explain.
+            //
+            // The rejection half exists because the box announces itself once,
+            // when it mounts. A PM on a screen reader who tabs away and back
+            // then hears "Add finding, button" with nothing about why the last
+            // attempt failed.
+            aria-describedby={
+              save.kind === "blocked"
+                ? reasonId
+                : photoRejected
+                  ? problemId
+                  : undefined
+            }
             className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
           >
             {(isPending || checking) && (

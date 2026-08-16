@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { ErrorPanel } from "@/components/error-panel";
+import { isSettledClientError } from "@/lib/query-retry";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
@@ -106,7 +107,9 @@ export function ReportDetail() {
   const {
     data: report,
     isLoading,
+    isFetching,
     error,
+    refetch,
   } = useGetReport(reportId, {
     query: {
       enabled: !!reportId,
@@ -144,6 +147,61 @@ export function ReportDetail() {
   const findingsHeadingRef = useRef<HTMLHeadingElement>(null);
   const deletedCount = useRef(0);
 
+  /**
+   * Where focus and the announcement go when a successful Retry takes the whole
+   * notice off the page.
+   *
+   * The notice unmounts with the focused button inside it, so without this
+   * focus falls to <body> and the person who pressed Retry, having succeeded,
+   * is dropped at the top of the document with nothing said. The page title is
+   * the nearest thing that always survives, and it is where a reader would want
+   * to be anyway: it names the report they are back on.
+   *
+   * `retryHadFocus` TRACKS FOCUS rather than recording a press. The first
+   * version set it when Retry was pressed and cleared it only on success, so a
+   * retry that ALSO failed left it armed: the PM moved on, some later automatic
+   * refetch succeeded, and focus was stolen by a notice they had stopped
+   * looking at. Raised by codex.
+   *
+   * It cannot be replaced by reading `document.activeElement` in the effect,
+   * because by then the button is gone and `activeElement === body` is true
+   * both when the body holds focus and when nothing does. Focus and blur on the
+   * control itself make it a fact: React fires no blur on unmount, so the flag
+   * is still true at the moment the notice disappears out from under it, which
+   * is exactly the case that needs catching.
+   */
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const retryHadFocus = useRef(false);
+  const [refreshedNote, setRefreshedNote] = useState<string | null>(null);
+  /**
+   * A counter, because a live region only speaks when its contents CHANGE.
+   *
+   * The same sentence set twice is silence the second time, and a second
+   * recovery is exactly what a PM on a bad connection reaches. The
+   * finding-deleted region beside this one carries the same counter for the
+   * same reason. Raised by CodeRabbit.
+   */
+  const refreshedCount = useRef(0);
+
+  /**
+   * Land the focus the notice takes with it, and say the refresh worked.
+   *
+   * Keyed on whether a refresh is currently failing. When that goes from true
+   * to false the notice unmounts; if the Retry inside it held focus, focus has
+   * nowhere to go. Declared here with the other hooks, above every early
+   * return, because a hook below one of those is conditional and React does not
+   * allow it.
+   */
+  const refreshIsFailing = Boolean(error) && Boolean(report);
+  useEffect(() => {
+    if (refreshIsFailing) return;
+    if (!retryHadFocus.current) return;
+    retryHadFocus.current = false;
+    titleRef.current?.focus();
+    refreshedCount.current += 1;
+    setRefreshedNote(`Report refreshed. (${refreshedCount.current})`);
+  }, [refreshIsFailing]);
+
   if (isLoading) {
     return (
       <Layout>
@@ -157,7 +215,30 @@ export function ReportDetail() {
     );
   }
 
-  if (error || !report) {
+  // THE TEST IS "IS THERE ANYTHING TO SHOW", NOT "WAS THERE AN ERROR". Card
+  // 86bbeuwkm.
+  //
+  // This used to read `error || !report`, and the two are not the same thing.
+  // React Query keeps the last good `data` and sets `error` beside it when a
+  // REFETCH fails, so a report already on screen scored true here and the whole
+  // page, including any editor the PM had open, was replaced by "could not be
+  // found" while a perfectly good report sat in the cache. This page refetches
+  // on its own when the tab regains focus, so on a jobsite with a weak signal
+  // it is reached by leaving the app and coming back.
+  //
+  // `!report` still covers every case that genuinely has nothing to render: a
+  // first load that failed, and a URL like /reports/5abc, which parses to id 0
+  // and leaves the query disabled with no data and no error at all.
+  //
+  // A SETTLED ANSWER IS NOT A SIGNAL PROBLEM, and the first version of this
+  // fix missed that. If another PM deletes the report while this one has it
+  // open, the refetch comes back 404; access withdrawn comes back 403. Keeping
+  // the report on screen there leaves a deleted report visible and editable
+  // under a notice telling the PM to check a connection that is working
+  // perfectly. `isSettledClientError` is the same rule the retry policy
+  // already uses, so 408 and 429 stay on the stale path where they belong.
+  // Raised by codex.
+  if (!report || isSettledClientError(error)) {
     return (
       <Layout>
         <div className="container mx-auto px-4 py-12 max-w-3xl">
@@ -170,6 +251,11 @@ export function ReportDetail() {
       </Layout>
     );
   }
+
+  // Past this line there IS a report. `error` now means only that the copy on
+  // screen could not be brought up to date, which is a caveat on it rather than
+  // a replacement for it.
+  const refreshFailed = Boolean(error);
 
   // Derived on every render rather than held in state. A second copy of the
   // list would go stale the moment a save replaces the report in the cache, and
@@ -245,7 +331,14 @@ export function ReportDetail() {
               {/* min-w-0 + break-words because a jobsite name is PM-typed and
                   unbounded ("Perry's - Cypress Wood - Bldg 2"), and this is the
                   page heading on a 390px phone. */}
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words">
+              <h1
+                ref={titleRef}
+                // Focusable only programmatically: a destination for the focus
+                // move above, never a stop in the tab order. Same treatment as
+                // the findings heading and the error panel's own h1.
+                tabIndex={-1}
+                className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              >
                 {report.project_name}
               </h1>
             </div>
@@ -275,6 +368,93 @@ export function ReportDetail() {
       </div>
 
       <div className="container mx-auto px-4 md:px-8 py-8 max-w-5xl space-y-12">
+        {refreshFailed && (
+          // Amber, not destructive red. This file's neighbour report-editors.tsx
+          // already draws that line: amber for something the PM can carry on
+          // through and put right, red for a stop. Nothing here is lost and the
+          // report is still readable, so this is the first kind.
+          //
+          // role="status" rather than role="alert": polite, because this
+          // arrives unprompted while the PM is reading, and an assertive region
+          // interrupts a screen reader mid-sentence to deliver a caveat.
+          //
+          // Placed at the top of the content rather than beside the thing that
+          // failed, because nothing in particular failed: the caveat is about
+          // the whole page. On a 390px phone that also means it is the first
+          // thing under the header instead of a scroll away.
+          <div
+            role="status"
+            // A handle for scripts/mobile-gate.mjs, which measures this panel's
+            // contrast against the pixels actually painted. `[role=status]` is
+            // not unique on this page, and a selector that matches more than
+            // one element makes the measurement throw rather than pick, which
+            // reads in the gate's output as "not measured" and not as a fail.
+            // Not a Tailwind class, so nothing here reaches the stylesheet.
+            data-stale-refresh-notice=""
+            className="border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm font-medium flex flex-wrap items-center justify-between gap-3"
+          >
+            <p className="min-w-0 break-words">
+              Could not refresh this report. Check your signal. What you see was
+              loaded earlier and may be out of date.
+            </p>
+            {/* A diagnosis with no next step is the milder version of advice
+                that cannot work, which this codebase has already been caught
+                giving. The label changes while the request is in flight: a
+                Retry that looks identical whether or not it is working reads as
+                a dead button and gets pressed again. */}
+            <Button
+              type="button"
+              // The filled default rather than variant="outline", and the
+              // honest reason is consistency, not a rescue. This fork's outline
+              // variant has a border and NO fill, so its label sits on whatever
+              // panel encloses it; that is what card 86bbetba6 fixed on the two
+              // error screens, where the label measured 4.00 against a 4.50
+              // floor on a red-tinted ground. Measured here before writing
+              // this: on the pale amber panel the outline variant comes out at
+              // 15.959 and would have passed perfectly well. It is filled
+              // because a control whose legibility depends on the colour of the
+              // box around it is one restyle away from that defect, and the
+              // filled variant does not have that dependency. 17.176 measured.
+              size="sm"
+              onClick={() => {
+                // The guard, because this button is aria-disabled rather than
+                // disabled and therefore still clickable. refetch() on a query
+                // that is already fetching dedupes anyway, so this is belt and
+                // braces rather than the only thing stopping a second request.
+                if (isFetching) return;
+                void refetch();
+              }}
+              // aria-disabled, NOT disabled. A `disabled` element cannot hold
+              // focus, so disabling it at the instant it is pressed drops focus
+              // to <body> and a keyboard or switch user loses their place on
+              // the one control the notice offers them. Then the notice
+              // unmounts on success and there is nothing to return to either.
+              // `delete-report.tsx` documents the same trap and takes the same
+              // way out. Raised by the design specialist.
+              aria-disabled={isFetching}
+              aria-busy={isFetching}
+              // Not onClick: the question is whether this control holds focus
+              // when the notice goes, and a keyboard user can arrive here by
+              // tabbing without ever pressing it.
+              onFocus={() => {
+                retryHadFocus.current = true;
+              }}
+              onBlur={() => {
+                retryHadFocus.current = false;
+              }}
+              // touch-manipulation for the same reason every other target in
+              // this product carries it: without it a phone waits ~300ms for a
+              // possible double-tap before dispatching the click.
+              className={`rounded-none min-h-11 shrink-0 touch-manipulation ${
+                isFetching ? "pointer-events-none" : ""
+              }`}
+              data-stale-refresh-retry=""
+            >
+              {isFetching ? "Retrying…" : "Retry"}
+            </Button>
+          </div>
+        )}
+
         {/* Summary Info */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="md:col-span-2 space-y-6">
@@ -460,6 +640,18 @@ export function ReportDetail() {
             wrong region. Named rather than ordered. */}
           <p data-live="finding-deleted" aria-live="polite" className="sr-only">
             {deletedNote}
+          </p>
+
+          {/* Mounted always, contents toggled. A live region inserted at the
+              same moment as its text is frequently not announced, because the
+              reader has nothing to compare against; the region has to be there
+              first. Same shape as the one above it. */}
+          <p
+            data-live="report-refreshed"
+            aria-live="polite"
+            className="sr-only"
+          >
+            {refreshedNote}
           </p>
 
           {report.findings.length > 0 && (

@@ -5,6 +5,7 @@ import sharp from "sharp";
 import {
   sniffPhotoFormat,
   normalizePhoto,
+  photoRejectionMessage,
   MAX_EDGE_PX,
 } from "./photo-normalizer";
 
@@ -216,3 +217,85 @@ if (!hasHeicFixture) {
       `The HEIC path is the reason this module exists; see the comment above this warning.`,
   );
 }
+
+describe("photoRejectionMessage", () => {
+  // Card 86bb9ap6n. The defect was a sentence that contradicted itself, so
+  // every test here reads the whole sentence rather than checking a fragment is
+  // present. A `toContain("HEIC")` passes on both the fixed wording and the
+  // broken one.
+  const ACCEPTED_CLAIMS = [
+    "image/heic",
+    "image/heif",
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+  ];
+
+  it.each(ACCEPTED_CLAIMS)(
+    "does not recite the accepted formats back at a file claiming %s",
+    (claim) => {
+      const message = photoRejectionMessage(claim);
+      expect(message).toContain(claim);
+      // The contradiction, stated as the thing that must not happen: the
+      // sentence must not both refuse this file and list its claimed format as
+      // acceptable.
+      expect(message).not.toMatch(/JPEG, PNG and HEIC are accepted/);
+      // and it must say what IS wrong, or it is a refusal with no reason.
+      expect(message).toMatch(/did not decode/);
+    },
+  );
+
+  it("is case insensitive about the claimed type, which is client supplied", () => {
+    // A client is free to send "IMAGE/HEIC"; the contradiction would come back
+    // if the comparison were exact.
+    expect(photoRejectionMessage("IMAGE/HEIC")).not.toMatch(
+      /JPEG, PNG and HEIC are accepted/,
+    );
+  });
+
+  it("DOES name the accepted formats when the claim is not one of them", () => {
+    // The other half. Removing the list entirely would fix the contradiction
+    // and take the only actionable information with it.
+    const message = photoRejectionMessage("application/zip");
+    expect(message).toContain("application/zip");
+    expect(message).toContain("JPEG, PNG and HEIC are accepted");
+  });
+
+  it("bounds the claim, which is a client-supplied multipart header", () => {
+    // busboy caps a part header at 16KB, so without a bound here the 400 body
+    // echoes whatever the client chose to anything that is not this app's
+    // browser. The web client truncates at 300 for its own display, which is
+    // not a guarantee about the response.
+    const message = photoRejectionMessage("x".repeat(5000));
+    expect(message.length).toBeLessThan(300);
+    expect(message).toContain("…");
+    // and it is still a usable sentence, not just a stump.
+    expect(message).toContain("JPEG, PNG and HEIC are accepted");
+  });
+
+  it("drops control and bidi characters from the claim", () => {
+    // Not XSS, because React escapes. The hazards are a terminal or log that
+    // interprets an ESC sequence, and a bidi override that reorders the prose
+    // AROUND it so the sentence reads as something else.
+    const message = photoRejectionMessage("image/\u202Egepj\u001b[31m");
+    expect(message).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+    expect(message).toContain("image/");
+  });
+
+  it("falls back to unknown when the claim is ONLY control characters", () => {
+    // Cleaning before trimming is what makes this "unknown" rather than an
+    // empty pair of quotes.
+    const message = photoRejectionMessage("\u200b\u001b\u202e");
+    expect(message).toContain('"unknown"');
+  });
+
+  it("says something usable when the client sent no type at all", () => {
+    for (const missing of [undefined, "", "   "]) {
+      const message = photoRejectionMessage(missing);
+      expect(message).toContain('"unknown"');
+      // An absent type is not a claim to an accepted format, so the list is the
+      // right thing to show.
+      expect(message).toContain("JPEG, PNG and HEIC are accepted");
+    }
+  });
+});
