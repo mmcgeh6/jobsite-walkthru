@@ -226,6 +226,18 @@ describe("a refresh that fails, with a report already on screen", () => {
     await refetch();
     await screen.findByText("Now cured.");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    // THE NOTICE UNMOUNTS WITH THE FOCUSED BUTTON INSIDE IT. Without somewhere
+    // to send focus it falls to <body> and the person who pressed Retry, having
+    // succeeded, is dropped at the top of the document. Third instance of this
+    // family on this branch. Raised by codex.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(
+      screen.getByRole("heading", { level: 1, name: /perry's - katy/i }),
+    ).toHaveFocus();
+    // and they are told it worked, rather than left to infer it from the
+    // control having vanished.
+    expect(screen.getByText(/report refreshed/i)).toBeInTheDocument();
   });
 
   // "The refresh failed" and "the report is gone" are different answers, and
@@ -284,6 +296,31 @@ describe("a refresh that fails, with a report already on screen", () => {
     expect(
       screen.queryByText(/could not be found or an error occurred/i),
     ).not.toBeInTheDocument();
+  });
+
+  it("does not grab focus when the refresh recovers on its own", async () => {
+    const user = userEvent.setup();
+    const { fail, succeed, refetch } = await renderLoadedReport();
+
+    fail();
+    await refetch();
+    await screen.findByRole("status");
+
+    // The PM ignores the notice and carries on reading. Put focus somewhere
+    // real so "focus did not move" is a statement about the page rather than
+    // about a document that never had focus anywhere.
+    const download = screen.getByRole("link", { name: /download pdf/i });
+    await user.click(download);
+    expect(download).toHaveFocus();
+
+    // The next window-focus refetch succeeds. Nobody asked for it, so nothing
+    // should take the PM's place or interrupt their screen reader.
+    succeed({ ...REPORT, summary: "Now cured." });
+    await refetch();
+    await screen.findByText("Now cured.");
+
+    expect(download).toHaveFocus();
+    expect(screen.queryByText(/report refreshed/i)).not.toBeInTheDocument();
   });
 
   it("still shows the error box when the FIRST load fails", async () => {

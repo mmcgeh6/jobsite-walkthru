@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -147,6 +147,43 @@ export function ReportDetail() {
   const findingsHeadingRef = useRef<HTMLHeadingElement>(null);
   const deletedCount = useRef(0);
 
+  /**
+   * Where focus and the announcement go when a successful Retry takes the whole
+   * notice off the page.
+   *
+   * The notice unmounts with the focused button inside it, so without this
+   * focus falls to <body> and the person who pressed Retry, having succeeded,
+   * is dropped at the top of the document with nothing said. The page title is
+   * the nearest thing that always survives, and it is where a reader would want
+   * to be anyway: it names the report they are back on.
+   *
+   * `retryHadFocus` is captured at the press rather than read from
+   * `document.activeElement` afterwards, because by then the element is gone
+   * and `activeElement === body` is true both when body holds focus and when
+   * nothing does. The flag makes it a fact rather than an inference.
+   */
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const retryHadFocus = useRef(false);
+  const [refreshedNote, setRefreshedNote] = useState<string | null>(null);
+
+  /**
+   * Land the focus the notice takes with it, and say the refresh worked.
+   *
+   * Keyed on whether a refresh is currently failing. When that goes from true
+   * to false the notice unmounts; if the Retry inside it held focus, focus has
+   * nowhere to go. Declared here with the other hooks, above every early
+   * return, because a hook below one of those is conditional and React does not
+   * allow it.
+   */
+  const refreshIsFailing = Boolean(error) && Boolean(report);
+  useEffect(() => {
+    if (refreshIsFailing) return;
+    if (!retryHadFocus.current) return;
+    retryHadFocus.current = false;
+    titleRef.current?.focus();
+    setRefreshedNote("Report refreshed.");
+  }, [refreshIsFailing]);
+
   if (isLoading) {
     return (
       <Layout>
@@ -276,7 +313,14 @@ export function ReportDetail() {
               {/* min-w-0 + break-words because a jobsite name is PM-typed and
                   unbounded ("Perry's - Cypress Wood - Bldg 2"), and this is the
                   page heading on a 390px phone. */}
-              <h1 className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words">
+              <h1
+                ref={titleRef}
+                // Focusable only programmatically: a destination for the focus
+                // move above, never a stop in the tab order. Same treatment as
+                // the findings heading and the error panel's own h1.
+                tabIndex={-1}
+                className="text-3xl md:text-4xl font-black tracking-tight uppercase min-w-0 break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              >
                 {report.project_name}
               </h1>
             </div>
@@ -360,6 +404,9 @@ export function ReportDetail() {
                 // that is already fetching dedupes anyway, so this is belt and
                 // braces rather than the only thing stopping a second request.
                 if (isFetching) return;
+                // Captured at the press, so the effect above knows this notice
+                // held focus even after it has gone.
+                retryHadFocus.current = true;
                 void refetch();
               }}
               // aria-disabled, NOT disabled. A `disabled` element cannot hold
@@ -569,6 +616,18 @@ export function ReportDetail() {
             wrong region. Named rather than ordered. */}
           <p data-live="finding-deleted" aria-live="polite" className="sr-only">
             {deletedNote}
+          </p>
+
+          {/* Mounted always, contents toggled. A live region inserted at the
+              same moment as its text is frequently not announced, because the
+              reader has nothing to compare against; the region has to be there
+              first. Same shape as the one above it. */}
+          <p
+            data-live="report-refreshed"
+            aria-live="polite"
+            className="sr-only"
+          >
+            {refreshedNote}
           </p>
 
           {report.findings.length > 0 && (
