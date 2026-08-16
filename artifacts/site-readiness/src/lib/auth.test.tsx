@@ -2,6 +2,8 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
+import { Route, Switch } from "wouter";
+import { Login } from "@/pages/login";
 import { AUTH_QUERY_OPTIONS, RequireAuth } from "@/lib/auth";
 import { queryClient as appQueryClient } from "@/App";
 import {
@@ -398,5 +400,61 @@ describe("the cache after a 401 on the session probe", () => {
     await waitFor(() =>
       expect(appQueryClient.getQueryData(meKey())).toEqual({ user: null }),
     );
+  });
+});
+
+/**
+ * Signing in and arriving, which neither file could see on its own.
+ *
+ * `login.test.tsx` renders the sign in screen with nothing behind it, so the
+ * destination cannot bounce; `auth.test.tsx` never signs anybody in. The defect
+ * lives exactly between them, which is why a mutation run found it: deleting
+ * the cache write after a successful sign in left both files green.
+ */
+describe("signing in and landing on a guarded route", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("arrives at the dashboard without bouncing back to the sign in screen", async () => {
+    window.history.pushState({}, "", "/login");
+    const client = createTestQueryClient();
+    // The state a returning visitor is actually in: a probe already answered
+    // "nobody is signed in".
+    client.setQueryData(meKey(), { user: null });
+
+    stubFetch((url) => {
+      if (url === "/api/auth/login") return jsonResponse({ user: USER });
+      // The probe never answers. On jobsite cellular the sign in getting
+      // through and the follow up not is the ordinary case, and it is what
+      // makes the difference visible: with the answer we were already given
+      // written into the cache, none of this needs the probe at all.
+      return new Promise<Response>(() => {});
+    });
+
+    renderWithClient(
+      <Switch>
+        <Route path="/login">
+          <Login />
+        </Route>
+        <Route path="/">
+          <RequireAuth>
+            <p>the dashboard</p>
+          </RequireAuth>
+        </Route>
+      </Switch>,
+      client,
+    );
+
+    await userEvent.type(
+      await screen.findByLabelText(/email/i),
+      "pm@tmeco.com",
+    );
+    await userEvent.type(screen.getByLabelText(/password/i), "hunter2");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+    expect(await screen.findByText("the dashboard")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
   });
 });

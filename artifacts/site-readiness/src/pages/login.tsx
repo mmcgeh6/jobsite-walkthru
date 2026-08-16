@@ -148,11 +148,23 @@ export function Login() {
     login.mutate(
       { data: { email: email.trim(), password } },
       {
-        onSuccess: async () => {
+        onSuccess: (signedIn) => {
           consecutiveSignalFailures.current = 0;
-          await queryClient.invalidateQueries({
-            queryKey: getGetCurrentUserQueryKey(),
-          });
+          // THE RESPONSE ALREADY CARRIES THE USER, so there is nothing to go
+          // and ask. The previous version awaited an `invalidateQueries` on the
+          // session probe before navigating, and React Query does not clear
+          // `isPending` until the promise returned from `onSuccess` settles. So
+          // after a sign in that had ALREADY SUCCEEDED, the button sat on
+          // "Signing in…" for however long the probe took, which since this
+          // branch gave the probe a 6 second deadline and a retry is up to 13
+          // seconds of nothing happening. Found by the review bot.
+          //
+          // Dropping the await without this write is the trap: navigating with
+          // `{ user: null }` still in the cache makes the gate bounce straight
+          // back to /login, and the login screen bounces back again when the
+          // refetch lands. Writing the answer we were already given avoids the
+          // wait AND the round trip.
+          queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
           navigate("/");
         },
         onError: (error) => {

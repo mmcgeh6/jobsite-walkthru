@@ -13,6 +13,7 @@ import {
 
 const ME = "/api/auth/me";
 const LOGIN = "/api/auth/login";
+const USER = { id: 3, name: "Dana Cruz", email: "pm@tmeco.com" };
 
 /**
  * The sign in screen, which had no test file at all.
@@ -366,6 +367,24 @@ describe("Login", () => {
     await signIn();
 
     await waitFor(() => expect(window.location.pathname).toBe("/"));
+  });
+
+  it("does not keep saying it is signing in after it already signed them in", async () => {
+    // The probe never answers here, which is the jobsite case: the sign in got
+    // through and the follow-up did not. Awaiting a session refetch before
+    // navigating left the button on "Signing in…" for the whole probe budget
+    // AFTER the sign in had succeeded, because React Query does not clear
+    // isPending until the onSuccess promise settles.
+    stubFetch((url) => {
+      if (url === LOGIN) return jsonResponse({ user: USER });
+      return new Promise<Response>(() => {});
+    });
+    renderWithClient(<Login />);
+
+    await signIn();
+
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    expect(screen.queryByRole("button", { name: /signing in/i })).toBeNull();
   });
 
   it("announces a repeat failure instead of falling silent", async () => {
