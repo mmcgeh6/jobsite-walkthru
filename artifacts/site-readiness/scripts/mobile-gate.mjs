@@ -2557,7 +2557,7 @@ check(
     `(${optionBoxes
       .map((b) =>
         b
-          ? `${b.width.toFixed(0)}x${b.height.toFixed(0)} at x=${b.x.toFixed(0)}..${(b.x + b.width).toFixed(0)}`
+          ? `${b.width.toFixed(2)}x${b.height.toFixed(2)} at x=${b.x.toFixed(2)}..${(b.x + b.width).toFixed(2)}`
           : "none",
       )
       .join(", ")}; viewport ${VIEWPORT.width})`,
@@ -3330,6 +3330,23 @@ check(
     () => document.documentElement.scrollWidth > window.innerWidth,
   )),
 );
+
+// WAIT FOR THE WEBFONTS BEFORE ANY PIXEL IS READ.
+//
+// `src/index.css` imports Chivo and IBM Plex Mono from Google Fonts, so this
+// gate renders a page whose text face depends on a third-party network fetch.
+// Until that lands, every string on screen is painted in the fallback, with
+// different weight and metrics, and every contrast number below is measured
+// against a face no PM will ever see. Measured: a run where
+// `fonts.gstatic.com` answered 404 failed both press-contrast checks and
+// nothing else explained why.
+//
+// `document.fonts.ready` covers the SLOW case, which is the common one. The
+// failed case is covered by the asset assertion below, which says plainly that
+// the numbers after it are not a product verdict. Neither makes the gate
+// independent of the network; that is worth its own card rather than a
+// half-measure here.
+await page.evaluate(() => document.fonts.ready);
 
 check(
   "no console errors",
