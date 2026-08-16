@@ -161,7 +161,13 @@ describe("SummaryEditor", () => {
     );
 
     const save = screen.getByRole("button", { name: /save summary/i });
-    expect(save).toBeDisabled();
+    // aria-disabled, never the `disabled` attribute. A disabled element cannot
+    // hold focus, and this is the control a PM stands on while a save runs, so
+    // the attribute would hand them back to the top of the document. jest-dom's
+    // toBeDisabled reads the attribute ONLY, so it is the wrong matcher here
+    // rather than merely a weaker one.
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save).not.toHaveAttribute("disabled");
     // A dimmed button with no stated cause is how someone ends up retyping the
     // same paragraph twice.
     expect(screen.getByText(/no changes to save/i)).toBeInTheDocument();
@@ -186,7 +192,10 @@ describe("SummaryEditor", () => {
 
     expect(
       screen.getByRole("button", { name: /save summary/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save summary/i }),
+    ).not.toHaveAttribute("disabled");
     expect(screen.getByText(/cannot be empty/i)).toBeInTheDocument();
   });
 
@@ -210,7 +219,12 @@ describe("SummaryEditor", () => {
     // A PM on jobsite LTE waits seconds here. Without a visible state they tap
     // Save again, and the second PATCH bumps the revision a second time.
     const saving = await screen.findByRole("button", { name: /saving/i });
-    expect(saving).toBeDisabled();
+    expect(saving).toHaveAttribute("aria-disabled", "true");
+    expect(saving).not.toHaveAttribute("disabled");
+    // Cancel KEEPS the real attribute, and the difference is the whole rule.
+    // Nobody is touching Cancel at this moment, so nothing loses its place, and
+    // a locked form should drop out of the tab order rather than offer controls
+    // that answer a keyboard press with silence.
     expect(screen.getByRole("button", { name: /cancel/i })).toBeDisabled();
   });
 
@@ -741,7 +755,10 @@ describe("where focus goes when a section flips mode", () => {
     // disabled until something is typed.
     expect(
       screen.getByRole("button", { name: /save action items/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save action items/i }),
+    ).not.toHaveAttribute("disabled");
   });
 
   it("does not steal focus back while the PM is typing", async () => {
@@ -860,7 +877,10 @@ describe("FindingEditor", () => {
 
     expect(
       screen.getByRole("button", { name: /save finding/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save finding/i }),
+    ).not.toHaveAttribute("disabled");
     expect(screen.getByText(/the title cannot be empty/i)).toBeInTheDocument();
   });
 });

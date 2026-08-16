@@ -208,23 +208,50 @@ function resolveChromium(pw) {
   return null;
 }
 
+/**
+ * What a skip exits with, and why it is no longer `0`.
+ *
+ * CLAUDE.md has called this out as a defect rather than a convention for
+ * several cards: exiting `0` makes "nothing was checked" indistinguishable from
+ * "everything passed", and says new gates should exit `2` the way the Dropbox
+ * one does. It was left alone because nothing had been measured to go wrong.
+ *
+ * Something has now. While closing card 86bbezkmf this gate was run ten times
+ * in a row with `PLAYWRIGHT_PACKAGE_ROOT` pointing at a playwright whose
+ * matching chromium build had never been downloaded. All ten skipped, all ten
+ * exited `0`, and all ten were read as ten clean passes, on the very card whose
+ * acceptance criterion is the sentence "ten consecutive gate runs pass". A gate
+ * that can fake its own acceptance criterion is worth two lines to fix.
+ *
+ * `2` rather than `1` so a skip stays distinguishable from a real failure,
+ * matching dropbox-sync-sql-gate.mjs.
+ */
+const EXIT_NOTHING_CHECKED = 2;
+
 const playwright = resolvePlaywright();
 const executablePath = playwright ? resolveChromium(playwright) : null;
 if (!playwright || !executablePath) {
   console.log(
-    "SKIPPED: no playwright/chromium found.\n" +
+    "SKIPPED (nothing was checked): no playwright/chromium found.\n" +
       "  This is a manual gate, not a CI check. Install playwright anywhere on\n" +
       "  this machine and point PLAYWRIGHT_PACKAGE_ROOT at the directory that\n" +
-      "  holds its package.json, then re-run.",
+      "  holds its package.json, then re-run.\n" +
+      // Named separately because it is the half that actually bit: the module
+      // resolving and the browser being present are two different failures and
+      // the old message only described the first.
+      (playwright
+        ? `  playwright resolved, but its chromium is not downloaded. Run:\n` +
+          `    cd <that directory> && npx playwright install chromium`
+        : "  playwright itself could not be resolved from that directory."),
   );
-  process.exit(0);
+  process.exit(EXIT_NOTHING_CHECKED);
 }
 if (!fs.existsSync(DIST) && !process.env.TARGET_BASE) {
   console.log(
-    `SKIPPED: ${DIST} does not exist.\n` +
+    `SKIPPED (nothing was checked): ${DIST} does not exist.\n` +
       "  Build first: PORT=5000 BASE_PATH=/ pnpm --filter @workspace/site-readiness run build",
   );
-  process.exit(0);
+  process.exit(EXIT_NOTHING_CHECKED);
 }
 
 fs.mkdirSync(OUT, { recursive: true });
@@ -430,6 +457,42 @@ page.on(
     errors.push(m.text()),
 );
 page.on("pageerror", (e) => errors.push(String(e)));
+
+// Assets that never arrived, kept apart from console errors because they
+// invalidate a DIFFERENT class of assertion.
+//
+// WHY THIS EXISTS, measured rather than imagined. Fifteen consecutive local
+// runs of this gate produced three failures. One of them failed three checks at
+// once: a 404 on a resource, and two press-contrast measurements below their
+// floor. That is one cause, not three. Every pixel assertion in this file reads
+// painted colour, so a stylesheet or font that did not load makes them measure
+// the unstyled page and report a product defect that does not exist. Card
+// 86bbezkmf describes the same shape from production: the focus ring measured
+// contrast 1.000, which means nothing was painted at all.
+//
+// Collected here and asserted once, so the next occurrence names its own cause
+// instead of sending someone to look at the stylesheet.
+const assetFailures = [];
+page.on("response", (r) => {
+  if (r.status() < 400) return;
+  const url = r.url();
+  // /api/** is fulfilled by the route handler above, and the login section
+  // deliberately provokes a 401. Neither is an asset that failed to arrive.
+  if (url.includes("/api/")) return;
+  assetFailures.push(`${r.status()} ${url}`);
+});
+// BOTH LISTENERS ARE NEEDED, and the response one alone is the easy mistake.
+// A request that fails at the network layer never produces a response event at
+// all: DNS failure, connection refused, TLS error, or a blocked host. That is
+// precisely the shape this gate is exposed to, since the stylesheet fetches a
+// webfont from a third party, so the collector that exists to catch the font
+// would have been blind to the font being unreachable rather than answering
+// 404. Raised by CodeRabbit.
+page.on("requestfailed", (req) => {
+  const url = req.url();
+  if (url.includes("/api/")) return;
+  assetFailures.push(`${req.failure()?.errorText ?? "request failed"} ${url}`);
+});
 
 const listRequests = [];
 await page.route("**/api/**", (route) => {
@@ -1039,6 +1102,43 @@ const ringSample = async () =>
       y: Math.round(r.top + r.height / 2),
     };
   }, RING_SAMPLE_OFFSET_PX);
+
+// WHAT IS ACTUALLY FOCUSED AT THE MOMENT THE PIXEL IS READ, asserted before
+// the colour is judged. Card 86bbezkmf recorded this assertion failing one run
+// in four against production with `contrast 1.000`, which means the two
+// screenshots were byte-identical and no ring was painted at all. That single
+// number has at least three causes and the old check could not tell them apart:
+//
+//   1. the product genuinely does not paint a ring,
+//   2. the tab walk did not land on the dropzone, so nothing was focused,
+//   3. the browser WINDOW lost focus, in which case `:focus-visible` matches
+//      nothing at all while `document.activeElement` still names the dropzone,
+//      so the control looks focused to the script and is not to the renderer.
+//
+// Only (1) is a defect in the product. The other two are the instrument, and
+// they are the ones a re-run "fixes", which is how a flaky gate teaches people
+// to re-run until green. Reading the state directly makes the failure say which
+// one it was.
+const ringContext = await page.evaluate(() => {
+  const el = document.activeElement;
+  return {
+    documentFocused: document.hasFocus(),
+    onDropzone: el?.getAttribute("data-dropzone") === "empty",
+    focusVisible: el instanceof Element ? el.matches(":focus-visible") : false,
+    who: `${el?.tagName ?? "nothing"}#${el?.id || "(no id)"}`,
+  };
+});
+check(
+  "the focus ring measurement had something to measure",
+  ringContext.documentFocused &&
+    ringContext.onDropzone &&
+    ringContext.focusVisible,
+  ringContext.documentFocused &&
+    ringContext.onDropzone &&
+    ringContext.focusVisible
+    ? ""
+    : `(document focused: ${ringContext.documentFocused}, focus on dropzone: ${ringContext.onDropzone} [${ringContext.who}], :focus-visible: ${ringContext.focusVisible}) — the ring check below is not a product verdict unless all three are true`,
+);
 
 const ringPoint = await ringSample();
 const focusedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
@@ -1903,13 +2003,34 @@ check(
   const probeRefused = loginErrors.some(
     (e) => /\/api\/auth\/me/.test(e.url) && /401/.test(e.text),
   );
+  // A third-party asset that did not arrive is separated out rather than
+  // counted as an unexpected console error, and it is asserted on its own line
+  // below.
+  //
+  // WHY, measured: this check failed one run in eight with the webfont's 404 in
+  // its list, and the message it printed was about 401s. That sends the reader
+  // to the sign in path to look for a bug that is not there, which is the exact
+  // habit card 86bbezkmf exists to stop. The font is fetched from Google by
+  // `src/index.css`, so this gate is only as reliable as somebody else's server
+  // until 86bbf16pb makes it independent of one.
+  const isThirdPartyAsset = (e) =>
+    /^https?:\/\//.test(e.url || "") && !/127\.0\.0\.1|localhost/.test(e.url);
+  const loginAssetFailures = loginErrors.filter(isThirdPartyAsset);
+  const loginRealErrors = loginErrors.filter((e) => !isThirdPartyAsset(e));
   check(
     "the sign in screen logs nothing but the two 401s we asked for, one of them the session probe",
     probeRefused &&
-      loginErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
-    loginErrors.length
-      ? `(${loginErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
+      loginRealErrors.every((e) => e.kind === "console" && /401/.test(e.text)),
+    loginRealErrors.length
+      ? `(${loginRealErrors.map((e) => `${e.text} @ ${e.url || "no url"}`).join(" | ")})`
       : "(nothing was logged at all)",
+  );
+  check(
+    "the sign in screen got every third-party asset it asked for",
+    loginAssetFailures.length === 0,
+    loginAssetFailures.length
+      ? `(${loginAssetFailures.map((e) => e.url).join(" | ")}) — an instrument fault, not a sign in defect. See 86bbf16pb.`
+      : "",
   );
 
   await loginPage.close();
@@ -2460,7 +2581,19 @@ check(
           b.x >= 0 &&
           b.x + b.width <= VIEWPORT.width,
       ),
-    `(${optionBoxes.map((b) => (b ? `${b.width.toFixed(0)}x${b.height.toFixed(0)}` : "none")).join(", ")})`,
+    // x AND the right edge, not just the size. This check failed twice in
+    // fifteen local runs printing only `286x56, 286x56, 286x44`, three boxes
+    // that all clear the 44px floor, so the detail described everything except
+    // the half that failed: the horizontal position. A failure message that
+    // omits the failing term sends the reader to the wrong place, which is the
+    // same defect card 86bbezkmf is about, in a different check.
+    `(${optionBoxes
+      .map((b) =>
+        b
+          ? `${b.width.toFixed(2)}x${b.height.toFixed(2)} at x=${b.x.toFixed(2)}..${(b.x + b.width).toFixed(2)}`
+          : "none",
+      )
+      .join(", ")}; viewport ${VIEWPORT.width})`,
   );
 
   check(
@@ -3231,10 +3364,39 @@ check(
   )),
 );
 
+// WAIT FOR THE WEBFONTS BEFORE ANY PIXEL IS READ.
+//
+// `src/index.css` imports Chivo and IBM Plex Mono from Google Fonts, so this
+// gate renders a page whose text face depends on a third-party network fetch.
+// Until that lands, every string on screen is painted in the fallback, with
+// different weight and metrics, and every contrast number below is measured
+// against a face no PM will ever see. Measured: a run where
+// `fonts.gstatic.com` answered 404 failed both press-contrast checks and
+// nothing else explained why.
+//
+// `document.fonts.ready` covers the SLOW case, which is the common one. The
+// failed case is covered by the asset assertion below, which says plainly that
+// the numbers after it are not a product verdict. Neither makes the gate
+// independent of the network; that is worth its own card rather than a
+// half-measure here.
+await page.evaluate(() => document.fonts.ready);
+
 check(
   "no console errors",
   errors.length === 0,
   errors.length ? JSON.stringify(errors) : "",
+);
+
+// Asserted BEFORE the pixel sections below, deliberately. If this one fails,
+// every contrast number that follows was measured against a page that is
+// missing something, and the honest reading of those failures is "not
+// measured" rather than "the product is wrong".
+check(
+  "every asset the page asked for actually arrived",
+  assetFailures.length === 0,
+  assetFailures.length
+    ? `${JSON.stringify(assetFailures)} — any contrast failure below this line was measured on an incomplete page, so read it as an instrument fault first`
+    : "",
 );
 
 // -----------------------------------------------------------------------

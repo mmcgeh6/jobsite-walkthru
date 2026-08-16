@@ -88,8 +88,18 @@ describe("RetryButton", () => {
 
     // NOT `disabled`. A disabled element cannot hold focus, so the obvious
     // spelling drops focus to <body> at the instant of the press, which is the
-    // bug PR #81 shipped twice. `toBeDisabled` also passes for aria-disabled in
-    // jest-dom, so the check is on the attribute and on focus actually landing.
+    // bug PR #81 shipped twice.
+    //
+    // A correction to what this comment used to say. It claimed `toBeDisabled`
+    // also passes for aria-disabled in jest-dom, and it does not: measured
+    // while sweeping the editors, `expect(el).toBeDisabled()` FAILS on a button
+    // carrying only `aria-disabled="true"`. That matters in the opposite
+    // direction to the one the old note warned about. Any test still written as
+    // `toBeDisabled` against one of these controls goes red rather than quietly
+    // passing, which is the safe way round, but a reader who believed the note
+    // would think the matcher was the problem instead of the contract. The
+    // assertions here read the raw attribute and watch focus actually land,
+    // which is right either way.
     const button = screen.getByRole("button", { name: "Retrying…" });
     expect(button).not.toHaveAttribute("disabled");
     button.focus();

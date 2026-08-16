@@ -62,6 +62,7 @@ import {
   writeDraft,
 } from "@/lib/draft-stash";
 import { isConflict, isNotFound } from "@/lib/api-errors";
+import { cn } from "@/lib/utils";
 
 // The edit surface for a report, one section at a time.
 //
@@ -367,8 +368,29 @@ function EditorActions({
             <Button
               type="button"
               variant="outline"
-              disabled={loadingTheirs}
+              // aria-disabled, NOT disabled, and the same reasoning
+              // retry-button.tsx sets out at length: a disabled element cannot
+              // hold focus, so switching this off with the tap that pressed it
+              // hands focus back to <body>. On a jobsite connection this reload
+              // takes seconds, and for all of them the PM is at the top of the
+              // document rather than on the control they just used.
+              //
+              // An earlier version of this comment claimed that a FAILED reload
+              // strands focus for good. That is wrong and worth correcting
+              // rather than deleting: `reloadReport` is `refetchQueries`, which
+              // RESOLVES rather than rejects when the refetch errors, so
+              // `setShowTheirs(true)` runs either way and the panel does catch
+              // focus. The real consequence of a failed reload is worse and
+              // separate: the panel then shows the PM their own cached text
+              // under the heading "Their version". Filed as its own card rather
+              // than fixed here, because it predates this change.
+              aria-disabled={loadingTheirs}
+              aria-busy={loadingTheirs}
               onClick={async () => {
+                // The guard that replaces `disabled`. pointer-events-none stops
+                // a second tap, but a keyboard Enter reaches this handler
+                // regardless, so the check has to be here as well.
+                if (loadingTheirs) return;
                 setLoadingTheirs(true);
                 try {
                   await onReload();
@@ -377,7 +399,10 @@ function EditorActions({
                   setLoadingTheirs(false);
                 }
               }}
-              className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+              className={cn(
+                "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+                loadingTheirs && "pointer-events-none",
+              )}
             >
               {loadingTheirs && (
                 <Loader2
@@ -414,10 +439,38 @@ function EditorActions({
       <div className="flex flex-col sm:flex-row gap-2">
         <Button
           type="button"
-          onClick={onSave}
-          disabled={blocked || isPending}
+          onClick={() => {
+            // The guard that replaces `disabled`. Each caller's onSave already
+            // refuses a draft that is not ready, but none of them knows about a
+            // request already in flight, so that half has to live here.
+            if (blocked || isPending) return;
+            onSave();
+          }}
+          // THE SAVE BUTTON OF ALL FOUR EDITORS, so this one line is the whole
+          // defect for most of the screen. `disabled` cannot hold focus, and
+          // this is the control the PM is standing on at the exact moment it
+          // switches off, so the press that starts a save used to drop them at
+          // the top of the document until it finished. Every text box and
+          // dropdown around it switches off too, and those keep `disabled`
+          // deliberately: nobody is touching them, and a locked form should
+          // leave the tab order.
+          aria-disabled={blocked || isPending}
+          // Only the in-flight half is "busy". A Save that is switched off
+          // because the draft is not valid is not working on anything, and
+          // saying it is would be a lie to a screen reader.
+          aria-busy={isPending}
           aria-describedby={blocked && !isPending ? reasonId : undefined}
-          className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
+          // opacity-50 restores what `disabled:opacity-50` on the base button
+          // used to paint, but ONLY for the blocked case. The busy case
+          // deliberately keeps full contrast, for the reason the finding delete
+          // records: dimming is invisible on a sunlit jobsite phone and it dims
+          // the one state whose whole job is to explain why the control stopped
+          // responding. The spinner and the word "Saving" carry that instead.
+          className={cn(
+            "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+            (blocked || isPending) && "pointer-events-none",
+            blocked && !isPending && "opacity-50",
+          )}
         >
           {isPending && (
             <Loader2
@@ -1229,7 +1282,14 @@ function DeleteFindingButton({
             setConfirming(false);
             reset();
           }}
-          disabled={isPending}
+          // No `disabled={isPending}` here, and its removal is a deletion of
+          // dead code rather than a behaviour change. This branch only renders
+          // while `confirming` is true, and the confirm button clears
+          // `confirming` BEFORE it calls mutate, so the whole step unmounts in
+          // the same commit the request starts in. `isPending` is therefore
+          // never true while this button is on screen. The button beside it
+          // already says exactly this and carries no such line; this one was
+          // the odd one out.
           className="rounded-none font-bold uppercase text-xs min-h-11 touch-manipulation"
         >
           Cancel
@@ -2341,7 +2401,21 @@ export function AddFindingSection({ report }: { report: Report }) {
                   mutate({ reportId: report.id, data: now.patch });
                 });
             }}
-            disabled={save.kind !== "ready" || isPending || checking}
+            // THE LONGEST ONE IN THE PRODUCT, and therefore the worst. This
+            // button is switched off for the whole spelling check as well as
+            // the create, and the check has an eight second deadline. With
+            // `disabled` the tap that starts it drops focus to <body> and a PM
+            // holding a phone one-handed in a warehouse loses their place for
+            // all of it. The guard at the top of onClick above already refuses
+            // a second press, so the attribute was never what protected this.
+            aria-disabled={save.kind !== "ready" || isPending || checking}
+            aria-busy={isPending || checking}
+            className={cn(
+              "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+              (save.kind !== "ready" || isPending || checking) &&
+                "pointer-events-none",
+              save.kind !== "ready" && !isPending && !checking && "opacity-50",
+            )}
             // Two things can describe this button and only one is ever true at
             // a time: the save is blocked BEFORE a request goes out, and the
             // photo was refused AFTER one came back. Joining both ids would be
@@ -2359,7 +2433,6 @@ export function AddFindingSection({ report }: { report: Report }) {
                   ? problemId
                   : undefined
             }
-            className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
           >
             {(isPending || checking) && (
               <Loader2
