@@ -204,6 +204,51 @@ describe("a refresh that fails, with a report already on screen", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  // "The refresh failed" and "the report is gone" are different answers, and
+  // only one of them is a signal problem. Raised by codex against the first
+  // version of this fix, which kept a deleted report on screen, editable, under
+  // a notice telling the PM to check their signal.
+  it.each([
+    [404, "another PM deleted it while this one had it open"],
+    [403, "access to the jobsite was withdrawn"],
+  ])(
+    "shows the error box when a refresh comes back %i (%s)",
+    async (status) => {
+      const { fail, refetch } = await renderLoadedReport();
+
+      fail(status);
+      await refetch();
+
+      expect(
+        await screen.findByText(/could not be found or an error occurred/i),
+      ).toBeInTheDocument();
+      // Not the stale notice: nothing is wrong with the connection, and telling
+      // the PM to check their signal would send them looking for a fault that is
+      // not there.
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    [408, "Request Timeout"],
+    [429, "Too Many Requests"],
+  ])(
+    "treats %i (%s) as a refresh problem, not a missing report",
+    async (status) => {
+      // The two 4xx codes that mean "not now" rather than "no". Without them
+      // the rule would be "any 4xx is fatal", and a rate limiter in front of
+      // this API would start telling PMs their reports had been deleted.
+      const { fail, refetch } = await renderLoadedReport();
+
+      fail(status);
+      await refetch();
+      await screen.findByRole("status");
+
+      expect(screen.getByText("Slab undercut")).toBeInTheDocument();
+    },
+  );
+
   it("still shows the error box when the FIRST load fails", async () => {
     // The half that already worked, pinned so the fix cannot take it away. A
     // report that never arrived has nothing to keep on screen.

@@ -2131,9 +2131,9 @@ export function AddFindingSection({ report }: { report: Report }) {
               // foreground on a 10% red ground is two shades of the same hue.
               // The two delete confirmations already avoid it the same way:
               // destructive border and ground, ordinary foreground text.
-              isConflict(error)
-                ? "border-amber-600 bg-amber-50 dark:bg-amber-950/40"
-                : "border-destructive bg-destructive/10"
+              photoRejected
+                ? "border-destructive bg-destructive/10"
+                : "border-amber-600 bg-amber-50 dark:bg-amber-950/40"
             }`}
           >
             {isConflict(error) ? (

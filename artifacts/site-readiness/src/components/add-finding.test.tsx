@@ -1130,3 +1130,45 @@ describe("AddFindingSection, a photo the server refuses", () => {
     expect(alert.className).not.toMatch(/destructive/);
   });
 });
+
+/**
+ * The other half of the palette rule, raised by codex against the first version
+ * of the card 86bb9ap6n fix.
+ *
+ * That version coloured the box by asking "is this a conflict?", so every
+ * non-conflict failure got the destructive palette, including a plain 500 whose
+ * own copy says "you can try again". A retryable failure dressed as a hard stop
+ * tells a PM to change something when the right move is to press the button
+ * again. The question is "must the PM change the file", not "is this a
+ * conflict", and only the photo refusal answers yes.
+ */
+describe("AddFindingSection, a save that simply failed", () => {
+  it("stays a caution, and keeps its live region", async () => {
+    arrange(() => jsonResponse({ error: "upstream" }, { status: 500 }));
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/you can try again/i);
+    expect(alert.className).toMatch(/amber/);
+    expect(alert.className).not.toMatch(/destructive/);
+  });
+
+  it("does not drag focus off the button the PM just pressed", async () => {
+    // Focus only moves for the photo refusal, where there is a specific control
+    // to move it to. On a retryable failure the button they pressed is still
+    // the right place to be.
+    arrange(() => jsonResponse({ error: "upstream" }, { status: 500 }));
+    const user = await openForm();
+    await fillRequired(user);
+    const submit = screen.getAllByRole("button", { name: /add finding/i })[0];
+    await user.click(submit);
+    await screen.findByRole("alert");
+
+    expect(screen.queryByRole("button", { name: /remove photo/i })).toBeNull();
+    expect(document.activeElement).toBe(submit);
+  });
+});

@@ -3,6 +3,7 @@ import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { ErrorPanel } from "@/components/error-panel";
+import { isSettledClientError } from "@/lib/query-retry";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
@@ -173,7 +174,16 @@ export function ReportDetail() {
   // `!report` still covers every case that genuinely has nothing to render: a
   // first load that failed, and a URL like /reports/5abc, which parses to id 0
   // and leaves the query disabled with no data and no error at all.
-  if (!report) {
+  //
+  // A SETTLED ANSWER IS NOT A SIGNAL PROBLEM, and the first version of this
+  // fix missed that. If another PM deletes the report while this one has it
+  // open, the refetch comes back 404; access withdrawn comes back 403. Keeping
+  // the report on screen there leaves a deleted report visible and editable
+  // under a notice telling the PM to check a connection that is working
+  // perfectly. `isSettledClientError` is the same rule the retry policy
+  // already uses, so 408 and 429 stay on the stale path where they belong.
+  // Raised by codex.
+  if (!report || isSettledClientError(error)) {
     return (
       <Layout>
         <div className="container mx-auto px-4 py-12 max-w-3xl">
