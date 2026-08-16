@@ -4,7 +4,11 @@ import userEvent from "@testing-library/user-event";
 import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
 import { Route, Switch } from "wouter";
 import { Login } from "@/pages/login";
-import { AUTH_QUERY_OPTIONS, RequireAuth } from "@/lib/auth";
+import {
+  AUTH_QUERY_OPTIONS,
+  RequireAuth,
+  resetSessionSignals,
+} from "@/lib/auth";
 import { queryClient as appQueryClient } from "@/App";
 import {
   createTestQueryClient,
@@ -50,6 +54,10 @@ function meKey() {
  */
 describe("RequireAuth", () => {
   beforeEach(() => {
+    // Module scope outlives a test. Without this, an assertion that the sign
+    // in screen is quiet passes or fails on TEST ORDERING, and goes red for
+    // whoever adds an unrelated test above it.
+    resetSessionSignals();
     window.history.pushState({}, "", "/");
   });
 

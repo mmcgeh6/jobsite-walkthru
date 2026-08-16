@@ -1,0 +1,346 @@
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { screen, waitFor, act } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
+import { Route, Switch } from "wouter";
+import { Login } from "@/pages/login";
+import {
+  RequireAuth,
+  clearSessionEnded,
+  noteDeliberateSignOut,
+  resetSessionSignals,
+  sessionDidEnd,
+  useLogoutAction,
+} from "@/lib/auth";
+import { queryClient as appQueryClient } from "@/App";
+import {
+  errorResponse,
+  jsonResponse,
+  renderWithClient,
+  stubFetch,
+} from "@/test/utils";
+
+const USER = { id: 8, name: "Ryan Williamson", email: "ryan@tmeco.com" };
+const REASON = /your session ended/i;
+
+/** No status, because the request never reached anybody. */
+function dropped(): Promise<Response> {
+  return Promise.reject(new TypeError("Failed to fetch"));
+}
+
+/** The probe's own retry budget has to be spent before it settles. */
+const AFTER_THE_PROBE_GIVES_UP = { timeout: 4_000 };
+
+function meKey() {
+  return getGetCurrentUserQueryKey();
+}
+
+/** The REAL sign out action, so the wiring is on the path under test. */
+function SignOutButton() {
+  const { logout } = useLogoutAction();
+  return (
+    <button type="button" onClick={logout}>
+      Sign out
+    </button>
+  );
+}
+
+function app() {
+  return (
+    <Switch>
+      <Route path="/login" component={Login} />
+      <Route path="/">
+        <RequireAuth>
+          <p>the report</p>
+          <SignOutButton />
+        </RequireAuth>
+      </Route>
+    </Switch>
+  );
+}
+
+/**
+ * Arrive signed in, so this tab HAS held a user.
+ *
+ * IT SIGNS IN FOR REAL rather than seeding the cache, and that is required
+ * rather than tidy. `setQueryData` does not fire the cache's `onSuccess`, which
+ * is what records that this tab holds a user, so a seeded test would leave the
+ * tab looking like it had never signed in and every "stays quiet" assertion
+ * would pass for the wrong reason.
+ *
+ * THE APP'S REAL QUERY CLIENT, not the bare harness one. `App.tsx`'s cache
+ * handlers are where this feature lives. Without them React Query keeps the
+ * previous user on a failed refetch, so the gate redirects to /login on the
+ * error while the sign in screen still sees a user and redirects back: the
+ * documented ping pong, which in a test surfaces as "Maximum update depth
+ * exceeded" rather than as anything readable.
+ *
+ * Note also that dispatching a synthetic focus event does NOT make React Query
+ * refetch. A test written that way sits on the signed in screen measuring
+ * nothing, which produced a clean-looking run against a broken build here.
+ */
+async function arriveSignedIn() {
+  stubFetch(() => jsonResponse({ user: USER }));
+  renderWithClient(app(), appQueryClient);
+  await screen.findByText("the report");
+}
+
+/** Force the probe to run again and meet whatever the stub now answers. */
+async function probeAgain() {
+  await act(async () => {
+    await appQueryClient.invalidateQueries({ queryKey: meKey() });
+  });
+}
+
+function resetAll() {
+  resetSessionSignals();
+  appQueryClient.clear();
+  window.history.pushState({}, "", "/");
+}
+
+/**
+ * Telling a PM WHY they are looking at the sign in screen.
+ *
+ * EVERY ASSERTION HERE IS PAIRED, and the pair is the test. "A lost session
+ * shows the message" proves nothing alone: a build that shows it
+ * unconditionally passes. It only means something next to a cold start that
+ * stays quiet, and the cold start is what the first design of this got wrong.
+ */
+describe("why the sign in screen appeared", () => {
+  beforeEach(resetAll);
+
+  afterEach(() => {
+    appQueryClient.clear();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  describe("the pair that is the whole point", () => {
+    it("says nothing on a first ever visit, when no session was ever held", async () => {
+      stubFetch(() => errorResponse(401, "unauthorized"));
+
+      renderWithClient(app(), appQueryClient);
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      await screen.findByLabelText(/email/i);
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+      expect(sessionDidEnd()).toBe(false);
+    });
+
+    it("explains itself when a session this tab was holding ends", async () => {
+      await arriveSignedIn();
+
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(await screen.findByText(REASON)).toBeInTheDocument();
+    });
+  });
+
+  describe("what must never trigger it", () => {
+    it("stays quiet when the connection dropped and the PM chose to sign in", async () => {
+      // THIS TEST SIGNS IN FIRST, and that is the point of it. With no user
+      // ever held, hoisting the decision into the panel's branch would be a
+      // no-op and this would pass against the very defect it guards. Losing the
+      // query state is also the only way to reach `SessionUnavailable` at all:
+      // with a user still cached, a dropped connection deliberately keeps the
+      // app on screen instead, which is the previous card's whole guarantee.
+      await arriveSignedIn();
+
+      stubFetch(() => dropped());
+      await act(async () => {
+        await appQueryClient.resetQueries({ queryKey: meKey() });
+      });
+
+      const signIn = await screen.findByRole(
+        "link",
+        { name: /sign in/i },
+        AFTER_THE_PROBE_GIVES_UP,
+      );
+      await userEvent.click(signIn);
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+      expect(sessionDidEnd()).toBe(false);
+    });
+
+    it("stays quiet when the answer was a 403 rather than a 401", async () => {
+      await arriveSignedIn();
+
+      stubFetch(() => errorResponse(403, "forbidden"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      await screen.findByLabelText(/email/i);
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+      expect(sessionDidEnd()).toBe(false);
+    });
+
+    it("stays quiet when the PM asked to sign out", async () => {
+      await arriveSignedIn();
+
+      noteDeliberateSignOut();
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      await screen.findByLabelText(/email/i);
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+    });
+  });
+
+  describe("the sign out that failed, which has two opposite right answers", () => {
+    it("stays quiet when the sign out took, despite failing to say so", async () => {
+      await arriveSignedIn();
+
+      // Pressed, no answer came back, but the server did end it.
+      noteDeliberateSignOut();
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+    });
+
+    it("stays quiet through the REAL sign out action, not just the helper", async () => {
+      // THE OTHER TESTS IN THIS BLOCK CALL `noteDeliberateSignOut()` BY HAND,
+      // which tests the function and not the wiring. A mutation run proved the
+      // difference: deleting the call from `useLogoutAction` left every one of
+      // them green. This one presses the button.
+      await arriveSignedIn();
+
+      // The sign out request fails, so the PM stays put, but the server may
+      // well have ended the session anyway.
+      stubFetch((url) =>
+        String(url).includes("/api/auth/logout")
+          ? Promise.reject(new TypeError("Failed to fetch"))
+          : jsonResponse({ user: USER }),
+      );
+      await userEvent.click(screen.getByRole("button", { name: /sign out/i }));
+      await waitFor(() => expect(window.location.pathname).toBe("/"));
+
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(screen.queryByText(REASON)).not.toBeInTheDocument();
+    });
+
+    it("STILL explains a real expiry later, when the sign out did not take", async () => {
+      await arriveSignedIn();
+
+      // Pressed and failed. The session is still alive, so the next probe
+      // answers with the user, and THAT is what makes the intent stale.
+      noteDeliberateSignOut();
+      await probeAgain();
+      expect(screen.getByText("the report")).toBeInTheDocument();
+
+      // An hour later it expires on its own. This must still be explained.
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(await screen.findByText(REASON)).toBeInTheDocument();
+    });
+  });
+
+  describe("it is one shot, not a property of the cache", () => {
+    it("does not raise it again for a session already reported", async () => {
+      await arriveSignedIn();
+
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+      await waitFor(() => expect(sessionDidEnd()).toBe(true));
+
+      // Spend it the way the sign in screen does, then probe again. The cached
+      // negative value is unchanged, so a design that read the cache instead of
+      // recording a transition would raise it a second time here.
+      clearSessionEnded();
+      await probeAgain();
+
+      expect(sessionDidEnd()).toBe(false);
+    });
+  });
+
+  describe("how it is announced", () => {
+    it("puts focus on the heading and describes it with the reason", async () => {
+      await arriveSignedIn();
+
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+
+      await screen.findByText(REASON);
+      const heading = screen.getByRole("heading", { name: /sign in/i });
+      await waitFor(() => expect(document.activeElement).toBe(heading));
+
+      const described = heading.getAttribute("aria-describedby");
+      expect(described).toBeTruthy();
+      expect(document.getElementById(described as string)).toHaveTextContent(
+        REASON,
+      );
+    });
+
+    it("leaves focus alone on a cold start, with nothing to announce", async () => {
+      stubFetch(() => errorResponse(401, "unauthorized"));
+
+      renderWithClient(app(), appQueryClient);
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      const heading = await screen.findByRole("heading", { name: /sign in/i });
+
+      expect(document.activeElement).not.toBe(heading);
+      expect(heading).not.toHaveAttribute("aria-describedby");
+    });
+  });
+
+  describe("spending it", () => {
+    it("clears on the first submit even when the fields are empty", async () => {
+      await arriveSignedIn();
+
+      stubFetch(() => errorResponse(401, "unauthorized"));
+      await probeAgain();
+      expect(await screen.findByText(REASON)).toBeInTheDocument();
+
+      // Nothing typed. The validation returns early, and the reason must still
+      // be spent: clearing it below those returns would miss this entirely.
+      await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+      await waitFor(() =>
+        expect(screen.queryByText(REASON)).not.toBeInTheDocument(),
+      );
+      expect(await screen.findByText(/enter your email/i)).toBeInTheDocument();
+      expect(sessionDidEnd()).toBe(false);
+    });
+  });
+});
+
+/**
+ * The handoff, which is a separate guarantee from either half.
+ *
+ * Recording correctly and reading correctly can BOTH hold while the feature is
+ * dead, because the fact has to survive a redirect and a remount in between.
+ * This repo has already shipped a mutation battery that scored 19 of 20 and
+ * proved nothing, for exactly that reason.
+ */
+describe("the reason survives the redirect", () => {
+  beforeEach(resetAll);
+
+  afterEach(() => {
+    appQueryClient.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("reaches the rendered sign in screen, not just the module", async () => {
+    await arriveSignedIn();
+
+    stubFetch(() => errorResponse(401, "unauthorized"));
+    await probeAgain();
+
+    // Both halves, deliberately: the module fact AND the pixel it produces.
+    await waitFor(() => expect(sessionDidEnd()).toBe(true));
+    expect(await screen.findByText(REASON)).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-signin-reason="session-ended"]'),
+    ).toBeTruthy();
+  });
+});
