@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { Redirect, useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, AlertTriangle, LogIn } from "lucide-react";
@@ -11,7 +11,76 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { AUTH_QUERY_OPTIONS } from "@/lib/auth";
+import { AUTH_QUERY_OPTIONS, LOGIN_TIMEOUT_MS } from "@/lib/auth";
+import {
+  isServerError,
+  isTransportFailure,
+  isUnauthorized,
+} from "@/lib/api-errors";
+
+/**
+ * What went wrong, and how loudly to say it.
+ *
+ * "signal" is something to carry on through and put right, "answer" is a stop.
+ * `report-detail.tsx` set that rule for this product and it decides the colour
+ * here: rendering a wrong password and a dead connection in the same red box
+ * with the same triangle means that at arm's length, in direct sun, two
+ * failures needing opposite actions (retype it, or walk twenty feet) look
+ * identical.
+ */
+type SignInProblem = { text: string; tone: "signal" | "answer" };
+
+/**
+ * A connection failure names the TASK, not the infrastructure.
+ *
+ * Every one of the seven existing failure sentences in this app names the thing
+ * that failed: "Could not load projects", "Could not refresh this report",
+ * "Could not rename this project". "Could not reach the server" would break that
+ * in the one place it matters most, and on a sign in screen it reads as "the
+ * tool is down", which invites waiting when the right action is to move.
+ */
+const SIGNAL_PROBLEM =
+  "Could not sign you in. Check your signal and try again.";
+
+/**
+ * Said only after the SECOND consecutive connection failure, and it exists
+ * because of a trap in the API rather than for reassurance. `routes/auth.ts`
+ * throttles at ten failures per fifteen minutes per email, and records a
+ * failure for an attempt that reached it even if the answer never came back.
+ * Somebody with a bad signal AND a typo would otherwise be told "check your
+ * signal" until they are locked out for a quarter of an hour with no idea why.
+ */
+const MAYBE_THE_PASSWORD =
+  " If this keeps happening, the password may be wrong too.";
+
+/**
+ * A 5xx gets OUR words, where a 4xx gets the server's.
+ *
+ * Checked rather than assumed: the login route answers 401 with "Invalid email
+ * or password", 429 with "Too many login attempts. Try again in a few minutes."
+ * and 400 with "Email and password are required". All three are specific and
+ * act on able, so overriding them would throw information away. The 500 answers
+ * "Login failed", which is exactly as useless as the generic sentence this
+ * screen is losing.
+ */
+const SERVER_PROBLEM =
+  "Could not sign you in. The server had a problem. Try again in a moment.";
+
+/**
+ * Options for the sign in mutation, exported so a test can read them.
+ *
+ * `networkMode: "always"` is the load bearing one and no component test can
+ * observe it: jsdom reports `navigator.onLine` as true for ever, so the paused
+ * path is unreachable from the suite. Without it React Query PAUSES the
+ * mutation while the browser reports itself offline, the request is never sent,
+ * so no deadline can expire and no error can arrive, and the button reads
+ * "Signing in" until the page is reloaded. Same reasoning, and the same
+ * measurement, as the note on `AUTH_QUERY_OPTIONS` in `lib/auth.tsx`.
+ */
+export const LOGIN_MUTATION_OPTIONS = {
+  request: { timeoutMs: LOGIN_TIMEOUT_MS },
+  mutation: { networkMode: "always" },
+} as const;
 
 export function Login() {
   const [, navigate] = useLocation();
@@ -21,21 +90,36 @@ export function Login() {
   const [errors, setErrors] = useState<{ email?: string; password?: string }>(
     {},
   );
+  const [problem, setProblem] = useState<SignInProblem | null>(null);
+  /**
+   * Counts announcements, not failures. A live region only speaks when its
+   * contents CHANGE, so a second identical failure would be silence without
+   * something in the region that differs. Rendered for screen readers only.
+   */
+  const [problemCount, setProblemCount] = useState(0);
+  const consecutiveSignalFailures = useRef(0);
+  /** What was actually sent, so a stale answer about it can be recognised. */
+  const submitted = useRef({ email: "", password: "" });
 
   const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const problemId = useId();
 
-  const login = useLogin();
+  const login = useLogin(LOGIN_MUTATION_OPTIONS);
 
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
   const { data: me } = useGetCurrentUser(AUTH_QUERY_OPTIONS);
   if (me?.user) return <Redirect to="/" />;
 
-  const serverError = login.isError
-    ? ((login.error as { data?: { error?: string } }).data?.error ??
-      "Something went wrong. Please try again.")
-    : null;
+  const showProblem = (next: SignInProblem) => {
+    setProblem(next);
+    setProblemCount((n) => n + 1);
+  };
+
+  const clearProblem = () => {
+    if (problem) setProblem(null);
+  };
 
   // The submit button stays enabled until the request is in flight; empty fields
   // are caught on submit with an inline message and focus moved to the first
@@ -58,14 +142,92 @@ export function Login() {
       return;
     }
 
+    setProblem(null);
+    submitted.current = { email: email.trim(), password };
+
     login.mutate(
       { data: { email: email.trim(), password } },
       {
-        onSuccess: async () => {
-          await queryClient.invalidateQueries({
-            queryKey: getGetCurrentUserQueryKey(),
-          });
+        onSuccess: (signedIn) => {
+          consecutiveSignalFailures.current = 0;
+          // THE RESPONSE ALREADY CARRIES THE USER, so there is nothing to go
+          // and ask. The previous version awaited an `invalidateQueries` on the
+          // session probe before navigating, and React Query does not clear
+          // `isPending` until the promise returned from `onSuccess` settles. So
+          // after a sign in that had ALREADY SUCCEEDED, the button sat on
+          // "Signing in…" for however long the probe took, which since this
+          // branch gave the probe a 6 second deadline and a retry is up to 13
+          // seconds of nothing happening. Found by the review bot.
+          //
+          // Dropping the await without this write is the trap: navigating with
+          // `{ user: null }` still in the cache makes the gate bounce straight
+          // back to /login, and the login screen bounces back again when the
+          // refetch lands. Writing the answer we were already given avoids the
+          // wait AND the round trip.
+          queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
           navigate("/");
+        },
+        onError: (error) => {
+          // A deadline expiry lands here too: it carries no status, so it is a
+          // transport failure by the same reader the retry policy uses.
+          if (isTransportFailure(error)) {
+            consecutiveSignalFailures.current += 1;
+            // THE SIGN IN MAY ACTUALLY HAVE WORKED. We stopped waiting; the
+            // server may have finished, written the session and set the cookie.
+            // Telling that person to check their signal would be flatly wrong.
+            // Re-probing costs one request and needs no extra branch: the guard
+            // at the top of this component redirects the moment a user comes
+            // back.
+            void queryClient.invalidateQueries({
+              queryKey: getGetCurrentUserQueryKey(),
+            });
+            showProblem({
+              text:
+                consecutiveSignalFailures.current >= 2
+                  ? SIGNAL_PROBLEM + MAYBE_THE_PASSWORD
+                  : SIGNAL_PROBLEM,
+              tone: "signal",
+            });
+            return;
+          }
+
+          consecutiveSignalFailures.current = 0;
+
+          if (isServerError(error)) {
+            showProblem({ text: SERVER_PROBLEM, tone: "signal" });
+            return;
+          }
+
+          // A 401 IS AN ANSWER ABOUT THE CREDENTIALS THAT WERE SENT, so it is
+          // only worth saying while those are still the ones on screen. Scoped
+          // to 401 alone and not to every 4xx: a 429 ("Too many login attempts,
+          // try again in a few minutes") and a 400 are statements about the
+          // ACCOUNT or the request, true whatever is in the fields now, and
+          // swallowing the throttle message is how somebody ends up locked out
+          // for a quarter of an hour with nothing on screen at all. Narrowed by
+          // the security specialist. Making
+          // the fields editable mid request, which is the point of this change,
+          // opened a window where a slow "Invalid email or password" lands
+          // about a password the PM has already corrected. That is the exact
+          // contradiction this card removes, reintroduced by its own fix.
+          // Raised by cross model review, not by a test.
+          //
+          // The transport and 5xx branches above deliberately do NOT do this:
+          // those describe the connection, not what was typed, and stay true
+          // whatever is in the fields now.
+          const credentialsChanged =
+            emailRef.current?.value.trim() !== submitted.current.email ||
+            passwordRef.current?.value !== submitted.current.password;
+          if (isUnauthorized(error) && credentialsChanged) {
+            return;
+          }
+
+          showProblem({
+            text:
+              (error as { data?: { error?: string } }).data?.error ??
+              "Could not sign you in. Please try again.",
+            tone: "answer",
+          });
         },
       },
     );
@@ -130,8 +292,16 @@ export function Login() {
                   setEmail(e.target.value);
                   if (errors.email)
                     setErrors((p) => ({ ...p, email: undefined }));
+                  // The box must not sit there contradicting what is now on
+                  // screen. It said the password was wrong about a password
+                  // that has since been retyped.
+                  clearProblem();
                 }}
-                disabled={login.isPending}
+                // NOT disabled while the request is in flight. Being unable to
+                // fix a typo until a hung request finishes was half the defect:
+                // on a slow connection that is the whole wait, and the only way
+                // out was reloading the page, which nobody does one handed in a
+                // glove.
                 aria-invalid={errors.email ? true : undefined}
                 aria-describedby={errors.email ? "email-error" : undefined}
                 className="font-mono bg-background border-2 focus-visible:ring-0 focus-visible:border-primary rounded-none h-12 touch-manipulation"
@@ -166,8 +336,8 @@ export function Login() {
                   setPassword(e.target.value);
                   if (errors.password)
                     setErrors((p) => ({ ...p, password: undefined }));
+                  clearProblem();
                 }}
-                disabled={login.isPending}
                 aria-invalid={errors.password ? true : undefined}
                 aria-describedby={
                   errors.password ? "password-error" : undefined
@@ -185,29 +355,64 @@ export function Login() {
               )}
             </div>
 
-            {serverError && (
+            {/*
+              ANNOUNCEMENT AND PRESENTATION ARE SEPARATE ELEMENTS, deliberately.
+              The old box was mounted only when there was an error and carried
+              `role="alert"` and `aria-live="polite"` at once, which contradict.
+              Worse, a live region inserted ALREADY POPULATED is announced
+              inconsistently, and `error-panel.tsx` records iOS VoiceOver as the
+              known silent case on a platform this field tool actually runs on.
+              So the region below is mounted always and only its TEXT changes,
+              which is the case that reliably speaks. The visible box carries no
+              live role of its own, so nothing is announced twice.
+            */}
+            <p
+              aria-live="polite"
+              data-live="signin-problem"
+              className="sr-only"
+            >
+              {problem ? `${problem.text} Attempt ${problemCount}.` : ""}
+            </p>
+
+            {problem && (
               <div
-                role="alert"
-                aria-live="polite"
-                className="flex items-start gap-2 border-2 border-destructive/40 bg-destructive/5 text-destructive p-3 text-sm font-mono"
+                id={problemId}
+                data-signin-problem={problem.tone}
+                className={
+                  problem.tone === "signal"
+                    ? "flex items-start gap-2 border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm font-mono"
+                    : "flex items-start gap-2 border-2 border-destructive/40 bg-destructive/5 text-destructive p-3 text-sm font-mono"
+                }
               >
                 <AlertTriangle
                   className="w-4 h-4 mt-0.5 shrink-0"
                   aria-hidden="true"
                 />
-                <span>{serverError}</span>
+                <span className="min-w-0 break-words">{problem.text}</span>
               </div>
             )}
 
+            {/*
+              `aria-disabled`, NOT `disabled`. A disabled element cannot hold
+              focus, so disabling this under the finger that just pressed it
+              drops focus to <body>. `delete-report.tsx` documents that and PR
+              #81 shipped it twice anyway. The double submit `disabled` would
+              have prevented is prevented by the early return in `handleSubmit`,
+              which covers the Enter key as well as the tap.
+            */}
             <Button
               type="submit"
-              disabled={login.isPending}
-              className="w-full h-12 text-base font-bold tracking-widest uppercase rounded-none touch-manipulation"
+              aria-disabled={login.isPending}
+              aria-busy={login.isPending}
+              aria-describedby={problem ? problemId : undefined}
+              className={`w-full h-12 text-base font-bold tracking-widest uppercase rounded-none touch-manipulation ${
+                login.isPending ? "pointer-events-none opacity-70" : ""
+              }`}
             >
               {login.isPending ? (
                 <>
                   <Loader2
-                    className="mr-2 h-5 w-5 animate-spin"
+                    className="mr-2 h-5 w-5 animate-spin motion-reduce:animate-none"
                     aria-hidden="true"
                   />
                   Signing in…

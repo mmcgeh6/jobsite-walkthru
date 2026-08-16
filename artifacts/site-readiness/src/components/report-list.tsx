@@ -4,6 +4,7 @@ import { format } from "date-fns";
 import type { ReportSummary } from "@workspace/api-client-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { RetryButton } from "@/components/retry-button";
 import { StatusBadge } from "@/components/status-badge";
 
 export interface ReportListProps {
@@ -12,6 +13,16 @@ export interface ReportListProps {
   isError: boolean;
   /** True while a filter change is in flight and stale rows are still shown. */
   isRefetching: boolean;
+  /**
+   * True while the Try again below is running.
+   *
+   * DELIBERATELY NOT `isRefetching`, which answers a different question. That
+   * one means "a filter change is in flight, dim the rows"; this one means "the
+   * button you just pressed is working". They are true at different times, and
+   * this surface's retry fires three refetches rather than one, so only the
+   * page above can say when it is finished.
+   */
+  isRetrying: boolean;
   /** True when the empty result is the filters' doing, not an empty database. */
   filtersActive: boolean;
   onRetry: () => void;
@@ -34,6 +45,7 @@ export function ReportList({
   isLoading,
   isError,
   isRefetching,
+  isRetrying,
   filtersActive,
   onRetry,
   onClearFilters,
@@ -66,14 +78,13 @@ export function ReportList({
         <p className="text-sm font-mono text-muted-foreground mt-2">
           Check your signal and try again. Nothing has been lost.
         </p>
-        <Button
-          type="button"
+        <RetryButton
           variant="outline"
-          onClick={onRetry}
+          isRetrying={isRetrying}
+          label="Try again"
+          onRetry={onRetry}
           className="mt-6 min-h-11 font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
-        >
-          Try again
-        </Button>
+        />
       </div>
     );
   }

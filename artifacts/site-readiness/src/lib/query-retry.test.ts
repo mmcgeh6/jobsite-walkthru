@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   shouldRetryQuery,
+  isRetryingAfterFailure,
   isSettledClientError,
   MAX_QUERY_RETRIES,
 } from "./query-retry";
@@ -84,5 +85,45 @@ describe("the app runs the policy this file describes", () => {
     expect(queryClient.getDefaultOptions().queries?.retry).toBe(
       shouldRetryQuery,
     );
+  });
+});
+
+describe("isRetryingAfterFailure", () => {
+  it("is true while a query that already failed tries again with nothing to show", () => {
+    expect(
+      isRetryingAfterFailure({ isPending: true, errorUpdateCount: 1 }),
+    ).toBe(true);
+  });
+
+  it("is false on a first load that has never failed", () => {
+    // Otherwise every screen would open showing its failure panel.
+    expect(
+      isRetryingAfterFailure({ isPending: true, errorUpdateCount: 0 }),
+    ).toBe(false);
+  });
+
+  it("is false once there is something to show again", () => {
+    // errorUpdateCount never goes back down, so reading it alone would leave a
+    // recovered screen stuck on its error panel for ever.
+    expect(
+      isRetryingAfterFailure({ isPending: false, errorUpdateCount: 3 }),
+    ).toBe(false);
+  });
+});
+
+describe("shouldRetryQuery and a deadline", () => {
+  it("does not send a request again that we already stopped waiting for", () => {
+    // A deadline has already waited out the transport's own retries, so
+    // repeating it buys no information and multiplies the wait by the retry
+    // count. Read by name rather than instanceof, so a second copy of the
+    // client module cannot make this quietly answer the wrong thing.
+    const timedOut = { name: "RequestTimeoutError" };
+    expect(shouldRetryQuery(0, timedOut)).toBe(false);
+  });
+
+  it("still retries an ordinary transport failure", () => {
+    // The pair that makes the assertion above mean something: without it,
+    // "returns false" would also pass against a policy that never retries.
+    expect(shouldRetryQuery(0, new TypeError("Failed to fetch"))).toBe(true);
   });
 });

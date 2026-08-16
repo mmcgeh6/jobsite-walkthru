@@ -12,6 +12,8 @@ import {
   type ReportJob,
 } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
+import { RetryButton } from "@/components/retry-button";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { useToast } from "@/hooks/use-toast";
 
 const ACTIVE_POLL_MS = 3000;
@@ -53,12 +55,7 @@ export function JobStatusPanel() {
   // the first response turns polling on.
   const [polling, setPolling] = useState(false);
 
-  const {
-    data: jobs = [],
-    isLoading,
-    isError,
-    refetch,
-  } = useListReportJobs({
+  const jobsQuery = useListReportJobs({
     query: {
       // The generated options type requires the key even though the hook would
       // derive the same one; passing the helper keeps it in step with the
@@ -67,6 +64,13 @@ export function JobStatusPanel() {
       refetchInterval: polling ? ACTIVE_POLL_MS : false,
     },
   });
+  const { data: jobs = [], isError, isFetching, refetch } = jobsQuery;
+  // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
+  // Retry with it, the instant that Retry is pressed.
+  // Named showFailure rather than failed: a `failed` already exists further
+  // down for a job whose UPLOAD failed, which is a different thing entirely.
+  const showFailure = isError || isRetryingAfterFailure(jobsQuery);
+  const isLoading = jobsQuery.isLoading && !showFailure;
 
   const dismissMutation = useDismissReportJob();
 
@@ -160,7 +164,7 @@ export function JobStatusPanel() {
     );
   };
 
-  if (isError) {
+  if (showFailure) {
     return (
       <section
         aria-labelledby="jobs-heading"
@@ -175,15 +179,25 @@ export function JobStatusPanel() {
             Could not check on your uploads. Check your signal and try again.
           </span>
         </p>
-        <Button
-          type="button"
+        <RetryButton
           variant="outline"
           size="sm"
-          onClick={() => refetch()}
-          className="font-mono text-xs uppercase rounded-none touch-manipulation"
-        >
-          Retry
-        </Button>
+          // `isFetching`, NOT the `isRetryingAfterFailure` helper next
+          // door, and the two are different questions. That helper answers
+          // "may this panel unmount", which needs `isPending` because it is
+          // about a query with NOTHING to show. This answers "is the button
+          // working", and a query that already had data never returns to
+          // pending, so a busy flag built on the helper says nothing on the
+          // surface a PM is most likely to be looking at: a list that was
+          // working a minute ago. Swapping to the helper here to save
+          // re-renders was a correctness regression, caught by the review
+          // bot and pinned by "says so even when the list had already
+          // loaded once".
+          isRetrying={isFetching}
+          label="Retry"
+          onRetry={() => void refetch()}
+          className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
+        />
       </section>
     );
   }

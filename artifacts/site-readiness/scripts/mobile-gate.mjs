@@ -1850,10 +1850,30 @@ check(
   await loginPage.getByLabel(/^email$/i).fill("pm@tmeco.com");
   await loginPage.getByLabel(/^password$/i).fill("wrong");
   await loginPage.getByRole("button", { name: /sign in/i }).click();
-  await loginPage
-    .getByText(/invalid email or password/i)
-    .waitFor({ state: "visible", timeout: 10000 });
+  // Scoped to the VISIBLE box by its data attribute rather than by its words.
+  // The sign in screen now carries a permanently mounted screen-reader region
+  // that repeats the same sentence plus an attempt counter, so a bare text
+  // matcher resolves to two elements and Playwright's strict mode THROWS. A
+  // throw here reads as "not measured" rather than as a failure, which is the
+  // trap `error-panel.tsx` already records about a selector matching more than
+  // one element.
+  const refusalBox = loginPage.locator('[data-signin-problem="answer"]');
+  await refusalBox.waitFor({ state: "visible", timeout: 10000 });
   await loginPage.screenshot({ path: `${OUT}/16-login-refused.png` });
+
+  check(
+    "a wrong password is shown as a stop, in the server's own words",
+    (await refusalBox.innerText()).includes("Invalid email or password"),
+  );
+
+  // The two failures must not look the same at arm's length. A connection
+  // failure is the amber "carry on and put this right" case; a wrong password
+  // is a red stop. Asserting the signal panel is ABSENT here is what stops the
+  // two collapsing back into one treatment.
+  check(
+    "a wrong password is not dressed as a connection problem",
+    (await loginPage.locator('[data-signin-problem="signal"]').count()) === 0,
+  );
 
   check(
     "a refused sign in stays on screen and does not push the page sideways",
@@ -1893,6 +1913,113 @@ check(
   );
 
   await loginPage.close();
+}
+
+// ─── The screen for a session that could not be CHECKED ────────────────────
+//
+// The panel a PM gets when the probe fails for a reason OTHER than being
+// signed out (card 86bbemw93). It is a full page replacement with two ways out
+// and nothing else on screen, and none of it can be measured in jsdom: the
+// 44px floors, whether the panel fits a 390px phone without pushing the page
+// sideways, and whether the way out sits above the fold are all layout
+// questions.
+//
+// THE FIXTURE IS A DROPPED CONNECTION, not a status code. `route.abort()` is
+// the only faithful way to produce a request that never reaches the server,
+// which is the whole distinction this card turns on: a 401 means "the server
+// says no" and takes the redirect, while an abort means "we never got there"
+// and is the only way to reach this panel at all. Fulfilling a 500 would
+// exercise a different branch.
+{
+  const sessionPage = await ctx.newPage();
+  await sessionPage.route("**/api/**", (route) =>
+    new URL(route.request().url()).pathname === "/api/auth/me"
+      ? route.abort("connectionfailed")
+      : route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: "{}",
+        }),
+  );
+
+  await sessionPage.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+
+  const panel = sessionPage.locator('[data-session-panel="box"]');
+  // Generous: the probe legitimately spends its own budget, one deadline plus
+  // a retry, before this panel is allowed to appear.
+  await panel.waitFor({ state: "visible", timeout: 25000 });
+  await sessionPage.screenshot({ path: `${OUT}/24-session-unavailable.png` });
+
+  check(
+    "a probe that never reached the server does NOT show the sign in screen",
+    new URL(sessionPage.url()).pathname !== "/login",
+    `(at ${new URL(sessionPage.url()).pathname})`,
+  );
+
+  for (const [label, locator] of [
+    ["Retry", sessionPage.locator('[data-session-panel="retry"]')],
+    [
+      "the way to sign in",
+      sessionPage.locator('[data-session-panel="signin"]'),
+    ],
+  ]) {
+    const box = await locator.boundingBox();
+    check(
+      `the session panel's ${label} is a real touch target on screen`,
+      Boolean(
+        box &&
+        box.height >= 44 &&
+        box.width >= 44 &&
+        box.x >= 0 &&
+        box.x + box.width <= VIEWPORT.width &&
+        box.y + box.height <= VIEWPORT.height,
+      ),
+      box
+        ? `(${box.width.toFixed(0)}x${box.height.toFixed(0)} at x=${box.x.toFixed(0)}, bottom y=${(box.y + box.height).toFixed(0)} of ${VIEWPORT.height})`
+        : "(not found)",
+    );
+  }
+
+  check(
+    "the session panel does not push the page sideways",
+    !(await sessionPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // The announcement mechanism. This panel replaces the whole page, so without
+  // focus landing on its heading a keyboard or screen reader user has no idea
+  // it arrived, and `error-panel.tsx` records why a pre-populated live region
+  // is not a substitute on iOS.
+  check(
+    "focus lands on the panel's heading rather than nowhere",
+    (await sessionPage.evaluate(
+      () => document.activeElement?.tagName ?? "",
+    )) === "H1",
+  );
+
+  // Pressing Retry must not make the panel vanish. React Query returns a
+  // data-less query to pending the moment a refetch starts, so a panel keyed
+  // on `isError` alone unmounts with the pressed button inside it, and focus
+  // falls to <body>. Measured here as well as in jsdom because the focus half
+  // is only true in a real browser.
+  await sessionPage.locator('[data-session-panel="retry"]').click();
+  await sessionPage.waitForTimeout(300);
+  check(
+    "the panel survives its own Retry, and says it is retrying",
+    (await panel.isVisible()) &&
+      (await sessionPage
+        .locator('[data-session-panel="retry"]')
+        .getAttribute("aria-busy")) === "true",
+  );
+  check(
+    "pressing Retry does not drop focus to the body",
+    (await sessionPage.evaluate(
+      () => document.activeElement !== document.body,
+    )) === true,
+  );
+
+  await sessionPage.close();
 }
 
 // ─── The screen for a URL this app does not serve ──────────────────────────

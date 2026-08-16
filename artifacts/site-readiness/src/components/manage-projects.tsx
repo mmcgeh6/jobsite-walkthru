@@ -2,7 +2,9 @@ import { useEffect, useId, useRef, useState, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Settings2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { RetryButton } from "@/components/retry-button";
 import { isConflict, isNotFound } from "@/lib/api-errors";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { disambiguatorsFor } from "@/lib/duplicate-project-names";
 import {
   useListProjects,
@@ -60,7 +62,12 @@ export function ManageProjectsSection({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const panelId = useId();
 
-  const { data: projects, isLoading, isError, refetch } = useListProjects();
+  const projectsQuery = useListProjects();
+  const { data: projects, isError, isFetching, refetch } = projectsQuery;
+  // `isError` alone unmounts this panel the instant its own Retry is pressed.
+  // See `isRetryingAfterFailure`.
+  const failed = isError || isRetryingAfterFailure(projectsQuery);
+  const isLoading = projectsQuery.isLoading && !failed;
   /**
    * Which rows carry a name another jobsite also uses (card 86bbetbae). Over
    * the whole loaded list, so the mark does not depend on what is on screen.
@@ -119,14 +126,17 @@ export function ManageProjectsSection({
 
       {isLoading && (
         <p className="text-xs font-mono text-muted-foreground flex items-center gap-2">
-          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+          <Loader2
+            className="w-3 h-3 animate-spin motion-reduce:animate-none"
+            aria-hidden="true"
+          />
           Loading projects…
         </p>
       )}
 
       {/* The picker's error shape, because the failure here is the same one:
           jobsite cellular. A Retry, and a sentence naming the likely cause. */}
-      {isError && (
+      {failed && (
         <div className="border-2 border-destructive bg-destructive/10 p-3 space-y-2">
           <p className="text-xs font-mono text-destructive flex items-start gap-1.5">
             <AlertCircle
@@ -135,19 +145,29 @@ export function ManageProjectsSection({
             />
             Could not load projects. Check your signal.
           </p>
-          <Button
-            type="button"
+          <RetryButton
             variant="outline"
             size="sm"
-            onClick={() => refetch()}
+            // `isFetching`, NOT the `isRetryingAfterFailure` helper next
+            // door, and the two are different questions. That helper answers
+            // "may this panel unmount", which needs `isPending` because it is
+            // about a query with NOTHING to show. This answers "is the button
+            // working", and a query that already had data never returns to
+            // pending, so a busy flag built on the helper says nothing on the
+            // surface a PM is most likely to be looking at: a list that was
+            // working a minute ago. Swapping to the helper here to save
+            // re-renders was a correctness regression, caught by the review
+            // bot and pinned by "says so even when the list had already
+            // loaded once".
+            isRetrying={isFetching}
+            label="Retry"
+            onRetry={() => void refetch()}
             className="rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation"
-          >
-            Retry
-          </Button>
+          />
         </div>
       )}
 
-      {!isLoading && !isError && projects?.length === 0 && (
+      {!isLoading && !failed && projects?.length === 0 && (
         <p className="text-xs font-mono text-muted-foreground">
           No projects yet. One is created with your first walkthrough.
         </p>
@@ -474,7 +494,7 @@ function ProjectRow({
             >
               {isPending && (
                 <Loader2
-                  className="w-3 h-3 mr-2 animate-spin"
+                  className="w-3 h-3 mr-2 animate-spin motion-reduce:animate-none"
                   aria-hidden="true"
                 />
               )}

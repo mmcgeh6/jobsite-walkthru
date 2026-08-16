@@ -4,12 +4,16 @@ import { Activity, LogOut, Loader2, User } from "lucide-react";
 import { useGetReportStats } from "@workspace/api-client-react";
 import { BrandMark, BrandPlate } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
-import { useCurrentUser, useLogoutAction } from "@/lib/auth";
+import { LOGOUT_FAILED, useCurrentUser, useLogoutAction } from "@/lib/auth";
 
 export function Layout({ children }: { children: ReactNode }) {
   const { data: stats } = useGetReportStats();
   const user = useCurrentUser();
-  const { logout, isPending: isLoggingOut } = useLogoutAction();
+  const {
+    logout,
+    isPending: isLoggingOut,
+    failed: logoutFailed,
+  } = useLogoutAction();
 
   return (
     <div className="min-h-screen flex flex-col bg-background selection:bg-primary selection:text-primary-foreground">
@@ -86,14 +90,28 @@ export function Layout({ children }: { children: ReactNode }) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={logout}
-                  disabled={isLoggingOut}
+                  onClick={() => {
+                    // The guard that replaces `disabled`, below.
+                    if (isLoggingOut) return;
+                    logout();
+                  }}
+                  // aria-disabled, NOT disabled, for the reason
+                  // `delete-report.tsx` documents and PR #81 shipped twice
+                  // anyway: a disabled element cannot hold focus, so disabling
+                  // this under the finger that just pressed it drops focus to
+                  // <body>. Signing out is also the one action here that ends
+                  // with the page being replaced, so losing the place first is
+                  // doubly disorienting.
+                  aria-disabled={isLoggingOut}
+                  aria-busy={isLoggingOut}
                   aria-label="Sign out"
-                  className="font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
+                  className={`font-mono text-xs uppercase rounded-none border-2 touch-manipulation ${
+                    isLoggingOut ? "pointer-events-none opacity-70" : ""
+                  }`}
                 >
                   {isLoggingOut ? (
                     <Loader2
-                      className="w-3 h-3 md:mr-2 animate-spin"
+                      className="w-3 h-3 md:mr-2 animate-spin motion-reduce:animate-none"
                       aria-hidden="true"
                     />
                   ) : (
@@ -107,6 +125,24 @@ export function Layout({ children }: { children: ReactNode }) {
             )}
           </div>
         </div>
+        {/*
+          A SIGN OUT THAT FAILED HAS TO SAY SO, because the session is still
+          live. The server row and the httpOnly cookie both survive a request
+          that never arrived, so silently showing the sign in screen would be a
+          false claim on a shared jobsite phone: the next person would reach the
+          dashboard as the previous user. Mounted only on failure, and it is a
+          polite live region rather than an alert because the person is not
+          mid-task and nothing is lost.
+        */}
+        {logoutFailed && (
+          <p
+            role="status"
+            data-logout-problem=""
+            className="container mx-auto px-4 md:px-8 pb-2 text-xs font-mono text-destructive"
+          >
+            {LOGOUT_FAILED}
+          </p>
+        )}
       </header>
 
       <main className="flex-1 flex flex-col">{children}</main>

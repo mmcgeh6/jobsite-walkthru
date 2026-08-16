@@ -29,6 +29,7 @@ import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
 import { useCurrentUser } from "@/lib/auth";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
   EMPTY_FILTERS,
   filtersFromSearchParams,
@@ -86,13 +87,7 @@ export function Home() {
   const { data: stats } = useGetReportStats();
   const reportParams = paramsFromFilters(filters, currentUser?.id);
 
-  const {
-    data: reports = [],
-    isLoading: isLoadingReports,
-    isError: isReportsError,
-    isFetching: isFetchingReports,
-    refetch: refetchReports,
-  } = useListReports(reportParams, {
+  const reportsQuery = useListReports(reportParams, {
     query: {
       // Passed explicitly because the generated options type requires it, the
       // same way AUTH_QUERY_OPTIONS does in lib/auth.tsx. It must be built from
@@ -106,6 +101,17 @@ export function Home() {
       placeholderData: keepPreviousData,
     },
   });
+  const {
+    data: reports = [],
+    isError,
+    isFetching: isFetchingReports,
+    refetch: refetchReports,
+  } = reportsQuery;
+  // The failure panel has to survive its own Try again. Without this it
+  // unmounts the moment the button inside it is pressed, taking the button and
+  // the focus on it with it. See `isRetryingAfterFailure`.
+  const isReportsError = isError || isRetryingAfterFailure(reportsQuery);
+  const isLoadingReports = reportsQuery.isLoading && !isReportsError;
   // Rows on screen no longer match the selected filters. isFetching rather than
   // isPlaceholderData: the latter is only true when the new key has no cache
   // entry, so re-selecting a combination already cached showed no progress
@@ -575,6 +581,21 @@ export function Home() {
             isLoading={isLoadingReports}
             isError={isReportsError}
             isRefetching={isRowsStale}
+            // The reports query's own in-flight flag, NOT a local one set
+            // around a Promise.allSettled of the three refetches. That version
+            // could strand: React Query PAUSES an observer refetch while the
+            // browser reports itself offline, and a paused fetch never settles,
+            // so the promise never resolved, the flag never cleared, and the
+            // one recovery control on this screen sat disabled reading
+            // "Retrying…" while nothing was being retried. Which is the dead
+            // button defect this card removes, reintroduced by its own busy
+            // state. Reading the query means a paused fetch shows "Try again",
+            // which is the truth. Found by the performance specialist.
+            //
+            // NOT `isRowsStale`, which answers "are the rows on screen stale":
+            // a different question, true at different times, and false here
+            // because the failure panel has no rows.
+            isRetrying={isFetchingReports}
             filtersActive={hasActiveFilters(filters)}
             onRetry={retryEverything}
             onClearFilters={clearFilters}

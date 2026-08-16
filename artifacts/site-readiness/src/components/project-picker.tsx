@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 import { useListProjects } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
+import { RetryButton } from "@/components/retry-button";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -55,12 +57,12 @@ export function ProjectPicker({
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
 
-  const {
-    data: projects = [],
-    isLoading,
-    isError,
-    refetch,
-  } = useListProjects();
+  const projectsQuery = useListProjects();
+  const { data: projects = [], isError, isFetching, refetch } = projectsQuery;
+  // See `isRetryingAfterFailure`: `isError` alone unmounts this panel, and its
+  // Retry with it, the instant that Retry is pressed.
+  const failed = isError || isRetryingAfterFailure(projectsQuery);
+  const isLoading = projectsQuery.isLoading && !failed;
 
   /**
    * Which rows need a second line to tell them apart (card 86bbetbae).
@@ -180,7 +182,7 @@ export function ProjectPicker({
         Project <span className="text-destructive">*</span>
       </Label>
 
-      {isError ? (
+      {failed ? (
         // The picker is the only way to attach a project, and a project is
         // mandatory, so a failed list is a dead end rather than a degraded view.
         // It gets a retry instead of an empty dropdown that looks like "no
@@ -198,15 +200,25 @@ export function ProjectPicker({
               Could not load the project list. Check your signal and try again.
             </span>
           </p>
-          <Button
-            type="button"
+          <RetryButton
             variant="outline"
             size="sm"
-            onClick={() => refetch()}
-            className="font-mono text-xs uppercase rounded-none touch-manipulation"
-          >
-            Retry
-          </Button>
+            // `isFetching`, NOT the `isRetryingAfterFailure` helper next
+            // door, and the two are different questions. That helper answers
+            // "may this panel unmount", which needs `isPending` because it is
+            // about a query with NOTHING to show. This answers "is the button
+            // working", and a query that already had data never returns to
+            // pending, so a busy flag built on the helper says nothing on the
+            // surface a PM is most likely to be looking at: a list that was
+            // working a minute ago. Swapping to the helper here to save
+            // re-renders was a correctness regression, caught by the review
+            // bot and pinned by "says so even when the list had already
+            // loaded once".
+            isRetrying={isFetching}
+            label="Retry"
+            onRetry={() => void refetch()}
+            className="font-mono text-xs uppercase rounded-none min-h-11 touch-manipulation"
+          />
         </div>
       ) : (
         <Popover open={open} onOpenChange={setOpen}>
