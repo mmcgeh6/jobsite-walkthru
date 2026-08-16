@@ -1888,6 +1888,23 @@ export function AddFindingSection({ report }: { report: Report }) {
     if (proof.phase.kind !== "idle" && proof.phase.kind !== "checking") {
       proof.reset();
     }
+    // CHANGING THE PHOTO CLEARS THE PHOTO REJECTION, because the rejection was
+    // about the photo that is no longer attached. Without this, following the
+    // instruction the box itself gives (remove it, attach another) left the box
+    // on screen still saying to remove a photo, in the destructive palette, a
+    // hard stop standing over a state the PM had already fixed. The submit
+    // button's aria-describedby went on pointing at that stale text too, and
+    // the box carries no role="alert" on this branch, so nothing announced that
+    // anything had changed. Raised by the design specialist.
+    //
+    // Scoped to `photo` rather than firing on every keystroke: this editor's
+    // OTHER failures are retryable and their message ("you can try again")
+    // stays true while the PM edits the text, so clearing on any change would
+    // take away a notice that is still accurate. `reset` is stable, so calling
+    // it here does not disturb the mutation when there is nothing to clear.
+    if ("photo" in patch && photoRejected) {
+      reset();
+    }
     setDraft((d) => ({ ...d, ...patch }));
   };
 
@@ -2126,11 +2143,25 @@ export function AddFindingSection({ report }: { report: Report }) {
               // A refused photo cannot be retried as it is: pressing Add
               // finding again sends the same bytes and gets the same answer,
               // which is the definition of a stop rather than a caution.
-              // NOT `text-destructive` on the destructive tint. Measured in a
-              // real browser at 3.238 against a 4.5 floor, because a red
-              // foreground on a 10% red ground is two shades of the same hue.
-              // The two delete confirmations already avoid it the same way:
-              // destructive border and ground, ordinary foreground text.
+              // NO `text-destructive` on the destructive tint, and the honest
+              // reason is margin rather than rescue. Both numbers are measured
+              // by scripts/mobile-gate.mjs against painted pixels: red
+              // foreground on this 10% red ground is 4.927, ordinary foreground
+              // is 14.351, floor 4.5.
+              //
+              // So the red-on-red version PASSES, by 0.4 on 14px text meant to
+              // be read one-handed on a sunlit jobsite. It is not kept because
+              // a floor is a floor and that one is a rounding error away from
+              // it, and because the two delete confirmations already use the
+              // ordinary foreground, so this is the treatment the product
+              // already has rather than a new one.
+              //
+              // TWO EARLIER VERSIONS OF THIS COMMENT QUOTED 3.238 AND CALLED IT
+              // A FAILURE. That number came from the gate's computed-style
+              // reader, which treats a semi-transparent background as opaque
+              // and measured against a colour nowhere on the screen. The same
+              // reader is why error-panel.tsx looked like an unfixed twin and
+              // is not one: measured properly it is 13.887.
               photoRejected
                 ? "border-destructive bg-destructive/10"
                 : "border-amber-600 bg-amber-50 dark:bg-amber-950/40"
@@ -2151,7 +2182,13 @@ export function AddFindingSection({ report }: { report: Report }) {
                 // one the PM can act on. This is the only editor on the page
                 // that takes a file, so it is the only one that can fail for a
                 // reason the PM can fix but this client cannot name.
-                const rejected = actionableRejection(error);
+                //
+                // Reads the hoisted `photoRejected` rather than calling
+                // actionableRejection a second time. The hoisted value's own
+                // docstring claims it is read once precisely so the wording,
+                // the colour and the focus move cannot disagree, and a second
+                // call here made that claim false the day it was written.
+                const rejected = photoRejected;
                 if (!rejected) {
                   return (
                     <p>
@@ -2171,9 +2208,15 @@ export function AddFindingSection({ report }: { report: Report }) {
                       cannot work, and a diagnosis with no next step is the
                       milder version of the same thing.
                     */}
+                    {/* No direction word. The photo control is the FIRST
+                        field and this box renders after all six, so "below"
+                        pointed the PM the wrong way, and it also contradicted
+                        the focus move, which sends them upward. Directional
+                        copy in a form that reflows is wrong on some viewport
+                        anyway; focus is what locates the control now. */}
                     <p className="mt-2">
-                      Remove the photo below and attach a different one, or add
-                      the finding without a photo.
+                      Remove the photo and attach a different one, or add the
+                      finding without a photo.
                     </p>
                   </>
                 );

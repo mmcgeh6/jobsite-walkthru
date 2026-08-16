@@ -84,6 +84,22 @@ function stubSwappableReport() {
     hang: () => {
       answer = () => pendingForever() as unknown as Response;
     },
+    /**
+     * The connection drops. NOT an HTTP status: fetch rejects, so the error
+     * carries no `status` at all, which is the one thing `isSettledClientError`
+     * keys on.
+     *
+     * This is the case the whole file is named after and it was not exercised.
+     * Every other failure here goes through `errorResponse(...)`, which always
+     * has a status, so a rule that treated a status-less error as fatal, and
+     * wiped the report off the screen the moment a jobsite connection dropped,
+     * passed all ten tests. Measured. Raised by the testing specialist.
+     */
+    drop: () => {
+      answer = () => {
+        throw new TypeError("Failed to fetch");
+      };
+    },
   };
 }
 
@@ -194,9 +210,17 @@ describe("a refresh that fails, with a report already on screen", () => {
     // product to have its own card (86bbemw93) for the same control on the
     // dashboard; this one is built with it rather than acquiring it later.
     hang();
-    await user.click(screen.getByRole("button", { name: /^retry$/i }));
+    const retry = screen.getByRole("button", { name: /^retry$/i });
+    await user.click(retry);
     const retrying = await screen.findByRole("button", { name: /retrying/i });
-    expect(retrying).toBeDisabled();
+
+    // aria-disabled, NOT disabled. A `disabled` element cannot hold focus, so
+    // disabling it under the finger that pressed it drops focus to <body> and a
+    // keyboard user loses their place on the only control the notice offers.
+    expect(retrying).toHaveAttribute("aria-disabled", "true");
+    expect(retrying).toHaveAttribute("aria-busy", "true");
+    expect(retrying).not.toHaveAttribute("disabled");
+    expect(retrying).toHaveFocus();
 
     succeed({ ...REPORT, summary: "Now cured." });
     await refetch();
@@ -248,6 +272,19 @@ describe("a refresh that fails, with a report already on screen", () => {
       expect(screen.getByText("Slab undercut")).toBeInTheDocument();
     },
   );
+
+  it("keeps the report when the connection simply drops", async () => {
+    const { drop, refetch } = await renderLoadedReport();
+
+    drop();
+    await refetch();
+    await screen.findByRole("status");
+
+    expect(screen.getByText("Slab undercut")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/could not be found or an error occurred/i),
+    ).not.toBeInTheDocument();
+  });
 
   it("still shows the error box when the FIRST load fails", async () => {
     // The half that already worked, pinned so the fix cannot take it away. A

@@ -401,7 +401,14 @@ page.on(
   "console",
   (m) =>
     m.type() === "error" &&
-    !DELIBERATE_FAILURES.test(m.text()) &&
+    // Scoped to the WINDOWS that cause them, not to the whole run. Filtering by
+    // status alone suppressed every 400 and 500 for the entire journey, so a
+    // genuine unexpected one anywhere else became invisible to the console
+    // check. Raised by the testing specialist.
+    !(
+      (rejectNextPhoto || failReportGet) &&
+      DELIBERATE_FAILURES.test(m.text())
+    ) &&
     errors.push(m.text()),
 );
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -2001,6 +2008,24 @@ check(
       : `contrast ${pressedLabelContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
   );
 
+  // The PANEL's own body text, which nothing measured before. It carries
+  // `text-destructive` on a `bg-destructive/10` ground: a red foreground on a
+  // red-tinted ground, which is the pairing this branch rejected on the
+  // add-finding box. Whether it is legible here is a measurement, not an
+  // inference from that one. Raised by the maintainability and design
+  // specialists as an unfixed twin.
+  const lostPanelContrast = await paintedTextContrast(
+    lostPage,
+    '[data-error-panel="box"]',
+  ).catch(() => null);
+  check(
+    "the not found panel's own text is legible",
+    lostPanelContrast !== null && lostPanelContrast >= LABEL_FLOOR,
+    lostPanelContrast === null
+      ? "(not measured)"
+      : `contrast ${lostPanelContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+
   check(
     "no horizontal overflow on the not found screen",
     !(await lostPage.evaluate(
@@ -2458,27 +2483,42 @@ const staleNotice = page.getByRole("status").filter({
   hasText: /could not refresh this report/i,
 });
 let sawStaleNotice = true;
-// 20s, and the size of that number is the point rather than padding. A
-// transport failure is retried three times with exponential backoff
-// (lib/query-retry.ts), so the notice is not supposed to appear until roughly
-// 1 + 2 + 4 seconds of trying have gone by. Measured at about 7s. Waiting only
-// 8s here made this check a race that reported the feature missing.
-await staleNotice.waitFor({ state: "visible", timeout: 20000 }).catch(() => {
-  sawStaleNotice = false;
-});
+// The size of this number is the point rather than padding. A transport failure
+// is retried three times with exponential backoff (lib/query-retry.ts), so the
+// notice is not supposed to appear until roughly 1 + 2 + 4 seconds of trying
+// have gone by. Measured at about 7s. Waiting only 8s made this check a race
+// that reported the feature missing.
+//
+// A named constant because the failure message has to quote it. It was written
+// out twice and the two drifted immediately: a red run reported "within 8s"
+// while actually waiting 20, pointing an operator at a diagnosis this comment
+// had already rejected.
+const STALE_NOTICE_TIMEOUT_MS = 20000;
+await staleNotice
+  .waitFor({ state: "visible", timeout: STALE_NOTICE_TIMEOUT_MS })
+  .catch(() => {
+    sawStaleNotice = false;
+  });
 await page.screenshot({ path: `${OUT}/08b-stale-refresh.png` });
 
 check(
   "a failed refresh is reported rather than swallowed",
   sawStaleNotice,
-  sawStaleNotice ? "" : "(no notice appeared within 8s of a visibility change)",
+  sawStaleNotice
+    ? ""
+    : `(no notice appeared within ${STALE_NOTICE_TIMEOUT_MS / 1000}s of a visibility change)`,
 );
 
 if (sawStaleNotice) {
   check(
     "and the report is still on screen underneath it",
+    // Asserted on a FINDING, not on "an h1 exists". error-panel.tsx renders its
+    // own h1 on purpose, because it stands in for the whole page, so a
+    // heading-level assertion is true in both the fixed and the broken state.
+    // The vitest sibling rejects the same shortcut in as many words. Raised by
+    // the testing specialist.
     await page
-      .getByRole("heading", { level: 1 })
+      .getByText(/slab edge undercut/i)
       .first()
       .isVisible()
       .catch(() => false),
@@ -3192,20 +3232,38 @@ async function paintedTextContrast(target, selector) {
   // in this app and so is the panel's own fill with nothing drawn over it.
   const ground = await pixelAtPoint(target, box.x + 2, box.y + 2);
 
-  // The text: scan the first line. 0.08 to 0.92 keeps clear of the padding.
-  const y = box.y + Math.min(box.height * 0.5, 18);
-  let darkest = ground;
+  // A GRID, not one line. The first version scanned a single row near the top
+  // and reported a flat 1.000 for a centre-aligned panel with 32px of padding,
+  // because every sample landed on empty ground. That is a false FAIL dressed
+  // as a measurement, and it is exactly the shape of instrument error this file
+  // has been burned by before: the number looked real, so it nearly got acted
+  // on as a product defect.
+  //
+  // 9 columns x 5 rows is 45 samples, the same order of cost as the single row
+  // it replaces, and it covers a centred heading, a left-aligned paragraph and
+  // a label inside a flex row.
+  let furthest = ground;
   let best = 0;
-  for (let i = 0; i <= 40; i++) {
-    const x = box.x + box.width * (0.08 + (0.84 * i) / 40);
-    const sample = await pixelAtPoint(target, x, y);
-    const distance = Math.abs(relLum(sample) - relLum(ground));
-    if (distance > best) {
-      best = distance;
-      darkest = sample;
+  for (let row = 0; row < 5; row++) {
+    const y = box.y + box.height * (0.15 + (0.7 * row) / 4);
+    for (let col = 0; col < 9; col++) {
+      const x = box.x + box.width * (0.06 + (0.88 * col) / 8);
+      const sample = await pixelAtPoint(target, x, y);
+      const distance = Math.abs(relLum(sample) - relLum(ground));
+      if (distance > best) {
+        best = distance;
+        furthest = sample;
+      }
     }
   }
-  return ratioOf(ground, darkest);
+
+  // NULL, NOT 1.000, when nothing was found. A ratio of exactly 1 means every
+  // sample matched the ground, which is "the scan missed the text", not "the
+  // text is invisible". Returning it as a number makes a broken probe
+  // indistinguishable from a real contrast failure. The caller reports "not
+  // measured", which is a demand to fix the probe rather than the panel.
+  if (best < 0.0005) return null;
+  return ratioOf(ground, furthest);
 }
 
 async function pixelAt(target, selector, xFrac, yFrac) {

@@ -354,12 +354,29 @@ export function ReportDetail() {
               // box around it is one restyle away from that defect, and the
               // filled variant does not have that dependency. 17.176 measured.
               size="sm"
-              onClick={() => void refetch()}
-              disabled={isFetching}
+              onClick={() => {
+                // The guard, because this button is aria-disabled rather than
+                // disabled and therefore still clickable. refetch() on a query
+                // that is already fetching dedupes anyway, so this is belt and
+                // braces rather than the only thing stopping a second request.
+                if (isFetching) return;
+                void refetch();
+              }}
+              // aria-disabled, NOT disabled. A `disabled` element cannot hold
+              // focus, so disabling it at the instant it is pressed drops focus
+              // to <body> and a keyboard or switch user loses their place on
+              // the one control the notice offers them. Then the notice
+              // unmounts on success and there is nothing to return to either.
+              // `delete-report.tsx` documents the same trap and takes the same
+              // way out. Raised by the design specialist.
+              aria-disabled={isFetching}
+              aria-busy={isFetching}
               // touch-manipulation for the same reason every other target in
               // this product carries it: without it a phone waits ~300ms for a
               // possible double-tap before dispatching the click.
-              className="rounded-none min-h-11 shrink-0 touch-manipulation"
+              className={`rounded-none min-h-11 shrink-0 touch-manipulation ${
+                isFetching ? "pointer-events-none" : ""
+              }`}
               data-stale-refresh-retry=""
             >
               {isFetching ? "Retrying…" : "Retry"}

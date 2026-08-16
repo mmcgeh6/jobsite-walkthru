@@ -300,8 +300,14 @@ describe("AddFindingSection", () => {
   // shoots HEIC by default, so whether a file is a readable image is a fact only
   // the server has. It answers with a sentence written for a PM, and that
   // sentence used to be discarded.
+  // The default is the sentence the server ACTUALLY produces for the case an
+  // iPhone produces: a file labelled with a format we take whose bytes do not
+  // decode. It used to default to the pre-86bb9ap6n sentence, which pairs a
+  // claimed `image/heic` with "JPEG, PNG and HEIC are accepted" and is now
+  // unreachable for any input, so this file was pinning a response that cannot
+  // happen. Raised by the api-contract specialist.
   const rejectPhoto = (
-    message = 'That file is not a photo this server can read (received "image/heic"). JPEG, PNG and HEIC are accepted.',
+    message = 'That photo could not be opened. It arrived as "image/heic", which is a format we accept, but the file itself did not decode, so it may be damaged or only partly uploaded.',
   ) =>
     arrange(() =>
       jsonResponse(
@@ -323,15 +329,37 @@ describe("AddFindingSection", () => {
     // 86bb9ap6n moved focus here and dropped the live region on this branch.
     await waitFor(() => expect(photoControl()).toHaveFocus());
     const alert = describedMessage(photoControl());
-    expect(alert).toHaveTextContent(/not a photo this server can read/i);
-    expect(alert).toHaveTextContent(/JPEG, PNG and HEIC are accepted/i);
+    expect(alert).toHaveTextContent(/did not decode/i);
     // The generic line must be gone, not merely joined. "Try again" alongside
-    // "this format is not accepted" still sends the PM back round the loop.
+    // "this file cannot be read" still sends the PM back round the loop.
     expect(alert).not.toHaveTextContent(/you can try again/i);
     // And the diagnosis has to come with the remedy. Once a photo is attached
     // the file input is unmounted, so "attach a different one" is not something
-    // the PM can work out from the screen.
-    expect(alert).toHaveTextContent(/remove the photo below/i);
+    // the PM can work out from the screen. No direction word: the photo control
+    // is the first field and this box renders after all six.
+    expect(alert).toHaveTextContent(
+      /remove the photo and attach a different one/i,
+    );
+  });
+
+  it("renders the OTHER branch of the server's wording too", async () => {
+    // A claim the server does not accept gets the formats list, and that is the
+    // only sentence that carries it. Kept as its own case so the client is
+    // pinned against both shapes the server can produce rather than one.
+    rejectPhoto(
+      'That file could not be opened as a photo. It arrived as "application/zip". JPEG, PNG and HEIC are accepted.',
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    expect(describedMessage(photoControl())).toHaveTextContent(
+      /JPEG, PNG and HEIC are accepted/i,
+    );
   });
 
   // The gate is the server's `code`, and this is what proves it, because it is
@@ -1100,6 +1128,49 @@ describe("AddFindingSection, a photo the server refuses", () => {
     expect(describedMessage(submit)).toHaveTextContent(/did not decode/i);
   });
 
+  it("clears itself when the PM does what it asked", async () => {
+    // The box tells the PM to remove the photo. Nothing used to clear the
+    // mutation when the draft changed, so doing exactly that left the box on
+    // screen, in the destructive palette, telling them to remove a photo that
+    // was no longer attached, with the submit button still described by it and
+    // no live region to say anything had changed. Raised by the design
+    // specialist.
+    const user = await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+
+    await user.click(photoControl());
+
+    await waitFor(() =>
+      expect(screen.queryByText(/did not decode/i)).not.toBeInTheDocument(),
+    );
+    // and the stale description goes with it, rather than pointing at a box
+    // that is no longer rendered.
+    expect(
+      screen
+        .getAllByRole("button", { name: /add finding/i })[0]
+        .getAttribute("aria-describedby"),
+    ).toBeNull();
+  });
+
+  it("does not drag focus back once the PM has moved on", async () => {
+    // The effect is keyed on the rejection, not run on every render. Without
+    // that key it re-focuses the photo control on each re-render while the box
+    // is up, so a PM who tabs away and edits another field is yanked back to
+    // the photo on the next keystroke. Mutating the dependency array away is
+    // the edit this catches; the guard alone does not.
+    const user = await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+
+    const title = screen.getByLabelText(/^title$/i);
+    await user.click(title);
+    await user.type(title, " east");
+
+    expect(title).toHaveFocus();
+    // and the box is still up, so this is not passing because the rejection
+    // quietly went away.
+    expect(screen.getByText(/did not decode/i)).toBeInTheDocument();
+  });
+
   it("is styled as a stop, not as a caution", async () => {
     await rejectAndSubmit();
     await waitFor(() => expect(photoControl()).toHaveFocus());
@@ -1158,17 +1229,37 @@ describe("AddFindingSection, a save that simply failed", () => {
   });
 
   it("does not drag focus off the button the PM just pressed", async () => {
-    // Focus only moves for the photo refusal, where there is a specific control
-    // to move it to. On a retryable failure the button they pressed is still
-    // the right place to be.
+    // WITH A PHOTO ATTACHED, so the control the effect would move focus to
+    // actually exists. The first version of this test submitted with no photo
+    // and asserted the remove button was absent, which meant the ref was null
+    // and no focus could move whatever the condition said. Measured: mutating
+    // the effect to `if (isError)` AND to an unconditional focus() both left
+    // the whole suite green. Raised by the testing specialist.
     arrange(() => jsonResponse({ error: "upstream" }, { status: 500 }));
     const user = await openForm();
     await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
     const submit = screen.getAllByRole("button", { name: /add finding/i })[0];
     await user.click(submit);
     await screen.findByRole("alert");
 
-    expect(screen.queryByRole("button", { name: /remove photo/i })).toBeNull();
+    // The target exists and focus still did not go to it.
+    expect(photoControl()).toBeInTheDocument();
     expect(document.activeElement).toBe(submit);
+  });
+
+  it("does not steal focus before anything has failed", async () => {
+    // The other mutant: an unconditional focus() in that effect runs on mount
+    // and yanks a PM out of whatever field they are typing in. Nothing else in
+    // the suite notices, because every other test either has no photo or has
+    // already failed.
+    arrange();
+    const user = await openForm();
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    const title = screen.getByLabelText(/^title$/i);
+    await user.click(title);
+
+    expect(title).toHaveFocus();
+    expect(photoControl()).not.toHaveFocus();
   });
 });

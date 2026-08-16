@@ -88,7 +88,16 @@ export function ErrorPanel({
   }, []);
 
   return (
-    <div className="bg-destructive/10 text-destructive border-2 border-destructive p-8 text-center">
+    <div
+      // A handle for scripts/mobile-gate.mjs, which measures this panel's body
+      // text against the pixels actually painted. The way-back button inside it
+      // was already measured; the PANEL was not, and it carries
+      // `text-destructive` on a `bg-destructive/10` ground, which is the exact
+      // pairing rejected on the add-finding box in this same branch. Measuring
+      // it is how we find out whether that rejection applies here too.
+      data-error-panel="box"
+      className="bg-destructive/10 text-destructive border-2 border-destructive p-8 text-center"
+    >
       <div className="flex justify-center mb-4">
         <AlertCircle className="h-8 w-8" aria-hidden="true" />
       </div>
