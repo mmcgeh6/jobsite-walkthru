@@ -146,7 +146,12 @@ describe("AddFindingSection", () => {
     const user = await openForm();
 
     const save = screen.getAllByRole("button", { name: /add finding/i })[0];
-    expect(save).toBeDisabled();
+    // aria-disabled, never the attribute: this button is switched off for the
+    // whole spelling check as well as the create, and `disabled` would drop the
+    // PM's focus to the top of the document for all of it. jest-dom's
+    // toBeDisabled reads the attribute only, so it is the wrong matcher here.
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save).not.toHaveAttribute("disabled");
     // A disabled control with no visible reason is how this kind of form wastes
     // someone's time. The reason has to be readable text, not a title attribute.
     expect(screen.getByText(/title cannot be empty/i)).toBeInTheDocument();
@@ -250,7 +255,7 @@ describe("AddFindingSection", () => {
     ).toBeInTheDocument();
     expect(
       screen.getAllByRole("button", { name: /add finding/i })[0],
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
     expect(postCall(fetchStub)).toBeUndefined();
   });
 

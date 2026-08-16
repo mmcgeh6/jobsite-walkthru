@@ -211,8 +211,29 @@ export function ReportFiltersBar({
     !owners.some((owner) => String(owner.id) === ownerValue)
       ? ownerValue
       : null;
-  const ownersFailed = ownersQuery.isError;
-  const projectsFailed = projectsQuery.isError;
+  // "The list could not be loaded" has to last until one actually IS loaded,
+  // not until the next attempt merely starts.
+  //
+  // `isError` alone is the obvious spelling and it is wrong in a way nothing on
+  // screen explains. React Query resets a query that holds NO DATA back to
+  // `pending` the moment it refetches, so `isError` goes false at the start of
+  // every background recheck, and the app does one of those every time a PM
+  // returns to the tab. For the length of that request the sentence explaining
+  // the failure disappears and the dropdown switches back on holding nothing
+  // but "All projects", which reads as an account with no jobsites rather than
+  // as a list that could not be fetched. It reappears only if the retry also
+  // fails, so the worse the signal, the more it flickers.
+  //
+  // Reading "has no data and has errored at least once" instead makes the
+  // notice survive the whole attempt and disappear on success, which is the
+  // only event that actually changes what the PM can do. `errorUpdateCount`
+  // rather than a latch in state: it is already the count React Query keeps for
+  // this, and a `useState` mirror of it would need its own reset path on every
+  // route that remounts this bar.
+  const ownersFailed =
+    ownersQuery.data === undefined && ownersQuery.errorUpdateCount > 0;
+  const projectsFailed =
+    projectsQuery.data === undefined && projectsQuery.errorUpdateCount > 0;
 
   // "N OF M" only while something is actually hidden: with nothing filtered the
   // two numbers are equal, and "6 OF 6" reads as though something were being
