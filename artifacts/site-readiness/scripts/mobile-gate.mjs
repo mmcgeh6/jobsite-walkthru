@@ -350,6 +350,21 @@ const DROPBOX_SYNC_QUEUED = {
 const patchRequests = [];
 const createRequests = [];
 
+/**
+ * Two failures this fixture can be told to produce on demand.
+ *
+ * Both are states a PM reaches on a jobsite and neither can be measured in
+ * jsdom, because both are about where a person is looking on a 390px screen.
+ *
+ * `rejectNextPhoto` makes the server refuse an uploaded photo (card 86bb9ap6n).
+ * `failReportGet` makes a REFRESH of an already loaded report fail, which is
+ * what a weak signal does when the app refetches on regaining focus (card
+ * 86bbeuwkm). The first load must still succeed, or there is nothing on screen
+ * to keep and the assertion becomes one about the error page instead.
+ */
+let rejectNextPhoto = false;
+let failReportGet = false;
+
 const browser = await playwright.chromium.launch({ executablePath });
 const ctx = await browser.newContext({
   viewport: VIEWPORT,
@@ -366,7 +381,29 @@ page.on("filechooser", (chooser) => {
   chooser.setFiles([]).catch(() => {});
 });
 const errors = [];
-page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+
+/**
+ * Console noise this gate CAUSES on purpose, and must not then report.
+ *
+ * Two checks now drive the fixture into failing on purpose: a photo the server
+ * refuses (400) and a refresh that fails (500). Chromium logs a "Failed to load
+ * resource" line for each, so the console would be dirty by design and the
+ * "no console errors" check would fail for a reason that is not a defect.
+ *
+ * Matched narrowly, by status, rather than by dropping "Failed to load
+ * resource" wholesale: an unexpected 404 on a real asset is exactly what that
+ * check exists to catch, and a broad filter would swallow it. Whether these two
+ * failures were HANDLED is asserted by the checks around them, not here.
+ */
+const DELIBERATE_FAILURES =
+  /Failed to load resource: the server responded with a status of (400|500)/;
+page.on(
+  "console",
+  (m) =>
+    m.type() === "error" &&
+    !DELIBERATE_FAILURES.test(m.text()) &&
+    errors.push(m.text()),
+);
 page.on("pageerror", (e) => errors.push(String(e)));
 
 const listRequests = [];
@@ -396,6 +433,21 @@ await page.route("**/api/**", (route) => {
       expectedRevision:
         /name="expected_revision"\r?\n\r?\n([^\r\n]*)/.exec(raw)?.[1] ?? "",
     });
+    if (rejectNextPhoto) {
+      // The real sentence, from photo-normalizer.ts, for the case an iPhone
+      // actually produces: a file LABELLED as a format we take whose bytes do
+      // not decode. The `code` matters as much as the prose: the app renders a
+      // server message only when the code says the PM can act on it.
+      return route.fulfill({
+        status: 400,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error:
+            'That photo could not be opened. It arrived as "image/heic", which is a format we accept, but the file itself did not decode, so it may be damaged or only partly uploaded.',
+          code: "photo_not_readable",
+        }),
+      });
+    }
     REPORT_DETAIL = {
       ...REPORT_DETAIL,
       findings: [
@@ -507,7 +559,20 @@ await page.route("**/api/**", (route) => {
     });
   }
 
-  if (url.pathname === "/api/reports/12") return json(REPORT_DETAIL);
+  if (url.pathname === "/api/reports/12") {
+    // A refresh that fails while the report is already on screen (card
+    // 86bbeuwkm). 500 rather than 404 on purpose: a 404 is a settled answer
+    // the client deliberately does not retry, and this is the transport
+    // failure a jobsite actually produces.
+    if (failReportGet && route.request().method() === "GET") {
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "upstream" }),
+      });
+    }
+    return json(REPORT_DETAIL);
+  }
 
   switch (url.pathname) {
     case "/api/auth/me":
@@ -2347,6 +2412,159 @@ check(
 );
 
 // -----------------------------------------------------------------------
+// A refresh that fails with the report already open (card 86bbeuwkm).
+//
+// The app refetches this query when the tab regains focus, which on a jobsite
+// with two bars is exactly when the request fails. It used to replace the whole
+// page, editors and all, with "could not be found" while a perfectly good
+// report sat in the cache.
+//
+// Driven through a REAL visibility change rather than by reaching into the
+// query client, because the trigger is half the bug: a test that calls refetch
+// itself proves the notice renders and says nothing about whether the app ever
+// refetches on its own. The vitest file next to this one covers the render;
+// this covers the path a PM walks by putting their phone in their pocket.
+// -----------------------------------------------------------------------
+
+failReportGet = true;
+await page.evaluate(() => {
+  // A real hidden -> visible TRANSITION, not one event.
+  //
+  // React Query's focus manager only reacts to a change of state: firing
+  // `visibilitychange` while the page is already visible sets focused to a
+  // value it already held, notifies nobody, and refetches nothing. The first
+  // version of this check did exactly that and reported the feature missing.
+  // The property has to be overridden because a headless page is always
+  // visible and there is no other way to make it say otherwise.
+  const show = (state) => {
+    Object.defineProperty(document, "visibilityState", {
+      value: state,
+      configurable: true,
+    });
+    // bubbles: true, and dispatched on WINDOW as well.
+    //
+    // React Query's focus manager registers its listener on `window`, not on
+    // `document`. A `new Event("visibilitychange")` does not bubble by
+    // default, so dispatching it on the document the obvious way never reaches
+    // that listener. Measured: the app made exactly ONE request for the report
+    // across the whole flip, and this check reported the feature missing.
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    window.dispatchEvent(new Event("visibilitychange"));
+  };
+  show("hidden");
+  show("visible");
+});
+const staleNotice = page.getByRole("status").filter({
+  hasText: /could not refresh this report/i,
+});
+let sawStaleNotice = true;
+// 20s, and the size of that number is the point rather than padding. A
+// transport failure is retried three times with exponential backoff
+// (lib/query-retry.ts), so the notice is not supposed to appear until roughly
+// 1 + 2 + 4 seconds of trying have gone by. Measured at about 7s. Waiting only
+// 8s here made this check a race that reported the feature missing.
+await staleNotice.waitFor({ state: "visible", timeout: 20000 }).catch(() => {
+  sawStaleNotice = false;
+});
+await page.screenshot({ path: `${OUT}/08b-stale-refresh.png` });
+
+check(
+  "a failed refresh is reported rather than swallowed",
+  sawStaleNotice,
+  sawStaleNotice ? "" : "(no notice appeared within 8s of a visibility change)",
+);
+
+if (sawStaleNotice) {
+  check(
+    "and the report is still on screen underneath it",
+    await page
+      .getByRole("heading", { level: 1 })
+      .first()
+      .isVisible()
+      .catch(() => false),
+  );
+  check(
+    "the dead-report error box is NOT what replaced it",
+    !(await page
+      .getByText(/could not be found or an error occurred/i)
+      .isVisible()
+      .catch(() => false)),
+  );
+
+  const noticeBox = await staleNotice.boundingBox();
+  check(
+    "the notice is inside the viewport rather than off the side",
+    Boolean(
+      noticeBox &&
+      noticeBox.x >= 0 &&
+      noticeBox.x + noticeBox.width <= VIEWPORT.width,
+    ),
+    noticeBox
+      ? `(${noticeBox.width.toFixed(0)}x${noticeBox.height.toFixed(0)} at x=${noticeBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  const retryBox = await page
+    .getByRole("button", { name: /^retry$/i })
+    .boundingBox()
+    .catch(() => null);
+  check(
+    "its Retry is a real touch target",
+    Boolean(retryBox && retryBox.height >= MIN_TOUCH_TARGET_PX),
+    retryBox
+      ? `(${retryBox.width.toFixed(0)}x${retryBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  await staleNotice.scrollIntoViewIfNeeded().catch(() => {});
+  const noticeRatio = await paintedTextContrast(
+    page,
+    "[data-stale-refresh-notice]",
+  ).catch(() => null);
+  check(
+    "the notice is legible against its own panel",
+    noticeRatio !== null && noticeRatio >= LABEL_FLOOR,
+    noticeRatio === null ? "(not measured)" : `(${noticeRatio.toFixed(3)})`,
+  );
+
+  // The BUTTON's own label, measured separately, because the scan above reads
+  // the first line of the panel and never reaches it. This is the check that
+  // was missing when card 86bbetba6 shipped a way-back button whose label sat
+  // on the tinted panel at 4.00 against a 4.50 floor: a panel can measure
+  // perfectly while the one control inside it does not.
+  const retryRatio = await paintedTextContrast(
+    page,
+    "[data-stale-refresh-retry]",
+  ).catch(() => null);
+  check(
+    "and so is the Retry label sitting inside it",
+    retryRatio !== null && retryRatio >= LABEL_FLOOR,
+    retryRatio === null ? "(not measured)" : `(${retryRatio.toFixed(3)})`,
+  );
+
+  check(
+    "no horizontal overflow while the notice is showing",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // And it clears. A notice that outlives the failure is a permanent warning
+  // about data that is now fresh, which is its own defect.
+  failReportGet = false;
+  await page
+    .getByRole("button", { name: /^retry$/i })
+    .click()
+    .catch(() => {});
+  let noticeCleared = true;
+  await staleNotice.waitFor({ state: "hidden", timeout: 8000 }).catch(() => {
+    noticeCleared = false;
+  });
+  check("Retry clears it once the request succeeds", noticeCleared);
+}
+failReportGet = false;
+
+// -----------------------------------------------------------------------
 // Removing a finding, and filtering the list (cards 86bb8wx7f, 86bb8wx19).
 //
 // Everything here is a claim jsdom can state and cannot check. `min-h-11` in a
@@ -2358,9 +2576,18 @@ check(
 // 1.98:1, which is legible in a component test and invisible in daylight.
 // -----------------------------------------------------------------------
 
-/** WCAG relative luminance, then the contrast ratio between two sRGB colours. */
-const contrastRatio = async (fgSelector, bgSelector) =>
-  page.evaluate(
+/**
+ * WCAG relative luminance, then the contrast ratio between two sRGB colours.
+ *
+ * A `function` declaration rather than a `const` arrow, so it hoists. This file
+ * is one long top-to-bottom script and the checks are ordered by the journey a
+ * PM walks, not by what each one needs; two sections that measure contrast now
+ * sit ABOVE this line. As a `const` they would have thrown a temporal dead zone
+ * ReferenceError at run time, which in a gate that is not in CI means a check
+ * that silently never ran.
+ */
+async function contrastRatio(fgSelector, bgSelector) {
+  return page.evaluate(
     ([fgSel, bgSel]) => {
       const parse = (value) =>
         (value.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
@@ -2394,6 +2621,7 @@ const contrastRatio = async (fgSelector, bgSelector) =>
     },
     [fgSelector, bgSelector],
   );
+}
 
 const filterGroup = page.getByRole("group", {
   name: /filter findings by readiness/i,
@@ -2624,6 +2852,94 @@ check(
 await page.getByLabel(/^title$/i).fill("Missing handrail");
 await page.getByLabel(/^location$/i).fill("Mezzanine stair");
 await page.getByLabel(/deficiency/i).fill("No handrail on the east stair.");
+
+// -----------------------------------------------------------------------
+// The photo the server refuses (card 86bb9ap6n).
+//
+// The acceptance criterion is "on a 390px screen the PM ends up looking at the
+// photo control after a rejection", and that is a sentence about geometry.
+// jsdom can prove focus moved; only a browser can prove the thing that gained
+// focus is somewhere a person can see. The message renders below all six
+// fields and the photo control is the first one, so before this fix the reason
+// and the remedy were a screen apart with nothing joining them.
+// -----------------------------------------------------------------------
+
+rejectNextPhoto = true;
+await page
+  .getByRole("button", { name: /^add finding$/i })
+  .last()
+  .click();
+await page
+  .getByText(/did not decode/i)
+  .waitFor({ state: "visible", timeout: 5000 });
+rejectNextPhoto = false;
+await page.screenshot({ path: `${OUT}/10b-photo-refused.png` });
+
+check(
+  "a refused photo puts focus on the control that fixes it",
+  await page.evaluate(() => {
+    const active = document.activeElement;
+    return Boolean(
+      active && /remove photo/i.test(active.getAttribute("aria-label") ?? ""),
+    );
+  }),
+  await page.evaluate(() => {
+    const a = document.activeElement;
+    return `(focus on ${a?.tagName.toLowerCase()}:${a?.getAttribute("aria-label") ?? a?.textContent?.trim().slice(0, 30) ?? ""})`;
+  }),
+);
+
+// The measurement the criterion is actually about. Focus alone does not prove
+// it: an element can hold focus while sitting off the bottom of the screen if
+// nothing scrolled, and on a phone that is the whole failure.
+const refusedPhotoBox = await page
+  .getByRole("button", { name: /remove photo/i })
+  .boundingBox();
+check(
+  "and that control is on screen, not somewhere below the fold",
+  Boolean(
+    refusedPhotoBox &&
+    refusedPhotoBox.y >= 0 &&
+    refusedPhotoBox.y + refusedPhotoBox.height <= VIEWPORT.height,
+  ),
+  refusedPhotoBox
+    ? `(y=${refusedPhotoBox.y.toFixed(0)}..${(refusedPhotoBox.y + refusedPhotoBox.height).toFixed(0)} of ${VIEWPORT.height})`
+    : "(not found)",
+);
+
+// The reason has to be readable, not merely present. This box moved from amber
+// to the destructive palette in this card, and a palette change is exactly the
+// kind of edit that crosses a contrast floor without anyone noticing: the
+// component test can only assert which class name is on it.
+{
+  // Scrolled into view first. Focus moved to the photo control ABOVE this
+  // panel, so the panel itself can sit below the fold, and a screenshot clip
+  // outside the viewport throws rather than returning a pixel. That is how
+  // this check first reported "not measured" while the panel was rendering
+  // perfectly well. The "is it on screen" question is about the photo control
+  // and is asserted separately above.
+  await page
+    .locator("[data-refused-photo-message]")
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  const ratio = await paintedTextContrast(
+    page,
+    "[data-refused-photo-message]",
+  ).catch(() => null);
+  check(
+    "the refusal is legible against its own panel",
+    ratio !== null && ratio >= LABEL_FLOOR,
+    ratio === null ? "(not measured)" : `(${ratio.toFixed(3)})`,
+  );
+}
+
+check(
+  "no horizontal overflow while the refusal is showing",
+  !(await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  )),
+);
+
 await page
   .getByRole("button", { name: /^add finding$/i })
   .last()
@@ -2835,6 +3151,63 @@ ${Object.entries(VARIANT_CLASSES)
  * anything, and hands the point to `pixelAtPoint`. The decoding itself lives in
  * `decodePixel`, which carries the reasoning for it.
  */
+/**
+ * Contrast between text and the ground it is ACTUALLY painted on.
+ *
+ * `contrastRatio` above reads computed styles, and that is wrong the moment a
+ * background is semi-transparent. Tailwind's `bg-destructive/10` computes to an
+ * rgba with alpha 0.1; the walk-up there treats any non-zero alpha as opaque
+ * and parses only the first three numbers, so it measures against pure
+ * destructive red, a colour that is nowhere on the screen. Measured on the
+ * refusal panel it reported 3.238, then 1.079 for the same visibly-unchanged
+ * panel, because the number was never about what a person sees.
+ *
+ * This samples the rendered pixels instead: one from a part of the panel with
+ * no text on it for the ground, and then a scan across a line of text keeping
+ * whichever pixel is furthest from that ground, which is the darkest part of a
+ * glyph. Antialiasing means the true text colour appears only at a glyph's
+ * core, so a fixed sample point lands on a blend and understates the contrast.
+ *
+ * The same technique the interaction-feedback section uses, and for the same
+ * stated reason: a computed style is a claim, a pixel is a measurement.
+ */
+async function paintedTextContrast(target, selector) {
+  const box = await target.locator(selector).boundingBox();
+  if (!box || box.width < 16 || box.height < 16) return null;
+
+  const relLum = ([r, g, b]) => {
+    const f = (c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  };
+  const ratioOf = (a, b) => {
+    const [hi, lo] =
+      relLum(a) > relLum(b) ? [relLum(a), relLum(b)] : [relLum(b), relLum(a)];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  // The ground: 2px inside the top-left corner, which is padding on every panel
+  // in this app and so is the panel's own fill with nothing drawn over it.
+  const ground = await pixelAtPoint(target, box.x + 2, box.y + 2);
+
+  // The text: scan the first line. 0.08 to 0.92 keeps clear of the padding.
+  const y = box.y + Math.min(box.height * 0.5, 18);
+  let darkest = ground;
+  let best = 0;
+  for (let i = 0; i <= 40; i++) {
+    const x = box.x + box.width * (0.08 + (0.84 * i) / 40);
+    const sample = await pixelAtPoint(target, x, y);
+    const distance = Math.abs(relLum(sample) - relLum(ground));
+    if (distance > best) {
+      best = distance;
+      darkest = sample;
+    }
+  }
+  return ratioOf(ground, darkest);
+}
+
 async function pixelAt(target, selector, xFrac, yFrac) {
   const box = await target.locator(selector).boundingBox();
   // A zero-size or clipped element yields the identical pixel for every forced
