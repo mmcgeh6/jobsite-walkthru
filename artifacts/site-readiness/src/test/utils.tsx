@@ -165,7 +165,30 @@ export function stubFetch(handler: FetchHandler): FetchStub {
       body: typeof init?.body === "string" ? init.body : undefined,
       form,
     });
-    return Promise.resolve(handler(url, init));
+
+    const result = Promise.resolve(handler(url, init));
+
+    // THE SIGNAL IS HONOURED, and without this a whole class of behaviour is
+    // untestable rather than merely untested. The real `fetch` rejects with an
+    // AbortError when its signal aborts; a stub that ignores the signal makes
+    // `pendingForever()` genuinely eternal, so a component waiting on a request
+    // deadline never re-renders and the test sits until the 20 second budget
+    // kills it. That looks like a broken test and is really a blind harness.
+    const signal = init?.signal;
+    if (!signal) return result;
+    if (signal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    return Promise.race([
+      result,
+      new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      }),
+    ]);
   });
 
   return {

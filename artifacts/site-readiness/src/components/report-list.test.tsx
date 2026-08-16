@@ -30,6 +30,7 @@ function renderList(over: Partial<ReportListProps> = {}) {
     isLoading: false,
     isError: false,
     isRefetching: false,
+    isRetrying: false,
     filtersActive: false,
     onRetry: vi.fn(),
     onClearFilters: vi.fn(),

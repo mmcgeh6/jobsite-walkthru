@@ -1,5 +1,19 @@
 export type CustomFetchOptions = RequestInit & {
   responseType?: "json" | "text" | "blob" | "auto";
+  /**
+   * Give up after this many milliseconds and throw `RequestTimeoutError`.
+   *
+   * OPT IN ON PURPOSE, and a default here would be a bug. Every request in the
+   * product goes through this wrapper, including the walkthrough video upload,
+   * which on jobsite cellular is legitimately a multi minute request. A blanket
+   * deadline would abort real uploads that were going to succeed.
+   *
+   * Reaches a call site through the generated hooks' `request` option, which is
+   * typed `SecondParameter<typeof customFetch>`. The bare operation functions
+   * still take `RequestInit`, so passing this to one of those directly will not
+   * typecheck. That is intentional: nothing needs to.
+   */
+  timeoutMs?: number;
 };
 
 export type ErrorType<T = unknown> = ApiError<T>;
@@ -204,6 +218,52 @@ export class ApiError<T = unknown> extends Error {
   }
 }
 
+/**
+ * The request did not answer inside its deadline.
+ *
+ * A DISTINCT TYPE RATHER THAN THE BARE `AbortError`, for two reasons, and NOT
+ * for the one that first looks obvious. An earlier version of this comment said
+ * React Query treats an abort as cancelled rather than failed, so a plain abort
+ * would be silently swallowed. That is false, and reading
+ * `query-core/build/modern/retryer.js` is what settled it: `CancelledError` is
+ * constructed only inside `cancel()`, and nothing anywhere inspects a rejection
+ * for `AbortError`. A queryFn rejecting with a `DOMException` is an ordinary
+ * failure that reaches the component normally.
+ *
+ * The two real reasons:
+ *
+ * 1. A DEADLINE AND A CANCELLATION ARE BOTH `AbortError`, so without a name of
+ *    its own there is no way to tell "we gave up waiting" from "the caller
+ *    walked away". Only the first is worth reporting to a person.
+ * 2. THE RETRY POLICY NEEDS TO SEE IT. `shouldRetryQuery` retries anything
+ *    without a status, and a deadline expiry is already the sum of the
+ *    transport's own retries. Repeating it buys no new information and
+ *    multiplies the wait by the retry count, which is how a 6 second budget
+ *    becomes a 47 second spinner.
+ *
+ * CARRIES NO REQUEST BODY, and that is deliberate rather than minimalism. The
+ * body of a login request is a plaintext password; Sentry's LinkedErrors
+ * integration walks an error's `cause` chain, and the scrubbing in
+ * `observability.ts` covers URLs, headers and request data but would not reach
+ * a credential smuggled in through here. Method, URL and the budget only.
+ */
+export class RequestTimeoutError extends Error {
+  readonly name = "RequestTimeoutError";
+  readonly timeoutMs: number;
+  readonly method: string;
+  readonly url: string;
+
+  constructor(timeoutMs: number, requestInfo: { method: string; url: string }) {
+    super(
+      `${requestInfo.method} ${requestInfo.url} did not respond within ${timeoutMs}ms`,
+    );
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.timeoutMs = timeoutMs;
+    this.method = requestInfo.method;
+    this.url = requestInfo.url;
+  }
+}
+
 export class ResponseParseError extends Error {
   readonly name = "ResponseParseError";
   readonly status: number;
@@ -332,12 +392,118 @@ async function parseSuccessBody(
   }
 }
 
+async function readResponse<T>(
+  response: Response,
+  responseType: "json" | "text" | "blob" | "auto",
+  requestInfo: { method: string; url: string },
+): Promise<T> {
+  if (!response.ok) {
+    const errorData = await parseErrorBody(response, requestInfo.method);
+    throw new ApiError(response, errorData, requestInfo);
+  }
+
+  return (await parseSuccessBody(response, responseType, requestInfo)) as T;
+}
+
+/**
+ * Run one fetch under a deadline, without `AbortSignal.any`.
+ *
+ * `AbortSignal.any` would express this in a line, and it is deliberately not
+ * used: this client explicitly supports non browser runtimes (see the React
+ * Native notes above), and composing by hand costs a dozen lines and works
+ * everywhere.
+ *
+ * THE PARENT SIGNAL IS COMBINED, NEVER REPLACED. React Query hands its
+ * cancellation signal to the generated query functions, which pass it straight
+ * through in the same options object. Dropping it would leave a cancelled query
+ * still fetching.
+ *
+ * THE TIMER AND THE LISTENER ARE ALWAYS RELEASED. A response that arrives in
+ * 40ms under a 12s deadline must not hold a timer open for the remaining
+ * 11.96s, which in a test run is the difference between a suite that exits and
+ * one that hangs.
+ */
+async function fetchWithDeadline<T>(
+  input: RequestInfo | URL,
+  requestInit: RequestInit,
+  timeoutMs: number,
+  responseType: "json" | "text" | "blob" | "auto",
+  requestInfo: { method: string; url: string },
+): Promise<T> {
+  const controller = new AbortController();
+  const parent = requestInit.signal ?? undefined;
+
+  // WHICH CAUSE GOT THERE FIRST, recorded rather than inferred. Both causes
+  // produce the same `AbortError`, so the error itself cannot answer this, and
+  // asking `parent.aborted` in the catch is a race: a caller aborting one tick
+  // after the deadline fired would make a real timeout look like a
+  // cancellation. `??=` is first writer wins, which is the actual question.
+  let abortedBy: "deadline" | "caller" | null = null;
+
+  const forwardAbort = () => {
+    abortedBy ??= "caller";
+    controller.abort();
+  };
+  const timer = setTimeout(() => {
+    abortedBy ??= "deadline";
+    controller.abort();
+  }, timeoutMs);
+
+  if (parent) {
+    if (parent.aborted) forwardAbort();
+    else parent.addEventListener("abort", forwardAbort);
+  }
+
+  // THE ABORT IS RACED EXPLICITLY RATHER THAN LEFT TO THE PLATFORM. Passing the
+  // signal to `fetch` does tear down a real response stream, but only for a
+  // response that `fetch` itself produced, and only on a runtime that
+  // implements it. Racing makes the deadline mean the same thing everywhere,
+  // and it is what covers the body: headers arriving and the body never
+  // finishing is the ordinary shape of a stall on bad cellular, and a deadline
+  // that ended when `fetch` resolved would miss exactly that.
+  const abortedFirst = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener(
+      "abort",
+      () => reject(new DOMException("Aborted", "AbortError")),
+      { once: true },
+    );
+  });
+  // Both uses below are `Promise.race`, which attaches a handler, so this
+  // rejection is always observed. The extra sink is for the window between
+  // them.
+  abortedFirst.catch(() => {});
+
+  try {
+    const response = await Promise.race([
+      fetch(input, { ...requestInit, signal: controller.signal }),
+      abortedFirst,
+    ]);
+    return await Promise.race([
+      readResponse<T>(response, responseType, requestInfo),
+      abortedFirst,
+    ]);
+  } catch (error) {
+    if (abortedBy === "deadline") {
+      throw new RequestTimeoutError(timeoutMs, requestInfo);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener("abort", forwardAbort);
+  }
+}
+
 export async function customFetch<T = unknown>(
   input: RequestInfo | URL,
   options: CustomFetchOptions = {},
 ): Promise<T> {
   input = applyBaseUrl(input);
-  const { responseType = "auto", headers: headersInit, ...init } = options;
+  const {
+    responseType = "auto",
+    timeoutMs,
+    headers: headersInit,
+    ...init
+  } = options;
 
   const method = resolveMethod(input, init.method);
 
@@ -372,13 +538,21 @@ export async function customFetch<T = unknown>(
   }
 
   const requestInfo = { method, url: resolveUrl(input) };
+  const requestInit: RequestInit = { ...init, method, headers };
 
-  const response = await fetch(input, { ...init, method, headers });
-
-  if (!response.ok) {
-    const errorData = await parseErrorBody(response, method);
-    throw new ApiError(response, errorData, requestInfo);
+  if (timeoutMs === undefined) {
+    return readResponse<T>(
+      await fetch(input, requestInit),
+      responseType,
+      requestInfo,
+    );
   }
 
-  return (await parseSuccessBody(response, responseType, requestInfo)) as T;
+  return fetchWithDeadline<T>(
+    input,
+    requestInit,
+    timeoutMs,
+    responseType,
+    requestInfo,
+  );
 }

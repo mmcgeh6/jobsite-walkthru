@@ -12,7 +12,8 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
-import { RequireAuth, isUnauthorized } from "@/lib/auth";
+import { RequireAuth } from "@/lib/auth";
+import { isUnauthorized } from "@/lib/api-errors";
 import { shouldRetryQuery } from "@/lib/query-retry";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
@@ -36,15 +37,26 @@ export const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: shouldRetryQuery } },
   // A 401 from any report query/mutation means the session lapsed while the
   // app was open. Re-fetch /auth/me; it will 401 too, flip the guard, and
-  // bounce the user to /login. Skip the /auth/me query itself to avoid a
-  // refetch loop.
+  // bounce the user to /login.
+  //
+  // THE /auth/me QUERY ITSELF IS HANDLED, NOT SKIPPED, and skipping it was a
+  // real bug rather than an omission. React Query KEEPS the previous `data`
+  // when a refetch errors, so after the probe 401s the cache still holds the
+  // old user. `RequireAuth` sees the 401 and sends them to /login; `login.tsx`
+  // reads only `data` from the same query, finds that retained user, and sends
+  // them straight back. The two guards disagree for ever and the screen
+  // flickers between them. Writing the negative fact into the cache is what
+  // makes both of them read the same thing.
   queryCache: new QueryCache({
     onError: (error, query) => {
-      if (isUnauthorized(error) && query.queryKey[0] !== ME_QUERY_KEY) {
-        queryClient.invalidateQueries({
-          queryKey: getGetCurrentUserQueryKey(),
-        });
+      if (!isUnauthorized(error)) return;
+      if (query.queryKey[0] === ME_QUERY_KEY) {
+        queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: null });
+        return;
       }
+      queryClient.invalidateQueries({
+        queryKey: getGetCurrentUserQueryKey(),
+      });
     },
   }),
   mutationCache: new MutationCache({

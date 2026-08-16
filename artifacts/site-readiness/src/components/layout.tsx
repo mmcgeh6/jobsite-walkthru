@@ -86,14 +86,28 @@ export function Layout({ children }: { children: ReactNode }) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={logout}
-                  disabled={isLoggingOut}
+                  onClick={() => {
+                    // The guard that replaces `disabled`, below.
+                    if (isLoggingOut) return;
+                    logout();
+                  }}
+                  // aria-disabled, NOT disabled, for the reason
+                  // `delete-report.tsx` documents and PR #81 shipped twice
+                  // anyway: a disabled element cannot hold focus, so disabling
+                  // this under the finger that just pressed it drops focus to
+                  // <body>. Signing out is also the one action here that ends
+                  // with the page being replaced, so losing the place first is
+                  // doubly disorienting.
+                  aria-disabled={isLoggingOut}
+                  aria-busy={isLoggingOut}
                   aria-label="Sign out"
-                  className="font-mono text-xs uppercase rounded-none border-2 touch-manipulation"
+                  className={`font-mono text-xs uppercase rounded-none border-2 touch-manipulation ${
+                    isLoggingOut ? "pointer-events-none opacity-70" : ""
+                  }`}
                 >
                   {isLoggingOut ? (
                     <Loader2
-                      className="w-3 h-3 md:mr-2 animate-spin"
+                      className="w-3 h-3 md:mr-2 animate-spin motion-reduce:animate-none"
                       aria-hidden="true"
                     />
                   ) : (

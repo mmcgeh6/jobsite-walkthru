@@ -23,12 +23,21 @@
  * Anything without a status is a transport failure (DNS, a dropped LTE
  * connection, a CORS error) and is exactly what retrying exists for.
  *
+ * WITH ONE EXCEPTION, ADDED LATER AND EASY TO READ AS AN INCONSISTENCY. A
+ * deadline expiry from `customFetch` also carries no status, and it is NOT
+ * retried. A deadline is a decision that has already waited out the transport's
+ * own retries, so sending it again buys no new information; what it does buy is
+ * a wait multiplied by the retry count. Measured on the session probe: a 6
+ * second budget under the default policy of three retries with 1s + 2s + 4s of
+ * backoff is `4 x 6 + 7`, a 31 second spinner in place of a 6 second one. The
+ * person is better served by being told quickly and given a button.
+ *
  * The status is read through `lib/api-errors.ts`, not with a private copy of
  * the same three lines. That module exists because these readers drifted the
  * moment there were two of them, and its docstring says so; adding a fourth
  * while pointing at it would have been the joke writing itself.
  */
-import { statusOf } from "./api-errors";
+import { isRequestTimeout, statusOf } from "./api-errors";
 
 export const MAX_QUERY_RETRIES = 3;
 
@@ -50,10 +59,38 @@ export function isSettledClientError(error: unknown): boolean {
  * number of failures SO FAR, so `failureCount < MAX` allows that many retries
  * after the first attempt.
  */
+/**
+ * Is this query trying again after a failure, with nothing to show meanwhile?
+ *
+ * THE TRAP THIS EXISTS FOR, and it defeats the obvious spelling. React Query's
+ * fetch reducer clears `error` and puts a query with no data back to `pending`
+ * the moment a refetch starts:
+ *
+ *   case "fetch": ... !state.dataUpdatedAt && { error: null, status: "pending" }
+ *
+ * So a panel rendered on `isError` UNMOUNTS ITSELF the instant its own Retry is
+ * pressed. What the PM sees is the failure vanishing and a loading state
+ * appearing, with no way to tell whether their tap did anything; what a
+ * keyboard or screen reader user gets is focus dropped to `<body>`, because the
+ * button they pressed went with the panel. Then it comes back, and it looks
+ * like the screen flickered.
+ *
+ * `errorUpdateCount` is the part that survives the reset, which is why the
+ * question cannot be answered from `isError` alone. Measured, not reasoned
+ * about: the tests for all five Retry surfaces failed on this before it existed.
+ */
+export function isRetryingAfterFailure(query: {
+  isPending: boolean;
+  errorUpdateCount: number;
+}): boolean {
+  return query.isPending && query.errorUpdateCount > 0;
+}
+
 export function shouldRetryQuery(
   failureCount: number,
   error: unknown,
 ): boolean {
   if (isSettledClientError(error)) return false;
+  if (isRequestTimeout(error)) return false;
   return failureCount < MAX_QUERY_RETRIES;
 }

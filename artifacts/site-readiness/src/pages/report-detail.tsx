@@ -3,6 +3,7 @@ import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { ErrorPanel } from "@/components/error-panel";
+import { RetryButton } from "@/components/retry-button";
 import { isSettledClientError } from "@/lib/query-retry";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -402,8 +403,7 @@ export function ReportDetail() {
                 giving. The label changes while the request is in flight: a
                 Retry that looks identical whether or not it is working reads as
                 a dead button and gets pressed again. */}
-            <Button
-              type="button"
+            <RetryButton
               // The filled default rather than variant="outline", and the
               // honest reason is consistency, not a rescue. This fork's outline
               // variant has a border and NO fill, so its label sits on whatever
@@ -415,27 +415,21 @@ export function ReportDetail() {
               // because a control whose legibility depends on the colour of the
               // box around it is one restyle away from that defect, and the
               // filled variant does not have that dependency. 17.176 measured.
+              //
+              // Passed explicitly because RetryButton REQUIRES it and supplies
+              // no default, precisely so a shared component cannot silently
+              // re-decide the measurement above.
+              variant="default"
               size="sm"
-              onClick={() => {
-                // The guard, because this button is aria-disabled rather than
-                // disabled and therefore still clickable. refetch() on a query
-                // that is already fetching dedupes anyway, so this is belt and
-                // braces rather than the only thing stopping a second request.
-                if (isFetching) return;
-                void refetch();
-              }}
-              // aria-disabled, NOT disabled. A `disabled` element cannot hold
-              // focus, so disabling it at the instant it is pressed drops focus
-              // to <body> and a keyboard or switch user loses their place on
-              // the one control the notice offers them. Then the notice
-              // unmounts on success and there is nothing to return to either.
-              // `delete-report.tsx` documents the same trap and takes the same
-              // way out. Raised by the design specialist.
-              aria-disabled={isFetching}
-              aria-busy={isFetching}
+              isRetrying={isFetching}
+              label="Retry"
+              retryingLabel="Retrying…"
+              onRetry={() => void refetch()}
               // Not onClick: the question is whether this control holds focus
               // when the notice goes, and a keyboard user can arrive here by
-              // tabbing without ever pressing it.
+              // tabbing without ever pressing it. The shared control forwards
+              // these rather than owning them, because where focus LANDS after
+              // the notice unmounts is a question only this page can answer.
               onFocus={() => {
                 retryHadFocus.current = true;
               }}
@@ -445,13 +439,15 @@ export function ReportDetail() {
               // touch-manipulation for the same reason every other target in
               // this product carries it: without it a phone waits ~300ms for a
               // possible double-tap before dispatching the click.
-              className={`rounded-none min-h-11 shrink-0 touch-manipulation ${
-                isFetching ? "pointer-events-none" : ""
-              }`}
+              className="rounded-none min-h-11 shrink-0 touch-manipulation"
+              // Stays on THIS button alone. `scripts/mobile-gate.mjs` finds the
+              // control by this attribute, and a selector matching more than
+              // one element throws there, which reads as "not measured" rather
+              // than as a failure. Five buttons sharing one handle would
+              // quietly disarm the measurement, which is why RetryButton bakes
+              // in no data attribute of its own.
               data-stale-refresh-retry=""
-            >
-              {isFetching ? "Retrying…" : "Retry"}
-            </Button>
+            />
           </div>
         )}
 

@@ -44,6 +44,63 @@ export function isConflict(error: unknown): boolean {
 }
 
 /**
+ * Did this fail because the session is not valid?
+ *
+ * The one distinction the auth gate turns on: a 401 is the server ANSWERING
+ * "you are not signed in", which is different in kind from never having reached
+ * it. Treating the two the same is what signs a project manager out of the
+ * field when their signal drops for a second.
+ *
+ * MOVED HERE FROM `lib/auth.tsx`, where it read `.status` off the error itself
+ * and was the fifth private copy of the reader this file exists to prevent.
+ * Nothing had ever called it.
+ */
+export function isUnauthorized(error: unknown): boolean {
+  return statusOf(error) === 401;
+}
+
+/**
+ * Did this fail without the server answering at all?
+ *
+ * No status means the request never completed: DNS, a dropped LTE connection, a
+ * CORS failure, or our own deadline expiring. The distinction a sign in screen
+ * needs, because "we could not reach anything" and "your password is wrong"
+ * call for opposite actions and read identically at arm's length otherwise.
+ *
+ * Deliberately the same test `shouldRetryQuery` makes, from the same reader, so
+ * "worth retrying" and "worth blaming the signal for" cannot drift apart.
+ */
+export function isTransportFailure(error: unknown): boolean {
+  return error != null && statusOf(error) === undefined;
+}
+
+/**
+ * Did this fail because we stopped waiting for it?
+ *
+ * Read by NAME rather than with `instanceof`, which is this file's rule and not
+ * a shortcut: everything else here reads structurally so a second copy of the
+ * client module, or a bundler that splits it, cannot make the check quietly
+ * answer false. The class is exported now, so `instanceof` would compile; it
+ * would just be the fragile spelling.
+ */
+export function isRequestTimeout(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  return (error as { name?: unknown }).name === "RequestTimeoutError";
+}
+
+/**
+ * Did the server answer, but fail on its own side?
+ *
+ * Separated from a 4xx because the two need opposite words. A 4xx is an answer
+ * about the request, and this API's are specific enough to show as they are. A
+ * 5xx arrives here as "Login failed", which tells a PM nothing they can act on.
+ */
+export function isServerError(error: unknown): boolean {
+  const status = statusOf(error);
+  return status !== undefined && status >= 500;
+}
+
+/**
  * Did this fail because the thing is not there?
  *
  * Not a fault the PM caused and not a connection problem: either the row is

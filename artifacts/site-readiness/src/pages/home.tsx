@@ -29,6 +29,7 @@ import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
 import { useCurrentUser } from "@/lib/auth";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
   EMPTY_FILTERS,
   filtersFromSearchParams,
@@ -71,10 +72,19 @@ export function Home() {
   // disabled with "Check your signal" still on screen and no way to retry them,
   // which with an active project filter is a dead end whose only exit is
   // clearing every filter.
+  //
+  // The pending flag is tracked here rather than read off any one query,
+  // because "is the Try again working" is the state of all THREE of these and
+  // no single query knows about the other two. The list's own `isRefetching`
+  // answers a different question, whether the rows on screen are stale.
+  const [retryingEverything, setRetryingEverything] = useState(false);
   const retryEverything = () => {
-    refetchReports();
-    queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
-    queryClient.refetchQueries({ queryKey: getListReportOwnersQueryKey() });
+    setRetryingEverything(true);
+    void Promise.allSettled([
+      refetchReports(),
+      queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() }),
+      queryClient.refetchQueries({ queryKey: getListReportOwnersQueryKey() }),
+    ]).finally(() => setRetryingEverything(false));
   };
 
   const clearFilters = () => {
@@ -86,13 +96,7 @@ export function Home() {
   const { data: stats } = useGetReportStats();
   const reportParams = paramsFromFilters(filters, currentUser?.id);
 
-  const {
-    data: reports = [],
-    isLoading: isLoadingReports,
-    isError: isReportsError,
-    isFetching: isFetchingReports,
-    refetch: refetchReports,
-  } = useListReports(reportParams, {
+  const reportsQuery = useListReports(reportParams, {
     query: {
       // Passed explicitly because the generated options type requires it, the
       // same way AUTH_QUERY_OPTIONS does in lib/auth.tsx. It must be built from
@@ -106,6 +110,17 @@ export function Home() {
       placeholderData: keepPreviousData,
     },
   });
+  const {
+    data: reports = [],
+    isError,
+    isFetching: isFetchingReports,
+    refetch: refetchReports,
+  } = reportsQuery;
+  // The failure panel has to survive its own Try again. Without this it
+  // unmounts the moment the button inside it is pressed, taking the button and
+  // the focus on it with it. See `isRetryingAfterFailure`.
+  const isReportsError = isError || isRetryingAfterFailure(reportsQuery);
+  const isLoadingReports = reportsQuery.isLoading && !isReportsError;
   // Rows on screen no longer match the selected filters. isFetching rather than
   // isPlaceholderData: the latter is only true when the new key has no cache
   // entry, so re-selecting a combination already cached showed no progress
@@ -575,6 +590,7 @@ export function Home() {
             isLoading={isLoadingReports}
             isError={isReportsError}
             isRefetching={isRowsStale}
+            isRetrying={retryingEverything}
             filtersActive={hasActiveFilters(filters)}
             onRetry={retryEverything}
             onClearFilters={clearFilters}
