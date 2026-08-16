@@ -173,6 +173,15 @@ export function ReportDetail() {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const retryHadFocus = useRef(false);
   const [refreshedNote, setRefreshedNote] = useState<string | null>(null);
+  /**
+   * A counter, because a live region only speaks when its contents CHANGE.
+   *
+   * The same sentence set twice is silence the second time, and a second
+   * recovery is exactly what a PM on a bad connection reaches. The
+   * finding-deleted region beside this one carries the same counter for the
+   * same reason. Raised by CodeRabbit.
+   */
+  const refreshedCount = useRef(0);
 
   /**
    * Land the focus the notice takes with it, and say the refresh worked.
@@ -189,7 +198,8 @@ export function ReportDetail() {
     if (!retryHadFocus.current) return;
     retryHadFocus.current = false;
     titleRef.current?.focus();
-    setRefreshedNote("Report refreshed.");
+    refreshedCount.current += 1;
+    setRefreshedNote(`Report refreshed. (${refreshedCount.current})`);
   }, [refreshIsFailing]);
 
   if (isLoading) {

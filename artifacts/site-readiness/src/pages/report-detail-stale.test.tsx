@@ -298,6 +298,33 @@ describe("a refresh that fails, with a report already on screen", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("announces a SECOND recovery too", async () => {
+    // A live region only speaks when its content changes. Setting the same
+    // string twice is silence the second time, which is the recovery a PM on a
+    // bad connection is most likely to reach. The finding-deleted region beside
+    // it already solves this with a counter. Raised by CodeRabbit.
+    const user = userEvent.setup();
+    const { fail, succeed, refetch } = await renderLoadedReport();
+
+    const recover = async (summary: string) => {
+      fail();
+      await refetch();
+      await screen.findByRole("status");
+      await user.click(screen.getByRole("button", { name: /^retry$/i }));
+      succeed({ ...REPORT, summary });
+      await refetch();
+      await screen.findByText(summary);
+    };
+
+    await recover("Cured once.");
+    const first = screen.getByText(/report refreshed/i).textContent;
+
+    await recover("Cured twice.");
+    const second = screen.getByText(/report refreshed/i).textContent;
+
+    expect(second).not.toBe(first);
+  });
+
   it("does not grab focus when the refresh recovers on its own", async () => {
     const user = userEvent.setup();
     const { fail, succeed, refetch } = await renderLoadedReport();
