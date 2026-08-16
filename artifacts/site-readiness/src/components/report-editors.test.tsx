@@ -193,6 +193,9 @@ describe("SummaryEditor", () => {
     expect(
       screen.getByRole("button", { name: /save summary/i }),
     ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save summary/i }),
+    ).not.toHaveAttribute("disabled");
     expect(screen.getByText(/cannot be empty/i)).toBeInTheDocument();
   });
 
@@ -753,6 +756,9 @@ describe("where focus goes when a section flips mode", () => {
     expect(
       screen.getByRole("button", { name: /save action items/i }),
     ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save action items/i }),
+    ).not.toHaveAttribute("disabled");
   });
 
   it("does not steal focus back while the PM is typing", async () => {
@@ -872,6 +878,9 @@ describe("FindingEditor", () => {
     expect(
       screen.getByRole("button", { name: /save finding/i }),
     ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: /save finding/i }),
+    ).not.toHaveAttribute("disabled");
     expect(screen.getByText(/the title cannot be empty/i)).toBeInTheDocument();
   });
 });

@@ -256,6 +256,9 @@ describe("AddFindingSection", () => {
     expect(
       screen.getAllByRole("button", { name: /add finding/i })[0],
     ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    ).not.toHaveAttribute("disabled");
     expect(postCall(fetchStub)).toBeUndefined();
   });
 

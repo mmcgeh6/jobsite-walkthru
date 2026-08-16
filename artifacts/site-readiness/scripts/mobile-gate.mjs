@@ -208,23 +208,50 @@ function resolveChromium(pw) {
   return null;
 }
 
+/**
+ * What a skip exits with, and why it is no longer `0`.
+ *
+ * CLAUDE.md has called this out as a defect rather than a convention for
+ * several cards: exiting `0` makes "nothing was checked" indistinguishable from
+ * "everything passed", and says new gates should exit `2` the way the Dropbox
+ * one does. It was left alone because nothing had been measured to go wrong.
+ *
+ * Something has now. While closing card 86bbezkmf this gate was run ten times
+ * in a row with `PLAYWRIGHT_PACKAGE_ROOT` pointing at a playwright whose
+ * matching chromium build had never been downloaded. All ten skipped, all ten
+ * exited `0`, and all ten were read as ten clean passes, on the very card whose
+ * acceptance criterion is the sentence "ten consecutive gate runs pass". A gate
+ * that can fake its own acceptance criterion is worth two lines to fix.
+ *
+ * `2` rather than `1` so a skip stays distinguishable from a real failure,
+ * matching dropbox-sync-sql-gate.mjs.
+ */
+const EXIT_NOTHING_CHECKED = 2;
+
 const playwright = resolvePlaywright();
 const executablePath = playwright ? resolveChromium(playwright) : null;
 if (!playwright || !executablePath) {
   console.log(
-    "SKIPPED: no playwright/chromium found.\n" +
+    "SKIPPED (nothing was checked): no playwright/chromium found.\n" +
       "  This is a manual gate, not a CI check. Install playwright anywhere on\n" +
       "  this machine and point PLAYWRIGHT_PACKAGE_ROOT at the directory that\n" +
-      "  holds its package.json, then re-run.",
+      "  holds its package.json, then re-run.\n" +
+      // Named separately because it is the half that actually bit: the module
+      // resolving and the browser being present are two different failures and
+      // the old message only described the first.
+      (playwright
+        ? `  playwright resolved, but its chromium is not downloaded. Run:\n` +
+          `    cd <that directory> && npx playwright install chromium`
+        : "  playwright itself could not be resolved from that directory."),
   );
-  process.exit(0);
+  process.exit(EXIT_NOTHING_CHECKED);
 }
 if (!fs.existsSync(DIST) && !process.env.TARGET_BASE) {
   console.log(
-    `SKIPPED: ${DIST} does not exist.\n` +
+    `SKIPPED (nothing was checked): ${DIST} does not exist.\n` +
       "  Build first: PORT=5000 BASE_PATH=/ pnpm --filter @workspace/site-readiness run build",
   );
-  process.exit(0);
+  process.exit(EXIT_NOTHING_CHECKED);
 }
 
 fs.mkdirSync(OUT, { recursive: true });

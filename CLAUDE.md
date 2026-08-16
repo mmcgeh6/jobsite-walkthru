@@ -55,7 +55,7 @@ only in the gotchas below.
 
 | Gate                                                          | What it proves                                                                       | What it needs                        | Exit when it cannot run |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------ | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser                     | `PLAYWRIGHT_PACKAGE_ROOT`            | `0` (see below)         |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser                     | `PLAYWRIGHT_PACKAGE_ROOT`            | `2` (see below)         |
 | `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL, and the schema's delete rules, execute                    | `PGLITE_PATH`                        | `2`                     |
 | `node artifacts/api-server/scripts/projects-live-harness.mjs` | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below** | `PGLITE_PATH` + `PGLITE_SOCKET_PATH` | `2`                     |
 
@@ -89,10 +89,18 @@ were invisible to the 23 route tests, which run against a recording fake:
   reports the code as correct. `projects-count-sql.test.ts` pins this and needs
   no database.
 
-The mobile gate exits `0` when it skips, which means a skip is indistinguishable
-from a pass in a pipeline. That is a defect, not a convention to copy: new gates
-exit `2` for "nothing was checked", the way the Dropbox one does, and the way
-`check:render-config` does.
+**All three gates exit `2` for "nothing was checked"**, so a skip is never
+readable as a pass. The mobile gate exited `0` until 2026-08-16 and this section
+recorded that as a defect to avoid copying rather than to fix. It is fixed now,
+and what forced it is worth keeping: the gate was run ten times in a row against
+a `PLAYWRIGHT_PACKAGE_ROOT` whose matching chromium had never been downloaded.
+All ten skipped, all ten exited `0`, and all ten were read as ten clean passes,
+on the very card whose acceptance criterion was the sentence "ten consecutive
+gate runs pass". A gate that can fake its own acceptance criterion is worth two
+lines to fix.
+
+Note that a skip is now `2` and a genuine FAILURE is still `1`, which is the
+distinction `1` alone would lose.
 
 **Nothing compares `render.yaml` to the live Render services.** That gate does
 not exist. `check:render-config` reads the file only, takes no credential, and

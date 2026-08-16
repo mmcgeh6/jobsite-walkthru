@@ -62,6 +62,7 @@ import {
   writeDraft,
 } from "@/lib/draft-stash";
 import { isConflict, isNotFound } from "@/lib/api-errors";
+import { cn } from "@/lib/utils";
 
 // The edit surface for a report, one section at a time.
 //
@@ -372,9 +373,17 @@ function EditorActions({
               // hold focus, so switching this off with the tap that pressed it
               // hands focus back to <body>. On a jobsite connection this reload
               // takes seconds, and for all of them the PM is at the top of the
-              // document rather than on the control they just used. Worse, if
-              // the reload FAILS the panel below never appears, so nothing
-              // catches focus and they are stranded there for good.
+              // document rather than on the control they just used.
+              //
+              // An earlier version of this comment claimed that a FAILED reload
+              // strands focus for good. That is wrong and worth correcting
+              // rather than deleting: `reloadReport` is `refetchQueries`, which
+              // RESOLVES rather than rejects when the refetch errors, so
+              // `setShowTheirs(true)` runs either way and the panel does catch
+              // focus. The real consequence of a failed reload is worse and
+              // separate: the panel then shows the PM their own cached text
+              // under the heading "Their version". Filed as its own card rather
+              // than fixed here, because it predates this change.
               aria-disabled={loadingTheirs}
               aria-busy={loadingTheirs}
               onClick={async () => {
@@ -390,9 +399,10 @@ function EditorActions({
                   setLoadingTheirs(false);
                 }
               }}
-              className={`rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation ${
-                loadingTheirs ? "pointer-events-none" : ""
-              }`}
+              className={cn(
+                "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+                loadingTheirs && "pointer-events-none",
+              )}
             >
               {loadingTheirs && (
                 <Loader2
@@ -456,9 +466,11 @@ function EditorActions({
           // records: dimming is invisible on a sunlit jobsite phone and it dims
           // the one state whose whole job is to explain why the control stopped
           // responding. The spinner and the word "Saving" carry that instead.
-          className={`rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation ${
-            blocked || isPending ? "pointer-events-none" : ""
-          } ${blocked && !isPending ? "opacity-50" : ""}`}
+          className={cn(
+            "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+            (blocked || isPending) && "pointer-events-none",
+            blocked && !isPending && "opacity-50",
+          )}
         >
           {isPending && (
             <Loader2
@@ -2398,11 +2410,12 @@ export function AddFindingSection({ report }: { report: Report }) {
             // a second press, so the attribute was never what protected this.
             aria-disabled={save.kind !== "ready" || isPending || checking}
             aria-busy={isPending || checking}
-            className={`rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation ${
-              save.kind !== "ready" || isPending || checking
-                ? "pointer-events-none"
-                : ""
-            } ${save.kind !== "ready" && !isPending && !checking ? "opacity-50" : ""}`}
+            className={cn(
+              "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
+              (save.kind !== "ready" || isPending || checking) &&
+                "pointer-events-none",
+              save.kind !== "ready" && !isPending && !checking && "opacity-50",
+            )}
             // Two things can describe this button and only one is ever true at
             // a time: the save is blocked BEFORE a request goes out, and the
             // photo was refused AFTER one came back. Joining both ids would be

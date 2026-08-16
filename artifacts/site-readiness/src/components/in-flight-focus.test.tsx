@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { screen, waitFor } from "@testing-library/react";
@@ -159,6 +159,72 @@ describe("the Save button in every editor", () => {
     await userEvent.click(save, { pointerEventsCheck: 0 });
 
     expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+  });
+
+  it("refuses a keyboard Enter while one save is in flight", async () => {
+    // The guard's own justification is the keyboard path: `pointer-events-none`
+    // cannot stop Enter, so this is the assertion that measures the guard
+    // ALONE. Every other refusal test presses with a pointer and turns the
+    // pointer-events check off, which tests a path no real user takes.
+    const fetchStub = stubFetch(() => pendingForever());
+    const user = await openSummary();
+
+    await user.type(screen.getByRole("textbox"), " Now cured.");
+    const save = screen.getByRole("button", { name: /save summary/i });
+    await user.click(save);
+    await waitFor(() => expect(save).toHaveAttribute("aria-busy", "true"));
+
+    expect(save).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+
+    expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+  });
+
+  it("sends nothing when a BLOCKED Save is activated from the keyboard", async () => {
+    // The other half of aria-disabled, and the one the browser used to enforce
+    // for free. Before this change a blocked Save carried the `disabled`
+    // attribute and could not be activated at all; now nothing but the guard
+    // stands between an Enter key and a request the draft is not ready for.
+    const fetchStub = stubFetch(() => jsonResponse(baseReport));
+    const user = await openSummary(); // draft untouched, so Save is blocked
+
+    const save = screen.getByRole("button", { name: /save summary/i });
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    // Blocked is not busy. Saying it is would be a lie to a screen reader, and
+    // without this assertion `aria-busy={blocked || isPending}` measures green.
+    expect(save).not.toHaveAttribute("aria-busy", "true");
+
+    save.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+
+    expect(fetchStub.calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+    expect(save).toHaveFocus();
+  });
+
+  it("dims a blocked Save and leaves a busy one at full contrast", async () => {
+    // These two classes are what `disabled:opacity-50` and
+    // `disabled:pointer-events-none` on the base button used to provide. They
+    // are now written by hand, so nothing but this pins them: dropping
+    // opacity-50 leaves a blocked control looking fully live, and adding it to
+    // the busy branch undoes the sunlit-jobsite reasoning the finding delete
+    // records. Both mutants survived every other test in the repo.
+    stubFetch(() => pendingForever());
+    const user = await openSummary();
+    const save = screen.getByRole("button", { name: /save summary/i });
+
+    expect(save).toHaveClass("opacity-50");
+    expect(save).toHaveClass("pointer-events-none");
+
+    await user.type(screen.getByRole("textbox"), " Now cured.");
+    expect(save).not.toHaveClass("opacity-50");
+    expect(save).not.toHaveClass("pointer-events-none");
+
+    await user.click(save);
+    await waitFor(() => expect(save).toHaveAttribute("aria-busy", "true"));
+    expect(save).toHaveClass("pointer-events-none");
+    expect(save).not.toHaveClass("opacity-50");
   });
 
   it("keeps focus when the save fails, so the PM is standing on the retry", async () => {
@@ -392,11 +458,16 @@ describe("the filter bar's unavailable notices", () => {
 
     // The explanation must survive the whole recheck. Nothing has succeeded, so
     // nothing has changed about what the PM can do.
-    await waitFor(() =>
-      expect(
-        queryClient.getQueryState(getListProjectsQueryKey())?.fetchStatus,
-      ).toBe("fetching"),
-    );
+    await waitFor(() => {
+      const state = queryClient.getQueryState(getListProjectsQueryKey());
+      expect(state?.fetchStatus).toBe("fetching");
+      // THE HAZARD ITSELF, asserted rather than assumed. `status` dropping back
+      // to "pending" on a data-less refetch is the whole reason `isError` was
+      // wrong. Without this line, a React Query release that stopped doing it
+      // would leave both of these tests passing while proving nothing, and they
+      // are the only thing pinning `errorUpdateCount`.
+      expect(state?.status).toBe("pending");
+    });
     expect(screen.getByText(/project list unavailable/i)).toBeInTheDocument();
   });
 
@@ -438,6 +509,38 @@ describe("the filter bar's unavailable notices", () => {
     expect(screen.getByText(/owner list unavailable/i)).toBeInTheDocument();
   });
 
+  it("keeps a list that already loaded when a later refresh fails, and says nothing", async () => {
+    // The deliberate other half of the fix, pinned so it reads as a decision
+    // rather than an oversight. A failure AFTER a successful load leaves the
+    // list on screen and shows no notice: the PM can still pick from it, and
+    // "unavailable" over a working dropdown would be the lie.
+    let projectCalls = 0;
+    stubFetch((url) => {
+      if (url.startsWith("/api/auth/me"))
+        return jsonResponse({ user: { id: 3, name: "Dana Cruz" } });
+      if (url.startsWith("/api/projects")) {
+        projectCalls += 1;
+        return projectCalls === 1
+          ? jsonResponse([
+              { id: 1, name: "Perry's - Katy", created_at: "2026-07-01" },
+            ])
+          : errorResponse(500);
+      }
+      if (url.startsWith("/api/reports/owners"))
+        return jsonResponse({ owners: [], has_unowned: false });
+      return jsonResponse([]);
+    });
+    const { queryClient } = renderBar();
+
+    await waitFor(() => expect(projectCalls).toBe(1));
+    expect(screen.queryByText(/project list unavailable/i)).toBeNull();
+
+    await queryClient.refetchQueries({ queryKey: getListProjectsQueryKey() });
+
+    await waitFor(() => expect(projectCalls).toBe(2));
+    expect(screen.queryByText(/project list unavailable/i)).toBeNull();
+  });
+
   it("drops the notice once the list actually arrives", async () => {
     stubProjectsFailing(() =>
       jsonResponse([
@@ -464,26 +567,45 @@ describe("the sweep stays complete", () => {
   // assertion can cover a control that has not been written yet. It names the
   // file and line so a failure is actionable rather than a puzzle.
   //
-  // THE DISCRIMINATOR IS THE SPINNER, and picking it took a second attempt. The
-  // obvious rule, "no button in this file carries `disabled`", is wrong: most of
-  // them switch off because a DIFFERENT control was pressed, which is the form
-  // locking itself while it saves. Nobody is touching those at that moment, so
-  // `disabled` is right there and keeps them out of the tab order, which is what
-  // a temporarily locked form should do.
+  // IT WALKS EVERY COMPONENT, and the first version did not. It read
+  // `report-editors.tsx` alone, which measured green while the single worst
+  // instance in the product sat untouched: the Generate Report button in
+  // `pages/home.tsx`, whose wait is a video upload plus a Gemini analysis
+  // rather than a save. A scan scoped to the file you happened to be editing
+  // reports on your edit, not on the rule. Found by the review, not by the
+  // scan itself, which is the whole argument for widening it.
   //
-  // A button that renders `Loader2` is exactly the set that started the thing
-  // being waited on. It is therefore the set holding focus at the moment the
-  // state flips, and the set that must never carry `disabled`. The one control
-  // in this file that was already fixed by hand, the finding delete, satisfies
-  // this rule without being changed, which is the evidence that the rule
-  // describes the existing decision rather than inventing a new one.
+  // THE DISCRIMINATOR IS THE SPINNER, and picking it took a second attempt. The
+  // obvious rule, "no button carries `disabled`", is wrong: most of them switch
+  // off because a DIFFERENT control was pressed, which is the form locking
+  // itself while it saves. Nobody is touching those, so `disabled` is right
+  // there and keeps them out of the tab order, which is what a temporarily
+  // locked form should do.
+  //
+  // A button that renders `Loader2` is very nearly the set that started the
+  // thing being waited on, and therefore the set holding focus when the state
+  // flips. "Very nearly" is why the exception list below exists rather than
+  // being pretended away.
   const here = path.dirname(fileURLToPath(import.meta.url));
   // path.join rather than `new URL("./x", import.meta.url)`, and that is not a
   // style choice. Vite statically rewrites the second form into an ASSET url
   // during transform, so `fileURLToPath` is handed something that is not a file
   // url and throws "The URL must be of scheme file" before a single assertion
   // runs. `custom-property-syntax.test.ts` already uses this shape.
-  const source = readFileSync(path.join(here, "report-editors.tsx"), "utf8");
+  const srcRoot = path.resolve(here, "..");
+
+  /**
+   * The one button whose spinner is NOT press-started, named rather than
+   * silently excluded by a narrower rule.
+   *
+   * `project-picker.tsx`'s trigger is switched off while the projects query
+   * loads ON MOUNT. Nobody is touching it at that moment, so it takes no one's
+   * place away, and it is disabled from its very first render rather than
+   * under a finger. Converting it would also be a real regression rather than a
+   * neutral change: it is a Radix `PopoverTrigger`, and `aria-disabled` leaves
+   * it clickable, so it would open an empty list.
+   */
+  const ALLOWED = new Set(["components/project-picker.tsx"]);
 
   /** Every `<Button …>…</Button>`, as source, with the line it opens on. */
   function buttonBlocks(text: string): { line: number; body: string }[] {
@@ -492,11 +614,17 @@ describe("the sweep stays complete", () => {
     for (;;) {
       const open = text.indexOf("<Button", from);
       if (open === -1) break;
+      // `<ButtonProps` is not a `<Button`. Without this the tokenizer counted
+      // the type import in retry-button.tsx as an element and the "found them
+      // all" check failed on a file with nothing wrong with it.
+      if (/[A-Za-z0-9_]/.test(text[open + "<Button".length] ?? "")) {
+        from = open + "<Button".length;
+        continue;
+      }
       const close = text.indexOf("</Button>", open);
       // A Button with no closing tag would silently drop out of the scan, so
       // stop loudly instead of measuring a subset and reporting a pass.
-      if (close === -1)
-        throw new Error("unclosed <Button> in report-editors.tsx");
+      if (close === -1) throw new Error("unclosed <Button> in scanned source");
       blocks.push({
         line: text.slice(0, open).split("\n").length,
         body: text.slice(open, close),
@@ -506,27 +634,129 @@ describe("the sweep stays complete", () => {
     return blocks;
   }
 
-  it("finds every button in the file, and none nested inside another", () => {
-    // The scan below is only as good as this. If `<Button` ever appears inside
-    // another one, the slice above swallows the inner block and the offender
-    // check silently stops covering it.
-    const blocks = buttonBlocks(source);
-    expect(blocks.length).toBe(source.split("<Button").length - 1);
-    for (const block of blocks) {
-      expect(block.body.slice(1).includes("<Button")).toBe(false);
+  /** Every component source under src/, excluding tests and the vendored fork. */
+  function componentFiles(): string[] {
+    const out: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          // components/ui is a vendored shadcn fork. A re-vendor resets it, so
+          // a rule enforced there would be undone without anyone editing it,
+          // which is the same reason CLAUDE.md keeps the touch floor at the
+          // call sites.
+          if (entry.name === "ui") continue;
+          walk(full);
+        } else if (
+          entry.name.endsWith(".tsx") &&
+          !entry.name.endsWith(".test.tsx")
+        ) {
+          out.push(full);
+        }
+      }
+    };
+    walk(srcRoot);
+    return out;
+  }
+
+  const rel = (file: string) => path.relative(srcRoot, file);
+
+  function offenders(): string[] {
+    return componentFiles()
+      .filter((file) => !ALLOWED.has(rel(file)))
+      .flatMap((file) =>
+        buttonBlocks(readFileSync(file, "utf8"))
+          .filter(
+            (b) => b.body.includes("Loader2") && /\sdisabled=/.test(b.body),
+          )
+          .map((b) => `${rel(file)}:${b.line}`),
+      );
+  }
+
+  it("scans more than one file, and finds the buttons in them", () => {
+    // The scan below is worthless if the walker returns nothing. This is the
+    // assertion that would have caught the first version, which was correct
+    // about `report-editors.tsx` and blind to every other file.
+    const files = componentFiles();
+    expect(files.length).toBeGreaterThan(10);
+    expect(files.map(rel)).toContain("pages/home.tsx");
+    expect(files.map(rel)).toContain("components/report-editors.tsx");
+    const total = files.reduce(
+      (n, f) => n + buttonBlocks(readFileSync(f, "utf8")).length,
+      0,
+    );
+    expect(total).toBeGreaterThan(20);
+    // The scan is only meaningful if it reaches the file whose miss motivated
+    // widening it, and finds a real control there.
+    const homeButtons = buttonBlocks(
+      readFileSync(path.join(srcRoot, "pages/home.tsx"), "utf8"),
+    );
+    expect(homeButtons.length).toBeGreaterThan(0);
+  });
+
+  it("finds every button in a file, and none nested inside another", () => {
+    for (const file of componentFiles()) {
+      const text = readFileSync(file, "utf8");
+      const blocks = buttonBlocks(text);
+      // Counted with the SAME token rule the walker uses, or this assertion
+      // fails on a file whose only sin is importing `ButtonProps`.
+      const opens = text.match(/<Button(?![A-Za-z0-9_])/g)?.length ?? 0;
+      expect(blocks.length).toBe(opens);
+      for (const block of blocks) {
+        expect(block.body.slice(1).includes("<Button")).toBe(false);
+      }
     }
   });
 
   it("no button that shows a spinner switches itself off with `disabled`", () => {
-    const offenders = buttonBlocks(source)
-      .filter((b) => b.body.includes("Loader2") && /\sdisabled=/.test(b.body))
-      .map((b) => `report-editors.tsx:${b.line}`);
+    expect(offenders()).toEqual([]);
+  });
 
-    expect(offenders).toEqual([]);
+  it("every button switched off with aria-disabled also refuses a press", () => {
+    // The CONVERSE of the rule above, and the half a negative-only scan cannot
+    // cover. `aria-disabled` is advice to assistive technology and stops
+    // nothing on its own, so a button carrying it with no way to refuse is
+    // switched off in name only: it still fires on a tap and on Enter.
+    //
+    // TWO SHAPES ARE LEGITIMATE and the first version of this check knew only
+    // one, so it reported four false positives on correct code. A `type="submit"`
+    // button does not refuse in its own onClick, because its guard belongs in
+    // the form's onSubmit, which is also the only place that catches the Enter
+    // key from inside a text field. login.tsx and rename-project.tsx are both
+    // that shape and both document it.
+    const missing: string[] = [];
+    for (const file of componentFiles()) {
+      for (const b of buttonBlocks(readFileSync(file, "utf8"))) {
+        if (!/\saria-disabled=/.test(b.body)) continue;
+        const refuses =
+          /\breturn;/.test(b.body) || /type="submit"/.test(b.body);
+        if (!b.body.includes("pointer-events-none") || !refuses) {
+          missing.push(`${rel(file)}:${b.line}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("the converse check can see a button that cannot refuse", () => {
+    // Same reason the offender probe exists: a check that matches nothing
+    // passes for the wrong reason. Assembled at run time so it is not itself
+    // scanned.
+    const naked = [
+      "<Button",
+      `  ${"aria-dis" + "abled"}={isPending}`,
+      "</Button>",
+    ].join("\n");
+    const b = buttonBlocks(naked)[0];
+    expect(/\saria-disabled=/.test(b.body)).toBe(true);
+    expect(b.body.includes("pointer-events-none")).toBe(false);
+    expect(/\breturn;/.test(b.body) || /type="submit"/.test(b.body)).toBe(
+      false,
+    );
   });
 
   it("the scan can actually see an offender", () => {
-    // Otherwise the test above passes on a scan that matches nothing at all,
+    // Otherwise the tests above pass on a scan that matches nothing at all,
     // which is this project's most repeated defect. The broken form is
     // assembled at run time rather than written as a literal, so nothing in
     // this file is itself an offender and no real rule is weakened by it.
@@ -557,5 +787,26 @@ describe("the sweep stays complete", () => {
       (b) => b.body.includes("Loader2") && /\sdisabled=/.test(b.body),
     );
     expect(found).toEqual([]);
+  });
+
+  it("the allowlist holds exactly one entry, and growing it is deliberate", () => {
+    // An escape hatch nobody guards is not an exception, it is an off switch.
+    // Measured: adding `pages/home.tsx` to ALLOWED silenced the scan on the
+    // worst control in the product and every test still passed. Pinning the set
+    // means widening it fails here first and has to be argued for in the same
+    // commit.
+    expect([...ALLOWED]).toEqual(["components/project-picker.tsx"]);
+  });
+
+  it("the allowlisted file would otherwise be flagged", () => {
+    // An exception that no longer applies is worse than no exception, because
+    // it silently exempts whatever the file becomes. If project-picker's
+    // trigger stops carrying `disabled` next to a spinner, this fails and the
+    // entry gets deleted rather than quietly outliving its reason.
+    const picker = path.join(srcRoot, "components/project-picker.tsx");
+    const flagged = buttonBlocks(readFileSync(picker, "utf8")).filter(
+      (b) => b.body.includes("Loader2") && /\sdisabled=/.test(b.body),
+    );
+    expect(flagged.length).toBe(1);
   });
 });

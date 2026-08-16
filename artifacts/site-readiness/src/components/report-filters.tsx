@@ -230,6 +230,16 @@ export function ReportFiltersBar({
   // rather than a latch in state: it is already the count React Query keeps for
   // this, and a `useState` mirror of it would need its own reset path on every
   // route that remounts this bar.
+  //
+  // THE OTHER HALF IS A DELIBERATE BEHAVIOUR CHANGE, recorded here so nobody
+  // reads it as an oversight and reverts to `isError`. Once a list has loaded
+  // successfully, a LATER failed refetch no longer shows the notice: the
+  // `data === undefined` half is false, so the dropdown keeps offering the list
+  // it already has. That is the right outcome. The PM can still pick from it,
+  // and the only thing they lose is a jobsite created in the last few minutes.
+  // Saying "unavailable" over a list that is visibly on screen and working
+  // would be the lie. The notice is for the case where there is nothing to
+  // choose from at all.
   const ownersFailed =
     ownersQuery.data === undefined && ownersQuery.errorUpdateCount > 0;
   const projectsFailed =

@@ -29,6 +29,7 @@ import { ReportFiltersBar } from "@/components/report-filters";
 import { ReportList } from "@/components/report-list";
 import { ManageProjectsSection } from "@/components/manage-projects";
 import { useCurrentUser } from "@/lib/auth";
+import { cn } from "@/lib/utils";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
 import {
   EMPTY_FILTERS,
@@ -486,24 +487,79 @@ export function Home() {
 
                   <div className="mt-8">
                     <Button
-                      className="w-full h-14 text-base font-bold tracking-widest uppercase rounded-none"
-                      onClick={handleGenerate}
-                      disabled={
+                      className={cn(
+                        "w-full h-14 text-base font-bold tracking-widest uppercase rounded-none",
+                        (blockedReason !== null ||
+                          generateMutation.isPending) &&
+                          "pointer-events-none",
+                        // Restores what `disabled:opacity-50` used to paint,
+                        // for the blocked case only. The busy case keeps full
+                        // contrast on purpose: the spinner and "Analyzing Site
+                        // Data" carry that signal, and dimming is invisible on
+                        // a sunlit jobsite phone.
+                        blockedReason !== null &&
+                          !generateMutation.isPending &&
+                          "opacity-50",
+                      )}
+                      onClick={() => {
+                        // The guard that replaces `disabled`.
+                        // pointer-events-none stops a second tap, but a
+                        // keyboard Enter reaches this handler regardless.
+                        if (
+                          blockedReason !== null ||
+                          generateMutation.isPending
+                        ) {
+                          return;
+                        }
+                        handleGenerate();
+                      }}
+                      // THE LONGEST WAIT IN THE PRODUCT, and therefore the most
+                      // damaging place to carry `disabled`. A disabled element
+                      // cannot hold focus, so the tap that starts a report used
+                      // to hand focus back to <body> for the whole upload and
+                      // Gemini analysis, which on jobsite cellular is minutes,
+                      // not seconds. A PM on a phone or a screen reader spent
+                      // all of it at the top of the document.
+                      //
+                      // This one was missed by the first pass of the sweep,
+                      // which scanned `report-editors.tsx` alone. The scan in
+                      // in-flight-focus.test.tsx now walks every component, for
+                      // exactly that reason.
+                      aria-disabled={
                         blockedReason !== null || generateMutation.isPending
                       }
+                      // Only the in-flight half is "busy". A Generate that is
+                      // switched off because no video is attached is not
+                      // working on anything.
+                      aria-busy={generateMutation.isPending}
                       aria-describedby={
                         blockedReason ? "generate-blocked-reason" : undefined
                       }
                     >
                       {generateMutation.isPending ? (
                         <>
-                          <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-                          Analyzing Site Data...
+                          {/* motion-reduce and aria-hidden to match every other
+                              spinner in this product. This one predates the
+                              rule and was the only one without them: it spun
+                              for a PM who asked the operating system to stop
+                              animations, and it was announced as an image with
+                              no name beside a label that already says what is
+                              happening. */}
+                          <Loader2
+                            className="mr-2 h-5 w-5 animate-spin motion-reduce:animate-none"
+                            aria-hidden="true"
+                          />
+                          {/* A real ellipsis, matching Saving…, Checking… and
+                              Adding… in the editors. */}
+                          Analyzing Site Data…
                         </>
                       ) : (
                         <>
                           Generate Report{" "}
-                          <ArrowRight className="ml-2 h-5 w-5" />
+                          <ArrowRight
+                            className="ml-2 h-5 w-5"
+                            aria-hidden="true"
+                          />
                         </>
                       )}
                     </Button>
