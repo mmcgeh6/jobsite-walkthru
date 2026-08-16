@@ -191,3 +191,47 @@ export async function normalizePhoto(input: Buffer): Promise<Buffer | null> {
     .jpeg({ quality: JPEG_QUALITY })
     .toBuffer();
 }
+
+/**
+ * The MIME types a client can send that name a format this server accepts.
+ *
+ * Only ever compared against the CLAIMED type, and only to decide what to say
+ * in a rejection. Nothing is admitted on the strength of it: what a file is
+ * comes from `sniffPhotoFormat` reading the bytes, and that does not change.
+ */
+const CLAIMS_AN_ACCEPTED_FORMAT = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/heic",
+  "image/heif",
+]);
+
+/**
+ * What to tell a project manager when their photo will not open. Card 86bb9ap6n.
+ *
+ * THE OLD SENTENCE CONTRADICTED ITSELF IN ITS MOST COMMON CASE. It read `That
+ * file is not a photo this server can read (received "image/heic"). JPEG, PNG
+ * and HEIC are accepted.` An iPhone shoots HEIC by default, so the flagship
+ * rejection told a PM in one breath that their HEIC was unreadable and that
+ * HEIC is accepted. Both halves were true and the sentence was still nonsense,
+ * because the real cause is neither: the file was LABELLED a format we take and
+ * its contents did not decode.
+ *
+ * So the accepted-formats list is now printed only when it is the actual
+ * explanation, which is when the claimed type is not one we take. When the
+ * claim IS one we take, naming the list is the contradiction, and what the PM
+ * needs instead is to know the file itself is the problem.
+ *
+ * The claimed type is still quoted in both branches, and still as a claim
+ * rather than as fact, because "invalid file" is not something a PM standing in
+ * a half-built warehouse can act on. Truncation stays the caller's job; this
+ * returns the sentence, not a bounded one.
+ */
+export function photoRejectionMessage(claimedType: string | undefined): string {
+  const claim = claimedType?.trim() ? claimedType.trim() : "unknown";
+  if (CLAIMS_AN_ACCEPTED_FORMAT.has(claim.toLowerCase())) {
+    return `That photo could not be opened. It arrived as "${claim}", which is a format we accept, but the file itself did not decode, so it may be damaged or only partly uploaded.`;
+  }
+  return `That file could not be opened as a photo. It arrived as "${claim}". JPEG, PNG and HEIC are accepted.`;
+}

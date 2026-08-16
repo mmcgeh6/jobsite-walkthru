@@ -1732,7 +1732,9 @@ export function AddFindingSection({ report }: { report: Report }) {
   const sectionLabelId = useId();
   const reasonId = useId();
   const proofreadLabelId = useId();
+  const problemId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const photoControlRef = useRef<HTMLButtonElement | null>(null);
   const staleNoticeRef = useRef<HTMLDivElement | null>(null);
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
@@ -1782,6 +1784,32 @@ export function AddFindingSection({ report }: { report: Report }) {
   useEffect(() => {
     if (reviewing) proofreadHeadingRef.current?.focus();
   }, [reviewing]);
+
+  /**
+   * The server's photo rejection, or null. Card 86bb9ap6n.
+   *
+   * Read once, here, because three separate things now depend on it: what the
+   * box says, how it is coloured, and whether focus moves. Computing it three
+   * times is how two of them end up disagreeing.
+   */
+  const photoRejected =
+    isError && !isConflict(error) ? actionableRejection(error) : null;
+
+  /**
+   * SEND THE PM BACK TO THE CONTROL THAT FIXES IT.
+   *
+   * The rejection renders below all six fields and the photo control is the
+   * first one, so on a 390px phone the remedy is a screen away from the reason
+   * with nothing connecting them. This app has already shipped that exact
+   * shape once: a button whose only visible effect was scrolled off screen.
+   *
+   * Focus rather than scrollIntoView, because focus does both jobs: it brings
+   * the control into view AND tells a screen reader user where they now are.
+   * It is also why the box carries no `role="alert"` in this case; see there.
+   */
+  useEffect(() => {
+    if (photoRejected) photoControlRef.current?.focus();
+  }, [photoRejected]);
 
   // Same reasoning for the stale notice. It appears in response to a tap that
   // did NOT save, so a PM who cannot see it is left believing their finding
@@ -1954,10 +1982,16 @@ export function AddFindingSection({ report }: { report: Report }) {
             <Button
               type="button"
               variant="ghost"
+              ref={photoControlRef}
               onClick={() => set({ photo: null })}
               disabled={isPending}
               className="rounded-none min-h-11 min-w-11 touch-manipulation"
               aria-label={`Remove photo ${draft.photo.name}`}
+              // Only while a photo rejection is on screen. Pointing at a box
+              // that is not rendered would leave a dangling reference, which
+              // some screen readers read as an empty description and others
+              // skip, and neither is what a PM needs from this button normally.
+              aria-describedby={photoRejected ? problemId : undefined}
             >
               <Trash2 className="w-4 h-4" aria-hidden="true" />
             </Button>
@@ -2069,8 +2103,38 @@ export function AddFindingSection({ report }: { report: Report }) {
       <div className="mt-4 space-y-2">
         {isError && (
           <div
-            role="alert"
-            className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 break-words"
+            id={problemId}
+            // NO role="alert" when the photo was rejected, because focus moves
+            // into the photo control in the same commit and that control's
+            // aria-describedby points here. An assertive region on top of a
+            // focus move either speaks twice or is cut off by it. Exactly the
+            // correction already made on the report delete and the finding
+            // delete; this is the third instance of the same pattern.
+            //
+            // Every OTHER failure in this box leaves focus where it is, so the
+            // live region is the only thing that speaks and it stays.
+            role={photoRejected ? undefined : "alert"}
+            // A handle for scripts/mobile-gate.mjs, which measures this box's
+            // contrast in a real browser. Only present on the rejection branch,
+            // so the gate cannot accidentally measure the amber conflict box
+            // and report a pass for a palette it never looked at. Not a
+            // Tailwind class, so nothing here reaches the stylesheet.
+            data-refused-photo-message={photoRejected ? "" : undefined}
+            className={`text-sm font-medium border-2 p-3 break-words ${
+              // Amber where the PM can carry on and put it right, the
+              // destructive palette where they must change something first.
+              // A refused photo cannot be retried as it is: pressing Add
+              // finding again sends the same bytes and gets the same answer,
+              // which is the definition of a stop rather than a caution.
+              // NOT `text-destructive` on the destructive tint. Measured in a
+              // real browser at 3.238 against a 4.5 floor, because a red
+              // foreground on a 10% red ground is two shades of the same hue.
+              // The two delete confirmations already avoid it the same way:
+              // destructive border and ground, ordinary foreground text.
+              isConflict(error)
+                ? "border-amber-600 bg-amber-50 dark:bg-amber-950/40"
+                : "border-destructive bg-destructive/10"
+            }`}
           >
             {isConflict(error) ? (
               // No "load their version" here, unlike the edit path: this
@@ -2202,7 +2266,23 @@ export function AddFindingSection({ report }: { report: Report }) {
                 });
             }}
             disabled={save.kind !== "ready" || isPending || checking}
-            aria-describedby={save.kind === "blocked" ? reasonId : undefined}
+            // Two things can describe this button and only one is ever true at
+            // a time: the save is blocked BEFORE a request goes out, and the
+            // photo was refused AFTER one came back. Joining both ids would be
+            // wrong rather than merely redundant, since `blocked` means the
+            // button is disabled and there is no rejection to explain.
+            //
+            // The rejection half exists because the box announces itself once,
+            // when it mounts. A PM on a screen reader who tabs away and back
+            // then hears "Add finding, button" with nothing about why the last
+            // attempt failed.
+            aria-describedby={
+              save.kind === "blocked"
+                ? reasonId
+                : photoRejected
+                  ? problemId
+                  : undefined
+            }
             className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation"
           >
             {(isPending || checking) && (

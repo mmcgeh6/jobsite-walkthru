@@ -107,6 +107,30 @@ const postCall = (fetchStub: FetchStub) =>
 const proofreadCall = (fetchStub: FetchStub) =>
   fetchStub.calls.find((c) => c.method === "POST" && isProofread(c.url));
 
+/** The remove control, which is what the file input becomes once a photo is picked. */
+const photoControl = () =>
+  screen.getByRole("button", { name: /remove photo/i });
+
+/**
+ * The problem box, found the way a screen reader finds it.
+ *
+ * Card 86bb9ap6n moved focus into the photo control when the server refuses a
+ * photo, and dropped `role="alert"` on that branch for the reason the two
+ * delete confirmations already document: an assertive region on top of a focus
+ * move either speaks twice or is cut off by it. So the box is no longer
+ * reachable by role, and `aria-describedby` is not a substitute path to it, it
+ * IS the mechanism now. Reading it through the relationship means these tests
+ * fail if the wiring breaks, rather than falling back to a text search that
+ * would pass with the box orphaned.
+ */
+const describedMessage = (control: HTMLElement): HTMLElement => {
+  const id = control.getAttribute("aria-describedby");
+  expect(id, "control carries no aria-describedby").toBeTruthy();
+  const node = document.getElementById(id!.split(/\s+/)[0]);
+  expect(node, `no element with id ${id}`).not.toBeNull();
+  return node!;
+};
+
 describe("AddFindingSection", () => {
   it("starts collapsed, so it does not push the findings off a phone screen", () => {
     arrange();
@@ -295,7 +319,10 @@ describe("AddFindingSection", () => {
       screen.getAllByRole("button", { name: /add finding/i })[0],
     );
 
-    const alert = await screen.findByRole("alert");
+    // Read through the photo control's description rather than by role: card
+    // 86bb9ap6n moved focus here and dropped the live region on this branch.
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    const alert = describedMessage(photoControl());
     expect(alert).toHaveTextContent(/not a photo this server can read/i);
     expect(alert).toHaveTextContent(/JPEG, PNG and HEIC are accepted/i);
     // The generic line must be gone, not merely joined. "Try again" alongside
@@ -360,7 +387,8 @@ describe("AddFindingSection", () => {
       screen.getAllByRole("button", { name: /add finding/i })[0],
     );
 
-    const alert = await screen.findByRole("alert");
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    const alert = describedMessage(photoControl());
     const rejection = alert.querySelector("p")!.textContent!;
     expect(rejection).toHaveLength(300);
     expect(rejection.endsWith("…")).toBe(true);
@@ -1006,5 +1034,99 @@ describe("AddFindingSection, spelling check", () => {
       .map((c) => c.form?.title);
     // Never "outletss".
     expect(bodies).toEqual(["Three outlets missing", "Three outlets missing"]);
+  });
+});
+
+/**
+ * Card 86bb9ap6n. What a PM sees and hears when the server refuses their photo.
+ *
+ * The message itself already survives (card 86bb0vk99). What did not was
+ * everything around it: the box was styled as a caution rather than a stop, the
+ * reason was unreachable once focus had moved on, and on a 390px screen it
+ * rendered below all six fields while the control that fixes it is the first
+ * one, with nothing bringing the PM back to it.
+ */
+describe("AddFindingSection, a photo the server refuses", () => {
+  const REJECTION =
+    'That photo could not be opened. It arrived as "image/heic", which is a format we accept, but the file itself did not decode, so it may be damaged or only partly uploaded.';
+
+  const rejectAndSubmit = async () => {
+    arrange(() =>
+      jsonResponse(
+        { error: REJECTION, code: "photo_not_readable" },
+        { status: 400 },
+      ),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.upload(screen.getByLabelText(/photo/i), photoFile());
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+    return user;
+  };
+
+  it("puts the PM back on the control that fixes it", async () => {
+    await rejectAndSubmit();
+    // Focus, not scrollIntoView: it moves the viewport on a phone AND tells a
+    // screen reader user where they now are. jsdom has no layout, so a scroll
+    // assertion here could only ever check that a stub was called.
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+  });
+
+  it("makes the reason the description of that control", async () => {
+    await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    expect(describedMessage(photoControl())).toHaveTextContent(
+      /did not decode/i,
+    );
+  });
+
+  it("does not announce it twice, because focus moves to it", async () => {
+    await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    // The same correction as the two delete confirmations in this app: an
+    // assertive region on top of a focus move either speaks twice or is cut off
+    // by the move. The description carries it instead.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("is still reachable from the submit button after focus has moved on", async () => {
+    await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    // Tabbing back to "Add finding" must not announce a bare button with no
+    // trace of why the last attempt failed.
+    const submit = screen.getAllByRole("button", { name: /add finding/i })[0];
+    expect(describedMessage(submit)).toHaveTextContent(/did not decode/i);
+  });
+
+  it("is styled as a stop, not as a caution", async () => {
+    await rejectAndSubmit();
+    await waitFor(() => expect(photoControl()).toHaveFocus());
+    const box = describedMessage(photoControl());
+    // This file already draws the line: amber where the PM can carry on, the
+    // destructive palette where they must change something. A refused photo
+    // cannot be retried as it is.
+    expect(box.className).toMatch(/destructive/);
+    expect(box.className).not.toMatch(/amber/);
+  });
+
+  it("leaves the conflict case alone: still a caution, still announced", async () => {
+    // The other branch of the same box, pinned so the change above cannot
+    // quietly restyle a conflict or take away its announcement. Nothing moves
+    // focus here, so the live region is still the only thing that speaks.
+    arrange(() =>
+      jsonResponse({ error: "Report was modified" }, { status: 409 }),
+    );
+    const user = await openForm();
+    await fillRequired(user);
+    await user.click(
+      screen.getAllByRole("button", { name: /add finding/i })[0],
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/somebody else edited this report/i);
+    expect(alert.className).toMatch(/amber/);
+    expect(alert.className).not.toMatch(/destructive/);
   });
 });

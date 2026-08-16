@@ -423,7 +423,13 @@ describe("POST /:reportId/findings, the photo", () => {
     expect(res.status).toBe(400);
     // The message has to be actionable. "Invalid file" tells a PM standing in a
     // half-built warehouse nothing they can do next.
-    expect(res.body.error).toMatch(/JPEG, PNG and HEIC/);
+    //
+    // supertest infers `image/jpeg` from the .jpg name, so this is the case
+    // card 86bb9ap6n was about: a file CLAIMING a format we accept whose bytes
+    // are something else. Reciting the accepted formats at it was the
+    // contradiction, so the sentence must explain the file instead.
+    expect(res.body.error).toMatch(/did not decode/);
+    expect(res.body.error).not.toMatch(/JPEG, PNG and HEIC are accepted/);
     // And the machine-readable half, which is what the web app actually gates
     // on. Without it the app cannot tell this apart from `Invalid report ID` on
     // the same route, and would tell the PM to replace a photo that was never
@@ -431,6 +437,27 @@ describe("POST /:reportId/findings, the photo", () => {
     // string lives in another package, so an assertion on each side is what
     // keeps them honest.
     expect(res.body.code).toBe("photo_not_readable");
+    expect(insertValues).toHaveLength(0);
+    expect(stagedFiles()).toEqual([]);
+  });
+
+  it("DOES name the accepted formats when the file never claimed to be one", async () => {
+    arrangeSuccess();
+
+    // The branch the assertion above used to cover. A PM who picked the wrong
+    // thing out of the file browser needs the list; only a file claiming to be
+    // a photo already gets the other sentence. Both branches reach the route,
+    // so neither can be left to the unit test alone.
+    const res = await post().attach(
+      "photo",
+      Buffer.from("PK this is a zip, not a photo"),
+      { filename: "site.zip", contentType: "application/zip" },
+    );
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("photo_not_readable");
+    expect(res.body.error).toMatch(/JPEG, PNG and HEIC are accepted/);
+    expect(res.body.error).toContain("application/zip");
     expect(insertValues).toHaveLength(0);
     expect(stagedFiles()).toEqual([]);
   });

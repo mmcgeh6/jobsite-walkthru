@@ -5,6 +5,7 @@ import sharp from "sharp";
 import {
   sniffPhotoFormat,
   normalizePhoto,
+  photoRejectionMessage,
   MAX_EDGE_PX,
 } from "./photo-normalizer";
 
@@ -216,3 +217,57 @@ if (!hasHeicFixture) {
       `The HEIC path is the reason this module exists; see the comment above this warning.`,
   );
 }
+
+describe("photoRejectionMessage", () => {
+  // Card 86bb9ap6n. The defect was a sentence that contradicted itself, so
+  // every test here reads the whole sentence rather than checking a fragment is
+  // present. A `toContain("HEIC")` passes on both the fixed wording and the
+  // broken one.
+  const ACCEPTED_CLAIMS = [
+    "image/heic",
+    "image/heif",
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+  ];
+
+  it.each(ACCEPTED_CLAIMS)(
+    "does not recite the accepted formats back at a file claiming %s",
+    (claim) => {
+      const message = photoRejectionMessage(claim);
+      expect(message).toContain(claim);
+      // The contradiction, stated as the thing that must not happen: the
+      // sentence must not both refuse this file and list its claimed format as
+      // acceptable.
+      expect(message).not.toMatch(/JPEG, PNG and HEIC are accepted/);
+      // and it must say what IS wrong, or it is a refusal with no reason.
+      expect(message).toMatch(/did not decode/);
+    },
+  );
+
+  it("is case insensitive about the claimed type, which is client supplied", () => {
+    // A client is free to send "IMAGE/HEIC"; the contradiction would come back
+    // if the comparison were exact.
+    expect(photoRejectionMessage("IMAGE/HEIC")).not.toMatch(
+      /JPEG, PNG and HEIC are accepted/,
+    );
+  });
+
+  it("DOES name the accepted formats when the claim is not one of them", () => {
+    // The other half. Removing the list entirely would fix the contradiction
+    // and take the only actionable information with it.
+    const message = photoRejectionMessage("application/zip");
+    expect(message).toContain("application/zip");
+    expect(message).toContain("JPEG, PNG and HEIC are accepted");
+  });
+
+  it("says something usable when the client sent no type at all", () => {
+    for (const missing of [undefined, "", "   "]) {
+      const message = photoRejectionMessage(missing);
+      expect(message).toContain('"unknown"');
+      // An absent type is not a claim to an accepted format, so the list is the
+      // right thing to show.
+      expect(message).toContain("JPEG, PNG and HEIC are accepted");
+    }
+  });
+});
