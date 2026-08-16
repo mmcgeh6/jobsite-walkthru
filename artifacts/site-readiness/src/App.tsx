@@ -65,9 +65,15 @@ export const queryClient = new QueryClient({
       // for.
       if (query.queryKey[0] === ME_QUERY_KEY) {
         if (!isSettledClientError(error)) return;
-        // Tell the session watcher WHICH answer this was, before the write
-        // below erases the evidence. Only a 401 means the session ended; a 403
-        // is a disabled account or a proxy, and must not be described as one.
+        // Tell the session watcher WHICH answer this was. Only a 401 means the
+        // session ended; a 403 is a disabled account or a proxy, and must not
+        // be described as one.
+        //
+        // The order relative to the write below does NOT matter, and an earlier
+        // version of this comment claimed it did. `setQueryData` does not fire
+        // `onSuccess`, and `{ user: null }` would fail its `if (user)` test
+        // anyway. A claimed ordering with no test behind it is the shape that
+        // gets tidied away by the next reader who measures it correctly.
         noteProbeAnswer(statusOf(error));
         queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: null });
         return;

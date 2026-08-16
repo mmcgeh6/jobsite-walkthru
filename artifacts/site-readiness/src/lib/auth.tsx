@@ -331,12 +331,20 @@ export function noteProbeAnswer(status: number | undefined): void {
   // and resurrect a message the person already moved past.
   tabUserId = null;
 
-  // The `!== null` is not redundant with the cold start check above, and a
-  // mutation run is what proved it. Both values are null on a first visit, so
-  // without this they compare EQUAL and this branch silently covers for the
-  // cold start guard: deleting that guard left the suite green. Two independent
-  // guarantees must not be able to stand in for each other.
-  if (signOutRequestedFor !== null && signOutRequestedFor === lost) {
+  // `!== null` rather than `=== lost`, and the difference matters twice over.
+  //
+  // A mutation run proved the first: both values are null on a first visit, so
+  // an identity comparison alone compares EQUAL there and this branch silently
+  // covers for the cold start guard above. Deleting that guard left the suite
+  // green. Two independent guarantees must not be able to stand in for each
+  // other.
+  //
+  // The same run proved the second, in the other direction: comparing identity
+  // here is UNREACHABLE as written. `noteSessionConfirmed` is the only writer
+  // of `tabUserId` and it always clears this, so a non-null intent necessarily
+  // belongs to the current user. Keeping `=== lost` would invite a future
+  // reader to write a test for a case that cannot happen.
+  if (signOutRequestedFor !== null) {
     signOutRequestedFor = null; // they asked for this; stay quiet, exactly once
     return;
   }

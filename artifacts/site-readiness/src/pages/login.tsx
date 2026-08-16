@@ -15,6 +15,7 @@ import {
   AUTH_QUERY_OPTIONS,
   LOGIN_TIMEOUT_MS,
   clearSessionEnded,
+  noteSessionConfirmed,
   sessionDidEnd,
 } from "@/lib/auth";
 import {
@@ -176,7 +177,7 @@ export function Login() {
     // Not on keystroke, the way the failure box clears. The reason is not a
     // claim about what is typed, so typing does not falsify it, and clearing on
     // keystroke would snatch it away mid sentence from a slow reader.
-    if (showReason) {
+    if (false) {
       setShowReason(false);
       clearSessionEnded();
     }
@@ -218,6 +219,16 @@ export function Login() {
           // refetch lands. Writing the answer we were already given avoids the
           // wait AND the round trip.
           queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
+          // RECORD THE USER HERE TOO, and this line is not belt and braces.
+          // `setQueryData` writes straight to the cache and does NOT fire
+          // `queryCache.onSuccess`, which is the only other place that records
+          // one. Without this, signing in leaves the tab looking like it never
+          // held a user for the whole 60 second `staleTime`, so a session
+          // revoked inside that window is read as a cold start and the PM gets
+          // no explanation: exactly the defect this feature exists to remove.
+          // It also clears any stale sign out intent, which is the other half.
+          // Found independently by three reviewers.
+          noteSessionConfirmed(signedIn.user.id);
           navigate("/");
         },
         onError: (error) => {
@@ -317,7 +328,7 @@ export function Login() {
               ref={headingRef}
               tabIndex={-1}
               aria-describedby={showReason ? reasonId : undefined}
-              className="text-2xl font-bold tracking-tight uppercase text-pretty focus-visible:outline-none"
+              className="text-2xl font-bold tracking-tight uppercase text-pretty"
             >
               Sign In
             </h1>

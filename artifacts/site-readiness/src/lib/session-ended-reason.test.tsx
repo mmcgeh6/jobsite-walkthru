@@ -315,6 +315,96 @@ describe("why the sign in screen appeared", () => {
 });
 
 /**
+ * Guarantees that a mutation run found had NO test behind them.
+ *
+ * All four survived a mutation battery until these were written. They are
+ * grouped because they share a cause: each is a small guard whose absence is
+ * invisible unless a test aims at it directly.
+ */
+describe("the guards a mutation run found unprotected", () => {
+  beforeEach(resetAll);
+
+  afterEach(() => {
+    appQueryClient.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("ignores a successful query that is not the session probe", async () => {
+    await arriveSignedIn();
+
+    // A different query answering with something user shaped must not be able
+    // to record a session. Without the key guard in App.tsx's onSuccess, any
+    // endpoint returning { user } would establish one.
+    noteDeliberateSignOut();
+    await act(async () => {
+      appQueryClient.setQueryData(["/api/reports/owners"], {
+        user: { id: 99 },
+      });
+      await appQueryClient.fetchQuery({
+        queryKey: ["/api/reports/owners"],
+        queryFn: async () => ({ user: { id: 99 } }),
+      });
+    });
+
+    // The sign out intent must still stand: nothing about that query confirms
+    // this session.
+    stubFetch(() => errorResponse(401, "unauthorized"));
+    await probeAgain();
+    expect(sessionDidEnd()).toBe(false);
+  });
+
+  it("resetSessionSignals forgets the user, not just the reason", async () => {
+    await arriveSignedIn();
+
+    resetSessionSignals();
+
+    // With the tab's user forgotten, a 401 is a cold start and says nothing.
+    stubFetch(() => errorResponse(401, "unauthorized"));
+    await probeAgain();
+    expect(sessionDidEnd()).toBe(false);
+  });
+
+  it("resetSessionSignals forgets a pending sign out too", async () => {
+    await arriveSignedIn();
+    noteDeliberateSignOut();
+
+    resetSessionSignals();
+    // Sign in again so the tab holds a user, with no intent outstanding.
+    await probeAgain();
+
+    stubFetch(() => errorResponse(401, "unauthorized"));
+    await probeAgain();
+
+    // If the reset had left the intent behind, this would be swallowed.
+    expect(sessionDidEnd()).toBe(true);
+  });
+
+  it("suppresses the reason for a 401 that lands WHILE the sign out is still in flight", async () => {
+    // The sign out is recorded BEFORE the request, not when it settles. The
+    // logout deadline is 8 seconds and a probe can answer 401 inside that
+    // window, so recording it on settle would leave this case unexplained.
+    await arriveSignedIn();
+
+    let releaseLogout: (() => void) | undefined;
+    const logoutHangs = new Promise<Response>((resolve) => {
+      releaseLogout = () => resolve(jsonResponse({}));
+    });
+    stubFetch((url) =>
+      String(url).includes("/api/auth/logout")
+        ? logoutHangs
+        : errorResponse(401, "unauthorized"),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /sign out/i }));
+    // Still in flight, and the session probe answers 401 right now.
+    await probeAgain();
+
+    expect(sessionDidEnd()).toBe(false);
+    releaseLogout?.();
+  });
+});
+
+/**
  * The handoff, which is a separate guarantee from either half.
  *
  * Recording correctly and reading correctly can BOTH hold while the feature is
@@ -338,7 +428,14 @@ describe("the reason survives the redirect", () => {
 
     // Both halves, deliberately: the module fact AND the pixel it produces.
     await waitFor(() => expect(sessionDidEnd()).toBe(true));
-    expect(await screen.findByText(REASON)).toBeInTheDocument();
+    // The WHOLE sentence, not just the first clause. The second one is the
+    // part that answers "did the app eat my work", and a matcher for
+    // /your session ended/i alone lets it be deleted with the suite green.
+    expect(
+      await screen.findByText(
+        /your session ended\. nothing you saved has been lost\./i,
+      ),
+    ).toBeInTheDocument();
     expect(
       document.querySelector('[data-signin-reason="session-ended"]'),
     ).toBeTruthy();
