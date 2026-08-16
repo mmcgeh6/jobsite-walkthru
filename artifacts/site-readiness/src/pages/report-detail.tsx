@@ -106,7 +106,9 @@ export function ReportDetail() {
   const {
     data: report,
     isLoading,
+    isFetching,
     error,
+    refetch,
   } = useGetReport(reportId, {
     query: {
       enabled: !!reportId,
@@ -157,7 +159,21 @@ export function ReportDetail() {
     );
   }
 
-  if (error || !report) {
+  // THE TEST IS "IS THERE ANYTHING TO SHOW", NOT "WAS THERE AN ERROR". Card
+  // 86bbeuwkm.
+  //
+  // This used to read `error || !report`, and the two are not the same thing.
+  // React Query keeps the last good `data` and sets `error` beside it when a
+  // REFETCH fails, so a report already on screen scored true here and the whole
+  // page, including any editor the PM had open, was replaced by "could not be
+  // found" while a perfectly good report sat in the cache. This page refetches
+  // on its own when the tab regains focus, so on a jobsite with a weak signal
+  // it is reached by leaving the app and coming back.
+  //
+  // `!report` still covers every case that genuinely has nothing to render: a
+  // first load that failed, and a URL like /reports/5abc, which parses to id 0
+  // and leaves the query disabled with no data and no error at all.
+  if (!report) {
     return (
       <Layout>
         <div className="container mx-auto px-4 py-12 max-w-3xl">
@@ -170,6 +186,11 @@ export function ReportDetail() {
       </Layout>
     );
   }
+
+  // Past this line there IS a report. `error` now means only that the copy on
+  // screen could not be brought up to date, which is a caveat on it rather than
+  // a replacement for it.
+  const refreshFailed = Boolean(error);
 
   // Derived on every render rather than held in state. A second copy of the
   // list would go stale the moment a save replaces the report in the cache, and
@@ -275,6 +296,67 @@ export function ReportDetail() {
       </div>
 
       <div className="container mx-auto px-4 md:px-8 py-8 max-w-5xl space-y-12">
+        {refreshFailed && (
+          // Amber, not destructive red. This file's neighbour report-editors.tsx
+          // already draws that line: amber for something the PM can carry on
+          // through and put right, red for a stop. Nothing here is lost and the
+          // report is still readable, so this is the first kind.
+          //
+          // role="status" rather than role="alert": polite, because this
+          // arrives unprompted while the PM is reading, and an assertive region
+          // interrupts a screen reader mid-sentence to deliver a caveat.
+          //
+          // Placed at the top of the content rather than beside the thing that
+          // failed, because nothing in particular failed: the caveat is about
+          // the whole page. On a 390px phone that also means it is the first
+          // thing under the header instead of a scroll away.
+          <div
+            role="status"
+            // A handle for scripts/mobile-gate.mjs, which measures this panel's
+            // contrast against the pixels actually painted. `[role=status]` is
+            // not unique on this page, and a selector that matches more than
+            // one element makes the measurement throw rather than pick, which
+            // reads in the gate's output as "not measured" and not as a fail.
+            // Not a Tailwind class, so nothing here reaches the stylesheet.
+            data-stale-refresh-notice=""
+            className="border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm font-medium flex flex-wrap items-center justify-between gap-3"
+          >
+            <p className="min-w-0 break-words">
+              Could not refresh this report. Check your signal. What you see was
+              loaded earlier and may be out of date.
+            </p>
+            {/* A diagnosis with no next step is the milder version of advice
+                that cannot work, which this codebase has already been caught
+                giving. The label changes while the request is in flight: a
+                Retry that looks identical whether or not it is working reads as
+                a dead button and gets pressed again. */}
+            <Button
+              type="button"
+              // The filled default rather than variant="outline", and the
+              // honest reason is consistency, not a rescue. This fork's outline
+              // variant has a border and NO fill, so its label sits on whatever
+              // panel encloses it; that is what card 86bbetba6 fixed on the two
+              // error screens, where the label measured 4.00 against a 4.50
+              // floor on a red-tinted ground. Measured here before writing
+              // this: on the pale amber panel the outline variant comes out at
+              // 15.959 and would have passed perfectly well. It is filled
+              // because a control whose legibility depends on the colour of the
+              // box around it is one restyle away from that defect, and the
+              // filled variant does not have that dependency. 17.176 measured.
+              size="sm"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+              // touch-manipulation for the same reason every other target in
+              // this product carries it: without it a phone waits ~300ms for a
+              // possible double-tap before dispatching the click.
+              className="rounded-none min-h-11 shrink-0 touch-manipulation"
+              data-stale-refresh-retry=""
+            >
+              {isFetching ? "Retrying…" : "Retry"}
+            </Button>
+          </div>
+        )}
+
         {/* Summary Info */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="md:col-span-2 space-y-6">
