@@ -1735,6 +1735,19 @@ export function AddFindingSection({ report }: { report: Report }) {
   const problemId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const photoControlRef = useRef<HTMLButtonElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * Set when the PM removes a photo the server had just refused.
+   *
+   * The remove button UNMOUNTS as it is pressed: clearing the photo swaps the
+   * whole group back to a file input. So the control holding focus disappears
+   * and focus falls to <body>, dropping a keyboard or screen reader user at the
+   * top of the document at the exact moment they followed the instruction they
+   * were given. A ref rather than state because nothing renders from it; it
+   * only tells the effect below that this particular unmount was the remedy
+   * rather than any other re-render. Raised by CodeRabbit.
+   */
+  const returnFocusToPhotoInput = useRef(false);
   const staleNoticeRef = useRef<HTMLDivElement | null>(null);
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
@@ -1810,6 +1823,22 @@ export function AddFindingSection({ report }: { report: Report }) {
   useEffect(() => {
     if (photoRejected) photoControlRef.current?.focus();
   }, [photoRejected]);
+
+  /**
+   * Catch the focus the remove button drops when it unmounts itself.
+   *
+   * Keyed on `draft.photo` so it runs in the commit that swapped the group back
+   * to a file input, by which point the input is mounted and its ref is set.
+   * The file input is the right destination rather than the heading: it is the
+   * control that does the next thing the PM was told to do, and focusing a file
+   * input does not open a picker, so nothing is forced on them.
+   */
+  useEffect(() => {
+    if (draft.photo === null && returnFocusToPhotoInput.current) {
+      returnFocusToPhotoInput.current = false;
+      photoInputRef.current?.focus();
+    }
+  }, [draft.photo]);
 
   // Same reasoning for the stale notice. It appears in response to a tap that
   // did NOT save, so a PM who cannot see it is left believing their finding
@@ -1904,6 +1933,9 @@ export function AddFindingSection({ report }: { report: Report }) {
     // it here does not disturb the mutation when there is nothing to clear.
     if ("photo" in patch && photoRejected) {
       reset();
+      // Only when the photo is going AWAY. Picking a different one through the
+      // file input leaves focus on that input already.
+      if (!patch.photo) returnFocusToPhotoInput.current = true;
     }
     setDraft((d) => ({ ...d, ...patch }));
   };
@@ -2020,6 +2052,7 @@ export function AddFindingSection({ report }: { report: Report }) {
             </Label>
             <Input
               id={photoId}
+              ref={photoInputRef}
               type="file"
               // Not "image/jpeg,image/png": iOS reports a camera-roll pick as
               // application/octet-stream often enough that a narrow accept list

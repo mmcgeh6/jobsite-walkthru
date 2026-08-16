@@ -397,18 +397,36 @@ const errors = [];
  */
 const DELIBERATE_FAILURES =
   /Failed to load resource: the server responded with a status of (400|500)/;
+/**
+ * Whether a deliberate failure window is open, LATCHED rather than read live.
+ *
+ * Scoping the suppression to the windows that cause the failures is the point:
+ * filtering by status alone hid every 400 and 500 for the entire journey, so a
+ * genuine unexpected one elsewhere became invisible to the console check.
+ *
+ * But the flags cannot be read directly. Chromium delivers console events
+ * asynchronously, so a message caused inside a window can arrive after the flag
+ * that opened it has been cleared, and the check then fails for a failure the
+ * gate itself asked for. The latch closes a beat late, which is what covers
+ * that gap. Raised by the testing specialist, then by CodeRabbit, which is the
+ * half that spotted the race.
+ */
+let deliberateWindowOpen = false;
+const openDeliberateWindow = () => {
+  deliberateWindowOpen = true;
+};
+const closeDeliberateWindow = async () => {
+  // Waits on the transport rather than on the app, which is what a fixed delay
+  // is actually for: console events already in flight land while the latch is
+  // still open.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  deliberateWindowOpen = false;
+};
 page.on(
   "console",
   (m) =>
     m.type() === "error" &&
-    // Scoped to the WINDOWS that cause them, not to the whole run. Filtering by
-    // status alone suppressed every 400 and 500 for the entire journey, so a
-    // genuine unexpected one anywhere else became invisible to the console
-    // check. Raised by the testing specialist.
-    !(
-      (rejectNextPhoto || failReportGet) &&
-      DELIBERATE_FAILURES.test(m.text())
-    ) &&
+    !(deliberateWindowOpen && DELIBERATE_FAILURES.test(m.text())) &&
     errors.push(m.text()),
 );
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -2452,6 +2470,7 @@ check(
 // -----------------------------------------------------------------------
 
 failReportGet = true;
+openDeliberateWindow();
 await page.evaluate(() => {
   // A real hidden -> visible TRANSITION, not one event.
   //
@@ -2603,6 +2622,7 @@ if (sawStaleNotice) {
   check("Retry clears it once the request succeeds", noticeCleared);
 }
 failReportGet = false;
+await closeDeliberateWindow();
 
 // -----------------------------------------------------------------------
 // Removing a finding, and filtering the list (cards 86bb8wx7f, 86bb8wx19).
@@ -2905,6 +2925,7 @@ await page.getByLabel(/deficiency/i).fill("No handrail on the east stair.");
 // -----------------------------------------------------------------------
 
 rejectNextPhoto = true;
+openDeliberateWindow();
 await page
   .getByRole("button", { name: /^add finding$/i })
   .last()
@@ -2913,6 +2934,7 @@ await page
   .getByText(/did not decode/i)
   .waitFor({ state: "visible", timeout: 5000 });
 rejectNextPhoto = false;
+await closeDeliberateWindow();
 await page.screenshot({ path: `${OUT}/10b-photo-refused.png` });
 
 check(
