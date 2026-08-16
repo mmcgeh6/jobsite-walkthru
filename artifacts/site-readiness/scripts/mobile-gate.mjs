@@ -44,17 +44,23 @@ const MIN_ROW_GAP_PX = 8;
  * How far under a floor a LAID-OUT box may measure before it counts as short.
  *
  * Not slack in the design rule. The rule is 44 CSS pixels and the control is
- * built to it; this is about the difference between the rule and the measuring
- * tape. Chromium lays elements out on fractional pixels, so a row that is 44 by
- * construction reports 43.98 whenever its container lands on a fraction.
+ * built to it; this is the difference between the rule and the measuring tape.
+ * Chromium stores layout in LayoutUnits of 1/64 px (0.015625), so a row that is
+ * 44 by construction reports a fraction under it whenever its container lands
+ * off a whole pixel.
  *
  * Measured, and it cost two red runs to find: the duplicate-name row check
  * failed intermittently while printing `286x44`, because the detail rounded to
  * whole pixels and hid the very digits that failed. At full precision it reads
- * `285.90x43.98`. Half a pixel is under any difference a finger could notice
- * and still fails a row that is genuinely a pixel short.
+ * `285.90x43.98`, a shortfall of 0.02, or roughly one LayoutUnit.
+ *
+ * 0.1 rather than a rounder 0.5, which is what the first version used and what
+ * review pushed back on. 0.1 is about six LayoutUnits of headroom, five times
+ * the largest shortfall observed, and still fails anything a tenth of a pixel
+ * short. Half a pixel would have let a control built at 43.5 through, and a
+ * floor that tolerates that is not enforcing 44.
  */
-const SUBPIXEL_TOLERANCE_PX = 0.5;
+const SUBPIXEL_TOLERANCE_PX = 0.1;
 
 // WCAG relative luminance and contrast ratio. Declared up here rather than next
 // to their first use, because they are `const` arrows and the dropzone section
