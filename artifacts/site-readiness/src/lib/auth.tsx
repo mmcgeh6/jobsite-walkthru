@@ -225,6 +225,155 @@ function SessionUnavailable({
 }
 
 /**
+ * Did a session this tab was holding end without the person asking?
+ *
+ * FOUR THINGS ABOUT THIS ARE LOAD BEARING, and three of them are here because a
+ * simpler version was written first and reviewed to pieces.
+ *
+ * 1. IT IS RECORDED IN AN EFFECT, NEVER DURING RENDER. The first version set a
+ *    flag inside the redirect branch, on the argument that StrictMode is off so
+ *    no render is ever discarded. That argument is false. This app mounts with
+ *    concurrent `createRoot`, and React 19 can finish a render and then REJECT
+ *    it before commit when a `useSyncExternalStore` snapshot changed underneath
+ *    it, which is exactly how React Query subscribes. So a render could mark the
+ *    session ended, be thrown away, and be replaced by a recovered signed in
+ *    snapshot: the flag survives an event that never happened. Idempotence is no
+ *    defence, because the condition need not recur. Effects run only on renders
+ *    that committed.
+ * 2. IT REQUIRES THIS TAB TO HAVE HELD A USER. A cold start looks identical to
+ *    an expiry from the gate's point of view: both answer 401 at `/` and
+ *    redirect. Bookmarks, the home screen icon, a shared link, a private tab and
+ *    any visit after the 30 day session lifetime all land there. Without
+ *    `tabUserId`, a first time user is told their session ended.
+ * 3. IT IS ONE SHOT. `App.tsx` writes `{ user: null }` into the cache on an
+ *    answered 4xx and that value PERSISTS, so anything derived from reading it
+ *    fires again on every re-render. Browser Back would resurrect a message the
+ *    person already moved past. Clearing `tabUserId` as it fires is what makes
+ *    the event a transition rather than a property of the cache.
+ * 4. ONLY A 401 IS A SESSION ENDING. `isSettledClientError` is deliberately
+ *    wider than 401 where it guards the REDIRECT, because that guard must fail
+ *    closed. Saying "your session ended" is a different decision: a 403 from a
+ *    proxy or a future disabled account rule is not an expiry, and telling
+ *    somebody their session ended when their account was disabled sends them
+ *    round a loop. So the message narrows where the redirect cannot.
+ */
+let tabUserId: number | null = null;
+let signOutRequestedFor: number | null = null;
+let sessionEnded = false;
+
+/**
+ * Record that this person asked to sign out, so the sign in screen stays quiet.
+ *
+ * THE AMBIGUITY THIS RESOLVES IS REAL AND HAS TWO OPPOSITE CORRECT ANSWERS. A
+ * sign out that fails leaves two indistinguishable worlds: the server destroyed
+ * the session anyway and the answer that never arrived was the only casualty, or
+ * the session is still alive and will expire on its own an hour later. Both look
+ * like "logout error, then eventually a 401". A sticky boolean gets one of them
+ * wrong for ever.
+ *
+ * What separates them is the next probe that ANSWERS. If it comes back with a
+ * user, the sign out did not take, the intent is stale, and a genuine expiry
+ * later must still be explained: the effect clears this on any confirmed user.
+ * If it comes back 401, the sign out did take, and this consumes itself so the
+ * screen stays quiet exactly once.
+ */
+export function noteDeliberateSignOut(): void {
+  signOutRequestedFor = tabUserId;
+}
+
+/**
+ * The session probe answered with a user. Called from `App.tsx`.
+ *
+ * Also RESOLVES A SIGN OUT THAT FAILED. If somebody pressed Sign Out and the
+ * request died, the session may or may not have been destroyed. A probe that
+ * comes back with a user settles it: the sign out did not take, the intent is
+ * stale, and a genuine expiry an hour later must still be explained.
+ */
+export function noteSessionConfirmed(userId: number): void {
+  tabUserId = userId;
+  signOutRequestedFor = null;
+}
+
+/**
+ * The session probe answered with a failure. Called from `App.tsx`.
+ *
+ * THIS IS WHERE THE DECISION LIVES, rather than in the gate's render or in an
+ * effect beside it, and both of those were tried first.
+ *
+ * Render was wrong because React 19 can finish a render and reject it before
+ * commit when a `useSyncExternalStore` snapshot changed underneath, which is
+ * how React Query subscribes: the flag would survive an event that never
+ * happened. An effect was wrong for a quieter reason that only a test caught.
+ * A probe confirming the SAME user changes nothing in a dependency array, and
+ * when two probes land milliseconds apart React coalesces the renders, so the
+ * confirming pass never flushes and a stale sign out intent swallows the next
+ * real expiry. The cache handler sees every answer exactly once, in order.
+ *
+ * ONLY A 401 IS A SESSION ENDING. `isSettledClientError` is wider than 401
+ * where it guards the REDIRECT, because that guard must fail closed. Saying
+ * "your session ended" is a different decision: a 403 from a proxy or a
+ * disabled account is not an expiry, and telling somebody it was sends them
+ * round a loop retyping a password that was never the problem.
+ */
+export function noteProbeAnswer(status: number | undefined): void {
+  if (status !== 401) return;
+
+  const lost = tabUserId;
+  // Never held a user in this tab, so nothing was lost. This is the cold start:
+  // a bookmark, the home screen icon, a shared link, a private tab, or any
+  // visit after the 30 day session lifetime. It is the case the first design of
+  // this got wrong, and it would have told a brand new person their session
+  // had ended on their first ever use.
+  if (lost === null) return;
+
+  // One shot. `App.tsx` keeps `{ user: null }` in the cache afterwards, so
+  // anything derived from READING that would fire again on every later render
+  // and resurrect a message the person already moved past.
+  tabUserId = null;
+
+  // `!== null` rather than `=== lost`, and the difference matters twice over.
+  //
+  // A mutation run proved the first: both values are null on a first visit, so
+  // an identity comparison alone compares EQUAL there and this branch silently
+  // covers for the cold start guard above. Deleting that guard left the suite
+  // green. Two independent guarantees must not be able to stand in for each
+  // other.
+  //
+  // The same run proved the second, in the other direction: comparing identity
+  // here is UNREACHABLE as written. `noteSessionConfirmed` is the only writer
+  // of `tabUserId` and it always clears this, so a non-null intent necessarily
+  // belongs to the current user. Keeping `=== lost` would invite a future
+  // reader to write a test for a case that cannot happen.
+  if (signOutRequestedFor !== null) {
+    signOutRequestedFor = null; // they asked for this; stay quiet, exactly once
+    return;
+  }
+  sessionEnded = true;
+}
+
+/** Did a session end on its own? Read by the sign in screen. */
+export function sessionDidEnd(): boolean {
+  return sessionEnded;
+}
+
+/** Spend the reason. Called once the person acts on it. */
+export function clearSessionEnded(): void {
+  sessionEnded = false;
+}
+
+/**
+ * Reset every signal above. EXPORTED FOR TESTS, and they need it: module state
+ * outlives a render and outlives a test. Without a `beforeEach` calling this,
+ * an assertion that the sign in screen is quiet passes or fails on test
+ * ORDERING, which goes red for whoever adds an unrelated test above it.
+ */
+export function resetSessionSignals(): void {
+  tabUserId = null;
+  signOutRequestedFor = null;
+  sessionEnded = false;
+}
+
+/**
  * Gate for authenticated pages.
  *
  * THE ORDER OF THESE BRANCHES IS THE SECURITY PROPERTY, not a style choice.
@@ -338,13 +487,18 @@ export function useLogoutAction() {
     mutation: { networkMode: "always" },
   });
 
-  const logout = () =>
+  const logout = () => {
+    // BEFORE the request, not in a success handler. A sign out that times out
+    // may still have destroyed the session, and that person must not then be
+    // told their session ended on its own.
+    noteDeliberateSignOut();
     mutation.mutate(undefined, {
       onSuccess: () => {
         queryClient.clear();
         navigate("/login");
       },
     });
+  };
 
   return {
     logout,

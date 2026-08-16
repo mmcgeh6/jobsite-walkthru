@@ -12,8 +12,8 @@ import NotFound from "@/pages/not-found";
 import { Home } from "@/pages/home";
 import { ReportDetail } from "@/pages/report-detail";
 import { Login } from "@/pages/login";
-import { RequireAuth } from "@/lib/auth";
-import { isUnauthorized } from "@/lib/api-errors";
+import { RequireAuth, noteProbeAnswer, noteSessionConfirmed } from "@/lib/auth";
+import { isUnauthorized, statusOf } from "@/lib/api-errors";
 import { isSettledClientError, shouldRetryQuery } from "@/lib/query-retry";
 
 // Login/logout own their 401s (a 401 from login is "wrong password", not an
@@ -48,6 +48,15 @@ export const queryClient = new QueryClient({
   // flickers between them. Writing the negative fact into the cache is what
   // makes both of them read the same thing.
   queryCache: new QueryCache({
+    onSuccess: (data, query) => {
+      // Every confirmed answer about the session goes through here, in order
+      // and exactly once, which is why the "did a session end" decision lives
+      // beside the cache rather than in the gate's render. See the block above
+      // `tabUserId` in lib/auth.tsx for the two designs this replaced.
+      if (query.queryKey[0] !== ME_QUERY_KEY) return;
+      const user = (data as { user?: { id: number } | null } | undefined)?.user;
+      if (user) noteSessionConfirmed(user.id);
+    },
     onError: (error, query) => {
       // The probe's own failures use the wider test, matching `RequireAuth`:
       // any answered 4xx means the cache must stop claiming a user. Other
@@ -56,6 +65,16 @@ export const queryClient = new QueryClient({
       // for.
       if (query.queryKey[0] === ME_QUERY_KEY) {
         if (!isSettledClientError(error)) return;
+        // Tell the session watcher WHICH answer this was. Only a 401 means the
+        // session ended; a 403 is a disabled account or a proxy, and must not
+        // be described as one.
+        //
+        // The order relative to the write below does NOT matter, and an earlier
+        // version of this comment claimed it did. `setQueryData` does not fire
+        // `onSuccess`, and `{ user: null }` would fail its `if (user)` test
+        // anyway. A claimed ordering with no test behind it is the shape that
+        // gets tidied away by the next reader who measures it correctly.
+        noteProbeAnswer(statusOf(error));
         queryClient.setQueryData(getGetCurrentUserQueryKey(), { user: null });
         return;
       }

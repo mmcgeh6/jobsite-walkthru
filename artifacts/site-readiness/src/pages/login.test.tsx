@@ -10,6 +10,7 @@ import {
   stubFetch,
   type FetchStub,
 } from "@/test/utils";
+import { resetSessionSignals } from "@/lib/auth";
 
 const ME = "/api/auth/me";
 const LOGIN = "/api/auth/login";
@@ -31,6 +32,10 @@ const USER = { id: 3, name: "Dana Cruz", email: "pm@tmeco.com" };
  */
 describe("Login", () => {
   beforeEach(() => {
+    // Module scope outlives a test. Without this, an assertion that the sign
+    // in screen is quiet passes or fails on TEST ORDERING, and goes red for
+    // whoever adds an unrelated test above it.
+    resetSessionSignals();
     window.history.pushState({}, "", "/login");
   });
 

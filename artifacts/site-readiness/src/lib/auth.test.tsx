@@ -4,7 +4,11 @@ import userEvent from "@testing-library/user-event";
 import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
 import { Route, Switch } from "wouter";
 import { Login } from "@/pages/login";
-import { AUTH_QUERY_OPTIONS, RequireAuth } from "@/lib/auth";
+import {
+  AUTH_QUERY_OPTIONS,
+  RequireAuth,
+  resetSessionSignals,
+} from "@/lib/auth";
 import { queryClient as appQueryClient } from "@/App";
 import {
   createTestQueryClient,
@@ -50,6 +54,10 @@ function meKey() {
  */
 describe("RequireAuth", () => {
   beforeEach(() => {
+    // Module scope outlives a test. Without this, an assertion that the sign
+    // in screen is quiet passes or fails on TEST ORDERING, and goes red for
+    // whoever adds an unrelated test above it.
+    resetSessionSignals();
     window.history.pushState({}, "", "/");
   });
 
@@ -371,6 +379,12 @@ describe("AUTH_QUERY_OPTIONS", () => {
  * the line and watching every test stay green.
  */
 describe("the cache after a 401 on the session probe", () => {
+  // THE SUITES THAT NEED THIS ARE THE ONES USING THE APP'S REAL CLIENT, which
+  // is the opposite of where it first went. A bare test client has no cache
+  // handlers, so it cannot record a session at all; this describe and the one
+  // below can, and leak `sessionEnded` into whatever runs after them.
+  beforeEach(resetSessionSignals);
+
   afterEach(() => {
     appQueryClient.clear();
     vi.unstubAllGlobals();
@@ -412,6 +426,8 @@ describe("the cache after a 401 on the session probe", () => {
  * the cache write after a successful sign in left both files green.
  */
 describe("signing in and landing on a guarded route", () => {
+  beforeEach(resetSessionSignals);
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();

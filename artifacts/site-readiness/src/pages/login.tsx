@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Redirect, useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, AlertTriangle, LogIn } from "lucide-react";
@@ -11,7 +11,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { AUTH_QUERY_OPTIONS, LOGIN_TIMEOUT_MS } from "@/lib/auth";
+import {
+  AUTH_QUERY_OPTIONS,
+  LOGIN_TIMEOUT_MS,
+  clearSessionEnded,
+  noteSessionConfirmed,
+  sessionDidEnd,
+} from "@/lib/auth";
 import {
   isServerError,
   isTransportFailure,
@@ -103,9 +109,42 @@ export function Login() {
 
   const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const problemId = useId();
+  const reasonId = useId();
+
+  /**
+   * Why this screen appeared, when it appeared because a session ended.
+   *
+   * READ ONCE INTO STATE, and the state is what makes it work rather than
+   * defensive decoration: the module flag has no subscription, so clearing it
+   * on submit would not repaint on its own. Held here, the clear is a real
+   * state change.
+   *
+   * EVERY HOOK IN THIS COMPONENT HAS TO SIT ABOVE THE REDIRECT BELOW. Putting
+   * either of these next to the markup that uses them lands them after an early
+   * return and breaks the rules of hooks on the already-signed-in path.
+   */
+  const [showReason, setShowReason] = useState(sessionDidEnd);
 
   const login = useLogin(LOGIN_MUTATION_OPTIONS);
+
+  // Focus the HEADING, not the sentence. Both other full page messages in this
+  // app focus their `h1`, and a screen reader announces what it lands on: focus
+  // the paragraph and the person hears the reason but never hears which screen
+  // they are on. The heading carries `aria-describedby`, so they get "Sign In"
+  // and then the reason, in that order.
+  //
+  // Only when there IS a reason. A cold start must not start with focus parked
+  // on the heading announcing nothing.
+  //
+  // No `aria-live` on the reason: this screen already owns a live region that
+  // counts sign in attempts, and a second one collides with it. A live region
+  // that is already populated when it mounts also announces inconsistently,
+  // which is why every other panel here moves focus instead.
+  useEffect(() => {
+    if (showReason) headingRef.current?.focus();
+  }, [showReason]);
 
   // Already authenticated (e.g. navigated to /login by hand): go straight home.
   // Shares AUTH_QUERY_OPTIONS with the guard so retry/staleTime stay in sync.
@@ -127,6 +166,21 @@ export function Login() {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (login.isPending) return;
+
+    // Spend the reason on the FIRST submit, before the empty field checks below
+    // return early. Once somebody has pressed the button, "why am I here" is
+    // answered and what matters is the outcome of their attempt; leaving it up
+    // puts two explanations on a 390px screen, 250px apart, with the keyboard
+    // covering one of them. Clearing it after the validation returns instead
+    // would miss an empty field submit entirely.
+    //
+    // Not on keystroke, the way the failure box clears. The reason is not a
+    // claim about what is typed, so typing does not falsify it, and clearing on
+    // keystroke would snatch it away mid sentence from a slow reader.
+    if (showReason) {
+      setShowReason(false);
+      clearSessionEnded();
+    }
 
     const nextErrors: { email?: string; password?: string } = {};
     if (email.trim() === "") nextErrors.email = "Enter your email.";
@@ -165,6 +219,16 @@ export function Login() {
           // refetch lands. Writing the answer we were already given avoids the
           // wait AND the round trip.
           queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
+          // RECORD THE USER HERE TOO, and this line is not belt and braces.
+          // `setQueryData` writes straight to the cache and does NOT fire
+          // `queryCache.onSuccess`, which is the only other place that records
+          // one. Without this, signing in leaves the tab looking like it never
+          // held a user for the whole 60 second `staleTime`, so a session
+          // revoked inside that window is read as a cold start and the PM gets
+          // no explanation: exactly the defect this feature exists to remove.
+          // It also clears any stale sign out intent, which is the other half.
+          // Found independently by three reviewers.
+          noteSessionConfirmed(signedIn.user.id);
           navigate("/");
         },
         onError: (error) => {
@@ -260,13 +324,41 @@ export function Login() {
 
         <div className="border-2 border-primary/20 bg-card p-6 md:p-8">
           <div className="mb-6 border-l-4 border-primary pl-4">
-            <h1 className="text-2xl font-bold tracking-tight uppercase text-pretty">
+            <h1
+              ref={headingRef}
+              tabIndex={-1}
+              aria-describedby={showReason ? reasonId : undefined}
+              className="text-2xl font-bold tracking-tight uppercase text-pretty"
+            >
               Sign In
             </h1>
             <p className="text-muted-foreground font-mono mt-1 uppercase text-xs">
               Site readiness report tool
             </p>
           </div>
+
+          {/*
+            OUTSIDE the heading block on purpose. Inside it, this would sit
+            directly under a decorative subtitle that every returning PM has
+            learned to skip, and inherit that skip. It is the one sentence on
+            the screen that answers "did the app eat my work".
+
+            Its own surface, in neither of the two tones this screen already
+            uses. Amber means a connection problem and red means an answered
+            refusal; this is context, not a failure, and giving it a third tone
+            in that family would rot a taxonomy that is doing real work. Not
+            `text-muted-foreground` either, which would put the faintest token
+            on the page under the most important line.
+          */}
+          {showReason && (
+            <p
+              id={reasonId}
+              data-signin-reason="session-ended"
+              className="mb-6 border-l-4 border-foreground/30 bg-muted/50 py-2 pl-4 font-mono text-sm"
+            >
+              Your session ended. Nothing you saved has been lost.
+            </p>
+          )}
 
           <form onSubmit={handleSubmit} noValidate className="space-y-5">
             <div className="space-y-2">

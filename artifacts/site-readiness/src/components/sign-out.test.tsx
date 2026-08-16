@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Layout } from "@/components/layout";
-import { LOGOUT_FAILED } from "@/lib/auth";
+import { LOGOUT_FAILED, resetSessionSignals } from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 
@@ -28,6 +28,10 @@ const USER = { id: 8, name: "Ryan Williamson", email: "ryan@tmeco.com" };
  */
 describe("Sign Out", () => {
   beforeEach(() => {
+    // Module scope outlives a test. Without this, an assertion that the sign
+    // in screen is quiet passes or fails on TEST ORDERING, and goes red for
+    // whoever adds an unrelated test above it.
+    resetSessionSignals();
     window.history.pushState({}, "", "/");
   });
 
