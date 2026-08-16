@@ -458,6 +458,30 @@ page.on(
 );
 page.on("pageerror", (e) => errors.push(String(e)));
 
+// Assets that never arrived, kept apart from console errors because they
+// invalidate a DIFFERENT class of assertion.
+//
+// WHY THIS EXISTS, measured rather than imagined. Fifteen consecutive local
+// runs of this gate produced three failures. One of them failed three checks at
+// once: a 404 on a resource, and two press-contrast measurements below their
+// floor. That is one cause, not three. Every pixel assertion in this file reads
+// painted colour, so a stylesheet or font that did not load makes them measure
+// the unstyled page and report a product defect that does not exist. Card
+// 86bbezkmf describes the same shape from production: the focus ring measured
+// contrast 1.000, which means nothing was painted at all.
+//
+// Collected here and asserted once, so the next occurrence names its own cause
+// instead of sending someone to look at the stylesheet.
+const assetFailures = [];
+page.on("response", (r) => {
+  if (r.status() < 400) return;
+  const url = r.url();
+  // /api/** is fulfilled by the route handler above, and the login section
+  // deliberately provokes a 401. Neither is an asset that failed to arrive.
+  if (url.includes("/api/")) return;
+  assetFailures.push(`${r.status()} ${url}`);
+});
+
 const listRequests = [];
 await page.route("**/api/**", (route) => {
   const url = new URL(route.request().url());
@@ -1066,6 +1090,43 @@ const ringSample = async () =>
       y: Math.round(r.top + r.height / 2),
     };
   }, RING_SAMPLE_OFFSET_PX);
+
+// WHAT IS ACTUALLY FOCUSED AT THE MOMENT THE PIXEL IS READ, asserted before
+// the colour is judged. Card 86bbezkmf recorded this assertion failing one run
+// in four against production with `contrast 1.000`, which means the two
+// screenshots were byte-identical and no ring was painted at all. That single
+// number has at least three causes and the old check could not tell them apart:
+//
+//   1. the product genuinely does not paint a ring,
+//   2. the tab walk did not land on the dropzone, so nothing was focused,
+//   3. the browser WINDOW lost focus, in which case `:focus-visible` matches
+//      nothing at all while `document.activeElement` still names the dropzone,
+//      so the control looks focused to the script and is not to the renderer.
+//
+// Only (1) is a defect in the product. The other two are the instrument, and
+// they are the ones a re-run "fixes", which is how a flaky gate teaches people
+// to re-run until green. Reading the state directly makes the failure say which
+// one it was.
+const ringContext = await page.evaluate(() => {
+  const el = document.activeElement;
+  return {
+    documentFocused: document.hasFocus(),
+    onDropzone: el?.getAttribute("data-dropzone") === "empty",
+    focusVisible: el instanceof Element ? el.matches(":focus-visible") : false,
+    who: `${el?.tagName ?? "nothing"}#${el?.id || "(no id)"}`,
+  };
+});
+check(
+  "the focus ring measurement had something to measure",
+  ringContext.documentFocused &&
+    ringContext.onDropzone &&
+    ringContext.focusVisible,
+  ringContext.documentFocused &&
+    ringContext.onDropzone &&
+    ringContext.focusVisible
+    ? ""
+    : `(document focused: ${ringContext.documentFocused}, focus on dropzone: ${ringContext.onDropzone} [${ringContext.who}], :focus-visible: ${ringContext.focusVisible}) — the ring check below is not a product verdict unless all three are true`,
+);
 
 const ringPoint = await ringSample();
 const focusedPixel = await pixelAtPoint(page, ringPoint.x, ringPoint.y);
@@ -2487,7 +2548,19 @@ check(
           b.x >= 0 &&
           b.x + b.width <= VIEWPORT.width,
       ),
-    `(${optionBoxes.map((b) => (b ? `${b.width.toFixed(0)}x${b.height.toFixed(0)}` : "none")).join(", ")})`,
+    // x AND the right edge, not just the size. This check failed twice in
+    // fifteen local runs printing only `286x56, 286x56, 286x44`, three boxes
+    // that all clear the 44px floor, so the detail described everything except
+    // the half that failed: the horizontal position. A failure message that
+    // omits the failing term sends the reader to the wrong place, which is the
+    // same defect card 86bbezkmf is about, in a different check.
+    `(${optionBoxes
+      .map((b) =>
+        b
+          ? `${b.width.toFixed(0)}x${b.height.toFixed(0)} at x=${b.x.toFixed(0)}..${(b.x + b.width).toFixed(0)}`
+          : "none",
+      )
+      .join(", ")}; viewport ${VIEWPORT.width})`,
   );
 
   check(
@@ -3262,6 +3335,18 @@ check(
   "no console errors",
   errors.length === 0,
   errors.length ? JSON.stringify(errors) : "",
+);
+
+// Asserted BEFORE the pixel sections below, deliberately. If this one fails,
+// every contrast number that follows was measured against a page that is
+// missing something, and the honest reading of those failures is "not
+// measured" rather than "the product is wrong".
+check(
+  "every asset the page asked for actually arrived",
+  assetFailures.length === 0,
+  assetFailures.length
+    ? `${JSON.stringify(assetFailures)} — any contrast failure below this line was measured on an incomplete page, so read it as an instrument fault first`
+    : "",
 );
 
 // -----------------------------------------------------------------------
