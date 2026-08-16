@@ -177,7 +177,7 @@ export function Login() {
     // Not on keystroke, the way the failure box clears. The reason is not a
     // claim about what is typed, so typing does not falsify it, and clearing on
     // keystroke would snatch it away mid sentence from a slow reader.
-    if (false) {
+    if (showReason) {
       setShowReason(false);
       clearSessionEnded();
     }

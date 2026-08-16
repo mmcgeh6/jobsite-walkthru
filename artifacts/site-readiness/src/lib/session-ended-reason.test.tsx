@@ -364,19 +364,51 @@ describe("the guards a mutation run found unprotected", () => {
     expect(sessionDidEnd()).toBe(false);
   });
 
-  it("resetSessionSignals forgets a pending sign out too", async () => {
-    await arriveSignedIn();
-    noteDeliberateSignOut();
+  // `resetSessionSignals` also clears `signOutRequestedFor`, and that line has
+  // deliberately NO test, because a mutation run showed it cannot have one.
+  // The only writer of `tabUserId` is `noteSessionConfirmed`, which always
+  // clears the intent, so an intent that survived the reset is cleared again
+  // before anything could observe it. The line stays as hygiene for a helper
+  // whose whole job is a clean slate; a test for it would be unfalsifiable, and
+  // the first version of this file had exactly that test until the mutant
+  // survived it.
 
-    resetSessionSignals();
-    // Sign in again so the tab holds a user, with no intent outstanding.
+  it("records the user on the REAL sign in path, not only on a probe", async () => {
+    // THE BUG THIS EXISTS FOR SHIPPED PAST A GREEN SUITE. Signing in writes the
+    // user with `setQueryData`, which does not fire the cache's `onSuccess`, so
+    // nothing recorded that the tab holds a user. For the whole 60 second
+    // staleTime afterwards a revoked session read as a cold start and said
+    // nothing, which is the defect this card exists to remove. No test drove
+    // the real mutation, which is why it survived.
+    window.history.pushState({}, "", "/login");
+    let signedIn = false;
+    stubFetch((url, init) => {
+      const u = String(url);
+      if (u.includes("/api/auth/login")) {
+        signedIn = true;
+        return jsonResponse({ user: USER });
+      }
+      if (u.includes("/api/auth/me")) {
+        return signedIn
+          ? jsonResponse({ user: USER })
+          : errorResponse(401, "unauthorized");
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(app(), appQueryClient);
+    await screen.findByLabelText(/email/i);
+    await userEvent.type(screen.getByLabelText(/email/i), USER.email);
+    await userEvent.type(screen.getByLabelText(/password/i), "hunter2");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    await screen.findByText("the report");
+
+    // Now the session is revoked, inside the staleTime window.
+    signedIn = false;
     await probeAgain();
 
-    stubFetch(() => errorResponse(401, "unauthorized"));
-    await probeAgain();
-
-    // If the reset had left the intent behind, this would be swallowed.
-    expect(sessionDidEnd()).toBe(true);
+    await waitFor(() => expect(sessionDidEnd()).toBe(true));
+    expect(await screen.findByText(REASON)).toBeInTheDocument();
   });
 
   it("suppresses the reason for a 401 that lands WHILE the sign out is still in flight", async () => {
@@ -400,7 +432,14 @@ describe("the guards a mutation run found unprotected", () => {
     await probeAgain();
 
     expect(sessionDidEnd()).toBe(false);
-    releaseLogout?.();
+
+    // Let the sign out finish inside act and wait for it to land, rather than
+    // leaving a mutation in flight when the test exits. A dangling one settles
+    // after teardown and its state update lands on an unmounted tree.
+    await act(async () => {
+      releaseLogout?.();
+    });
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
   });
 });
 
