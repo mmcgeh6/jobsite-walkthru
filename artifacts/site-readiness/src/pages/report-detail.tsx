@@ -157,10 +157,18 @@ export function ReportDetail() {
    * the nearest thing that always survives, and it is where a reader would want
    * to be anyway: it names the report they are back on.
    *
-   * `retryHadFocus` is captured at the press rather than read from
-   * `document.activeElement` afterwards, because by then the element is gone
-   * and `activeElement === body` is true both when body holds focus and when
-   * nothing does. The flag makes it a fact rather than an inference.
+   * `retryHadFocus` TRACKS FOCUS rather than recording a press. The first
+   * version set it when Retry was pressed and cleared it only on success, so a
+   * retry that ALSO failed left it armed: the PM moved on, some later automatic
+   * refetch succeeded, and focus was stolen by a notice they had stopped
+   * looking at. Raised by codex.
+   *
+   * It cannot be replaced by reading `document.activeElement` in the effect,
+   * because by then the button is gone and `activeElement === body` is true
+   * both when the body holds focus and when nothing does. Focus and blur on the
+   * control itself make it a fact: React fires no blur on unmount, so the flag
+   * is still true at the moment the notice disappears out from under it, which
+   * is exactly the case that needs catching.
    */
   const titleRef = useRef<HTMLHeadingElement>(null);
   const retryHadFocus = useRef(false);
@@ -404,9 +412,6 @@ export function ReportDetail() {
                 // that is already fetching dedupes anyway, so this is belt and
                 // braces rather than the only thing stopping a second request.
                 if (isFetching) return;
-                // Captured at the press, so the effect above knows this notice
-                // held focus even after it has gone.
-                retryHadFocus.current = true;
                 void refetch();
               }}
               // aria-disabled, NOT disabled. A `disabled` element cannot hold
@@ -418,6 +423,15 @@ export function ReportDetail() {
               // way out. Raised by the design specialist.
               aria-disabled={isFetching}
               aria-busy={isFetching}
+              // Not onClick: the question is whether this control holds focus
+              // when the notice goes, and a keyboard user can arrive here by
+              // tabbing without ever pressing it.
+              onFocus={() => {
+                retryHadFocus.current = true;
+              }}
+              onBlur={() => {
+                retryHadFocus.current = false;
+              }}
               // touch-manipulation for the same reason every other target in
               // this product carries it: without it a phone waits ~300ms for a
               // possible double-tap before dispatching the click.

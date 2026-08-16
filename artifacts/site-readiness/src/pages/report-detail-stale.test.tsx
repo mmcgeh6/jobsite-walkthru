@@ -323,6 +323,35 @@ describe("a refresh that fails, with a report already on screen", () => {
     expect(screen.queryByText(/report refreshed/i)).not.toBeInTheDocument();
   });
 
+  it("does not grab focus later because a Retry once failed", async () => {
+    // The path the flag got wrong. Press Retry, have THAT fail too, then move
+    // on; a later automatic refetch succeeding must still not take the PM's
+    // place. Setting the flag at the press and only clearing it on success left
+    // it armed across everything in between. Raised by codex.
+    const user = userEvent.setup();
+    const { fail, succeed, refetch } = await renderLoadedReport();
+
+    fail();
+    await refetch();
+    await screen.findByRole("status");
+
+    await user.click(screen.getByRole("button", { name: /^retry$/i }));
+    // Still failing, so the notice is still here and the retry achieved
+    // nothing.
+    await screen.findByRole("status");
+
+    const download = screen.getByRole("link", { name: /download pdf/i });
+    await user.click(download);
+    expect(download).toHaveFocus();
+
+    succeed({ ...REPORT, summary: "Now cured." });
+    await refetch();
+    await screen.findByText("Now cured.");
+
+    expect(download).toHaveFocus();
+    expect(screen.queryByText(/report refreshed/i)).not.toBeInTheDocument();
+  });
+
   it("still shows the error box when the FIRST load fails", async () => {
     // The half that already worked, pinned so the fix cannot take it away. A
     // report that never arrived has nothing to keep on screen.
