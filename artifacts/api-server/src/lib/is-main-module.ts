@@ -19,10 +19,15 @@
  * A deliberate second copy. The reasoning at length, and the same guard for the
  * repository's CI gates, is in scripts/src/is-main-module.ts; this package
  * cannot import that one, because `@workspace/scripts` is a private tooling
- * package that a production install has no reason to carry, and this module is
- * used by a script that runs in the deployed image. What stops the two drifting
- * is not that they match: it is that each package's own test scans its source
- * for the hand-rolled form.
+ * package with no `exports` and no runtime dependencies of its own, and this
+ * module is used by scripts that run in the deployed image.
+ *
+ * What stops the two drifting is not that they match: it is that each package's
+ * own test scans its own source. `is-main-module.test.ts`, beside this file,
+ * fails on any module here that hand-rolls the comparison, and on any script
+ * that defines `main()` without using this guard at all. The second scan is the
+ * one that matters more: a missing condition is invisible to a search for the
+ * broken spelling of a condition.
  */
 import { realpathSync } from "node:fs";
 import path from "node:path";

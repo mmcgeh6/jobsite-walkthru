@@ -12,8 +12,9 @@
  * as a plain literal it would appear in this file, and this file is in the
  * directory the scan reads.
  */
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -108,6 +109,23 @@ describe("isMainModule", () => {
     });
   });
 
+  it("is true through a path containing characters a URL would escape", () => {
+    // The guard the deleted comments used to justify. Both replaced call sites
+    // said the comparison was on filesystem paths rather than a string-built
+    // file:// URL because the argument "can be relative or contain characters
+    // that need URL escaping". That prose is gone, so the behaviour is pinned
+    // here instead: a rewrite to `pathToFileURL(entry).href === moduleUrl`
+    // passes every other assertion in this file and fails on a checkout under a
+    // directory with a space or a hash in its name.
+    withTemp("is-main-module esc#", (dir) => {
+      const file = path.join(dir, "a b#c.ts");
+      writeFileSync(file, "");
+      const url = pathToFileURL(file).href;
+      expect(url).toContain("%23");
+      expect(isMainModule(url, ["node", file])).toBe(true);
+    });
+  });
+
   it("is false when two different real files are compared", () => {
     withTemp("is-main-module-two-", (dir) => {
       const a = path.join(dir, "a.ts");
@@ -125,79 +143,204 @@ describe("isMainModule", () => {
  * A registry rather than a pattern match, because the failure being prevented
  * is a NEW command written from memory. An unclassified file fails the first
  * test below, which is the moment its author is told the rule exists.
+ *
+ * The names describe the ASSERTION, not the role. `hello.ts` is a command by
+ * any ordinary reading, and package.json runs it as one, but it is a single
+ * top-level statement with no `main()` and nothing imports it, so it has no
+ * condition that can be wrong. What belongs in the guarded list is any module
+ * that is BOTH importable and does work when run, which in this directory means
+ * any module defining `main()`. Calling these buckets commands and libraries
+ * said something the assertions do not check.
  */
-const COMMANDS = [
+const GUARDED_ENTRY_POINTS = [
   "check-docs-hygiene.ts",
   "check-migrations.ts",
   "check-render-config.ts",
 ] as const;
 
-const LIBRARIES = ["hello.ts", "is-main-module.ts"] as const;
+const NO_MAIN_FUNCTION = ["hello.ts", "is-main-module.ts"] as const;
 
-describe("every command in this directory", () => {
-  const modules = readdirSync(here)
-    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
-    .sort();
+describe("every module in this directory", () => {
+  // RECURSIVE. A flat listing enumerates only what sits directly here, so a
+  // fourth gate filed under a subdirectory, which is the obvious way to
+  // organise a fourth and fifth, would be neither classified nor scanned nor
+  // spawned, and nothing would say so. Directories were being discarded by the
+  // extension filter with no signal at all.
+  const modules = ((): string[] => {
+    const found: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts"))
+          found.push(path.relative(here, full));
+      }
+    };
+    walk(here);
+    return found.sort();
+  })();
 
   const read = (file: string): string =>
     readFileSync(path.join(here, file), "utf8");
 
   it("is classified, so a new one cannot skip this rule by being new", () => {
-    expect(modules).toEqual([...COMMANDS, ...LIBRARIES].sort());
+    expect(modules).toEqual(
+      [...GUARDED_ENTRY_POINTS, ...NO_MAIN_FUNCTION].sort(),
+    );
   });
 
-  it.each(COMMANDS)("%s decides to run through the shared guard", (file) => {
-    const source = read(file);
-    expect(source).toContain("isMainModule");
-    expect(source).toContain('from "./is-main-module.js"');
-  });
+  it.each(GUARDED_ENTRY_POINTS)(
+    "%s decides to run through the shared guard",
+    (file) => {
+      const source = read(file);
+      expect(source).toContain("isMainModule(import.meta.url)");
+      expect(source).toContain('from "./is-main-module.js"');
+    },
+  );
 
-  it.each(COMMANDS)("%s does not hand-roll the comparison", (file) => {
-    // Assembled, never written whole: a literal here would be a hit in the
-    // directory this reads. The same discipline the frontend uses for class
-    // names quoted in comments, for the same reason.
-    const forbidden = "process." + "argv[1]";
-    expect(read(file)).not.toContain(forbidden);
-  });
+  it.each(GUARDED_ENTRY_POINTS)(
+    "%s does not hand-roll the comparison",
+    (file) => {
+      // Assembled, never written whole: a literal here would be a hit in the
+      // directory this reads. The same discipline the frontend uses for class
+      // names quoted in comments, for the same reason.
+      const forbidden = "process." + "argv[1]";
+      expect(read(file)).not.toContain(forbidden);
+    },
+  );
 
-  it.each(LIBRARIES)("%s has no entry point to guard", (file) => {
-    expect(read(file)).not.toContain("function main(");
-  });
+  it.each(NO_MAIN_FUNCTION)(
+    "%s has no entry point to guard, which is why it needs none",
+    (file) => {
+      expect(read(file)).not.toContain("function main(");
+    },
+  );
 });
 
 /**
- * The commands as processes, through a symlinked path.
+ * The commands as processes.
  *
- * The unit tests above cover the guard. This covers the thing the guard is
- * wired into, which is the only part CI reads, and it asserts on STDOUT as well
- * as the exit code: the exact failure being tested is a silent, successful exit.
+ * The unit tests above cover the guard in isolation, through an argv seam. Only
+ * a real process covers the WIRING, which is the part CI reads, and the wiring
+ * has two directions that fail differently:
+ *
+ *   run when invoked    a broken guard prints nothing and exits 0, so the
+ *                       assertion is on OUTPUT. An exit code alone cannot tell
+ *                       a clean run from a run that never happened.
+ *   stay quiet on import a DELETED guard runs main() on import. Nothing in the
+ *                       unit tests can see that: they call the helper, which
+ *                       keeps answering correctly while nobody asks it.
+ *
+ * Both are needed. Measured: replacing a call site with an unconditional `if
+ * (true)` left all 299 tests in this package green, and the gate's own verdict
+ * was printed from inside the vitest worker.
  */
-describe("each command, spawned through a symlinked repository path", () => {
+describe("each command as a process", () => {
   const tsx = path.join(repoRoot, "scripts/node_modules/.bin/tsx");
 
-  // Deleted rather than merely unset. Every one of these redirects a gate at a
-  // different tree or base ref, and inheriting one would make these assertions
-  // pass against something other than this repository.
+  // Named rather than resolved through PATH, so the test cannot silently run
+  // whatever else is called tsx. Asserted to exist, because spawnSync reports a
+  // missing binary as `error` with a NULL stdout, and the assertions below
+  // would then fail on "cannot read properties of null" rather than saying so.
+  it("can find the interpreter it spawns", () => {
+    expect(existsSync(tsx)).toBe(true);
+  });
+
+  // The two root overrides are DELETED rather than merely unset: each points a
+  // gate at a different tree, and inheriting one would make these assertions
+  // pass against somebody else's checkout, which is this file's own version of
+  // the failure it tests for.
+  //
+  // The base ref goes the other way, and is PINNED. What is under test is
+  // whether main() runs, not whether the migrations are in order, and deleting
+  // this leaves the child comparing against origin/main: absent in a shallow
+  // clone, and absent again wherever the remote is not called origin. The gate
+  // then exits 1 for a reason that has nothing to do with the guard, on a
+  // required check. HEAD always resolves and is always its own merge base.
   const env = ((): NodeJS.ProcessEnv => {
     const copy = { ...process.env };
     delete copy.DOCS_HYGIENE_ROOT;
     delete copy.RENDER_CONFIG_ROOT;
-    delete copy.MIGRATION_BASE_REF;
+    copy.MIGRATION_BASE_REF = "HEAD";
     return copy;
   })();
 
-  it.each(COMMANDS)("%s still checks the repository", (file) => {
-    withTemp("gate-symlink-", (dir) => {
-      const link = path.join(dir, "repo");
-      symlinkSync(repoRoot, link, "dir");
-      const result = spawnSync(tsx, [path.join(link, "scripts/src", file)], {
-        encoding: "utf8",
-        env,
-      });
-      // The name it prints, which is the evidence it ran at all. Exit 0 on its
-      // own is exactly what the defect produced.
-      expect(result.stdout).toContain(`${path.basename(file, ".ts")}:`);
-      expect(result.status).toBe(0);
+  /**
+   * `timeout` on the spawn, not left to vitest, and deliberately below the
+   * per-test budget passed to `it.each` at each call site.
+   *
+   * spawnSync is synchronous, so vitest cannot interrupt it: a wedged child
+   * would be bounded by nothing under this package's 5s default and would run
+   * to completion anyway, then be reported as a timeout that names the wrong
+   * thing. Killing the child first produces a failure that says what happened.
+   */
+  const run = (entry: string): SpawnSyncReturns<string> =>
+    spawnSync(tsx, [entry], {
+      encoding: "utf8",
+      env,
+      timeout: 15000,
+      killSignal: "SIGKILL",
     });
-  });
+
+  /** Fails on the ways a spawn can produce no verdict without exiting badly. */
+  const expectRan = (result: SpawnSyncReturns<string>, name: string): void => {
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    // Over BOTH streams. Every gate prints its own name on all three of its
+    // paths, and the two failing paths print to stderr, so asserting on stdout
+    // alone couples "did main() run" to "does this repository currently pass",
+    // and a real violation anywhere would fail this file under a heading about
+    // symlinks.
+    expect(`${result.stdout}${result.stderr}`).toContain(`${name}:`);
+    // 0 clean, 1 violations found. 2 is "nothing was checked", which is this
+    // defect wearing a different exit code, so it is not accepted here.
+    expect([0, 1]).toContain(result.status);
+  };
+
+  it.each(GUARDED_ENTRY_POINTS)(
+    "%s still checks the repository through a symlinked path",
+    (file) => {
+      withTemp("gate-symlink-", (dir) => {
+        const link = path.join(dir, "repo");
+        symlinkSync(repoRoot, link, "dir");
+        expectRan(
+          run(path.join(link, "scripts/src", file)),
+          path.basename(file, ".ts"),
+        );
+      });
+    },
+    20000,
+  );
+
+  it.each(GUARDED_ENTRY_POINTS)(
+    "%s does nothing at all when it is merely imported",
+    (file) => {
+      // The direction the argv seam cannot reach. If the condition were deleted
+      // outright, the helper would still answer correctly and every unit test
+      // above would still pass, while importing the module ran the gate and
+      // could call process.exit inside whatever imported it.
+      withTemp("gate-import-", (dir) => {
+        // `.mts`, so tsx treats a file outside the workspace as ESM. A bare
+        // `.ts` in a directory with no package.json compiles as CommonJS and
+        // the top-level await fails to transform, failing this test for a
+        // reason that has nothing to do with the guard.
+        const importer = path.join(dir, "importer.mts");
+        writeFileSync(
+          importer,
+          `await import(${JSON.stringify(pathToFileURL(path.join(here, file)).href)});\n` +
+            `console.log("IMPORTED-AND-STILL-HERE");\n`,
+        );
+        const result = run(importer);
+        expect(result.error).toBeUndefined();
+        expect(result.stdout).toContain("IMPORTED-AND-STILL-HERE");
+        // The verdict line is the evidence main() ran. On an import there must
+        // be none, on either stream.
+        expect(`${result.stdout}${result.stderr}`).not.toContain(
+          `${path.basename(file, ".ts")}:`,
+        );
+        expect(result.status).toBe(0);
+      });
+    },
+    20000,
+  );
 });

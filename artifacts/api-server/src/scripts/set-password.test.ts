@@ -1,15 +1,14 @@
 import { describe, it, expect, vi } from "vitest";
-import { execFileSync } from "node:child_process";
-import {
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { symlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import {
+  spawnScript,
+  STILL_HERE,
+  withTempDir,
+  writeImporter,
+} from "../test/spawn-script";
 
 // The module imports @workspace/db at load, which builds a real pg Pool from
 // DATABASE_URL. Nothing here should open a socket, and a live Pool would leave
@@ -309,40 +308,25 @@ const repoRoot = path.resolve(
   "../../../..",
 );
 
-/**
- * Runs the script as a real subprocess and reports what came back.
- *
- * `timeout` is on execFileSync rather than left to vitest: vitest cannot
- * interrupt synchronous code, so without it a tsx stall is bounded by nothing
- * and hangs the run until CI kills the job. DATABASE_URL only has to parse; the
- * usage path returns before any query.
- */
-const spawnScript = (
-  script: string,
-): { status: number; stdout: string; stderr: string } => {
-  try {
-    const stdout = execFileSync("tsx", [script], {
-      env: {
-        ...process.env,
-        DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/test_unused",
-      },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 15000,
-      killSignal: "SIGKILL",
-    });
-    return { status: 0, stdout, stderr: "" };
-  } catch (err) {
-    const e = err as { status?: number; stdout?: string; stderr?: string };
-    return {
-      status: e.status ?? 0,
-      stdout: e.stdout ?? "",
-      stderr: e.stderr ?? "",
-    };
-  }
-};
+const script = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "set-password.ts",
+);
 
 describe("the entry-point guard", () => {
+  it("does not report a spawn that never happened as a clean run", () => {
+    // The instrument's own honesty, and it is the same defect one level up: if
+    // the helper mapped "no exit code" onto 0, a killed or unspawnable child
+    // would arrive as "ran fine, printed nothing", which is exactly what a
+    // skipped guard looks like. `interpreter` exists so this is reachable.
+    const result = spawnScript(script, {
+      interpreter: path.join(repoRoot, "no-such-interpreter"),
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+  });
+
   it("still runs main() when the script is invoked directly", () => {
     // The guard's dangerous direction is the silent one: if the argv[1]
     // comparison ever stops matching, the script exits 0 having reset nothing,
@@ -356,12 +340,7 @@ describe("the entry-point guard", () => {
     // observe the guard. `timeout` is on execFileSync rather than left to
     // vitest: vitest cannot interrupt synchronous code, so without it this test
     // is bounded by nothing and a tsx stall hangs the run until CI kills the job.
-    const result = spawnScript(
-      path.join(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "set-password.ts",
-      ),
-    );
+    const result = spawnScript(script);
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Usage: set:password <email>");
@@ -374,8 +353,7 @@ describe("the entry-point guard", () => {
     // unresolved comparison was false here: no output, exit 0, no password
     // reset, and an operator with every reason to believe one had been.
     // `/tmp` is a symlink on macOS, so this is ordinary use.
-    const dir = mkdtempSync(path.join(tmpdir(), "set-password-link-"));
-    try {
+    withTempDir("set-password-link-", (dir) => {
       const link = path.join(dir, "repo");
       symlinkSync(repoRoot, link, "dir");
       const result = spawnScript(
@@ -384,48 +362,36 @@ describe("the entry-point guard", () => {
 
       // The usage message, not just the exit code: a silent exit 0 is the
       // failure, and an exit code alone cannot tell the two apart.
+      expect(result.signal).toBeNull();
       expect(result.stderr).toContain("Usage: set:password <email>");
       expect(result.status).toBe(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it("does nothing at all when the module is merely imported", () => {
+    // The direction the two tests above cannot see. They prove main() runs when
+    // the script is the entry point; neither would notice the condition being
+    // deleted outright, and the unit tests in ../lib/is-main-module.test.ts
+    // would keep passing because the helper itself still answers correctly.
+    // Measured: an unconditional `if (true)` here left all of this file green
+    // while main() ran inside the vitest worker.
+    //
+    // For this script that direction is the expensive one. It opens a database
+    // connection, resets a real password and writes a plaintext credential to
+    // disk, and it would do it to whoever imported the module.
+    withTempDir("set-password-import-", (dir) => {
+      const result = spawnScript(writeImporter(dir, script));
+
+      expect(result.stdout).toContain(STILL_HERE);
+      expect(result.output).not.toContain("Usage: set:password");
+      expect(result.status).toBe(0);
+    });
   });
 });
 
-describe("the api-server source", () => {
-  it("has no hand-rolled entry-point comparison left in it", () => {
-    // The scan that makes the fix hold. The broken form reads as correct and
-    // came back three times in this repository, twice under a comment
-    // describing the very failure it had. Assembled from fragments rather than
-    // written whole, because this file is inside the directory tree it reads.
-    const forbidden = "process." + "argv[1]";
-    // The one file allowed to name it, because explaining the trap is its whole
-    // job. Anywhere else the string means somebody wrote the guard again.
-    const HOME_OF_THE_GUARD = path.join("lib", "is-main-module.ts");
-    const src = path.join(repoRoot, "artifacts/api-server/src");
-    const offenders: string[] = [];
-    let read = 0;
-
-    const walk = (dir: string): void => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name !== "node_modules") walk(full);
-        } else if (entry.name.endsWith(".ts")) {
-          read += 1;
-          const relative = path.relative(src, full);
-          if (relative === HOME_OF_THE_GUARD) continue;
-          if (readFileSync(full, "utf8").includes(forbidden)) {
-            offenders.push(relative);
-          }
-        }
-      }
-    };
-    walk(src);
-
-    expect(offenders).toEqual([]);
-    // A clean verdict from a walk that read nothing is the same shape of lie
-    // this whole test is about. Count what was opened, not what was listed.
-    expect(read).toBeGreaterThan(100);
-  });
-});
+/**
+ * The package-wide scan that used to live here now lives in
+ * ../lib/is-main-module.test.ts, next to the module it protects. Here, it was
+ * hostage to this file: deleting set-password.ts, or rewriting its tests, would
+ * have taken the whole package's protection with it and said nothing.
+ */

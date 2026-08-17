@@ -26,6 +26,7 @@ import path from "path";
 import { db, usersTable, pool } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
+import { isMainModule } from "../lib/is-main-module";
 import { appendCredential, generateTempPassword } from "./credentials-file";
 
 const CREDENTIALS_FILE = path.join(process.cwd(), "seed-credentials.txt");
@@ -98,11 +99,17 @@ async function main(): Promise<void> {
   }
 }
 
+// Only run when invoked directly. Without this condition, importing the module
+// to test one of its helpers seeds the database and writes plaintext passwords
+// to disk; the reasoning behind the condition is in ../lib/is-main-module.ts.
+//
 // Set exitCode (don't call process.exit) so stdout/stderr can drain, and close
 // the pg pool so the event loop can end on its own.
-main()
-  .catch((err) => {
-    console.error("Seed failed:", err);
-    process.exitCode = 1;
-  })
-  .finally(() => pool.end());
+if (isMainModule(import.meta.url)) {
+  main()
+    .catch((err) => {
+      console.error("Seed failed:", err);
+      process.exitCode = 1;
+    })
+    .finally(() => pool.end());
+}

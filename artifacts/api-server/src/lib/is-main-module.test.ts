@@ -8,7 +8,14 @@
  * passed it three times.
  */
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,6 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainModule } from "./is-main-module";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const src = path.resolve(here, "..");
 const selfPath = path.join(here, "is-main-module.test.ts");
 
 const withTemp = <T>(body: (dir: string) => T): T => {
@@ -85,6 +93,20 @@ describe("isMainModule", () => {
     });
   });
 
+  it("is true through a path containing characters a URL would escape", () => {
+    // Pins why the comparison is on filesystem paths rather than a string-built
+    // file:// URL. A rewrite to `pathToFileURL(entry).href === moduleUrl`
+    // passes every other assertion here and fails on a checkout under a
+    // directory with a space or a hash in its name.
+    withTemp((dir) => {
+      const file = path.join(dir, "a b#c.ts");
+      writeFileSync(file, "");
+      const url = pathToFileURL(file).href;
+      expect(url).toContain("%23");
+      expect(isMainModule(url, ["node", file])).toBe(true);
+    });
+  });
+
   it("is false for two different files that both exist", () => {
     withTemp((dir) => {
       const a = path.join(dir, "a.ts");
@@ -93,5 +115,136 @@ describe("isMainModule", () => {
       writeFileSync(b, "");
       expect(isMainModule(pathToFileURL(a).href, ["node", b])).toBe(false);
     });
+  });
+});
+
+/**
+ * The scans that keep this module from being quietly bypassed.
+ *
+ * They live next to the module they protect rather than beside any one caller.
+ * The first version of them sat in set-password.test.ts, which made the whole
+ * package's protection hostage to that one file: deleting the script, or
+ * rewriting its tests, would have removed the guarantee and said nothing.
+ *
+ * Two different failures, so two scans:
+ *
+ *   hand-rolled    somebody writes the broken comparison again. Caught by
+ *                  looking for the spelling.
+ *   absent         somebody writes no condition at all, so the module runs its
+ *                  work on import. A scan for the broken spelling passes that
+ *                  cleanly, which is how seed-users.ts sat unguarded.
+ */
+describe("the api-server source", () => {
+  /**
+   * Files allowed to name the broken spelling, and why. A single hardcoded
+   * exception with no way to add another is how a fail-closed rule gets deleted
+   * instead of narrowed, so the exception list is explicit and carries reasons.
+   */
+  const MAY_NAME_THE_BROKEN_FORM: ReadonlyArray<[string, string]> = [
+    [
+      path.join("lib", "is-main-module.ts"),
+      "explaining the trap is this module's whole job",
+    ],
+    [
+      path.join("lib", "is-main-module.test.ts"),
+      "this file assembles the spelling to scan for it",
+    ],
+  ];
+
+  const tsFiles = (): string[] => {
+    const found: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "node_modules") walk(full);
+        } else if (entry.name.endsWith(".ts")) {
+          found.push(path.relative(src, full));
+        }
+      }
+    };
+    walk(src);
+    return found;
+  };
+
+  it("has no hand-rolled entry-point comparison left in it", () => {
+    // Assembled from fragments rather than written whole: a literal here would
+    // be a hit in the tree this reads.
+    const forbidden = "process." + "argv[1]";
+    const allowed = new Set(MAY_NAME_THE_BROKEN_FORM.map(([file]) => file));
+    const files = tsFiles();
+
+    const offenders = files
+      .filter((file) => !allowed.has(file))
+      .filter((file) =>
+        readFileSync(path.join(src, file), "utf8").includes(forbidden),
+      );
+
+    expect(offenders).toEqual([]);
+    // A clean verdict from a walk that read nothing is the same shape of lie
+    // this whole file is about, so pin what was OPENED. A floor rather than a
+    // count: the tree held 110 .ts files when this was written, and the number
+    // here only has to be high enough that an empty or truncated walk fails.
+    expect(files.length).toBeGreaterThan(50);
+  });
+
+  it("requires the guard on every operator script, by default", () => {
+    // FAIL CLOSED, and by DEFAULT rather than by detection. An earlier version
+    // of this asked whether the file contained `function main(` and skipped it
+    // otherwise, which meant a script written as `const main = async () => {}`
+    // was not checked at all: the arrow form is ordinary style, and it is the
+    // exact shape seed-users.ts shipped in.
+    //
+    // So the question is inverted. Everything under src/scripts/ needs the
+    // guard unless it is listed here with a reason.
+    const NOT_A_COMMAND: ReadonlyArray<[string, string]> = [
+      [
+        path.join("scripts", "credentials-file.ts"),
+        "pure exports, shared by the scripts that do have entry points",
+      ],
+    ];
+    const exempt = new Set(NOT_A_COMMAND.map(([file]) => file));
+
+    const scripts = tsFiles().filter(
+      (file) =>
+        file.startsWith(`scripts${path.sep}`) && !file.endsWith(".test.ts"),
+    );
+    expect(scripts.length).toBeGreaterThan(1);
+
+    const unguarded = scripts
+      .filter((file) => !exempt.has(file))
+      .filter(
+        (file) =>
+          !readFileSync(path.join(src, file), "utf8").includes(
+            "isMainModule(import.meta.url)",
+          ),
+      );
+
+    expect(unguarded).toEqual([]);
+  });
+
+  it("calls no main() from the top level of any module", () => {
+    // The other half, and the half a substring scan for the guard cannot do.
+    // `if (!isMainModule(import.meta.url))` contains the string the test above
+    // looks for and inverts the meaning: the script then does nothing when run
+    // and everything when imported. Measured on seed-users.ts, that mutant left
+    // all 1086 tests in this package green.
+    //
+    // What actually distinguishes the two is INDENTATION. A guarded call sits
+    // inside a block; an unguarded one starts at column 0. Crude, and that is
+    // the point: it reads the one thing the two forms cannot share.
+    const topLevelCall = /^main\(/m;
+    const MAY_RUN_AT_IMPORT: ReadonlyArray<[string, string]> = [];
+    const exempt = new Set(MAY_RUN_AT_IMPORT.map(([file]) => file));
+
+    const files = tsFiles().filter((file) => !file.endsWith(".test.ts"));
+    const offenders = files
+      .filter((file) => !exempt.has(file))
+      .filter((file) =>
+        topLevelCall.test(readFileSync(path.join(src, file), "utf8")),
+      );
+
+    expect(offenders).toEqual([]);
+    expect(files.length).toBeGreaterThan(50);
   });
 });
