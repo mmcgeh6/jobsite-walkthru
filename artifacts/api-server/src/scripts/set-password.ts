@@ -77,10 +77,10 @@
  */
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
 import { db, usersTable, sessionsTable, pool } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
+import { isMainModule } from "../lib/is-main-module";
 import { appendCredential, generateTempPassword } from "./credentials-file";
 
 const CREDENTIALS_FILE = path.join(
@@ -340,17 +340,13 @@ async function main(): Promise<void> {
 
 // Only run when invoked directly, so the test file can import the logic without
 // this module resetting a password and setting process.exitCode out from under
-// vitest. Same guard and same reasoning as scripts/src/check-migrations.ts:
-// compare resolved filesystem paths rather than string-building a file:// URL,
-// because argv[1] can be relative or contain characters needing URL escaping,
-// and a mismatch would silently skip main() and exit 0 having done nothing.
+// vitest. A mismatch here is not a missing check: it exits 0 having reset
+// nothing, and the operator reads that as done. The reasoning lives in
+// ../lib/is-main-module.ts.
 //
 // Set exitCode (don't call process.exit) so stdout/stderr can drain, and close
 // the pg pool so the event loop can end on its own.
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
-) {
+if (isMainModule(import.meta.url)) {
   main()
     .catch((err) => {
       console.error("Password reset failed:", err);

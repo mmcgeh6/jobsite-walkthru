@@ -36,6 +36,8 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isMainModule } from "./is-main-module.js";
+
 export interface JournalEntry {
   idx: number;
   when: number;
@@ -390,13 +392,11 @@ function main(): void {
   process.exit(1);
 }
 
-// Only run when invoked directly, so the test file can import the checks.
-// Compares resolved filesystem paths rather than string-building a file:// URL:
-// argv[1] can be relative or contain characters that need URL escaping, and a
-// mismatch there would silently skip main() and exit 0 having checked nothing.
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
-) {
+// Only run when invoked directly, so the test file can import the checks. A
+// mismatch here skips main() and exits 0 having checked nothing, which is the
+// worst outcome a required check has; the version of this comment that stood
+// here said exactly that while the comparison below it had the defect. The
+// reasoning, and the measurement, live in is-main-module.ts.
+if (isMainModule(import.meta.url)) {
   main();
 }

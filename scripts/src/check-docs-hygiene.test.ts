@@ -1086,8 +1086,16 @@ describe("the gate as a process", () => {
         undefined,
         path.join(link, "scripts/src/check-docs-hygiene.ts"),
       );
-      expect(result.stdout).toContain("check-docs-hygiene: clean");
-      expect(result.status).toBe(0);
+      // The BANNER, over both streams, rather than the clean verdict. What is
+      // under test is whether main() ran; asserting "clean" couples that to
+      // whether the repository currently passes, so a real violation in any
+      // tracked file would fail this test under a heading about symlinks and
+      // send the next reader after the wrong thing. Exit 2 is still rejected:
+      // that is "nothing was checked", which is this defect in another form.
+      expect(`${result.stdout}${result.stderr}`).toContain(
+        "check-docs-hygiene:",
+      );
+      expect([0, 1]).toContain(result.status);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
