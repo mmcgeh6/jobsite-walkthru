@@ -1,0 +1,31 @@
+# Normalise line endings on the way in, so the repository holds LF whatever the
+# contributor's platform does with their working copy.
+#
+# WHY THIS EXISTS. Git for Windows defaults to `core.autocrlf=true`, and without
+# this file that setting decides what actually lands in a commit. A CRLF file is
+# invisible in review and breaks anything that reasons about line structure:
+# `check:docs-hygiene` reads fenced code blocks to know which links are examples
+# rather than links, and a trailing carriage return made every fence line stop
+# matching, so a required check went red for one contributor over a link that
+# was never a link. The checker splits on the whole line-break set now, and this
+# stops the input arriving that way in the first place.
+#
+# Verified before adding: every tracked file in this repository is already LF,
+# so this changes nothing today and only binds what arrives next.
+* text=auto
+
+# Written as bytes and compared as bytes. Normalising either would change a
+# digest or corrupt a file.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.mp4 binary
+*.mov binary
