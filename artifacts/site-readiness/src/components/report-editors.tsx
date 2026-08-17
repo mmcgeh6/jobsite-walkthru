@@ -685,6 +685,19 @@ function useReportEdit(reportId: number, onSaved: () => void) {
 }
 
 /**
+ * Why a reload brought nothing back, carried to the caller so the message can
+ * name a cause. Only the offline case is about signal; everything else is a
+ * server that answered badly, and telling a PM on full bars to check their
+ * signal is a defect this file has already paid for once.
+ */
+class ReloadFailure extends Error {
+  constructor(readonly offline: boolean) {
+    super("the reload brought nothing back");
+    this.name = "ReloadFailure";
+  }
+}
+
+/**
  * Pull the current report down, leaving the open draft alone.
  *
  * Offered after a 409 so the PM can see what the other person wrote before
@@ -726,19 +739,6 @@ function useReportEdit(reportId: number, onSaved: () => void) {
  * report into the cache minutes later, underneath a message still saying the
  * reload did not land.
  */
-/**
- * Why a reload brought nothing back, carried to the caller so the message can
- * name a cause. Only the offline case is about signal; everything else is a
- * server that answered badly, and telling a PM on full bars to check their
- * signal is a defect this file has already paid for once.
- */
-class ReloadFailure extends Error {
-  constructor(readonly offline: boolean) {
-    super("the reload brought nothing back");
-    this.name = "ReloadFailure";
-  }
-}
-
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,

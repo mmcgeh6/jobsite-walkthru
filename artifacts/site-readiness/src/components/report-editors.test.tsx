@@ -824,13 +824,21 @@ describe("when somebody else edited first", () => {
     // The positive control instead, which is also the recovery path: the same
     // stub branch that stayed silent above answers when the PM asks again. A
     // negative assertion needs a live recorder, and this is it.
+    //
+    // Let the reconnect refetch land FIRST and then count across the tap. That
+    // refetch hits the same stub branch, so `sawReloadRequest` would flip to
+    // true on its own and the assertions below would pass whether or not the
+    // tap sent anything: the control would be measuring the reconnect.
+    await waitFor(() => expect(sawReloadRequest).toBe(true));
+    const beforeRetry = getCount;
+
     await user.click(
       screen.getByRole("button", { name: /load their version/i }),
     );
     expect(
       await screen.findByText(/marcus corrected this from the office/i),
     ).toBeInTheDocument();
-    expect(sawReloadRequest).toBe(true);
+    expect(getCount).toBeGreaterThan(beforeRetry);
     expect(
       screen.queryByText(/could not load the other version/i),
     ).not.toBeInTheDocument();
