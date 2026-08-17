@@ -631,8 +631,18 @@ describe("when somebody else edited first", () => {
 
     // Mid-flight: the request is out and the PM is told so, and NOTHING is
     // presented as the other person's version yet.
-    await screen.findByRole("button", { name: /loading/i });
+    const inFlight = await screen.findByRole("button", { name: /loading/i });
     expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+
+    // A second press while it is in flight sends nothing. The handler's own
+    // re-entrancy check is the only thing stopping it: this button is
+    // aria-disabled rather than disabled, precisely so it can keep focus, and
+    // that is exactly what lets a keyboard Enter through. Deleting the check
+    // left every other test in this file green.
+    const before = getCount;
+    inFlight.focus();
+    await user.keyboard("{Enter}");
+    expect(getCount).toBe(before);
 
     await waitFor(() => expect(releaseReload).not.toBeNull());
     releaseReload!();
@@ -693,10 +703,15 @@ describe("when somebody else edited first", () => {
     const reload = screen.getByRole("button", { name: /load their version/i });
     await user.click(reload);
 
-    // Said out loud, so the PM knows the request did not land.
+    // Said out loud, so the PM knows the request did not land, and it names a
+    // cause the PM can act on. A 503 is not a signal problem: this file has
+    // already paid once for telling somebody on a perfectly good connection to
+    // go and fix their signal.
     expect(
       await screen.findByText(/could not load the other version/i),
     ).toBeInTheDocument();
+    expect(screen.getByText(/try again in a moment/i)).toBeInTheDocument();
+    expect(screen.queryByText(/check your signal/i)).not.toBeInTheDocument();
 
     // The heart of it. Nothing is labelled as the other person's text, and the
     // stored summary is not sitting under that heading.
@@ -739,7 +754,10 @@ describe("when somebody else edited first", () => {
       getCount += 1;
       if (getCount === 1) return jsonResponse(baseReport);
       sawReloadRequest = true;
-      return jsonResponse({ ...baseReport, summary: "Theirs." });
+      return jsonResponse({
+        ...baseReport,
+        summary: "Marcus corrected this from the office.",
+      });
     });
 
     function LiveHarness() {
@@ -751,7 +769,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderWithClient(<LiveHarness />);
+    const { queryClient } = renderWithClient(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -772,14 +790,105 @@ describe("when somebody else edited first", () => {
       expect(
         await screen.findByText(/could not load the other version/i),
       ).toBeInTheDocument();
+      // Named cause. Only this branch is about signal; a server that answered
+      // badly gets different words, asserted in the test above.
+      expect(screen.getByText(/check your signal/i)).toBeInTheDocument();
       expect(screen.queryByText("Their version")).not.toBeInTheDocument();
-      // The positive control for the whole premise: no request left the phone,
-      // so there was never anything to show.
+      // No request left the phone, so there was never anything to show.
       expect(sawReloadRequest).toBe(false);
       expect(screen.getByRole("textbox")).toHaveValue("My version.");
+
+      // The fetch is ABANDONED, not parked. React Query leaves a paused query
+      // waiting for signal, and under throwOnError it has already discarded the
+      // promise that fetch resolves, so the request would go out later with
+      // nobody holding it: a failure becomes an unhandled rejection the UI has
+      // already reported, and a success writes the other person's report into
+      // the cache under a message saying the reload did not land.
+      expect(
+        queryClient.getQueryState(getGetReportQueryKey(baseReport.id))
+          ?.fetchStatus,
+      ).toBe("idle");
     } finally {
       onlineManager.setOnline(true);
     }
+
+    // NOT asserted here, deliberately: that no request goes out after the
+    // reconnect. `refetchOnReconnect` is on by default, so the query refetches
+    // itself the moment signal returns, and asserting silence would be
+    // asserting against the app working. What `cancelQueries` prevents on the
+    // failure path is the ORPHANED promise refetchQueries discards under
+    // throwOnError, whose rejection nothing can catch and which this suite has
+    // no honest way to observe. It is kept for that reason and stated as such
+    // rather than credited to a test.
+    //
+    // The positive control instead, which is also the recovery path: the same
+    // stub branch that stayed silent above answers when the PM asks again. A
+    // negative assertion needs a live recorder, and this is it.
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+    expect(
+      await screen.findByText(/marcus corrected this from the office/i),
+    ).toBeInTheDocument();
+    expect(sawReloadRequest).toBe(true);
+    expect(
+      screen.queryByText(/could not load the other version/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("refuses to open the panel when the query cannot be refetched at all", async () => {
+    // The third door, and the one that shows why this guard is written as
+    // "prove the arrival" rather than "list the failures". `refetchQueries`
+    // filters out a disabled query BEFORE anything is fetched, so it resolves
+    // having done nothing, with a fetch status of idle and no error. Every
+    // check phrased as "was it paused" or "did it throw" reads that as success
+    // and opens the panel over the PM's own unchanged text.
+    //
+    // Reached through this file's shared Harness, which is `enabled: false` and
+    // is what most tests here render. That is the realistic way somebody
+    // reintroduces this: the flow is unreachable from the shipped page today,
+    // but a future conflict test written against the default harness would go
+    // green while describing the defect.
+    const user = userEvent.setup();
+    let sawReloadRequest = false;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      sawReloadRequest = true;
+      return jsonResponse({
+        ...baseReport,
+        summary: "Marcus corrected this from the office.",
+      });
+    });
+
+    renderWithClient(
+      <Harness
+        initial={baseReport}
+        render={(report) => <SummaryEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+
+    expect(
+      await screen.findByText(/could not load the other version/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+    // Nothing was fetched, which is the premise: a disabled query is skipped
+    // rather than refused, so there is no error anywhere to notice.
+    expect(sawReloadRequest).toBe(false);
+    expect(screen.getByRole("textbox")).toHaveValue("My version.");
   });
 
   it("shows their version when a retry after a failed reload succeeds", async () => {
@@ -901,9 +1010,11 @@ describe("when somebody else edited first", () => {
     );
     await screen.findByText(/could not load the other version/i);
 
-    // Save again. While it is in flight there is no conflict on screen, and a
-    // message about a reload that failed before this attempt has no business
-    // still being there.
+    // Save again. This waitFor is a SYNCHRONISATION POINT, not coverage: the
+    // whole conflict banner unmounts while the save is pending, so the text
+    // cannot be present whatever the failure state holds. It passes with the
+    // reset deleted. The assertion that carries this test is the one after the
+    // banner comes back.
     await user.click(screen.getByRole("button", { name: /save summary/i }));
     await waitFor(() =>
       expect(
