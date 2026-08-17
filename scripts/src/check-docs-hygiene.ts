@@ -69,6 +69,8 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isMainModule } from "./is-main-module.js";
+
 /**
  * The two files that hold the patterns. They are full of the very strings
  * every rule looks for, so scanning them reports the rules as violations of
@@ -803,34 +805,7 @@ function main(): void {
   if (code !== 0) process.exit(code);
 }
 
-/**
- * Only run when invoked directly, so the test file can import the checks.
- *
- * REALPATH ON BOTH SIDES, and that is the whole point. Node resolves symlinks
- * when it derives `import.meta.url` for the entry module and leaves
- * `process.argv[1]` exactly as typed, so comparing one against the other makes
- * this condition FALSE for anyone whose checkout is reached through a symlink.
- * Measured: invoked through a symlinked repository path, the unresolved
- * comparison printed nothing and exited 0, having scanned no files at all.
- *
- * That is worse than any bug the gate looks for, because the exit-2 guard for
- * "nothing was checked" cannot save it: `scan` is never called, so there is no
- * result to report. It is also the failure this repository has already paid for
- * once, on the mobile gate, and the reason a skip there now exits 2.
- *
- * Reachable in ordinary use: `/tmp` is a symlink on macOS, and a checkout under
- * a symlinked work directory is normal on any platform.
- */
-const invokedDirectly = ((): boolean => {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      realpathSync(fileURLToPath(import.meta.url)) ===
-      realpathSync(path.resolve(process.argv[1]))
-    );
-  } catch {
-    return false;
-  }
-})();
-
-if (invokedDirectly) main();
+// Only run when invoked directly, so the test file can import the checks. The
+// comparison is subtle enough to have been wrong in three files at once; the
+// reasoning, and the measurement, live in is-main-module.ts.
+if (isMainModule(import.meta.url)) main();

@@ -50,6 +50,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPair, isScalar, parseDocument, Scalar } from "yaml";
 
+import { isMainModule } from "./is-main-module.js";
+
 /**
  * Thrown by this module, and the only kind of error whose message `main` will
  * print.
@@ -934,13 +936,9 @@ function main(): void {
   process.exit(1);
 }
 
-// Only run when invoked directly, so the test file can import the checks.
-// Resolved paths rather than a string-built file:// URL, for the reason spelled
-// out in check-migrations.ts: a mismatch silently skips main() and exits 0
-// having checked nothing.
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
-) {
+// Only run when invoked directly, so the test file can import the checks. A
+// mismatch here skips main() and exits 0 having checked nothing; the reasoning,
+// and the measurement, live in is-main-module.ts.
+if (isMainModule(import.meta.url)) {
   main();
 }
