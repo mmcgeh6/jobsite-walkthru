@@ -650,6 +650,218 @@ describe("when somebody else edited first", () => {
     );
   });
 
+  it("does not present the PM's own text as somebody else's when the reload fails", async () => {
+    // The likely case on a jobsite, because the save that produced the conflict
+    // just failed over the same connection. `refetchQueries` RESOLVES when the
+    // refetch errors, so a handler that treats resolution as success opens the
+    // panel over unchanged cached data: the PM is shown their own stored text
+    // under the heading "Their version", told "yours is still in the field
+    // below", and the plausible reading is that the other person changed
+    // nothing. Cancel from there throws away their own edit.
+    const user = userEvent.setup();
+    let getCount = 0;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      getCount += 1;
+      // The first GET is the query mounting. Only the RELOAD fails.
+      if (getCount === 1) return jsonResponse(baseReport);
+      return jsonResponse({ error: "unavailable" }, { status: 503 });
+    });
+
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    const reload = screen.getByRole("button", { name: /load their version/i });
+    await user.click(reload);
+
+    // Said out loud, so the PM knows the request did not land.
+    expect(
+      await screen.findByText(/could not load the other version/i),
+    ).toBeInTheDocument();
+
+    // The heart of it. Nothing is labelled as the other person's text, and the
+    // stored summary is not sitting under that heading.
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: "Their version" }),
+    ).not.toBeInTheDocument();
+
+    // Their draft is untouched and they can try again from the same control,
+    // which still holds focus: the button is aria-disabled rather than
+    // disabled, so a failed reload does not strand a keyboard or screen reader
+    // user at the top of the document.
+    expect(screen.getByRole("textbox")).toHaveValue("My version.");
+    expect(document.activeElement).toBe(reload);
+    expect(reload).toHaveAttribute("aria-disabled", "false");
+
+    // And the reason travels with the control. The live region announces it
+    // once; a screen reader user who tabs back afterwards would otherwise get
+    // "Load their version, button" with no trace of the failure.
+    expect(reload).toHaveAccessibleDescription(
+      /could not load the other version/i,
+    );
+  });
+
+  it("shows their version when a retry after a failed reload succeeds", async () => {
+    // The other half. A message that never clears is its own trap: the PM
+    // reads "could not load" beside the text that did load and cannot tell
+    // which run it belongs to.
+    const user = userEvent.setup();
+    const theirs: Report = {
+      ...baseReport,
+      summary: "Marcus corrected this from the office.",
+      revision: 3,
+    };
+    let getCount = 0;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      getCount += 1;
+      if (getCount === 1) return jsonResponse(baseReport);
+      if (getCount === 2) {
+        return jsonResponse({ error: "unavailable" }, { status: 503 });
+      }
+      return jsonResponse(theirs);
+    });
+
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+    await screen.findByText(/could not load the other version/i);
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+
+    expect(
+      await screen.findByText(/marcus corrected this from the office/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Their version")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/could not load the other version/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears a stale reload failure when the PM saves again", async () => {
+    // The reachable flow, and it took a mutation run to find that the obvious
+    // one is not. Saving again after a conflict does NOT unmount this editor,
+    // it just moves the mutation back to pending, so a failure flag left set
+    // sits there through the retry and reappears with the next conflict banner
+    // describing a reload that failed before the PM pressed Save.
+    //
+    // The first version of this test closed the editor between the two
+    // conflicts, which unmounts the component and resets the state by
+    // construction. It passed with the reset deleted, and proved nothing.
+    const user = userEvent.setup();
+    let getCount = 0;
+    let patchCount = 0;
+    let releaseSecondSave: (() => void) | null = null;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        patchCount += 1;
+        if (patchCount === 1) {
+          return jsonResponse({ error: "conflict" }, { status: 409 });
+        }
+        // The retry is HELD OPEN. An immediately resolved stub settles before
+        // React flushes a pending render, so the moment being asserted here,
+        // the save in flight, never reaches the DOM at all and the assertion
+        // measures the wrong thing. A save over a jobsite connection is not
+        // instant either.
+        return new Promise<Response>((resolve) => {
+          releaseSecondSave = () =>
+            resolve(jsonResponse({ error: "conflict" }, { status: 409 }));
+        });
+      }
+      getCount += 1;
+      if (getCount === 1) return jsonResponse(baseReport);
+      return jsonResponse({ error: "unavailable" }, { status: 503 });
+    });
+
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    await user.click(
+      screen.getByRole("button", { name: /load their version/i }),
+    );
+    await screen.findByText(/could not load the other version/i);
+
+    // Save again. While it is in flight there is no conflict on screen, and a
+    // message about a reload that failed before this attempt has no business
+    // still being there.
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/could not load the other version/i),
+      ).not.toBeInTheDocument(),
+    );
+
+    // It conflicts again, so the banner comes back. It must come back
+    // describing this attempt, with the control offered fresh.
+    await waitFor(() => expect(releaseSecondSave).not.toBeNull());
+    releaseSecondSave!();
+    await screen.findByRole("alert");
+    expect(
+      await screen.findByRole("button", { name: /load their version/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/could not load the other version/i),
+    ).not.toBeInTheDocument();
+  });
+
   it("sends the revision the draft was opened against", async () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));

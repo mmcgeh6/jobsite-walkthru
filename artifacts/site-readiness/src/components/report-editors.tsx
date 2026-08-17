@@ -282,7 +282,9 @@ function EditorActions({
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [loadingTheirs, setLoadingTheirs] = useState(false);
   const [showTheirs, setShowTheirs] = useState(false);
+  const [reloadFailed, setReloadFailed] = useState(false);
   const theirVersionId = useId();
+  const reloadFailedId = useId();
   const theirVersionRef = useRef<HTMLDivElement | null>(null);
 
   // Catch focus where the button used to be.
@@ -300,7 +302,13 @@ function EditorActions({
   // somebody else's text pinned under the field after that would read as part
   // of the current report.
   useEffect(() => {
-    if (!isError) setShowTheirs(false);
+    if (!isError) {
+      setShowTheirs(false);
+      // The failure message goes with it. The banner unmounts here, so leaving
+      // this set is invisible until the NEXT conflict, where it would open with
+      // a message about a reload that failed minutes ago on a different save.
+      setReloadFailed(false);
+    }
   }, [isError]);
 
   const cancel = () => {
@@ -375,26 +383,34 @@ function EditorActions({
               // takes seconds, and for all of them the PM is at the top of the
               // document rather than on the control they just used.
               //
-              // An earlier version of this comment claimed that a FAILED reload
-              // strands focus for good. That is wrong and worth correcting
-              // rather than deleting: `reloadReport` is `refetchQueries`, which
-              // RESOLVES rather than rejects when the refetch errors, so
-              // `setShowTheirs(true)` runs either way and the panel does catch
-              // focus. The real consequence of a failed reload is worse and
-              // separate: the panel then shows the PM their own cached text
-              // under the heading "Their version". Filed as its own card rather
-              // than fixed here, because it predates this change.
+              // A FAILED reload does not strand focus, and the reason is worth
+              // keeping: this button is still rendered afterwards, because the
+              // panel it would be replaced by is exactly what a failed reload
+              // must not open. aria-disabled rather than disabled is what lets
+              // it hold focus across the attempt.
               aria-disabled={loadingTheirs}
               aria-busy={loadingTheirs}
+              aria-describedby={reloadFailed ? reloadFailedId : undefined}
               onClick={async () => {
                 // The guard that replaces `disabled`. pointer-events-none stops
                 // a second tap, but a keyboard Enter reaches this handler
                 // regardless, so the check has to be here as well.
                 if (loadingTheirs) return;
                 setLoadingTheirs(true);
+                // Cleared before the attempt, not after it: a stale failure
+                // sitting beside a panel that did load leaves the PM unable to
+                // tell which run it belongs to.
+                setReloadFailed(false);
                 try {
                   await onReload();
                   setShowTheirs(true);
+                } catch {
+                  // `reloadReport` asks for throwOnError, so this is reachable
+                  // and is the case the whole branch exists for. Showing the
+                  // panel here would present the PM's own unchanged text as
+                  // somebody else's, and the plausible next move is to cancel
+                  // and throw away their own edit.
+                  setReloadFailed(true);
                 } finally {
                   setLoadingTheirs(false);
                 }
@@ -412,6 +428,28 @@ function EditorActions({
               )}
               {loadingTheirs ? "Loading…" : "Load their version"}
             </Button>
+          )}
+          {/* Inside the conflict banner, which already carries role="alert", so
+              this is announced with the rest of it rather than as a second
+              interruption. It sits under the button that produced it and that
+              still holds focus, so "try again" names a control the PM is
+              already on.
+
+              No size class, so it inherits the banner's text-sm font-medium and
+              reads at the same weight as the conflict itself. The 12px used by
+              the supporting line under "Their version" is right for a line that
+              explains a result; this one IS the result, on a phone in daylight.
+
+              Tied to the button with aria-describedby as well, the same way the
+              blocked-Save reason is: the live region announces it once, and a
+              screen reader user who tabs back to the control afterwards would
+              otherwise get "Load their version, button" with no trace of the
+              failure that just happened. */}
+          {reloadFailed && (
+            <p id={reloadFailedId}>
+              Could not load the other version. Nothing was changed here, so try
+              again when you have signal.
+            </p>
           )}
         </div>
       )}
@@ -641,14 +679,22 @@ function useReportEdit(reportId: number, onSaved: () => void) {
  * caller has to know when the new value has actually arrived before it can show
  * it. invalidate resolves before the request does, so rendering off the back of
  * it displays the value the PM already had for one frame.
+ *
+ * `throwOnError` is load-bearing and is the whole of this card's fix.
+ * `refetchQueries` RESOLVES when the refetch errors, so without it the caller
+ * cannot tell a reload that landed from one that did not, and every failed
+ * reload opened the panel over unchanged cached data: the PM's own text, under
+ * the heading "Their version". The likely case, too, since the save that
+ * produced the conflict just failed over the same connection.
  */
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
 ): Promise<unknown> {
-  return queryClient.refetchQueries({
-    queryKey: getGetReportQueryKey(reportId),
-  });
+  return queryClient.refetchQueries(
+    { queryKey: getGetReportQueryKey(reportId) },
+    { throwOnError: true },
+  );
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
