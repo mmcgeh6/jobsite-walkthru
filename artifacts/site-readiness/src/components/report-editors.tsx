@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import {
   usePatchReport,
   usePatchFinding,
@@ -282,7 +282,13 @@ function EditorActions({
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [loadingTheirs, setLoadingTheirs] = useState(false);
   const [showTheirs, setShowTheirs] = useState(false);
+  // One state, not a boolean pair: "did it fail" and "was it offline" cannot
+  // disagree if there is only one of them.
+  const [reloadFailure, setReloadFailure] = useState<
+    null | "offline" | "server"
+  >(null);
   const theirVersionId = useId();
+  const reloadFailedId = useId();
   const theirVersionRef = useRef<HTMLDivElement | null>(null);
 
   // Catch focus where the button used to be.
@@ -300,7 +306,13 @@ function EditorActions({
   // somebody else's text pinned under the field after that would read as part
   // of the current report.
   useEffect(() => {
-    if (!isError) setShowTheirs(false);
+    if (!isError) {
+      setShowTheirs(false);
+      // The failure message goes with it. The banner unmounts here, so leaving
+      // this set is invisible until the NEXT conflict, where it would open with
+      // a message about a reload that failed minutes ago on a different save.
+      setReloadFailure(null);
+    }
   }, [isError]);
 
   const cancel = () => {
@@ -375,26 +387,37 @@ function EditorActions({
               // takes seconds, and for all of them the PM is at the top of the
               // document rather than on the control they just used.
               //
-              // An earlier version of this comment claimed that a FAILED reload
-              // strands focus for good. That is wrong and worth correcting
-              // rather than deleting: `reloadReport` is `refetchQueries`, which
-              // RESOLVES rather than rejects when the refetch errors, so
-              // `setShowTheirs(true)` runs either way and the panel does catch
-              // focus. The real consequence of a failed reload is worse and
-              // separate: the panel then shows the PM their own cached text
-              // under the heading "Their version". Filed as its own card rather
-              // than fixed here, because it predates this change.
+              // A FAILED reload does not strand focus, and the reason is worth
+              // keeping: this button is still rendered afterwards, because the
+              // panel it would be replaced by is exactly what a failed reload
+              // must not open. aria-disabled rather than disabled is what lets
+              // it hold focus across the attempt.
               aria-disabled={loadingTheirs}
               aria-busy={loadingTheirs}
+              aria-describedby={reloadFailure ? reloadFailedId : undefined}
               onClick={async () => {
                 // The guard that replaces `disabled`. pointer-events-none stops
                 // a second tap, but a keyboard Enter reaches this handler
                 // regardless, so the check has to be here as well.
                 if (loadingTheirs) return;
                 setLoadingTheirs(true);
+                // Cleared before the attempt, not after it: a stale failure
+                // sitting beside a panel that did load leaves the PM unable to
+                // tell which run it belongs to.
+                setReloadFailure(null);
                 try {
                   await onReload();
                   setShowTheirs(true);
+                } catch (err) {
+                  // Reachable, and the case the whole branch exists for.
+                  // Showing the panel here would present the PM's own
+                  // unchanged text as somebody else's, and the plausible next
+                  // move is to cancel and throw away their own edit.
+                  setReloadFailure(
+                    err instanceof ReloadFailure && err.offline
+                      ? "offline"
+                      : "server",
+                  );
                 } finally {
                   setLoadingTheirs(false);
                 }
@@ -412,6 +435,38 @@ function EditorActions({
               )}
               {loadingTheirs ? "Loading…" : "Load their version"}
             </Button>
+          )}
+          {/* Inside the conflict banner, which carries role="alert". That role
+              is implicitly atomic, so adding this re-announces the WHOLE banner
+              assertively rather than just the new line. Accepted rather than
+              overlooked: the PM just pressed a button and a save is at stake,
+              so an interruption is the right register, and a separate polite
+              region risks the answer to their own tap being missed.
+
+              No size class, so it inherits the banner's 14px medium weight and
+              reads as the same kind of thing as the conflict itself. The 12px
+              of the supporting line under "Their version" suits a line that
+              explains a result; this one IS the result, on a phone in daylight.
+
+              Tied to the button with aria-describedby as well. That adds
+              nothing at the moment of failure, because focus is already on the
+              button and no assistive technology re-reads a description for an
+              element it is already on. It is for the PM who tabs away and back,
+              who would otherwise get "Load their version, button" with no trace
+              of what just happened. */}
+          {reloadFailure !== null && (
+            <p id={reloadFailedId}>
+              Could not load the other version. Nothing was changed here.{" "}
+              {/* The cause is named because the fix differs. This file already
+                  paid for the other version of this: a 404 fell through to
+                  "check your connection", which tells a PM on a perfectly good
+                  connection to go and fix their signal. Only the offline case
+                  is about signal; a server that answered badly is about
+                  waiting. */}
+              {reloadFailure === "offline"
+                ? "Check your signal and try again."
+                : "Try again in a moment."}
+            </p>
           )}
         </div>
       )}
@@ -630,6 +685,19 @@ function useReportEdit(reportId: number, onSaved: () => void) {
 }
 
 /**
+ * Why a reload brought nothing back, carried to the caller so the message can
+ * name a cause. Only the offline case is about signal; everything else is a
+ * server that answered badly, and telling a PM on full bars to check their
+ * signal is a defect this file has already paid for once.
+ */
+class ReloadFailure extends Error {
+  constructor(readonly offline: boolean) {
+    super("the reload brought nothing back");
+    this.name = "ReloadFailure";
+  }
+}
+
+/**
  * Pull the current report down, leaving the open draft alone.
  *
  * Offered after a 409 so the PM can see what the other person wrote before
@@ -641,13 +709,57 @@ function useReportEdit(reportId: number, onSaved: () => void) {
  * caller has to know when the new value has actually arrived before it can show
  * it. invalidate resolves before the request does, so rendering off the back of
  * it displays the value the PM already had for one frame.
+ *
+ * REJECTS unless data actually arrived, because a resolved promise does not
+ * mean that. `refetchQueries` resolves without fetching anything in four
+ * separate cases, and every one of them used to open the panel over unchanged
+ * cached data, showing the PM their own text under "Their version":
+ *
+ *   the refetch errored     the likely one, since the save that produced the
+ *                           conflict just failed over the same connection.
+ *   the browser is offline  React Query PAUSES rather than fetches, so the
+ *                           query function is never called and nothing errors.
+ *   the query is disabled   `refetchQueries` filters those out before starting.
+ *   there is no such query  nothing matches the key, so there is nothing to do.
+ *
+ * So the check is on the ARRIVAL, not on the ways it can fail to happen.
+ * `dataUpdateCount` moves on every successful fetch, including one returning a
+ * byte-identical payload, and stays put for all four cases above. Enumerating
+ * failure states instead is what the first version did, and it caught two of
+ * the four while reading as though it caught everything.
+ *
+ * Deliberately NOT `throwOnError`. It would make the first case reject, which
+ * the count already covers, and it costs something real: query-core skips its
+ * own no-op catch under that option and DISCARDS the promise of a paused
+ * refetch, so the parked request later rejects into nothing and Sentry files an
+ * unhandled crash for a failure this component caught and explained.
+ *
+ * `cancelQueries` is the other half. A paused fetch is parked, not dropped, and
+ * would otherwise resume when signal returns and write the other person's
+ * report into the cache minutes later, underneath a message still saying the
+ * reload did not land.
  */
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
 ): Promise<unknown> {
-  return queryClient.refetchQueries({
-    queryKey: getGetReportQueryKey(reportId),
+  const queryKey = getGetReportQueryKey(reportId);
+  const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+
+  // Captured where the decision is made, not where it is rendered. By the time
+  // the caller's catch runs the phone may already be back on signal, and a
+  // message that names the wrong cause is the defect this branch exists to
+  // avoid one level down.
+  const abandon = async (): Promise<never> => {
+    const offline = !onlineManager.isOnline();
+    await queryClient.cancelQueries({ queryKey });
+    throw new ReloadFailure(offline);
+  };
+
+  return queryClient.refetchQueries({ queryKey }).then(() => {
+    const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+    if (after === before) return abandon();
+    return undefined;
   });
 }
 
