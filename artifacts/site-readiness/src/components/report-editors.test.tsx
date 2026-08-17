@@ -510,7 +510,7 @@ describe("when somebody else edited first", () => {
     expect(alert).toHaveTextContent(/somebody else edited this report/i);
     expect(alert).not.toHaveTextContent(/try again/i);
     expect(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     ).toBeInTheDocument();
     // And their own work is untouched.
     expect(screen.getByRole("textbox")).toHaveValue("My version.");
@@ -544,11 +544,23 @@ describe("when somebody else edited first", () => {
       return <SummaryEditor report={data ?? baseReport} />;
     }
 
-    stubFetch((_url, init) =>
-      (init?.method ?? "GET").toUpperCase() === "PATCH"
-        ? jsonResponse({ error: "conflict" }, { status: 409 })
-        : jsonResponse(theirs),
-    );
+    // The other person's edit arrives AFTER the PM starts typing, which is the
+    // sequence the test name describes and the only one where their version is
+    // something to reveal.
+    //
+    // Answering every GET with `theirs` instead, as this stub used to, lands it
+    // on the mount refetch before the PM has touched anything: the editor then
+    // opens on their text, the PM is editing on top of it, and there is no
+    // difference left for the button to show. That fixture passed only because
+    // nothing compared anything.
+    let conflicted = false;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        conflicted = true;
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      return jsonResponse(conflicted ? theirs : baseReport);
+    });
 
     renderWithClient(<LiveHarness />);
 
@@ -564,11 +576,11 @@ describe("when somebody else edited first", () => {
     // is a decision, not an ambush. Asserted on the panel rather than on their
     // words, because their words have not been fetched yet either way, so a
     // queryByText here would pass whether or not the reveal is gated. Exact
-    // match, so the "Load their version" BUTTON does not satisfy it.
+    // match, so the "Load the latest version" BUTTON does not satisfy it.
     expect(screen.queryByText("Their version")).not.toBeInTheDocument();
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
 
     expect(
@@ -626,7 +638,7 @@ describe("when somebody else edited first", () => {
     await screen.findByRole("alert");
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
 
     // Mid-flight: the request is out and the PM is told so, and NOTHING is
@@ -700,7 +712,9 @@ describe("when somebody else edited first", () => {
     await user.click(screen.getByRole("button", { name: /save summary/i }));
     await screen.findByRole("alert");
 
-    const reload = screen.getByRole("button", { name: /load their version/i });
+    const reload = screen.getByRole("button", {
+      name: /load the latest version/i,
+    });
     await user.click(reload);
 
     // Said out loud, so the PM knows the request did not land, and it names a
@@ -730,7 +744,7 @@ describe("when somebody else edited first", () => {
 
     // And the reason travels with the control. The live region announces it
     // once; a screen reader user who tabs back afterwards would otherwise get
-    // "Load their version, button" with no trace of the failure.
+    // "Load the latest version, button" with no trace of the failure.
     expect(reload).toHaveAccessibleDescription(
       /could not load the other version/i,
     );
@@ -784,7 +798,7 @@ describe("when somebody else edited first", () => {
     onlineManager.setOnline(false);
     try {
       await user.click(
-        screen.getByRole("button", { name: /load their version/i }),
+        screen.getByRole("button", { name: /load the latest version/i }),
       );
 
       expect(
@@ -833,7 +847,7 @@ describe("when somebody else edited first", () => {
     const beforeRetry = getCount;
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
     expect(
       await screen.findByText(/marcus corrected this from the office/i),
@@ -886,7 +900,7 @@ describe("when somebody else edited first", () => {
     await screen.findByRole("alert");
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
 
     expect(
@@ -942,12 +956,12 @@ describe("when somebody else edited first", () => {
     await screen.findByRole("alert");
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
     await screen.findByText(/could not load the other version/i);
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
 
     expect(
@@ -1014,7 +1028,7 @@ describe("when somebody else edited first", () => {
     await screen.findByRole("alert");
 
     await user.click(
-      screen.getByRole("button", { name: /load their version/i }),
+      screen.getByRole("button", { name: /load the latest version/i }),
     );
     await screen.findByText(/could not load the other version/i);
 
@@ -1036,14 +1050,14 @@ describe("when somebody else edited first", () => {
     releaseSecondSave!();
     await screen.findByRole("alert");
     expect(
-      await screen.findByRole("button", { name: /load their version/i }),
+      await screen.findByRole("button", { name: /load the latest version/i }),
     ).toBeInTheDocument();
     expect(
       screen.queryByText(/could not load the other version/i),
     ).not.toBeInTheDocument();
   });
 
-  it("sends the revision the draft was opened against", async () => {
+  it("sends the revision the report is currently at", async () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
@@ -1069,8 +1083,563 @@ describe("when somebody else edited first", () => {
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
     // 2, the fixture's revision. Sending anything else, or nothing, would make
     // the server's guard either useless or permanently wrong.
+    //
+    // This used to be named for the revision the draft was OPENED against, and
+    // it could never have measured that: the harness holds the query frozen, so
+    // the report cannot move between opening and saving, and the assertion
+    // passes whether the patch reads an open-time revision or the live one. The
+    // patch reads the live one, which means a same-section edit landing while
+    // the editor is open is accepted with no conflict at all. That hole is real
+    // and is its own card; the name here now says only what the test checks.
     expect(body(patch)).toMatchObject({ expected_revision: 2 });
   });
+});
+
+/**
+ * The conflict token is the report's revision and all four editors share it, so
+ * the LIKELY conflict is "they edited a different section", not "we both edited
+ * this one". When that happens the reload lands, and the panel used to open
+ * over text that had not changed: the PM read their own words under "Their
+ * version", and the plausible next move is Cancel, which throws away their own
+ * edit.
+ *
+ * Every editor gets its own four cases rather than trusting the shared
+ * component, because what is shared is the plumbing and what can be wrong is
+ * four hand-written key functions. Measured before these existed: forcing the
+ * comparison to "unchanged" on the summary path killed four tests, and the same
+ * mutation on the other three paths killed nothing at all.
+ *
+ * The dangerous direction is a comparison that ALWAYS says unchanged. It hides
+ * the panel for a section that really did change, which is worse than the bug
+ * being fixed, and it is what two one-line shortcuts produce: keying on
+ * `revision`, or on the whole report. Both leave the suite green. So each
+ * editor gets the negative case AND the positive one, and the battery mutates
+ * in both directions.
+ */
+describe("whether their edit was in THIS section", () => {
+  const theirName = "Marcus Vega";
+
+  /**
+   * A live query rather than the shared Harness, for the reason the block above
+   * gives: `enabled: false` there means a refetch is a no-op, so a reload test
+   * against it would measure nothing.
+   */
+  function LiveHarness({
+    render,
+  }: {
+    render: (report: Report) => React.ReactNode;
+  }) {
+    const { data } = useGetReport(baseReport.id, {
+      query: {
+        queryKey: getGetReportQueryKey(baseReport.id),
+        initialData: baseReport,
+      },
+    });
+    return <>{render(data ?? baseReport)}</>;
+  }
+
+  /**
+   * Serve `baseReport` until the PM's save is refused, then serve `after`.
+   *
+   * The ordering is the whole point. Answering every GET with the new report
+   * lands it on the mount refetch, so the editor opens on the other person's
+   * text and there is no difference left to detect.
+   */
+  function serveUntilConflict(after: Report) {
+    let conflicted = false;
+    return stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        conflicted = true;
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      return jsonResponse(conflicted ? after : baseReport);
+    });
+  }
+
+  /** The other person edited a section this editor does not own. */
+  const elsewhere: Report = {
+    ...baseReport,
+    project_name: "Perry's - Katy (renamed)",
+    created_by_name: "Somebody Else",
+    revision: 3,
+    updated_by_name: theirName,
+  };
+
+  const editors = [
+    {
+      name: "SummaryEditor",
+      render: (report: Report) => <SummaryEditor report={report} />,
+      open: /edit the executive summary/i,
+      save: /save summary/i,
+      type: async (user: ReturnType<typeof userEvent.setup>) => {
+        await user.clear(screen.getByRole("textbox"));
+        await user.type(screen.getByRole("textbox"), "My version.");
+      },
+      // Only THIS editor's own field moves.
+      changedHere: (): Report => ({
+        ...elsewhere,
+        summary: "Marcus corrected the summary from the office.",
+      }),
+      theirText: /marcus corrected the summary from the office/i,
+    },
+    {
+      name: "ActionItemsEditor",
+      render: (report: Report) => <ActionItemsEditor report={report} />,
+      open: /edit the action items/i,
+      save: /save action items/i,
+      type: async (user: ReturnType<typeof userEvent.setup>) => {
+        const boxes = screen.getAllByRole("textbox");
+        await user.clear(boxes[0]);
+        await user.type(boxes[0], "My action item.");
+      },
+      changedHere: (): Report => ({
+        ...elsewhere,
+        action_items_for_gc: ["Marcus rewrote the action item."],
+      }),
+      theirText: /marcus rewrote the action item/i,
+    },
+    {
+      name: "ReportDetailsEditor",
+      render: (report: Report) => <ReportDetailsEditor report={report} />,
+      open: /edit the overall status and date/i,
+      save: /save details/i,
+      type: async (user: ReturnType<typeof userEvent.setup>) => {
+        const date = screen.getByLabelText(/walkthrough date/i);
+        await user.clear(date);
+        await user.type(date, "My date.");
+      },
+      changedHere: (): Report => ({
+        ...elsewhere,
+        walkthrough_date: "Marcus set a different date.",
+      }),
+      theirText: /marcus set a different date/i,
+    },
+    {
+      name: "FindingEditor",
+      render: (report: Report) => (
+        <FindingEditor report={report} finding={report.findings[0]}>
+          <p>{report.findings[0].description}</p>
+        </FindingEditor>
+      ),
+      open: /edit finding/i,
+      save: /save finding/i,
+      type: async (user: ReturnType<typeof userEvent.setup>) => {
+        const title = screen.getByLabelText(/^title$/i);
+        await user.clear(title);
+        await user.type(title, "My title.");
+      },
+      // `location`, deliberately. It is one of the five fields the finding
+      // PATCH can write and one of the two the panel did not used to show, so
+      // a key copied from that markup reports "unchanged" here. That is the
+      // case where this card's own message would talk a PM into overwriting
+      // somebody else's edit.
+      changedHere: (): Report => ({
+        ...elsewhere,
+        findings: [
+          { ...baseFinding, location: "Marcus moved it to the west bay." },
+        ],
+      }),
+      theirText: /marcus moved it to the west bay/i,
+    },
+  ];
+
+  it("lets two editors reload at once without failing each other", async () => {
+    // Reachable because all four editors share ONE revision, so a single
+    // foreign edit refuses every open editor's save at the same moment and the
+    // PM can reasonably tap reload on two of them.
+    //
+    // What is asserted is the REQUEST COUNT, and that is deliberate. A review
+    // predicted that query-core's default (cancel the in-flight refetch when a
+    // second starts) would make both editors report a failure; driven with a
+    // held-open GET, it does not. Both panels still open. The real difference
+    // is two requests against one, on a metered connection that has just
+    // failed a save, so the count is the only thing that separates the two
+    // spellings and asserting the panels alone would prove nothing.
+    const user = userEvent.setup();
+    const after: Report = {
+      ...baseReport,
+      summary: "Marcus corrected the summary.",
+      action_items_for_gc: ["Marcus rewrote the action item."],
+      revision: 3,
+    };
+    let conflicted = false;
+    const fetchStub = stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        conflicted = true;
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      return jsonResponse(conflicted ? after : baseReport);
+    });
+    renderWithClient(
+      <LiveHarness
+        render={(report) => (
+          <>
+            <SummaryEditor report={report} />
+            <ActionItemsEditor report={report} />
+          </>
+        )}
+      />,
+    );
+
+    // One refused save is enough to put both editors in conflict, but each has
+    // to be opened and dirtied first.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My summary.");
+    await user.click(screen.getByRole("button", { name: /edit the action/i }));
+    const boxes = screen.getAllByRole("textbox");
+    await user.clear(boxes[boxes.length - 1]);
+    await user.type(boxes[boxes.length - 1], "My action item.");
+
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("button", { name: /load the latest version/i }),
+      ).toHaveLength(2),
+    );
+
+    const buttons = screen.getAllByRole("button", {
+      name: /load the latest version/i,
+    });
+    const getsBeforeTaps = fetchStub.calls.filter(
+      (c) => c.method === "GET",
+    ).length;
+    // Both in flight before either resolves.
+    buttons[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    buttons[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    await waitFor(() =>
+      expect(screen.getAllByText("Their version")).toHaveLength(2),
+    );
+    expect(
+      screen.queryByText(/could not load the other version/i),
+    ).not.toBeInTheDocument();
+    // One request served both taps.
+    expect(
+      fetchStub.calls.filter((c) => c.method === "GET").length - getsBeforeTaps,
+    ).toBe(1);
+  });
+
+  for (const editor of editors) {
+    describe(editor.name, () => {
+      const arrive = async (after: Report) => {
+        const user = userEvent.setup();
+        serveUntilConflict(after);
+        renderWithClient(<LiveHarness render={editor.render} />);
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        return user;
+      };
+
+      it("does not offer their version when their edit was somewhere else", async () => {
+        await arrive(elsewhere);
+
+        expect(
+          await screen.findByText("This section did not change"),
+        ).toBeInTheDocument();
+        // The heading is not enough on its own. Rendering the stored value
+        // under a caption saying it did not change is the original defect with
+        // an explanation attached, and it would satisfy a criterion phrased as
+        // "does not present it as the other person's version".
+        expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+        expect(
+          screen.queryByText(/keep it and save again/i),
+        ).not.toBeInTheDocument();
+      });
+
+      it("STILL offers their version when their edit was in this section", async () => {
+        const after = editor.changedHere();
+        await arrive(after);
+
+        // The anti-suppression guard. A comparison that always answers
+        // "unchanged" passes the test above and fails only here, and it is the
+        // failure that costs more than the bug.
+        expect(await screen.findByText("Their version")).toBeInTheDocument();
+        expect(screen.getByText(editor.theirText)).toBeInTheDocument();
+        expect(
+          screen.queryByText("This section did not change"),
+        ).not.toBeInTheDocument();
+      });
+
+      it("still offers their version when the cache moved before the tap", async () => {
+        // The regression test for the design this card rejected. Reading the
+        // BEFORE value from the cache at the moment of the tap looks equivalent
+        // and is not: a focus refetch, a reconnect refetch, another editor's
+        // save or a remount can all land the new report between the refusal and
+        // the tap. The tap-time baseline then equals what the reload brings
+        // back, the panel says nothing changed, and the PM saves again carrying
+        // the NEW revision, so the server accepts and the other person's edit
+        // to this very section is destroyed with no conflict and no notice.
+        //
+        // Here the cache is advanced before the tap on purpose, and the panel
+        // must still open, because the baseline belongs to when the editor was
+        // OPENED.
+        const user = userEvent.setup();
+        const after = editor.changedHere();
+        serveUntilConflict(after);
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+
+        // The cache genuinely moves, before the tap. A signal drop and recovery
+        // is the jobsite version of this and the cheapest to drive: the default
+        // refetchOnReconnect fires a GET, and every GET after the refusal
+        // serves the other person's report.
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+        // Waited on the CACHE, not on the request. A recorded GET only means
+        // the request left; the response has not been parsed or installed yet,
+        // and the manual reload can cancel and replace it. Waiting on the call
+        // count lets the very design this test rejects pass it.
+        await waitFor(() =>
+          expect(
+            queryClient.getQueryData<Report>(
+              getGetReportQueryKey(baseReport.id),
+            )?.revision,
+          ).toBe(after.revision),
+        );
+
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        await screen.findByText("Their version");
+
+        expect(screen.getByText(editor.theirText)).toBeInTheDocument();
+      });
+
+      it("catches focus on the message when nothing changed here", async () => {
+        await arrive(elsewhere);
+
+        // Revealing either panel destroys the button the tap landed on, so
+        // without this focus falls to <body>. Asserted on the positive target
+        // rather than on "not body", because a focused body and nothing
+        // focused read identically.
+        const panel = await screen.findByRole("group", {
+          name: "This section did not change",
+        });
+        await waitFor(() => expect(document.activeElement).toBe(panel));
+      });
+
+      it("does not carry an unchanged verdict into the next conflict", async () => {
+        const user = await arrive(elsewhere);
+        await screen.findByText("This section did not change");
+
+        // A second save, refused again. If the verdict survives, the next
+        // conflict opens already asserting that this section did not change,
+        // about a save it was never computed from. The banner unmounts between
+        // the two, so nothing on screen gives that away.
+        await user.click(screen.getByRole("button", { name: editor.save }));
+
+        // Asserted positively. A waitFor on something VANISHING is a
+        // synchronisation point rather than coverage: it also passes while the
+        // component sits briefly between states. The reload button being back
+        // is what proves the banner is describing the new attempt.
+        expect(
+          await screen.findByRole("button", {
+            name: /load the latest version/i,
+          }),
+        ).toBeInTheDocument();
+        expect(
+          screen.queryByText("This section did not change"),
+        ).not.toBeInTheDocument();
+      });
+
+      it("hands focus back when the message clears on its own", async () => {
+        // The verdict can be withdrawn with no action from the PM, on a
+        // background refetch. That destroys the focused panel, and without a
+        // handoff a keyboard or screen reader user is dropped at the top of the
+        // document mid-read with nothing to explain it. Focus loss nobody asked
+        // for is worse than the kind a tap causes, not milder.
+        const user = userEvent.setup();
+        const after = editor.changedHere();
+        let landed = false;
+        stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+            return jsonResponse({ error: "conflict" }, { status: 409 });
+          }
+          return jsonResponse(landed ? after : baseReport);
+        });
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        await screen.findByText("This section did not change");
+
+        landed = true;
+        await queryClient.refetchQueries({
+          queryKey: getGetReportQueryKey(baseReport.id),
+        });
+
+        const button = await screen.findByRole("button", {
+          name: /load the latest version/i,
+        });
+        // The positive target, never "not body": a focused body and nothing
+        // focused read identically.
+        await waitFor(() => expect(document.activeElement).toBe(button));
+      });
+
+      it("takes its baseline from what the PM opened, not from page load", async () => {
+        // The gap between the page loading and the PM tapping Edit is not
+        // small: they read the report, walk to the next bay, take a photo. A
+        // focus or reconnect refetch in that window replaces what is on screen,
+        // and the editor then opens on the NEW text, which is what the PM sees
+        // and types over.
+        //
+        // Anchoring the baseline at page load instead means the reload compares
+        // against a version the PM never worked from, calls it changed, and
+        // opens "Their version" over text they have been looking at all along.
+        // That is the original defect, reached from the other side, and a
+        // baseline captured on the open tap is the only thing that stops it.
+        const user = userEvent.setup();
+        const after = editor.changedHere();
+        let moved = false;
+        stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+            return jsonResponse({ error: "conflict" }, { status: 409 });
+          }
+          return jsonResponse(moved ? after : baseReport);
+        });
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+
+        // Somebody else's edit to THIS section lands while the report is just
+        // being read, before the editor is ever opened.
+        moved = true;
+        await queryClient.refetchQueries({
+          queryKey: getGetReportQueryKey(baseReport.id),
+        });
+        await waitFor(() =>
+          expect(
+            queryClient.getQueryData<Report>(
+              getGetReportQueryKey(baseReport.id),
+            )?.revision,
+          ).toBe(after.revision),
+        );
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+
+        // Nothing has changed since the editor opened, so there is no other
+        // version to show.
+        expect(
+          await screen.findByText("This section did not change"),
+        ).toBeInTheDocument();
+        expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+      });
+
+      it("drops the unchanged message when a later fetch lands in this section", async () => {
+        // A verdict describes the report the reload brought back, and the world
+        // does not stop afterwards. A focus or reconnect refetch seconds later
+        // can bring an edit that DOES touch this section, and the message would
+        // otherwise go on saying it did not while the PM decides what to do.
+        const user = userEvent.setup();
+        const after = editor.changedHere();
+        let landed = false;
+        stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+            return jsonResponse({ error: "conflict" }, { status: 409 });
+          }
+          // The reload sees an edit elsewhere; only the NEXT fetch touches this
+          // section.
+          if (!landed) return jsonResponse(baseReport);
+          return jsonResponse(after);
+        });
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        await screen.findByText("This section did not change");
+
+        landed = true;
+        await queryClient.refetchQueries({
+          queryKey: getGetReportQueryKey(baseReport.id),
+        });
+
+        await waitFor(() =>
+          expect(
+            screen.queryByText("This section did not change"),
+          ).not.toBeInTheDocument(),
+        );
+      });
+
+      it("will not save while it is fetching the latest version", async () => {
+        const user = userEvent.setup();
+        // The reload never lands, so the window this guards stays open for the
+        // length of the test.
+        let conflicted = false;
+        const fetchStub = stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+            conflicted = true;
+            return jsonResponse({ error: "conflict" }, { status: 409 });
+          }
+          return conflicted ? pendingForever() : jsonResponse(baseReport);
+        });
+        renderWithClient(<LiveHarness render={editor.render} />);
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+        const patchesBefore = fetchStub.calls.filter(
+          (c) => c.method === "PATCH",
+        ).length;
+
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        const save = await screen.findByRole("button", { name: editor.save });
+        await waitFor(() =>
+          expect(save).toHaveAttribute("aria-disabled", "true"),
+        );
+        // A save landing mid-reload leaves isError true, so the reset effect
+        // never fires and the reload's verdict arrives describing the previous
+        // conflict.
+        await user.click(save);
+
+        expect(
+          fetchStub.calls.filter((c) => c.method === "PATCH"),
+        ).toHaveLength(patchesBefore);
+        // Off with a reason, never silently. A dead control with no stated
+        // cause is what this file spent a card removing.
+        expect(save).toHaveAccessibleDescription(/loading the latest version/i);
+      });
+    });
+  }
 });
 
 describe("where focus goes when a section flips mode", () => {

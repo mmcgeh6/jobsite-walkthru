@@ -1,4 +1,11 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import {
   usePatchReport,
@@ -35,9 +42,13 @@ import {
 } from "lucide-react";
 import {
   actionItemsAreDirty,
+  actionItemsKey,
   actionItemsSaveState,
   FIELD_LIMITS,
   findingIsDirty,
+  findingKey,
+  reportDetailsKey,
+  summaryKey,
   reportDetailsIsDirty,
   summaryIsDirty,
   findingDraftFrom,
@@ -257,6 +268,7 @@ function EditorActions({
   onSave,
   onCancel,
   onReload,
+  currentKey,
   theirVersion,
   label,
 }: {
@@ -268,7 +280,25 @@ function EditorActions({
   isDirty: boolean;
   onSave: () => void;
   onCancel: () => void;
-  onReload: () => Promise<unknown>;
+  /**
+   * Fetch the report again and say whether the other person's edit landed in
+   * THIS section.
+   *
+   * Typed to `ReloadResult` rather than left as `unknown`: a loose return type
+   * lets a call site forget to pass its key, which yields undefined, which is
+   * falsy, which reads as "this section did not change" and hides the panel for
+   * a section that DID change. That is the direction that costs somebody their
+   * work, and it would reach production past a green typecheck.
+   */
+  onReload: () => Promise<ReloadResult>;
+  /**
+   * This section's stored values RIGHT NOW, as the same string the reload
+   * compares. Watched so a verdict cannot outlive the report it was computed
+   * from: after "this section did not change", another background refetch can
+   * bring an edit that lands here after all, and the message would go on
+   * asserting the opposite while the PM decides what to do about it.
+   */
+  currentKey: string;
   /**
    * The stored value as it is RIGHT NOW, rendered by the editor that owns it.
    * Shown inside the conflict banner once the PM asks for it. Read from the
@@ -281,20 +311,90 @@ function EditorActions({
   const blocked = save.kind === "blocked";
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [loadingTheirs, setLoadingTheirs] = useState(false);
-  const [showTheirs, setShowTheirs] = useState(false);
-  // One state, not a boolean pair: "did it fail" and "was it offline" cannot
-  // disagree if there is only one of them.
-  const [reloadFailure, setReloadFailure] = useState<
-    null | "offline" | "server"
+  /**
+   * Everything the reload can leave behind, as ONE value.
+   *
+   * It was a boolean pair for the failure alone and the comment then said why
+   * that was already the wrong shape: "did it fail" and "was it offline" cannot
+   * disagree if there is only one of them. Adding a third and a fourth outcome
+   * makes the point louder rather than weaker, so they all live here. A panel
+   * showing the other version WHILE a failure line says the reload did not land
+   * is now unrepresentable rather than merely untested.
+   */
+  const [outcome, setOutcome] = useState<
+    null | "theirs" | "unchanged" | "offline" | "server"
   >(null);
+  const panelOpen = outcome === "theirs" || outcome === "unchanged";
+  const failed = outcome === "offline" || outcome === "server";
+  /**
+   * Save is off while a reload is in flight, and it is not tidiness.
+   *
+   * Nothing else stops a PM tapping Save during the seconds the reload takes.
+   * If that save also conflicts, `isError` never goes false, so the reset
+   * effect never fires, and the reload's verdict lands on screen describing the
+   * PREVIOUS conflict: "this section did not change" asserted about a save it
+   * was not computed from.
+   *
+   * Off with a stated reason rather than silently, because a dead control with
+   * no explanation is what this file spent a card removing.
+   */
+  const saveUnavailable = blocked || loadingTheirs;
   const theirVersionId = useId();
+  const unchangedId = useId();
   const reloadFailedId = useId();
-  const theirVersionRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * The double-tap guard, as a ref rather than the state below it.
+   *
+   * `loadingTheirs` is read from the closure of the render that made the
+   * handler, so two taps landing in one tick both see `false` and both start a
+   * refetch. `pointer-events-none` hides that from a finger but not from a
+   * keyboard, which is the same reason the state check exists at all.
+   */
+  const reloading = useRef(false);
 
-  // Catch focus where the button used to be.
+  const reloadButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wasPanelOpen = useRef(false);
+
+  // Catch focus where the button used to be. Both panels replace it, so both
+  // strand focus on <body> without this.
+  //
+  // And catch it on the way BACK. The verdict watcher below can close a panel
+  // with no action from the PM at all, on a background refetch, which destroys
+  // the focused element and drops a keyboard or screen reader user at the top
+  // of the document mid-read with nothing to explain it. That is the same
+  // failure the panels themselves were given a focus target for, arriving
+  // unprompted, which makes it worse rather than milder.
   useEffect(() => {
-    if (showTheirs) theirVersionRef.current?.focus();
-  }, [showTheirs]);
+    if (panelOpen) {
+      panelRef.current?.focus();
+    } else if (wasPanelOpen.current) {
+      reloadButtonRef.current?.focus();
+    }
+    wasPanelOpen.current = panelOpen;
+  }, [panelOpen]);
+
+  /**
+   * Throw the verdict away when the section moves under it.
+   *
+   * `sectionChanged` describes the report the reload brought back, and nothing
+   * freezes the world afterwards. A focus or reconnect refetch seconds later
+   * can land an edit that DOES touch this section, and the panel would keep
+   * saying it did not, which is the same false reassurance this card exists to
+   * remove, just arriving by a different route.
+   *
+   * The key is compared rather than the report, so an unrelated section moving
+   * leaves the verdict standing: that is still true, and dropping the message
+   * on every background refetch would make it flicker away while the PM reads
+   * it.
+   */
+  const verdictKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (verdictKey.current !== null && currentKey !== verdictKey.current) {
+      verdictKey.current = null;
+      setOutcome(null);
+    }
+  }, [currentKey]);
 
   // A clean draft has nothing to confirm, and a draft that stops being dirty
   // (the PM undid their own change) should not leave a primed Discard behind.
@@ -302,18 +402,13 @@ function EditorActions({
     if (!isDirty) setConfirmingDiscard(false);
   }, [isDirty]);
 
-  // A retry that succeeds, or any later save, clears the conflict. Leaving
-  // somebody else's text pinned under the field after that would read as part
-  // of the current report.
-  useEffect(() => {
-    if (!isError) {
-      setShowTheirs(false);
-      // The failure message goes with it. The banner unmounts here, so leaving
-      // this set is invisible until the NEXT conflict, where it would open with
-      // a message about a reload that failed minutes ago on a different save.
-      setReloadFailure(null);
-    }
-  }, [isError]);
+  // The reset that used to live here, watching `isError` fall, is gone rather
+  // than misplaced. It could not do the job on its own: a save that resolves
+  // quickly has its pending and error states committed together, so `isError`
+  // never renders false and the effect never runs. Everything it was meant to
+  // catch is caught where the save STARTS, which is a moment that always
+  // happens, and that one has tests. Two writers of the same state, one of them
+  // untested, is how the halves of a fix end up masking each other.
 
   const cancel = () => {
     // Two taps to throw away typed text, and only when there is text to throw
@@ -349,14 +444,14 @@ function EditorActions({
               nothing happen at all. Found by driving the real app in a real
               browser: the jsdom test asserted the refetch was requested, which
               was true and beside the point. */}
-          {showTheirs ? (
+          {outcome === "theirs" ? (
             // tabIndex/-1 plus the focus call below: revealing this panel
             // destroys the button the tap landed on, and focus would otherwise
             // fall back to <body> and strand a keyboard or screen reader user
             // at the top of the document. Same failure useSectionFocus exists
             // to prevent when an editor opens.
             <div
-              ref={theirVersionRef}
+              ref={panelRef}
               tabIndex={-1}
               role="group"
               aria-labelledby={theirVersionId}
@@ -371,15 +466,69 @@ function EditorActions({
               <div className="border-2 border-amber-600/40 bg-background p-2">
                 {theirVersion}
               </div>
+              {/* "above", not "below". Every editor renders its fields BEFORE
+                  this component, so the original sentence pointed a PM on a
+                  390px screen the wrong way down a page whose whole subject is
+                  not losing their text. Pre-existing, and in the blast radius
+                  of the sentence beside it. */}
               <p className="text-xs">
-                Yours is still in the field below. Keep it and save again, or
+                Yours is still in the field above. Keep it and save again, or
                 cancel to take theirs.
+              </p>
+            </div>
+          ) : outcome === "unchanged" ? (
+            // A SEPARATE branch rather than the same markup with the heading
+            // swapped, and that is load-bearing twice over.
+            //
+            // The group above is named "Their version" through
+            // aria-labelledby. Swapping only the body would announce a group
+            // still NAMED for the other person's version whose content says
+            // there is no other version of this section.
+            //
+            // And it renders none of the stored value: no theirVersion, no
+            // bordered box, no heading with the word "version" in it. Keeping
+            // the box "because the sentence explains it" is the original defect
+            // with a caption, and it would satisfy an acceptance criterion
+            // phrased as "does not present it as the other person's version"
+            // while a PM still reads their own words in a bordered panel.
+            <div
+              ref={panelRef}
+              tabIndex={-1}
+              role="group"
+              aria-labelledby={unchangedId}
+              className="space-y-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <p
+                id={unchangedId}
+                className="font-mono text-xs uppercase tracking-wider"
+              >
+                This section did not change
+              </p>
+              {/* No size class, so it reads at the banner's own weight rather
+                  than the 12px of the line under "Their version". That line
+                  explains a result; this line IS the result, read on a phone in
+                  daylight.
+
+                  "did not touch it" is what the comparison proves. "their edit
+                  was somewhere else in the report" is not always true, because
+                  a save that changes nothing still moves the revision, and an
+                  unprovable clause is not worth the sentence.
+
+                  It names the next action, which the other branch deliberately
+                  does not: there, keeping or discarding is a real decision. Here
+                  there is nothing to decide, the retry cannot conflict on the
+                  same edit, and offering Cancel as an equal option would be a
+                  quieter version of the defect this whole card is about. */}
+              <p>
+                Their edit did not touch it. Tap Save again and your changes
+                will go in.
               </p>
             </div>
           ) : (
             <Button
               type="button"
               variant="outline"
+              ref={reloadButtonRef}
               // aria-disabled, NOT disabled, and the same reasoning
               // retry-button.tsx sets out at length: a disabled element cannot
               // hold focus, so switching this off with the tap that pressed it
@@ -394,31 +543,43 @@ function EditorActions({
               // it hold focus across the attempt.
               aria-disabled={loadingTheirs}
               aria-busy={loadingTheirs}
-              aria-describedby={reloadFailure ? reloadFailedId : undefined}
+              aria-describedby={failed ? reloadFailedId : undefined}
               onClick={async () => {
                 // The guard that replaces `disabled`. pointer-events-none stops
                 // a second tap, but a keyboard Enter reaches this handler
                 // regardless, so the check has to be here as well.
-                if (loadingTheirs) return;
+                //
+                // A ref, not the state: state is read from the closure of the
+                // render that built this handler, so two taps inside one tick
+                // both see `false` and both start a refetch.
+                if (reloading.current) return;
+                reloading.current = true;
                 setLoadingTheirs(true);
-                // Cleared before the attempt, not after it: a stale failure
-                // sitting beside a panel that did load leaves the PM unable to
-                // tell which run it belongs to.
-                setReloadFailure(null);
+                // Cleared before the attempt, not after it: a stale verdict
+                // sitting beside the result of a later run leaves the PM unable
+                // to tell which one it belongs to.
+                verdictKey.current = null;
+                setOutcome(null);
                 try {
-                  await onReload();
-                  setShowTheirs(true);
+                  const { sectionChanged, arrivedKey } = await onReload();
+                  // Recorded WITH the verdict, from the value the reload
+                  // actually judged, so the watcher above has something exact
+                  // to compare against rather than a prop from an earlier
+                  // render.
+                  verdictKey.current = arrivedKey;
+                  setOutcome(sectionChanged ? "theirs" : "unchanged");
                 } catch (err) {
                   // Reachable, and the case the whole branch exists for.
                   // Showing the panel here would present the PM's own
                   // unchanged text as somebody else's, and the plausible next
                   // move is to cancel and throw away their own edit.
-                  setReloadFailure(
+                  setOutcome(
                     err instanceof ReloadFailure && err.offline
                       ? "offline"
                       : "server",
                   );
                 } finally {
+                  reloading.current = false;
                   setLoadingTheirs(false);
                 }
               }}
@@ -433,7 +594,13 @@ function EditorActions({
                   aria-hidden="true"
                 />
               )}
-              {loadingTheirs ? "Loading…" : "Load their version"}
+              {/* "the latest version", not "their version". The button used to
+                  promise an outcome it cannot always deliver, and the PM has
+                  already tapped it by the time we can tell them the other
+                  person's edit was somewhere else. This label is honest under
+                  both outcomes, and the panel that follows still says which one
+                  happened. */}
+              {loadingTheirs ? "Loading…" : "Load the latest version"}
             </Button>
           )}
           {/* Inside the conflict banner, which carries role="alert". That role
@@ -452,9 +619,9 @@ function EditorActions({
               nothing at the moment of failure, because focus is already on the
               button and no assistive technology re-reads a description for an
               element it is already on. It is for the PM who tabs away and back,
-              who would otherwise get "Load their version, button" with no trace
-              of what just happened. */}
-          {reloadFailure !== null && (
+              who would otherwise get "Load the latest version, button" with no
+              trace of what just happened. */}
+          {failed && (
             <p id={reloadFailedId}>
               Could not load the other version. Nothing was changed here.{" "}
               {/* The cause is named because the fix differs. This file already
@@ -463,7 +630,7 @@ function EditorActions({
                   connection to go and fix their signal. Only the offline case
                   is about signal; a server that answered badly is about
                   waiting. */}
-              {reloadFailure === "offline"
+              {outcome === "offline"
                 ? "Check your signal and try again."
                 : "Try again in a moment."}
             </p>
@@ -481,9 +648,9 @@ function EditorActions({
       {/* Rendered whenever Save is unavailable, and tied to the button with
           aria-describedby so a screen reader gets the reason too rather than
           just "button, dimmed". */}
-      {blocked && !isPending && (
+      {saveUnavailable && !isPending && (
         <p id={reasonId} className="text-xs text-muted-foreground font-mono">
-          {save.reason}
+          {blocked ? save.reason : "Loading the latest version."}
         </p>
       )}
       {confirmingDiscard && (
@@ -498,7 +665,24 @@ function EditorActions({
             // The guard that replaces `disabled`. Each caller's onSave already
             // refuses a draft that is not ready, but none of them knows about a
             // request already in flight, so that half has to live here.
-            if (blocked || isPending) return;
+            if (saveUnavailable || isPending) return;
+            // A new save invalidates whatever the last one's reload concluded,
+            // and this is the only place that reliably observes one starting.
+            //
+            // The effect below watches `isError` going false, which SOUNDS
+            // equivalent and is not: when a save resolves quickly, React
+            // commits the pending state and the error state together, so
+            // `isError` never renders as false and the effect never runs. A
+            // second conflict then opens still asserting "this section did not
+            // change", about a save that verdict was never computed from.
+            //
+            // Measured: with only the effect, the second refusal kept the
+            // previous verdict on screen in all four editors. The shipped
+            // failure message had the same hole and its test passed only
+            // because that test holds the retry request open, which renders
+            // the pending state on its own.
+            verdictKey.current = null;
+            setOutcome(null);
             onSave();
           }}
           // THE SAVE BUTTON OF ALL FOUR EDITORS, so this one line is the whole
@@ -509,12 +693,14 @@ function EditorActions({
           // dropdown around it switches off too, and those keep `disabled`
           // deliberately: nobody is touching them, and a locked form should
           // leave the tab order.
-          aria-disabled={blocked || isPending}
+          aria-disabled={saveUnavailable || isPending}
           // Only the in-flight half is "busy". A Save that is switched off
           // because the draft is not valid is not working on anything, and
           // saying it is would be a lie to a screen reader.
           aria-busy={isPending}
-          aria-describedby={blocked && !isPending ? reasonId : undefined}
+          aria-describedby={
+            saveUnavailable && !isPending ? reasonId : undefined
+          }
           // opacity-50 restores what `disabled:opacity-50` on the base button
           // used to paint, but ONLY for the blocked case. The busy case
           // deliberately keeps full contrast, for the reason the finding delete
@@ -523,7 +709,12 @@ function EditorActions({
           // responding. The spinner and the word "Saving" carry that instead.
           className={cn(
             "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
-            (blocked || isPending) && "pointer-events-none",
+            // loadingTheirs included, or the Save button stays full-contrast
+            // and clickable-looking while it is switched off in the
+            // accessibility tree. On a sunlit 390px screen with a jobsite
+            // connection holding the reload open for seconds, that is a live
+            // button being pressed repeatedly with nothing happening.
+            (saveUnavailable || isPending) && "pointer-events-none",
             blocked && !isPending && "opacity-50",
           )}
         >
@@ -681,7 +872,17 @@ function useReportEdit(reportId: number, onSaved: () => void) {
       },
     },
   });
-  return { ...mutation, reload: () => reloadReport(queryClient, reportId) };
+  return {
+    ...mutation,
+    // Both arguments required, and the result named rather than `unknown`. An
+    // optional key or a loose return type means a call site that forgets one
+    // yields undefined, which is falsy, which reads as "this section did not
+    // change" and suppresses the panel for a section that DID: failure by
+    // omission, in the direction that costs somebody their work, past a clean
+    // typecheck.
+    reload: (baselineKey: string, sectionKey: (report: Report) => string) =>
+      reloadReport(queryClient, reportId, baselineKey, sectionKey),
+  };
 }
 
 /**
@@ -695,6 +896,29 @@ class ReloadFailure extends Error {
     super("the reload brought nothing back");
     this.name = "ReloadFailure";
   }
+}
+
+/**
+ * What a reload that LANDED found. A named type rather than a bare boolean so
+ * the meaning survives the four call sites, and so a third outcome can be added
+ * without changing a signature in four places.
+ */
+interface ReloadResult {
+  /**
+   * Whether the other person's edit touched THIS section, as opposed to
+   * somewhere else in the report they both share a revision with.
+   */
+  sectionChanged: boolean;
+  /**
+   * The section key this verdict was computed against.
+   *
+   * Returned rather than re-derived by the caller, because the caller cannot
+   * derive it correctly: its props belong to the render that built the handler,
+   * and comparing a live value against them races the commit that delivers the
+   * new report. Carrying it out of the function makes the verdict and the value
+   * it describes one thing.
+   */
+  arrivedKey: string;
 }
 
 /**
@@ -742,7 +966,9 @@ class ReloadFailure extends Error {
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
-): Promise<unknown> {
+  baselineKey: string,
+  sectionKey: (report: Report) => string,
+): Promise<ReloadResult> {
   const queryKey = getGetReportQueryKey(reportId);
   const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
 
@@ -756,11 +982,75 @@ function reloadReport(
     throw new ReloadFailure(offline);
   };
 
-  return queryClient.refetchQueries({ queryKey }).then(() => {
-    const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-    if (after === before) return abandon();
-    return undefined;
-  });
+  // cancelRefetch: false, because all four editors share one revision, so a
+  // single foreign edit refuses every open editor's save at once and a PM can
+  // reasonably tap reload on two of them.
+  //
+  // Measured rather than reasoned about, and the measurement matters because
+  // the reasoning was worse than the truth. A review argued the default would
+  // make both editors report a failure: the second tap cancels the first fetch,
+  // a cancelled refetch RESOLVES rather than rejects, so the first caller sees
+  // its update count unmoved and calls abandon(), which cancels the second
+  // fetch on the way out. Driven with a held-open GET, that does NOT happen:
+  // both panels still open and neither reports a failure. What actually differs
+  // is the request count, two against one, on a metered jobsite connection that
+  // has just failed a save. That is the whole reason this flag is here, and it
+  // is worth one line.
+  return queryClient
+    .refetchQueries({ queryKey }, { cancelRefetch: false })
+    .then(() => {
+      const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+      if (after === before) return abandon();
+      const arrived = queryClient.getQueryData<Report>(queryKey);
+      // No report behind a count that moved is not a state this can reach, and
+      // "changed" is the direction to be wrong in: it opens the panel over the
+      // stored value, which is what happened before this comparison existed.
+      const arrivedKey = arrived ? sectionKey(arrived) : "";
+      return {
+        sectionChanged: !arrived || baselineKey !== arrivedKey,
+        arrivedKey,
+      };
+    });
+}
+
+/**
+ * Freeze a section's stored key at the moment its editor OPENS.
+ *
+ * This is the whole correctness of the comparison, and reading it from the
+ * cache at the moment of the tap instead is wrong in a way that costs somebody
+ * their work. The cache moves between the refused save and the tap for at least
+ * five ordinary reasons, none of them exotic: no `staleTime` and no
+ * `refetchOnWindowFocus: false` are configured, so a PM who takes a photo or
+ * answers a call gets a focus refetch; `refetchOnReconnect` does the same when
+ * signal comes back, which is the jobsite case; deleting a finding invalidates
+ * the report; every successful save writes the whole server report into the
+ * cache; and a remount refetches.
+ *
+ * When any of those lands first, a tap-time baseline equals what the reload
+ * brings back, the panel says this section did not change, and the PM saves
+ * again. The revision has moved too, so the retry carries the NEW
+ * `expected_revision`, the server accepts it, and the other person's edit to
+ * THIS section is destroyed with no conflict and no notice. That is worse than
+ * the bug this file is fixing: without the comparison the PM at least sees
+ * their colleague's text and chooses.
+ *
+ * Captured SYNCHRONOUSLY by each editor's open handler rather than in an effect
+ * watching `editing`. An effect runs after the commit, so a query update that
+ * lands in that gap becomes the baseline instead of the value the PM is looking
+ * at, which is a smaller version of the same defect. Capturing at the click is
+ * also the only spelling that cannot be "simplified" into re-anchoring, because
+ * there is no dependency array to add the key to.
+ */
+function useSectionBaseline(key: string) {
+  const baseline = useRef(key);
+  return {
+    /** The stored key as it was when this editor was opened. */
+    ref: baseline,
+    /** Call from the open handler, before the editor renders. */
+    capture: () => {
+      baseline.current = key;
+    },
+  };
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
@@ -773,12 +1063,14 @@ export function SummaryEditor({ report }: { report: Report }) {
 
   const open = () => {
     setDraft(stash.restore(report.summary));
+    baseline.capture();
     reset();
     setEditing(true);
   };
 
   const save = summarySaveState(report, draft);
   const dirty = summaryIsDirty(report, draft);
+  const baseline = useSectionBaseline(summaryKey(report));
   const stash = useDraftStash(report.id, "summary", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -825,7 +1117,8 @@ export function SummaryEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={reload}
+        onReload={() => reload(baseline.ref.current, summaryKey)}
+        currentKey={summaryKey(report)}
         theirVersion={
           <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
             {report.summary}
@@ -868,12 +1161,14 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           : [""],
       ),
     );
+    baseline.capture();
     reset();
     setEditing(true);
   };
 
   const save = actionItemsSaveState(report, draft);
   const dirty = actionItemsAreDirty(report, draft);
+  const baseline = useSectionBaseline(actionItemsKey(report));
   const stash = useDraftStash(report.id, "action-items", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -980,7 +1275,8 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={reload}
+        onReload={() => reload(baseline.ref.current, actionItemsKey)}
+        currentKey={actionItemsKey(report)}
         theirVersion={
           report.action_items_for_gc.length === 0 ? (
             <p className="text-sm italic">No action items.</p>
@@ -1024,12 +1320,14 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
         walkthroughDate: report.walkthrough_date ?? "",
       }),
     );
+    baseline.capture();
     reset();
     setEditing(true);
   };
 
   const save = reportDetailsSaveState(report, draft);
   const dirty = reportDetailsIsDirty(report, draft);
+  const baseline = useSectionBaseline(reportDetailsKey(report));
   const stash = useDraftStash(report.id, "details", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -1107,7 +1405,8 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={reload}
+        onReload={() => reload(baseline.ref.current, reportDetailsKey)}
+        currentKey={reportDetailsKey(report)}
         theirVersion={
           <dl className="text-sm space-y-1">
             <div>
@@ -1467,7 +1766,17 @@ export function FindingEditor({
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
 
   const queryClient = useQueryClient();
-  const reload = () => reloadReport(queryClient, report.id);
+  const sectionKey = useMemo(() => findingKey(finding.id), [finding.id]);
+  // Memoized because it is read twice per render (once by the baseline hook,
+  // whose ref throws the value away after the first, and once as currentKey),
+  // and each read is a linear scan of report.findings plus a stringify of five
+  // fields, one capped at 5000 characters. The parent re-renders on every
+  // background refetch and every save of any other section, on the low-end
+  // phones this product runs on.
+  const currentKey = useMemo(() => sectionKey(report), [sectionKey, report]);
+  const baseline = useSectionBaseline(currentKey);
+  const reload = () =>
+    reloadReport(queryClient, report.id, baseline.ref.current, sectionKey);
   /**
    * Set when a save MOVED this finding, so the confirmation can say so.
    *
@@ -1536,6 +1845,7 @@ export function FindingEditor({
             stashed={stash.stashed}
             onClick={() => {
               setDraft(stash.restore(findingDraftFrom(finding)));
+              baseline.capture();
               reset();
               // Clears with the same click that clears `saved`, so reopening
               // never shows a note about a move that happened two saves ago.
@@ -1658,6 +1968,16 @@ export function FindingEditor({
           setEditing(false);
         }}
         onReload={reload}
+        currentKey={currentKey}
+        /* All FIVE fields this editor can write, not the three it used to
+           show. The omission mattered on its own (a PM comparing versions
+           could not see that the other person had moved the location) and it
+           matters more now: the key that decides whether this panel opens must
+           cover every field the PATCH can write, and the obvious place to copy
+           that field list from is this markup. Copying the old three would
+           have reported "unchanged" when the other person edited a location,
+           and the message would then have invited the PM to save a sparse
+           patch straight over it. Keep this list and findingKey in step. */
         theirVersion={
           <dl className="text-sm space-y-1">
             <div>
@@ -1665,8 +1985,18 @@ export function FindingEditor({
               <dd className="inline break-words">{finding.title}</dd>
             </div>
             <div>
+              <dt className="inline font-mono text-xs uppercase">Location: </dt>
+              <dd className="inline break-words">{finding.location}</dd>
+            </div>
+            <div>
               <dt className="inline font-mono text-xs uppercase">Status: </dt>
               <dd className="inline">{finding.status}</dd>
+            </div>
+            <div>
+              <dt className="inline font-mono text-xs uppercase">Trade: </dt>
+              <dd className="inline break-words">
+                {finding.trade ?? "not recorded"}
+              </dd>
             </div>
             <div>
               <dt className="inline font-mono text-xs uppercase">
