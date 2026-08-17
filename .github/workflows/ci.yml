@@ -143,3 +143,21 @@ jobs:
       # there is nothing in a log to find.
       - name: render.yaml is structurally sound
         run: pnpm --filter @workspace/scripts run check:render-config
+
+      # Committed documentation is read by people who did not write it, on
+      # machines that are not the author's. A path into somebody's home
+      # directory, a link to a file that was never tracked, or a pasted
+      # authoring report all survive every other check in this job, because none
+      # of them is a type error and none of them makes anything fail. The
+      # authoritative list of what this checks is the header of
+      # scripts/src/check-docs-hygiene.ts.
+      #
+      # It runs over every tracked file rather than the diff, which is what
+      # makes it able to report a file nobody touched. The cost of that is the
+      # reason every rule is narrow and every line can opt out with a stated
+      # reason: one bad match here blocks every open pull request at once.
+      #
+      # It cannot see commit messages or pull request bodies, which are the two
+      # surfaces that outlive a file. Those stay a reading job.
+      - name: Committed docs are readable off this machine
+        run: pnpm --filter @workspace/scripts run check:docs-hygiene

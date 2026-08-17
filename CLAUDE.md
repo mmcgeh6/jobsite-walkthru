@@ -3,7 +3,6 @@
 Entry point for coding agents. Operational facts only — how to run things and
 what not to break. For _why_ decisions were made, read [ARCHITECTURE.md](./ARCHITECTURE.md)
 and [docs/adr/](./docs/adr/).
-For queued improvement work, read [plans/README.md](./plans/README.md).
 
 ## Project
 
@@ -32,21 +31,22 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command                                                    | What it does                                                                                  | Needs .env                                     |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `pnpm run typecheck`                                       | Typecheck libs (`tsc --build`) + all artifacts/scripts                                        | no                                             |
-| `pnpm run test`                                            | Run vitest across every package that defines a test                                           | no                                             |
-| `pnpm run build`                                           | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)   | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                                    | Prettier check (runs in CI; required to merge)                                                | no                                             |
-| `pnpm -w run format`                                       | Fix formatting. The `-w` is load-bearing, see the rule below                                  | no                                             |
-| `./scripts/dev-api.sh`                                     | Build + run the API locally                                                                   | yes                                            |
-| `./scripts/dev-web.sh`                                     | Run the Vite dev server                                                                       | yes                                            |
-| `./scripts/db-push.sh`                                     | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                        | yes                                            |
-| `./scripts/db-migrate.sh`                                  | `drizzle-kit migrate` — apply versioned SQL migrations                                        | yes                                            |
-| `pnpm --filter @workspace/db run generate`                 | Generate a new SQL migration from schema changes                                              | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen`            | Regenerate api-zod + api-client-react from openapi.yaml                                       | no                                             |
-| `pnpm --filter @workspace/scripts run check:migrations`    | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`) | no                                             |
-| `pnpm --filter @workspace/scripts run check:render-config` | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)            | no                                             |
+| Command                                                    | What it does                                                                                   | Needs .env                                     |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                                       | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                             |
+| `pnpm run test`                                            | Run vitest across every package that defines a test                                            | no                                             |
+| `pnpm run build`                                           | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                                    | Prettier check (runs in CI; required to merge)                                                 | no                                             |
+| `pnpm -w run format`                                       | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                             |
+| `./scripts/dev-api.sh`                                     | Build + run the API locally                                                                    | yes                                            |
+| `./scripts/dev-web.sh`                                     | Run the Vite dev server                                                                        | yes                                            |
+| `./scripts/db-push.sh`                                     | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                            |
+| `./scripts/db-migrate.sh`                                  | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                            |
+| `pnpm --filter @workspace/db run generate`                 | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen`            | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                             |
+| `pnpm --filter @workspace/scripts run check:migrations`    | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                             |
+| `pnpm --filter @workspace/scripts run check:render-config` | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                             |
+| `pnpm --filter @workspace/scripts run check:docs-hygiene`  | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                             |
 
 **Manual gates, not in CI.** Some checks cannot run under `pnpm run test`, each
 because it needs something deliberately absent from the repo. They are easy to
@@ -108,9 +108,24 @@ passes on a file that has drifted from production; whether the two agree is
 answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then three gates for artifacts a compiler cannot check: the committed
+every PR, then four gates for artifacts a compiler cannot check: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
-and `render.yaml` must be structurally sound.
+`render.yaml` must be structurally sound, and committed documentation must be
+readable off the machine that wrote it (no path into somebody's home directory,
+no relative link that resolves to nothing tracked).
+
+**A single line can opt out of the docs check, and it must say why.** Write an
+HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,
+and the reason. A marker with no reason suppresses nothing, deliberately: a bare
+one is how a rule quietly stops applying and it is indistinguishable from a
+considered exception at review time. The exact spelling is in the header of
+`scripts/src/check-docs-hygiene.ts` and is described here rather than quoted,
+for the same reason class names are described rather than quoted elsewhere in
+this file: a doc line containing the marker suppresses its own checks. That
+check reads FILES only. Commit messages, PR bodies and branch names are the
+surfaces it cannot reach, and they are the ones that need rewriting history to
+fix, so they stay a reading job before you open a PR.
+
 All of it is the `verify` check, which is required to merge to `main`. `verify`
 checks out at `fetch-depth: 0` because the migration gate diffs against the base
 branch. `format:check` runs first because it is the cheapest failure; the cost is
@@ -615,4 +630,10 @@ column must carry its restore SQL in a comment.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture decisions and their reasons.
 - [docs/adr/](./docs/adr/) - the deployment architecture record, and why
   `render.yaml` is applied by hand rather than automatically.
-- [plans/README.md](./plans/README.md) — queued pre-work (not committed to git).
+
+Both of those are tracked, and that is now enforced rather than assumed:
+`check:docs-hygiene` fails on a relative link that resolves to nothing in the
+repository. This file used to point twice at `plans/README.md`, which had never
+been tracked, so a fresh clone followed a dead link out of the first document
+anyone opens. The queued pre-work it described was finished and shipped; what
+remains of that programme lives in the pull requests that delivered it.
