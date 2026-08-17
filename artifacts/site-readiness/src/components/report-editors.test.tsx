@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { onlineManager } from "@tanstack/react-query";
 import {
   useGetReport,
   getGetReportQueryKey,
@@ -718,6 +719,67 @@ describe("when somebody else edited first", () => {
     expect(reload).toHaveAccessibleDescription(
       /could not load the other version/i,
     );
+  });
+
+  it("treats a reload the phone never sent as a failure", async () => {
+    // The likelier field case than an HTTP error, and it defeats throwOnError
+    // completely. React Query's default network mode PAUSES a query when the
+    // browser reports itself offline: the query function is never called, no
+    // request is made, nothing errors, and refetchQueries resolves anyway. So
+    // "it did not reject" is not evidence that anything arrived, and treating
+    // it as success reopens the whole defect on a phone that has lost signal
+    // between the failed save and the tap.
+    const user = userEvent.setup();
+    let sawReloadRequest = false;
+    let getCount = 0;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        return jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      getCount += 1;
+      if (getCount === 1) return jsonResponse(baseReport);
+      sawReloadRequest = true;
+      return jsonResponse({ ...baseReport, summary: "Theirs." });
+    });
+
+    function LiveHarness() {
+      const { data } = useGetReport(baseReport.id, {
+        query: {
+          queryKey: getGetReportQueryKey(baseReport.id),
+          initialData: baseReport,
+        },
+      });
+      return <SummaryEditor report={data ?? baseReport} />;
+    }
+    renderWithClient(<LiveHarness />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    // Signal goes after the conflict, which is the ordering that makes this
+    // reachable: the save had to reach the server to be refused.
+    onlineManager.setOnline(false);
+    try {
+      await user.click(
+        screen.getByRole("button", { name: /load their version/i }),
+      );
+
+      expect(
+        await screen.findByText(/could not load the other version/i),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+      // The positive control for the whole premise: no request left the phone,
+      // so there was never anything to show.
+      expect(sawReloadRequest).toBe(false);
+      expect(screen.getByRole("textbox")).toHaveValue("My version.");
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 
   it("shows their version when a retry after a failed reload succeeds", async () => {

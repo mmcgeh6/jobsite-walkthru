@@ -680,21 +680,33 @@ function useReportEdit(reportId: number, onSaved: () => void) {
  * it. invalidate resolves before the request does, so rendering off the back of
  * it displays the value the PM already had for one frame.
  *
- * `throwOnError` is load-bearing and is the whole of this card's fix.
- * `refetchQueries` RESOLVES when the refetch errors, so without it the caller
- * cannot tell a reload that landed from one that did not, and every failed
- * reload opened the panel over unchanged cached data: the PM's own text, under
- * the heading "Their version". The likely case, too, since the save that
+ * REJECTS unless new data actually arrived, and both halves of that are needed.
+ *
+ * `refetchQueries` RESOLVES when the refetch errors, so without `throwOnError`
+ * the caller cannot tell a reload that landed from one that did not, and every
+ * failed reload opened the panel over unchanged cached data: the PM's own text,
+ * under the heading "Their version". The likely case, too, since the save that
  * produced the conflict just failed over the same connection.
+ *
+ * `throwOnError` alone is not enough, and the case it misses is the more likely
+ * one on a phone. React Query's default network mode PAUSES a query when the
+ * browser reports itself offline: the query function is never called, no
+ * request is made, nothing errors, and the promise resolves. So a resolved
+ * promise is not evidence of an arrival, and the query's own fetch status is
+ * what says whether anything was sent.
  */
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
 ): Promise<unknown> {
-  return queryClient.refetchQueries(
-    { queryKey: getGetReportQueryKey(reportId) },
-    { throwOnError: true },
-  );
+  const queryKey = getGetReportQueryKey(reportId);
+  return queryClient
+    .refetchQueries({ queryKey }, { throwOnError: true })
+    .then(() => {
+      if (queryClient.getQueryState(queryKey)?.fetchStatus === "paused") {
+        throw new Error("the reload never left the device");
+      }
+    });
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
