@@ -140,3 +140,7 @@ A change is done when: it builds, `pnpm run typecheck`, `pnpm run test` and
 `pnpm run format:check` pass, a human has read every line of the diff, the PR
 checklist is satisfied, and any acceptance criteria on the linked ClickUp card
 are met.
+
+<!-- probe: this file deliberately points at a file that is not tracked -->
+
+[a dead pointer](./plans/README.md)
