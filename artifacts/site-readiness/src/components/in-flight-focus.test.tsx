@@ -240,7 +240,7 @@ describe("the Save button in every editor", () => {
   });
 });
 
-describe("the Load their version button", () => {
+describe("the Load the latest version button", () => {
   /**
    * Like `Harness`, but with the report query ENABLED, because this test needs
    * the reload to be a real request that can be left hanging.
@@ -280,7 +280,7 @@ describe("the Load their version button", () => {
     await user.click(screen.getByRole("button", { name: /save summary/i }));
 
     const load = await screen.findByRole("button", {
-      name: /load their version/i,
+      name: /load the latest version/i,
     });
     await user.click(load);
 
@@ -308,7 +308,7 @@ describe("the Load their version button", () => {
     await user.click(screen.getByRole("button", { name: /save summary/i }));
 
     const load = await screen.findByRole("button", {
-      name: /load their version/i,
+      name: /load the latest version/i,
     });
     await user.click(load);
     await waitFor(() => expect(load).toHaveAttribute("aria-busy", "true"));
@@ -317,6 +317,46 @@ describe("the Load their version button", () => {
     await userEvent.click(load, { pointerEventsCheck: 0 });
 
     expect(fetchStub.calls.filter((c) => c.method === "GET")).toHaveLength(1);
+  });
+
+  it("refuses a second press landing in the same tick as the first", async () => {
+    // The case the test above cannot reach, and it is the realistic one: a fast
+    // double tap, or a held Enter. userEvent awaits between clicks, so React
+    // has always committed the busy state before the second one arrives, and a
+    // guard reading render state passes that test while failing this.
+    //
+    // Both presses have to be the FIRST presses. Doing an awaited click first
+    // commits the state and then even the weaker guard holds, which is how the
+    // first version of this test measured green against a mutant.
+    const fetchStub = stubFetch((_url, init) =>
+      (init?.method ?? "GET") === "PATCH"
+        ? errorResponse(409)
+        : pendingForever(),
+    );
+    const user = userEvent.setup();
+    renderWithClient(<LiveHarness initial={baseReport} />);
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.type(screen.getByRole("textbox"), " Now cured.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    const load = await screen.findByRole("button", {
+      name: /load the latest version/i,
+    });
+    const before = fetchStub.calls.filter((c) => c.method === "GET").length;
+
+    // Native dispatch, not fireEvent. fireEvent is wrapped in act(), which
+    // FLUSHES the state update between the two calls, so the second press
+    // already sees the busy render and even a state-based guard holds. Two raw
+    // dispatches in one tick are what a real double tap produces.
+    load.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    load.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    await waitFor(() => expect(load).toHaveAttribute("aria-busy", "true"));
+    expect(fetchStub.calls.filter((c) => c.method === "GET")).toHaveLength(
+      before + 1,
+    );
   });
 });
 

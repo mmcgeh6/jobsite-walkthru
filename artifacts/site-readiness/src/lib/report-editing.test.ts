@@ -4,17 +4,21 @@ import path from "path";
 import { fileURLToPath } from "url";
 import type { Finding, Report } from "@workspace/api-client-react";
 import {
+  actionItemsKey,
   actionItemsSaveState,
   applyEdits,
   emptyNewFindingDraft,
   FIELD_LIMITS,
   findingDraftFrom,
+  findingKey,
   findingSaveState,
   MAX_ACTION_ITEMS,
   MAX_PHOTO_BYTES,
   newFindingSaveState,
   proofreadableText,
+  reportDetailsKey,
   reportDetailsSaveState,
+  summaryKey,
   summarySaveState,
   type NewFindingDraft,
 } from "./report-editing";
@@ -680,5 +684,208 @@ describe("applyEdits", () => {
     };
     const { draft: next } = applyEdits(draft, [at("title", 0, "teh", "the")]);
     expect(next.description).toBe("  spaced  out  ");
+  });
+});
+
+/**
+ * The section keys, which decide whether the conflict panel opens.
+ *
+ * They exist because every editor on the page shares one revision, so the
+ * likely conflict is "they edited a different section". Getting a key wrong is
+ * silent in both directions and the two directions cost different things: too
+ * narrow and the panel says a section did not change when it did, which is the
+ * message that talks a PM into overwriting somebody else's work; too wide and
+ * the panel opens over identical text, which is the bug they were written to
+ * fix.
+ */
+describe("the section keys", () => {
+  const withFinding: Report = { ...report, findings: [finding] };
+
+  it("changes when the summary changes, and not when another section does", () => {
+    const base = summaryKey(report);
+    expect(summaryKey({ ...report, summary: "Cured now." })).not.toBe(base);
+    // Every other editable field on the report, at once. None belongs to this
+    // section, so none may move this key.
+    expect(
+      summaryKey({
+        ...report,
+        overall_status: "COMPLETE",
+        walkthrough_date: "March 2, 2026",
+        action_items_for_gc: ["Something else"],
+        revision: 99,
+      }),
+    ).toBe(base);
+  });
+
+  it("changes when the details change, and not when another section does", () => {
+    const base = reportDetailsKey(report);
+    expect(
+      reportDetailsKey({ ...report, overall_status: "COMPLETE" }),
+    ).not.toBe(base);
+    expect(
+      reportDetailsKey({ ...report, walkthrough_date: "March 2, 2026" }),
+    ).not.toBe(base);
+    expect(
+      reportDetailsKey({
+        ...report,
+        summary: "Cured now.",
+        action_items_for_gc: ["Something else"],
+        revision: 99,
+      }),
+    ).toBe(base);
+  });
+
+  it("treats an absent walkthrough date as an explicit null", () => {
+    // Both are the SAME state, exactly as reportDetailsSaveState treats them:
+    // the field is optional in the response as well as nullable. Bare
+    // interpolation renders them as the distinct strings "undefined" and
+    // "null", so a key built that way reports a change on a form nobody
+    // touched, and the panel opens over identical text.
+    //
+    // What this pins is the BEHAVIOUR, not the `?? null` in the source. Inside
+    // an array JSON.stringify already writes undefined as null, so deleting
+    // that operator leaves this green. Measured, and said here so nobody reads
+    // this test as guarding a line it cannot reach.
+    const absent: Report = { ...report };
+    delete (absent as { walkthrough_date?: string | null }).walkthrough_date;
+    const explicitNull: Report = { ...report, walkthrough_date: null };
+    expect(reportDetailsKey(absent)).toBe(reportDetailsKey(explicitNull));
+    // And an absent date is still not the same as a date.
+    expect(reportDetailsKey(absent)).not.toBe(reportDetailsKey(report));
+  });
+
+  it("changes when the action items change, and not when another section does", () => {
+    const base = actionItemsKey(report);
+    expect(
+      actionItemsKey({ ...report, action_items_for_gc: ["Cure the slab"] }),
+    ).not.toBe(base);
+    expect(
+      actionItemsKey({
+        ...report,
+        summary: "Cured now.",
+        overall_status: "COMPLETE",
+        revision: 99,
+      }),
+    ).toBe(base);
+  });
+
+  it("treats a reordered action item list as a change", () => {
+    // Order is content here. `actionItemsSaveState` compares index by index, so
+    // swapping two items is a savable edit, and a key that sorted its input
+    // before stringifying would call it unchanged. The PM would then be told
+    // their edit did not collide, save, and overwrite the other person's
+    // ordering. Measured: that spelling leaves every other test in this file
+    // and in the component suite green.
+    expect(
+      actionItemsKey({
+        ...report,
+        action_items_for_gc: ["Clear the east approach", "Cure the slab"],
+      }),
+    ).not.toBe(actionItemsKey(report));
+  });
+
+  it("tells one merged action item from two separate ones", () => {
+    // The reason this is JSON rather than a join. Any delimiter is a character
+    // a PM can type: ["a|b"] and ["a","b"] produce the same joined string, so
+    // merging two items into one line, or splitting one into two, would read as
+    // no change at all. That is the whole content of this editor.
+    expect(
+      actionItemsKey({ ...report, action_items_for_gc: ["Cure|Clear"] }),
+    ).not.toBe(
+      actionItemsKey({ ...report, action_items_for_gc: ["Cure", "Clear"] }),
+    );
+  });
+
+  it("covers every field the finding PATCH can write", () => {
+    // The invariant with nothing but this test holding it up. `findingSaveState`
+    // patches five fields and the conflict panel used to render three, so a key
+    // copied from that markup answers "unchanged" when the other person edited
+    // a location or a trade. The PM is then told their edit did not collide,
+    // saves a sparse patch, and silently overwrites the field the message just
+    // reassured them about.
+    const base = findingKey(finding.id)(withFinding);
+    const changes: Partial<Finding>[] = [
+      { title: "Different title" },
+      { location: "West bay" },
+      { description: "Different description." },
+      { status: "COMPLETE" },
+      { trade: "Steel" },
+    ];
+    for (const change of changes) {
+      expect(
+        findingKey(finding.id)({
+          ...withFinding,
+          findings: [{ ...finding, ...change }],
+        }),
+      ).not.toBe(base);
+    }
+  });
+
+  it("ignores a finding's position in the list", () => {
+    // display_order is NOT an edit to this finding. Since the readiness
+    // ordering shipped, a status change on any OTHER finding renumbers this
+    // one, which is the single most common way the report moves under a PM.
+    // Including it would open the panel over identical text on exactly the case
+    // this whole mechanism exists to suppress.
+    expect(
+      findingKey(finding.id)({
+        ...withFinding,
+        findings: [{ ...finding, display_order: 7 }],
+      }),
+    ).toBe(findingKey(finding.id)(withFinding));
+  });
+
+  it("does not read a deleted finding as unchanged", () => {
+    // Two absences must not compare equal to each other, and a missing finding
+    // must not compare equal to a present one. `find(...)?.title ?? ""` fails
+    // both ways round; this is why the whole finding is stringified instead.
+    const gone: Report = { ...withFinding, findings: [] };
+    expect(findingKey(finding.id)(gone)).not.toBe(
+      findingKey(finding.id)(withFinding),
+    );
+    // And a finding whose fields are ALL empty is not the same as no finding.
+    //
+    // Every field, not just the title. Emptying one still leaves four others to
+    // tell the two apart, so that version of this assertion passes against the
+    // spelling it exists to reject: optional-chained reads defaulted to "",
+    // which render a deleted finding and a blank one identically. A PM would
+    // then be told their edit did not collide with a finding that no longer
+    // exists to collide with.
+    const blank: Finding = {
+      ...finding,
+      title: "",
+      location: "",
+      description: "",
+      status: "" as Finding["status"],
+      trade: "",
+    };
+    expect(findingKey(finding.id)(gone)).not.toBe(
+      findingKey(finding.id)({ ...withFinding, findings: [blank] }),
+    );
+  });
+
+  it("ignores a finding that is not the one being edited", () => {
+    const other: Finding = { ...finding, id: 92, title: "A different finding" };
+    expect(
+      findingKey(finding.id)({
+        ...withFinding,
+        findings: [finding, other],
+      }),
+    ).toBe(findingKey(finding.id)(withFinding));
+  });
+
+  it("returns a string from every key", () => {
+    // Not an array, not an object. Comparing those with !== happens to give the
+    // right answer today only because React Query preserves the identity of
+    // untouched subtrees; it turns into "always changed", silently, the day
+    // anyone changes that setting.
+    for (const key of [
+      summaryKey(report),
+      reportDetailsKey(report),
+      actionItemsKey(report),
+      findingKey(finding.id)(withFinding),
+    ]) {
+      expect(typeof key).toBe("string");
+    }
   });
 });

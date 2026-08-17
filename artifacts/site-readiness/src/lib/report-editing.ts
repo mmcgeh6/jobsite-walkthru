@@ -109,6 +109,90 @@ export function findingIsDirty(finding: Finding, draft: FindingDraft): boolean {
   );
 }
 
+/**
+ * A section's STORED values, as one string, so a reload can tell whether the
+ * other person's edit landed in this section or somewhere else in the report.
+ *
+ * The conflict token is the report's revision and every editor on the page
+ * shares it, so the likely conflict is not "we both edited the summary", it is
+ * "they edited a different section". Without these, the panel offering to show
+ * the other person's version opens over text that did not change and presents
+ * the PM's own words as somebody else's.
+ *
+ * They live here rather than in the component for two reasons. They are
+ * testable without React, and the field list each one must cover is the field
+ * list of the `*SaveState` function directly below it. **A key must cover every
+ * field its editor's PATCH can write**, which is NOT the same as what its panel
+ * displays: the finding panel showed three fields while `findingSaveState`
+ * patches five, so a key copied from the panel would report "unchanged" when
+ * the other person edited a location, and the PM would then save a sparse patch
+ * that silently overwrote it on the strength of a reassuring message. Change a
+ * `*SaveState` field list and change the key beside it.
+ *
+ * Spelling rules, each of which has a wrong answer behind it:
+ *
+ * - **`JSON.stringify` of an explicit tuple, never a delimiter join.**
+ *   `["a|b"]` and `["a","b"]` join to the same string, so a PM merging two
+ *   action items into one line would read as unchanged.
+ * - **Never bare interpolation.** `walkthrough_date` is optional AND nullable,
+ *   and a template renders those as the distinct strings "undefined" and
+ *   "null", so an absent key and an explicit null would read as a change.
+ *   The `?? null` spellings below say that out loud and match
+ *   `reportDetailsSaveState`, but be clear about what is actually holding the
+ *   guarantee: inside an ARRAY, `JSON.stringify` already writes `undefined` as
+ *   `null`, so removing them changes nothing today and no test can catch it.
+ *   They become load-bearing the moment a key is spelled as an object, where
+ *   `JSON.stringify` DROPS an undefined value instead. Keep them; do not read
+ *   them as tested.
+ * - **A string, never an array or object.** Comparing those with `!==` gives
+ *   the right answer today only because React Query's `replaceEqualDeep`
+ *   preserves the identity of untouched subtrees. It becomes "always changed",
+ *   silently, the day anyone sets `structuralSharing: false`.
+ * - **A subject that is gone must not compare equal to one that is present.**
+ *   `find(...)?.title ?? ""` collides with a finding whose title is empty;
+ *   stringifying `?? null` cannot. The comparison fails toward "changed".
+ */
+export function summaryKey(report: Report): string {
+  return JSON.stringify(report.summary);
+}
+
+export function actionItemsKey(report: Report): string {
+  return JSON.stringify(report.action_items_for_gc);
+}
+
+export function reportDetailsKey(report: Report): string {
+  return JSON.stringify([
+    report.overall_status,
+    report.walkthrough_date ?? null,
+  ]);
+}
+
+/**
+ * Curried on the finding id, because the reload hands back the whole report and
+ * the finding has to be found in it again.
+ *
+ * `display_order` is deliberately absent. Since card 86bb8wwwz a status edit on
+ * any OTHER finding renumbers this one, so including it would open the panel
+ * over identical text on the single most common edit in the product, which is
+ * precisely the defect these keys exist to prevent.
+ */
+export function findingKey(findingId: number): (report: Report) => string {
+  return (report) => {
+    const finding = report.findings.find((f) => f.id === findingId);
+    return JSON.stringify(
+      finding
+        ? [
+            finding.title,
+            finding.location,
+            finding.description,
+            finding.status,
+            finding.trade ?? null,
+          ]
+        : null,
+    );
+  };
+}
+
 export function summarySaveState(
   report: Report,
   draft: string,
