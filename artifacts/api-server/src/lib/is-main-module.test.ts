@@ -134,6 +134,18 @@ describe("isMainModule", () => {
  *                  work on import. A scan for the broken spelling passes that
  *                  cleanly, which is how seed-users.ts sat unguarded.
  */
+/**
+ * A statement beginning at column 0 that calls `main()`.
+ *
+ * Declared here rather than inside the test that uses it so the test below can
+ * assert what it matches. The two lookaheads exclude the declaration
+ * (`export async function main(`) and anything starting with whitespace, a
+ * slash or a star, which covers indented code, line comments and the body of a
+ * block comment.
+ */
+const TOP_LEVEL_MAIN_CALL =
+  /^(?![\s/*])(?!.*\bfunction\s+main\b).*\bmain\s*\??\.?\s*\(/m;
+
 describe("the api-server source", () => {
   /**
    * Files allowed to name the broken spelling, and why. A single hardcoded
@@ -233,7 +245,18 @@ describe("the api-server source", () => {
     // What actually distinguishes the two is INDENTATION. A guarded call sits
     // inside a block; an unguarded one starts at column 0. Crude, and that is
     // the point: it reads the one thing the two forms cannot share.
-    const topLevelCall = /^main\(/m;
+    //
+    // Any statement beginning at column 0 that calls main(), not just a bare
+    // `main(`: `await main()`, `void main()`, `main?.()` and
+    // `const p = main()` are all the same defect, and a pattern anchored to one
+    // spelling agrees with whoever wrote it and misses the rest. The two
+    // lookaheads exclude the declaration (`export async function main(`) and
+    // anything that starts with whitespace, a slash or a star, which covers
+    // indented code, line comments and the middle of a block comment.
+    //
+    // This is the SECOND line of defence and is not a proof. A call laundered
+    // through another name defeats it. The first line is the test above, which
+    // fails closed on every module in src/scripts by default.
     const MAY_RUN_AT_IMPORT: ReadonlyArray<[string, string]> = [];
     const exempt = new Set(MAY_RUN_AT_IMPORT.map(([file]) => file));
 
@@ -241,10 +264,38 @@ describe("the api-server source", () => {
     const offenders = files
       .filter((file) => !exempt.has(file))
       .filter((file) =>
-        topLevelCall.test(readFileSync(path.join(src, file), "utf8")),
+        TOP_LEVEL_MAIN_CALL.test(readFileSync(path.join(src, file), "utf8")),
       );
 
     expect(offenders).toEqual([]);
     expect(files.length).toBeGreaterThan(50);
+  });
+
+  it("recognises every shape a top-level call takes", () => {
+    // The scan above passes on a clean tree whatever this pattern matches, so
+    // on its own it is evidence of nothing: a pattern narrowed to one spelling
+    // measures exactly as green as this one. The breadth is the guarantee, so
+    // the breadth is what gets asserted.
+    for (const runs of [
+      "main();",
+      "await main();",
+      "void main();",
+      "main?.();",
+      "const started = main();",
+      "main()\n  .catch(() => {})\n  .finally(() => {});",
+    ]) {
+      expect(TOP_LEVEL_MAIN_CALL.test(runs), runs).toBe(true);
+    }
+
+    for (const fine of [
+      "export async function main(): Promise<void> {",
+      "  main();",
+      "function main() {",
+      "// main();",
+      " * main() runs after the guard",
+      "if (isMainModule(import.meta.url)) {\n  main();\n}",
+    ]) {
+      expect(TOP_LEVEL_MAIN_CALL.test(fine), fine).toBe(false);
+    }
   });
 });
