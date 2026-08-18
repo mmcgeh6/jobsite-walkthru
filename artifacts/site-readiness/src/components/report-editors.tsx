@@ -61,6 +61,7 @@ import {
   applyEdits,
   proofreadableText,
   reanchorTo,
+  UNKNOWN_ANCHOR,
   type FindingDraft,
   type NewFindingDraft,
   type OpenedAt,
@@ -71,8 +72,10 @@ import {
   clearDraft,
   draftKey,
   hasDraft,
-  readDraft,
+  readStash,
+  writeAnchor,
   writeDraft,
+  type StashedDraft,
 } from "@/lib/draft-stash";
 import { isConflict, isNotFound } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
@@ -163,6 +166,21 @@ function useDraftStash(
   editing: boolean,
   dirty: boolean,
   draft: unknown,
+  /**
+   * What the words are being typed against, stored beside them.
+   *
+   * Absent for the ADD form alone, and that is a real difference rather than an
+   * omission: a new finding is additive, `newFindingSaveState` deliberately
+   * carries the LIVE revision, and there is no section it could overwrite. Every
+   * editor that PATCHES an existing field passes one, because without it a
+   * restored draft gets paired with the current revision and the server has
+   * nothing left to refuse. That was card 86bbfv5a8.
+   *
+   * Read from the baseline ref during render on purpose. It puts the anchor into
+   * `serialized`, so the re-anchor a reload performs rewrites the stash on the
+   * next render instead of leaving the old pair behind it.
+   */
+  openedAt?: OpenedAt,
 ) {
   const key = draftKey(reportId, section);
   const [stashed, setStashed] = useState(() => hasDraft(key));
@@ -170,28 +188,76 @@ function useDraftStash(
   // draft object itself would re-run this on every render, because it gets a
   // new identity each time.
   const serialized = JSON.stringify(draft);
+  // The anchor rides in the dependency list as well as into storage, so a
+  // re-anchor performed by a reload rewrites the stash on the next render
+  // instead of leaving the pre-reload pair behind it.
+  const serializedAnchor = JSON.stringify(openedAt ?? null);
+  // What was last actually written, so an unchanged anchor is not re-stored on
+  // every keystroke. Reset whenever the stash is dropped, so the next edit of
+  // this section writes its anchor rather than assuming the old one is still
+  // there.
+  const writtenAnchor = useRef<string | null>(null);
 
   useEffect(() => {
     if (!editing) return;
     if (dirty) {
-      writeDraft(key, serialized);
+      // The draft goes in BARE, in the shape every previous build wrote and
+      // reads. The anchor is a separate key, so a rollback reads a draft it
+      // understands rather than an object it will call .trim() on. See
+      // draft-stash.ts.
+      //
+      // ORDER AND OUTCOME BOTH MATTER. The draft is written first and the
+      // anchor only if it landed, because the draft grows with every keystroke
+      // while the anchor does not: quota is crossed by the draft, and writing
+      // the anchor anyway would pair the LAST draft that fit with an anchor
+      // from now. After a reload has re-anchored, that is the pre-reload text
+      // under a post-reload token, which the server accepts over an edit the
+      // PM never saw. If the draft did not land, the stash is cleared so it
+      // reads as absent rather than as present-and-stale, and the badge does
+      // not promise work that is not there.
+      const landed = writeDraft(key, serialized);
+      if (!landed) {
+        clearDraft(key);
+        setStashed(false);
+        return;
+      }
+      // Only when it actually moved. It changes at open and at a re-anchor,
+      // never per keystroke, so rewriting it on every character is a synchronous
+      // main-thread write per character on a low-end phone, and a second chance
+      // to hit the quota that produces the divergence above.
+      if (writtenAnchor.current !== serializedAnchor) {
+        const anchor = JSON.parse(serializedAnchor) as OpenedAt | null;
+        if (anchor) writeAnchor(key, anchor);
+        writtenAnchor.current = serializedAnchor;
+      }
       setStashed(true);
     } else {
       clearDraft(key);
+      writtenAnchor.current = null;
       setStashed(false);
     }
-  }, [key, editing, dirty, serialized]);
+  }, [key, editing, dirty, serialized, serializedAnchor]);
 
   return {
     /** True when this section has work waiting that was never saved. */
     stashed,
-    /** What to open the editor with: the stashed draft, or the stored value. */
-    restore<T>(fallback: T): T {
-      return readDraft<T>(key) ?? fallback;
+    /**
+     * What to open the editor with: the stashed draft and the pair it was typed
+     * against, or the stored value anchored to right now.
+     *
+     * The anchor comes back with the words rather than being recomputed by the
+     * caller, because recomputing it is the bug: the caller only has the CURRENT
+     * report, and pairing old text with it is what let a restored draft
+     * overwrite somebody else's edit in silence. A stash with no pair in it
+     * resolves to `UNKNOWN_ANCHOR` inside `readStash`, never to now.
+     */
+    restore<T>(fallback: T, live: OpenedAt): StashedDraft<T> {
+      return readStash<T>(key) ?? { draft: fallback, openedAt: live };
     },
     /** Called on a successful save and on an explicit discard. */
     forget() {
       clearDraft(key);
+      writtenAnchor.current = null;
       setStashed(false);
     },
   };
@@ -324,9 +390,10 @@ function EditorActions({
    * is now unrepresentable rather than merely untested.
    */
   const [outcome, setOutcome] = useState<
-    null | "theirs" | "unchanged" | "offline" | "server"
+    null | "theirs" | "unchanged" | "unknown" | "offline" | "server"
   >(null);
-  const panelOpen = outcome === "theirs" || outcome === "unchanged";
+  const panelOpen =
+    outcome === "theirs" || outcome === "unchanged" || outcome === "unknown";
   const failed = outcome === "offline" || outcome === "server";
   /**
    * Save is off while a reload is in flight, and it is not tidiness.
@@ -342,6 +409,7 @@ function EditorActions({
    */
   const saveUnavailable = blocked || loadingTheirs;
   const theirVersionId = useId();
+  const savedVersionId = useId();
   const unchangedId = useId();
   const reloadFailedId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -461,7 +529,38 @@ function EditorActions({
               nothing happen at all. Found by driving the real app in a real
               browser: the jsdom test asserted the refetch was requested, which
               was true and beside the point. */}
-          {outcome === "theirs" ? (
+          {outcome === "unknown" ? (
+            // The restored draft nothing anchored. Same shape as the panel
+            // below, deliberately different words: it shows what is STORED and
+            // says nobody knows what the draft was written against, because
+            // that is all the code can establish. Heading it "Their version"
+            // and offering to "take theirs" would name a colleague on the
+            // strength of a missing record, and the plausible next move is to
+            // cancel and throw away the paragraph the stash exists to protect.
+            <div
+              ref={panelRef}
+              tabIndex={-1}
+              role="group"
+              aria-labelledby={savedVersionId}
+              className="space-y-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <p
+                id={savedVersionId}
+                className="font-mono text-xs uppercase tracking-wider"
+              >
+                The saved version
+              </p>
+              <div className="border-2 border-amber-600/40 bg-background p-2">
+                {theirVersion}
+              </div>
+              <p className="text-xs">
+                Your text was kept from an earlier session, so we cannot tell
+                whether this changed since you wrote it. Yours is still in the
+                field above. Compare them, then save again to keep yours, or
+                cancel to take the saved one.
+              </p>
+            </div>
+          ) : outcome === "theirs" ? (
             // tabIndex/-1 plus the focus call below: revealing this panel
             // destroys the button the tap landed on, and focus would otherwise
             // fall back to <body> and strand a keyboard or screen reader user
@@ -581,13 +680,26 @@ function EditorActions({
                 verdictKey.current = null;
                 setOutcome(null);
                 try {
-                  const { sectionChanged, arrivedKey } = await onReload();
+                  const { sectionChanged, anchorUnknown, arrivedKey } =
+                    await onReload();
                   // Recorded WITH the verdict, from the value the reload
                   // actually judged, so the watcher above has something exact
                   // to compare against rather than a prop from an earlier
                   // render.
                   verdictKey.current = arrivedKey;
-                  setOutcome(sectionChanged ? "theirs" : "unchanged");
+                  // Three outcomes, not two. "unknown" is the restored draft
+                  // nothing anchored: the comparison could not run, so calling
+                  // the stored text theirs would assert authorship no one can
+                  // establish. Checked FIRST, because anchorUnknown also forces
+                  // sectionChanged true and the two-way version would silently
+                  // read as "theirs".
+                  setOutcome(
+                    anchorUnknown
+                      ? "unknown"
+                      : sectionChanged
+                        ? "theirs"
+                        : "unchanged",
+                  );
                 } catch (err) {
                   // Reachable, and the case the whole branch exists for.
                   // Showing the panel here would present the PM's own
@@ -940,6 +1052,19 @@ interface ReloadResult {
    */
   sectionChanged: boolean;
   /**
+   * Whether there was an anchor to compare against AT ALL.
+   *
+   * A restored draft with no stored pair is anchored to UNKNOWN_ANCHOR, whose
+   * key is the empty string. No section key can equal that, so `sectionChanged`
+   * comes back true unconditionally and the panel would head the stored text
+   * "Their version" and offer to take theirs. That is a message asserting
+   * authorship the code cannot establish: nothing recorded what these words
+   * were written against, so nobody knows whether anybody else touched the
+   * section. This file has already paid once for a banner that named a
+   * colleague for the PM's own action. Raised by the security specialist.
+   */
+  anchorUnknown: boolean;
+  /**
    * The section key this verdict was computed against.
    *
    * Returned rather than re-derived by the caller, because the caller cannot
@@ -952,12 +1077,22 @@ interface ReloadResult {
 }
 
 /**
- * Pull the current report down, leaving the open draft alone.
+ * Pull the current report down, leaving whatever is on screen alone.
  *
- * Offered after a 409 so the PM can see what the other person wrote before
- * deciding what to keep. It deliberately does NOT touch the draft: replacing
- * their text with somebody else's is the outcome the conflict check exists to
- * prevent, and doing it automatically would just move the loss one step later.
+ * Offered after a 409, on BOTH write paths: the editors, which then compare
+ * sections and re-anchor, and the add-finding form, which only needs the page's
+ * copy of the report to catch up. It deliberately does NOT touch any draft:
+ * replacing a PM's text with somebody else's is the outcome the conflict check
+ * exists to prevent, and doing it automatically would just move the loss one
+ * step later.
+ *
+ * **Shared rather than reimplemented for the second caller, deliberately.** The
+ * four ways a refetch resolves without fetching are the whole substance of this
+ * function, every one of them cost a bug to find, and a second hand-rolled
+ * refresh on the add path would have started out missing all four. Card
+ * 86bbfru0b is where the add path got this; before it, that path did not
+ * refresh at all and told the PM to reload the page instead, which discards the
+ * photo they had just taken.
  *
  * refetch rather than invalidate, and the promise is returned, because the
  * caller has to know when the new value has actually arrived before it can show
@@ -993,18 +1128,12 @@ interface ReloadResult {
  * report into the cache minutes later, underneath a message still saying the
  * reload did not land.
  */
-function reloadReport(
+function refetchReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
-  baseline: SectionBaseline,
-  sectionKey: (report: Report) => string,
-): Promise<ReloadResult> {
-  const baselineKey = baseline.ref.current.key;
+): Promise<Report | undefined> {
   const queryKey = getGetReportQueryKey(reportId);
   const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
-  // Which editing session asked for this. Read here, compared at the end: see
-  // `SectionBaseline.generation` for the sequence that makes it necessary.
-  const askedIn = baseline.generation.current;
 
   // Captured where the decision is made, not where it is rendered. By the time
   // the caller's catch runs the phone may already be back on signal, and a
@@ -1035,48 +1164,74 @@ function reloadReport(
     .then(() => {
       const after = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
       if (after === before) return abandon();
-      const arrived = queryClient.getQueryData<Report>(queryKey);
-      // No report behind a count that moved is not a state this can reach, and
-      // "changed" is the direction to be wrong in: it opens the panel over the
-      // stored value, which is what happened before this comparison existed.
-      const arrivedKey = arrived ? sectionKey(arrived) : "";
-      // RE-ANCHOR, and this is what keeps the panel's promise true rather than
-      // merely reassuring.
-      //
-      // Once the token is frozen at open, a reload that is not followed by a
-      // re-anchor leaves the PM in a loop with no exit: "Tap Save again and
-      // your changes will go in" is followed by another refusal on the same
-      // stale token, for ever. The sentence is already shipped, so it has to be
-      // made true here rather than softened there.
-      //
-      // BOTH branches re-anchor, including the one where their edit DID land in
-      // this section. That is not a concession, it is the point: the PM has now
-      // SEEN the other version, so their next save is an informed overwrite,
-      // which is exactly the choice the panel exists to offer. Leaving the
-      // token stale there would show them the choice and then refuse to honour
-      // it.
-      //
-      // Both halves are written from the SAME arrived report. Writing one
-      // without the other is how the pair drifts, which is the defect one level
-      // up: a verdict computed at one moment applied to a token from another.
-      //
-      // The pair is built by `reanchorTo` rather than spelled out here, and
-      // that is not tidiness. Written inline, the KEY half was unfalsifiable:
-      // a version that moved the revision and left the key stale passed the
-      // whole suite, measured by mutation. As a pure function beside the
-      // section keys it is one return value that one assertion can pin.
-      //
-      // Only on an explicit reload the PM asked for and saw the result of.
-      // Never on a background refetch: that would be the tap-time baseline this
-      // whole design rejects, arriving through a side door.
-      if (arrived && baseline.generation.current === askedIn) {
-        baseline.ref.current = reanchorTo(arrived, sectionKey);
-      }
-      return {
-        sectionChanged: !arrived || baselineKey !== arrivedKey,
-        arrivedKey,
-      };
+      return queryClient.getQueryData<Report>(queryKey);
     });
+}
+
+/**
+ * A refetch plus the verdict only an EDITOR needs: did the other person's change
+ * land in this section, and re-anchor the frozen pair now that the PM has seen
+ * the answer.
+ *
+ * Separate from `refetchReport` because the add-finding form needs the fetch and
+ * none of this: a finding that does not exist yet has no section to compare and
+ * no token to re-anchor.
+ */
+function reloadReport(
+  queryClient: ReturnType<typeof useQueryClient>,
+  reportId: number,
+  baseline: SectionBaseline,
+  sectionKey: (report: Report) => string,
+): Promise<ReloadResult> {
+  const baselineKey = baseline.ref.current.key;
+  // Which editing session asked for this. Read BEFORE the request starts, and
+  // compared at the end: see `SectionBaseline.generation` for the sequence that
+  // makes it necessary.
+  const askedIn = baseline.generation.current;
+
+  return refetchReport(queryClient, reportId).then((arrived) => {
+    // No report behind a count that moved is not a state this can reach, and
+    // "changed" is the direction to be wrong in: it opens the panel over the
+    // stored value, which is what happened before this comparison existed.
+    const arrivedKey = arrived ? sectionKey(arrived) : "";
+    // RE-ANCHOR, and this is what keeps the panel's promise true rather than
+    // merely reassuring.
+    //
+    // Once the token is frozen at open, a reload that is not followed by a
+    // re-anchor leaves the PM in a loop with no exit: "Tap Save again and
+    // your changes will go in" is followed by another refusal on the same
+    // stale token, for ever. The sentence is already shipped, so it has to be
+    // made true here rather than softened there.
+    //
+    // BOTH branches re-anchor, including the one where their edit DID land in
+    // this section. That is not a concession, it is the point: the PM has now
+    // SEEN the other version, so their next save is an informed overwrite,
+    // which is exactly the choice the panel exists to offer. Leaving the
+    // token stale there would show them the choice and then refuse to honour
+    // it.
+    //
+    // Both halves are written from the SAME arrived report. Writing one
+    // without the other is how the pair drifts, which is the defect one level
+    // up: a verdict computed at one moment applied to a token from another.
+    //
+    // The pair is built by `reanchorTo` rather than spelled out here, and
+    // that is not tidiness. Written inline, the KEY half was unfalsifiable:
+    // a version that moved the revision and left the key stale passed the
+    // whole suite, measured by mutation. As a pure function beside the
+    // section keys it is one return value that one assertion can pin.
+    //
+    // Only on an explicit reload the PM asked for and saw the result of.
+    // Never on a background refetch: that would be the tap-time baseline this
+    // whole design rejects, arriving through a side door.
+    if (arrived && baseline.generation.current === askedIn) {
+      baseline.ref.current = reanchorTo(arrived, sectionKey);
+    }
+    return {
+      sectionChanged: !arrived || baselineKey !== arrivedKey,
+      anchorUnknown: baselineKey === UNKNOWN_ANCHOR.key,
+      arrivedKey,
+    };
+  });
 }
 
 /**
@@ -1127,10 +1282,21 @@ function useSectionBaseline(key: string, revision: number): SectionBaseline {
     /** What this section stored, and the report's revision, at editor open. */
     ref: baseline,
     generation,
-    /** Call from the open handler, before the editor renders. */
-    capture: () => {
+    /** This section and this report AS THEY ARE NOW. */
+    live: { key, revision },
+    /**
+     * Call from the open handler, before the editor renders.
+     *
+     * Takes the pair rather than reading `live` itself, and that is the change
+     * card 86bbfv5a8 made. Reading it here was correct only while every editor
+     * opened on stored text; a draft restored from session storage was typed
+     * against an OLDER report, and freezing now against then is precisely the
+     * combination the server cannot refuse. The open handler is the only place
+     * that knows which of the two it has, so it is the only place that can say.
+     */
+    capture: (openedAt: OpenedAt) => {
       generation.current += 1;
-      baseline.current = { key, revision };
+      baseline.current = openedAt;
     },
   };
 }
@@ -1158,7 +1324,9 @@ interface SectionBaseline {
    * the silent overwrite this card removed. Found by the cross-model review.
    */
   generation: React.RefObject<number>;
-  capture: () => void;
+  /** This section and this report as they are now, for an editor opening clean. */
+  live: OpenedAt;
+  capture: (openedAt: OpenedAt) => void;
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
@@ -1170,8 +1338,11 @@ export function SummaryEditor({ report }: { report: Report }) {
     useReportEdit(report.id, () => setEditing(false));
 
   const open = () => {
-    setDraft(stash.restore(report.summary));
-    baseline.capture();
+    // Both halves come out of the same call, so restored text can never be
+    // paired with the current revision. See useDraftStash.restore.
+    const restored = stash.restore(report.summary, baseline.live);
+    setDraft(restored.draft);
+    baseline.capture(restored.openedAt);
     reset();
     setEditing(true);
   };
@@ -1179,7 +1350,14 @@ export function SummaryEditor({ report }: { report: Report }) {
   const baseline = useSectionBaseline(summaryKey(report), report.revision);
   const save = summarySaveState(report, draft, baseline.ref.current);
   const dirty = summaryIsDirty(report, draft);
-  const stash = useDraftStash(report.id, "summary", editing, dirty, draft);
+  const stash = useDraftStash(
+    report.id,
+    "summary",
+    editing,
+    dirty,
+    draft,
+    baseline.ref.current,
+  );
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -1262,14 +1440,12 @@ export function ActionItemsEditor({ report }: { report: Report }) {
     // most needs items added. Seed one blank row instead. It is dropped on save
     // if left empty, and an all-blank draft is not dirty, so this costs nothing
     // when the PM changes their mind. Found by the frontend review.
-    setDraft(
-      stash.restore(
-        report.action_items_for_gc.length > 0
-          ? report.action_items_for_gc
-          : [""],
-      ),
+    const restored = stash.restore(
+      report.action_items_for_gc.length > 0 ? report.action_items_for_gc : [""],
+      baseline.live,
     );
-    baseline.capture();
+    setDraft(restored.draft);
+    baseline.capture(restored.openedAt);
     reset();
     setEditing(true);
   };
@@ -1277,7 +1453,14 @@ export function ActionItemsEditor({ report }: { report: Report }) {
   const baseline = useSectionBaseline(actionItemsKey(report), report.revision);
   const save = actionItemsSaveState(report, draft, baseline.ref.current);
   const dirty = actionItemsAreDirty(report, draft);
-  const stash = useDraftStash(report.id, "action-items", editing, dirty, draft);
+  const stash = useDraftStash(
+    report.id,
+    "action-items",
+    editing,
+    dirty,
+    draft,
+    baseline.ref.current,
+  );
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -1422,13 +1605,15 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
     useReportEdit(report.id, () => setEditing(false));
 
   const open = () => {
-    setDraft(
-      stash.restore({
+    const restored = stash.restore(
+      {
         overallStatus: report.overall_status,
         walkthroughDate: report.walkthrough_date ?? "",
-      }),
+      },
+      baseline.live,
     );
-    baseline.capture();
+    setDraft(restored.draft);
+    baseline.capture(restored.openedAt);
     reset();
     setEditing(true);
   };
@@ -1439,7 +1624,14 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   );
   const save = reportDetailsSaveState(report, draft, baseline.ref.current);
   const dirty = reportDetailsIsDirty(report, draft);
-  const stash = useDraftStash(report.id, "details", editing, dirty, draft);
+  const stash = useDraftStash(
+    report.id,
+    "details",
+    editing,
+    dirty,
+    draft,
+    baseline.ref.current,
+  );
   useUnsavedChangesWarning(editing && dirty);
 
   if (!editing) {
@@ -1936,6 +2128,7 @@ export function FindingEditor({
     editing,
     dirty,
     draft,
+    baseline.ref.current,
   );
   useUnsavedChangesWarning(editing && dirty);
 
@@ -1955,8 +2148,12 @@ export function FindingEditor({
             savedLabel={moveNote ?? undefined}
             stashed={stash.stashed}
             onClick={() => {
-              setDraft(stash.restore(findingDraftFrom(finding)));
-              baseline.capture();
+              const restored = stash.restore(
+                findingDraftFrom(finding),
+                baseline.live,
+              );
+              setDraft(restored.draft);
+              baseline.capture(restored.openedAt);
               reset();
               // Clears with the same click that clears `saved`, so reopening
               // never shows a note about a move that happened two saves ago.
@@ -2345,6 +2542,7 @@ export function AddFindingSection({ report }: { report: Report }) {
   const sectionLabelId = useId();
   const reasonId = useId();
   const proofreadLabelId = useId();
+  const refreshReasonId = useId();
   const problemId = useId();
   const proofreadHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const photoControlRef = useRef<HTMLButtonElement | null>(null);
@@ -2382,6 +2580,107 @@ export function AddFindingSection({ report }: { report: Report }) {
   // resolves has to read this rather than the captured `draft`.
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  /**
+   * The report as of the latest render, for the same reason as `draftRef` and
+   * on the same promise callback.
+   *
+   * The draft was already re-read there and the report was not, so the create
+   * carried whatever revision was current when the button was TAPPED, while the
+   * spelling check ran on an eight second deadline. Somebody else saving during
+   * those seconds made the token stale and the server refused a finding that
+   * cannot overwrite anything, which is the refusal card 86bbfru0b is about.
+   * Found by the cross-model review of 86bbfrttr.
+   */
+  const reportRef = useRef(report);
+  reportRef.current = report;
+
+  /**
+   * The in-place refresh offered when a create is refused, as ONE value.
+   *
+   * Four outcomes rather than a pair of booleans, for the reason the editor's
+   * own conflict state records: "is it loading" and "did it fail" cannot
+   * disagree if there is only one of them, and a panel saying the page is up to
+   * date WHILE a line says the refresh did not land is then unrepresentable
+   * rather than merely untested.
+   */
+  const [refreshed, setRefreshed] = useState<
+    null | "loading" | "done" | "offline" | "server"
+  >(null);
+  const refreshing = refreshed === "loading";
+  /**
+   * The double-tap guard, as a ref rather than the state above it.
+   *
+   * `refreshed` is read from the closure of the render that made the handler, so
+   * two taps landing in one tick both see null and both start a refetch.
+   * `pointer-events-none` hides that from a finger but not from a keyboard.
+   * Same reasoning as the editor's `reloading` ref.
+   */
+  const refreshInFlight = useRef(false);
+  const refreshedNoticeRef = useRef<HTMLParagraphElement | null>(null);
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+  /**
+   * Which form session a refresh belongs to, bumped when the form opens.
+   *
+   * The same shape as `SectionBaseline.generation`, and here for the same
+   * reason: the refetch promise outlives the panel that asked for it. Cancel
+   * stays live during a refresh, so a PM can tap refresh on a jobsite
+   * connection, cancel, reopen, and have the earlier request land into a
+   * session that never asked for it. Without this it writes "this page is up to
+   * date now" over a fresh form, and leaves `refreshInFlight` stuck true so the
+   * new session's button looks enabled and silently does nothing. Raised by the
+   * cross-model review, which found the same defect class this file fixed a
+   * card ago.
+   */
+  const formGeneration = useRef(0);
+
+  const refresh = () => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    const askedIn = formGeneration.current;
+    setRefreshed("loading");
+    const settle = (next: "done" | "offline" | "server") => {
+      if (formGeneration.current !== askedIn) return;
+      refreshInFlight.current = false;
+      // Focus moves ONLY when the control it replaces still owned focus. The
+      // fields stay editable during the refresh on purpose, so a PM who went
+      // back to the description while it ran would otherwise have their caret
+      // yanked away mid-sentence, which is the failure this file spends most of
+      // its focus handling avoiding.
+      //
+      // Read at SETTLE, not at the tap, and getting that backwards makes the
+      // guard a no-op: at the tap the button is what was just pressed, so it
+      // always holds focus and the condition is always true. What matters is
+      // whether it STILL holds focus at the moment it is replaced, which is the
+      // only moment a focus move can take something away from anybody. Mutation
+      // testing is what caught the first version, because forcing this to true
+      // changed nothing.
+      //
+      // Recorded here and acted on in the effect below, because the notice does
+      // not exist until React commits the render this setState causes. A
+      // microtask queued beside the setState runs before that commit and finds
+      // nothing to focus.
+      focusNoticeOnDone.current =
+        document.activeElement === refreshButtonRef.current;
+      setRefreshed(next);
+    };
+    refetchReport(queryClient, report.id)
+      .then(() => settle("done"))
+      .catch((cause: unknown) =>
+        settle(
+          cause instanceof ReloadFailure && cause.offline
+            ? "offline"
+            : "server",
+        ),
+      );
+  };
+
+  const focusNoticeOnDone = useRef(false);
+  useEffect(() => {
+    if (refreshed === "done" && focusNoticeOnDone.current) {
+      refreshedNoticeRef.current?.focus();
+    }
+    focusNoticeOnDone.current = false;
+  }, [refreshed]);
 
   const { mutate, isPending, isError, error, reset } = useCreateFinding({
     mutation: {
@@ -2563,10 +2862,22 @@ export function AddFindingSection({ report }: { report: Report }) {
           onClick={() => {
             reset();
             proof.reset();
+            // A NEW form session. The generation bump is what stops a refresh
+            // the PM abandoned from landing here, and clearing the in-flight
+            // guard is the other half: that guard is only released by a settle
+            // belonging to the same session, so without this a discarded
+            // refresh would leave the new session's button enabled and inert.
+            formGeneration.current += 1;
+            refreshInFlight.current = false;
+            setRefreshed(null);
             // Restores everything except the photo, which sessionStorage
             // cannot hold. See the stash comment above.
+            // UNKNOWN_ANCHOR rather than a live pair, and it is discarded
+            // either way: this form has no frozen token to restore, because a
+            // create is additive and carries the CURRENT revision on purpose.
+            // See newFindingSaveState.
             setDraft({
-              ...stash.restore(emptyNewFindingDraft()),
+              ...stash.restore(emptyNewFindingDraft(), UNKNOWN_ANCHOR).draft,
               photo: null,
             });
             setEditing(true);
@@ -2814,14 +3125,95 @@ export function AddFindingSection({ report }: { report: Report }) {
             }`}
           >
             {isConflict(error) ? (
-              // No "load their version" here, unlike the edit path: this
-              // finding does not exist yet, so there is nothing of theirs to
-              // compare it against. Reloading the page is the whole remedy.
-              <p>
-                Somebody else edited this report while you were writing, so
-                nothing was saved. Your finding is still here. Reload the page
-                and add it again.
-              </p>
+              // Still no "their version" panel, and that half of the original
+              // reasoning was right: this finding does not exist yet, so there
+              // is nothing of theirs to compare it against.
+              //
+              // What was wrong was the remedy. "Reload the page" discards the
+              // photo, which is the one thing on this form that lives only in
+              // memory: a File cannot go into sessionStorage, so the words come
+              // back and the picture does not. On a screen whose entire purpose
+              // is getting a photographed defect into a report, told to a PM
+              // standing in front of that defect, it was the worst available
+              // advice. All this refusal needs is the page's copy of the report
+              // to catch up, which is what the edit path's own button does
+              // without discarding anything. Card 86bbfru0b.
+              <div className="space-y-2">
+                {/* De-personalised for the same reason as the edit path: since
+                    the token froze at open, the PM's OWN save of another
+                    section bumps the shared revision and lands here, and
+                    naming a colleague for the PM's own action is a lie the
+                    product cannot walk back. */}
+                <p>
+                  This report changed while you were writing, so nothing was
+                  saved. Your finding is still here, photo included.
+                </p>
+                {refreshed === "done" ? (
+                  // tabIndex/-1 plus the focus effect: this replaces the button
+                  // the tap landed on, so focus would otherwise fall to <body>
+                  // and strand a keyboard or screen reader user at the top of
+                  // the document, mid-form. The same failure useSectionFocus
+                  // and the conflict panel above both exist to prevent.
+                  <p
+                    ref={refreshedNoticeRef}
+                    tabIndex={-1}
+                    className="text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    This page is up to date now. Tap Add finding to save yours.
+                  </p>
+                ) : (
+                  <>
+                    {refreshed === "offline" || refreshed === "server" ? (
+                      <p className="text-sm">
+                        Could not load the latest version. Nothing was changed
+                        here.{" "}
+                        {refreshed === "offline"
+                          ? "You appear to be offline."
+                          : "Try again in a moment."}
+                      </p>
+                    ) : null}
+                    <Button
+                      ref={refreshButtonRef}
+                      type="button"
+                      variant="outline"
+                      // The ref inside `refresh` is what actually makes this
+                      // safe: it is set synchronously, so it also covers two
+                      // taps landing in one tick, which this closure's stale
+                      // `refreshing` cannot see. This check is here so the
+                      // refusal is VISIBLE at the button, which is what
+                      // in-flight-focus.test.tsx scans for: aria-disabled stops
+                      // nothing on its own, and a button carrying it with no
+                      // refusal in its own block is switched off in name only.
+                      // Defence in depth, not a division of labour; the earlier
+                      // comment claimed the latter and was wrong.
+                      onClick={() => {
+                        if (refreshing) return;
+                        refresh();
+                      }}
+                      aria-disabled={refreshing}
+                      aria-busy={refreshing}
+                      className={cn(
+                        "rounded-none min-h-11 touch-manipulation w-full sm:w-auto text-xs uppercase tracking-wider",
+                        refreshing && "pointer-events-none",
+                      )}
+                    >
+                      {refreshing ? "Loading…" : "Load the latest version"}
+                    </Button>
+                    {refreshing && (
+                      // Switching Add finding off without saying why is the
+                      // defect this file spent a whole card removing, and the
+                      // spinner alone does not say it: this form already spins
+                      // that button for the spelling check and for the create,
+                      // so three different waits would look identical. Visible
+                      // text rather than an sr-only string, because a sighted
+                      // PM watching a dimmed button needs it just as much.
+                      <p id={refreshReasonId} className="text-xs">
+                        Add finding is off until the latest version lands.
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
             ) : (
               (() => {
                 // The server's wording first, when it flags the rejection as
@@ -2933,7 +3325,14 @@ export function AddFindingSection({ report }: { report: Report }) {
           <Button
             type="button"
             onClick={() => {
-              if (save.kind !== "ready" || isPending || checking) return;
+              if (save.kind !== "ready" || isPending || checking || refreshing)
+                return;
+              // Cleared where the action STARTS, not on isError falling. A save
+              // that succeeds unmounts this form and a save that fails never
+              // lets isError go false, so an effect watching it would render
+              // the stale notice in exactly the case it is wrong: a second
+              // refusal still showing "this page is up to date now".
+              setRefreshed(null);
               if (proof.phase.kind === "reviewing") {
                 applyAndSave();
                 return;
@@ -2944,12 +3343,23 @@ export function AddFindingSection({ report }: { report: Report }) {
                 .run(draft, () => draftRef.current)
                 .then((saveNow) => {
                   if (!saveNow) return;
-                  // Recomputed from the CURRENT draft, never from the `save`
-                  // closed over at the tap. The fields stay editable during the
-                  // check on purpose, so a PM who keeps typing while it runs
-                  // would otherwise have their new text silently replaced by
-                  // what they had a few seconds earlier. Found by codex.
-                  const now = newFindingSaveState(report, draftRef.current);
+                  // BOTH recomputed from the current render, never from the
+                  // `save` closed over at the tap.
+                  //
+                  // The draft, because the fields stay editable during the check
+                  // on purpose, so a PM who keeps typing while it runs would
+                  // otherwise have their new text silently replaced by what they
+                  // had a few seconds earlier. Found by codex.
+                  //
+                  // The report, because its revision is what the server checks,
+                  // and the check's own deadline is eight seconds. Reading it at
+                  // the tap made the create refusable for a conflict that had
+                  // not happened yet when the PM pressed the button, on a form
+                  // whose refusal used to cost them their photo.
+                  const now = newFindingSaveState(
+                    reportRef.current,
+                    draftRef.current,
+                  );
                   if (now.kind !== "ready") return;
                   mutate({ reportId: report.id, data: now.patch });
                 });
@@ -2961,11 +3371,22 @@ export function AddFindingSection({ report }: { report: Report }) {
             // holding a phone one-handed in a warehouse loses their place for
             // all of it. The guard at the top of onClick above already refuses
             // a second press, so the attribute was never what protected this.
-            aria-disabled={save.kind !== "ready" || isPending || checking}
-            aria-busy={isPending || checking}
+            // `refreshing` belongs in all three, and its absence was a race
+            // rather than an oversight. The refresh exists BECAUSE the revision
+            // on screen is stale, so a tap landing while it is in flight sends
+            // the stale one again and is refused a second time. Worse, if a
+            // background refetch had already supplied the current revision the
+            // create SUCCEEDS and the older GET then writes the pre-create
+            // report over the cache, hiding the new finding and inviting a
+            // duplicate. The edit path switches Save off during its own reload
+            // for the same reason. Raised by the cross-model review.
+            aria-disabled={
+              save.kind !== "ready" || isPending || checking || refreshing
+            }
+            aria-busy={isPending || checking || refreshing}
             className={cn(
               "rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation",
-              (save.kind !== "ready" || isPending || checking) &&
+              (save.kind !== "ready" || isPending || checking || refreshing) &&
                 "pointer-events-none",
               save.kind !== "ready" && !isPending && !checking && "opacity-50",
             )}
@@ -2979,15 +3400,22 @@ export function AddFindingSection({ report }: { report: Report }) {
             // when it mounts. A PM on a screen reader who tabs away and back
             // then hears "Add finding, button" with nothing about why the last
             // attempt failed.
+            // Three things can describe this button and only one is ever true
+            // at a time: the save is blocked BEFORE a request goes out, a
+            // refresh is holding it off, and the photo was refused AFTER a
+            // request came back. Joining the ids would be wrong rather than
+            // merely redundant, since each states a different next action.
             aria-describedby={
               save.kind === "blocked"
                 ? reasonId
-                : photoRejected
-                  ? problemId
-                  : undefined
+                : refreshing
+                  ? refreshReasonId
+                  : photoRejected
+                    ? problemId
+                    : undefined
             }
           >
-            {(isPending || checking) && (
+            {(isPending || checking || refreshing) && (
               <Loader2
                 className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"

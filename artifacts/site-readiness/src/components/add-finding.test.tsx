@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { screen, waitFor, fireEvent } from "@testing-library/react";
+import { screen, waitFor, fireEvent, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { Report } from "@workspace/api-client-react";
+import { onlineManager } from "@tanstack/react-query";
+import {
+  getGetReportQueryKey,
+  useGetReport,
+  type Report,
+} from "@workspace/api-client-react";
 import { AddFindingSection, FindingEditor } from "./report-editors";
 import { FIELD_LIMITS } from "@/lib/report-editing";
 import {
@@ -210,6 +215,496 @@ describe("AddFindingSection", () => {
     });
   });
 
+  describe("a refused new finding recovers in place, card 86bbfru0b", () => {
+    /**
+     * The report comes from the QUERY, not from a fixed prop.
+     *
+     * That is the whole subject. With a static prop the refresh has nothing to
+     * deliver, the revision on screen never moves, and every assertion below
+     * would pass against a component that refetched nothing at all. This is the
+     * same harness shape report-editors.test.tsx uses for the edit path, and for
+     * the same reason.
+     */
+    function LiveAdd() {
+      const { data } = useGetReport(report.id, {
+        query: {
+          queryKey: getGetReportQueryKey(report.id),
+          initialData: report,
+        },
+      });
+      return <AddFindingSection report={data ?? report} />;
+    }
+
+    /** Every create for this report, in order, skipping the spelling checks. */
+    const creates = (fetchStub: FetchStub) =>
+      fetchStub.calls.filter((c) => c.method === "POST" && !isProofread(c.url));
+
+    /**
+     * Refuse the first create, accept the second, and move the report in
+     * between so a refresh has something real to bring back.
+     */
+    const conflictThenAccept = (): FetchStub => {
+      let creates = 0;
+      return stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return creates === 1
+            ? errorResponse(409, "This report changed")
+            : jsonResponse({ ...report, revision: 9 });
+        }
+        // Every GET after the refusal serves the moved report, which is what
+        // the PM's refresh is for.
+        return jsonResponse(
+          creates === 0 ? report : { ...report, revision: 8 },
+        );
+      });
+    };
+
+    it("keeps the photo through the refresh, and the retry saves it", async () => {
+      const fetchStub = conflictThenAccept();
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      const file = photoFile("east-stair.jpg", "image/jpeg", 4096);
+      await user.upload(screen.getByLabelText(/photo/i), file);
+
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+
+      // The photo is still attached the moment the refusal lands. Asserted
+      // BEFORE the refresh as well as after, because the two failure modes are
+      // different: losing it here would mean the refusal itself cleared it.
+      expect(screen.getByText("east-stair.jpg")).toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      await screen.findByText(/this page is up to date now/i);
+
+      // Still attached after a real refetch landed and re-rendered the form.
+      expect(screen.getByText("east-stair.jpg")).toBeInTheDocument();
+
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await waitFor(() => expect(creates(fetchStub)).toHaveLength(2));
+
+      // THE CARD, in one assertion. The retry carries the photo the PM took
+      // before the refusal, so nobody had to walk back to the defect and
+      // photograph it again.
+      expect(creates(fetchStub)[1].form?.photo).toEqual({
+        filename: "east-stair.jpg",
+        size: 4096,
+        type: "image/jpeg",
+      });
+      // And it carries the revision the refresh brought back, not the one the
+      // first attempt was refused on. Without this the retry is refused for
+      // ever and the button is decoration.
+      expect(creates(fetchStub)[1].form?.expected_revision).toBe("8");
+    });
+
+    it("refuses a save while the refresh it depends on is still running", async () => {
+      // The refresh exists BECAUSE the revision on screen is stale, so a tap
+      // landing while it is in flight sends the stale one again and is refused
+      // a second time. And if a background refetch happened to supply the
+      // current revision first, the create SUCCEEDS and the older GET then
+      // writes the pre-create report over the cache, hiding the finding the PM
+      // just added and inviting them to add it twice. The edit path switches
+      // Save off during its own reload for exactly this reason. Raised by the
+      // cross-model review.
+      let creates = 0;
+      const fetchStub = stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        // The refresh never lands, so the window this test is about stays open.
+        return creates === 0 ? jsonResponse(report) : pendingForever();
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+      expect(creates).toBe(1);
+
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getAllByRole("button", { name: /add finding/i })[0],
+        ).toHaveAttribute("aria-disabled", "true"),
+      );
+
+      // And it SAYS why. A control switched off with no stated reason is the
+      // defect this file spent a card removing, and the spinner alone does not
+      // say it: this button already spins for the spelling check and for the
+      // create, so three different waits would look identical. Read through the
+      // description relationship, so this fails if the wiring breaks rather
+      // than falling back to a text search that would pass with the line
+      // orphaned.
+      const submit = screen.getAllByRole("button", { name: /add finding/i })[0];
+      expect(describedMessage(submit)).toHaveTextContent(
+        /off until the latest version lands/i,
+      );
+
+      // aria-disabled stops nothing on its own, so the refusal has to be real.
+      // A tap here is what a PM does when the first one seemed to do nothing.
+      await user.click(submit);
+      expect(creates).toBe(1);
+      expect(fetchStub.calls.length).toBeGreaterThan(0);
+    });
+
+    it("ignores a refresh the PM abandoned, and still works in the session after it", async () => {
+      // Two failures in one sequence, because they share it and because
+      // mutation testing showed a shorter version could see neither.
+      //
+      // Cancel stays live during a refresh, so a PM on a jobsite connection can
+      // tap it, give up, and start again. The abandoned request must not
+      // announce itself into the new session (it would claim the page is up to
+      // date when nothing was fetched for it), AND it must not leave the new
+      // session's refresh inert (the in-flight guard is released only by a
+      // settle belonging to the same session).
+      //
+      // The observable that distinguishes them is the SECOND conflict box: the
+      // stale answer has to land while a new one is on screen, which is the
+      // only state where "up to date now" and the refresh button are both
+      // renderable.
+      let release: (r: Response) => void = () => {};
+      const held = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      let creates = 0;
+      let refreshes = 0;
+      stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        if (creates === 0) return jsonResponse(report);
+        refreshes += 1;
+        // The first button-driven refresh hangs; the one in the new session
+        // must be allowed to answer, or this cannot tell an inert control from
+        // a slow one.
+        return refreshes === 1
+          ? held
+          : jsonResponse({ ...report, revision: 8 });
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+
+      // Abandon it and start over, all the way to a second refusal so the
+      // conflict box is on screen again.
+      await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+      await waitFor(() => expect(creates).toBe(2));
+
+      // The abandoned request finally answers, into a session that never asked.
+      release(jsonResponse({ ...report, revision: 8 }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        ).toBeInTheDocument(),
+      );
+      // It must not narrate. This PM has fetched nothing.
+      expect(
+        screen.queryByText(/this page is up to date now/i),
+      ).not.toBeInTheDocument();
+
+      // And the new session's refresh is not stuck: it starts, lands, and says
+      // so. Without releasing the guard this button looks enabled and silently
+      // returns, which is worse than a disabled one.
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      expect(
+        await screen.findByText(/this page is up to date now/i),
+      ).toBeInTheDocument();
+      expect(refreshes).toBe(2);
+    });
+
+    it("does not go on claiming the page is up to date after a second refusal", async () => {
+      // `setRefreshed(null)` at the top of the save handler is the only thing
+      // clearing the notice, and mutation showed deleting it leaves the suite
+      // green while a second refusal shows a false all-clear with the refresh
+      // button gone. Cleared where the action STARTS rather than on isError
+      // falling, because a save that succeeds unmounts this form and one that
+      // fails never lets isError go false.
+      let creates = 0;
+      stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        return creates === 0
+          ? jsonResponse(report)
+          : jsonResponse({ ...report, revision: 8 });
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      await screen.findByText(/this page is up to date now/i);
+
+      // Refused a second time. Somebody else got in again between the refresh
+      // and the retry, which is exactly the case the notice must not survive.
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await waitFor(() => expect(creates).toBe(2));
+
+      expect(
+        screen.queryByText(/this page is up to date now/i),
+      ).not.toBeInTheDocument();
+      // And the way out is offered again rather than left off the screen.
+      expect(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      ).toBeInTheDocument();
+    });
+
+    it("says it is the connection, not the server, when the phone is offline", async () => {
+      // The offline branch of the refresh. Without this the two causes are
+      // untested against each other and collapsing them to one constant is
+      // invisible, which throws away the whole reason refetchReport captures
+      // onlineManager.isOnline() at the decision point: telling a PM on full
+      // bars to check their signal is a defect this file has already paid for.
+      let creates = 0;
+      stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        return creates === 0
+          ? jsonResponse(report)
+          : errorResponse(500, "upstream");
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+
+      onlineManager.setOnline(false);
+      try {
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        expect(
+          await screen.findByText(/you appear to be offline/i),
+        ).toBeInTheDocument();
+        // And it must NOT blame the server, which points at the wrong fix.
+        expect(
+          screen.queryByText(/try again in a moment/i),
+        ).not.toBeInTheDocument();
+      } finally {
+        onlineManager.setOnline(true);
+      }
+    });
+
+    it("does not drag focus off a field the PM went back to", async () => {
+      // The fields stay editable during the refresh on purpose. Moving focus to
+      // the completion notice unconditionally yanks a caret out of a
+      // description mid-sentence, on a phone, which is the failure this file
+      // spends most of its focus handling avoiding.
+      //
+      // THE REFRESH IS HELD, and that is the whole test rather than a detail.
+      // With a stub that answers immediately the refresh finishes before the PM
+      // can move anywhere, the click below then puts focus back on the field
+      // itself, and the assertion passes against code that steals focus every
+      // time. Measured: the first version of this test did exactly that and
+      // could not see the defect it was written for.
+      let release: (r: Response) => void = () => {};
+      const held = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      let creates = 0;
+      let gets = 0;
+      const fetchStub = stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        gets += 1;
+        return creates > 0 && gets > 1 ? held : jsonResponse(report);
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+      // The PM goes back to their text while it is still running.
+      const description = screen.getByLabelText(/deficiency/i);
+      await user.click(description);
+      expect(document.activeElement).toBe(description);
+
+      // Only now does it land.
+      release(jsonResponse({ ...report, revision: 8 }));
+
+      const notice = await screen.findByText(/this page is up to date now/i);
+
+      // The focus move lives in a passive effect, and findByText resolves as
+      // soon as the TEXT is in the document, which is a commit earlier. Without
+      // giving that effect a turn this assertion wins the race and passes while
+      // the caret is thrown away a tick later. Measured: mutating the guard to
+      // always steal focus left this test green until this wait existed.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+
+      // Still theirs. Asserted against the ELEMENT, not against "not body":
+      // focused body and nothing focused both read as body, so that comparison
+      // would pass while the caret was thrown away.
+      expect(document.activeElement).toBe(description);
+      expect(document.activeElement).not.toBe(notice);
+      expect(fetchStub.calls.length).toBeGreaterThan(0);
+    });
+
+    it("names the cause when the refresh itself cannot land", async () => {
+      // A refused save and a failed refresh are the same jobsite moment: the
+      // connection that dropped the save is the one being asked to fetch. The
+      // PM has to be told the page did NOT catch up, or they tap Add finding
+      // and are refused a second time with no idea why.
+      let creates = 0;
+      const fetchStub = stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) return noSuggestions();
+          creates += 1;
+          return errorResponse(409, "This report changed");
+        }
+        return creates === 0
+          ? jsonResponse(report)
+          : errorResponse(500, "upstream");
+      });
+      const user = userEvent.setup();
+      renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await screen.findByRole("alert");
+
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+
+      await screen.findByText(/could not load the latest version/i);
+      // The claim it must NOT make. Saying the page is up to date after a failed
+      // fetch is the defect the editor's own conflict panel was built to avoid.
+      expect(
+        screen.queryByText(/this page is up to date now/i),
+      ).not.toBeInTheDocument();
+      // Still offered, because a failed refresh is worth another tap.
+      expect(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      ).toBeInTheDocument();
+      expect(fetchStub.calls.length).toBeGreaterThan(0);
+    });
+
+    it("sends the revision as of now, not as of the tap that started the check", async () => {
+      // The second cause on this card, found by the cross-model review of
+      // 86bbfrttr. The spelling check runs on an eight second deadline and the
+      // create fires when it resolves. The DRAFT was already re-read there and
+      // the report was not, so a colleague saving during those seconds made the
+      // token stale and the server refused a finding that cannot overwrite
+      // anything.
+      //
+      // Driven by holding the check open, moving the report underneath it, and
+      // only then letting it answer.
+      let releaseProofread: (r: Response) => void = () => {};
+      const held = new Promise<Response>((resolve) => {
+        releaseProofread = resolve;
+      });
+      let proofreadStarted = false;
+      const fetchStub = stubFetch((url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          if (isProofread(url)) {
+            proofreadStarted = true;
+            return held;
+          }
+          return jsonResponse({ ...report, revision: 9 });
+        }
+        // Once the check is in flight, every GET serves the moved report.
+        return jsonResponse(
+          proofreadStarted ? { ...report, revision: 8 } : report,
+        );
+      });
+
+      const user = userEvent.setup();
+      const { queryClient } = renderWithClient(<LiveAdd />);
+      await user.click(screen.getByRole("button", { name: /add finding/i }));
+      await fillRequired(user);
+      await user.click(
+        screen.getAllByRole("button", { name: /add finding/i })[0],
+      );
+      await waitFor(() => expect(proofreadCall(fetchStub)).toBeDefined());
+
+      // The report genuinely moves while the check is open, and the component
+      // genuinely re-renders with it. Waited on the CACHE rather than on a
+      // request, because a recorded GET only means the request left.
+      await queryClient.refetchQueries({
+        queryKey: getGetReportQueryKey(report.id),
+      });
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData<Report>(getGetReportQueryKey(report.id))
+            ?.revision,
+        ).toBe(8),
+      );
+
+      releaseProofread(noSuggestions());
+      await waitFor(() => expect(postCall(fetchStub)).toBeDefined());
+
+      // 8, the revision as of the render the create fired from. 7 is the value
+      // closed over when the button was tapped, and it is what shipped.
+      expect(postCall(fetchStub)!.form?.expected_revision).toBe("8");
+    });
+  });
+
   it("omits the photo field entirely when none was picked", async () => {
     const fetchStub = arrange();
     const user = await openForm();
@@ -290,13 +785,29 @@ describe("AddFindingSection", () => {
     const alert = await screen.findByRole("alert");
     // A 409 is not a failure the PM caused and retrying blindly will not fix
     // it, so the words have to differ from the generic error above.
-    expect(alert).toHaveTextContent(/somebody else edited this report/i);
-    expect(alert).toHaveTextContent(/reload the page/i);
-    // And crucially there is no "load their version" here: the finding does not
-    // exist yet, so there is nothing of theirs to compare against.
+    expect(alert).toHaveTextContent(
+      /this report changed while you were writing/i,
+    );
+    expect(alert).toHaveTextContent(/nothing was saved/i);
+
+    // NEVER "reload the page" again. Card 86bbfru0b: a reload keeps the words,
+    // because they are stashed, and drops the PHOTO, because a File cannot go
+    // into sessionStorage. That instruction sent a PM standing in front of a
+    // defect back to photograph it a second time. Asserted as an absence on the
+    // whole document rather than on the alert, so moving the sentence somewhere
+    // else on the form does not satisfy it.
+    expect(screen.queryByText(/reload the page/i)).not.toBeInTheDocument();
+
+    // The remedy is the in-place refresh the edit path already offers.
+    expect(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    ).toBeInTheDocument();
+    // But still no "their version" panel: the finding does not exist yet, so
+    // there is nothing of theirs to compare against.
     expect(
       screen.queryByRole("button", { name: /load their version/i }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByText("Their version")).not.toBeInTheDocument();
   });
 
   // Regression: ISSUE-002 - the server's photo rejection was replaced with
@@ -1211,7 +1722,9 @@ describe("AddFindingSection, a photo the server refuses", () => {
     );
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/somebody else edited this report/i);
+    expect(alert).toHaveTextContent(
+      /this report changed while you were writing/i,
+    );
     expect(alert.className).toMatch(/amber/);
     expect(alert.className).not.toMatch(/destructive/);
   });

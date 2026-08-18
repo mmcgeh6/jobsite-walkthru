@@ -134,6 +134,89 @@ export interface OpenedAt {
 }
 
 /**
+ * The band of revisions the API will take, mirrored here because three separate
+ * decisions depend on the SAME two numbers and drift between them is silent.
+ *
+ * `MIN_REVISION` is `expected_revision`'s `minimum` in openapi.yaml.
+ * `MAX_REVISION` is the ceiling `isUsableRevision` enforces in the reports
+ * route, which is a signed 32 bit integer because that is what the column is.
+ *
+ * A value outside this band is answered 400 as a malformed body and never
+ * reaches the revision comparison, so it can never produce the 409 that the
+ * conflict panel and its reload are built on. `UNKNOWN_ANCHOR` and
+ * `draft-stash.ts`'s validator both live or die on that distinction, and
+ * `draft-stash.test.ts` pins both numbers against their real sources rather
+ * than against each other.
+ */
+export const MIN_REVISION = 1;
+export const MAX_REVISION = 2147483647;
+
+/**
+ * The pair to freeze for a draft that was restored WITHOUT one.
+ *
+ * A draft survives the editor closing by going into session storage, and until
+ * card 86bbfv5a8 only the words went in. Reopening therefore restored old text
+ * and froze the CURRENT pair, which is the one combination this whole design
+ * exists to prevent: the token is current, so the server has nothing to refuse,
+ * and a colleague's edit to that section is overwritten with no conflict and no
+ * notice. Stashes written by builds before that card still have no pair in them,
+ * and a tab open across a deploy is exactly how one arrives.
+ *
+ * Both halves are chosen so they cannot be mistaken for a real anchor, in the
+ * direction that costs a tap rather than somebody's work:
+ *
+ * - **The revision has to be REFUSED, which means it must first be ACCEPTED by
+ *   the schema.** This is the whole subtlety, and the obvious value gets it
+ *   backwards. `0` is unmistakably not a revision, and that is exactly why it
+ *   does not work: `expected_revision` is `zod.number().min(1)` in the
+ *   generated contract, so a 0 is rejected as a malformed BODY with a 400 and
+ *   never reaches the revision comparison at all. A 400 renders the generic
+ *   "that did not save" message, which carries no reload button, so every retry
+ *   sends 0 again and the only exit is discarding the draft. That is the
+ *   outcome this constant exists to avoid, reached by trying too hard to avoid
+ *   it. Found by the cross-model review; the first version of this shipped 0
+ *   and a test asserted the client SENT it, which was true and about the wrong
+ *   thing.
+ *
+ *   So the value is `MAX_REVISION`, the LARGEST revision the API will take. Two
+ *   properties, and both are needed. It is inside the accepted band, so it
+ *   reaches the comparison and produces a 409. And it is the TOP of that band,
+ *   so every revision a report can actually hold is strictly below it and none
+ *   can collide.
+ *
+ *   The second property is the one that is easy to lose. Any value in the band
+ *   is "not usually current", and a test that only asserts membership passes on
+ *   `1` as happily as on the ceiling. `1` is the default for a report nobody
+ *   has edited, so it would be ACCEPTED on exactly the newest reports and
+ *   overwrite them blind. That was measured against the first version of this
+ *   constant's test, which pinned the band and not the value.
+ *
+ *   **The one report this cannot protect, stated rather than hidden.** A report
+ *   sitting at exactly `MAX_REVISION` collides with the sentinel. Reaching it
+ *   takes two billion saves of one report, so it is not a case to design
+ *   around, but the consequence is worth knowing because it is NOT the one the
+ *   sentinel exists to prevent: the route increments in SQL as `revision + 1`,
+ *   which overflows the `integer` column, so the write fails and the PM gets a
+ *   500. Every save on such a report fails the same way, sentinel or not. The
+ *   guarantee that matters here, that an unanchored draft is never silently
+ *   ACCEPTED, still holds; what degrades is the quality of the refusal, on a
+ *   report that can no longer be written at all. Raised by the cross-model
+ *   review and traced rather than dismissed.
+ *
+ * - **`key: ""` can never equal a section key.** Every `*Key` function below
+ *   returns `JSON.stringify(...)` of a defined value, and that is never the
+ *   empty string. So a reload can tell this case apart from a real comparison,
+ *   which is what `ReloadResult.anchorUnknown` reports, and the panel says what
+ *   is true rather than naming a colleague nobody can identify.
+ *
+ * The two alternatives were both worse and are worth naming. Restoring blind is
+ * what shipped, and it is the silent overwrite above. Refusing to restore at all
+ * is safe but throws away the paragraph the stash exists to protect, at deploy
+ * time, on a jobsite. This keeps the text and costs one reload.
+ */
+export const UNKNOWN_ANCHOR: OpenedAt = { key: "", revision: MAX_REVISION };
+
+/**
  * The pair to freeze after a reload the PM asked for and saw the result of.
  *
  * Extracted here, rather than written inline where the reload resolves, for one
@@ -467,19 +550,19 @@ export function newFindingSaveState(
       // to destroy and the token buys no safety here.
       //
       // Freezing it would cost something real rather than nothing. It would
-      // manufacture refusals on the single path already known to throw the PM's
-      // work away: a refused add sends them back to reload and loses the photo
-      // they just took on a jobsite. That is an open card, not a fixed one, so
-      // making this path refuse more often is a regression wearing a fix's
-      // clothes. Revisit only once that is closed.
+      // manufacture refusals for nothing: a create is ADDITIVE, so there is no
+      // section it could overwrite and no edit of anybody's it could destroy.
+      // Freezing it would only produce refusals with no work behind them, on
+      // the one form where a refusal used to cost the PM the photo they had
+      // just taken on a jobsite.
       //
-      // "Live" is not quite true on one path, and the caller is where that
-      // lives rather than here: the add form re-runs this after its spelling
-      // check, from a `report` closed over at the tap, so the revision can be
-      // as stale as that check is long. Pre-existing, measured, and left alone
-      // deliberately, because the repair belongs with the card about a refused
-      // add losing the PM's photo. Do not read this line as a guarantee that
-      // the value is current at the moment of the request.
+      // LIVE IS THE CALLER'S JOB, and it really is live now. The add form used
+      // to re-run this after its spelling check from a `report` closed over at
+      // the tap, so the revision could be as stale as that check is long, which
+      // is eight seconds. Card 86bbfru0b fixed that: the handler reads
+      // `newFindingSaveState(reportRef.current, draftRef.current)`. Deleting
+      // that ref reads as a simplification and is a regression, so it is named
+      // here rather than left as a local detail.
       expected_revision: report.revision,
       // undefined rather than null: the generated client checks
       // `!== undefined` before appending it to the FormData, so null would be
