@@ -19,7 +19,9 @@ import {
   reportDetailsKey,
   reportDetailsSaveState,
   summaryKey,
+  reanchorTo,
   summarySaveState,
+  type OpenedAt,
   type NewFindingDraft,
 } from "./report-editing";
 
@@ -50,6 +52,18 @@ const report: Report = {
   updated_by: 3,
   updated_by_name: "Garrett Harman",
 };
+
+/**
+ * What an editor froze when it opened, for the tests that are not ABOUT the
+ * freezing. It matches `report.revision`, so these keep asserting what they
+ * always asserted.
+ *
+ * Note what that means: none of them can tell a frozen token from a live one,
+ * because both answer 2 here. The tests that CAN are the four named "carries
+ * the token frozen at open", and they are the only reason this parameter is
+ * covered at all. Do not read a green suite as proof of the fix without them.
+ */
+const OPENED: OpenedAt = { key: "irrelevant to these", revision: 2 };
 
 const finding: Finding = {
   id: 91,
@@ -165,7 +179,11 @@ describe("the field limits stay in step with openapi.yaml", () => {
 
 describe("summarySaveState", () => {
   it("sends the trimmed value when it changed", () => {
-    const state = summarySaveState(report, "  The slab is cured now.  ");
+    const state = summarySaveState(
+      report,
+      "  The slab is cured now.  ",
+      OPENED,
+    );
     expect(state).toEqual({
       kind: "ready",
       // The concurrency token rides along on every patch: the server refuses
@@ -178,20 +196,22 @@ describe("summarySaveState", () => {
   });
 
   it("blocks an unchanged summary", () => {
-    expect(summarySaveState(report, report.summary).kind).toBe("blocked");
+    expect(summarySaveState(report, report.summary, OPENED).kind).toBe(
+      "blocked",
+    );
   });
 
   it("blocks a summary that differs only by surrounding whitespace", () => {
     // The value would be identical once the server trims nothing and stores it,
     // so this save would bump the revision and mark every PDF of this report
     // stale for an edit that changed no words.
-    expect(summarySaveState(report, `  ${report.summary}  `).kind).toBe(
+    expect(summarySaveState(report, `  ${report.summary}  `, OPENED).kind).toBe(
       "blocked",
     );
   });
 
   it("blocks an empty summary and says so", () => {
-    const state = summarySaveState(report, "   ");
+    const state = summarySaveState(report, "   ", OPENED);
     expect(state.kind).toBe("blocked");
     // The reason is shown next to the disabled button, so it has to name the
     // problem rather than be any non-empty string.
@@ -204,6 +224,7 @@ describe("summarySaveState", () => {
     const state = summarySaveState(
       report,
       "x".repeat(FIELD_LIMITS.summary + 1),
+      OPENED,
     );
     expect(state.kind).toBe("blocked");
     expect(state.kind === "blocked" && state.reason).toContain(
@@ -219,14 +240,18 @@ describe("reportDetailsSaveState", () => {
   };
 
   it("blocks when nothing changed", () => {
-    expect(reportDetailsSaveState(report, draft).kind).toBe("blocked");
+    expect(reportDetailsSaveState(report, draft, OPENED).kind).toBe("blocked");
   });
 
   it("sends only the status when only the status changed", () => {
-    const state = reportDetailsSaveState(report, {
-      ...draft,
-      overallStatus: "COMPLETE",
-    });
+    const state = reportDetailsSaveState(
+      report,
+      {
+        ...draft,
+        overallStatus: "COMPLETE",
+      },
+      OPENED,
+    );
     expect(state).toEqual({
       kind: "ready",
       patch: { expected_revision: 2, overall_status: "COMPLETE" },
@@ -234,10 +259,14 @@ describe("reportDetailsSaveState", () => {
   });
 
   it("sends an explicit null to clear the walkthrough date", () => {
-    const state = reportDetailsSaveState(report, {
-      ...draft,
-      walkthroughDate: "   ",
-    });
+    const state = reportDetailsSaveState(
+      report,
+      {
+        ...draft,
+        walkthroughDate: "   ",
+      },
+      OPENED,
+    );
     // null, not "". The column is nullable, and an empty string would render as
     // a blank labelled row in the PDF rather than as an absent one.
     expect(state).toEqual({
@@ -253,10 +282,14 @@ describe("reportDetailsSaveState", () => {
     // would send walkthrough_date: null as though it were a change.
     const dateless: Report = { ...report, walkthrough_date: null };
     expect(
-      reportDetailsSaveState(dateless, {
-        overallStatus: dateless.overall_status,
-        walkthroughDate: "",
-      }).kind,
+      reportDetailsSaveState(
+        dateless,
+        {
+          overallStatus: dateless.overall_status,
+          walkthroughDate: "",
+        },
+        OPENED,
+      ).kind,
     ).toBe("blocked");
   });
 });
@@ -264,7 +297,8 @@ describe("reportDetailsSaveState", () => {
 describe("actionItemsSaveState", () => {
   it("blocks an unchanged list", () => {
     expect(
-      actionItemsSaveState(report, [...report.action_items_for_gc]).kind,
+      actionItemsSaveState(report, [...report.action_items_for_gc], OPENED)
+        .kind,
     ).toBe("blocked");
   });
 
@@ -278,11 +312,11 @@ describe("actionItemsSaveState", () => {
     // otherwise unchanged list, so `blocked` was the right answer either way
     // and a mutant that refused on any empty row passed. Proven hollow by the
     // review's mutation run.
-    const state = actionItemsSaveState(report, [
-      ...report.action_items_for_gc,
-      "   ",
-      "Re-stake the north line",
-    ]);
+    const state = actionItemsSaveState(
+      report,
+      [...report.action_items_for_gc, "   ", "Re-stake the north line"],
+      OPENED,
+    );
     expect(state).toEqual({
       kind: "ready",
       patch: {
@@ -296,10 +330,11 @@ describe("actionItemsSaveState", () => {
   });
 
   it("blocks a list whose only change is a blank row, and says it is unchanged", () => {
-    const state = actionItemsSaveState(report, [
-      ...report.action_items_for_gc,
-      "   ",
-    ]);
+    const state = actionItemsSaveState(
+      report,
+      [...report.action_items_for_gc, "   "],
+      OPENED,
+    );
     expect(state.kind).toBe("blocked");
     // The REASON matters: "no changes" is right, "an item is empty" would mean
     // the blank was rejected rather than dropped.
@@ -307,11 +342,15 @@ describe("actionItemsSaveState", () => {
   });
 
   it("trims what it does send", () => {
-    const state = actionItemsSaveState(report, [
-      "  Cure the slab  ",
-      "Clear the east approach",
-      "  Re-stake the north line  ",
-    ]);
+    const state = actionItemsSaveState(
+      report,
+      [
+        "  Cure the slab  ",
+        "Clear the east approach",
+        "  Re-stake the north line  ",
+      ],
+      OPENED,
+    );
     expect(state).toEqual({
       kind: "ready",
       patch: {
@@ -326,7 +365,7 @@ describe("actionItemsSaveState", () => {
   });
 
   it("allows clearing the list entirely", () => {
-    const state = actionItemsSaveState(report, []);
+    const state = actionItemsSaveState(report, [], OPENED);
     expect(state).toEqual({
       kind: "ready",
       patch: { expected_revision: 2, action_items_for_gc: [] },
@@ -337,6 +376,7 @@ describe("actionItemsSaveState", () => {
     const state = actionItemsSaveState(
       report,
       Array.from({ length: MAX_ACTION_ITEMS + 1 }, (_, i) => `item ${i}`),
+      OPENED,
     );
     expect(state.kind).toBe("blocked");
     expect(state.kind === "blocked" && state.reason).toContain(
@@ -345,9 +385,11 @@ describe("actionItemsSaveState", () => {
   });
 
   it("blocks a single item past the per-item limit", () => {
-    const state = actionItemsSaveState(report, [
-      "x".repeat(FIELD_LIMITS.actionItem + 1),
-    ]);
+    const state = actionItemsSaveState(
+      report,
+      ["x".repeat(FIELD_LIMITS.actionItem + 1)],
+      OPENED,
+    );
     expect(state.kind).toBe("blocked");
   });
 
@@ -355,6 +397,7 @@ describe("actionItemsSaveState", () => {
     const state = actionItemsSaveState(
       report,
       [...report.action_items_for_gc].reverse(),
+      OPENED,
     );
     expect(state.kind).toBe("ready");
   });
@@ -382,14 +425,18 @@ describe("findingSaveState", () => {
   });
 
   it("blocks when nothing changed", () => {
-    expect(findingSaveState(report, finding, draft).kind).toBe("blocked");
+    expect(findingSaveState(finding, draft, OPENED).kind).toBe("blocked");
   });
 
   it("sends ONLY the changed field", () => {
-    const state = findingSaveState(report, finding, {
-      ...draft,
-      status: "COMPLETE",
-    });
+    const state = findingSaveState(
+      finding,
+      {
+        ...draft,
+        status: "COMPLETE",
+      },
+      OPENED,
+    );
     // The whole point. Sending all five would rewrite four columns that did not
     // change, and would make a "save" with nothing edited still bump the
     // revision and mark the PDF stale.
@@ -400,7 +447,7 @@ describe("findingSaveState", () => {
   });
 
   it("clears the trade with an explicit null", () => {
-    const state = findingSaveState(report, finding, { ...draft, trade: "  " });
+    const state = findingSaveState(finding, { ...draft, trade: "  " }, OPENED);
     expect(state).toEqual({
       kind: "ready",
       patch: { expected_revision: 2, trade: null },
@@ -410,7 +457,7 @@ describe("findingSaveState", () => {
   it("does not resend an already-absent trade", () => {
     const untraded: Finding = { ...finding, trade: null };
     expect(
-      findingSaveState(report, untraded, { ...findingDraftFrom(untraded) })
+      findingSaveState(untraded, { ...findingDraftFrom(untraded) }, OPENED)
         .kind,
     ).toBe("blocked");
   });
@@ -418,29 +465,41 @@ describe("findingSaveState", () => {
   it.each(["title", "location", "description"] as const)(
     "blocks an empty %s and names it",
     (field) => {
-      const state = findingSaveState(report, finding, {
-        ...draft,
-        [field]: "  ",
-      });
+      const state = findingSaveState(
+        finding,
+        {
+          ...draft,
+          [field]: "  ",
+        },
+        OPENED,
+      );
       expect(state.kind).toBe("blocked");
       expect(state.kind === "blocked" && state.reason).toContain(field);
     },
   );
 
   it("blocks a title past the limit", () => {
-    const state = findingSaveState(report, finding, {
-      ...draft,
-      title: "x".repeat(FIELD_LIMITS.title + 1),
-    });
+    const state = findingSaveState(
+      finding,
+      {
+        ...draft,
+        title: "x".repeat(FIELD_LIMITS.title + 1),
+      },
+      OPENED,
+    );
     expect(state.kind).toBe("blocked");
   });
 
   it("sends several fields when several changed", () => {
-    const state = findingSaveState(report, finding, {
-      ...draft,
-      title: "  Slab edge undercut at grid C4  ",
-      status: "PARTIALLY READY",
-    });
+    const state = findingSaveState(
+      finding,
+      {
+        ...draft,
+        title: "  Slab edge undercut at grid C4  ",
+        status: "PARTIALLY READY",
+      },
+      OPENED,
+    );
     expect(state).toEqual({
       kind: "ready",
       patch: {
@@ -887,5 +946,158 @@ describe("the section keys", () => {
     ]) {
       expect(typeof key).toBe("string");
     }
+  });
+});
+
+describe("the token every edit carries is the one frozen at open", () => {
+  // These four are the whole point of the `openedAt` parameter, and they are
+  // the only tests in this file that can fail if it is thrown away. Every other
+  // save-state test passes `OPENED`, whose revision equals `report.revision`,
+  // so reverting to the live value measures green in all of them.
+  //
+  // What is being protected: the report underneath an open editor moves on its
+  // own, for five ordinary reasons (a focus refetch when the PM takes a photo,
+  // a reconnect refetch when signal returns, a finding delete, any other
+  // section saving, a remount). A save carrying the moved-on token is one the
+  // server cannot refuse, so it accepts, and the other person's edit to this
+  // section is destroyed with no conflict and no notice.
+  //
+  // So the fixture is deliberately asymmetric: the editor opened at 2, the
+  // report is now at 9, and the patch must say 2. Reading the live value gives
+  // 9 and fails. A fixture where the two agree would prove nothing.
+  const opened: OpenedAt = { key: "captured at open", revision: 2 };
+  const moved: Report = { ...report, revision: 9 };
+
+  it("summary", () => {
+    const state = summarySaveState(moved, "The slab is cured now.", opened);
+    expect(state.kind === "ready" && state.patch.expected_revision).toBe(2);
+  });
+
+  it("report details", () => {
+    const state = reportDetailsSaveState(
+      moved,
+      { overallStatus: "COMPLETE", walkthroughDate: report.walkthrough_date! },
+      opened,
+    );
+    expect(state.kind === "ready" && state.patch.expected_revision).toBe(2);
+  });
+
+  it("action items", () => {
+    const state = actionItemsSaveState(moved, ["Cure the slab"], opened);
+    expect(state.kind === "ready" && state.patch.expected_revision).toBe(2);
+  });
+
+  it("a finding", () => {
+    const state = findingSaveState(
+      finding,
+      { ...findingDraftFrom(finding), title: "Slab edge undercut badly" },
+      opened,
+    );
+    expect(state.kind === "ready" && state.patch.expected_revision).toBe(2);
+  });
+
+  // The deliberate exception, asserted so that "fixing" it has to be a decision
+  // rather than a tidy-up. Adding a finding is ADDITIVE: it cannot overwrite
+  // anybody's edit, so the token buys no safety, and freezing it would only
+  // manufacture refusals on the one path already known to throw away the photo
+  // a PM just took on a jobsite.
+  it("EXCEPT adding a finding, which sends the live revision on purpose", () => {
+    const state = newFindingSaveState(moved, {
+      ...emptyNewFindingDraft(),
+      title: "New crack",
+      location: "West bay",
+      description: "A crack runs the length of the west bay.",
+    });
+    expect(state.kind === "ready" && state.patch.expected_revision).toBe(9);
+  });
+});
+
+describe("reanchorTo", () => {
+  // Both halves asserted, because only one of them is observable from the UI.
+  // Leaving the KEY stale while moving the revision passed the entire component
+  // suite, measured by mutation. This is the only place that can catch it, and
+  // it is why the function exists instead of two inline object properties.
+  const arrived: Report = {
+    ...report,
+    revision: 7,
+    summary: "Marcus rewrote the summary.",
+  };
+
+  it("takes the revision from the report that arrived", () => {
+    expect(reanchorTo(arrived, summaryKey).revision).toBe(7);
+  });
+
+  it("takes the key from the report that arrived, for the section given", () => {
+    expect(reanchorTo(arrived, summaryKey).key).toBe(summaryKey(arrived));
+  });
+
+  it("uses the section it was handed, not some other section of the report", () => {
+    // Guards the wiring rather than the arithmetic: handing a finding editor
+    // the summary key would compare the wrong text and report "unchanged" for
+    // an edit that landed squarely in the section being edited.
+    const withFinding: Report = { ...arrived, findings: [finding] };
+    expect(reanchorTo(withFinding, findingKey(finding.id)).key).toBe(
+      findingKey(finding.id)(withFinding),
+    );
+    expect(reanchorTo(withFinding, findingKey(finding.id)).key).not.toBe(
+      summaryKey(withFinding),
+    );
+  });
+
+  it("produces both halves from ONE report, so the pair is one moment", () => {
+    const pair = reanchorTo(arrived, summaryKey);
+    expect(pair).toEqual({ key: summaryKey(arrived), revision: 7 });
+    // Spelled as an exact equality rather than two toBe calls: a third field
+    // appearing here without a matching assertion is how the pair quietly stops
+    // being a pair.
+    expect(Object.keys(pair).sort()).toEqual(["key", "revision"]);
+  });
+});
+
+describe("every edit sends the frozen token, as a source rule", () => {
+  // A scan, because the type system covers exactly one of the four call sites.
+  // `findingSaveState` could drop its `report` parameter, so writing
+  // `report.revision` there will not compile. The other three still need the
+  // report for their own no-change comparison, so the wrong spelling compiles
+  // in three of four places and reinstates a silent overwrite past a green
+  // typecheck and a green suite. Same shape as the store SQL scan in the API.
+  const source = fs.readFileSync(
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "./report-editing.ts",
+    ),
+    "utf8",
+  );
+
+  // COMMENTS ARE STRIPPED FIRST, and that is load-bearing rather than tidy.
+  // The comment in `findingSaveState` explains the hazard by naming the wrong
+  // spelling, so a scan of the raw text counts the documentation as a
+  // violation. The alternative is a rule nobody may write down, which is the
+  // same trap the docs-hygiene marker and the Tailwind class names in this repo
+  // are described-not-quoted to avoid.
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+
+  it("assigns expected_revision from openedAt everywhere except the one allowed exception", () => {
+    const assignments = [...code.matchAll(/expected_revision:\s*([^,\n]+)/g)]
+      .map((m) => m[1].trim().replace(/;$/, ""))
+      // The type declaration in `newFindingSaveState`'s return type, which
+      // declares the field rather than assigning it.
+      .filter((value) => value !== "number");
+    // Non-empty, or the regex drifted and this passes over nothing. The same
+    // failure mode as a gate that reports clean because it scanned no files.
+    expect(assignments.length).toBeGreaterThanOrEqual(4);
+    // And the stripping actually stripped: if the comment survived, the count
+    // above still passes while this pins the exact population.
+    expect(assignments).toHaveLength(5);
+
+    const frozen = assignments.filter((v) => v === "openedAt.revision");
+    const live = assignments.filter((v) => v === "report.revision");
+    // Exactly one live read is allowed: adding a finding is additive, so it
+    // cannot overwrite anybody's edit and freezing it would only manufacture
+    // refusals on the path that loses the PM's photo.
+    expect(live).toHaveLength(1);
+    expect(frozen.length).toBe(assignments.length - 1);
   });
 });

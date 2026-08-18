@@ -110,6 +110,51 @@ export function findingIsDirty(finding: Finding, draft: FindingDraft): boolean {
 }
 
 /**
+ * What an editor froze when it OPENED: what its section stored, and the
+ * revision the whole report was on at that instant.
+ *
+ * **One value, because the two must never drift apart.** The key answers "did
+ * their edit land in my section", the revision decides whether the server
+ * refuses the write at all, and a verdict computed from one moment applied to a
+ * token from another is not a guarantee, it is a coincidence. Producing them
+ * separately is how the defect this type exists to fix arrived in the first
+ * place: card 86bbfn52v froze the key and left the token live.
+ *
+ * **A struct rather than a bare `number` third parameter**, and that is the
+ * whole type-safety argument. `summarySaveState(report, draft, report.revision)`
+ * is what a call site writes when it is not thinking, it reinstates the exact
+ * bug, and it would compile. It cannot compile against this.
+ *
+ * Only `useSectionBaseline` should build one. Nothing enforces that, so the
+ * cost of hand-rolling one is that the pair stops being atomic.
+ */
+export interface OpenedAt {
+  readonly key: string;
+  readonly revision: number;
+}
+
+/**
+ * The pair to freeze after a reload the PM asked for and saw the result of.
+ *
+ * Extracted here, rather than written inline where the reload resolves, for one
+ * reason: in the component it could not be tested. Both halves have to move
+ * together or the pair stops describing a single moment, and a version that
+ * re-anchored the revision while leaving the key stale passed the entire suite.
+ * That was measured, not guessed. Here both halves are one return value and one
+ * assertion can pin them.
+ *
+ * Called ONLY for a reload the PM triggered. A background refetch must never
+ * reach this: re-anchoring on one is the tap-time baseline the whole design
+ * rejects, and it ends in a save the server accepts over somebody else's edit.
+ */
+export function reanchorTo(
+  arrived: Report,
+  sectionKey: (report: Report) => string,
+): OpenedAt {
+  return { key: sectionKey(arrived), revision: arrived.revision };
+}
+
+/**
  * A section's STORED values, as one string, so a reload can tell whether the
  * other person's edit landed in this section or somewhere else in the report.
  *
@@ -196,6 +241,7 @@ export function findingKey(findingId: number): (report: Report) => string {
 export function summarySaveState(
   report: Report,
   draft: string,
+  openedAt: OpenedAt,
 ): SaveState<ReportUpdateInput> {
   const summary = draft.trim();
   if (summary === "") return blocked("The summary cannot be empty.");
@@ -208,11 +254,18 @@ export function summarySaveState(
   // is correctly reported as no change. Sending it anyway would bump the
   // revision and mark every stored PDF stale for an edit nobody made.
   if (summary === report.summary) return blocked("No changes to save.");
-  // Every patch carries the revision the draft was opened against, so the
-  // server can refuse a write that would silently overwrite somebody else's.
+  // The token is the one frozen when this editor OPENED, never `report.revision`.
+  //
+  // This comment used to make exactly that claim beside a patch that read the
+  // live value, which is how the bug survived review: the sentence describing
+  // the guarantee and the line breaking it were adjacent. The report underneath
+  // an open editor moves on its own (a focus refetch, a reconnect refetch, a
+  // finding delete, any other section saving, a remount), and a save carrying
+  // the moved-on token is one the server has no way to refuse. It accepts, and
+  // the other person's edit is gone with no conflict and no notice.
   return {
     kind: "ready",
-    patch: { expected_revision: report.revision, summary },
+    patch: { expected_revision: openedAt.revision, summary },
   };
 }
 
@@ -224,6 +277,7 @@ export interface ReportDetailsDraft {
 export function reportDetailsSaveState(
   report: Report,
   draft: ReportDetailsDraft,
+  openedAt: OpenedAt,
 ): SaveState<ReportUpdateInput> {
   const walkthroughDate = textOrNull(draft.walkthroughDate);
   if (
@@ -250,13 +304,14 @@ export function reportDetailsSaveState(
   if (Object.keys(patch).length === 0) return blocked("No changes to save.");
   return {
     kind: "ready",
-    patch: { expected_revision: report.revision, ...patch },
+    patch: { expected_revision: openedAt.revision, ...patch },
   };
 }
 
 export function actionItemsSaveState(
   report: Report,
   draft: string[],
+  openedAt: OpenedAt,
 ): SaveState<ReportUpdateInput> {
   const items = draft.map((item) => item.trim()).filter((item) => item !== "");
 
@@ -282,7 +337,7 @@ export function actionItemsSaveState(
 
   return {
     kind: "ready",
-    patch: { expected_revision: report.revision, action_items_for_gc: items },
+    patch: { expected_revision: openedAt.revision, action_items_for_gc: items },
   };
 }
 
@@ -405,6 +460,26 @@ export function newFindingSaveState(
       description,
       status: draft.status,
       trade,
+      // The LIVE revision, deliberately, and this is the one place in this file
+      // that is not a bug. Every editor above freezes its token at open so a
+      // save cannot silently overwrite somebody else's edit. Adding a finding
+      // cannot overwrite anything: it is additive, so there is no edit for it
+      // to destroy and the token buys no safety here.
+      //
+      // Freezing it would cost something real rather than nothing. It would
+      // manufacture refusals on the single path already known to throw the PM's
+      // work away: a refused add sends them back to reload and loses the photo
+      // they just took on a jobsite. That is an open card, not a fixed one, so
+      // making this path refuse more often is a regression wearing a fix's
+      // clothes. Revisit only once that is closed.
+      //
+      // "Live" is not quite true on one path, and the caller is where that
+      // lives rather than here: the add form re-runs this after its spelling
+      // check, from a `report` closed over at the tap, so the revision can be
+      // as stale as that check is long. Pre-existing, measured, and left alone
+      // deliberately, because the repair belongs with the card about a refused
+      // add losing the PM's photo. Do not read this line as a guarantee that
+      // the value is current at the moment of the request.
       expected_revision: report.revision,
       // undefined rather than null: the generated client checks
       // `!== undefined` before appending it to the FormData, so null would be
@@ -533,12 +608,24 @@ export function findingDraftFrom(finding: Finding): FindingDraft {
 }
 
 export function findingSaveState(
-  // The parent, for its revision: a finding has no revision of its own, and the
-  // edit is guarded against the REPORT moving, because that is what a rebuilt
-  // PDF is rendered from.
-  report: Report,
   finding: Finding,
   draft: FindingDraft,
+  // A finding has no revision of its own. The edit is guarded against the
+  // REPORT moving, because that is what a rebuilt PDF is rendered from.
+  //
+  // The `report` parameter that used to sit first is GONE rather than left
+  // unused. Every other thing this function reads comes from `finding`, so once
+  // the token moved into `openedAt` the report was dead weight, and a dead
+  // `report` in scope beside a line that wants a revision is an invitation to
+  // write `report.revision` again.
+  //
+  // This is NOT the general defence, and reading it as one would be a mistake.
+  // The other three save states legitimately need `report` for their own
+  // "did anything change" comparison, so `expected_revision: report.revision`
+  // still compiles in three of the four places and would put the defect
+  // straight back. What covers all four is the source scan in
+  // `report-editing.test.ts`, not this parameter list.
+  openedAt: OpenedAt,
 ): SaveState<FindingUpdateInput> {
   const title = draft.title.trim();
   const location = draft.location.trim();
@@ -578,6 +665,6 @@ export function findingSaveState(
   if (Object.keys(patch).length === 0) return blocked("No changes to save.");
   return {
     kind: "ready",
-    patch: { expected_revision: report.revision, ...patch },
+    patch: { expected_revision: openedAt.revision, ...patch },
   };
 }

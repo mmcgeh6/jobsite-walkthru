@@ -247,16 +247,39 @@ check:migrations` catches all of this and runs in CI.
   and success into props you set rather than states the component reaches, and a
   "Retry refetches" assertion against a mocked hook only proves a stub was
   called. Stubbing fetch keeps it honest: a real second request has to arrive.
-- **Test files ARE typechecked, in both packages.** This entry used to say the
-  api-server excluded them; it does not. `artifacts/api-server/tsconfig.json` has
-  no `exclude` at all and its `include: ["src"]` pulls in every `.test.ts`, and
-  site-readiness's `exclude` does not match `.test.tsx`, so `pnpm run typecheck`
-  covers both. Verified by probe, not by reading: appending
-  `const x: number = "a string"` to a test file fails `typecheck` with TS2322.
+- **A `.test.ts` file is NOT typechecked in the two frontend packages. A
+  `.test.tsx` file is.** The api-server checks all of its:
+  `artifacts/api-server/tsconfig.json` has no `exclude` at all and its
+  `include: ["src"]` pulls in every `.test.ts`. Both `artifacts/site-readiness`
+  and `artifacts/mockup-sandbox` list `**/*.test.ts` in their `exclude`, and
+  that pattern does not match `.test.tsx`, so component tests are checked and
+  library tests are not. mockup-sandbox has no tests at all today, so only
+  site-readiness currently loses anything, but the first test written there
+  would be unchecked too.
+
+  The asymmetry is invisible and costs something real: changing an exported
+  signature in `src/lib` leaves its own `.test.ts` calling the old one,
+  `typecheck` stays green, and the mismatch surfaces only when vitest runs.
+  That is not hypothetical, it is how this entry got written.
+
+  **This is a known gap, not a decision.** Deleting the pattern from
+  site-readiness surfaces 16 errors across 4 files, one of them a fixture that
+  has already drifted from the generated `Finding` type and nobody could see.
+  Closing it is its own card rather than a ride-along, because the errors are
+  in files unrelated to whatever change discovers this.
+
+  Verified by probe in both directions rather than by reading, because this
+  entry previously claimed both packages were covered: appending
+  `const x: number = "a string"` to a `.test.tsx` fails `typecheck` with TS2322,
+  and appending the same line to `src/lib/report-editing.test.ts` passes.
+  `tsc --showConfig` prints the resolved `exclude` if you need to check it
+  again; plain reading of the file is what produced the wrong entry, twice.
+
   A consequence that is specific to site-readiness: jest-dom must be imported as
   `@testing-library/jest-dom/vitest`, not `/matchers` plus a manual
   `expect.extend`, because only the former ships the type augmentation. With the
   wrong one the suite passes and typecheck fails on every matcher.
+
 - **jsdom shims live in `src/test/setup.ts`, and only proven ones belong there.**
   Currently four: `ResizeObserver` (Radix Popover throws without it),
   `Element.prototype.scrollIntoView` (cmdk calls it), and

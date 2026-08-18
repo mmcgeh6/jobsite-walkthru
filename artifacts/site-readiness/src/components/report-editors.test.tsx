@@ -507,7 +507,9 @@ describe("when somebody else edited first", () => {
     // Different words from a 500: the request was fine, the report moved.
     // Telling a PM to "try again" here would just overwrite the other person.
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/somebody else edited this report/i);
+    expect(alert).toHaveTextContent(
+      /this report changed while you had this open/i,
+    );
     expect(alert).not.toHaveTextContent(/try again/i);
     expect(
       screen.getByRole("button", { name: /load the latest version/i }),
@@ -722,7 +724,7 @@ describe("when somebody else edited first", () => {
     // already paid once for telling somebody on a perfectly good connection to
     // go and fix their signal.
     expect(
-      await screen.findByText(/could not load the other version/i),
+      await screen.findByText(/could not load the latest version/i),
     ).toBeInTheDocument();
     expect(screen.getByText(/try again in a moment/i)).toBeInTheDocument();
     expect(screen.queryByText(/check your signal/i)).not.toBeInTheDocument();
@@ -746,7 +748,7 @@ describe("when somebody else edited first", () => {
     // once; a screen reader user who tabs back afterwards would otherwise get
     // "Load the latest version, button" with no trace of the failure.
     expect(reload).toHaveAccessibleDescription(
-      /could not load the other version/i,
+      /could not load the latest version/i,
     );
   });
 
@@ -802,7 +804,7 @@ describe("when somebody else edited first", () => {
       );
 
       expect(
-        await screen.findByText(/could not load the other version/i),
+        await screen.findByText(/could not load the latest version/i),
       ).toBeInTheDocument();
       // Named cause. Only this branch is about signal; a server that answered
       // badly gets different words, asserted in the test above.
@@ -854,7 +856,7 @@ describe("when somebody else edited first", () => {
     ).toBeInTheDocument();
     expect(getCount).toBeGreaterThan(beforeRetry);
     expect(
-      screen.queryByText(/could not load the other version/i),
+      screen.queryByText(/could not load the latest version/i),
     ).not.toBeInTheDocument();
   });
 
@@ -904,7 +906,7 @@ describe("when somebody else edited first", () => {
     );
 
     expect(
-      await screen.findByText(/could not load the other version/i),
+      await screen.findByText(/could not load the latest version/i),
     ).toBeInTheDocument();
     expect(screen.queryByText("Their version")).not.toBeInTheDocument();
     // Nothing was fetched, which is the premise: a disabled query is skipped
@@ -958,7 +960,7 @@ describe("when somebody else edited first", () => {
     await user.click(
       screen.getByRole("button", { name: /load the latest version/i }),
     );
-    await screen.findByText(/could not load the other version/i);
+    await screen.findByText(/could not load the latest version/i);
 
     await user.click(
       screen.getByRole("button", { name: /load the latest version/i }),
@@ -969,7 +971,7 @@ describe("when somebody else edited first", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Their version")).toBeInTheDocument();
     expect(
-      screen.queryByText(/could not load the other version/i),
+      screen.queryByText(/could not load the latest version/i),
     ).not.toBeInTheDocument();
   });
 
@@ -1030,7 +1032,7 @@ describe("when somebody else edited first", () => {
     await user.click(
       screen.getByRole("button", { name: /load the latest version/i }),
     );
-    await screen.findByText(/could not load the other version/i);
+    await screen.findByText(/could not load the latest version/i);
 
     // Save again. This waitFor is a SYNCHRONISATION POINT, not coverage: the
     // whole conflict banner unmounts while the save is pending, so the text
@@ -1040,7 +1042,7 @@ describe("when somebody else edited first", () => {
     await user.click(screen.getByRole("button", { name: /save summary/i }));
     await waitFor(() =>
       expect(
-        screen.queryByText(/could not load the other version/i),
+        screen.queryByText(/could not load the latest version/i),
       ).not.toBeInTheDocument(),
     );
 
@@ -1053,11 +1055,11 @@ describe("when somebody else edited first", () => {
       await screen.findByRole("button", { name: /load the latest version/i }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/could not load the other version/i),
+      screen.queryByText(/could not load the latest version/i),
     ).not.toBeInTheDocument();
   });
 
-  it("sends the revision the report is currently at", async () => {
+  it("carries a concurrency token on every patch", async () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
@@ -1088,9 +1090,12 @@ describe("when somebody else edited first", () => {
     // it could never have measured that: the harness holds the query frozen, so
     // the report cannot move between opening and saving, and the assertion
     // passes whether the patch reads an open-time revision or the live one. The
-    // patch reads the live one, which means a same-section edit landing while
-    // the editor is open is accepted with no conflict at all. That hole is real
-    // and is its own card; the name here now says only what the test checks.
+    // name here says only what the test checks.
+    //
+    // The patch DOES now read the open-time revision, and that hole is closed
+    // rather than open. What proves it is the block below, which needs a live
+    // query to move the report underneath the editor. Do not read this
+    // assertion as covering it.
     expect(body(patch)).toMatchObject({ expected_revision: 2 });
   });
 });
@@ -1317,7 +1322,7 @@ describe("whether their edit was in THIS section", () => {
       expect(screen.getAllByText("Their version")).toHaveLength(2),
     );
     expect(
-      screen.queryByText(/could not load the other version/i),
+      screen.queryByText(/could not load the latest version/i),
     ).not.toBeInTheDocument();
     // One request served both taps.
     expect(
@@ -1420,6 +1425,197 @@ describe("whether their edit was in THIS section", () => {
         await screen.findByText("Their version");
 
         expect(screen.getByText(editor.theirText)).toBeInTheDocument();
+      });
+
+      /**
+       * A stub that enforces the revision the way the real server does: a PATCH
+       * whose `expected_revision` is not the stored one is refused, and an
+       * accepted one moves the report on.
+       *
+       * A dumb always-409 stub cannot measure this card. The defect being fixed
+       * is a save the server ACCEPTS, so a harness that refuses everything
+       * reports the fix working while the bug is fully present.
+       */
+      function concurrentServer() {
+        let stored = baseReport;
+        const stub = stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() !== "PATCH") {
+            return jsonResponse(stored);
+          }
+          const sent = JSON.parse(String(init?.body ?? "{}")) as {
+            expected_revision?: number;
+          };
+          if (sent.expected_revision !== stored.revision) {
+            return jsonResponse({ error: "conflict" }, { status: 409 });
+          }
+          stored = { ...stored, revision: stored.revision + 1 };
+          return jsonResponse(stored);
+        });
+        return {
+          stub,
+          /** Somebody else saves, so the stored report moves on. */
+          theyEdit: (next: Report) => {
+            stored = next;
+          },
+        };
+      }
+
+      /**
+       * Open the editor, then move the report underneath it, exactly as a
+       * jobsite does: signal drops and returns, the default `refetchOnReconnect`
+       * fires, and the other person's report lands in the cache while the PM is
+       * still typing.
+       *
+       * Waited on the CACHE rather than on the request, for the reason the test
+       * above gives: a recorded GET only means the request left.
+       */
+      const openThenTheyEdit = async (
+        server: ReturnType<typeof concurrentServer>,
+        after: Report,
+      ) => {
+        const user = userEvent.setup();
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+        await user.click(screen.getByRole("button", { name: editor.open }));
+
+        server.theyEdit(after);
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+        await waitFor(() =>
+          expect(
+            queryClient.getQueryData<Report>(
+              getGetReportQueryKey(baseReport.id),
+            )?.revision,
+          ).toBe(after.revision),
+        );
+        return user;
+      };
+
+      it("refuses a save when the report moved after the editor opened", async () => {
+        // The card's whole subject. The token used to be read off the report
+        // being RENDERED, which the reconnect refetch above has just replaced,
+        // so the request went out carrying the other person's revision, the
+        // server had nothing to object to, and their edit was overwritten with
+        // no refusal, no banner, and no way for either PM to find out.
+        const server = concurrentServer();
+        const user = await openThenTheyEdit(server, elsewhere);
+
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+
+        // Refused, by the server, on the real client path.
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          /this report changed while you had this open/i,
+        );
+        // And the mechanism, pinned: the frozen 2, not the live 3. Asserting
+        // only the alert would also pass if the request were refused for some
+        // unrelated reason.
+        const patches = server.stub.calls.filter((c) => c.method === "PATCH");
+        expect(patches).toHaveLength(1);
+        expect(body(patches[0])).toMatchObject({ expected_revision: 2 });
+      });
+
+      it("does NOT refuse when the report moved before the editor opened", async () => {
+        // The other half of the guarantee, and the one a careless freeze gets
+        // wrong. "Frozen" has to mean frozen at OPEN, not frozen at mount: the
+        // report page is on screen for as long as the PM spends reading it, and
+        // a focus refetch in that window is ordinary. If the token were taken
+        // when the component first rendered, the PM would be refused a save
+        // against the very text they are looking at, for somebody else's edit
+        // they had already been shown.
+        const server = concurrentServer();
+        const user = userEvent.setup();
+        const { queryClient } = renderWithClient(
+          <LiveHarness render={editor.render} />,
+        );
+
+        // Let the MOUNT refetch land first. `initialData` with no
+        // `initialDataUpdatedAt` is stale on arrival, so the query fetches
+        // immediately; moving the stored report while that request is in flight
+        // just serves the old one and the reconnect below finds nothing to do.
+        // Every other test in this block opens and types first, which spends
+        // enough ticks to hide this.
+        // Waits for the mount refetch to LAND AND GO IDLE, not merely to have
+        // landed once. `dataUpdateCount > 0` alone proves one fetch finished
+        // and says nothing about one still in flight; a GET already running
+        // when the stored report changes below resolves with the OLD value,
+        // the reconnect refetch dedupes into it, and the cache never reaches
+        // the new revision. That is a real flake, not a theoretical one: it
+        // failed roughly one run in twenty before this line, on whichever
+        // editor lost the CPU race.
+        await waitFor(() => {
+          const state = queryClient.getQueryState(
+            getGetReportQueryKey(baseReport.id),
+          );
+          expect(state?.dataUpdateCount ?? 0).toBeGreaterThan(0);
+          expect(state?.fetchStatus).toBe("idle");
+        });
+
+        // Moves BEFORE the editor is opened, which is the difference from every
+        // other test in this block.
+        server.theyEdit(elsewhere);
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+        await waitFor(() =>
+          expect(
+            queryClient.getQueryData<Report>(
+              getGetReportQueryKey(baseReport.id),
+            )?.revision,
+          ).toBe(elsewhere.revision),
+        );
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+
+        await waitFor(() =>
+          expect(
+            screen.getByRole("button", { name: editor.open }),
+          ).toBeInTheDocument(),
+        );
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        const patches = server.stub.calls.filter((c) => c.method === "PATCH");
+        expect(patches).toHaveLength(1);
+        expect(body(patches[0])).toMatchObject({ expected_revision: 3 });
+      });
+
+      it("lets the retry through after a reload, so the panel's promise is true", async () => {
+        // Freezing the token creates a trap that freezing alone does not close.
+        // The panel this card's predecessor shipped says "Tap Save again and
+        // your changes will go in". With a token frozen at open and never
+        // re-anchored, that retry carries the same stale value, is refused
+        // again, and the PM loops with no exit. The sentence is already in
+        // production, so the code has to make it true.
+        const server = concurrentServer();
+        const user = await openThenTheyEdit(server, elsewhere);
+
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+
+        await user.click(
+          screen.getByRole("button", { name: /load the latest version/i }),
+        );
+        await screen.findByText("This section did not change");
+
+        await user.click(screen.getByRole("button", { name: editor.save }));
+
+        // Accepted. The alert is gone and the editor has closed, which is what
+        // this component does on a successful save.
+        await waitFor(() =>
+          expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+        );
+        expect(
+          screen.getByRole("button", { name: editor.open }),
+        ).toBeInTheDocument();
+
+        // The retry carried the revision the reload brought back, not the one
+        // frozen at open. Without the re-anchor this is 2 and the save is
+        // refused for ever.
+        const patches = server.stub.calls.filter((c) => c.method === "PATCH");
+        expect(patches).toHaveLength(2);
+        expect(body(patches[1])).toMatchObject({ expected_revision: 3 });
       });
 
       it("catches focus on the message when nothing changed here", async () => {
@@ -1640,6 +1836,105 @@ describe("whether their edit was in THIS section", () => {
       });
     });
   }
+
+  // ONE editor, deliberately, rather than a fifth row in the table above. The
+  // guard lives in `reloadReport` and `useSectionBaseline`, which all four share
+  // verbatim, so a second copy would exercise the same lines and cost four times
+  // the setup. The table exists for the four hand-written section keys, which is
+  // the part that genuinely differs per editor.
+  it("ignores a reload that lands after the editor was closed and reopened", async () => {
+    // The re-anchor outlives the panel that asked for it, and that is a route
+    // back to the silent overwrite this card removed. Cancel stays live during
+    // a reload (only a SAVE switches it off), the frozen pair lives on the
+    // editor rather than on the actions row that unmounts, and the refetch
+    // promise holds it. So a reload started, abandoned, and answered later
+    // writes whatever the cache holds by then over the pair the REOPEN froze,
+    // and the next save carries a revision this session never saw.
+    //
+    // Found by the cross-model review. The suite was green.
+    let stored = baseReport;
+    let holdNextGet = false;
+    let releaseGet: (() => void) | undefined;
+    const stub = stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sent = JSON.parse(String(init?.body ?? "{}")) as {
+          expected_revision?: number;
+        };
+        return sent.expected_revision === stored.revision
+          ? jsonResponse({ ...stored, revision: stored.revision + 1 })
+          : jsonResponse({ error: "conflict" }, { status: 409 });
+      }
+      if (!holdNextGet) return jsonResponse(stored);
+      holdNextGet = false;
+      // Parked, and answered only once the test says so, with whatever the
+      // stored report has become by then.
+      return new Promise<Response>((resolve) => {
+        releaseGet = () => resolve(jsonResponse(stored));
+      });
+    });
+
+    const user = userEvent.setup();
+    const { queryClient } = renderWithClient(
+      <LiveHarness render={(report) => <SummaryEditor report={report} />} />,
+    );
+    const revisionInCache = () =>
+      queryClient.getQueryData<Report>(getGetReportQueryKey(baseReport.id))
+        ?.revision;
+    await waitFor(() => expect(revisionInCache()).toBe(2));
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    // Somebody else saves. The reconnect refetch lands it, and the save that
+    // follows is refused, which is what puts the reload button on screen.
+    stored = elsewhere;
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+    await waitFor(() => expect(revisionInCache()).toBe(3));
+
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+    await screen.findByRole("alert");
+
+    // Tap reload, then abandon it before it answers. Discarding a dirty draft
+    // takes two taps.
+    holdNextGet = true;
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    await waitFor(() => expect(releaseGet).toBeDefined());
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+    await user.click(screen.getByRole("button", { name: /discard changes/i }));
+
+    // Reopened. This session has seen revision 3 and nothing else.
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+
+    // Now a THIRD version exists, and the abandoned request answers with it.
+    // The buggy re-anchor takes 4 as this session's baseline, so the save below
+    // is accepted and overwrites an edit the PM was never shown.
+    stored = { ...elsewhere, summary: "A third version.", revision: 4 };
+    releaseGet!();
+    await waitFor(() => expect(revisionInCache()).toBe(4));
+
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "My second version.");
+    await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+    // Refused, on the revision this session actually froze.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /this report changed while you had this open/i,
+    );
+    const patches = stub.calls.filter((c) => c.method === "PATCH");
+    // Counted, not just indexed. Reading "the last one" says nothing about
+    // whether the second save left the browser at all, and a second tap that
+    // silently did nothing would leave the FIRST request under that index.
+    expect(patches).toHaveLength(2);
+    expect(body(patches[1])).toMatchObject({ expected_revision: 3 });
+  });
 });
 
 describe("where focus goes when a section flips mode", () => {
