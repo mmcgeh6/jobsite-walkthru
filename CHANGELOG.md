@@ -93,6 +93,7 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Stop a save from silently overwriting somebody else's edit (#91)
 - Stop a restored draft overwriting an edit, and stop a refused findin... (#92)
 - Make the build-stamp guards fail when they should
+- Make the version guards falsifiable, and stop claiming a tag that does not exist
 
 
 ### Internal
@@ -105,7 +106,7 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Confirm Render compute prices from render.com/pricing (#7)
 - Correct ADR 0001 to Render-only (Postgres on Render, no Supabase) (#8)
 - Correct cost to actuals + record live deployment (#11)
-- Ignore local gstack working directory (#13)
+- Ignore a local agent tooling directory (#13)
 - Hygiene batch — untrack client media, drop dead deps, fix rel typo, inArray (#21)
 - Add CLAUDE.md/AGENTS.md and correct stale replit.md facts (#22)
 - Enforce Conventional Commits via commitlint, husky and PR-title CI (#23)

@@ -88,6 +88,13 @@ commit_preprocessors = [
   { pattern = ',\s*86[a-z0-9]+', replace = "" },
   # "(86bb8wxjp)" on its own  ->  removed
   { pattern = '\s*\(86[a-z0-9]+\)', replace = "" },
+  # Our own tooling, named in a subject, reaching a document the client keeps.
+  # The docs hygiene gate cannot catch this and never will: its rules are
+  # written in universal terms precisely because the gate is itself a committed
+  # file, so it cannot name the tools it would be looking for. This is the only
+  # place that can. The replacement describes what the commit did without
+  # naming a vendor, which is what the entry was for.
+  { pattern = 'local gstack working directory', replace = "a local agent tooling directory" },
 ]
 
 # The `<!-- N -->` prefixes are not decoration. `group_by` sorts groups
@@ -106,7 +113,15 @@ commit_parsers = [
   { message = "^refactor", group = "<!-- 2 -->Changed" },
   { message = "^style", group = "<!-- 2 -->Changed" },
   { message = "^fix", group = "<!-- 3 -->Fixed" },
-  { message = "^sec(urity)?", group = "<!-- 4 -->Security" },
+  # Matched on SCOPE, not on type, and that is forced rather than stylistic:
+  # commitlint rejects `sec:` and `security:` outright (config-conventional
+  # allows only build/chore/ci/docs/feat/fix/perf/refactor/revert/style/test),
+  # so a type-level rule here can never fire. An unreachable rule is worse than
+  # none: the group silently never appears and a reader auditing "what security
+  # patches shipped" concludes none did. Scopes are unrestricted, so
+  # `fix(security): ...` is the spelling that works, and it is the convention
+  # going forward. Existing security work predates this and sits under Fixed.
+  { message = "^\\w+\\(sec(urity)?\\)", group = "<!-- 4 -->Security" },
 
   # Non-conventional by construction. Grouped, never dropped: a dependency bump
   # reaches production like anything else.
