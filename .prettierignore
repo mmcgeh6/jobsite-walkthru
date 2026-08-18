@@ -12,6 +12,17 @@ artifacts/api-server/uploads
 lib/api-client-react/src/generated
 lib/api-zod/src/generated
 
+# `git-cliff` rewrites this file wholesale from commit history, in its own
+# style. Measured: prettier removes the blank line git-cliff emits after each
+# group heading, so a formatted changelog is un-formatted again by the next
+# regeneration and `format:check` goes red for a file nobody edited. Since
+# format:check is the FIRST step of the required job and short-circuits the
+# rest, that failure also hides every other category behind it.
+#
+# Same rule as the rest of this section: "does a command rewrite this file
+# wholesale". It does. See docs/adr/0002-versioning-and-release-identity.md.
+CHANGELOG.md
+
 # `db generate` writes a new NNNN_snapshot.json here and appends to
 # _journal.json, both in drizzle's own style: it expands short arrays that
 # prettier collapses ("columnsFrom": ["report_id"]) and leaves _journal.json

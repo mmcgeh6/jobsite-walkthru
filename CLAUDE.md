@@ -648,11 +648,52 @@ expand/contract (add nullable + backfill in one deploy, tighten in the next).
 Render's rollback button does **not** revert schema, so a migration that drops a
 column must carry its restore SQL in a comment.
 
+## Versioning
+
+Three separate things, and conflating them is the mistake this section exists to
+prevent. The full reasoning is in
+[docs/adr/0002-versioning-and-release-identity.md](./docs/adr/0002-versioning-and-release-identity.md).
+
+| Question                  | Answer                            | Written by                         |
+| ------------------------- | --------------------------------- | ---------------------------------- |
+| What is a release called? | a dated tag, `vYYYY.MM.DD[.N]`    | the deploy, once the API is live   |
+| What is running?          | the commit, at `GET /api/version` | the host, already                  |
+| What changed?             | `CHANGELOG.md`                    | `git-cliff`, run in a pull request |
+
+**No SemVer for releases.** Nothing consumes this as a dependency, so a
+major/minor/patch decision would carry no information. `openapi.yaml` keeps its
+own `info.version` because that describes the API document, which does have
+consumers, and it is still bumped by hand when the contract changes.
+
+**Regenerate the changelog with `git-cliff --config cliff.toml -o CHANGELOG.md`,
+in a pull request.** Nothing in CI writes it: a changelog committed by CI after a
+deploy would force the release tag to point either at a tree that lacks its own
+changelog or at a commit that was never deployed. git-cliff is not a repository
+dependency; install it separately, matching the version pinned in `cliff.toml`.
+
+Two things about that file are load-bearing and `changelog-gate.test.ts` fails if
+either is undone. It renders **the first line** of each commit message, not
+`commit.message` bare: that field is only a subject for commits that parse as
+conventional, so rendering it whole emitted the prototype's trailers, agent
+session ids and signed third-party storage URLs into the document. And
+`filter_commits` stays `false`, so an unrecognised commit lands visibly under
+"Other" instead of vanishing.
+
+`CHANGELOG.md` is in `.prettierignore` for the reason that section states: a
+generator rewrites it wholesale, and prettier disagrees with git-cliff about the
+blank line after each heading. It is NOT exempt from `check:docs-hygiene`, which
+reads it like any other tracked file. Worth knowing before that ever fires: the
+per-line ignore comment that gate documents cannot help here, because the next
+regeneration deletes it. If a commit subject ever trips a rule, fix the subject
+convention going forward rather than reaching for a marker that will not survive.
+
 ## Pointers
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture decisions and their reasons.
-- [docs/adr/](./docs/adr/) - the deployment architecture record, and why
-  `render.yaml` is applied by hand rather than automatically.
+- [docs/adr/](./docs/adr/) - the deployment architecture record, why
+  `render.yaml` is applied by hand rather than automatically, and how releases,
+  builds and the change record are identified.
+- [CHANGELOG.md](./CHANGELOG.md) — what has shipped, generated from commit history.
 
 Both of those are tracked, and that is now enforced rather than assumed:
 `check:docs-hygiene` fails on a relative link that resolves to nothing in the

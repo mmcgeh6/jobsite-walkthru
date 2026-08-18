@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.13.0
+ * OpenAPI spec version: 0.14.0
  */
 import * as zod from 'zod';
 
@@ -15,6 +15,18 @@ import * as zod from 'zod';
 export const HealthCheckResponse = zod.object({
   "status": zod.string()
 })
+
+
+/**
+ * The commit this API process is running and when the process started.
+Public, like the health check, and deliberately so: the question it answers is "what is deployed right now", and needing a session to ask would defeat the point during an incident. The disclosure is bounded to a commit and a timestamp for the same reason.
+The release NAME is absent on purpose. A release tag is created after the deploy succeeds, so a running process cannot know its own tag, and a field that is only sometimes right is worse than no field. Map a commit to its tag with the repository.
+ * @summary What build is running
+ */
+export const GetVersionResponse = zod.object({
+  "commit": zod.string().describe('Full git SHA of the running build, or the literal `unknown` when the host supplied nothing usable. The value is validated as hex rather than echoed, because this endpoint needs no session and must not mirror arbitrary host configuration back out.\n'),
+  "started_at": zod.string().describe('ISO-8601 timestamp of when this PROCESS started, which is not the same as when the release happened: a deploy restarts the process, but so does a restart.\nA plain string rather than a `date-time`, matching `created_at` elsewhere in this file. The generator coerces `date-time` into a `Date` on the client while the wire still carries text, and that mismatch is not worth buying for a field nothing computes with.\n')
+}).describe('What code the API process is running. Answered without a session, so it carries the minimum that answers the question and nothing else: no dependency versions, no paths, no environment.\nIt describes the API only. The static site is a separate service built on its own machine, so after a partial deploy the two can be on different commits and this reports one of them.\n')
 
 
 /**

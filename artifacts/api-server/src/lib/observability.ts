@@ -1,5 +1,6 @@
 import * as Sentry from "@sentry/node";
 import { logger } from "./logger";
+import { sentryRelease } from "./build-info";
 
 /**
  * Error monitoring wiring (Sentry, ClickUp 86bba0335; scrub contract v2,
@@ -514,7 +515,13 @@ export function initSentry(): boolean {
   }
   try {
     const environment = process.env["SENTRY_ENVIRONMENT"] ?? "development";
-    const release = `tme-api@${process.env["RENDER_GIT_COMMIT"] ?? "dev"}`;
+    // From build-info, NOT a second read of the environment. GET /version has
+    // to report the same commit this release string carries, and two
+    // independent reads drift the moment one grows a fallback the other lacks.
+    // One import makes them equal by construction. The unset fallback is now
+    // `unknown` rather than `dev`, which is the honest word for a container
+    // that was never told: `dev` reads like a deliberate environment.
+    const release = sentryRelease();
     Sentry.init({
       dsn,
       environment,

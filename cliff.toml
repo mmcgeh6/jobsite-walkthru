@@ -1,0 +1,132 @@
+# git-cliff configuration, pinned to git-cliff 2.13.1.
+#
+# Builds CHANGELOG.md from commit history. It is the TECHNICAL record: engineering,
+# audit and rollback. Anything written for the client is a separate document and is
+# not kept here.
+#
+# Two settings in this file are load-bearing and are explained where they appear:
+# `filter_commits = false`, and the fact that the template renders commit SUBJECTS
+# and never commit bodies.
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to this project are documented here.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+Releases here are **dated** (`vYYYY.MM.DD`) rather than semantically versioned.
+Nothing consumes this application as a dependency, so a major/minor/patch decision
+would carry no information for anyone. What a release is called, what is running,
+and what changed are three separate things; see
+[docs/adr/0002-versioning-and-release-identity.md](docs/adr/0002-versioning-and-release-identity.md).
+
+The first six entries, from May and June 2026, are the prototype this application
+grew out of, before the current work began. They are kept rather than trimmed: a
+record that quietly drops commits is worth less than no record.
+
+"""
+
+# SUBJECT ONLY, and the `split ... first` is the whole reason this works.
+#
+# `commit.message` is NOT reliably a subject. For a commit that parses as a
+# conventional commit it is the description, but with `filter_unconventional =
+# false` (below, and required) an unparsed commit keeps its RAW message, body and
+# all. Measured on this repository before the filter existed: rendering
+# `commit.message` bare emitted the prototype's trailers into the changelog,
+# including agent session ids, checkpoint event ids and signed screenshot URLs
+# pointing at a third-party bucket.
+#
+# That matters because this file is tracked and ships with the repository. Bodies
+# here carry co-authorship trailers and internal card ids; subjects carry the
+# change. Taking the first line is what keeps that boundary, and
+# `cliff-config.test.ts` fails if this filter is ever removed.
+body = """
+{% if version %}\
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+
+### {{ group | striptags | trim | upper_first }}
+{% for commit in commits %}
+- {{ commit.message | split(pat="\n") | first | upper_first | trim }}\
+{% endfor %}
+{% endfor %}\n
+"""
+
+footer = """
+"""
+
+trim = true
+
+[git]
+conventional_commits = true
+
+# Do NOT drop unparsed commits. A commit missing from a "what did we ship" document
+# is a correctness bug, not a formatting one. Anything unrecognised lands visibly
+# under "Other" where a human sees it.
+filter_commits = false
+
+# Governs commit message FORMAT, not merge commits. `false` keeps commits that do
+# not parse as Conventional Commits, which is exactly what the six prototype
+# commits are. Dropping them would hide work that genuinely shipped.
+filter_unconventional = false
+
+protect_breaking_commits = true
+split_commits = false
+topo_order = false
+sort_commits = "oldest"
+
+# Card ids are internal routing, and this file outlives the system they point into.
+# Three subjects carry them today, in the bracket form below.
+commit_preprocessors = [
+  # "[86bb8wxjp]" or "[86bb8wxjp][86bb8wxbu]" or "[86a, 86b]"  ->  removed
+  { pattern = '\s*\[86[a-z0-9]+(,\s*86[a-z0-9]+)*\]', replace = "" },
+  # "(#53, 86bb8wxjp)"  ->  "(#53)"
+  { pattern = ',\s*86[a-z0-9]+', replace = "" },
+  # "(86bb8wxjp)" on its own  ->  removed
+  { pattern = '\s*\(86[a-z0-9]+\)', replace = "" },
+]
+
+# The `<!-- N -->` prefixes are not decoration. `group_by` sorts groups
+# ALPHABETICALLY and git-cliff has no sort-order option, which buries "Reverted"
+# at the bottom, the opposite of what is wanted. The numeric comment forces the
+# lexicographic sort into this order and `| striptags` removes it before
+# rendering. Keep the numbers single-digit and contiguous: `<!-- 10 -->` would
+# sort between 1 and 2 and silently break the ordering again.
+commit_parsers = [
+  # Reverts first, and never collapsed into the thing they reverted. A revert of a
+  # shipped change is the single most dangerous entry a naive changelog can hide.
+  { message = "^[Rr]evert", group = "<!-- 0 -->Reverted" },
+
+  { message = "^feat", group = "<!-- 1 -->Added" },
+  { message = "^perf", group = "<!-- 2 -->Changed" },
+  { message = "^refactor", group = "<!-- 2 -->Changed" },
+  { message = "^style", group = "<!-- 2 -->Changed" },
+  { message = "^fix", group = "<!-- 3 -->Fixed" },
+  { message = "^sec(urity)?", group = "<!-- 4 -->Security" },
+
+  # Non-conventional by construction. Grouped, never dropped: a dependency bump
+  # reaches production like anything else.
+  { message = "^Bump ", group = "<!-- 5 -->Dependencies" },
+  { message = "^Update .* requirement", group = "<!-- 5 -->Dependencies" },
+  { message = "^chore\\(deps\\)", group = "<!-- 5 -->Dependencies" },
+
+  # Grouped rather than skipped. `skip = true` would hide them; docs, tests and CI
+  # are real work and belong in an engineer-facing record.
+  { message = "^docs", group = "<!-- 6 -->Internal" },
+  { message = "^test", group = "<!-- 6 -->Internal" },
+  { message = "^ci", group = "<!-- 6 -->Internal" },
+  { message = "^build", group = "<!-- 6 -->Internal" },
+  { message = "^chore", group = "<!-- 6 -->Internal" },
+
+  # Everything else, visible on purpose. This is where the prototype commits land.
+  { message = ".*", group = "<!-- 7 -->Other" },
+]
+
+# No [remote.github] section, deliberately. It needs a token for a private
+# repository and 404s without one, and it buys nothing here: squash-merge subjects
+# already carry the pull request number. Keeping it out means generating the
+# changelog needs no network and no credential.

@@ -3,10 +3,25 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.13.0
+ * OpenAPI spec version: 0.14.0
  */
 export interface HealthStatus {
   status: string;
+}
+
+/**
+ * What code the API process is running. Answered without a session, so it carries the minimum that answers the question and nothing else: no dependency versions, no paths, no environment.
+It describes the API only. The static site is a separate service built on its own machine, so after a partial deploy the two can be on different commits and this reports one of them.
+
+ */
+export interface BuildInfo {
+  /** Full git SHA of the running build, or the literal `unknown` when the host supplied nothing usable. The value is validated as hex rather than echoed, because this endpoint needs no session and must not mirror arbitrary host configuration back out.
+   */
+  commit: string;
+  /** ISO-8601 timestamp of when this PROCESS started, which is not the same as when the release happened: a deploy restarts the process, but so does a restart.
+  A plain string rather than a `date-time`, matching `created_at` elsewhere in this file. The generator coerces `date-time` into a `Date` on the client while the wire still carries text, and that mismatch is not worth buying for a field nothing computes with.
+   */
+  started_at: string;
 }
 
 export type ReportJobAcceptedStatus = typeof ReportJobAcceptedStatus[keyof typeof ReportJobAcceptedStatus];
