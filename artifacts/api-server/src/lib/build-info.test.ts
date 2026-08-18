@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -113,7 +113,49 @@ describe("observability.ts does not read the commit for itself", () => {
     expect(code).not.toContain("RENDER_GIT_COMMIT");
   });
 
-  it("never rebuilds the release string by hand", () => {
-    expect(code).not.toMatch(/`tme-api@\$\{/);
+  // Any spelling, not just the template-literal one. The first version scanned
+  // for /`tme-api@\$\{/ only, so `"tme-api@" + COMMIT` and the bare literal
+  // "tme-api@unknown" both slipped through while the test name promised they
+  // could not. build-info.ts owns that prefix now, so this file should not
+  // contain it at all. (review: maintainability specialist)
+  it("never rebuilds the release string by hand, in any spelling", () => {
+    expect(code).not.toContain("tme-api@");
+  });
+});
+
+// The wiring, not the pure function.
+//
+// Everything above tests `resolveCommit` in isolation, which left the one line
+// that actually matters uncovered: `resolveCommit(process.env["RENDER_GIT_COMMIT"])`.
+// Replacing that with `resolveCommit(undefined)` kept every test in this file,
+// health.test.ts and observability.test.ts green EVEN WITH the variable exported
+// to a real SHA. Production would then report `unknown` for every build and every
+// error-tracker release, which is precisely the failure this endpoint exists to
+// detect. (review: testing specialist, proven by mutation)
+//
+// It needs a fresh module because the constants resolve once at import, so the
+// value has to be in the environment BEFORE the import happens.
+describe("the commit is read from the host, not from a constant", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it("reports the SHA the host supplied", async () => {
+    const sha = "a".repeat(39) + "b";
+    vi.resetModules();
+    vi.stubEnv("RENDER_GIT_COMMIT", sha);
+    const fresh = await import("./build-info");
+    expect(fresh.COMMIT).toBe(sha);
+    expect(fresh.buildInfo().commit).toBe(sha);
+    expect(fresh.sentryRelease()).toBe(`tme-api@${sha}`);
+  });
+
+  it("reports unknown only when the host supplied nothing usable", async () => {
+    vi.resetModules();
+    vi.stubEnv("RENDER_GIT_COMMIT", "");
+    const fresh = await import("./build-info");
+    expect(fresh.buildInfo().commit).toBe(fresh.UNKNOWN_COMMIT);
+    expect(fresh.sentryRelease()).toBe("tme-api@unknown");
   });
 });

@@ -13,8 +13,9 @@ lib/api-client-react/src/generated
 lib/api-zod/src/generated
 
 # `git-cliff` rewrites this file wholesale from commit history, in its own
-# style. Measured: prettier removes the blank line git-cliff emits after each
-# group heading, so a formatted changelog is un-formatted again by the next
+# style. Measured on the committed file: prettier removes six lines, the doubled
+# blank line git-cliff emits BEFORE each group heading and the two trailing
+# blanks. So a formatted changelog is un-formatted again by the next
 # regeneration and `format:check` goes red for a file nobody edited. Since
 # format:check is the FIRST step of the required job and short-circuits the
 # rest, that failure also hides every other category behind it.

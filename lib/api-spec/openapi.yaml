@@ -303,10 +303,10 @@ info:
   #
   # This number describes THIS DOCUMENT, not a release and not the deployed
   # application. Releases here are dated git tags and the running build is a
-  # commit; see docs/adr/0002-versioning-and-release-identity.md for why those
-  # are three separate things. Keep bumping it when the contract changes: the
-  # notes above are a record of breaking revisions and they are only useful if
-  # the number still moves with them.
+  # commit; see ../../docs/adr/0002-versioning-and-release-identity.md for why
+  # those are three separate things. Keep bumping it when the contract changes: the
+  # notes above are a record of every contract revision, breaking or not, and
+  # they are only useful if the number still moves with them.
   version: 0.14.0
   description: Site Readiness Report API
 servers:
@@ -356,10 +356,11 @@ paths:
         would defeat the point during an incident. The disclosure is bounded to
         a commit and a timestamp for the same reason.
 
-        The release NAME is absent on purpose. A release tag is created after
-        the deploy succeeds, so a running process cannot know its own tag, and a
-        field that is only sometimes right is worse than no field. Map a commit
-        to its tag with the repository.
+        The release NAME is absent on purpose: any name assigned to a build is
+        assigned after the process has already started, so the process cannot
+        know it, and a field that is only sometimes right is worse than no
+        field. The commit is the stable identity; resolve anything else from it
+        in the repository.
       security: []
       responses:
         "200":
@@ -1687,11 +1688,17 @@ components:
       properties:
         commit:
           type: string
+          pattern: "^([0-9a-f]{40}|unknown)$"
           description: >
-            Full git SHA of the running build, or the literal `unknown` when the
-            host supplied nothing usable. The value is validated as hex rather
-            than echoed, because this endpoint needs no session and must not
-            mirror arbitrary host configuration back out.
+            Exactly 40 lowercase hex characters, or the literal `unknown` when
+            the host supplied nothing usable. The value is normalised (trimmed
+            and lowercased) and validated rather than echoed, because this
+            endpoint needs no session and must not mirror arbitrary host
+            configuration back out.
+
+            The pattern is not decoration: the route parses its own response
+            against this schema, so without it that parse only checks "is a
+            string" and the contract lives in prose alone.
         started_at:
           type: string
           description: >
@@ -1699,10 +1706,12 @@ components:
             same as when the release happened: a deploy restarts the process,
             but so does a restart.
 
-            A plain string rather than a `date-time`, matching `created_at`
-            elsewhere in this file. The generator coerces `date-time` into a
-            `Date` on the client while the wire still carries text, and that
-            mismatch is not worth buying for a field nothing computes with.
+            A plain string rather than a `date-time`, matching
+            `Project.created_at` and `Report.created_at`. `ReportJob` is the one
+            schema here that declares `date-time`, and it is the outlier: the
+            generator coerces that into a `Date` on the client while the wire
+            still carries text, and that mismatch is not worth buying for a
+            field nothing computes with.
       required:
         - commit
         - started_at

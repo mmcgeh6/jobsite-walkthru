@@ -9,9 +9,9 @@ would carry no information for anyone. What a release is called, what is running
 and what changed are three separate things; see
 [docs/adr/0002-versioning-and-release-identity.md](docs/adr/0002-versioning-and-release-identity.md).
 
-The first six entries, from May and June 2026, are the prototype this application
-grew out of, before the current work began. They are kept rather than trimmed: a
-record that quietly drops commits is worth less than no record.
+The six entries under "Other", from May and June 2026, are the prototype this
+application grew out of, before the current work began. They are kept rather than
+trimmed: a record that quietly drops commits is worth less than no record.
 
 ## [Unreleased]
 
@@ -46,6 +46,7 @@ record that quietly drops commits is worth less than no record.
 - Let a PM remove a report, and take its files with it (#74)
 - Let a PM correct a jobsite name, and remove one nothing is filed under (#75)
 - Tell a PM who really was signed out why, and nobody else (#83)
+- Say what build is running, and what has shipped
 
 
 ### Fixed
@@ -91,6 +92,7 @@ record that quietly drops commits is worth less than no record.
 - Say so when their edit was somewhere else, instead of showing a PM their own words (#90)
 - Stop a save from silently overwriting somebody else's edit (#91)
 - Stop a restored draft overwriting an edit, and stop a refused findin... (#92)
+- Make the build-stamp guards fail when they should
 
 
 ### Internal

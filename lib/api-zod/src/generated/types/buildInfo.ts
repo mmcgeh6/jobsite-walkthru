@@ -12,11 +12,15 @@ It describes the API only. The static site is a separate service built on its ow
 
  */
 export interface BuildInfo {
-  /** Full git SHA of the running build, or the literal `unknown` when the host supplied nothing usable. The value is validated as hex rather than echoed, because this endpoint needs no session and must not mirror arbitrary host configuration back out.
-   */
+  /**
+     * Exactly 40 lowercase hex characters, or the literal `unknown` when the host supplied nothing usable. The value is normalised (trimmed and lowercased) and validated rather than echoed, because this endpoint needs no session and must not mirror arbitrary host configuration back out.
+  The pattern is not decoration: the route parses its own response against this schema, so without it that parse only checks "is a string" and the contract lives in prose alone.
+
+     * @pattern ^([0-9a-f]{40}|unknown)$
+     */
   commit: string;
   /** ISO-8601 timestamp of when this PROCESS started, which is not the same as when the release happened: a deploy restarts the process, but so does a restart.
-  A plain string rather than a `date-time`, matching `created_at` elsewhere in this file. The generator coerces `date-time` into a `Date` on the client while the wire still carries text, and that mismatch is not worth buying for a field nothing computes with.
+  A plain string rather than a `date-time`, matching `Project.created_at` and `Report.created_at`. `ReportJob` is the one schema here that declares `date-time`, and it is the outlier: the generator coerces that into a `Date` on the client while the wire still carries text, and that mismatch is not worth buying for a field nothing computes with.
    */
   started_at: string;
 }

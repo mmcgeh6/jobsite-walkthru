@@ -29,7 +29,6 @@ import {
   stripUrl,
   stripUrlsInText,
 } from "./observability";
-import { sentryRelease } from "./build-info";
 
 /** The scrub contract is the security posture of the whole card: stack traces
  * out; bodies, headers, cookies, query strings and fragments never. Each test
@@ -259,14 +258,19 @@ describe("initSentry", () => {
     expect(options.tracesSampleRate).toBe(0);
     expect(options.sendDefaultPii).toBe(false);
     expect(options.environment).toBe("test-env");
-    // The release Sentry is actually GIVEN, read off the call rather than
-    // re-derived. Every other guard on this pairing proves the two helpers
-    // agree with each other, or that this file imports one of them; none of
-    // them can see what reaches the SDK. Hardcoding a literal release here
-    // while leaving the import in place would pass all of those and leave
-    // /api/version and Sentry naming different builds during an incident,
-    // which is the one moment the pairing exists for. (review: codex)
-    expect(options.release).toBe(sentryRelease());
+    // Deliberately NOT `expect(options.release).toBe(sentryRelease())`.
+    //
+    // That was the first attempt and it is a TAUTOLOGY in CI. The commit
+    // variable is unset there, so both sides collapse onto the same literal
+    // "tme-api@unknown" and the assertion holds no matter what the source
+    // does. Proven: replacing the release with the literal "tme-api@" +
+    // "unknown" passed, while leaving the import in place so the source scans
+    // in build-info.test.ts passed too. It also made the suite's coverage
+    // depend on an ambient host variable, so a laptop and CI measured
+    // different things. (review: testing specialist, proven by mutation)
+    //
+    // The real assertion lives below, under a stubbed commit, where the two
+    // sides cannot be equal by default.
     // "strict" preserves crash-on-unhandled-rejection, which the restart →
     // boot-reconcile job recovery depends on. (red team)
     expect(sentryMock.onUnhandledRejectionIntegration).toHaveBeenCalledWith({
@@ -497,5 +501,33 @@ describe("cross-review fixes", () => {
 describe("empty-host shapes", () => {
   it("scrubs scheme://?query instead of skipping it", () => {
     expect(stripUrlsInText("x https://?token=t y")).toBe("x https:// y");
+  });
+});
+
+// The release Sentry actually RECEIVES, under a commit the environment supplies.
+//
+// This is the assertion the tautology above could not make. The module is
+// re-imported with the variable stubbed, so `tme-api@<sha>` cannot be produced
+// by a hardcoded literal, by a second read of the environment, or by both sides
+// collapsing onto "unknown". A build stamp and an error report that name
+// different commits is the failure this pairing exists to prevent, and it only
+// shows up during an incident.
+describe("the error tracker is given the host's commit", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    sentryMock.init.mockReset();
+  });
+
+  it("passes the commit through to init, not a baked-in constant", async () => {
+    const sha = "c".repeat(40);
+    vi.resetModules();
+    vi.stubEnv("RENDER_GIT_COMMIT", sha);
+    vi.stubEnv("SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
+    sentryMock.init.mockReset();
+    const fresh = await import("./observability");
+    expect(fresh.initSentry()).toBe(true);
+    expect(sentryMock.init).toHaveBeenCalledTimes(1);
+    expect(sentryMock.init.mock.calls[0][0].release).toBe(`tme-api@${sha}`);
   });
 });

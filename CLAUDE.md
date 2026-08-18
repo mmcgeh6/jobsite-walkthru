@@ -169,7 +169,8 @@ wholesale on every spec change.
   stays green and never tells you. `-w` forces the workspace root.
 - **Do not format what a generator writes.** `.prettierignore` exempts
   `lib/api-zod`/`lib/api-client-react` generated output, `lib/db/drizzle/meta`,
-  `pnpm-workspace.yaml`, the vendored `components/ui`, and `mockup-sandbox`.
+  `pnpm-workspace.yaml`, the vendored `components/ui`, `mockup-sandbox`, and
+  `CHANGELOG.md`.
   Formatting any of those does not stay fixed: the next person to run `db
 generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
   opened. Prettier is also pinned to an exact version, because it changes output
@@ -654,11 +655,17 @@ Three separate things, and conflating them is the mistake this section exists to
 prevent. The full reasoning is in
 [docs/adr/0002-versioning-and-release-identity.md](./docs/adr/0002-versioning-and-release-identity.md).
 
-| Question                  | Answer                            | Written by                         |
-| ------------------------- | --------------------------------- | ---------------------------------- |
-| What is a release called? | a dated tag, `vYYYY.MM.DD[.N]`    | the deploy, once the API is live   |
-| What is running?          | the commit, at `GET /api/version` | the host, already                  |
-| What changed?             | `CHANGELOG.md`                    | `git-cliff`, run in a pull request |
+| Question                  | Answer                            | Written by                         | Today             |
+| ------------------------- | --------------------------------- | ---------------------------------- | ----------------- |
+| What is a release called? | a dated tag, `vYYYY.MM.DD[.N]`    | the deploy, once the API is live   | **not built yet** |
+| What is running?          | the commit, at `GET /api/version` | the host, already                  | live              |
+| What changed?             | `CHANGELOG.md`                    | `git-cliff`, run in a pull request | live              |
+
+**Tagging is decided but NOT implemented.** There are no tags in this repository,
+`deploy.yml` has no tagging step, and it holds `contents: read`, which cannot push
+one. That row describes the decision recorded in the ADR, not today's behaviour,
+and this file is otherwise operational facts only. Do not rely on a tag as a
+rollback anchor until that step lands.
 
 **No SemVer for releases.** Nothing consumes this as a dependency, so a
 major/minor/patch decision would carry no information. `openapi.yaml` keeps its
@@ -675,13 +682,16 @@ Two things about that file are load-bearing and `changelog-gate.test.ts` fails i
 either is undone. It renders **the first line** of each commit message, not
 `commit.message` bare: that field is only a subject for commits that parse as
 conventional, so rendering it whole emitted the prototype's trailers, agent
-session ids and signed third-party storage URLs into the document. And
-`filter_commits` stays `false`, so an unrecognised commit lands visibly under
-"Other" instead of vanishing.
+session ids and signed third-party storage URLs into the document.
+
+And nothing is dropped: an unrecognised commit lands visibly under "Other"
+instead of vanishing. The mechanism there is the `.*` catch-all parser plus
+`filter_unconventional = false`; `filter_commits = false` is belt-and-braces,
+because the catch-all already means no commit goes unmatched.
 
 `CHANGELOG.md` is in `.prettierignore` for the reason that section states: a
 generator rewrites it wholesale, and prettier disagrees with git-cliff about the
-blank line after each heading. It is NOT exempt from `check:docs-hygiene`, which
+doubled blank line before each heading and the trailing blanks. It is NOT exempt from `check:docs-hygiene`, which
 reads it like any other tracked file. Worth knowing before that ever fires: the
 per-line ignore comment that gate documents cannot help here, because the next
 regeneration deletes it. If a commit subject ever trips a rule, fix the subject

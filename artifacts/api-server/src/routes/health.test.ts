@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import express from "express";
 import request from "supertest";
 
@@ -62,11 +62,54 @@ describe("GET /version", () => {
     expect(res.headers["cache-control"]).toBe("no-store");
   });
 
-  it("says nothing about the environment it is running in", async () => {
+  // Scans for VALUES, not for variable names. The first version looked for the
+  // strings DATABASE_URL and SENTRY_DSN, which no leak would ever contain: a
+  // real leak puts `postgres://user:pass@host` in the body, not the name of the
+  // variable it came from. Two reviewers reached that independently, one adding
+  // that the assertion had no reachable input at all once the key set was
+  // pinned. (review: testing + maintainability specialists)
+  it("echoes no environment VALUE, not merely no variable name", async () => {
+    const canary = "postgres://u:p@canary-host:5432/db";
+    vi.stubEnv("DATABASE_URL", canary);
+    vi.stubEnv("SENTRY_DSN", "https://canary@o1.ingest.sentry.io/2");
     const res = await request(app).get("/api/version");
-    const body = JSON.stringify(res.body);
-    expect(body).not.toMatch(
-      /DATABASE_URL|SENTRY_DSN|DROPBOX|GEMINI|password|secret/i,
-    );
+    expect(JSON.stringify(res.body)).not.toContain("canary");
+    expect(Object.keys(res.body).sort()).toEqual(["commit", "started_at"]);
+    vi.unstubAllEnvs();
+  });
+});
+
+// Over the wire, not through the module.
+//
+// Every assertion above passed with the route body replaced by a literal
+// `{ commit: "unknown", started_at: new Date().toISOString() }` — buildInfo()
+// deleted entirely. Two named claims were therefore unfalsifiable in CI: the
+// 40-hex branch of the commit pattern was never reached, because the variable
+// is unset there and the value is always "unknown"; and nothing at the route
+// level covered the module's central property, that the start time resolves
+// ONCE at import. A per-request clock, which the module comment explicitly
+// calls wrong, passed. (review: testing specialist, proven by mutation)
+describe("GET /api/version serves the shared, once-resolved stamp", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it("reports a start time that does not move between requests", async () => {
+    const first = await request(app).get("/api/version");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const second = await request(app).get("/api/version");
+    expect(second.body.started_at).toBe(first.body.started_at);
+  });
+
+  it("serves the host's commit over the wire, reaching the 40-hex branch", async () => {
+    const sha = "d".repeat(40);
+    vi.resetModules();
+    vi.stubEnv("RENDER_GIT_COMMIT", sha);
+    const { default: freshRouter } = await import("./index");
+    const freshApp = express();
+    freshApp.use("/api", freshRouter);
+    const res = await request(freshApp).get("/api/version");
+    expect(res.body.commit).toBe(sha);
   });
 });

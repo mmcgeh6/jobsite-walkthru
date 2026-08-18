@@ -76,6 +76,26 @@ describe("cliff.toml never silently drops a commit", () => {
   it("skips no commit group", () => {
     expect(SETTINGS).not.toMatch(/skip\s*=\s*true/);
   });
+
+  // The setting that strips internal card ids out of subjects before they reach
+  // a file the client receives. Emptying it to `[]` left every other assertion
+  // here green, because the card-id check below runs against the ALREADY
+  // committed artifact: the leak would only appear on the next regeneration, by
+  // which point this gate had already called the config fine.
+  // (review: testing specialist, proven by mutation)
+  it("keeps a non-empty preprocessor list", () => {
+    const block = SETTINGS.match(/commit_preprocessors\s*=\s*\[([\s\S]*?)\]/);
+    expect(block).not.toBeNull();
+    expect(block![1].trim()).not.toBe("");
+  });
+
+  it("targets the card-id form this repository actually carries", () => {
+    const block = SETTINGS.match(
+      /commit_preprocessors\s*=\s*\[([\s\S]*?)\]/,
+    )![1];
+    expect(block).toContain("86");
+    expect(block).toMatch(/pattern\s*=/);
+  });
 });
 
 describe("the committed CHANGELOG.md is safe to hand over", () => {

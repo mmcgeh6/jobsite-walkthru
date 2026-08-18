@@ -147,7 +147,7 @@ export const getGetVersionUrl = () => {
 /**
  * The commit this API process is running and when the process started.
 Public, like the health check, and deliberately so: the question it answers is "what is deployed right now", and needing a session to ask would defeat the point during an incident. The disclosure is bounded to a commit and a timestamp for the same reason.
-The release NAME is absent on purpose. A release tag is created after the deploy succeeds, so a running process cannot know its own tag, and a field that is only sometimes right is worse than no field. Map a commit to its tag with the repository.
+The release NAME is absent on purpose: any name assigned to a build is assigned after the process has already started, so the process cannot know it, and a field that is only sometimes right is worse than no field. The commit is the stable identity; resolve anything else from it in the repository.
  * @summary What build is running
  */
 export const getVersion = async ( options?: RequestInit): Promise<BuildInfo> => {

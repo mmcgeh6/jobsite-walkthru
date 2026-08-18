@@ -47,6 +47,13 @@ contract revisions. It is a different question with a different answer.
 
 ### The tag is created after the API is live, not on merge
 
+> **Implementation status: DECIDED, NOT BUILT.** No tag exists in this repository
+> and nothing creates one; the deploy workflow holds `contents: read`, which
+> cannot push a ref. This section describes the decision and the shape the step
+> will take, and the rest of it is written in the present tense for readability.
+> The workflow change is its own card, because it restructures the job that ships
+> production.
+
 A tag means "this commit reached production". Merging is not deploying: a
 documentation-only merge is filtered out of the deploy, and a deploy can be
 superseded before it runs.
@@ -87,6 +94,20 @@ Three deliberate absences:
 
 `started_at` is when the PROCESS started. A deploy restarts it, but so does a
 restart, and the name has to say which it measures.
+
+**That timestamp is a restart oracle, and it is accepted knowingly rather than by
+omission.** Unhandled rejections run in `strict` mode, so an escaped one kills the
+process and the host restarts it. Before this endpoint existed, an anonymous
+caller could only notice a restart by polling the health check THROUGH the outage.
+Now a single request reveals the exact instant, after the fact: somebody probing
+for a crash-inducing payload can send it, come back later, and read whether it
+landed. It also publishes deploy cadence and any crash loop.
+
+It is kept because the cost is reconnaissance quality rather than confidentiality,
+the attacker still has to find a crash payload first, and knowing whether the
+process is fresh or has been up for days is worth real money during an incident.
+If that trade ever stops being worth it, the fix is to put this endpoint behind
+the session gate, not to blur the number.
 
 The commit is resolved in one module that both the endpoint and the error tracker
 import, so the two cannot report different builds. When the host supplies nothing,
