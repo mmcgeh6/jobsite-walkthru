@@ -60,8 +60,10 @@ import {
   newFindingSaveState,
   applyEdits,
   proofreadableText,
+  reanchorTo,
   type FindingDraft,
   type NewFindingDraft,
+  type OpenedAt,
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
@@ -433,9 +435,24 @@ function EditorActions({
           role="alert"
           className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2"
         >
+          {/* "This report changed", not "somebody else edited it", and the
+              precision is the point rather than pedantry.
+
+              Since the token froze at open, this banner also appears when the
+              PM moved the report THEMSELVES: saving another section, adding a
+              finding or deleting one all bump the one revision the four editors
+              share, and any editor still open is then refused. Telling somebody
+              a colleague edited their report when they did it themselves is a
+              lie the product has no way to walk back, and this file has already
+              paid once for a message that asserted more than it knew.
+
+              The line stays useful in both cases because what the PM has to do
+              is identical: nothing was saved, the text is safe, look at what
+              changed. Whose change it was gets answered by the panel below,
+              which shows the text rather than guessing at authorship. */}
           <p>
-            Somebody else edited this report while you had it open, so nothing
-            was saved. Your changes are still here.
+            This report changed while you had this open, so nothing was saved.
+            Your changes are still here.
           </p>
           {/* Before this showed their text, the button refetched the report and
               the only thing that visibly changed was the revision line at the
@@ -519,8 +536,11 @@ function EditorActions({
                   there is nothing to decide, the retry cannot conflict on the
                   same edit, and offering Cancel as an equal option would be a
                   quieter version of the defect this whole card is about. */}
+              {/* "That change", not "their edit", for the same reason the
+                  banner above stopped naming a person: the change may well have
+                  been the PM's own save of a different section. */}
               <p>
-                Their edit did not touch it. Tap Save again and your changes
+                That change did not touch it. Tap Save again and your changes
                 will go in.
               </p>
             </div>
@@ -623,7 +643,12 @@ function EditorActions({
               trace of what just happened. */}
           {failed && (
             <p id={reloadFailedId}>
-              Could not load the other version. Nothing was changed here.{" "}
+              {/* "the latest version", matching the button that was tapped.
+                  This said "the other version" while the button said "the
+                  latest version", which is the same over-promise that label was
+                  changed to avoid: it tells a PM the reload was about somebody
+                  else's edit before anything has established there was one. */}
+              Could not load the latest version. Nothing was changed here.{" "}
               {/* The cause is named because the fix differs. This file already
                   paid for the other version of this: a 404 fell through to
                   "check your connection", which tells a PM on a perfectly good
@@ -874,14 +899,19 @@ function useReportEdit(reportId: number, onSaved: () => void) {
   });
   return {
     ...mutation,
-    // Both arguments required, and the result named rather than `unknown`. An
-    // optional key or a loose return type means a call site that forgets one
-    // yields undefined, which is falsy, which reads as "this section did not
-    // change" and suppresses the panel for a section that DID: failure by
-    // omission, in the direction that costs somebody their work, past a clean
-    // typecheck.
-    reload: (baselineKey: string, sectionKey: (report: Report) => string) =>
-      reloadReport(queryClient, reportId, baselineKey, sectionKey),
+    // Both arguments required, and the result named rather than `unknown`. A
+    // loose return type means a call site that forgets one yields undefined,
+    // which is falsy, which reads as "this section did not change" and
+    // suppresses the panel for a section that DID: failure by omission, in the
+    // direction that costs somebody their work, past a clean typecheck.
+    //
+    // The first argument is the frozen pair itself, not a copy of its key. It
+    // has to be, because the reload READS it to compare and WRITES it back to
+    // re-anchor, and a value passed by copy could only do the first.
+    reload: (
+      baseline: SectionBaseline,
+      sectionKey: (report: Report) => string,
+    ) => reloadReport(queryClient, reportId, baseline, sectionKey),
   };
 }
 
@@ -966,11 +996,15 @@ interface ReloadResult {
 function reloadReport(
   queryClient: ReturnType<typeof useQueryClient>,
   reportId: number,
-  baselineKey: string,
+  baseline: SectionBaseline,
   sectionKey: (report: Report) => string,
 ): Promise<ReloadResult> {
+  const baselineKey = baseline.ref.current.key;
   const queryKey = getGetReportQueryKey(reportId);
   const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+  // Which editing session asked for this. Read here, compared at the end: see
+  // `SectionBaseline.generation` for the sequence that makes it necessary.
+  const askedIn = baseline.generation.current;
 
   // Captured where the decision is made, not where it is rendered. By the time
   // the caller's catch runs the phone may already be back on signal, and a
@@ -1006,6 +1040,38 @@ function reloadReport(
       // "changed" is the direction to be wrong in: it opens the panel over the
       // stored value, which is what happened before this comparison existed.
       const arrivedKey = arrived ? sectionKey(arrived) : "";
+      // RE-ANCHOR, and this is what keeps the panel's promise true rather than
+      // merely reassuring.
+      //
+      // Once the token is frozen at open, a reload that is not followed by a
+      // re-anchor leaves the PM in a loop with no exit: "Tap Save again and
+      // your changes will go in" is followed by another refusal on the same
+      // stale token, for ever. The sentence is already shipped, so it has to be
+      // made true here rather than softened there.
+      //
+      // BOTH branches re-anchor, including the one where their edit DID land in
+      // this section. That is not a concession, it is the point: the PM has now
+      // SEEN the other version, so their next save is an informed overwrite,
+      // which is exactly the choice the panel exists to offer. Leaving the
+      // token stale there would show them the choice and then refuse to honour
+      // it.
+      //
+      // Both halves are written from the SAME arrived report. Writing one
+      // without the other is how the pair drifts, which is the defect one level
+      // up: a verdict computed at one moment applied to a token from another.
+      //
+      // The pair is built by `reanchorTo` rather than spelled out here, and
+      // that is not tidiness. Written inline, the KEY half was unfalsifiable:
+      // a version that moved the revision and left the key stale passed the
+      // whole suite, measured by mutation. As a pure function beside the
+      // section keys it is one return value that one assertion can pin.
+      //
+      // Only on an explicit reload the PM asked for and saw the result of.
+      // Never on a background refetch: that would be the tap-time baseline this
+      // whole design rejects, arriving through a side door.
+      if (arrived && baseline.generation.current === askedIn) {
+        baseline.ref.current = reanchorTo(arrived, sectionKey);
+      }
       return {
         sectionChanged: !arrived || baselineKey !== arrivedKey,
         arrivedKey,
@@ -1014,7 +1080,14 @@ function reloadReport(
 }
 
 /**
- * Freeze a section's stored key at the moment its editor OPENS.
+ * Freeze what this section stored AND what revision the report was on, at the
+ * moment its editor OPENS.
+ *
+ * Both halves, as one value. The key decides whether the conflict panel opens;
+ * the revision decides whether the server refuses the write at all, and it is
+ * the half this pair exists for. An earlier version froze only the key and left
+ * the revision live, so a save could be ACCEPTED while carrying somebody else's
+ * revision, and their edit died with no refusal and no notice.
  *
  * This is the whole correctness of the comparison, and reading it from the
  * cache at the moment of the tap instead is wrong in a way that costs somebody
@@ -1038,19 +1111,54 @@ function reloadReport(
  * watching `editing`. An effect runs after the commit, so a query update that
  * lands in that gap becomes the baseline instead of the value the PM is looking
  * at, which is a smaller version of the same defect. Capturing at the click is
- * also the only spelling that cannot be "simplified" into re-anchoring, because
- * there is no dependency array to add the key to.
+ * also the only spelling that cannot be "simplified" into re-anchoring off a
+ * dependency array.
+ *
+ * The pair IS re-anchored, on exactly one path: `reloadReport` rewrites it when
+ * the PM taps reload and is shown what came back. That is a decision the PM
+ * made and saw the result of, which is what separates it from a background
+ * refetch. Nothing else may write it. `generation` below is what stops a reload
+ * the PM abandoned from landing on a later editing session.
  */
-function useSectionBaseline(key: string) {
-  const baseline = useRef(key);
+function useSectionBaseline(key: string, revision: number): SectionBaseline {
+  const baseline = useRef<OpenedAt>({ key, revision });
+  const generation = useRef(0);
   return {
-    /** The stored key as it was when this editor was opened. */
+    /** What this section stored, and the report's revision, at editor open. */
     ref: baseline,
+    generation,
     /** Call from the open handler, before the editor renders. */
     capture: () => {
-      baseline.current = key;
+      generation.current += 1;
+      baseline.current = { key, revision };
     },
   };
+}
+
+/**
+ * A frozen `OpenedAt` plus the operations allowed on it.
+ *
+ * Named rather than inlined because `reloadReport` now WRITES through it, so
+ * the mutable ref crosses a module boundary and a structural type at the call
+ * site would let a caller hand over a ref holding something else.
+ */
+interface SectionBaseline {
+  ref: React.RefObject<OpenedAt>;
+  /**
+   * Which editing session the frozen pair belongs to, bumped by `capture()`.
+   *
+   * This exists because the re-anchor outlives the panel that asked for it.
+   * Cancel is live during a reload (it is switched off only while a SAVE is in
+   * flight), the ref lives on the editor rather than on the actions row that
+   * unmounts, and the refetch promise holds this object. So: tap reload on a
+   * jobsite connection, discard, reopen, and the earlier request lands and
+   * overwrites the pair the reopen had just frozen. Whatever the cache holds by
+   * then becomes the baseline for a session that never saw it, which is a
+   * background re-anchor reached through a side door, and it puts back exactly
+   * the silent overwrite this card removed. Found by the cross-model review.
+   */
+  generation: React.RefObject<number>;
+  capture: () => void;
 }
 
 export function SummaryEditor({ report }: { report: Report }) {
@@ -1068,9 +1176,9 @@ export function SummaryEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const save = summarySaveState(report, draft);
+  const baseline = useSectionBaseline(summaryKey(report), report.revision);
+  const save = summarySaveState(report, draft, baseline.ref.current);
   const dirty = summaryIsDirty(report, draft);
-  const baseline = useSectionBaseline(summaryKey(report));
   const stash = useDraftStash(report.id, "summary", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -1117,7 +1225,7 @@ export function SummaryEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={() => reload(baseline.ref.current, summaryKey)}
+        onReload={() => reload(baseline, summaryKey)}
         currentKey={summaryKey(report)}
         theirVersion={
           <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
@@ -1166,9 +1274,9 @@ export function ActionItemsEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const save = actionItemsSaveState(report, draft);
+  const baseline = useSectionBaseline(actionItemsKey(report), report.revision);
+  const save = actionItemsSaveState(report, draft, baseline.ref.current);
   const dirty = actionItemsAreDirty(report, draft);
-  const baseline = useSectionBaseline(actionItemsKey(report));
   const stash = useDraftStash(report.id, "action-items", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -1275,7 +1383,7 @@ export function ActionItemsEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={() => reload(baseline.ref.current, actionItemsKey)}
+        onReload={() => reload(baseline, actionItemsKey)}
         currentKey={actionItemsKey(report)}
         theirVersion={
           report.action_items_for_gc.length === 0 ? (
@@ -1325,9 +1433,12 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
     setEditing(true);
   };
 
-  const save = reportDetailsSaveState(report, draft);
+  const baseline = useSectionBaseline(
+    reportDetailsKey(report),
+    report.revision,
+  );
+  const save = reportDetailsSaveState(report, draft, baseline.ref.current);
   const dirty = reportDetailsIsDirty(report, draft);
-  const baseline = useSectionBaseline(reportDetailsKey(report));
   const stash = useDraftStash(report.id, "details", editing, dirty, draft);
   useUnsavedChangesWarning(editing && dirty);
 
@@ -1405,7 +1516,7 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
           stash.forget();
           setEditing(false);
         }}
-        onReload={() => reload(baseline.ref.current, reportDetailsKey)}
+        onReload={() => reload(baseline, reportDetailsKey)}
         currentKey={reportDetailsKey(report)}
         theirVersion={
           <dl className="text-sm space-y-1">
@@ -1774,9 +1885,9 @@ export function FindingEditor({
   // background refetch and every save of any other section, on the low-end
   // phones this product runs on.
   const currentKey = useMemo(() => sectionKey(report), [sectionKey, report]);
-  const baseline = useSectionBaseline(currentKey);
+  const baseline = useSectionBaseline(currentKey, report.revision);
   const reload = () =>
-    reloadReport(queryClient, report.id, baseline.ref.current, sectionKey);
+    reloadReport(queryClient, report.id, baseline, sectionKey);
   /**
    * Set when a save MOVED this finding, so the confirmation can say so.
    *
@@ -1817,7 +1928,7 @@ export function FindingEditor({
     if (!editing) setDraft(findingDraftFrom(finding));
   }, [finding, editing]);
 
-  const save = findingSaveState(report, finding, draft);
+  const save = findingSaveState(finding, draft, baseline.ref.current);
   const dirty = findingIsDirty(finding, draft);
   const stash = useDraftStash(
     report.id,
