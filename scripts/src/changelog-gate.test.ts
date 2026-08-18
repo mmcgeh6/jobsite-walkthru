@@ -106,8 +106,32 @@ describe("the committed CHANGELOG.md is safe to hand over", () => {
     );
   });
 
-  it("accounts for every commit, so nothing was dropped on the way in", () => {
+  // NOT a freshness check, and the name says so because the first version of
+  // this test did not. It read "accounts for every commit, so nothing was
+  // dropped", while asserting only a floor on the bullet count. That is the
+  // failure this project keeps repeating: a name promising what the assertion
+  // never checks. A floor can never go red for a stale changelog, because the
+  // file grows monotonically and the commit that adds it can never be in it.
+  //
+  // Freshness cannot be proven here at all: git-cliff is not installed in CI,
+  // so nothing hermetic can regenerate and diff. It is a manual step, recorded
+  // in CLAUDE.md. What this DOES catch is a truncated or half-written file,
+  // which is the failure a wholesale regeneration actually produces.
+  it("is not obviously truncated", () => {
     const entries = (CHANGELOG.match(/^- /gm) ?? []).length;
     expect(entries).toBeGreaterThanOrEqual(97);
+  });
+
+  // The oldest commits are the ones a wrongly-spelled range silently drops: a
+  // two-dot range excludes its left boundary, so a changelog generated from
+  // `<first>..HEAD` loses exactly the entry a reader would never miss. Pinning
+  // the root commit's subject is what makes "starts at the beginning" a claim
+  // that can fail.
+  it("reaches back to the first commit in the repository", () => {
+    expect(CHANGELOG).toContain("- Initial commit");
+  });
+
+  it("keeps the prototype entries it says it keeps", () => {
+    expect(CHANGELOG).toContain("- Published your App");
   });
 });

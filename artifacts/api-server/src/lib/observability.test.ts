@@ -29,6 +29,7 @@ import {
   stripUrl,
   stripUrlsInText,
 } from "./observability";
+import { sentryRelease } from "./build-info";
 
 /** The scrub contract is the security posture of the whole card: stack traces
  * out; bodies, headers, cookies, query strings and fragments never. Each test
@@ -258,6 +259,14 @@ describe("initSentry", () => {
     expect(options.tracesSampleRate).toBe(0);
     expect(options.sendDefaultPii).toBe(false);
     expect(options.environment).toBe("test-env");
+    // The release Sentry is actually GIVEN, read off the call rather than
+    // re-derived. Every other guard on this pairing proves the two helpers
+    // agree with each other, or that this file imports one of them; none of
+    // them can see what reaches the SDK. Hardcoding a literal release here
+    // while leaving the import in place would pass all of those and leave
+    // /api/version and Sentry naming different builds during an incident,
+    // which is the one moment the pairing exists for. (review: codex)
+    expect(options.release).toBe(sentryRelease());
     // "strict" preserves crash-on-unhandled-rejection, which the restart →
     // boot-reconcile job recovery depends on. (red team)
     expect(sentryMock.onUnhandledRejectionIntegration).toHaveBeenCalledWith({

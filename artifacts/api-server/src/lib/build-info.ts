@@ -29,11 +29,16 @@
 export const UNKNOWN_COMMIT = "unknown";
 
 /**
- * Lowercase hex, 7 to 40 characters. The host supplies a full SHA; the shorter
- * bound exists so a hand-set value while debugging is still recognised rather
- * than silently discarded.
+ * A full SHA. Exactly 40 lowercase hex characters, nothing shorter.
+ *
+ * The contract promises a full commit, and a looser pattern would let this
+ * endpoint publish any short hex string the host happened to put in that
+ * variable. Since the value is served without a session, "looks vaguely like a
+ * commit" is not a good enough reason to echo it. The host sets a full SHA; a
+ * hand-set stub while debugging reports `unknown`, which is accurate.
+ * (review: codex)
  */
-const COMMIT_PATTERN = /^[0-9a-f]{7,40}$/;
+const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
 /**
  * Validate rather than echo.

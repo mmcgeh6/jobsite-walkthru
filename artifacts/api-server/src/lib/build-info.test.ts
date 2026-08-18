@@ -17,16 +17,14 @@ describe("resolveCommit", () => {
     expect(resolveCommit(sha)).toBe(sha);
   });
 
-  it("accepts a short SHA", () => {
-    expect(resolveCommit("17b3b10")).toBe("17b3b10");
-  });
-
   it("lowercases, so the same commit never reports two ways", () => {
-    expect(resolveCommit("17B3B10E")).toBe("17b3b10e");
+    const sha = "17B3B10E5F2A4C8B9D0E1F2A3B4C5D6E7F8A9B0C";
+    expect(resolveCommit(sha)).toBe(sha.toLowerCase());
   });
 
   it("trims, because an environment variable with a stray newline is still a commit", () => {
-    expect(resolveCommit(" 17b3b10 \n")).toBe("17b3b10");
+    const sha = "17b3b10e5f2a4c8b9d0e1f2a3b4c5d6e7f8a9b0c";
+    expect(resolveCommit(` ${sha} \n`)).toBe(sha);
   });
 
   it("reports unknown when the host supplied nothing", () => {
@@ -38,13 +36,15 @@ describe("resolveCommit", () => {
   // host configuration.
   it.each([
     ["empty", ""],
-    ["too short to be a SHA", "17b3b1"],
-    ["longer than a SHA", "1".repeat(41)],
-    ["not hex", "zzzzzzz"],
+    ["a short SHA, which the contract does not promise", "17b3b10"],
+    ["one character short of a SHA", "a".repeat(39)],
+    ["one character longer than a SHA", "a".repeat(41)],
+    ["not hex", "z".repeat(40)],
     ["a path", "/etc/passwd"],
     ["a sentence", "not a commit at all"],
     ["a shell fragment", "$(whoami)"],
     ["html", "<script>alert(1)</script>"],
+    ["a hex secret of the wrong length", "deadbeef"],
   ])("refuses to echo %s", (_label, raw) => {
     expect(resolveCommit(raw)).toBe(UNKNOWN_COMMIT);
   });
@@ -62,8 +62,21 @@ describe("the build stamp", () => {
     expect(Number.isNaN(Date.parse(buildInfo().started_at))).toBe(false);
   });
 
-  it("is stable across calls, because it describes a process and not a request", () => {
-    expect(buildInfo()).toEqual(buildInfo());
+  // Two immediate calls can land in the same millisecond, so comparing them
+  // proves nothing: a per-request `new Date()` would pass. Waiting first is
+  // what separates "resolved once at import" from "resolved whenever asked",
+  // which is the whole claim the field name makes. (review: codex)
+  it("does not move while the process runs, even after time passes", async () => {
+    const first = buildInfo().started_at;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(buildInfo().started_at).toBe(first);
+  });
+
+  it("reports a start time in the past, not a build-time placeholder in the future", () => {
+    const started = Date.parse(buildInfo().started_at);
+    expect(started).toBeLessThanOrEqual(Date.now());
+    // Generous, but it fails on a literal baked in at build time.
+    expect(Date.now() - started).toBeLessThan(60 * 60 * 1000);
   });
 
   // The acceptance criterion, made mechanical: the endpoint and the error
