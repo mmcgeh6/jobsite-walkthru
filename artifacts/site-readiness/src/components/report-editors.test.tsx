@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { onlineManager } from "@tanstack/react-query";
@@ -14,6 +17,7 @@ import {
   ReportDetailsEditor,
   SummaryEditor,
 } from "./report-editors";
+import { draftKey } from "@/lib/draft-stash";
 import {
   errorResponse,
   jsonResponse,
@@ -421,6 +425,313 @@ describe("a draft outliving the page it was typed on", () => {
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
     expect(screen.getByRole("textbox")).toHaveValue("Typed on a jobsite.");
+  });
+
+  describe("and the report it was typed against, card 86bbfv5a8", () => {
+    // The stash kept the words and nothing about which version of the report
+    // they answered. Reopening therefore paired OLD text with the CURRENT
+    // revision, so the server had nothing to refuse and a colleague's edit to
+    // that section went under it with no conflict and no notice. That is the
+    // exact outcome 86bbfrttr exists to prevent, reached by the one path it did
+    // not cover: text typed BEFORE the editor opened.
+
+    /** Type something, then leave without saving. */
+    const stashADraft = async (
+      user: ReturnType<typeof userEvent.setup>,
+      text = "Typed before they edited.",
+    ) => {
+      const first = renderWithClient(
+        <Harness
+          initial={baseReport}
+          render={(report) => <SummaryEditor report={report} />}
+        />,
+      );
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      await user.clear(screen.getByRole("textbox"));
+      await user.type(screen.getByRole("textbox"), text);
+      first.unmount();
+    };
+
+    /**
+     * A LIVE query, unlike `Harness`, which sets `enabled: false`.
+     *
+     * The reload is `refetchQueries`, and a disabled query is one of the four
+     * documented cases where that resolves without fetching anything. Against
+     * `Harness` the reload therefore always reports a failure and no panel ever
+     * opens, so a test written on it would assert the absence of a panel it
+     * could never have produced.
+     */
+    function LiveSummary({ initial }: { initial: Report }) {
+      const { data } = useGetReport(initial.id, {
+        query: {
+          queryKey: getGetReportQueryKey(initial.id),
+          initialData: initial,
+        },
+      });
+      return <SummaryEditor report={data ?? initial} />;
+    }
+
+    it("sends the revision the draft was typed against, not the one it came back to", async () => {
+      const user = userEvent.setup();
+      const fetchStub = stubFetch(() => jsonResponse(baseReport));
+      await stashADraft(user);
+
+      // The report moved while the PM was away. Session storage survives a
+      // reload and a sign-in redirect, so this window is minutes to hours, not
+      // milliseconds.
+      const moved: Report = {
+        ...baseReport,
+        summary: "Their rewrite.",
+        revision: 9,
+      };
+      renderWithClient(
+        <Harness
+          initial={moved}
+          render={(report) => <SummaryEditor report={report} />}
+        />,
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      expect(screen.getByRole("textbox")).toHaveValue(
+        "Typed before they edited.",
+      );
+      await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+      const patch = fetchStub.calls.find((c) => c.method === "PATCH");
+      expect(patch).toBeDefined();
+      // 2, from when the words were typed. Sending 9 is what shipped, and 9 is
+      // the value the server cannot refuse: the PATCH would be accepted and
+      // "Their rewrite." would be gone with nothing shown to anybody.
+      expect(body(patch!)).toMatchObject({ expected_revision: 2 });
+    });
+
+    it("restores the KEY it was typed against, so the reload can still see their edit", async () => {
+      // The other half of the pair, and the half nothing measured. Mutation
+      // showed that pairing the STASHED revision with the LIVE section key left
+      // the whole suite green, and that combination is a silent overwrite in
+      // new clothes: the reload compares the live key against itself, reports
+      // this section unchanged, hides the panel that would have shown the
+      // colleague's text, and the re-anchored retry then goes over it.
+      //
+      // The only observable that reads the key half is the panel, so this test
+      // has to reach it rather than assert a number.
+      const user = userEvent.setup();
+      const moved: Report = {
+        ...baseReport,
+        summary: "Their rewrite.",
+        revision: 9,
+      };
+      stubFetch((_url, init) =>
+        (init?.method ?? "GET").toUpperCase() === "PATCH"
+          ? jsonResponse({ error: "conflict" }, { status: 409 })
+          : jsonResponse(moved),
+      );
+      await stashADraft(user);
+
+      renderWithClient(<LiveSummary initial={moved} />);
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      await user.click(screen.getByRole("button", { name: /save summary/i }));
+      await screen.findByRole("alert");
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+
+      // Their text, named as theirs, because there IS a stored anchor here and
+      // it genuinely does not match. With a live key frozen at open this says
+      // the section did not change and this assertion fails.
+      expect(await screen.findByText("Their version")).toBeInTheDocument();
+      expect(
+        screen.queryByText(/this section did not change/i),
+      ).not.toBeInTheDocument();
+    });
+
+    it("does not call the stored text theirs when nothing anchored the draft", async () => {
+      // The unknown-anchor path. UNKNOWN_ANCHOR's key is the empty string and
+      // no section key can equal it, so the comparison cannot run and comes
+      // back "changed" unconditionally. Heading the stored text "Their version"
+      // there asserts a colleague edited it when nothing recorded whether
+      // anybody did, and the plausible next move is to cancel and lose the very
+      // draft the stash exists to protect. This file has already paid once for
+      // a banner that named somebody for the PM's own action.
+      const user = userEvent.setup();
+      stubFetch((_url, init) =>
+        (init?.method ?? "GET").toUpperCase() === "PATCH"
+          ? jsonResponse({ error: "conflict" }, { status: 409 })
+          : jsonResponse({ ...baseReport, revision: 9 }),
+      );
+      window.sessionStorage.setItem(
+        draftKey(baseReport.id, "summary"),
+        JSON.stringify("Words from before the deploy."),
+      );
+
+      renderWithClient(
+        <LiveSummary initial={{ ...baseReport, revision: 9 }} />,
+      );
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      await user.click(screen.getByRole("button", { name: /save summary/i }));
+      await screen.findByRole("alert");
+      await user.click(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      );
+
+      // The stored text IS shown, because the PM has to be able to compare.
+      expect(await screen.findByText("The saved version")).toBeInTheDocument();
+      // But it is not attributed to anybody, and nothing offers to "take
+      // theirs" on the strength of a missing record.
+      expect(screen.queryByText("Their version")).not.toBeInTheDocument();
+      expect(screen.queryByText(/take theirs/i)).not.toBeInTheDocument();
+    });
+
+    it("still saves normally when the report did not move", async () => {
+      // Proven separately, because a fix that simply refused every restored
+      // draft would satisfy the test above and break the feature: a PM who was
+      // signed out mid-sentence would come back to a draft that can never be
+      // saved.
+      const user = userEvent.setup();
+      const fetchStub = stubFetch(() => jsonResponse(baseReport));
+      await stashADraft(user, "Nobody else touched this.");
+
+      renderWithClient(
+        <Harness
+          initial={baseReport}
+          render={(report) => <SummaryEditor report={report} />}
+        />,
+      );
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+      const patch = fetchStub.calls.find((c) => c.method === "PATCH");
+      expect(patch).toBeDefined();
+      expect(body(patch!)).toMatchObject({
+        summary: "Nobody else touched this.",
+        ...REV,
+      });
+    });
+
+    it("does not save blind on a stash written before this existed", async () => {
+      // The migration case. A tab open across a deploy carries a bare draft
+      // with no pair in it, and the two obvious answers are both wrong:
+      // restoring it blind is the bug, and discarding it throws away the
+      // paragraph the stash exists to protect. It restores the words anchored
+      // to a revision the server cannot accept, so the PM sees the conflict
+      // panel once and carries on.
+      const user = userEvent.setup();
+      // The server, not a fixed answer. What matters is not the number the
+      // client sends but what the API DOES with it, and the first version of
+      // this fix got that exactly wrong: it sent 0, which the generated schema
+      // rejects as a malformed body long before any revision is compared, so
+      // the PM got the generic failure with no reload button and no way out. A
+      // test asserting the sent value agreed with that happily.
+      const fetchStub = stubFetch((_url, init) => {
+        if ((init?.method ?? "GET").toUpperCase() !== "PATCH") {
+          return jsonResponse({ ...baseReport, revision: 9 });
+        }
+        const sent = JSON.parse(String(init?.body ?? "{}")) as {
+          expected_revision?: unknown;
+        };
+        // The SCHEMA runs before any revision is compared, and it is where the
+        // first version of this fix died: expected_revision has `minimum: 1` in
+        // openapi.yaml, so a 0 comes back 400 rather than 409. Modelled here
+        // rather than assumed, because the difference is the whole test.
+        const revision = sent.expected_revision;
+        if (
+          typeof revision !== "number" ||
+          !Number.isInteger(revision) ||
+          revision < 1
+        ) {
+          return jsonResponse(
+            { error: "Invalid request body" },
+            { status: 400 },
+          );
+        }
+        return sent.expected_revision === 9
+          ? jsonResponse({ ...baseReport, revision: 10 })
+          : jsonResponse({ error: "conflict" }, { status: 409 });
+      });
+      // Written the way the OLD build wrote it: the draft alone.
+      window.sessionStorage.setItem(
+        draftKey(baseReport.id, "summary"),
+        JSON.stringify("Words from before the deploy."),
+      );
+
+      renderWithClient(
+        <Harness
+          initial={{ ...baseReport, revision: 9 }}
+          render={(report) => <SummaryEditor report={report} />}
+        />,
+      );
+      await user.click(
+        screen.getByRole("button", { name: /edit the executive summary/i }),
+      );
+      // The words survived, which is the half that must not regress.
+      expect(screen.getByRole("textbox")).toHaveValue(
+        "Words from before the deploy.",
+      );
+
+      await user.click(screen.getByRole("button", { name: /save summary/i }));
+
+      // REFUSED, not accepted: nothing recorded what these words answered, so
+      // the server must not be able to take them.
+      const patch = fetchStub.calls.find((c) => c.method === "PATCH");
+      expect(patch).toBeDefined();
+      expect(body(patch!)).not.toMatchObject({ expected_revision: 9 });
+
+      // And refused in the way that leaves an EXIT. This is the assertion the
+      // first version was missing: a 400 renders a message with no reload
+      // button, so the draft would be stuck for ever.
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        /this report changed while you had this open/i,
+      );
+      expect(
+        screen.getByRole("button", { name: /load the latest version/i }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("every editor anchors a restored draft to the STASH, as a source rule", () => {
+    // The component tests above drive SummaryEditor. The diff changes the open
+    // handler of all four editors, and mutation showed the other three could be
+    // reverted to `baseline.capture(baseline.live)` with the entire suite green,
+    // which is card 86bbfv5a8's defect fully restored for action items, report
+    // details and every finding edit.
+    //
+    // A scan rather than four more component tests, for the same reason the
+    // `expected_revision` scan exists in report-editing.test.ts: the type system
+    // cannot help here. `capture` takes an OpenedAt and `baseline.live` IS one,
+    // so the wrong spelling compiles everywhere.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(path.join(here, "report-editors.tsx"), "utf8");
+    // Comments stripped, because this one explains the hazard by naming the
+    // forbidden spelling and would otherwise count itself.
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+
+    const captures = [...code.matchAll(/baseline\.capture\(([^)]*)\)/g)].map(
+      (m) => m[1].trim(),
+    );
+    // Not dead, and the exact population: one per editor. A lower bound alone
+    // passes whether or not the stripping worked, and a scan that matches
+    // nothing passes for the wrong reason.
+    expect(captures.length).toBeGreaterThanOrEqual(4);
+    expect(captures).toHaveLength(4);
+    expect(captures.every((arg) => arg === "restored.openedAt")).toBe(true);
+
+    // And the fallback is threaded through restore() rather than passed to
+    // capture directly, which is the other way to reinstate the bug.
+    const restores = [...code.matchAll(/stash\.restore\(/g)];
+    expect(restores).toHaveLength(5); // four editors plus the add form
+    expect(code).not.toMatch(/baseline\.capture\(baseline\.live\)/);
   });
 
   it("keeps nothing once the draft matches what is stored again", async () => {

@@ -18,6 +18,13 @@
  * shared phone. Jobsite text is client content.
  */
 
+import {
+  MAX_REVISION,
+  MIN_REVISION,
+  UNKNOWN_ANCHOR,
+  type OpenedAt,
+} from "./report-editing";
+
 const PREFIX = "tme.report-draft";
 
 /** Where one section's draft lives. Stable across mounts, unique per section. */
@@ -41,26 +48,155 @@ function safely<T>(work: () => T, fallback: T): T {
   }
 }
 
-export function readDraft<T>(key: string): T | null {
-  return safely(() => {
-    const raw = window.sessionStorage.getItem(key);
-    if (raw === null) return null;
-    return JSON.parse(raw) as T;
-  }, null);
+/**
+ * A stashed draft and the report state it was typed against.
+ *
+ * The anchor is what card 86bbfv5a8 added and it is the whole point of the
+ * record. Text alone is not restorable safely: reopening would pair old words
+ * with the CURRENT revision, the server would have nothing to refuse, and a
+ * colleague's edit to that section would go under it silently.
+ */
+export interface StashedDraft<T> {
+  draft: T;
+  openedAt: OpenedAt;
 }
 
 /**
- * Takes the ALREADY serialised draft, rather than serialising here.
+ * Where a section's ANCHOR lives, beside its draft rather than inside it.
+ *
+ * **Two keys, not one record, and that is a deploy decision rather than a
+ * stylistic one.** Wrapping the draft in `{draft, openedAt}` was the first
+ * version and it is not backward compatible: the build before this card reads
+ * its key with `JSON.parse(raw) as T` and hands the whole wrapper back AS the
+ * draft. Every editor then calls `.trim()` or `.map()` on an object during
+ * render, throws, and takes the report page down with no error boundary to
+ * catch it. sessionStorage survives a refresh, so the white screen sticks until
+ * the tab is closed.
+ *
+ * That is not hypothetical. Render has a rollback button, this app is deployed
+ * by merging to main, and a rollback after this ships is exactly the sequence.
+ * With the anchor under its own key an old build never sees it, reads the draft
+ * it expects, and degrades to the behaviour it already had. Raised by the
+ * security specialist as a data-shape hazard; the fix is to stop changing the
+ * shape.
+ */
+function anchorKey(key: string): string {
+  return `${key}:anchor`;
+}
+
+/**
+ * Read a stash, or null when there is nothing waiting.
+ *
+ * **A draft with no usable anchor still comes back**, paired with
+ * `UNKNOWN_ANCHOR`. Three things reach that: a draft written before this card
+ * existed, a draft whose anchor key was evicted or corrupted, and a rollback.
+ * All three mean the same thing, which is that the words are here and nothing
+ * says what they were written against, and `UNKNOWN_ANCHOR` says exactly that
+ * to the rest of the app.
+ *
+ * The normalisation lives HERE rather than in the editors for the usual reason:
+ * four call sites would each decide what a missing anchor means, and it only
+ * takes one of them deciding "current" to put the silent overwrite back.
+ */
+export function readStash<T>(key: string): StashedDraft<T> | null {
+  const draft = safely<{ value: T } | null>(() => {
+    const raw = window.sessionStorage.getItem(key);
+    return raw === null ? null : { value: JSON.parse(raw) as T };
+  }, null);
+  if (draft === null) return null;
+  // TWO guards, not one, and the split is the whole point of this function.
+  //
+  // With a single try around both reads, an anchor that will not parse throws
+  // and the fallback discards the DRAFT as well: the editor then opens on the
+  // stored text as if nothing were waiting, and the paragraph this module
+  // exists to protect is gone with no badge and no notice. That is a worse
+  // outcome than the one the anchor was added to prevent, reached through the
+  // key that was added to prevent it. Found by the red team and by codex
+  // independently, which is the agreement worth acting on.
+  return { draft: draft.value, openedAt: readAnchor(key) };
+}
+
+function readAnchor(key: string): OpenedAt {
+  return safely<OpenedAt>(() => {
+    const raw = window.sessionStorage.getItem(anchorKey(key));
+    if (raw === null) return UNKNOWN_ANCHOR;
+    const parsed: unknown = JSON.parse(raw);
+    return isAnchor(parsed) ? parsed : UNKNOWN_ANCHOR;
+  }, UNKNOWN_ANCHOR);
+}
+
+/**
+ * Whether a stored value is a usable anchor.
+ *
+ * Every member is checked rather than the presence of the object, because a
+ * half-written pair is the dangerous shape: a record whose `revision` came back
+ * as a string or undefined would sail through a truthiness check and end up as
+ * an `expected_revision` the server cannot refuse OR cannot understand. There is
+ * no ambient validation on the way out of session storage, so this is the only
+ * place that can care.
+ */
+function isAnchor(value: unknown): value is OpenedAt {
+  if (typeof value !== "object" || value === null) return false;
+  const { key, revision } = value as { key: unknown; revision: unknown };
+  if (typeof key !== "string" || typeof revision !== "number") return false;
+  // An EMPTY key is the spelling reserved for "no anchor", so a stored record
+  // carrying one is not a usable anchor however plausible its revision looks.
+  // Trusting it is the dangerous direction: the server compares only the
+  // revision, so a record with an empty key and a currently live revision would
+  // be ACCEPTED and overwrite the section blind, which is the whole defect.
+  // Raised by the cross-model review.
+  if (key === "") return false;
+  // Inside the band the API accepts, read from the same constants the sentinel
+  // is built from. Outside it the route answers 400, which renders the generic
+  // failure with no reload button, so the restored draft would be STUCK rather
+  // than refused. See UNKNOWN_ANCHOR.
+  return (
+    Number.isInteger(revision) &&
+    revision >= MIN_REVISION &&
+    revision <= MAX_REVISION
+  );
+}
+
+/** Store the pair this section's draft was typed against. */
+export function writeAnchor(key: string, openedAt: OpenedAt): void {
+  safely(
+    () =>
+      window.sessionStorage.setItem(anchorKey(key), JSON.stringify(openedAt)),
+    undefined,
+  );
+}
+
+/**
+ * Takes the ALREADY serialised record, rather than serialising here.
  *
  * The caller has to serialise anyway to use the result as an effect dependency:
  * a draft object gets a new identity on every render, so depending on the value
  * itself would write to storage on every keystroke of every other field too.
  */
-export function writeDraft(key: string, serialized: string): void {
-  safely(() => window.sessionStorage.setItem(key, serialized), undefined);
+export function writeDraft(key: string, serialized: string): boolean {
+  // Reports whether the value LANDED, and the caller is required to care.
+  //
+  // Swallowing a quota failure here is what let the two keys diverge in the one
+  // direction that costs somebody their work: the draft grows with every
+  // keystroke and the anchor does not, so quota is crossed by the draft write
+  // first while the smaller anchor write still succeeds. After a reload has
+  // re-anchored, that pairs the PRE-reload text with the POST-reload revision,
+  // which is a token the server accepts over an edit the PM never saw. Found by
+  // the red team and by codex independently.
+  return safely(() => {
+    window.sessionStorage.setItem(key, serialized);
+    return true;
+  }, false);
 }
 
 export function clearDraft(key: string): void {
+  // The ANCHOR first, and each in its own guard. Sharing one try means a throw
+  // on the first removal skips the second, and the anchor is the dangerous half
+  // to leave behind: it is adopted by the NEXT draft for this section, which is
+  // a pair from a different edit entirely, old words with a newer token.
+  // Removing it first makes a partial failure leave a draft with no anchor,
+  // which readStash already degrades to UNKNOWN_ANCHOR: the safe direction.
+  safely(() => window.sessionStorage.removeItem(anchorKey(key)), undefined);
   safely(() => window.sessionStorage.removeItem(key), undefined);
 }
 
