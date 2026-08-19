@@ -29,7 +29,14 @@ on:
     # and a required check that is skipped by a path filter never reports at all,
     # which leaves the PR permanently unmergeable rather than green.
     paths-ignore:
+      # Both spellings, deliberately. Nothing in the last 60 commits on main
+      # touched only a ROOT-level .md file, so `**/*.md` has never actually been
+      # exercised against one. Regenerating the changelog makes exactly that
+      # shape routine, and if the matcher does not treat `**/` as optional at
+      # the root, every regeneration would migrate the database and swap the
+      # live image. One extra line beats finding out in production.
       - "**/*.md"
+      - "*.md"
       - "plans/**"
       - "docs/**"
       - ".gitignore"
@@ -38,6 +45,7 @@ on:
       # the live image. A workflow change that does need exercising can be run
       # from the Actions tab with workflow_dispatch.
       - ".coderabbit.yaml"
+      - "cliff.toml"
       - ".prettierignore"
       - ".prettierrc*"
       - "prettier.config.*"
