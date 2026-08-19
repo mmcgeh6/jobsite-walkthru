@@ -484,6 +484,74 @@ describe("deciding nothing exits 2, not 0", () => {
   });
 });
 
+describe("shas are compared without caring about case", () => {
+  // Nothing in play emits uppercase today, so this is not a live bug. It is a
+  // class of SILENT wrong answer: an equality that failed on case would decide
+  // "not tagged yet" and mint a second name for a commit that already has one,
+  // which is the exact outcome the idempotency rule exists to prevent, with
+  // nothing reporting an error. The build stamp lowercases before validating,
+  // so being stricter here than the source it reads is indefensible.
+  it("accepts a build stamp that answers in upper case", async () => {
+    fixture.tags = [];
+    fixture.serving = SHA.toUpperCase();
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(1);
+  });
+
+  it("still sees an existing tag when the recorded commit differs in case", async () => {
+    fixture.tags = [{ name: "v2026.08.19", sha: SHA.toUpperCase() }];
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(0);
+    expect(result.stdout).toContain("already tagged");
+  });
+});
+
+describe("an unusable instant is undecidable, not a failure", () => {
+  // Exit 2 rather than 1, and the difference is visible in the output: the
+  // generic failure path prints the manual recovery for a production deploy,
+  // which is misleading advice when the deploy was fine and the input was not.
+  it("exits 2 and prints no deploy recovery", async () => {
+    fixture.tags = [];
+    const result = await run({ RELEASE_TAG_NOW: "banana" });
+    expect(result.status).toBe(2);
+    expect(result.stderr).not.toContain("Re-run failed jobs");
+    expect(posts("/git/tags")).toHaveLength(0);
+  });
+
+  it("falls back to the real clock when it is absent", async () => {
+    fixture.tags = [];
+    const result = await run({ RELEASE_TAG_NOW: undefined });
+    expect(result.status).toBe(0);
+    const name = (posts("/git/tags")[0] as { tag: string }).tag;
+    expect(name).toMatch(/^v\d{4}\.\d{2}\.\d{2}(\.\d+)?$/);
+  });
+});
+
+describe("odd tag names in the repository", () => {
+  // A `.0` or a trailing dot is not a name this ever produces, so it must not
+  // be counted as one. Number() would happily read both and hand back a name
+  // nothing else would ever generate.
+  it.each([
+    ["v2026.08.19.0"],
+    ["v2026.08.19."],
+    ["v2026.08.19.01"],
+    ["v2026.08.19.x"],
+  ])("ignores %s when numbering", async (odd) => {
+    fixture.tags = [{ name: odd, sha: OTHER_SHA }];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+  });
+
+  it("survives a tag entry whose commit is missing", async () => {
+    fixture.tags = [{ name: "v2026.08.19", sha: null as unknown as string }];
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.2" });
+  });
+});
+
 describe("it does not reach the real network", () => {
   // The containment claim, asserted rather than assumed. Every request the
   // subject made during this suite went to the loopback server above; if the

@@ -75,10 +75,51 @@ export function readEnv(env) {
     token,
     versionUrl,
     // Injected so a test can put the clock somewhere the local zone and UTC
-    // disagree. spawnSync cannot freeze Date.now(), and a timezone assertion
-    // that depends on the hour the suite happens to run passes by luck.
-    now: env["RELEASE_TAG_NOW"] ? Number(env["RELEASE_TAG_NOW"]) : Date.now(),
+    // disagree. A child process cannot have its clock frozen from here, and a
+    // timezone assertion that depends on the hour the suite happens to run
+    // passes by luck.
+    now: readInstant(env["RELEASE_TAG_NOW"]),
   };
+}
+
+/**
+ * The instant to date the release from.
+ *
+ * An unusable value is exit 2, not exit 1. Left unchecked it reaches
+ * `toISOString`, which throws a plain RangeError, so the process took the
+ * generic failure path and printed the manual recovery for a production deploy
+ * that was fine. "Could not decide" and "decided and failed" are different
+ * states and the exit code is the only thing that says which.
+ */
+function readInstant(raw) {
+  if (raw === undefined || raw.trim() === "") return Date.now();
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) {
+    throw new Fatal(
+      `nothing to decide with: RELEASE_TAG_NOW is not a number`,
+      2,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Hex shas compared case-insensitively.
+ *
+ * Everything in play emits lowercase today, so this is not fixing a live bug.
+ * It is removing a class of silent wrong answer: an equality that fails on case
+ * would decide "this commit is not tagged yet" and mint a second name for the
+ * same commit, which is exactly the outcome the idempotency rule exists to
+ * prevent, and nothing would report an error. The build stamp itself
+ * lowercases before validating, so being stricter here than the source is
+ * indefensible.
+ */
+function sameCommit(a, b) {
+  return (
+    typeof a === "string" &&
+    typeof b === "string" &&
+    a.toLowerCase() === b.toLowerCase()
+  );
 }
 
 /**
@@ -213,7 +254,8 @@ async function servedCommit(cfg) {
   } catch {
     throw new Fatal("build stamp did not answer JSON", 2);
   }
-  const commit = typeof payload?.commit === "string" ? payload.commit : "";
+  const commit =
+    typeof payload?.commit === "string" ? payload.commit.toLowerCase() : "";
   if (!/^[0-9a-f]{40}$/.test(commit)) {
     throw new Fatal("build stamp carries no commit", 2);
   }
@@ -283,7 +325,7 @@ export async function run(env, log, errorLog) {
   const cfg = readEnv(env);
 
   const serving = await servedCommit(cfg);
-  if (serving !== cfg.sha) {
+  if (!sameCommit(serving, cfg.sha)) {
     log(
       `production is serving ${serving}, not ${cfg.sha}: nothing to name. ` +
         `This deploy did not reach production.`,
@@ -293,7 +335,7 @@ export async function run(env, log, errorLog) {
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const tags = await allTags(cfg);
-    const already = tags.find((tag) => tag.commit === cfg.sha);
+    const already = tags.find((tag) => sameCommit(tag.commit, cfg.sha));
     if (already !== undefined) {
       log(`${cfg.sha} is already tagged ${already.name}: nothing to do`);
       return 0;

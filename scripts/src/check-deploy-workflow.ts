@@ -101,7 +101,13 @@ export function checkWorkflow(source: string): {
 
   for (const [name, job] of Object.entries(jobs)) {
     const entries = permissionEntries(job?.permissions);
-    const holdsHostingKey = strings(job?.steps).some((text) =>
+    // THE WHOLE JOB, not only its steps. A job-level `env:` block holds a
+    // secret just as effectively as a step-level one and does not live under
+    // `steps`, so a scan of `steps` alone accepted the exact arrangement this
+    // file exists to refuse. Proven before it was fixed: a workflow with the
+    // hosting key in `jobs.tag.env` and `contents: write` on that same job
+    // returned zero failures. (review: CodeRabbit)
+    const holdsHostingKey = strings(job).some((text) =>
       text.includes(HOSTING_SECRET),
     );
     const writes = entries.filter(([, level]) => level === "write");
@@ -142,6 +148,22 @@ export function checkWorkflow(source: string): {
     }
   }
 
+  if (deploy !== undefined) {
+    // The guard that stops a manual run on a feature branch from shipping to
+    // production. `workflow_dispatch` lets the caller pick any ref and the
+    // deploy pins the host to that ref's commit, so without this the "Run
+    // workflow" button is a one-click production release of whatever branch is
+    // selected. It lives in the same file as the permission split and is just
+    // as invisible to every other check. (review: CodeRabbit)
+    const guard = String(deploy.if ?? "");
+    if (!guard.includes("refs/heads/main")) {
+      add(
+        "the deploy job only runs on the default branch",
+        `expected a condition naming refs/heads/main, found ${guard || "(absent)"}`,
+      );
+    }
+  }
+
   const tag = jobs["tag"];
   if (tag !== undefined) {
     const entries = permissionEntries(tag.permissions);
@@ -154,7 +176,7 @@ export function checkWorkflow(source: string): {
 
     // It should hold nothing but the workflow's own token. A secret appearing
     // here is a secret in a job that can write to this repository.
-    const secrets = strings(tag.steps)
+    const secrets = strings(tag)
       .flatMap((text) => [...text.matchAll(/secrets\.([A-Za-z0-9_]+)/g)])
       .map((match) => match[1]);
     const foreign = secrets.filter((name) => name !== "GITHUB_TOKEN");

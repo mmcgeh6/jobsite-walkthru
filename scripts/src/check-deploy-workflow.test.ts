@@ -32,6 +32,7 @@ permissions:
   contents: read
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
     steps:
@@ -83,9 +84,11 @@ describe("it catches the split being undone", () => {
   it("refuses write access on the job that holds the hosting key", () => {
     const broken = SOUND.replace(
       `  deploy:
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read`,
       `  deploy:
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write`,
     );
@@ -97,10 +100,12 @@ describe("it catches the split being undone", () => {
   it("refuses a deploying job that inherits its permissions", () => {
     const broken = SOUND.replace(
       `  deploy:
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
 `,
       `  deploy:
+    if: github.ref == 'refs/heads/main'
 `,
     );
     expect(rules(broken)).toContain(
@@ -135,6 +140,79 @@ describe("it catches the split being undone", () => {
       - uses: actions/checkout@v4`,
     );
     expect(rules(broken)).toContain("the tag job holds no other secret");
+  });
+});
+
+describe("it catches the hosting key moving somewhere else", () => {
+  // PROVEN BEFORE IT WAS FIXED: this exact workflow returned zero failures,
+  // because the scan read `steps` only. A job-level env block holds the key
+  // just as effectively and sits outside `steps`, so the gate that exists to
+  // refuse the combination accepted it.
+  it("refuses the hosting key in a job-level env, not only in a step", () => {
+    const broken = SOUND.replace(
+      `    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4`,
+      `    permissions:
+      contents: write
+    env:
+      RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4`,
+    );
+    const found = rules(broken);
+    expect(found).toContain(
+      "the deploying job cannot write to this repository",
+    );
+    expect(found).toContain("the tag job holds no other secret");
+  });
+
+  it("refuses the hosting key in a job-level env on the deploy job too", () => {
+    const broken = SOUND.replace(
+      `    permissions:
+      contents: read
+    steps:`,
+      `    permissions:
+      contents: write
+    env:
+      RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+    steps:`,
+    );
+    // The fixture really did change, so a silently failed replacement cannot
+    // make this pass by leaving a sound workflow in place.
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain(
+      "the deploying job cannot write to this repository",
+    );
+  });
+});
+
+describe("it catches the deploy job losing its branch guard", () => {
+  // `workflow_dispatch` lets the caller pick any ref, and the deploy pins the
+  // host to that ref's commit. Without this condition the "Run workflow" button
+  // is a one-click production release of whichever branch is selected.
+  it("refuses a deploy job with no condition", () => {
+    const broken = SOUND.replace(
+      `  deploy:
+    if: github.ref == 'refs/heads/main'
+    permissions:`,
+      `  deploy:
+    if: always()
+    permissions:`,
+    );
+    expect(rules(broken)).toContain(
+      "the deploy job only runs on the default branch",
+    );
+  });
+
+  it("accepts the committed spelling of the guard", () => {
+    // The committed fixture already carries it, so this asserts the rule does
+    // not fire on the shape the repository actually has.
+    const withGuard = SOUND;
+    expect(rules(withGuard)).not.toContain(
+      "the deploy job only runs on the default branch",
+    );
   });
 });
 
@@ -268,12 +346,12 @@ describe("a run that checked nothing is not a pass", () => {
       writeFileSync(
         path.join(dir, ".github/workflows/deploy.yml"),
         SOUND.replace(
-          `  deploy:
-    permissions:
-      contents: read`,
-          `  deploy:
-    permissions:
-      contents: write`,
+          `    permissions:
+      contents: read
+    steps:`,
+          `    permissions:
+      contents: write
+    steps:`,
         ),
       );
       expect(main(dir, () => {})).toBe(1);
