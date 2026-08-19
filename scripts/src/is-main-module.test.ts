@@ -153,6 +153,7 @@ describe("isMainModule", () => {
  * said something the assertions do not check.
  */
 const GUARDED_ENTRY_POINTS = [
+  "check-deploy-workflow.ts",
   "check-docs-hygiene.ts",
   "check-migrations.ts",
   "check-render-config.ts",

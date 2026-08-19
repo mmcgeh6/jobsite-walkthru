@@ -1,0 +1,387 @@
+#!/usr/bin/env node
+/**
+ * Names a production release: an annotated tag `vYYYY.MM.DD[.N]` on the commit
+ * that just reached production.
+ *
+ * Run by the `tag` job in `.github/workflows/deploy.yml`, which is a SEPARATE
+ * job from the one that deploys. That separation is the security property and
+ * not organisation: the deploy job holds a key with full access to the hosting
+ * account, this one holds permission to write to the repository, and neither
+ * should be able to do the other's job. For the same reason this file has no
+ * dependencies and runs under bare `node`: `pnpm install` executes dependency
+ * lifecycle scripts, and this is the one job where that would run alongside a
+ * write-scoped credential.
+ *
+ * Everything it needs comes from the environment, so the whole thing is
+ * testable against a loopback server with no network:
+ *
+ *   GITHUB_API_URL       api base, set on every runner
+ *   GITHUB_REPOSITORY    "owner/name"
+ *   GITHUB_SHA           the commit the host was pinned to
+ *   GITHUB_TOKEN         the workflow token, contents: write
+ *   VERSION_URL          the deployed build stamp endpoint
+ *   RELEASE_TAG_NOW      optional epoch ms, for tests only
+ *
+ * Exit codes, and the difference between them is the point:
+ *   0  a tag was created, or one already existed, or production is not serving
+ *      this commit so there is nothing to name
+ *   1  something failed that should stop the run
+ *   2  nothing could be decided at all (a required variable is missing, or the
+ *      build stamp is unreachable). A gate that cannot run must not look like
+ *      a gate that passed.
+ */
+
+import { realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const UA = "tme-release-tagger";
+
+class Fatal extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Everything this needs, or a clear reason it cannot start. */
+export function readEnv(env) {
+  const missing = [];
+  const get = (name) => {
+    const value = (env[name] ?? "").trim();
+    if (value === "") missing.push(name);
+    return value;
+  };
+  const apiUrl = (env["GITHUB_API_URL"] ?? "https://api.github.com").trim();
+  const repository = get("GITHUB_REPOSITORY");
+  const sha = get("GITHUB_SHA");
+  const token = get("GITHUB_TOKEN");
+  const versionUrl = get("VERSION_URL");
+  if (missing.length > 0) {
+    throw new Fatal(`nothing to decide with: ${missing.join(", ")} not set`, 2);
+  }
+  const slash = repository.indexOf("/");
+  if (slash <= 0 || slash === repository.length - 1) {
+    throw new Fatal(
+      `nothing to decide with: GITHUB_REPOSITORY is not owner/name`,
+      2,
+    );
+  }
+  return {
+    apiUrl: apiUrl.replace(/\/+$/, ""),
+    owner: repository.slice(0, slash),
+    repo: repository.slice(slash + 1),
+    sha,
+    token,
+    versionUrl,
+    // Injected so a test can put the clock somewhere the local zone and UTC
+    // disagree. spawnSync cannot freeze Date.now(), and a timezone assertion
+    // that depends on the hour the suite happens to run passes by luck.
+    now: env["RELEASE_TAG_NOW"] ? Number(env["RELEASE_TAG_NOW"]) : Date.now(),
+  };
+}
+
+/**
+ * UTC, always, and computed once.
+ *
+ * `toISOString` is UTC by definition; the local getters are not. A tag named
+ * from a local date is wrong for anyone reading it from another zone, and the
+ * client is in Houston while the runner is not.
+ */
+export function utcDate(now) {
+  return new Date(now).toISOString().slice(0, 10).replace(/-/g, ".");
+}
+
+/**
+ * The next free name for a date.
+ *
+ * ONE ABOVE THE HIGHEST, never the lowest free slot, and the difference is not
+ * cosmetic. Suppose `.2` was created and then deleted, by a human cleaning up a
+ * mistake, while `.3` survives. Lowest-free hands out `.2` again: a name that
+ * already meant a different commit, now pointing at a later one, and created
+ * after `.3`, so the names stop sorting in deploy order. Sorting in deploy
+ * order is the only job this name has.
+ *
+ * The same trap in its worst form: if the BARE name is deleted while `.2`
+ * survives, lowest-free gives the day's last deploy the name every reader
+ * parses as its first.
+ */
+export function nextTagName(date, existingNames) {
+  const base = `v${date}`;
+  let highest = 0;
+  for (const name of existingNames) {
+    if (name === base) {
+      highest = Math.max(highest, 1);
+      continue;
+    }
+    if (!name.startsWith(`${base}.`)) continue;
+    const suffix = name.slice(base.length + 1);
+    // Plain decimals only. `01` and `1e1` would both parse as a number and
+    // then render back as a name nothing else would ever produce.
+    if (!/^[1-9][0-9]*$/.test(suffix)) continue;
+    highest = Math.max(highest, Number(suffix));
+  }
+  return highest === 0 ? base : `${base}.${highest + 1}`;
+}
+
+async function api(cfg, method, path, body) {
+  const response = await fetch(`${cfg.apiUrl}${path}`, {
+    method,
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${cfg.token}`,
+      "user-agent": UA,
+      "x-github-api-version": "2022-11-28",
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await response.text();
+  let json;
+  try {
+    json = text === "" ? null : JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: response.status, body: json, text };
+}
+
+/**
+ * Every tag in the repository, with the COMMIT each one points at.
+ *
+ * This endpoint rather than `git/matching-refs` or `git/ref`, and the choice is
+ * measured rather than stylistic. For an ANNOTATED tag, which is what this
+ * creates, the ref endpoints answer with the tag OBJECT's sha:
+ *
+ *   tag v2.55.0   /repos/../tags   -> e9019fca   (the commit)
+ *                 /git/ref/tags/.. -> 5ce91c05   (the tag object)
+ *
+ * So a "does this commit already have a tag" check built on the ref endpoints
+ * compares two things that can never be equal, always decides "not tagged", and
+ * mints a fresh name on every re-run. This endpoint dereferences.
+ *
+ * It is paginated at 100, and this walks every page. One request today; a
+ * handful after a year of daily deploys. Reading only the first page would
+ * start silently mis-numbering on the 101st tag.
+ */
+async function allTags(cfg) {
+  const tags = [];
+  for (let page = 1; ; page += 1) {
+    const result = await api(
+      cfg,
+      "GET",
+      `/repos/${cfg.owner}/${cfg.repo}/tags?per_page=100&page=${page}`,
+    );
+    if (result.status !== 200) {
+      throw new Fatal(
+        `could not list tags: HTTP ${result.status} ${result.text.slice(0, 200)}`,
+        1,
+      );
+    }
+    const batch = Array.isArray(result.body) ? result.body : [];
+    for (const tag of batch) {
+      tags.push({ name: tag?.name ?? "", commit: tag?.commit?.sha ?? "" });
+    }
+    if (batch.length < 100) return tags;
+  }
+}
+
+/**
+ * Did this commit actually reach production?
+ *
+ * Asked of the deployed build stamp rather than inferred from a job output.
+ * A job output says a deploy step exited zero; this says the commit answered a
+ * request. It also survives a re-run, where a dependent job can be handed the
+ * PREVIOUS attempt's outputs (actions/runner#2598) and a carried flag becomes a
+ * lie about the attempt actually running.
+ */
+async function servedCommit(cfg) {
+  let response;
+  try {
+    response = await fetch(cfg.versionUrl, {
+      headers: { accept: "application/json", "user-agent": UA },
+    });
+  } catch (err) {
+    throw new Fatal(`build stamp unreachable: ${err.message}`, 2);
+  }
+  if (response.status !== 200) {
+    throw new Fatal(`build stamp answered HTTP ${response.status}`, 2);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(await response.text());
+  } catch {
+    throw new Fatal("build stamp did not answer JSON", 2);
+  }
+  const commit = typeof payload?.commit === "string" ? payload.commit : "";
+  if (!/^[0-9a-f]{40}$/.test(commit)) {
+    throw new Fatal("build stamp carries no commit", 2);
+  }
+  return commit;
+}
+
+/** The annotated tag object, then the ref that points at it. */
+async function createTag(cfg, name, log) {
+  const tagObject = await api(
+    cfg,
+    "POST",
+    `/repos/${cfg.owner}/${cfg.repo}/git/tags`,
+    {
+      tag: name,
+      message: `Production release ${name}\n\nCommit ${cfg.sha}`,
+      object: cfg.sha,
+      type: "commit",
+      tagger: {
+        name: "github-actions[bot]",
+        email: "41898282+github-actions[bot]@users.noreply.github.com",
+        date: new Date(cfg.now).toISOString(),
+      },
+    },
+  );
+  if (tagObject.status !== 201) {
+    throw new Fatal(
+      `could not create the tag object: HTTP ${tagObject.status} ${tagObject.text.slice(0, 200)}`,
+      1,
+    );
+  }
+  const objectSha = tagObject.body?.sha;
+  if (typeof objectSha !== "string" || objectSha === "") {
+    throw new Fatal("the tag object came back with no sha", 1);
+  }
+  // The ref points at the TAG OBJECT. Pointing it at the commit instead
+  // produces a lightweight tag that satisfies every "is there a tag" check and
+  // is not the annotated tag the record specifies.
+  const ref = await api(
+    cfg,
+    "POST",
+    `/repos/${cfg.owner}/${cfg.repo}/git/refs`,
+    {
+      ref: `refs/tags/${name}`,
+      sha: objectSha,
+    },
+  );
+  if (ref.status === 201) {
+    log(`tagged ${cfg.sha} as ${name}`);
+    return "created";
+  }
+  // A refusal because the name is taken is a race worth surviving: somebody
+  // created it between the read and the write. Anything else that comes back
+  // 422 is a real error (a malformed ref name, a bad object sha) and must not
+  // be swallowed as "somebody beat me to it".
+  const message = String(ref.body?.message ?? ref.text ?? "");
+  const taken =
+    ref.status === 409 ||
+    (ref.status === 422 && /already exists/i.test(message));
+  if (taken) return "taken";
+  throw new Fatal(
+    `could not create the ref: HTTP ${ref.status} ${ref.text.slice(0, 200)}`,
+    1,
+  );
+}
+
+export async function run(env, log, errorLog) {
+  const cfg = readEnv(env);
+
+  const serving = await servedCommit(cfg);
+  if (serving !== cfg.sha) {
+    log(
+      `production is serving ${serving}, not ${cfg.sha}: nothing to name. ` +
+        `This deploy did not reach production.`,
+    );
+    return 0;
+  }
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const tags = await allTags(cfg);
+    const already = tags.find((tag) => tag.commit === cfg.sha);
+    if (already !== undefined) {
+      log(`${cfg.sha} is already tagged ${already.name}: nothing to do`);
+      return 0;
+    }
+    const name = nextTagName(
+      utcDate(cfg.now),
+      tags.map((tag) => tag.name),
+    );
+    const outcome = await createTag(cfg, name, log);
+    if (outcome === "created") return 0;
+    errorLog(
+      `${name} was taken while this ran; recomputing (attempt ${attempt})`,
+    );
+  }
+  throw new Fatal("lost the race for a tag name three times", 1);
+}
+
+/**
+ * The recovery a human needs, printed at the moment they need it.
+ *
+ * A deploy that succeeded while its tag did not leaves production correct and
+ * the record wrong. The obvious button, "Re-run failed jobs", is the WRONG move
+ * here: the deploy job is red too, so it would re-deploy production, migration
+ * and all.
+ */
+function printRecovery(env, errorLog) {
+  const repository = env["GITHUB_REPOSITORY"] ?? "OWNER/REPO";
+  const sha = env["GITHUB_SHA"] ?? "COMMIT";
+  errorLog("");
+  errorLog("Production may have changed without being named.");
+  errorLog("Do NOT use 'Re-run failed jobs': that re-deploys production.");
+  errorLog("To name it by hand, with NAME as the next free vYYYY.MM.DD[.N]:");
+  errorLog("");
+  errorLog(
+    `  git fetch --tags && git tag -a NAME ${sha} -m "Production release NAME"`,
+  );
+  errorLog(`  git push origin refs/tags/NAME   # repository ${repository}`);
+  errorLog("");
+}
+
+/**
+ * Whether node was asked to run THIS file.
+ *
+ * The same shape as `scripts/src/is-main-module.ts`, written out rather than
+ * imported because that module is TypeScript and this file runs under bare
+ * node. Both halves matter and both are recorded there:
+ *
+ * - REALPATH BOTH SIDES. Node resolves symlinks when it derives
+ *   `import.meta.url` and leaves `process.argv[1]` exactly as typed, so the two
+ *   disagree the moment any component of the path is a symlink. The condition
+ *   is then false, `main` never runs, and the process prints nothing and exits
+ *   0. That was measured on another gate here, reached through a symlink.
+ * - FALL BACK TO THE UNRESOLVED COMPARISON, never to false. `realpathSync`
+ *   throws if the path is gone, and returning false there is the same defect
+ *   arrived at differently: a step that decides not to run is a step that exits
+ *   0 having done nothing.
+ */
+function isMainModule(moduleUrl, argv) {
+  const entry = argv[1];
+  if (!entry) return false;
+  let self;
+  try {
+    self = fileURLToPath(moduleUrl);
+  } catch {
+    return false;
+  }
+  const resolved = path.resolve(entry);
+  try {
+    return realpathSync(self) === realpathSync(resolved);
+  } catch {
+    return self === resolved;
+  }
+}
+
+if (isMainModule(import.meta.url, process.argv)) {
+  try {
+    process.exitCode = await run(
+      process.env,
+      (line) => console.log(line),
+      (line) => console.error(line),
+    );
+  } catch (err) {
+    console.error(`release-tag: ${err.message}`);
+    if (err instanceof Fatal && err.code === 2) {
+      process.exitCode = 2;
+    } else {
+      printRecovery(process.env, (line) => console.error(line));
+      process.exitCode = 1;
+    }
+  }
+}

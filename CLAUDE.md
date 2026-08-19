@@ -31,22 +31,23 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command                                                    | What it does                                                                                   | Needs .env                                     |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `pnpm run typecheck`                                       | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                             |
-| `pnpm run test`                                            | Run vitest across every package that defines a test                                            | no                                             |
-| `pnpm run build`                                           | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                                    | Prettier check (runs in CI; required to merge)                                                 | no                                             |
-| `pnpm -w run format`                                       | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                             |
-| `./scripts/dev-api.sh`                                     | Build + run the API locally                                                                    | yes                                            |
-| `./scripts/dev-web.sh`                                     | Run the Vite dev server                                                                        | yes                                            |
-| `./scripts/db-push.sh`                                     | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                            |
-| `./scripts/db-migrate.sh`                                  | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                            |
-| `pnpm --filter @workspace/db run generate`                 | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen`            | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                             |
-| `pnpm --filter @workspace/scripts run check:migrations`    | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                             |
-| `pnpm --filter @workspace/scripts run check:render-config` | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                             |
-| `pnpm --filter @workspace/scripts run check:docs-hygiene`  | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                             |
+| Command                                                      | What it does                                                                                   | Needs .env                                     |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `pnpm run typecheck`                                         | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                             |
+| `pnpm run test`                                              | Run vitest across every package that defines a test                                            | no                                             |
+| `pnpm run build`                                             | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | yes (frontend build reads `PORT`+`BASE_PATH`)  |
+| `pnpm run format:check`                                      | Prettier check (runs in CI; required to merge)                                                 | no                                             |
+| `pnpm -w run format`                                         | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                             |
+| `./scripts/dev-api.sh`                                       | Build + run the API locally                                                                    | yes                                            |
+| `./scripts/dev-web.sh`                                       | Run the Vite dev server                                                                        | yes                                            |
+| `./scripts/db-push.sh`                                       | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                            |
+| `./scripts/db-migrate.sh`                                    | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                            |
+| `pnpm --filter @workspace/db run generate`                   | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
+| `pnpm --filter @workspace/api-spec run codegen`              | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                             |
+| `pnpm --filter @workspace/scripts run check:migrations`      | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                             |
+| `pnpm --filter @workspace/scripts run check:render-config`   | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                             |
+| `pnpm --filter @workspace/scripts run check:docs-hygiene`    | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                             |
+| `pnpm --filter @workspace/scripts run check:deploy-workflow` | The deploy workflow's permission split: the job with the hosting key cannot write to the repo  | no                                             |
 
 **Manual gates, not in CI.** Some checks cannot run under `pnpm run test`, each
 because it needs something deliberately absent from the repo. They are easy to
@@ -108,7 +109,7 @@ passes on a file that has drifted from production; whether the two agree is
 answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then four gates for artifacts a compiler cannot check: the committed
+every PR, then five gates for artifacts a compiler cannot check: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
 `render.yaml` must be structurally sound, and committed documentation must be
 readable off the machine that wrote it (no path into somebody's home directory,
@@ -655,17 +656,49 @@ Three separate things, and conflating them is the mistake this section exists to
 prevent. The full reasoning is in
 [docs/adr/0002-versioning-and-release-identity.md](./docs/adr/0002-versioning-and-release-identity.md).
 
-| Question                  | Answer                            | Written by                         | Today             |
-| ------------------------- | --------------------------------- | ---------------------------------- | ----------------- |
-| What is a release called? | a dated tag, `vYYYY.MM.DD[.N]`    | the deploy, once the API is live   | **not built yet** |
-| What is running?          | the commit, at `GET /api/version` | the host, already                  | live              |
-| What changed?             | `CHANGELOG.md`                    | `git-cliff`, run in a pull request | live              |
+| Question                  | Answer                            | Written by                         | Today |
+| ------------------------- | --------------------------------- | ---------------------------------- | ----- |
+| What is a release called? | a dated tag, `vYYYY.MM.DD[.N]`    | the `tag` job in `deploy.yml`      | live  |
+| What is running?          | the commit, at `GET /api/version` | the host, already                  | live  |
+| What changed?             | `CHANGELOG.md`                    | `git-cliff`, run in a pull request | live  |
 
-**Tagging is decided but NOT implemented.** There are no tags in this repository,
-`deploy.yml` has no tagging step, and it holds `contents: read`, which cannot push
-one. That row describes the decision recorded in the ADR, not today's behaviour,
-and this file is otherwise operational facts only. Do not rely on a tag as a
-rollback anchor until that step lands.
+**A tag means the commit SERVED production, and nothing more.** The `tag` job
+asks `GET /api/version` whether the commit being deployed is the one answering,
+and names it only if so. That is a stronger claim than a deploy step exiting
+zero, and it survives a re-run, where a dependent job can be handed a previous
+attempt's outputs.
+
+**It does NOT mean the schema is unchanged.** The migration runs before the new
+image goes live, so a deploy can migrate the database and then fail to start,
+which `render-deploy.sh` reports as a failure. Production is changed and no tag
+is written. No gating choice available closes that, and the migration window is
+the entry under Deploys, not this one.
+
+**A tagged name is never reused, and numbering is one above the highest**, never
+the lowest free slot. If `.2` were deleted while `.3` survived, lowest-free would
+hand `.2` back out: a name that already meant a different commit, now pointing at
+a later one, and created after `.3`, so the names would stop sorting in deploy
+order. `scripts/src/release-tag.test.ts` pins this.
+
+**A commit that shipped may still carry no tag.** Actions concurrency keeps at
+most one pending run, so a third rapid merge cancels the pending one and its code
+ships inside a later run. "Tagged" implies "reached production"; the converse is
+false. A host-side redeploy or a blueprint apply also changes production without
+producing a tag.
+
+**If the tag job goes red, do NOT press "Re-run failed jobs".** In the case that
+produces it, the deploy job is red too, so that button re-deploys production,
+migration and all. The job prints the two commands that name the release by hand;
+use those. The same button is also reported to hand a dependent job the previous
+attempt's outputs.
+
+**The permission split in `deploy.yml` is load-bearing and gated.** The job that
+holds the hosting key is `contents: read`; a separate job holds `contents: write`
+and no other secret, checks out without persisting credentials, and runs bare
+`node` with no install, because installing runs dependency lifecycle scripts in
+the one job that can write to this repository.
+`pnpm --filter @workspace/scripts run check:deploy-workflow` fails if any of that
+is undone, and it runs in CI.
 
 **No SemVer for releases.** Nothing consumes this as a dependency, so a
 major/minor/patch decision would carry no information. `openapi.yaml` keeps its

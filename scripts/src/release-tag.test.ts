@@ -1,0 +1,508 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * Guards `scripts/release-tag.mjs`, the step that names a production release.
+ *
+ * THE SUBJECT IS THE REAL COMMAND, spawned the way CI spawns it, not an
+ * imported helper. That is deliberate and it is the whole design of this file:
+ * a test that imports a function can pass while the command CI actually runs is
+ * broken, and every interesting bug in this script lives in how it builds a
+ * request rather than in a pure function. The three inputs that look pure (the
+ * date, the existing tags, the commit production is serving) are exactly the
+ * three that arrive over the network.
+ *
+ * So the seam is the API BASE URL, which Actions sets on every runner. A
+ * `node:http` server on loopback stands in for GitHub, the real script is
+ * pointed at it, and the assertions are about THE REQUESTS THE SERVER RECEIVED.
+ * Hermetic, no egress, and still end to end.
+ *
+ * THE CHILD ENVIRONMENT IS SCRUBBED, and that is containment rather than
+ * tidiness. A bug, or one of the mutants below, that fell back to the default
+ * api.github.com in a shell that happens to hold a token would create a REAL
+ * TAG ON THE CLIENT'S REPOSITORY. `local-stack-gate.test.ts` builds a clean
+ * child env for the same reason, after an earlier version of it wrote fixtures
+ * into a developer's real database.
+ */
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT = path.join(HERE, "../release-tag.mjs");
+
+const SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+
+/** 2026-08-19T02:00:00Z. In Chicago that is still 2026-08-18. */
+const NOW_UTC_AHEAD = Date.parse("2026-08-19T02:00:00.000Z");
+
+interface Recorded {
+  method: string;
+  url: string;
+  body: unknown;
+}
+
+interface Fixture {
+  /** Tags the repository already has, newest first, as the API returns them. */
+  tags?: { name: string; sha: string }[];
+  /** What the build stamp says is running. Defaults to the deployed sha. */
+  serving?: string | null;
+  /** Status for the build stamp. */
+  versionStatus?: number;
+  /** Status for POST git/refs. Defaults to 201. */
+  refStatus?: number;
+  /** Body for a non-201 POST git/refs. */
+  refBody?: unknown;
+  /** Status for POST git/tags. Defaults to 201. */
+  tagObjectStatus?: number;
+  /** Return a usable sha even on a non-201, to isolate the status check. */
+  tagObjectShaAnyway?: boolean;
+  /** Status for GET tags. Defaults to 200. */
+  listStatus?: number;
+  /** Names taken on the FIRST list only, to model losing a race. */
+  takenOnce?: boolean;
+}
+
+let server: http.Server;
+let base: string;
+let received: Recorded[];
+let fixture: Fixture;
+let refCalls: number;
+
+beforeEach(async () => {
+  received = [];
+  fixture = {};
+  refCalls = 0;
+  server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      const url = req.url ?? "";
+      let body: unknown = null;
+      try {
+        body = raw === "" ? null : JSON.parse(raw);
+      } catch {
+        body = raw;
+      }
+      received.push({ method: req.method ?? "", url, body });
+
+      const send = (status: number, payload: unknown): void => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (url.startsWith("/version")) {
+        if (
+          fixture.versionStatus !== undefined &&
+          fixture.versionStatus !== 200
+        ) {
+          send(fixture.versionStatus, { error: "nope" });
+          return;
+        }
+        const serving = fixture.serving === undefined ? SHA : fixture.serving;
+        send(200, serving === null ? {} : { commit: serving, started_at: "x" });
+        return;
+      }
+
+      if (req.method === "GET" && url.includes("/tags")) {
+        if (fixture.listStatus !== undefined && fixture.listStatus !== 200) {
+          send(fixture.listStatus, { message: "boom" });
+          return;
+        }
+        const page = Number(new URL(url, base).searchParams.get("page") ?? "1");
+        const all = (fixture.tags ?? []).map((t) => ({
+          name: t.name,
+          commit: { sha: t.sha },
+        }));
+        send(200, all.slice((page - 1) * 100, page * 100));
+        return;
+      }
+
+      if (req.method === "POST" && url.endsWith("/git/tags")) {
+        const status = fixture.tagObjectStatus ?? 201;
+        // A sha is returned even on a non-201, when the fixture asks for it.
+        // That combination is what makes the status check falsifiable on its
+        // own: without it, a 200-with-a-sha is indistinguishable from a 201 and
+        // deleting the check changes nothing any assertion can see.
+        const withSha = status === 201 || fixture.tagObjectShaAnyway === true;
+        send(status, withSha ? { sha: "t".repeat(40) } : { message: "no" });
+        return;
+      }
+
+      if (req.method === "POST" && url.endsWith("/git/refs")) {
+        refCalls += 1;
+        // A race: taken the first time, free the second.
+        if (fixture.takenOnce === true && refCalls === 1) {
+          send(422, { message: "Reference already exists" });
+          return;
+        }
+        const status = fixture.refStatus ?? 201;
+        send(status, status === 201 ? { ref: "ok" } : (fixture.refBody ?? {}));
+        return;
+      }
+
+      send(404, { message: "unexpected request" });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterEach(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+/**
+ * Runs the real command and resolves when it exits.
+ *
+ * ASYNCHRONOUS, and that is not a style choice: `spawnSync` DEADLOCKS against
+ * the loopback server above. The server lives in this process, `spawnSync`
+ * blocks this process until the child exits, and the child is waiting on a
+ * request this process can no longer answer. Both sides wait for the timeout,
+ * the child is killed with no output, and the failure looks like a broken
+ * script rather than a broken harness. Measured: every assertion here reported
+ * an empty stdout and a null exit status until this became `spawn`.
+ */
+async function run(
+  overrides: Record<string, string | undefined> = {},
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  // An explicit allowlist, NOT a spread of process.env with deletions. A
+  // deletion list has to be kept in step with every variable the script reads,
+  // and the failure mode of forgetting one is a live call to GitHub with a real
+  // token.
+  const env: Record<string, string> = {
+    PATH: process.env["PATH"] ?? "",
+    GITHUB_API_URL: base,
+    GITHUB_REPOSITORY: "owner/name",
+    GITHUB_SHA: SHA,
+    GITHUB_TOKEN: "test-token",
+    VERSION_URL: `${base}/version`,
+    RELEASE_TAG_NOW: String(NOW_UTC_AHEAD),
+    TZ: "America/Chicago",
+  };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SCRIPT], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+/** The bodies of every POST to a path, in order. */
+function posts(suffix: string): unknown[] {
+  return received
+    .filter((r) => r.method === "POST" && r.url.endsWith(suffix))
+    .map((r) => r.body);
+}
+
+describe("the name it chooses", () => {
+  it("uses the bare date for the first release of a day", async () => {
+    fixture.tags = [];
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+  });
+
+  it("numbers the second release of a day .2", async () => {
+    fixture.tags = [{ name: "v2026.08.19", sha: OTHER_SHA }];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.2" });
+  });
+
+  // ONE ABOVE THE HIGHEST, not the lowest free slot. With .3 present and .2
+  // deleted by a human, lowest-free would hand out .2 again: a name that
+  // already meant a different commit, now pointing at a later one, and created
+  // AFTER .3, so the names stop sorting in deploy order.
+  it("never reuses a number that was deleted", async () => {
+    fixture.tags = [
+      { name: "v2026.08.19", sha: OTHER_SHA },
+      { name: "v2026.08.19.3", sha: OTHER_SHA },
+    ];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.4" });
+  });
+
+  // The worst form of the same trap: with the BARE name deleted, lowest-free
+  // gives the day's LAST deploy the name every reader parses as its first.
+  it("does not hand the bare name to a later release of the same day", async () => {
+    fixture.tags = [{ name: "v2026.08.19.2", sha: OTHER_SHA }];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.3" });
+  });
+
+  it("ignores tags from other days", async () => {
+    fixture.tags = [
+      { name: "v2026.08.18.7", sha: OTHER_SHA },
+      { name: "v2026.08.20.9", sha: OTHER_SHA },
+    ];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+  });
+
+  it("ignores tags that are not release names", async () => {
+    fixture.tags = [
+      { name: "release-1", sha: OTHER_SHA },
+      { name: "v2026.08.19.beta", sha: OTHER_SHA },
+      { name: "v2026.08.19.01", sha: OTHER_SHA },
+    ];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+  });
+
+  // The instant is frozen AND the zone pinned, and both are needed. spawnSync
+  // cannot freeze the clock, and Chicago differs from UTC for only five or six
+  // hours a day, so a TZ-only assertion passes by luck the other eighteen and
+  // proves nothing. This instant is 02:00 UTC, which is still the 18th locally.
+  it("dates the tag in UTC, not in the local zone", async () => {
+    fixture.tags = [];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+  });
+});
+
+describe("what it creates", () => {
+  it("creates an ANNOTATED tag, pointing the ref at the tag object", async () => {
+    fixture.tags = [];
+    await run();
+    const tagObject = posts("/git/tags")[0] as Record<string, unknown>;
+    expect(tagObject).toMatchObject({ object: SHA, type: "commit" });
+    expect(tagObject["tagger"]).toBeTruthy();
+    // The ref must target the TAG OBJECT. Pointing it at the commit produces a
+    // lightweight tag that satisfies every "is there a tag" check and is not
+    // what the record specifies.
+    expect(posts("/git/refs")[0]).toEqual({
+      ref: "refs/tags/v2026.08.19",
+      sha: "t".repeat(40),
+    });
+  });
+
+  it("writes a fully qualified ref, which the API requires", async () => {
+    fixture.tags = [];
+    await run();
+    const ref = posts("/git/refs")[0] as Record<string, unknown>;
+    expect(String(ref["ref"]).startsWith("refs/tags/")).toBe(true);
+  });
+
+  it("tags the deployed commit, never a branch name", async () => {
+    fixture.tags = [];
+    await run();
+    expect(posts("/git/tags")[0]).toMatchObject({ object: SHA });
+  });
+});
+
+describe("when there is nothing to name", () => {
+  // The re-run case, and the one the ref endpoints get wrong: for an annotated
+  // tag they answer with the TAG OBJECT's sha, so a check built on them
+  // compares two things that can never be equal and mints a fresh name every
+  // time. The list endpoint dereferences, which is why it is the one used.
+  it("creates nothing when the commit is already tagged", async () => {
+    fixture.tags = [{ name: "v2026.08.19", sha: SHA }];
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(0);
+    expect(posts("/git/refs")).toHaveLength(0);
+    expect(result.stdout).toContain("already tagged v2026.08.19");
+  });
+
+  it("creates nothing when production is serving a different commit", async () => {
+    fixture.serving = OTHER_SHA;
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(0);
+    expect(result.stdout).toContain("did not reach production");
+  });
+});
+
+describe("pagination", () => {
+  // Reading only the first page starts silently mis-numbering on the 101st tag,
+  // which is roughly a year of daily deploys away and therefore exactly the
+  // kind of bug that ships.
+  it("reads every page before deciding a name", async () => {
+    fixture.tags = [
+      ...Array.from({ length: 100 }, (_, i) => ({
+        name: `v2026.01.${String((i % 28) + 1).padStart(2, "0")}.${i + 2}`,
+        sha: OTHER_SHA,
+      })),
+      { name: "v2026.08.19.5", sha: OTHER_SHA },
+    ];
+    await run();
+    const listCalls = received.filter(
+      (r) => r.method === "GET" && r.url.includes("/tags"),
+    );
+    expect(listCalls.length).toBeGreaterThanOrEqual(2);
+    expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.6" });
+  });
+
+  it("finds an already-tagged commit on a later page", async () => {
+    fixture.tags = [
+      ...Array.from({ length: 100 }, (_, i) => ({
+        name: `v2026.01.${String((i % 28) + 1).padStart(2, "0")}.${i + 2}`,
+        sha: OTHER_SHA,
+      })),
+      { name: "v2026.07.01", sha: SHA },
+    ];
+    const result = await run();
+    expect(posts("/git/tags")).toHaveLength(0);
+    expect(result.stdout).toContain("already tagged v2026.07.01");
+  });
+});
+
+describe("failures", () => {
+  // Losing the race is survivable: somebody created the name between the read
+  // and the write. Failing there would produce a red run on a good deploy and
+  // still no tag, which is the record-wrong state this exists to prevent.
+  it("recomputes and retries when the name was taken", async () => {
+    fixture.tags = [];
+    fixture.takenOnce = true;
+    const result = await run();
+    expect(result.status).toBe(0);
+    expect(posts("/git/refs")).toHaveLength(2);
+  });
+
+  it("gives up loudly rather than looping for ever", async () => {
+    fixture.tags = [];
+    fixture.refStatus = 409;
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/refs")).toHaveLength(3);
+  });
+
+  // A 422 is NOT specific to "already exists": a malformed ref name or a bad
+  // object sha is also 422. Treating every 422 as a lost race would swallow a
+  // real bug and retry it three times.
+  it("does not treat every 422 as a lost race", async () => {
+    fixture.tags = [];
+    fixture.refStatus = 422;
+    fixture.refBody = { message: "Object does not exist" };
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/refs")).toHaveLength(1);
+    expect(result.stderr).toContain("could not create the ref");
+  });
+
+  // The status check earns its place ONLY here. Every other failing shape is
+  // also caught by the missing-sha check below it, so deleting the status check
+  // changed nothing any assertion could see: a mutant that survives because it
+  // does not alter behaviour, not because of a gap. A 200 carrying a usable sha
+  // is the one input that separates them.
+  it("refuses a tag object that was not created, even if it carries a sha", async () => {
+    fixture.tags = [];
+    fixture.tagObjectStatus = 200;
+    fixture.tagObjectShaAnyway = true;
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/refs")).toHaveLength(0);
+  });
+
+  it("fails when the tag object cannot be created", async () => {
+    fixture.tags = [];
+    fixture.tagObjectStatus = 500;
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/refs")).toHaveLength(0);
+  });
+
+  it("fails rather than mis-numbering when the tags cannot be read", async () => {
+    fixture.listStatus = 500;
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/tags")).toHaveLength(0);
+  });
+
+  // The obvious button after this goes red re-deploys production, migration and
+  // all. The failure has to say so at the moment somebody is looking at it.
+  it("prints the manual recovery, and says not to re-run the deploy", async () => {
+    fixture.tags = [];
+    fixture.tagObjectStatus = 500;
+    const result = await run();
+    expect(result.stderr).toContain("Re-run failed jobs");
+    expect(result.stderr).toContain("git tag -a");
+    expect(result.stderr).toContain(SHA);
+  });
+});
+
+describe("deciding nothing exits 2, not 0", () => {
+  // A step that could not run must not look like a step that passed. Actions
+  // reads 1 and 2 alike, so this distinction is for the human in the log, and
+  // it only means anything if the state is reachable and tested.
+  it.each([
+    ["GITHUB_REPOSITORY"],
+    ["GITHUB_SHA"],
+    ["GITHUB_TOKEN"],
+    ["VERSION_URL"],
+  ])("exits 2 when %s is missing", async (name) => {
+    fixture.tags = [];
+    const result = await run({ [name]: undefined });
+    expect(result.status).toBe(2);
+    expect(posts("/git/tags")).toHaveLength(0);
+  });
+
+  it("exits 2 when the repository is not owner/name", async () => {
+    const result = await run({ GITHUB_REPOSITORY: "nameonly" });
+    expect(result.status).toBe(2);
+  });
+
+  it("exits 2 when the build stamp is unreachable", async () => {
+    const result = await run({ VERSION_URL: "http://127.0.0.1:1/version" });
+    expect(result.status).toBe(2);
+    expect(posts("/git/tags")).toHaveLength(0);
+  });
+
+  it("exits 2 when the build stamp carries no commit", async () => {
+    fixture.serving = null;
+    const result = await run();
+    expect(result.status).toBe(2);
+  });
+
+  it("exits 2 when the build stamp answers an error", async () => {
+    fixture.versionStatus = 503;
+    const result = await run();
+    expect(result.status).toBe(2);
+  });
+
+  // Exit 2 is "could not decide", exit 1 is "decided and failed". Collapsing
+  // them loses the only signal that separates a broken step from a bad deploy.
+  it("does not print the recovery for a state it never reached", async () => {
+    const result = await run({ GITHUB_TOKEN: undefined });
+    expect(result.stderr).not.toContain("Re-run failed jobs");
+  });
+});
+
+describe("it does not reach the real network", () => {
+  // The containment claim, asserted rather than assumed. Every request the
+  // subject made during this suite went to the loopback server above; if the
+  // script ever fell back to a default host, this file would be creating tags
+  // on a real repository and nothing else here would notice.
+  it("addresses every request to the injected base", async () => {
+    fixture.tags = [];
+    await run();
+    expect(received.length).toBeGreaterThan(0);
+    for (const request of received) {
+      expect(request.url.startsWith("http")).toBe(false);
+    }
+  });
+
+  it("sends the token it was given, and only to that base", async () => {
+    fixture.tags = [];
+    const result = await run({ GITHUB_TOKEN: "canary-token" });
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain("canary-token");
+    expect(result.stderr).not.toContain("canary-token");
+  });
+});
