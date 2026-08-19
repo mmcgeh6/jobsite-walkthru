@@ -42,8 +42,13 @@ on:
       - ".gitignore"
       # Repository tooling, not the running product. Changing how code is
       # reviewed or how CI runs is no reason to migrate the database and swap
-      # the live image. A workflow change that does need exercising can be run
-      # from the Actions tab with workflow_dispatch.
+      # the live image.
+      #
+      # The consequence: a change to THIS FILE ships without ever running, and
+      # first executes on the next unrelated merge. Running it by hand from the
+      # Actions tab is possible and is not free, because that path is a full
+      # production deploy: it re-runs the schema migration and swaps the live
+      # image. Exercising a workflow edit is a deliberate release, not a test.
       - ".coderabbit.yaml"
       - "cliff.toml"
       - ".prettierignore"
@@ -194,7 +199,12 @@ jobs:
     # The `skipped` guard is what `always()` then requires. The deploy job is
     # skipped entirely on any ref other than main, and without this a manual run
     # on a feature branch would try to name a deploy that never happened.
-    if: always() && needs.deploy.result != 'skipped'
+    #
+    # `github.ref` is repeated here rather than left to the deploy job's own
+    # guard. Branch safety for the job that can WRITE to this repository should
+    # be readable from that job, not inferred through a dependency two screens
+    # up, and repeating it costs nothing.
+    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     steps:

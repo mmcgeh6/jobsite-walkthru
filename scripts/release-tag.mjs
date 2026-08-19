@@ -37,10 +37,23 @@ import { fileURLToPath } from "node:url";
 
 const UA = "tme-release-tagger";
 
+/**
+ * A failure with an exit code, and with whether production may already have
+ * changed underneath it.
+ *
+ * The two are not the same question and conflating them cost the recovery
+ * banner. Exit 2 means "could not decide", which covers both a missing
+ * variable, where nothing has run and there is nothing to recover, AND an
+ * unreachable build stamp, where the deploy step completed and the smoke check
+ * passed seconds earlier. Suppressing the recovery for the second one leaves a
+ * red job, one line of output, and a changed production nobody was told to go
+ * and name.
+ */
 class Fatal extends Error {
-  constructor(message, code) {
+  constructor(message, code, productionMayHaveChanged = true) {
     super(message);
     this.code = code;
+    this.productionMayHaveChanged = productionMayHaveChanged;
   }
 }
 
@@ -58,13 +71,18 @@ export function readEnv(env) {
   const token = get("GITHUB_TOKEN");
   const versionUrl = get("VERSION_URL");
   if (missing.length > 0) {
-    throw new Fatal(`nothing to decide with: ${missing.join(", ")} not set`, 2);
+    throw new Fatal(
+      `nothing to decide with: ${missing.join(", ")} not set`,
+      2,
+      false,
+    );
   }
   const slash = repository.indexOf("/");
   if (slash <= 0 || slash === repository.length - 1) {
     throw new Fatal(
       `nothing to decide with: GITHUB_REPOSITORY is not owner/name`,
       2,
+      false,
     );
   }
   return {
@@ -79,6 +97,10 @@ export function readEnv(env) {
     // timezone assertion that depends on the hour the suite happens to run
     // passes by luck.
     now: readInstant(env["RELEASE_TAG_NOW"]),
+    // Tunable only so the tests do not sleep for real.
+    probeAttempts: Number(env["RELEASE_TAG_PROBE_ATTEMPTS"] ?? "5"),
+    probeDelayMs: Number(env["RELEASE_TAG_PROBE_DELAY_MS"] ?? "5000"),
+    probeTimeoutMs: Number(env["RELEASE_TAG_PROBE_TIMEOUT_MS"] ?? "15000"),
   };
 }
 
@@ -93,14 +115,25 @@ export function readEnv(env) {
  */
 function readInstant(raw) {
   if (raw === undefined || raw.trim() === "") return Date.now();
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) {
+  // A PLAIN DECIMAL, then a usable DATE. `Number.isFinite` alone was not
+  // enough, and reproduced the very defect the paragraph above claims to have
+  // closed: `1e30` is finite, sails through, and throws a plain RangeError at
+  // `toISOString`, which lands on the generic failure path and prints recovery
+  // instructions for a production deploy that was fine. `Number` also reads
+  // `0x10` as 16, which would date a release 1970.
+  const trimmed = raw.trim();
+  const usable =
+    /^[0-9]+$/.test(trimmed) &&
+    Number.isSafeInteger(Number(trimmed)) &&
+    !Number.isNaN(new Date(Number(trimmed)).getTime());
+  if (!usable) {
     throw new Fatal(
-      `nothing to decide with: RELEASE_TAG_NOW is not a number`,
+      `nothing to decide with: RELEASE_TAG_NOW is not a usable instant`,
       2,
+      false,
     );
   }
-  return parsed;
+  return Number(trimmed);
 }
 
 /**
@@ -219,7 +252,17 @@ async function allTags(cfg) {
         1,
       );
     }
-    const batch = Array.isArray(result.body) ? result.body : [];
+    // A 200 carrying something that is not a list is a broken answer, not an
+    // empty page. Treating it as empty truncates the tag list silently, which
+    // mis-numbers the release AND stops it seeing that a commit is already
+    // tagged. The existing failure test covers only a non-200.
+    if (!Array.isArray(result.body)) {
+      throw new Fatal(
+        `could not list tags: page ${page} answered 200 with no list`,
+        1,
+      );
+    }
+    const batch = result.body;
     for (const tag of batch) {
       tags.push({ name: tag?.name ?? "", commit: tag?.commit?.sha ?? "" });
     }
@@ -236,17 +279,35 @@ async function allTags(cfg) {
  * PREVIOUS attempt's outputs (actions/runner#2598) and a carried flag becomes a
  * lie about the attempt actually running.
  */
-async function servedCommit(cfg) {
+async function servedCommit(cfg, sleep) {
+  // RETRIED, with a deadline. The step before this one asks the same host
+  // through `curl --retry 5 --retry-all-errors`, so without it a single
+  // transient 502, or a cold start, produces a red job and an unnamed release
+  // for a deploy that was fine. `fetch` has no default timeout either, so a
+  // hung connection would otherwise sit there until the job's own limit.
   let response;
-  try {
-    response = await fetch(cfg.versionUrl, {
-      headers: { accept: "application/json", "user-agent": UA },
-    });
-  } catch (err) {
-    throw new Fatal(`build stamp unreachable: ${err.message}`, 2);
+  let lastError = "";
+  for (let attempt = 1; attempt <= cfg.probeAttempts; attempt += 1) {
+    if (attempt > 1) await sleep(cfg.probeDelayMs);
+    try {
+      response = await fetch(cfg.versionUrl, {
+        headers: { accept: "application/json", "user-agent": UA },
+        signal: AbortSignal.timeout(cfg.probeTimeoutMs),
+      });
+    } catch (err) {
+      lastError = `unreachable: ${err.message}`;
+      response = undefined;
+      continue;
+    }
+    if (response.status === 200) break;
+    lastError = `answered HTTP ${response.status}`;
+    response = undefined;
   }
-  if (response.status !== 200) {
-    throw new Fatal(`build stamp answered HTTP ${response.status}`, 2);
+  if (response === undefined) {
+    throw new Fatal(
+      `build stamp ${lastError} after ${cfg.probeAttempts} attempt(s)`,
+      2,
+    );
   }
   let payload;
   try {
@@ -321,10 +382,12 @@ async function createTag(cfg, name, log) {
   );
 }
 
-export async function run(env, log, errorLog) {
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function run(env, log, errorLog, sleep = realSleep) {
   const cfg = readEnv(env);
 
-  const serving = await servedCommit(cfg);
+  const serving = await servedCommit(cfg, sleep);
   if (!sameCommit(serving, cfg.sha)) {
     log(
       `production is serving ${serving}, not ${cfg.sha}: nothing to name. ` +
@@ -419,11 +482,13 @@ if (isMainModule(import.meta.url, process.argv)) {
     );
   } catch (err) {
     console.error(`release-tag: ${err.message}`);
-    if (err instanceof Fatal && err.code === 2) {
-      process.exitCode = 2;
-    } else {
-      printRecovery(process.env, (line) => console.error(line));
-      process.exitCode = 1;
-    }
+    // The banner is keyed on whether production may have moved, NOT on the
+    // exit code. A build stamp that cannot be reached is exit 2, because
+    // nothing could be decided, and it is also a state where the deploy step
+    // completed moments earlier, so it is exactly when somebody needs to be
+    // told to go and name the release by hand.
+    const started = !(err instanceof Fatal) || err.productionMayHaveChanged;
+    if (started) printRecovery(process.env, (line) => console.error(line));
+    process.exitCode = err instanceof Fatal && err.code === 2 ? 2 : 1;
   }
 }

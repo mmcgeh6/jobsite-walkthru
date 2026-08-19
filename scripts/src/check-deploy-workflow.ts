@@ -48,6 +48,21 @@ function strings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/**
+ * An expression with every space removed, so a comparison cannot be defeated by
+ * reformatting.
+ *
+ * SUBSTRING CHECKS ON A CONDITION ARE NOT ENOUGH, and both rules below used to
+ * be one. `github.ref != 'refs/heads/main'` contains the string
+ * `refs/heads/main`, so the check that exists to require the guard was
+ * satisfied by the expression that INVERTS it. Same for the skipped guard.
+ * Comparing normalised text against the exact expected expression is what
+ * closes that. (review: adversarial pass)
+ */
+function tight(expression: unknown): string {
+  return String(expression ?? "").replace(/\s+/g, "");
+}
+
 function permissionEntries(permissions: unknown): [string, string][] {
   if (permissions === null || typeof permissions !== "object") return [];
   return Object.entries(permissions as Record<string, unknown>).map(
@@ -155,23 +170,36 @@ export function checkWorkflow(source: string): {
     // workflow" button is a one-click production release of whatever branch is
     // selected. It lives in the same file as the permission split and is just
     // as invisible to every other check. (review: CodeRabbit)
-    const guard = String(deploy.if ?? "");
-    if (!guard.includes("refs/heads/main")) {
+    const guard = tight(deploy.if);
+    const wanted = [
+      "github.ref=='refs/heads/main'",
+      'github.ref=="refs/heads/main"',
+    ];
+    if (!wanted.some((expected) => guard.includes(expected))) {
       add(
         "the deploy job only runs on the default branch",
-        `expected a condition naming refs/heads/main, found ${guard || "(absent)"}`,
+        `expected github.ref == 'refs/heads/main', found ${String(deploy.if ?? "(absent)")}`,
       );
     }
   }
 
   const tag = jobs["tag"];
   if (tag !== undefined) {
+    // EXACTLY contents: write, matching the strictness already applied to the
+    // deploy job. The earlier version asked only whether contents: write was
+    // among the entries, so `id-token: write` and `packages: write` alongside
+    // it read as sound. A materially wider posture on the one job that can
+    // write here is the thing this file is for.
     const entries = permissionEntries(tag.permissions);
-    const canWriteContents = entries.some(
-      ([scope, level]) => scope === "contents" && level === "write",
-    );
-    if (!canWriteContents) {
-      add("the tag job can write", "the tag job cannot write contents");
+    const isWriteOnly =
+      entries.length === 1 &&
+      entries[0]?.[0] === "contents" &&
+      entries[0]?.[1] === "write";
+    if (!isWriteOnly) {
+      add(
+        "the tag job holds exactly the write it needs",
+        `expected exactly contents: write, found ${JSON.stringify(tag.permissions ?? null)}`,
+      );
     }
 
     // It should hold nothing but the workflow's own token. A secret appearing
@@ -188,31 +216,89 @@ export function checkWorkflow(source: string): {
     }
 
     // `always()` without this guard tries to name a deploy that was skipped.
-    const condition = String(tag.if ?? "");
-    if (!condition.includes("skipped")) {
+    // The comparison is against the exact expression, not a substring: the
+    // INVERSION, `needs.deploy.result == 'skipped'`, also contains the word.
+    const condition = tight(tag.if);
+    const wanted = [
+      "needs.deploy.result!='skipped'",
+      'needs.deploy.result!="skipped"',
+    ];
+    if (!wanted.some((expected) => condition.includes(expected))) {
       add(
         "the tag job skips when the deploy did",
-        `the condition does not mention a skipped deploy: ${condition || "(absent)"}`,
+        `expected a condition containing needs.deploy.result != 'skipped', found ${String(tag.if ?? "(absent)")}`,
+      );
+    }
+
+    // Without this, the write-scoped job's branch safety is entirely
+    // transitive through the deploy job's own guard, and nothing in this job
+    // says so.
+    if (!condition.includes("github.ref==")) {
+      add(
+        "the tag job states its own branch guard",
+        `expected a condition naming github.ref, found ${String(tag.if ?? "(absent)")}`,
+      );
+    }
+
+    // `needs: deploy` is what makes every guard above mean anything. Deleting
+    // that one line would run this job in PARALLEL with the deploy and make the
+    // skipped guard vacuous, and nothing read it.
+    const needs = Array.isArray(tag.needs)
+      ? tag.needs.map(String)
+      : [String(tag.needs ?? "")];
+    if (!needs.includes("deploy")) {
+      add(
+        "the tag job waits for the deploy",
+        `expected needs to include deploy, found ${JSON.stringify(tag.needs ?? null)}`,
       );
     }
 
     // The default is to persist credentials, and in THIS job the credential can
     // write. Anything less explicit leaves it in the workspace.
+    // EVERY checkout, not the first one that matches. A second checkout with
+    // the default settings leaves a write-scoped credential in the workspace,
+    // which is precisely what this rule is named for, and `find` could not see
+    // it. Measured before the fix: a tag job with a sound checkout followed by
+    // a bare one passed.
     const steps = Array.isArray(tag.steps) ? tag.steps : [];
-    const checkout = steps.find(
+    const checkouts = steps.filter(
       (step) =>
         step !== null &&
         typeof step === "object" &&
         String((step as { uses?: unknown }).uses ?? "").startsWith(
           "actions/checkout",
         ),
-    ) as { with?: Record<string, unknown> } | undefined;
-    if (checkout === undefined) {
+    ) as { with?: Record<string, unknown> }[];
+    if (checkouts.length === 0) {
       add("the tag job checks out", "no checkout step found in the tag job");
-    } else if (String(checkout.with?.["persist-credentials"]) !== "false") {
+    }
+    for (const [index, checkout] of checkouts.entries()) {
+      if (String(checkout.with?.["persist-credentials"]) !== "false") {
+        add(
+          "the tag job leaves no credential behind",
+          `checkout ${index + 1} of ${checkouts.length} does not set persist-credentials: false`,
+        );
+      }
+    }
+
+    // The job must actually do the thing it is named for, and must not install
+    // dependencies while holding write access: installing runs their lifecycle
+    // scripts. Both were claimed in the documentation and enforced nowhere.
+    const stepText = strings(tag.steps).join("\n");
+    if (!stepText.includes("release-tag.mjs")) {
       add(
-        "the tag job leaves no credential behind",
-        "the checkout does not set persist-credentials: false",
+        "the tag job runs the release script",
+        "no step in the tag job runs scripts/release-tag.mjs",
+      );
+    }
+    if (
+      /pnpm\s+install|npm\s+(ci|install)|yarn\s+install|pnpm\/action-setup/.test(
+        stepText,
+      )
+    ) {
+      add(
+        "the tag job installs nothing",
+        "the tag job installs dependencies, which runs their lifecycle scripts in the job that can write here",
       );
     }
   }

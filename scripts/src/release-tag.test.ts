@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawn } from "node:child_process";
+import { writeFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -42,6 +43,8 @@ interface Recorded {
   method: string;
   url: string;
   body: unknown;
+  /** Recorded because nothing else here could observe authentication at all. */
+  headers: Record<string, string | string[] | undefined>;
 }
 
 interface Fixture {
@@ -51,6 +54,8 @@ interface Fixture {
   serving?: string | null;
   /** Status for the build stamp. */
   versionStatus?: number;
+  /** Fail this many probe attempts before answering, to model a cold start. */
+  versionFailuresFirst?: number;
   /** Status for POST git/refs. Defaults to 201. */
   refStatus?: number;
   /** Body for a non-201 POST git/refs. */
@@ -61,8 +66,12 @@ interface Fixture {
   tagObjectShaAnyway?: boolean;
   /** Status for GET tags. Defaults to 200. */
   listStatus?: number;
+  /** Answer 200 with something that is not a list. */
+  listNotAList?: boolean;
   /** Names taken on the FIRST list only, to model losing a race. */
   takenOnce?: boolean;
+  /** A tag that appears the moment the race is lost, as one really would. */
+  appearsOnRace?: { name: string; sha: string };
 }
 
 let server: http.Server;
@@ -86,7 +95,12 @@ beforeEach(async () => {
       } catch {
         body = raw;
       }
-      received.push({ method: req.method ?? "", url, body });
+      received.push({
+        method: req.method ?? "",
+        url,
+        body,
+        headers: { ...req.headers },
+      });
 
       const send = (status: number, payload: unknown): void => {
         res.writeHead(status, { "content-type": "application/json" });
@@ -94,6 +108,12 @@ beforeEach(async () => {
       };
 
       if (url.startsWith("/version")) {
+        if ((fixture.versionFailuresFirst ?? 0) > 0) {
+          fixture.versionFailuresFirst =
+            (fixture.versionFailuresFirst ?? 0) - 1;
+          send(502, { error: "cold" });
+          return;
+        }
         if (
           fixture.versionStatus !== undefined &&
           fixture.versionStatus !== 200
@@ -111,12 +131,23 @@ beforeEach(async () => {
           send(fixture.listStatus, { message: "boom" });
           return;
         }
-        const page = Number(new URL(url, base).searchParams.get("page") ?? "1");
+        if (fixture.listNotAList === true) {
+          send(200, { message: "not a list at all" });
+          return;
+        }
+        // per_page is READ, not assumed. Hardcoding 100 here made the page
+        // size and the loop's termination check two halves of one decision
+        // with nothing connecting them: asking for 30 while still stopping at
+        // "fewer than 100" passed every assertion, and in production would
+        // read only the first 30 tags.
+        const params = new URL(url, base).searchParams;
+        const page = Number(params.get("page") ?? "1");
+        const perPage = Number(params.get("per_page") ?? "30");
         const all = (fixture.tags ?? []).map((t) => ({
           name: t.name,
           commit: { sha: t.sha },
         }));
-        send(200, all.slice((page - 1) * 100, page * 100));
+        send(200, all.slice((page - 1) * perPage, page * perPage));
         return;
       }
 
@@ -135,6 +166,9 @@ beforeEach(async () => {
         refCalls += 1;
         // A race: taken the first time, free the second.
         if (fixture.takenOnce === true && refCalls === 1) {
+          if (fixture.appearsOnRace !== undefined) {
+            fixture.tags = [...(fixture.tags ?? []), fixture.appearsOnRace];
+          }
           send(422, { message: "Reference already exists" });
           return;
         }
@@ -181,6 +215,12 @@ async function run(
     VERSION_URL: `${base}/version`,
     RELEASE_TAG_NOW: String(NOW_UTC_AHEAD),
     TZ: "America/Chicago",
+    // The probe retries in production, where a cold start is real. Here it
+    // would only make every failure case wait, so the retry BEHAVIOUR gets its
+    // own test with its own settings instead of taxing all the others.
+    RELEASE_TAG_PROBE_ATTEMPTS: "1",
+    RELEASE_TAG_PROBE_DELAY_MS: "0",
+    RELEASE_TAG_PROBE_TIMEOUT_MS: "2000",
   };
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) delete env[key];
@@ -367,12 +407,20 @@ describe("failures", () => {
   // Losing the race is survivable: somebody created the name between the read
   // and the write. Failing there would produce a red run on a good deploy and
   // still no tag, which is the record-wrong state this exists to prevent.
-  it("recomputes and retries when the name was taken", async () => {
+  // RECOMPUTES, which is the whole reason the loop exists. The earlier version
+  // asserted only that a second attempt happened: because the fixture never
+  // added the taken name to the tag list, the "recomputed" name was
+  // byte-identical to the first, and hoisting the read out of the loop so the
+  // same name was retried for ever left every test green.
+  it("recomputes the name when it was taken, rather than retrying the same one", async () => {
     fixture.tags = [];
     fixture.takenOnce = true;
+    // What losing the race really looks like: the name now exists.
+    fixture.appearsOnRace = { name: "v2026.08.19", sha: OTHER_SHA };
     const result = await run();
     expect(result.status).toBe(0);
-    expect(posts("/git/refs")).toHaveLength(2);
+    const names = (posts("/git/tags") as { tag: string }[]).map((b) => b.tag);
+    expect(names).toEqual(["v2026.08.19", "v2026.08.19.2"]);
   });
 
   it("gives up loudly rather than looping for ever", async () => {
@@ -484,6 +532,65 @@ describe("deciding nothing exits 2, not 0", () => {
   });
 });
 
+describe("the build stamp probe survives a blip", () => {
+  // The step immediately before this one asks the same host through
+  // `curl --retry 5 --retry-all-errors`. Without a retry here a single
+  // transient 502, or a cold start, produces a red job and an unnamed release
+  // for a deploy that was fine.
+  it("retries a failing build stamp and succeeds on a later attempt", async () => {
+    fixture.tags = [];
+    fixture.versionFailuresFirst = 2;
+    const result = await run({
+      RELEASE_TAG_PROBE_ATTEMPTS: "3",
+      RELEASE_TAG_PROBE_DELAY_MS: "0",
+    });
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(1);
+    expect(received.filter((r) => r.url.startsWith("/version"))).toHaveLength(
+      3,
+    );
+  });
+
+  it("gives up after the attempts it was given", async () => {
+    fixture.versionStatus = 503;
+    const result = await run({
+      RELEASE_TAG_PROBE_ATTEMPTS: "3",
+      RELEASE_TAG_PROBE_DELAY_MS: "0",
+    });
+    expect(result.status).toBe(2);
+    expect(received.filter((r) => r.url.startsWith("/version"))).toHaveLength(
+      3,
+    );
+  });
+});
+
+describe("who is told that production may have moved", () => {
+  // The banner is keyed on whether the deploy already ran, NOT on the exit
+  // code. An unreachable build stamp is exit 2, because nothing could be
+  // decided, and it is also a state where the deploy step completed and the
+  // smoke check passed seconds earlier. Suppressing the recovery there leaves
+  // a red job, one line, and a changed production nobody was told to name.
+  it.each([
+    ["unreachable", { VERSION_URL: "http://127.0.0.1:1/version" }],
+    ["answering an error", {}],
+  ])("prints the recovery when the build stamp is %s", async (label, env) => {
+    if (label === "answering an error") fixture.versionStatus = 503;
+    const result = await run(env as Record<string, string>);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("Re-run failed jobs");
+    expect(result.stderr).toContain("git tag -a");
+  });
+
+  // And NOT when nothing ran at all. A missing variable is a broken step, not
+  // a changed production, and telling somebody to go and name a release by
+  // hand would be wrong advice.
+  it("prints no recovery when it could not even start", async () => {
+    const result = await run({ GITHUB_REPOSITORY: undefined });
+    expect(result.status).toBe(2);
+    expect(result.stderr).not.toContain("Re-run failed jobs");
+  });
+});
+
 describe("shas are compared without caring about case", () => {
   // Nothing in play emits uppercase today, so this is not a live bug. It is a
   // class of SILENT wrong answer: an equality that failed on case would decide
@@ -552,6 +659,66 @@ describe("odd tag names in the repository", () => {
   });
 });
 
+describe("a broken page is not an empty one", () => {
+  // A 200 carrying something that is not a list would truncate the tag list
+  // silently: the release gets mis-numbered AND an already-tagged commit stops
+  // being recognised, with nothing reporting an error.
+  it("fails rather than treating a non-list 200 as the last page", async () => {
+    fixture.listNotAList = true;
+    const result = await run();
+    expect(result.status).toBe(1);
+    expect(posts("/git/tags")).toHaveLength(0);
+  });
+});
+
+describe("it does nothing at all when it is merely imported", () => {
+  // The other direction of the entry-point guard, which nothing else here
+  // exercises. `is-main-module.test.ts` walks `scripts/src` for `.ts` files, so
+  // this module is one directory up and one extension across from everything
+  // that registry protects: in its own words about the hole it exists to close,
+  // it is "neither classified nor scanned nor spawned, and nothing would say
+  // so". Deleting the guard around the entry block was invisible to every test
+  // in this repository. (review: adversarial pass)
+  it("makes no request and writes nothing when imported", async () => {
+    const importer = path.join(HERE, "../.release-tag-import-probe.mjs");
+    writeFileSync(
+      importer,
+      `import ${JSON.stringify(SCRIPT)};\nconsole.log("IMPORTED");\n`,
+      "utf8",
+    );
+    try {
+      const result = await new Promise<{
+        status: number | null;
+        stdout: string;
+        stderr: string;
+      }>((resolve, reject) => {
+        const child = spawn(process.execPath, [importer], {
+          env: {
+            PATH: process.env["PATH"] ?? "",
+            GITHUB_API_URL: base,
+            GITHUB_REPOSITORY: "owner/name",
+            GITHUB_SHA: SHA,
+            GITHUB_TOKEN: "test-token",
+            VERSION_URL: `${base}/version`,
+          },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => (stdout += c));
+        child.stderr.on("data", (c) => (stderr += c));
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("IMPORTED");
+      expect(result.stdout).not.toContain("tagged");
+      expect(received).toHaveLength(0);
+    } finally {
+      rmSync(importer, { force: true });
+    }
+  });
+});
+
 describe("it does not reach the real network", () => {
   // The containment claim, asserted rather than assumed. Every request the
   // subject made during this suite went to the loopback server above; if the
@@ -566,10 +733,37 @@ describe("it does not reach the real network", () => {
     }
   });
 
-  it("sends the token it was given, and only to that base", async () => {
+  // This asserted only that the token stayed out of the output, which is a
+  // redaction check wearing the name of an authentication one. Deleting the
+  // authorization header from the client entirely left all 41 tests green,
+  // because the harness recorded no headers at all. (review: adversarial pass)
+  it("authenticates every call to the repository", async () => {
     fixture.tags = [];
     const result = await run({ GITHUB_TOKEN: "canary-token" });
     expect(result.status).toBe(0);
+    const repoCalls = received.filter((r) => r.url.includes("/repos/"));
+    expect(repoCalls.length).toBeGreaterThan(0);
+    for (const call of repoCalls) {
+      expect(call.headers["authorization"]).toBe("Bearer canary-token");
+    }
+  });
+
+  // And NOT to the build stamp, which is a public endpoint on a different
+  // host. Sending a repository token there would hand a credential to a
+  // service that has no business holding one.
+  it("sends no credential to the build stamp", async () => {
+    fixture.tags = [];
+    await run({ GITHUB_TOKEN: "canary-token" });
+    const probe = received.filter((r) => r.url.startsWith("/version"));
+    expect(probe.length).toBeGreaterThan(0);
+    for (const call of probe) {
+      expect(call.headers["authorization"]).toBeUndefined();
+    }
+  });
+
+  it("keeps the token out of its own output", async () => {
+    fixture.tags = [];
+    const result = await run({ GITHUB_TOKEN: "canary-token" });
     expect(result.stdout).not.toContain("canary-token");
     expect(result.stderr).not.toContain("canary-token");
   });

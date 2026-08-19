@@ -111,9 +111,11 @@ answered by reading the Render dashboard.
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
 every PR, then five gates for artifacts a compiler cannot check: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
-`render.yaml` must be structurally sound, and committed documentation must be
+`render.yaml` must be structurally sound, committed documentation must be
 readable off the machine that wrote it (no path into somebody's home directory,
-no relative link that resolves to nothing tracked).
+no relative link that resolves to nothing tracked), and the deploy workflow must
+keep the job holding the hosting key separate from the one that can write to
+this repository.
 
 **A single line can opt out of the docs check, and it must say why.** Write an
 HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,
@@ -693,12 +695,22 @@ use those. The same button is also reported to hand a dependent job the previous
 attempt's outputs.
 
 **The permission split in `deploy.yml` is load-bearing and gated.** The job that
-holds the hosting key is `contents: read`; a separate job holds `contents: write`
-and no other secret, checks out without persisting credentials, and runs bare
-`node` with no install, because installing runs dependency lifecycle scripts in
-the one job that can write to this repository.
-`pnpm --filter @workspace/scripts run check:deploy-workflow` fails if any of that
-is undone, and it runs in CI.
+holds the hosting key is `contents: read`; a separate job holds exactly
+`contents: write` and no other secret, waits on the deploy, states its own
+branch guard, checks out without persisting credentials, runs the release script
+and installs nothing, because installing runs dependency lifecycle scripts in the
+one job that can write to this repository.
+`pnpm --filter @workspace/scripts run check:deploy-workflow` fails on each of
+those, and it runs in CI.
+
+**What that gate does NOT check**, because an earlier version of this paragraph
+claimed more than the file enforced: it reads the workflow only. Whether an
+organisation owner permits the write scope at all, and whether the live
+repository settings match, are answered from the settings rather than from here.
+Its condition rules compare normalised expressions against the exact expected
+spelling rather than searching for a substring, because
+`github.ref != 'refs/heads/main'` contains `refs/heads/main` and would otherwise
+satisfy the check that exists to require the guard.
 
 **No SemVer for releases.** Nothing consumes this as a dependency, so a
 major/minor/patch decision would carry no information. `openapi.yaml` keeps its

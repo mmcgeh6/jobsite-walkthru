@@ -42,7 +42,7 @@ jobs:
         run: ./scripts/render-deploy.sh
   tag:
     needs: deploy
-    if: always() && needs.deploy.result != 'skipped'
+    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     steps:
@@ -224,7 +224,9 @@ describe("it catches the tag job losing its guards", () => {
       `    permissions:
       contents: read`,
     );
-    expect(rules(broken)).toContain("the tag job can write");
+    expect(rules(broken)).toContain(
+      "the tag job holds exactly the write it needs",
+    );
   });
 
   it("refuses another secret in the tag job", () => {
@@ -240,18 +242,19 @@ describe("it catches the tag job losing its guards", () => {
   // which would try to name a deploy that never happened.
   it("refuses a condition with no skipped guard", () => {
     const broken = SOUND.replace(
-      `    if: always() && needs.deploy.result != 'skipped'`,
-      `    if: always()`,
+      `    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'`,
+      `    if: always() && github.ref == 'refs/heads/main'`,
     );
     expect(rules(broken)).toContain("the tag job skips when the deploy did");
   });
 
   it("refuses a tag job with no condition at all", () => {
     const broken = SOUND.replace(
-      `    if: always() && needs.deploy.result != 'skipped'
+      `    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
 `,
       ``,
     );
+    expect(broken).not.toBe(SOUND);
     expect(rules(broken)).toContain("the tag job skips when the deploy did");
   });
 
@@ -297,6 +300,135 @@ describe("it notices a job going missing", () => {
       expect(rules(broken)).toContain("both jobs exist");
     },
   );
+});
+
+describe("a condition cannot satisfy the rule by inverting it", () => {
+  // BOTH of these rules used to be substring checks, and both accepted the
+  // expression that DISABLES them: `github.ref != 'refs/heads/main'` contains
+  // `refs/heads/main`, and `needs.deploy.result == 'skipped'` contains
+  // `skipped`. The branch guard is the worse one, because it is the only thing
+  // between a manual run on a feature branch and a production release.
+  // (review: adversarial pass)
+  it("refuses an INVERTED branch guard on the deploy job", () => {
+    const broken = SOUND.replace(
+      "github.ref == 'refs/heads/main'\n    permissions:\n      contents: read",
+      "github.ref != 'refs/heads/main'\n    permissions:\n      contents: read",
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain(
+      "the deploy job only runs on the default branch",
+    );
+  });
+
+  it("refuses an INVERTED skipped guard on the tag job", () => {
+    const broken = SOUND.replace(
+      "needs.deploy.result != 'skipped'",
+      "needs.deploy.result == 'skipped'",
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job skips when the deploy did");
+  });
+
+  // Reformatting must not defeat it either, in the other direction: the real
+  // file may gain or lose spaces and stay correct.
+  it("accepts the guards written with different spacing", () => {
+    const respaced = SOUND.replace(
+      "needs.deploy.result != 'skipped'",
+      "needs.deploy.result   !=   'skipped'",
+    );
+    expect(rules(respaced)).not.toContain(
+      "the tag job skips when the deploy did",
+    );
+  });
+});
+
+describe("the tag job's other invariants", () => {
+  // Deleting one line would run this job in PARALLEL with the deploy, which
+  // makes every guard above vacuous, and nothing read it.
+  it("refuses a tag job that does not wait for the deploy", () => {
+    const broken = SOUND.replace("    needs: deploy\n", "");
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job waits for the deploy");
+  });
+
+  it("refuses a tag job with no branch guard of its own", () => {
+    const broken = SOUND.replace(
+      " && github.ref == 'refs/heads/main'\n    permissions:\n      contents: write",
+      "\n    permissions:\n      contents: write",
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job states its own branch guard");
+  });
+
+  // EXACTLY contents: write. The earlier rule asked only whether it was among
+  // the entries, so a materially wider posture on the one job that can write
+  // here read as sound.
+  it("refuses extra write scopes alongside contents", () => {
+    const broken = SOUND.replace(
+      `    permissions:
+      contents: write`,
+      `    permissions:
+      contents: write
+      id-token: write`,
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain(
+      "the tag job holds exactly the write it needs",
+    );
+  });
+
+  // A second checkout with the defaults leaves a write-scoped credential in the
+  // workspace, which is the thing the rule is named for. `find` could not see
+  // it: first match wins.
+  it("refuses a SECOND checkout that persists credentials", () => {
+    const broken = SOUND.replace(
+      `      - name: Name this release
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+      `      - uses: actions/checkout@v4
+      - name: Name this release
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job leaves no credential behind");
+  });
+
+  it("refuses a tag job that never runs the release script", () => {
+    const broken = SOUND.replace(
+      `      - name: Name this release
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+      "      - run: echo nothing",
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job runs the release script");
+  });
+
+  // Installing dependencies runs their lifecycle scripts, in the one job that
+  // holds write access to this repository. The documentation claimed this was
+  // enforced before anything enforced it.
+  it.each([
+    ["      - run: pnpm install --frozen-lockfile"],
+    ["      - uses: pnpm/action-setup@v4"],
+    ["      - run: npm ci"],
+  ])("refuses %s in the tag job", (step) => {
+    const broken = SOUND.replace(
+      `      - name: Name this release
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+      `${step}\n      - name: Name this release
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+    );
+    expect(broken).not.toBe(SOUND);
+    expect(rules(broken)).toContain("the tag job installs nothing");
+  });
 });
 
 describe("a run that checked nothing is not a pass", () => {
