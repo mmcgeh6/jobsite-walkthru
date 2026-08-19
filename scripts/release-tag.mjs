@@ -209,13 +209,20 @@ async function api(cfg, method, path, body) {
   // "The operation was aborted" and nothing about WHICH call. A build engineer
   // reading a red job needs the method and the path, not the fact that a
   // promise rejected.
+  // READING THE BODY IS INSIDE THE TRY, not after it. `AbortSignal.timeout`
+  // covers body streaming as well as the request, so a server that sends
+  // headers and then stalls rejects at this second await rather than the
+  // first. With the read outside, that case escaped as a raw "The operation
+  // was aborted" with no method and no path, which is the exact failure the
+  // wrapper exists to prevent, arrived at through the other door.
   let response;
+  let text;
   try {
     response = await fetchWithDeadline(cfg, method, path, body);
+    text = await response.text();
   } catch (err) {
     throw new Fatal(`${method} ${path} failed: ${err.message}`, 1);
   }
-  const text = await response.text();
   let json;
   try {
     json = text === "" ? null : JSON.parse(text);

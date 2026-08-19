@@ -70,6 +70,8 @@ interface Fixture {
   listNotAList?: boolean;
   /** Never answer the tag listing at all, to model a hung connection. */
   listHangs?: boolean;
+  /** Send headers and then stall the BODY, which is a different code path. */
+  listStallsBody?: boolean;
   /** Names taken on the FIRST list only, to model losing a race. */
   takenOnce?: boolean;
   /** A tag that appears the moment the race is lost, as one really would. */
@@ -140,6 +142,13 @@ beforeEach(async () => {
         if (fixture.listHangs === true) {
           // Deliberately never answers. The socket is left open, which is what
           // a hung upstream looks like from here.
+          return;
+        }
+        if (fixture.listStallsBody === true) {
+          // Headers first, then nothing. A DIFFERENT path from the one above:
+          // the fetch resolves, and the abort lands while the body streams.
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write("[");
           return;
         }
         // per_page is READ, not assumed. Hardcoding 100 here made the page
@@ -674,6 +683,19 @@ describe("a hung request does not hang the job", () => {
   //
   // This test exists because the deadline was UNFALSIFIABLE without it:
   // deleting the signal left all fifty assertions green.
+  // Headers, then a stalled body. The abort signal covers body streaming too,
+  // so this rejects at a DIFFERENT await from the one above, and an earlier
+  // version of the wrapper did not cover it: the message came back as the raw
+  // "The operation was aborted" with no method and no path, which is the exact
+  // thing the wrapper was added to prevent. (review: CodeRabbit)
+  it("names the call when the body stalls after the headers", async () => {
+    fixture.listStallsBody = true;
+    const result = await run({ RELEASE_TAG_API_TIMEOUT_MS: "300" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("GET /repos/owner/name/tags");
+    expect(result.stderr).toContain("failed");
+  }, 20_000);
+
   it("gives up on a tag listing that never answers", async () => {
     fixture.listHangs = true;
     const result = await run({ RELEASE_TAG_API_TIMEOUT_MS: "300" });
