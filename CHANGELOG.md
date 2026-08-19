@@ -94,6 +94,7 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Stop a restored draft overwriting an edit, and stop a refused findin... (#92)
 - Make the build-stamp guards fail when they should
 - Make the version guards falsifiable, and stop claiming a tag that does not exist
+- Keep our tooling out of the deliverable, and make the security group reachable
 
 
 ### Internal
