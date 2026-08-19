@@ -68,6 +68,8 @@ interface Fixture {
   listStatus?: number;
   /** Answer 200 with something that is not a list. */
   listNotAList?: boolean;
+  /** Never answer the tag listing at all, to model a hung connection. */
+  listHangs?: boolean;
   /** Names taken on the FIRST list only, to model losing a race. */
   takenOnce?: boolean;
   /** A tag that appears the moment the race is lost, as one really would. */
@@ -133,6 +135,11 @@ beforeEach(async () => {
         }
         if (fixture.listNotAList === true) {
           send(200, { message: "not a list at all" });
+          return;
+        }
+        if (fixture.listHangs === true) {
+          // Deliberately never answers. The socket is left open, which is what
+          // a hung upstream looks like from here.
           return;
         }
         // per_page is READ, not assumed. Hardcoding 100 here made the page
@@ -657,6 +664,26 @@ describe("odd tag names in the repository", () => {
     expect(result.status).toBe(0);
     expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19.2" });
   });
+});
+
+describe("a hung request does not hang the job", () => {
+  // `fetch` has NO default timeout, so without a deadline a stuck connection
+  // sits until the job's own limit and reports as the whole job timing out
+  // rather than as a stuck request. Added after the probe got its deadline
+  // first, because these calls carry the same risk and had none.
+  //
+  // This test exists because the deadline was UNFALSIFIABLE without it:
+  // deleting the signal left all fifty assertions green.
+  it("gives up on a tag listing that never answers", async () => {
+    fixture.listHangs = true;
+    const result = await run({ RELEASE_TAG_API_TIMEOUT_MS: "300" });
+    expect(result.status).toBe(1);
+    expect(posts("/git/tags")).toHaveLength(0);
+    // Names the CALL, not just that a promise rejected. The raw abort reads
+    // "The operation was aborted" and tells a build engineer nothing.
+    expect(result.stderr).toContain("GET /repos/owner/name/tags");
+    expect(result.stderr).toContain("failed");
+  }, 20_000);
 });
 
 describe("a broken page is not an empty one", () => {

@@ -707,6 +707,13 @@ those, and it runs in CI.
 claimed more than the file enforced: it reads the workflow only. Whether an
 organisation owner permits the write scope at all, and whether the live
 repository settings match, are answered from the settings rather than from here.
+
+Measured once, at the settings level rather than in the file: the repository
+default is `read` and carries no tag ruleset, so a job-level block elevating to
+write is permitted and nothing will refuse `refs/tags/v*`. The remaining ceiling
+is an organisation-level restriction on the workflow token, which this account
+cannot read. If one exists, the first real run fails with a 403 and the job
+prints the manual commands.
 Its condition rules compare normalised expressions against the exact expected
 spelling rather than searching for a substring, because
 `github.ref != 'refs/heads/main'` contains `refs/heads/main` and would otherwise

@@ -101,6 +101,7 @@ export function readEnv(env) {
     probeAttempts: Number(env["RELEASE_TAG_PROBE_ATTEMPTS"] ?? "5"),
     probeDelayMs: Number(env["RELEASE_TAG_PROBE_DELAY_MS"] ?? "5000"),
     probeTimeoutMs: Number(env["RELEASE_TAG_PROBE_TIMEOUT_MS"] ?? "15000"),
+    apiTimeoutMs: Number(env["RELEASE_TAG_API_TIMEOUT_MS"] ?? "30000"),
   };
 }
 
@@ -199,8 +200,35 @@ export function nextTagName(date, existingNames) {
 }
 
 async function api(cfg, method, path, body) {
-  const response = await fetch(`${cfg.apiUrl}${path}`, {
+  // A DEADLINE on every call, not only on the build stamp probe. `fetch` has
+  // no default timeout, so a hung connection here would sit until the job's own
+  // limit and report as a timeout of the whole job rather than as a stuck
+  // request. The probe got one first because it was the obvious network
+  // dependency; these are the same risk. (review: CodeRabbit)
+  // The abort and the network error are both wrapped, because the raw ones say
+  // "The operation was aborted" and nothing about WHICH call. A build engineer
+  // reading a red job needs the method and the path, not the fact that a
+  // promise rejected.
+  let response;
+  try {
+    response = await fetchWithDeadline(cfg, method, path, body);
+  } catch (err) {
+    throw new Fatal(`${method} ${path} failed: ${err.message}`, 1);
+  }
+  const text = await response.text();
+  let json;
+  try {
+    json = text === "" ? null : JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: response.status, body: json, text };
+}
+
+async function fetchWithDeadline(cfg, method, path, body) {
+  return await fetch(`${cfg.apiUrl}${path}`, {
     method,
+    signal: AbortSignal.timeout(cfg.apiTimeoutMs),
     headers: {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${cfg.token}`,
@@ -210,14 +238,6 @@ async function api(cfg, method, path, body) {
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const text = await response.text();
-  let json;
-  try {
-    json = text === "" ? null : JSON.parse(text);
-  } catch {
-    json = null;
-  }
-  return { status: response.status, body: json, text };
 }
 
 /**

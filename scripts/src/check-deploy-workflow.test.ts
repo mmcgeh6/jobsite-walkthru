@@ -336,6 +336,9 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
       "needs.deploy.result != 'skipped'",
       "needs.deploy.result   !=   'skipped'",
     );
+    // A no-op replace would make this pass vacuously, which is the same trap
+    // already guarded against in the fixtures above. (review: CodeRabbit)
+    expect(respaced).not.toBe(SOUND);
     expect(rules(respaced)).not.toContain(
       "the tag job skips when the deploy did",
     );
@@ -413,6 +416,10 @@ describe("the tag job's other invariants", () => {
   // enforced before anything enforced it.
   it.each([
     ["      - run: pnpm install --frozen-lockfile"],
+    ["      - run: pnpm i --frozen-lockfile"],
+    ["      - run: npm i"],
+    ["      - run: yarn add something"],
+    ["      - run: corepack enable"],
     ["      - uses: pnpm/action-setup@v4"],
     ["      - run: npm ci"],
   ])("refuses %s in the tag job", (step) => {

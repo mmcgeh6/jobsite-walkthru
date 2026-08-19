@@ -291,8 +291,15 @@ export function checkWorkflow(source: string): {
         "no step in the tag job runs scripts/release-tag.mjs",
       );
     }
+    // The SHORT forms count too. `pnpm i --frozen-lockfile` is an ordinary
+    // spelling and would have walked past a rule that only knew the long one,
+    // which is the same shape of hole as a substring check on a condition:
+    // narrow enough to be satisfied by the thing it means to refuse.
+    // `corepack` is here because it fetches and runs a package manager, which
+    // is the behaviour being kept out of this job rather than the word
+    // "install". (review: CodeRabbit)
     if (
-      /pnpm\s+install|npm\s+(ci|install)|yarn\s+install|pnpm\/action-setup/.test(
+      /\b(pnpm|npm|yarn)\s+(i|install|ci|add)\b|pnpm\/action-setup|\bcorepack\b/.test(
         stepText,
       )
     ) {
