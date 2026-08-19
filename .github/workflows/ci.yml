@@ -161,3 +161,15 @@ jobs:
       # surfaces that outlive a file. Those stay a reading job.
       - name: Committed docs are readable off this machine
         run: pnpm --filter @workspace/scripts run check:docs-hygiene
+
+      # The deploy workflow now carries a security property that lives entirely
+      # in YAML: the job holding a key with full access to the hosting account
+      # has read-only access to this repository, and a separate job holds the
+      # write access needed to name a release. Nothing in a compiler or a test
+      # can see that, and combining them is a two-line edit that would leave
+      # every other check in this job green.
+      #
+      # It reads the FILE. Whether an organisation owner permits the write
+      # scope at all is answered from the repository settings, not from here.
+      - name: The deploy workflow keeps its permission split
+        run: pnpm --filter @workspace/scripts run check:deploy-workflow

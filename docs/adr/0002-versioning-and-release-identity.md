@@ -47,21 +47,33 @@ contract revisions. It is a different question with a different answer.
 
 ### The tag is created after the API is live, not on merge
 
-> **Implementation status: DECIDED, NOT BUILT.** No tag exists in this repository
-> and nothing creates one; the deploy workflow holds `contents: read`, which
-> cannot push a ref. This section describes the decision and the shape the step
-> will take, and the rest of it is written in the present tense for readability.
-> The workflow change is its own card, because it restructures the job that ships
-> production.
+> **Implementation status: BUILT.** The `tag` job in `.github/workflows/deploy.yml`
+> creates it, from `scripts/release-tag.mjs`.
 
 A tag means "this commit reached production". Merging is not deploying: a
 documentation-only merge is filtered out of the deploy, and a deploy can be
 superseded before it runs.
 
-The tag is created once the API deploy has succeeded, because that is the point of
-no return: the API deploy carries the schema migration, and Render's rollback
-restores code but **not** schema. If the static site deploy then fails, production
-is still changed and still needs an anchor, so the tag does not wait for it.
+**The tag is written on evidence rather than on a step's exit code.** The job
+asks `GET /api/version` which commit production is serving, and names it only if
+that is the commit being deployed. A job output would have been the obvious
+mechanism and was rejected for two reasons: a dependent job can be handed a
+PREVIOUS attempt's outputs on a re-run, so a carried flag can be a lie about the
+attempt actually running; and "a deploy step exited zero" is a weaker claim than
+"this commit answered a request".
+
+**An earlier draft of this record claimed the tag anchors the SCHEMA. It does
+not, and the correction matters more than the original claim.** The reasoning was
+that the migration runs first, so once the API deploy starts, the schema has
+moved and needs a name. That does not survive contact with `render-deploy.sh`,
+which exits non-zero on `update_failed`: precisely the state where the migration
+SUCCEEDED and the image then failed to start. So the schema can change while no
+tag is written, and no gating choice available here closes that. A tag means the
+commit served production. The migration window is documented separately and a tag
+does not narrow it.
+
+The tag does not wait for the static site. If that deploy fails after the API is
+live, production is still changed and still needs an anchor.
 
 Consequences worth stating plainly, because each is a thing a reader will
 otherwise assume:

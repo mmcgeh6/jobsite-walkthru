@@ -42,8 +42,13 @@ on:
       - ".gitignore"
       # Repository tooling, not the running product. Changing how code is
       # reviewed or how CI runs is no reason to migrate the database and swap
-      # the live image. A workflow change that does need exercising can be run
-      # from the Actions tab with workflow_dispatch.
+      # the live image.
+      #
+      # The consequence: a change to THIS FILE ships without ever running, and
+      # first executes on the next unrelated merge. Running it by hand from the
+      # Actions tab is possible and is not free, because that path is a full
+      # production deploy: it re-runs the schema migration and swaps the live
+      # image. Exercising a workflow edit is a deliberate release, not a test.
       - ".coderabbit.yaml"
       - "cliff.toml"
       - ".prettierignore"
@@ -76,6 +81,15 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Written here even though the workflow default above already says it, and
+    # `check:deploy-workflow` fails if it is removed. A job-level block REPLACES
+    # the workflow-level one for that job and sets every scope it does not name
+    # to `none`, so this is what keeps the guarantee readable from the job
+    # itself: the day somebody raises the workflow default for an unrelated
+    # reason, the job holding a key with full access to the hosting account does
+    # not silently gain the ability to write to this repository too.
+    permissions:
+      contents: read
     # workflow_dispatch lets the caller pick ANY branch or tag, and the deploy
     # pins Render to that ref's SHA. Without this guard, "Run workflow" on a
     # feature branch would ship it straight to production.
@@ -165,3 +179,53 @@ jobs:
             https://tme-site-visit-web.onrender.com/api/healthz
           echo
           echo "All three answered."
+
+  # Names the release, in a SEPARATE job from the one that deploys.
+  #
+  # That separation is the security property and not organisation. The deploy
+  # job holds a key with full access to the hosting account; this one holds
+  # permission to write to this repository. Neither should be able to do the
+  # other's job, and `check:deploy-workflow` fails if they are ever combined.
+  tag:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # `always()`, deliberately, and against GitHub's own general advice to
+    # prefer `!cancelled()`. Here `!cancelled()` would be wrong: a human
+    # cancelling the run after the API is already live would skip this, leaving
+    # a changed production with no name, which is the exact outcome this job
+    # exists to prevent.
+    #
+    # The `skipped` guard is what `always()` then requires. The deploy job is
+    # skipped entirely on any ref other than main, and without this a manual run
+    # on a feature branch would try to name a deploy that never happened.
+    #
+    # `github.ref` is repeated here rather than left to the deploy job's own
+    # guard. Branch safety for the job that can WRITE to this repository should
+    # be readable from that job, not inferred through a dependency two screens
+    # up, and repeating it costs nothing.
+    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      # persist-credentials: false is a LITERAL requirement here, not an
+      # intention. The default is true, and in this job the token carries write
+      # access, so the default would leave a write-scoped credential sitting in
+      # the workspace. The script authenticates its own API calls instead.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Pins the runtime rather than assuming the runner image ships it. No
+      # `pnpm install`: this script has no dependencies on purpose, because
+      # installing would run dependency lifecycle scripts in the one job that
+      # can write to this repository.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Name this release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION_URL: https://tme-site-visit-api.onrender.com/api/version
+        run: node scripts/release-tag.mjs
