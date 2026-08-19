@@ -77,6 +77,17 @@ export function readEnv(env) {
       false,
     );
   }
+  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+    // Exit 2 rather than sliding into "production is serving something else".
+    // A short or non-hex value passed here, then differed from the valid
+    // 40-hex build stamp, and the run reported that the deploy had not reached
+    // production, which is a plausible-sounding lie. (review: codex)
+    throw new Fatal(
+      `nothing to decide with: GITHUB_SHA is not a 40 character commit`,
+      2,
+      false,
+    );
+  }
   const slash = repository.indexOf("/");
   if (slash <= 0 || slash === repository.length - 1) {
     throw new Fatal(
@@ -181,6 +192,13 @@ export function utcDate(now) {
  * survives, lowest-free gives the day's last deploy the name every reader
  * parses as its first.
  */
+/** `vYYYY.MM.DD` or `vYYYY.MM.DD.N`, and nothing else. */
+export function isReleaseName(name) {
+  return /^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$/.test(
+    typeof name === "string" ? name : "",
+  );
+}
+
 export function nextTagName(date, existingNames) {
   const base = `v${date}`;
   let highest = 0;
@@ -326,28 +344,37 @@ async function servedCommit(cfg, sleep) {
       response = undefined;
       continue;
     }
-    if (response.status === 200) break;
+    if (response.status === 200) {
+      // PARSED AND VALIDATED INSIDE THE LOOP. Breaking on the status alone
+      // spent one attempt on a 200 whose body was unusable and then gave up
+      // with attempts still available, which is the case a restarting service
+      // most plausibly produces. (review: codex)
+      const parsed = await readCommit(response);
+      if (parsed !== null) return parsed;
+      lastError = "answered 200 with no usable commit";
+      response = undefined;
+      continue;
+    }
     lastError = `answered HTTP ${response.status}`;
     response = undefined;
   }
-  if (response === undefined) {
-    throw new Fatal(
-      `build stamp ${lastError} after ${cfg.probeAttempts} attempt(s)`,
-      2,
-    );
-  }
+  throw new Fatal(
+    `build stamp ${lastError} after ${cfg.probeAttempts} attempt(s)`,
+    2,
+  );
+}
+
+/** The commit a build stamp response names, or null if it names none. */
+async function readCommit(response) {
   let payload;
   try {
     payload = JSON.parse(await response.text());
   } catch {
-    throw new Fatal("build stamp did not answer JSON", 2);
+    return null;
   }
   const commit =
     typeof payload?.commit === "string" ? payload.commit.toLowerCase() : "";
-  if (!/^[0-9a-f]{40}$/.test(commit)) {
-    throw new Fatal("build stamp carries no commit", 2);
-  }
-  return commit;
+  return /^[0-9a-f]{40}$/.test(commit) ? commit : null;
 }
 
 /** The annotated tag object, then the ref that points at it. */
@@ -425,7 +452,14 @@ export async function run(env, log, errorLog, sleep = realSleep) {
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const tags = await allTags(cfg);
-    const already = tags.find((tag) => sameCommit(tag.commit, cfg.sha));
+    // Only a RELEASE name counts as already tagged. Any tag at all used to,
+    // so a `ci-canary` or a `v1.0.0` sitting on the deployed commit made this
+    // log "already tagged" and exit 0 without ever creating the release name.
+    // The release grammar is the only thing this job is responsible for.
+    // (review: codex)
+    const already = tags.find(
+      (tag) => isReleaseName(tag.name) && sameCommit(tag.commit, cfg.sha),
+    );
     if (already !== undefined) {
       log(`${cfg.sha} is already tagged ${already.name}: nothing to do`);
       return 0;
@@ -446,18 +480,34 @@ export async function run(env, log, errorLog, sleep = realSleep) {
 /**
  * The recovery a human needs, printed at the moment they need it.
  *
- * A deploy that succeeded while its tag did not leaves production correct and
- * the record wrong. The obvious button, "Re-run failed jobs", is the WRONG move
- * here: the deploy job is red too, so it would re-deploy production, migration
- * and all.
+ * THE FIRST INSTRUCTION IS TO RE-RUN THIS JOB, and an earlier version of this
+ * said the opposite. "Re-run failed jobs" re-runs the failed jobs and their
+ * DEPENDENTS. The deploy job is this job's prerequisite, not its dependent, so
+ * when only the tagging failed the deploy is not re-run and nothing is
+ * redeployed. This script is idempotent by design: it will find the commit
+ * already tagged, or compute the next free name. So the button is the right
+ * first move, not the forbidden one.
+ *
+ * The warning it replaces is still true in the OTHER shape: if the deploy job
+ * itself is also red, that button does re-run it, and re-running it is a
+ * production deploy with its migration. Say which case is which rather than
+ * banning the safe one.
  */
 function printRecovery(env, errorLog) {
   const repository = env["GITHUB_REPOSITORY"] ?? "OWNER/REPO";
   const sha = env["GITHUB_SHA"] ?? "COMMIT";
   errorLog("");
   errorLog("Production may have changed without being named.");
-  errorLog("Do NOT use 'Re-run failed jobs': that re-deploys production.");
-  errorLog("To name it by hand, with NAME as the next free vYYYY.MM.DD[.N]:");
+  errorLog("");
+  errorLog("If THIS job is the only red one, re-run it. Re-running failed");
+  errorLog("jobs does not re-run the deploy, which is its prerequisite, and");
+  errorLog("this script is safe to run twice: it creates nothing if the");
+  errorLog("commit is already tagged.");
+  errorLog("");
+  errorLog("If the DEPLOY job is red too, do NOT use that button: it would");
+  errorLog("redeploy production and re-run the schema migration. Name the");
+  errorLog("release by hand instead, with NAME as the next free");
+  errorLog("vYYYY.MM.DD[.N]:");
   errorLog("");
   errorLog(
     `  git fetch --tags && git tag -a NAME ${sha} -m "Production release NAME"`,

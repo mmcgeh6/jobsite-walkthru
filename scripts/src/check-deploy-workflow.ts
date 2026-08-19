@@ -108,6 +108,28 @@ export function checkWorkflow(source: string): {
   const jobs = jobsValue as Record<string, Job>;
   const names = Object.keys(jobs);
 
+  // WORKFLOW-LEVEL `env` IS INHERITED BY EVERY JOB, and lives outside every
+  // job object, so scanning jobs alone missed it entirely. One `env:` block at
+  // the top would hand the hosting key to the job that can write here, with
+  // the gate reporting nothing. This is the same bypass as the job-level one
+  // found a commit earlier, one level further up. (review: codex)
+  const workflowEnv = (parsed as { env?: unknown } | null)?.env;
+  if (strings(workflowEnv).some((text) => text.includes(HOSTING_SECRET))) {
+    add(
+      "the hosting key is scoped to the job that deploys",
+      `${HOSTING_SECRET} is declared at workflow level, where every job inherits it`,
+    );
+  }
+  const workflowSecrets = strings(workflowEnv).flatMap((text) => [
+    ...text.matchAll(/secrets[.[]/g),
+  ]);
+  if (workflowSecrets.length > 0) {
+    add(
+      "no secret is declared workflow-wide",
+      "a secret is declared at workflow level, where every job inherits it",
+    );
+  }
+
   for (const required of ["deploy", "tag"]) {
     if (!names.includes(required)) {
       add("both jobs exist", `there is no job named ${required}`);
@@ -170,12 +192,21 @@ export function checkWorkflow(source: string): {
     // workflow" button is a one-click production release of whatever branch is
     // selected. It lives in the same file as the permission split and is just
     // as invisible to every other check. (review: CodeRabbit)
+    // EQUALS, not contains. Three passes of review landed on this same rule and
+    // the first two fixes were both too weak: a substring check accepted the
+    // INVERSION (`!=`), and requiring the exact text as a SUBSTRING still
+    // accepted the NULLIFICATION, because
+    // `github.ref == 'refs/heads/main' || true` contains it and is always true.
+    // A condition is only safe if the whole expression is one of the accepted
+    // forms.
     const guard = tight(deploy.if);
     const wanted = [
       "github.ref=='refs/heads/main'",
       'github.ref=="refs/heads/main"',
+      "${{github.ref=='refs/heads/main'}}",
+      '${{github.ref=="refs/heads/main"}}',
     ];
-    if (!wanted.some((expected) => guard.includes(expected))) {
+    if (!wanted.includes(guard)) {
       add(
         "the deploy job only runs on the default branch",
         `expected github.ref == 'refs/heads/main', found ${String(deploy.if ?? "(absent)")}`,
@@ -204,39 +235,45 @@ export function checkWorkflow(source: string): {
 
     // It should hold nothing but the workflow's own token. A secret appearing
     // here is a secret in a job that can write to this repository.
-    const secrets = strings(tag)
-      .flatMap((text) => [...text.matchAll(/secrets\.([A-Za-z0-9_]+)/g)])
-      .map((match) => match[1]);
-    const foreign = secrets.filter((name) => name !== "GITHUB_TOKEN");
-    if (foreign.length > 0) {
+    // ANY reference to the secrets context, in EITHER syntax. The dotted form
+    // was all the earlier rule knew, so `secrets["EXTRA_SECRET"]` walked past
+    // it. The allowance for GITHUB_TOKEN went with it: this job takes the
+    // workflow token from `github.token`, which is not the secrets context at
+    // all, so the correct rule is that it reaches for no secret whatsoever.
+    // (review: codex)
+    const secretRefs = strings(tag).flatMap((text) => [
+      ...text.matchAll(
+        /secrets\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['"]([^'"]+)['"]\s*\])/g,
+      ),
+    ]);
+    if (secretRefs.length > 0) {
+      const named = [...new Set(secretRefs.map((m) => m[1] ?? m[2]))];
       add(
-        "the tag job holds no other secret",
-        `the tag job references ${[...new Set(foreign)].join(", ")}`,
+        "the tag job holds no secret at all",
+        `the tag job reaches into the secrets context for ${named.join(", ")}; it should use github.token`,
       );
     }
 
     // `always()` without this guard tries to name a deploy that was skipped.
     // The comparison is against the exact expression, not a substring: the
     // INVERSION, `needs.deploy.result == 'skipped'`, also contains the word.
+    // The WHOLE expression, for the reason spelled out on the deploy guard
+    // above: appending `|| true` to a condition that contains every required
+    // clause makes the condition always true, and a contains-check cannot see
+    // that. Both the skipped guard and the branch guard are checked here at
+    // once, because they are one expression.
     const condition = tight(tag.if);
-    const wanted = [
-      "needs.deploy.result!='skipped'",
-      'needs.deploy.result!="skipped"',
-    ];
-    if (!wanted.some((expected) => condition.includes(expected))) {
+    const quotes = ["'", '"'];
+    const wantedConditions = quotes.flatMap((q) =>
+      quotes.flatMap((r) => {
+        const body = `always()&&needs.deploy.result!=${q}skipped${q}&&github.ref==${r}refs/heads/main${r}`;
+        return [body, `\${{${body}}}`];
+      }),
+    );
+    if (!wantedConditions.includes(condition)) {
       add(
-        "the tag job skips when the deploy did",
-        `expected a condition containing needs.deploy.result != 'skipped', found ${String(tag.if ?? "(absent)")}`,
-      );
-    }
-
-    // Without this, the write-scoped job's branch safety is entirely
-    // transitive through the deploy job's own guard, and nothing in this job
-    // says so.
-    if (!condition.includes("github.ref==")) {
-      add(
-        "the tag job states its own branch guard",
-        `expected a condition naming github.ref, found ${String(tag.if ?? "(absent)")}`,
+        "the tag job runs only after a real deploy on the default branch",
+        `expected always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main', found ${String(tag.if ?? "(absent)")}`,
       );
     }
 
@@ -284,28 +321,48 @@ export function checkWorkflow(source: string): {
     // The job must actually do the thing it is named for, and must not install
     // dependencies while holding write access: installing runs their lifecycle
     // scripts. Both were claimed in the documentation and enforced nowhere.
-    const stepText = strings(tag.steps).join("\n");
-    if (!stepText.includes("release-tag.mjs")) {
+    // An EXACT command on some step, not the script name appearing anywhere.
+    // `echo scripts/release-tag.mjs` satisfied a contains-check while running
+    // nothing, and `npm --prefix scripts install` satisfied the install rule's
+    // blind spot in the other direction. Requiring the exact command removes
+    // both, and removes the need to enumerate every spelling of an installer.
+    const RELEASE_COMMAND = "node scripts/release-tag.mjs";
+    const commands = (Array.isArray(tag.steps) ? tag.steps : [])
+      .filter((step) => step !== null && typeof step === "object")
+      .map((step) => String((step as { run?: unknown }).run ?? "").trim())
+      .filter((command) => command !== "");
+    if (!commands.includes(RELEASE_COMMAND)) {
       add(
         "the tag job runs the release script",
-        "no step in the tag job runs scripts/release-tag.mjs",
+        `expected a step whose whole command is "${RELEASE_COMMAND}", found ${JSON.stringify(commands)}`,
       );
     }
-    // The SHORT forms count too. `pnpm i --frozen-lockfile` is an ordinary
-    // spelling and would have walked past a rule that only knew the long one,
-    // which is the same shape of hole as a substring check on a condition:
-    // narrow enough to be satisfied by the thing it means to refuse.
-    // `corepack` is here because it fetches and runs a package manager, which
-    // is the behaviour being kept out of this job rather than the word
-    // "install". (review: CodeRabbit)
-    if (
-      /\b(pnpm|npm|yarn)\s+(i|install|ci|add)\b|pnpm\/action-setup|\bcorepack\b/.test(
-        stepText,
-      )
-    ) {
+
+    // Every OTHER command is refused outright. An allowlist rather than a
+    // denylist of installer spellings, because a denylist is a guess about
+    // what somebody will type and this job should be running one thing.
+    const stray = commands.filter((command) => command !== RELEASE_COMMAND);
+    if (stray.length > 0) {
       add(
-        "the tag job installs nothing",
-        "the tag job installs dependencies, which runs their lifecycle scripts in the job that can write here",
+        "the tag job runs nothing else",
+        `the tag job also runs ${JSON.stringify(stray)}; the job that can write here runs one command`,
+      );
+    }
+
+    // And uses only the actions it needs, for the same reason.
+    const ALLOWED_ACTIONS = ["actions/checkout", "actions/setup-node"];
+    const uses = (Array.isArray(tag.steps) ? tag.steps : [])
+      .filter((step) => step !== null && typeof step === "object")
+      .map((step) => String((step as { uses?: unknown }).uses ?? ""))
+      .filter((action) => action !== "");
+    const unexpected = uses.filter(
+      (action) =>
+        !ALLOWED_ACTIONS.some((allowed) => action.startsWith(allowed)),
+    );
+    if (unexpected.length > 0) {
+      add(
+        "the tag job uses only the actions it needs",
+        `unexpected action(s) in the tag job: ${unexpected.join(", ")}`,
       );
     }
   }

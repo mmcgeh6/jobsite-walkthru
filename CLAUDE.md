@@ -688,11 +688,18 @@ ships inside a later run. "Tagged" implies "reached production"; the converse is
 false. A host-side redeploy or a blueprint apply also changes production without
 producing a tag.
 
-**If the tag job goes red, do NOT press "Re-run failed jobs".** In the case that
-produces it, the deploy job is red too, so that button re-deploys production,
-migration and all. The job prints the two commands that name the release by hand;
-use those. The same button is also reported to hand a dependent job the previous
-attempt's outputs.
+**If the tag job goes red, which button is safe depends on whether the deploy
+job is red too**, and an earlier version of this paragraph got that backwards.
+"Re-run failed jobs" re-runs the failed jobs and their DEPENDENTS. The deploy job
+is the tag job's prerequisite, not its dependent, so when only the tagging failed
+that button re-runs the tagging alone and redeploys nothing. The script is
+idempotent, so it is safe to run twice.
+
+If the deploy job is ALSO red, the same button does re-run it, and re-running it
+is a production deploy with its schema migration. Name the release by hand in
+that case; the job prints the commands. That button is also reported to hand a
+dependent job the previous attempt's outputs, which is a second reason not to
+reach for it while the deploy is red.
 
 **The permission split in `deploy.yml` is load-bearing and gated.** The job that
 holds the hosting key is `contents: read`; a separate job holds exactly

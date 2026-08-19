@@ -56,6 +56,8 @@ interface Fixture {
   versionStatus?: number;
   /** Fail this many probe attempts before answering, to model a cold start. */
   versionFailuresFirst?: number;
+  /** Answer 200 with an unusable body this many times first. */
+  versionGarbageFirst?: number;
   /** Status for POST git/refs. Defaults to 201. */
   refStatus?: number;
   /** Body for a non-201 POST git/refs. */
@@ -112,6 +114,12 @@ beforeEach(async () => {
       };
 
       if (url.startsWith("/version")) {
+        if ((fixture.versionGarbageFirst ?? 0) > 0) {
+          fixture.versionGarbageFirst = (fixture.versionGarbageFirst ?? 0) - 1;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{not json at all");
+          return;
+        }
         if ((fixture.versionFailuresFirst ?? 0) > 0) {
           fixture.versionFailuresFirst =
             (fixture.versionFailuresFirst ?? 0) - 1;
@@ -491,11 +499,18 @@ describe("failures", () => {
 
   // The obvious button after this goes red re-deploys production, migration and
   // all. The failure has to say so at the moment somebody is looking at it.
-  it("prints the manual recovery, and says not to re-run the deploy", async () => {
+  // The advice itself is the thing under test, and it was WRONG before: it
+  // banned "Re-run failed jobs" outright. That button re-runs failed jobs and
+  // their DEPENDENTS, and the deploy is this job's prerequisite, so when only
+  // the tagging failed it re-runs the tagging alone and redeploys nothing.
+  // This script is idempotent, so that is the right first move.
+  it("tells a human to re-run this job first, and when not to", async () => {
     fixture.tags = [];
     fixture.tagObjectStatus = 500;
     const result = await run();
-    expect(result.stderr).toContain("Re-run failed jobs");
+    expect(result.stderr).toContain("re-run it");
+    expect(result.stderr).toContain("does not re-run the deploy");
+    expect(result.stderr).toContain("If the DEPLOY job is red too");
     expect(result.stderr).toContain("git tag -a");
     expect(result.stderr).toContain(SHA);
   });
@@ -544,7 +559,7 @@ describe("deciding nothing exits 2, not 0", () => {
   // them loses the only signal that separates a broken step from a bad deploy.
   it("does not print the recovery for a state it never reached", async () => {
     const result = await run({ GITHUB_TOKEN: undefined });
-    expect(result.stderr).not.toContain("Re-run failed jobs");
+    expect(result.stderr).not.toContain("Production may have changed");
   });
 });
 
@@ -593,7 +608,7 @@ describe("who is told that production may have moved", () => {
     if (label === "answering an error") fixture.versionStatus = 503;
     const result = await run(env as Record<string, string>);
     expect(result.status).toBe(2);
-    expect(result.stderr).toContain("Re-run failed jobs");
+    expect(result.stderr).toContain("Production may have changed");
     expect(result.stderr).toContain("git tag -a");
   });
 
@@ -603,7 +618,7 @@ describe("who is told that production may have moved", () => {
   it("prints no recovery when it could not even start", async () => {
     const result = await run({ GITHUB_REPOSITORY: undefined });
     expect(result.status).toBe(2);
-    expect(result.stderr).not.toContain("Re-run failed jobs");
+    expect(result.stderr).not.toContain("Production may have changed");
   });
 });
 
@@ -643,12 +658,87 @@ describe("an unusable instant is undecidable, not a failure", () => {
     expect(posts("/git/tags")).toHaveLength(0);
   });
 
+  // Pinned to TODAY, not merely to a date SHAPE. The shape-only version passed
+  // for `v1970.01.01`, so returning 0 instead of `Date.now()` survived it: the
+  // one test that omits the injected instant proved only that the output looked
+  // like a date. (review: codex)
   it("falls back to the real clock when it is absent", async () => {
     fixture.tags = [];
+    const before = new Date().toISOString().slice(0, 10).replace(/-/g, ".");
     const result = await run({ RELEASE_TAG_NOW: undefined });
+    const after = new Date().toISOString().slice(0, 10).replace(/-/g, ".");
     expect(result.status).toBe(0);
     const name = (posts("/git/tags")[0] as { tag: string }).tag;
-    expect(name).toMatch(/^v\d{4}\.\d{2}\.\d{2}(\.\d+)?$/);
+    // Two candidates, because the run can cross midnight UTC.
+    expect([`v${before}`, `v${after}`]).toContain(name);
+  });
+});
+
+describe("only a release name counts as already tagged", () => {
+  // ANY tag used to. So a `ci-canary` or a `v1.0.0` left on the deployed
+  // commit made this log "already tagged" and exit 0 without ever creating the
+  // release name, which is the one thing the job exists to do. (review: codex)
+  it.each([["ci-canary"], ["v1.0.0"], ["release"], ["v2026.08.19-rc1"]])(
+    "still creates the release name when the commit carries %s",
+    async (unrelated) => {
+      fixture.tags = [{ name: unrelated, sha: SHA }];
+      const result = await run();
+      expect(result.status).toBe(0);
+      expect(posts("/git/tags")[0]).toMatchObject({ tag: "v2026.08.19" });
+    },
+  );
+
+  it("still recognises a real release name on the commit", async () => {
+    fixture.tags = [
+      { name: "ci-canary", sha: SHA },
+      { name: "v2026.08.19", sha: SHA },
+    ];
+    const result = await run();
+    expect(posts("/git/tags")).toHaveLength(0);
+    expect(result.stdout).toContain("already tagged v2026.08.19");
+  });
+});
+
+describe("a commit that is not a commit", () => {
+  // A short or non-hex value used to pass the environment read, then differ
+  // from the valid build stamp, and the run reported that the deploy had not
+  // reached production. A plausible-sounding lie is worse than a refusal.
+  it.each([["abc"], ["z".repeat(40)], ["a".repeat(39)], ["a".repeat(41)]])(
+    "exits 2 rather than claiming production is serving something else (%s)",
+    async (bad) => {
+      const result = await run({ GITHUB_SHA: bad });
+      expect(result.status).toBe(2);
+      expect(result.stdout).not.toContain("did not reach production");
+    },
+  );
+});
+
+describe("a build stamp that is briefly broken", () => {
+  // Breaking out of the retry loop on the STATUS alone spent one attempt on a
+  // 200 whose body was unusable and then gave up with attempts still
+  // available, which is what a service still starting up most plausibly
+  // produces. (review: codex)
+  it("retries a 200 that carries no usable commit", async () => {
+    fixture.tags = [];
+    fixture.versionGarbageFirst = 2;
+    const result = await run({
+      RELEASE_TAG_PROBE_ATTEMPTS: "3",
+      RELEASE_TAG_PROBE_DELAY_MS: "0",
+    });
+    expect(result.status).toBe(0);
+    expect(posts("/git/tags")).toHaveLength(1);
+  });
+
+  it("still gives up when every attempt is unusable", async () => {
+    fixture.versionGarbageFirst = 99;
+    const result = await run({
+      RELEASE_TAG_PROBE_ATTEMPTS: "2",
+      RELEASE_TAG_PROBE_DELAY_MS: "0",
+    });
+    expect(result.status).toBe(2);
+    expect(received.filter((r) => r.url.startsWith("/version"))).toHaveLength(
+      2,
+    );
   });
 });
 
