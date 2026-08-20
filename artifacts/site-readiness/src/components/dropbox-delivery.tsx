@@ -362,7 +362,16 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   It also says nothing about delivery, deliberately: any mention
                   of Dropbox having or not having the report would contradict the
                   status line three rows above. */}
-              <p className="text-muted-foreground font-normal text-xs">
+              {/* POLITE, because this row appears asynchronously. A sighted PM
+                  watches the resolving line become a failure; without a live
+                  region a screen reader user gets silence and then a Retry
+                  button with no stated reason. Polite rather than assertive:
+                  nothing here interrupts, and the panel's push outcome below
+                  uses the same politeness for the same reason. */}
+              <p
+                aria-live="polite"
+                className="text-muted-foreground font-normal text-xs"
+              >
                 {folderLinkMessage(folderLink.error)}
               </p>
               <RetryButton

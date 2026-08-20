@@ -1591,6 +1591,38 @@ describe("folderLink", () => {
     expect(calls).toHaveLength(4);
   });
 
+  /**
+   * A FAILED LIST STILL EXPLAINS ITSELF.
+   *
+   * The fallback reads the response body before checking `res.ok`, and a body can
+   * only be consumed once. Handing the already-read response to the shared
+   * `fail` helper made it re-read `res.text()`, get the empty string, and build
+   * "Dropbox 429: (no body)" for a failure that did say what was wrong. Invisible
+   * in behaviour, and it is exactly the operator diagnosis this whole path exists
+   * to preserve, so it needs its own assertion rather than none.
+   */
+  it("keeps Dropbox's own summary when the fallback list fails", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      {
+        status: 429,
+        body: JSON.stringify({ error_summary: "too_many_requests/.." }),
+        headers: { "retry-after": "7" },
+      },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toMatchObject({
+      // The summary, not "(no body)". Asserted on the MESSAGE because that is
+      // what reaches the log and `last_error`.
+      message: expect.stringContaining("too_many_requests"),
+      kind: "transient",
+      // And the Retry-After, which the same re-read would have thrown away.
+      retryAfterMs: 7000,
+    });
+  });
+
   it("names a missing sharing scope, on 403 and on 401 alike", async () => {
     for (const status of [403, 401]) {
       const { client: c } = client([

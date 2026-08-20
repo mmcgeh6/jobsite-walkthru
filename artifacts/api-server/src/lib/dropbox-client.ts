@@ -1055,7 +1055,26 @@ class DropboxRestUploader implements DropboxUploader {
     );
 
     const raw = await res.text().catch(() => "");
-    if (!res.ok) await this.fail(res);
+
+    if (!res.ok) {
+      // Classified from the body ALREADY READ, not by handing the response to
+      // `this.fail`. That helper reads `res.text()` itself, and a body can only
+      // be consumed once: called here it would get the empty string, so
+      // `error_summary` would be dropped and the log and `last_error` would
+      // carry "Dropbox 429: (no body)" for a failure that did explain itself.
+      let failure: DropboxErrorBody | undefined;
+      try {
+        failure = JSON.parse(raw) as DropboxErrorBody;
+      } catch {
+        /* text/plain, as rate limits are; raw is still the useful part */
+      }
+      throw classifyDropboxFailure(
+        res.status,
+        failure,
+        raw,
+        res.headers.get("retry-after"),
+      );
+    }
 
     let links: unknown[];
     let hasMore = false;
