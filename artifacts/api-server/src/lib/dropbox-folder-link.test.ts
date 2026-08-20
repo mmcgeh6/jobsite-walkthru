@@ -1,0 +1,344 @@
+import { describe, it, expect, vi } from "vitest";
+import {
+  assertRelativePdfPath,
+  createFolderLinkResolver,
+  deriveFolderPath,
+} from "./dropbox-folder-link";
+import {
+  dropboxRelativePdfPath,
+  DropboxSyncError,
+} from "./dropbox-sync-runner";
+import type { DropboxFolderLinkClient } from "./dropbox-sync-runner";
+
+const ROOT = "/TME - Houston Sales Folder/_Site Visits";
+
+describe("assertRelativePdfPath", () => {
+  /**
+   * The dangerous shapes. `"report.pdf"` is the one with teeth: with no
+   * separator the folder derived from it is the CONFIGURED ROOT, and a shared
+   * link on that shares every jobsite folder in the account at once.
+   */
+  it.each([
+    ["", "empty"],
+    ["report.pdf", "no separator, so the folder would be the root"],
+    ["/willow-4/report-1.pdf", "leading separator"],
+    ["willow-4/report-1.pdf/", "trailing separator"],
+    ["willow-4/../report-1.pdf", "a dot-dot segment"],
+    ["willow-4\\report-1.pdf", "a backslash"],
+    ["a/b/c.pdf", "nested deeper than the generator writes"],
+    ["willow-4/report-1.txt", "not a pdf"],
+    ["Willow-4/report-1.pdf", "an uppercase segment"],
+    ["willow 4/report-1.pdf", "a space"],
+    ["willow-4/report-1.pdf\n", "a trailing newline"],
+  ])("refuses %j (%s)", (relative) => {
+    expect(() => assertRelativePdfPath(relative)).toThrow(DropboxSyncError);
+  });
+
+  /**
+   * THE OTHER DIRECTION, and it is the half that matters more.
+   *
+   * A pattern tightened past what the generator writes refuses REAL reports,
+   * which is a worse failure than admitting a bad one: every delivered report
+   * loses its link and nothing says why. Generated through the real function
+   * rather than written out, so this test fails if the two ever drift.
+   */
+  it.each([
+    ["a normal jobsite name", "Willow Bend Phase 4"],
+    ["an empty name", ""],
+    ["a null name", null],
+    ["all punctuation, which sanitises to nothing", "!!! @@@ ###"],
+    ["non-Latin characters only", "现场检查"],
+    ["a 300 character name", "Site ".repeat(60)],
+    ["a name with an underscore", "north_yard annex"],
+    ["a name that is already a slug", "willow-bend-4"],
+  ])("accepts what the generator produces for %s", (_label, name) => {
+    const relative = dropboxRelativePdfPath(7, 4, name as string | null);
+    expect(() => assertRelativePdfPath(relative)).not.toThrow();
+  });
+});
+
+describe("deriveFolderPath", () => {
+  it("takes the parent of a normal path", () => {
+    expect(
+      deriveFolderPath(ROOT, "willow-bend-4/willow-bend-report-7.pdf"),
+    ).toBe(`${ROOT}/willow-bend-4`);
+  });
+
+  it("normalises a root with stray separators", () => {
+    expect(deriveFolderPath("/a/b/", "c-1/d-2.pdf")).toBe("/a/b/c-1");
+  });
+
+  it("refuses an empty root rather than naming the account top level", () => {
+    expect(() => deriveFolderPath("", "c-1/d-2.pdf")).toThrow(DropboxSyncError);
+    expect(() => deriveFolderPath("///", "c-1/d-2.pdf")).toThrow(
+      DropboxSyncError,
+    );
+  });
+
+  /**
+   * THE DEFENCE, DEMONSTRATED RATHER THAN DESCRIBED.
+   *
+   * Called directly with an input `assertRelativePdfPath` rejects, because
+   * that is the only way to reach this. An earlier design asserted "the folder
+   * is below the root" inside the single public function, downstream of the
+   * validation, where no accepted input can violate it: the assertion was
+   * unreachable, the test measured the validator, and deleting the assertion
+   * left everything green.
+   *
+   * `proofKey` in `dropbox-client.ts` is exported for exactly this reason.
+   */
+  it("returns the BARE ROOT for a separator-less path, which is why validation runs first", () => {
+    expect(deriveFolderPath(ROOT, "report.pdf")).toBe(ROOT);
+    // And that value is what a shared link would have covered: every jobsite.
+    expect(() => assertRelativePdfPath("report.pdf")).toThrow();
+  });
+
+  it("cuts at the LAST separator, not the first", () => {
+    // Rejected by the validator, so only reachable here. `indexOf` would answer
+    // "/root/a", a folder above the one the report is in.
+    expect(deriveFolderPath(ROOT, "a/b/c.pdf")).toBe(`${ROOT}/a/b`);
+  });
+});
+
+describe("createFolderLinkResolver", () => {
+  const RELATIVE = "willow-bend-4/willow-bend-report-7.pdf";
+  const FOLDER = `${ROOT}/willow-bend-4`;
+
+  const linkerWith = (
+    impl: (folder: string, signal: AbortSignal) => Promise<string>,
+  ) => {
+    const folderLink = vi.fn(impl);
+    const client = { folderLink } as unknown as DropboxFolderLinkClient;
+    return { linker: { client, rootFolder: ROOT }, folderLink };
+  };
+
+  const live = () => new AbortController().signal;
+
+  it("asks for the derived folder and returns the url", async () => {
+    const { linker, folderLink } = linkerWith(async () => "https://dbx/1");
+    const r = createFolderLinkResolver();
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/1",
+    );
+    expect(folderLink.mock.calls[0][0]).toBe(FOLDER);
+  });
+
+  it("refuses a malformed stored path without calling Dropbox at all", async () => {
+    const { linker, folderLink } = linkerWith(async () => "https://dbx/x");
+    const r = createFolderLinkResolver();
+    await expect(r.folderLinkFor(linker, "report.pdf", live())).rejects.toThrow(
+      DropboxSyncError,
+    );
+    // Not merely "it threw": no request was made, so nothing was created.
+    expect(folderLink).not.toHaveBeenCalled();
+  });
+
+  it("serves a second call from the cache, and asks again after the TTL", async () => {
+    let clock = 1_000;
+    const { linker, folderLink } = linkerWith(async () => "https://dbx/2");
+    const r = createFolderLinkResolver({ now: () => clock, ttlMs: 60_000 });
+
+    await r.folderLinkFor(linker, RELATIVE, live());
+    clock += 59_999;
+    await r.folderLinkFor(linker, RELATIVE, live());
+    expect(folderLink).toHaveBeenCalledTimes(1);
+
+    clock += 2;
+    await r.folderLinkFor(linker, RELATIVE, live());
+    expect(folderLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("collapses concurrent misses into ONE Dropbox call", async () => {
+    let release: (v: string) => void = () => {};
+    const { linker, folderLink } = linkerWith(
+      () => new Promise<string>((res) => (release = res)),
+    );
+    const r = createFolderLinkResolver();
+
+    const all = Promise.all([
+      r.folderLinkFor(linker, RELATIVE, live()),
+      r.folderLinkFor(linker, RELATIVE, live()),
+      r.folderLinkFor(linker, RELATIVE, live()),
+    ]);
+    release("https://dbx/3");
+    await expect(all).resolves.toEqual([
+      "https://dbx/3",
+      "https://dbx/3",
+      "https://dbx/3",
+    ]);
+    expect(folderLink).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * The bug this shape exists to prevent, and it is already recorded against
+   * this client's token refresh: a shared promise that runs under the FIRST
+   * caller's signal fails every joiner when that caller goes away.
+   */
+  it("does not let one caller's abort fail another's lookup", async () => {
+    let release: (v: string) => void = () => {};
+    const { linker } = linkerWith(
+      () => new Promise<string>((res) => (release = res)),
+    );
+    const r = createFolderLinkResolver();
+
+    const a = new AbortController();
+    const first = r.folderLinkFor(linker, RELATIVE, a.signal);
+    const second = r.folderLinkFor(linker, RELATIVE, live());
+    first.catch(() => {});
+
+    a.abort();
+    await expect(first).rejects.toBeTruthy();
+
+    release("https://dbx/4");
+    await expect(second).resolves.toBe("https://dbx/4");
+  });
+
+  it("bounds a fill that never settles with its own timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const { linker } = linkerWith(
+        (_folder, signal) =>
+          new Promise<string>((_res, rej) => {
+            signal.addEventListener("abort", () => rej(new Error("aborted")), {
+              once: true,
+            });
+          }),
+      );
+      const r = createFolderLinkResolver({ fillTimeoutMs: 5_000 });
+      const p = r.folderLinkFor(linker, RELATIVE, live());
+      p.catch(() => {});
+      // Without the timer this promise never settles, and because the in-flight
+      // map is keyed by folder it would pin THIS folder for the life of the
+      // process, with every later caller joining a promise that never resolves.
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expect(p).rejects.toThrow(/aborted/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the in-flight entry after a FAILURE, so the next call retries", async () => {
+    let attempt = 0;
+    const { linker, folderLink } = linkerWith(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("dropbox said no");
+      return "https://dbx/5";
+    });
+    const r = createFolderLinkResolver();
+
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow(
+      /dropbox said no/,
+    );
+    // Clearing only on success leaves a rejected promise in the map and the
+    // folder never recovers.
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/5",
+    );
+    expect(folderLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cache a failure", async () => {
+    const { linker, folderLink } = linkerWith(async () => {
+      throw new Error("nope");
+    });
+    const r = createFolderLinkResolver();
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    expect(folderLink).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * A STRUCTURAL test, and it is worth being honest about what it does and does
+   * not prove.
+   *
+   * It was written to prove that a `shared.catch(() => {})` was needed, copying
+   * the one on the client's token refresh. Mutation testing showed otherwise:
+   * deleting that line left this test and all the others green, because
+   * `Promise.race` subscribes to the shared promise and every promise the
+   * resolver stores is raced by the caller that created it. The line was removed
+   * as dead code.
+   *
+   * The test stays because the property is real and worth protecting: if a
+   * future change stores a promise that no caller races, an aborted-then-failed
+   * lookup becomes an unhandled rejection, and with no `SENTRY_DSN` node's
+   * default handler ends the API process. It guards the shape, not a line.
+   */
+  it("leaves no unhandled rejection when the only caller aborts before the fill fails", async () => {
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown) => seen.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let fail: (e: Error) => void = () => {};
+      const { linker } = linkerWith(
+        () => new Promise<string>((_res, rej) => (fail = rej)),
+      );
+      const r = createFolderLinkResolver();
+
+      const a = new AbortController();
+      const only = r.folderLinkFor(linker, RELATIVE, a.signal);
+      only.catch(() => {});
+      a.abort();
+      await expect(only).rejects.toBeTruthy();
+
+      fail(new Error("dropbox failed after everyone left"));
+      // Two macrotask turns: node reports an unhandled rejection at the end of
+      // the turn in which it became unhandled.
+      await new Promise((res) => setTimeout(res, 0));
+      await new Promise((res) => setTimeout(res, 0));
+      expect(seen).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  /**
+   * An identical path string names DIFFERENT folders in the two halves of a
+   * team account, so a cache shared across clients could hand a PM a link into
+   * the wrong namespace. Binding the cache to the client instance is what makes
+   * the namespace implicit.
+   */
+  it("does not share cache entries between two clients", async () => {
+    const one = linkerWith(async () => "https://dbx/team");
+    const two = linkerWith(async () => "https://dbx/personal");
+    const r = createFolderLinkResolver();
+
+    await expect(r.folderLinkFor(one.linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/team",
+    );
+    await expect(r.folderLinkFor(two.linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/personal",
+    );
+    expect(one.folderLink).toHaveBeenCalledTimes(1);
+    expect(two.folderLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts the oldest entry past the cap", async () => {
+    const calls: string[] = [];
+    const { linker } = linkerWith(async (folder) => {
+      calls.push(folder);
+      return `https://dbx${folder}`;
+    });
+    const r = createFolderLinkResolver({ maxEntries: 2 });
+    const rel = (n: number) => `job-${n}/job-report-${n}.pdf`;
+
+    await r.folderLinkFor(linker, rel(1), live());
+    await r.folderLinkFor(linker, rel(2), live());
+    await r.folderLinkFor(linker, rel(3), live());
+    // job-1 was evicted, so asking again costs another call.
+    await r.folderLinkFor(linker, rel(1), live());
+    expect(calls.filter((c) => c.endsWith("job-1"))).toHaveLength(2);
+    // job-3 is still cached.
+    await r.folderLinkFor(linker, rel(3), live());
+    expect(calls.filter((c) => c.endsWith("job-3"))).toHaveLength(1);
+  });
+
+  it("rejects immediately for a signal that is already aborted", async () => {
+    const { linker } = linkerWith(async () => "https://dbx/6");
+    const r = createFolderLinkResolver();
+    const a = new AbortController();
+    a.abort();
+    await expect(
+      r.folderLinkFor(linker, RELATIVE, a.signal),
+    ).rejects.toBeTruthy();
+  });
+});

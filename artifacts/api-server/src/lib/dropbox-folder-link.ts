@@ -1,0 +1,266 @@
+import { DropboxSyncError } from "./dropbox-sync-runner";
+import type { DropboxFolderLinkClient } from "./dropbox-sync-runner";
+
+/**
+ * Turn a report's stored relative PDF path into a shareable link to the folder
+ * it was delivered into.
+ *
+ * Two jobs, and they are exported separately on purpose. Working out the folder
+ * is a string operation with a security consequence; asking Dropbox for a link
+ * is a network call that has to be bounded, shared and cached. Keeping them
+ * apart is also what makes the guard below assertable: see `deriveFolderPath`.
+ */
+
+/**
+ * The only shape `dropboxRelativePdfPath` can produce.
+ *
+ * WRITTEN AS A REQUIREMENT ON THE WHOLE VALUE, not as a list of things to
+ * reject, and that is this repo's own recorded lesson: a guard written as a
+ * search for something good is satisfied by any input that merely contains it,
+ * so only comparing the whole value closes it. A blacklist here also carries two
+ * one-character traps that break every report rather than letting a bad one
+ * through: `segment.includes(".")` rejects every real `.pdf` filename, and
+ * "contains a non-slash character" is not a per-segment check.
+ *
+ * Derived from the generator rather than guessed. `dropboxRelativePdfPath`
+ * returns `<slug>-<projectId>/<slug>-report-<reportId>.pdf`, or
+ * `project-<id>/report-<id>.pdf` when the name sanitises to nothing, and
+ * `slugifyProjectName` strips everything outside `[A-Za-z0-9-_ ]` before
+ * lowercasing, so no dot, separator or backslash can reach either segment.
+ * `MAX_SLUG_SEGMENT` bounds them at 100 characters, so no length rule is needed.
+ *
+ * `dropbox-folder-link.test.ts` pins BOTH directions: that this rejects the
+ * dangerous shapes, and that every path the real generator produces still
+ * passes. The second half is the one that matters if this pattern and the
+ * generator ever drift, because that failure refuses real reports rather than
+ * admitting bad ones.
+ */
+const RELATIVE_PDF_PATH = /^[a-z0-9_-]+\/[a-z0-9_-]+\.pdf$/;
+
+/**
+ * Refuse a stored path that is not the shape the sweeper writes.
+ *
+ * The reason this exists at all is that `joinDropboxPath` validates only the
+ * ROOT. The relative half has never been checked, because until now the only
+ * consumer was the sweeper, which had just computed it. A separator-less value
+ * such as `report.pdf` makes the folder derived below the CONFIGURED ROOT
+ * itself, and creating a shared link on that would share every jobsite folder
+ * in the account at once.
+ */
+export function assertRelativePdfPath(relative: string): void {
+  if (!RELATIVE_PDF_PATH.test(relative)) {
+    throw new DropboxSyncError(
+      `the stored Dropbox path ${JSON.stringify(relative)} is not the shape ` +
+        `this sweeper writes, so the folder it names cannot be worked out ` +
+        `safely; refusing rather than guessing`,
+      "permanent",
+    );
+  }
+}
+
+/**
+ * The absolute folder a report's PDF was delivered into.
+ *
+ * DELIBERATELY DOES NOT VALIDATE, and that is what makes the check above
+ * testable. An earlier version asserted "the derived folder is below the root"
+ * inside the single public function, where the validation upstream had already
+ * excluded every input that could violate it: the assertion was unreachable, so
+ * its test measured the validator and deleting the assertion left the whole
+ * battery green.
+ *
+ * `proofKey` in `dropbox-client.ts` is the precedent, exported with a comment
+ * saying it exists so a defensive property can be asserted directly rather than
+ * through a scenario that does not reach it. Same here: the test calls this with
+ * `"report.pdf"`, which `assertRelativePdfPath` rejects, and shows it returning
+ * the bare root. That is the failure the validation prevents, demonstrated
+ * rather than described.
+ *
+ * `lastIndexOf`, not `indexOf`: with a nested path `indexOf` would cut at the
+ * FIRST separator and return a folder above the one the report is in.
+ */
+export function deriveFolderPath(rootFolder: string, relative: string): string {
+  const root = rootFolder.replace(/^\/+|\/+$/g, "");
+  if (root === "") {
+    throw new DropboxSyncError(
+      "the Dropbox root folder is empty; refusing to name a folder at the top " +
+        "level of the account",
+      "permanent",
+    );
+  }
+  const cut = relative.lastIndexOf("/");
+  const folder = cut < 0 ? "" : relative.slice(0, cut);
+  return folder === "" ? `/${root}` : `/${root}/${folder}`;
+}
+
+interface CacheEntry {
+  url: string;
+  expiresAt: number;
+}
+
+export interface FolderLinkResolverOptions {
+  /** Injected so a test can assert the TTL without waiting, as the client does. */
+  now?: () => number;
+  ttlMs?: number;
+  /** The shared fill's own deadline. See the comment on `fillTimeoutMs`. */
+  fillTimeoutMs?: number;
+  maxEntries?: number;
+}
+
+/**
+ * How long a link stays cached.
+ *
+ * A round trip saver, not a source of truth. One jobsite has many reports and a
+ * PM opens several in a row, so without this every panel is a Dropbox call
+ * against an account whose rate limit the sweeper also spends. It holds only
+ * what Dropbox already said, so a wrong entry expires rather than persisting the
+ * way a stored column would, and a link revoked in Dropbox stops working within
+ * this window without anything here knowing.
+ */
+const DEFAULT_TTL_MS = 10 * 60_000;
+
+/**
+ * The shared fill's deadline, and it is not optional.
+ *
+ * `DropboxRestUploader.token()` pairs its own controller with a timer and says
+ * why: an internal controller with no timer turns a hung endpoint into a hang
+ * with no deadline at all, which is worse than the bug being fixed. Here it is
+ * worse still. The in-flight map is keyed by folder and cleared on settle, so one
+ * hung create pins THAT FOLDER for the life of the process, and every later
+ * caller joins a promise that never settles.
+ */
+const DEFAULT_FILL_TIMEOUT_MS = 20_000;
+
+/** Bounded so a long-lived process cannot grow without limit. */
+const DEFAULT_MAX_ENTRIES = 200;
+
+/**
+ * A folder-link lookup with a cache, per Dropbox client instance.
+ *
+ * KEYED PER CLIENT, not by a global map of absolute paths, and that closes a
+ * real hole rather than being tidy. An identical path string names DIFFERENT
+ * folders in the two halves of a team account, so a cache shared across clients
+ * could hand a PM a link into the wrong namespace, which is the misfiling
+ * failure this whole Dropbox client was rebuilt around. `proofKey` solves the
+ * same problem for the folder-exists memo by putting the path root in the key;
+ * binding the cache to the client instance makes the namespace implicit, which
+ * is the same fix with nothing to keep in sync.
+ */
+export function createFolderLinkResolver(
+  opts: FolderLinkResolverOptions = {},
+): {
+  folderLinkFor(
+    linker: { client: DropboxFolderLinkClient; rootFolder: string },
+    relative: string,
+    signal: AbortSignal,
+  ): Promise<string>;
+} {
+  const now = opts.now ?? Date.now;
+  const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+  const fillTimeoutMs = opts.fillTimeoutMs ?? DEFAULT_FILL_TIMEOUT_MS;
+  const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+
+  // Two maps, not one. A single map of promises cannot express "this value is
+  // good until T" and "this lookup is in progress" at the same time, and
+  // conflating them is how a failure ends up cached.
+  const done = new WeakMap<DropboxFolderLinkClient, Map<string, CacheEntry>>();
+  const inFlight = new WeakMap<
+    DropboxFolderLinkClient,
+    Map<string, Promise<string>>
+  >();
+
+  const mapFor = <V>(
+    store: WeakMap<DropboxFolderLinkClient, Map<string, V>>,
+    client: DropboxFolderLinkClient,
+  ): Map<string, V> => {
+    let m = store.get(client);
+    if (!m) {
+      m = new Map<string, V>();
+      store.set(client, m);
+    }
+    return m;
+  };
+
+  return {
+    async folderLinkFor(linker, relative, signal) {
+      assertRelativePdfPath(relative);
+      const folder = deriveFolderPath(linker.rootFolder, relative);
+
+      const cache = mapFor(done, linker.client);
+      const hit = cache.get(folder);
+      if (hit && now() < hit.expiresAt) return hit.url;
+      // Expired rather than absent: drop it so the size cap counts live entries.
+      if (hit) cache.delete(folder);
+
+      const pending = mapFor(inFlight, linker.client);
+      let shared = pending.get(folder);
+
+      if (!shared) {
+        // The fill runs under its OWN controller and its OWN timer, never a
+        // caller's signal. Sharing the initiator's signal is the trap: caller B
+        // joins A's promise, A navigates away, and B is failed by a deadline
+        // that belongs to A. Same shape as the client's token refresh, and the
+        // timer half is as load-bearing as the controller half.
+        const own = new AbortController();
+        const timer = setTimeout(() => own.abort(), fillTimeoutMs);
+        shared = linker.client
+          .folderLink(folder, own.signal)
+          .then((url) => {
+            const entry = { url, expiresAt: now() + ttlMs };
+            cache.set(folder, entry);
+            // FIFO, enforced after every insertion rather than on a schedule.
+            // `Map` iterates in insertion order, so the first key is the oldest.
+            while (cache.size > maxEntries) {
+              const oldest = cache.keys().next();
+              if (oldest.done) break;
+              cache.delete(oldest.value);
+            }
+            return url;
+          })
+          .finally(() => {
+            clearTimeout(timer);
+            // In `finally`, not on the success path. Clearing only on success
+            // leaves a rejected promise in the map, so every later caller for
+            // that folder joins a promise that already failed and the folder
+            // never recovers.
+            pending.delete(folder);
+          });
+        pending.set(folder, shared);
+      }
+
+      // NO `shared.catch(() => {})` HERE, and its absence is deliberate.
+      //
+      // `dropbox-client.ts` carries one on its token refresh, and copying it
+      // looked like completing the pattern. It is unreachable in this shape:
+      // `Promise.race` below subscribes to `shared`, and every promise this
+      // function stores is raced by the caller that created it on the same
+      // path, with nothing in between that can throw. So the rejection is
+      // always delivered to a handler and node never sees an unhandled one.
+      //
+      // Measured rather than reasoned: with the guard in place, DELETING it left
+      // all 36 tests green, including the one written to prove it was needed.
+      // A guard whose removal changes nothing is not protection, it is a line
+      // that makes the next reader think a hazard was handled here.
+      //
+      // The test for it stays, because it protects the STRUCTURE rather than
+      // this line: if someone later stores a promise that no caller races, it
+      // goes red.
+      return Promise.race([
+        shared,
+        new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason ?? new Error("aborted"));
+            return;
+          }
+          signal.addEventListener(
+            "abort",
+            () => reject(signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+        }),
+      ]);
+    },
+  };
+}
+
+/** The process-wide resolver the route uses. */
+export const folderLinkResolver = createFolderLinkResolver();
