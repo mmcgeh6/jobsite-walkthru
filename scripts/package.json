@@ -9,6 +9,7 @@
     "check:render-config": "tsx ./src/check-render-config.ts",
     "check:docs-hygiene": "tsx ./src/check-docs-hygiene.ts",
     "check:deploy-workflow": "tsx ./src/check-deploy-workflow.ts",
+    "check:env-example": "tsx ./src/check-env-example.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

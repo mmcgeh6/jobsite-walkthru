@@ -173,3 +173,18 @@ jobs:
       # scope at all is answered from the repository settings, not from here.
       - name: The deploy workflow keeps its permission split
         run: pnpm --filter @workspace/scripts run check:deploy-workflow
+
+      # A variable the product reads and .env.example does not mention is a
+      # checkout that cannot be built by following the instructions in the
+      # repository. That happened: the file named thirteen variables and omitted
+      # the two the build throws without, so somebody who copied it and filled in
+      # everything it named got a throw naming a variable it had never mentioned.
+      # Nothing else in this job can see it, because a missing line in an example
+      # file is not a type error and breaks no test.
+      #
+      # It reads the code that RUNS or BUILDS the product, not the gates: a
+      # developer copying that file wants the product's variables, not
+      # PGLITE_PATH. And it is one-directional, so a stale line in the example is
+      # not a failure here; the header says why.
+      - name: Every variable the product reads is in the example env file
+        run: pnpm --filter @workspace/scripts run check:env-example
