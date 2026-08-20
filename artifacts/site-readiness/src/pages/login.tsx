@@ -127,7 +127,63 @@ export function Login() {
    */
   const [showReason, setShowReason] = useState(sessionDidEnd);
 
-  const login = useLogin(LOGIN_MUTATION_OPTIONS);
+  /**
+   * ON THE HOOK, NOT ON THE `mutate()` CALL, and this side is the one that
+   * mattered. React Query drops per-call `mutate(_, {onSuccess})` callbacks when
+   * the observing component unmounts, and THIS component unmounts itself: the
+   * guard below returns a redirect the moment the session probe answers with a
+   * user, and that probe refetches on window focus (unlocking the phone while
+   * typing a password), on reconnect, and from the transport-failure branch
+   * here. Landing in that window took the whole handler with it, so the sweep
+   * never ran, the session was never recorded, and the tab went on rendering as
+   * the PREVIOUS person for the probe's 60 second staleTime: long enough for
+   * them to open an editor and restore somebody else's words. That is the bug
+   * this card exists to close, reintroduced by the callback form.
+   *
+   * `onError` deliberately stays on the call. Everything it does paints THIS
+   * form, so if the form is gone there is nothing for it to say.
+   *
+   * `mutation-callback-survival.test.tsx` pins the library behaviour both
+   * callback forms depend on.
+   */
+  const login = useLogin({
+    ...LOGIN_MUTATION_OPTIONS,
+    mutation: {
+      ...LOGIN_MUTATION_OPTIONS.mutation,
+      onSuccess: (signedIn) => {
+        consecutiveSignalFailures.current = 0;
+        // THE RESPONSE ALREADY CARRIES THE USER, so there is nothing to go and
+        // ask. The previous version awaited an `invalidateQueries` on the
+        // session probe before navigating, and React Query does not clear
+        // `isPending` until the promise returned from `onSuccess` settles. So
+        // after a sign in that had ALREADY SUCCEEDED, the button sat on
+        // "Signing in…" for however long the probe took, which since this
+        // branch gave the probe a 6 second deadline and a retry is up to 13
+        // seconds of nothing happening. Found by the review bot.
+        //
+        // Dropping the await without this write is the trap: navigating with
+        // `{ user: null }` still in the cache makes the gate bounce straight
+        // back to /login, and the login screen bounces back again when the
+        // refetch lands. Writing the answer we were already given avoids the
+        // wait AND the round trip.
+        queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
+        // RECORD THE USER HERE TOO, and this line is not belt and braces.
+        // `setQueryData` writes straight to the cache and does NOT fire
+        // `queryCache.onSuccess`, which is the only other place that records
+        // one. Without this, signing in leaves the tab looking like it never
+        // held a user for the whole 60 second `staleTime`, so a session revoked
+        // inside that window is read as a cold start and the PM gets no
+        // explanation: exactly the defect that feature exists to remove. It
+        // also clears any stale sign out intent, which is the other half. Found
+        // independently by three reviewers.
+        //
+        // It is ALSO what sweeps the previous person's drafts now, so this call
+        // is load-bearing twice over. See `noteSessionConfirmed`.
+        noteSessionConfirmed(signedIn.user.id);
+        navigate("/");
+      },
+    },
+  });
 
   // Focus the HEADING, not the sentence. Both other full page messages in this
   // app focus their `h1`, and a screen reader announces what it lands on: focus
@@ -202,35 +258,6 @@ export function Login() {
     login.mutate(
       { data: { email: email.trim(), password } },
       {
-        onSuccess: (signedIn) => {
-          consecutiveSignalFailures.current = 0;
-          // THE RESPONSE ALREADY CARRIES THE USER, so there is nothing to go
-          // and ask. The previous version awaited an `invalidateQueries` on the
-          // session probe before navigating, and React Query does not clear
-          // `isPending` until the promise returned from `onSuccess` settles. So
-          // after a sign in that had ALREADY SUCCEEDED, the button sat on
-          // "Signing in…" for however long the probe took, which since this
-          // branch gave the probe a 6 second deadline and a retry is up to 13
-          // seconds of nothing happening. Found by the review bot.
-          //
-          // Dropping the await without this write is the trap: navigating with
-          // `{ user: null }` still in the cache makes the gate bounce straight
-          // back to /login, and the login screen bounces back again when the
-          // refetch lands. Writing the answer we were already given avoids the
-          // wait AND the round trip.
-          queryClient.setQueryData(getGetCurrentUserQueryKey(), signedIn);
-          // RECORD THE USER HERE TOO, and this line is not belt and braces.
-          // `setQueryData` writes straight to the cache and does NOT fire
-          // `queryCache.onSuccess`, which is the only other place that records
-          // one. Without this, signing in leaves the tab looking like it never
-          // held a user for the whole 60 second `staleTime`, so a session
-          // revoked inside that window is read as a cold start and the PM gets
-          // no explanation: exactly the defect this feature exists to remove.
-          // It also clears any stale sign out intent, which is the other half.
-          // Found independently by three reviewers.
-          noteSessionConfirmed(signedIn.user.id);
-          navigate("/");
-        },
         onError: (error) => {
           // A deadline expiry lands here too: it carries no status, so it is a
           // transport failure by the same reader the retry policy uses.

@@ -14,6 +14,7 @@ import {
   isSettledClientError,
   shouldRetryQuery,
 } from "@/lib/query-retry";
+import { clearAllDrafts, clearDraftsExcept } from "./draft-stash";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -258,6 +259,17 @@ function SessionUnavailable({
  *    round a loop. So the message narrows where the redirect cannot.
  */
 let tabUserId: number | null = null;
+/**
+ * Bumped every time this tab's confirmed person actually CHANGES.
+ *
+ * A sign out in flight needs to know whether somebody else has been here since
+ * it started, and `tabUserId` alone cannot answer that: a session lapsing sets
+ * it back to null, so a later comparison cannot tell "nobody, still mine" from
+ * "somebody else arrived and then their session lapsed too". The second one
+ * must not be cleaned up after, because their stashed draft surviving an expiry
+ * is the entire feature. A counter that only ever goes up answers both.
+ */
+let identityEpoch = 0;
 let signOutRequestedFor: number | null = null;
 let sessionEnded = false;
 
@@ -290,8 +302,49 @@ export function noteDeliberateSignOut(): void {
  * stale, and a genuine expiry an hour later must still be explained.
  */
 export function noteSessionConfirmed(userId: number): void {
+  /**
+   * THE SINGLE PLACE THIS TAB LEARNS WHO IT BELONGS TO, which is why the draft
+   * sweep lives here rather than only at the sign in form.
+   *
+   * A sign in submitted on this tab is not the only way the person changes.
+   * The cookie is shared between tabs and session storage is not, so somebody
+   * signing in on tab 2 changes tab 1's person with no sign in and no sign out
+   * on tab 1 at all. A sign in here that timed out and was then confirmed by a
+   * re-probe takes the redirect path and never reaches the form's own success
+   * handler either. Both were reachable and neither was swept, which is the
+   * original bug with extra steps. Raised by three reviewers, independently.
+   *
+   * UNCONDITIONAL, and the guarded version was written first and was wrong.
+   * Guarding on `tabUserId` having changed reasons about MODULE state, and
+   * module state does not outlive a reload while session storage does: reload
+   * the tab, sign in as somebody else, and the guard sees a cold start and
+   * sweeps nothing while the previous person's drafts are still sitting there.
+   * That is the original bug, reached by pressing refresh.
+   *
+   * Safe to run on every confirmation, including the ordinary background probe,
+   * because the sweep KEEPS the confirmed person's own. That is also what makes
+   * the case the stash exists for work: a session expiring and the same person
+   * signing back in sweeps, and keeps their draft.
+   */
+  clearDraftsExcept(userId);
+  if (tabUserId !== userId) identityEpoch += 1;
   tabUserId = userId;
   signOutRequestedFor = null;
+}
+
+/**
+ * How many times this tab has changed hands. Read by the sign out guard.
+ *
+ * Deliberately NOT bumped by a session lapsing: nobody new arrived, so anything
+ * started under the person who is lapsing is still theirs to finish.
+ */
+export function currentIdentityEpoch(): number {
+  return identityEpoch;
+}
+
+/** Who this tab last confirmed, or null. Read by the sign out guard. */
+export function confirmedTabUser(): number | null {
+  return tabUserId;
 }
 
 /**
@@ -369,6 +422,7 @@ export function clearSessionEnded(): void {
  */
 export function resetSessionSignals(): void {
   tabUserId = null;
+  identityEpoch = 0;
   signOutRequestedFor = null;
   sessionEnded = false;
 }
@@ -482,9 +536,60 @@ export const LOGOUT_FAILED =
 export function useLogoutAction() {
   const queryClient = useQueryClient();
   const [, navigate] = useLocation();
+  // How many times this tab had changed hands when the sign out started. See
+  // the success handler.
+  const startedAt = useRef(0);
   const mutation = useLogout({
     request: { timeoutMs: LOGOUT_TIMEOUT_MS },
-    mutation: { networkMode: "always" },
+    mutation: {
+      networkMode: "always",
+      /**
+       * ON THE HOOK, NOT ON THE `mutate` CALL, and that is a fix rather than a
+       * tidy-up. React Query drops per-call `mutate(_, {onSuccess})` callbacks
+       * when the observer unmounts. This button lives in `Layout`, inside
+       * `RequireAuth`, inside the page, so any other query answering 401 during
+       * the sign out's own deadline unmounts it: the server destroyed the
+       * session and nothing here ran. Callbacks in the hook's options run off
+       * the mutation itself and survive that.
+       */
+      onSuccess: () => {
+        /**
+         * HAS THIS TAB CHANGED HANDS SINCE THE REQUEST WENT OUT. Surviving an
+         * unmount is what this callback was moved here for, and it is the same
+         * property that makes a late answer dangerous: if somebody else has
+         * arrived meanwhile, clearing everything now destroys THEIR cache and
+         * THEIR stashed draft on behalf of a session that is already gone.
+         *
+         * AN EPOCH, NOT A COMPARISON OF WHO IS HERE NOW, and both simpler
+         * versions were written first and both were wrong. Comparing bare
+         * inequality refused a legitimate sign out, because a probe answering
+         * 401 mid flight sets the confirmed person to NOBODY and that read as
+         * "the tab moved on": it left the person's own reports and drafts
+         * behind, on the exact path this callback was moved onto the hook to
+         * survive. Letting nobody-confirmed proceed fixed that and opened the
+         * other end: somebody arrives, starts work, their session lapses too,
+         * and the first person's late answer then deletes the newcomer's draft,
+         * which is the one thing surviving an expiry is for. Only a value that
+         * counts arrivals can tell those two apart. Found by cross-model
+         * review, over three passes.
+         */
+        if (currentIdentityEpoch() !== startedAt.current) return;
+        queryClient.clear();
+        navigate("/login");
+        // LAST, deliberately. It cannot throw (every part of it is guarded),
+        // but if it ever did, running it first would abort this handler and
+        // report LOGOUT_FAILED with the previous person's reports still on
+        // screen, for a session that really was destroyed. That false claim is
+        // the failure this function's own comment above says was worse than the
+        // bug it replaced.
+        //
+        // No argument: a sign out keeps nobody's draft. A sign out that FAILED
+        // never reaches here, and that is correct, because the session may
+        // still be alive and that person may still be the one holding the
+        // phone.
+        clearAllDrafts();
+      },
+    },
   });
 
   const logout = () => {
@@ -492,12 +597,8 @@ export function useLogoutAction() {
     // may still have destroyed the session, and that person must not then be
     // told their session ended on its own.
     noteDeliberateSignOut();
-    mutation.mutate(undefined, {
-      onSuccess: () => {
-        queryClient.clear();
-        navigate("/login");
-      },
-    });
+    startedAt.current = currentIdentityEpoch();
+    mutation.mutate();
   };
 
   return {

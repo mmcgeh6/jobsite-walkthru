@@ -68,6 +68,7 @@ import {
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
+import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
 import {
   clearDraft,
   draftKey,
@@ -182,8 +183,83 @@ function useDraftStash(
    */
   openedAt?: OpenedAt,
 ) {
-  const key = draftKey(reportId, section);
-  const [stashed, setStashed] = useState(() => hasDraft(key));
+  /**
+   * WHO the draft belongs to.
+   *
+   * `RequireAuth` has no identity boundary: `auth.tsx` renders its children the
+   * moment the probe answers with any user, so a session that changes from one
+   * person to another answers the next probe and renders THIS SAME MOUNTED
+   * TREE. That is reachable with no sign out on this tab at all, because the
+   * cookie is shared between tabs and session storage is not. Read live while
+   * an editor is open, the effect below would then write the first person's
+   * in-memory draft under the second one's key: worse than the bug this exists
+   * to fix, because it moves the words rather than merely exposing them.
+   *
+   * SO THE OWNER IS FROZEN, AND THE FREEZE IS ATOMIC WITH THE OPEN. `restore()`
+   * captures it, which is the call every editor makes inside the click handler
+   * that opens it, so the captured owner and `editing` become true in the same
+   * event and the same commit.
+   *
+   * THE OBVIOUS VERSION OF THIS IS RACY AND WAS WRITTEN FIRST. Holding the
+   * owner in state and syncing it in an effect (`if (!editing && owner !==
+   * live) setOwner(live)`) commits the new identity while the state still holds
+   * the old one, and the effect that reconciles them closes over the `editing`
+   * of the render that scheduled it. A tap that lands before that effect flushes
+   * opens on the old owner's key and then the effect, still believing the editor
+   * is closed, re-keys it to the new owner: the draft is moved after all. Found
+   * by cross-model review, which also pointed out that the test for it wrapped
+   * the identity change in `act` and so flushed the race away.
+   *
+   * Followed live while CLOSED, so the unsaved-work badge describes whoever is
+   * actually signed in.
+   *
+   * `typeof id === "number"`, never a truthiness test. Id `0` is falsy and this
+   * app has already paid for one falsy sentinel.
+   *
+   * FREEZING ALSO CLOSES A SECOND BUG, AND NOTHING TESTS THAT ONE, because
+   * freezing makes it unreachable. `writtenAnchor` below is compared by value
+   * and not by key: if the key could change while an editor was open, it would
+   * still hold the previous owner's anchor string, the comparison would find it
+   * unchanged, and the anchor would never be written under the new key. A
+   * restored draft would then resolve to UNKNOWN_ANCHOR and the PM would get the
+   * unattributed conflict path on a draft that had a perfectly good pair. A
+   * guard for it was written, measured as dead across the whole suite, and
+   * deleted. Reading the owner live again reintroduces both.
+   *
+   * WHAT NONE OF THIS FIXES, and it is the bigger half: the words already on
+   * screen. An identity change under an open editor leaves the first person's
+   * paragraph rendered in the second person's viewport, where they can read it
+   * and save it with their own session. That is mounted React state rather than
+   * storage, so it is out of this module's reach entirely. Closing it needs an
+   * identity boundary above this tree, which `RequireAuth` does not have.
+   */
+  const user = useCurrentUser();
+  const liveOwner = typeof user?.id === "number" ? user.id : null;
+  const frozenOwner = useRef<number | null>(null);
+  // Read during render, written only from `restore()`, which runs inside an
+  // event handler. Reading a ref while rendering is fine; the value only ever
+  // changes in the same event that also flips `editing`, so the render that
+  // needs the new value is already being scheduled by that event.
+  const owner = editing ? frozenOwner.current : liveOwner;
+
+  const key = owner === null ? null : draftKey(owner, reportId, section);
+
+  /**
+   * Whether this editor's words are still THIS person's to keep.
+   *
+   * Freezing the owner stops the first person's draft from being MOVED to the
+   * second. On its own it does not stop the second person's typing being ADDED
+   * to the first person's stash, which is the same leak pointing the other way:
+   * whatever they type lands under an owner who can restore it later, anchored
+   * to a revision they never saw, and save it under their own name.
+   *
+   * So a divergence stops the writing rather than redirecting it. NOT a clear:
+   * the key holds the first person's genuine draft and they are entitled to it.
+   * Nothing moves, nothing is deleted, and nothing new is filed under somebody
+   * else. Raised independently by two reviewers, from opposite directions.
+   */
+  const ownerStillHere = owner !== null && owner === liveOwner;
+  const [stashed, setStashed] = useState(() => key !== null && hasDraft(key));
   // Serialised once, and used as the effect's dependency. Depending on the
   // draft object itself would re-run this on every render, because it gets a
   // new identity each time.
@@ -199,7 +275,29 @@ function useDraftStash(
   const writtenAnchor = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!editing) return;
+    // No owner: read nothing and write nothing. The session expiring reaches
+    // this branch, which is the one path this module exists for, so it must not
+    // fall through to the clear below.
+    //
+    // Worth knowing before anybody "hardens" this: what stops a delete here is
+    // the TYPE, not the position of the return. `key` is null and every function
+    // in draft-stash takes a string, so no mutation of this branch can remove
+    // anything without failing typecheck. The BEHAVIOUR is covered, by "with
+    // nobody signed in, writes nothing and DELETES nothing"; what cannot be
+    // covered is the ordering, because there is no reachable mutation of it.
+    if (key === null) return;
+    // Not editing is the REMOUNT guard, not an unmount one: unmount does not run
+    // this body at all. On a fresh mount `dirty` is false, so falling through
+    // would clear a stored draft on the first commit. What it must still do is
+    // resync the badge, because the state initialiser above ran once and a key
+    // that arrived later would otherwise never be reflected.
+    if (!editing) {
+      setStashed(hasDraft(key));
+      return;
+    }
+    // The session changed hands under an open editor. Stop writing; do not
+    // clear. See `ownerStillHere`.
+    if (!ownerStillHere) return;
     if (dirty) {
       // The draft goes in BARE, in the shape every previous build wrote and
       // reads. The anchor is a separate key, so a rollback reads a draft it
@@ -236,7 +334,7 @@ function useDraftStash(
       writtenAnchor.current = null;
       setStashed(false);
     }
-  }, [key, editing, dirty, serialized, serializedAnchor]);
+  }, [key, editing, ownerStillHere, dirty, serialized, serializedAnchor]);
 
   return {
     /** True when this section has work waiting that was never saved. */
@@ -251,13 +349,63 @@ function useDraftStash(
      * overwrite somebody else's edit in silence. A stash with no pair in it
      * resolves to `UNKNOWN_ANCHOR` inside `readStash`, never to now.
      */
+    /**
+     * What to open the editor with, AND the moment the owner is frozen.
+     *
+     * Both halves come out of one call so restored text can never be paired
+     * with the current revision, and so the owner cannot change between opening
+     * and the first write. Every editor calls this in the handler that opens it.
+     */
     restore<T>(fallback: T, live: OpenedAt): StashedDraft<T> {
-      return readStash<T>(key) ?? { draft: fallback, openedAt: live };
+      /**
+       * FROM THE MODULE, NOT FROM THE RENDER, and that is what makes the freeze
+       * actually atomic rather than merely earlier.
+       *
+       * `useCurrentUser()` is a rendered value, and React Query updates its
+       * observer before it notifies React. So between a probe confirming a new
+       * person and the re-render that reports them, this handler closes over the
+       * PREVIOUS one: a tap in that window froze the wrong owner, failed to
+       * restore the arriving person's own draft, and then stopped stashing
+       * because the frozen owner no longer matched. `noteSessionConfirmed`
+       * writes the module value synchronously from the query cache's own success
+       * handler, ahead of any render, so reading it here is reading the session
+       * as it is at the moment of the tap. Found by cross-model review, which
+       * also noted that the tests for this flush inside `act` before clicking
+       * and so cannot see the window at all.
+       */
+      const openingOwner = confirmedTabUser() ?? liveOwner;
+      frozenOwner.current = openingOwner;
+      const openingKey =
+        openingOwner === null
+          ? null
+          : draftKey(openingOwner, reportId, section);
+      if (openingKey === null) return { draft: fallback, openedAt: live };
+      return readStash<T>(openingKey) ?? { draft: fallback, openedAt: live };
     },
-    /** Called on a successful save and on an explicit discard. */
+    /**
+     * Called on a successful save and on an explicit discard.
+     *
+     * The FIVE SAVE-PATH call sites are all hook-level mutation handlers, and
+     * that matters: React Query drops per-call `mutate(_, {onSuccess})`
+     * callbacks when the observing component unmounts, and a save that landed
+     * must not leave the stash holding what the server now has. The other five
+     * are cancel and discard clicks, where droppability means nothing because
+     * the click IS the component. `mutation-callback-survival.test.tsx` pins the
+     * library behaviour.
+     */
     forget() {
-      clearDraft(key);
+      if (key !== null) clearDraft(key);
       writtenAnchor.current = null;
+      // Releasing the freeze here changes nothing today and no test can fail on
+      // it: `restore()` rewrites this on every open, and the source rule in
+      // report-editors.test.ts requires one `restore()` per `useDraftStash`, so
+      // the ref is never read before it is written. It is the direction a future
+      // mistake falls in. An editor that ever set `editing` WITHOUT calling
+      // restore would, with this line, hold no owner and quietly keep no draft;
+      // without it, it would hold the PREVIOUS edit's owner and write somebody
+      // else's key. Protocol rather than an exercised precedent, the same way
+      // the touch-target opt-out in components/ui is.
+      frozenOwner.current = null;
       setStashed(false);
     },
   };
@@ -929,7 +1077,19 @@ function EditButton({
         // accessible name is built by concatenating text nodes, and the space
         // between them did not survive. It still satisfies WCAG's label-in-name
         // rule, because the name starts with the visible "Edit".
-        aria-label={`Edit ${label}`}
+        //
+        // THE WAITING DRAFT IS IN THE NAME, NOT ONLY IN THE BADGE, and that is
+        // the difference between a fact somebody can reach and one they have to
+        // be lucky enough to hear. The badge beside this button is a live region
+        // that is inserted ALREADY POPULATED, and usually present at this
+        // section's first paint, which is the shape `error-panel.tsx` records as
+        // announced inconsistently and commonly not at all on iOS VoiceOver.
+        // Without this, the one control a screen reader user actually lands on
+        // is named identically whether or not tapping it is about to replace
+        // what is on screen with text from an earlier visit.
+        //
+        // Appended, so the name still STARTS with the visible "Edit".
+        aria-label={`Edit ${label}${stashed && !saved ? ", unsaved changes waiting" : ""}`}
         // min-h-11/min-w-11: 44px, the smallest reliable touch target. This is a
         // field tool used one-handed on a phone, and jsdom cannot check it, so
         // scripts/mobile-gate.mjs measures it in a real browser.
@@ -1335,7 +1495,15 @@ export function SummaryEditor({ report }: { report: Report }) {
   const fieldId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     // Both halves come out of the same call, so restored text can never be
@@ -1430,7 +1598,15 @@ export function ActionItemsEditor({ report }: { report: Report }) {
   const itemsId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     // A report the model gave no action items opened an editor with no fields
@@ -1602,7 +1778,15 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   const statusId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     const restored = stash.restore(
@@ -2106,6 +2290,10 @@ export function FindingEditor({
               : null,
           );
           queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+          // Same rule as the three section editors: a save that landed clears
+          // the stash, a save that failed keeps it. This editor saves through a
+          // different hook, which is why the call is here rather than shared.
+          stash.forget();
           setEditing(false);
         },
       },
@@ -2882,13 +3070,29 @@ export function AddFindingSection({ report }: { report: Report }) {
             });
             setEditing(true);
           }}
+          // The waiting draft is in the name here for the same reason it is on
+          // every section's Edit button: the notice below is announced on
+          // insertion, which is the case that commonly does not announce at
+          // all, and this is the control somebody actually lands on. Appended,
+          // so the name still starts with the visible words.
+          aria-label={
+            stash.stashed ? "Add finding, unsaved finding waiting" : undefined
+          }
           className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto"
         >
           <Plus className="w-4 h-4 mr-2" aria-hidden="true" />
           Add finding
         </Button>
+        {/* ONE TREATMENT FOR ONE FACT. This said the same thing as every
+            section's badge and said it in a plain paragraph, so a PM learned
+            one visual language for "your work is still here" and then met a
+            different one further down the same page, and a screen reader was
+            told by one and not the other. Same live region, same colour. */}
         {stash.stashed && (
-          <p className="mt-2 text-xs font-mono uppercase text-muted-foreground">
+          <p
+            role="status"
+            className="mt-2 text-xs font-mono uppercase text-amber-700"
+          >
             You have an unsaved finding here.
           </p>
         )}

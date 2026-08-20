@@ -274,6 +274,30 @@ check:migrations` catches all of this and runs in CI.
   and success into props you set rather than states the component reaches, and a
   "Retry refetches" assertion against a mocked hook only proves a stub was
   called. Stubbing fetch keeps it honest: a real second request has to arrive.
+- **Anything that renders a report editor uses the signed-in render helper, not
+  the bare one.** The draft stash keys on the signed-in person, and these
+  components are rendered without the auth gate above them, so with no session
+  in the query cache the stash holds no key and every operation is a no-op. The
+  tests asserting a draft SURVIVES then go red, which is loud and fine. Every
+  test asserting an ABSENCE, no unsaved-work badge, the stored value rather than
+  the draft, goes GREEN BECAUSE THE FEATURE WAS SWITCHED OFF. Both helpers live
+  in `src/test/utils.tsx` and the signed-in one carries the same warning; two
+  files were already exercising all four editors with the stash inert before
+  anybody noticed. A source rule in `report-editors.test.tsx` pins the pairing
+  it can see (one restore per stash, one success-path clear per stash), but it
+  cannot see which render helper another file chose.
+
+- **A side effect that must survive its component going away belongs in the
+  hook's `mutation.onSuccess`, never in `mutate(_, {onSuccess})`.** React Query
+  drops per-call callbacks when the observing component unmounts, and both sign
+  in and sign out are reachable in that state: each screen redirects itself the
+  moment the session probe answers, and that probe refetches on window focus and
+  on reconnect. The observable failure is a server that destroyed or created a
+  session while nothing on the client cleared the cache or the stashed drafts.
+  `src/lib/mutation-callback-survival.test.tsx` pins the library behaviour, with
+  a control, because the first probe of it reported that NEITHER callback fired.
+  A callback that only paints the form it lives in is fine on the call.
+
 - **A `.test.ts` file is NOT typechecked in the two frontend packages. A
   `.test.tsx` file is.** The api-server checks all of its:
   `artifacts/api-server/tsconfig.json` has no `exclude` at all and its

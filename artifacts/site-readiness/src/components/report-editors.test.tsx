@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { onlineManager } from "@tanstack/react-query";
 import {
@@ -17,13 +17,18 @@ import {
   ReportDetailsEditor,
   SummaryEditor,
 } from "./report-editors";
-import { draftKey } from "@/lib/draft-stash";
+import { draftKey, hasDraft } from "@/lib/draft-stash";
+import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
+import { noteSessionConfirmed } from "@/lib/auth";
 import {
   errorResponse,
   jsonResponse,
   pendingForever,
+  renderSignedIn,
   renderWithClient,
   stubFetch,
+  TEST_USER,
+  createTestQueryClient,
 } from "@/test/utils";
 
 // What this file protects: what a save actually PUTS ON THE WIRE, and what a PM
@@ -123,7 +128,7 @@ describe("SummaryEditor", () => {
     };
     const fetchStub = stubFetch(() => jsonResponse(saved));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -154,7 +159,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -183,7 +188,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -208,7 +213,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => pendingForever());
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -237,7 +242,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => errorResponse(500));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -265,7 +270,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -307,7 +312,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -331,7 +336,7 @@ describe("SummaryEditor", () => {
     const saved: Report = { ...baseReport, summary: "The slab is cured." };
     stubFetch(() => jsonResponse(saved));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -355,7 +360,7 @@ describe("SummaryEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -394,7 +399,7 @@ describe("a draft outliving the page it was typed on", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderWithClient(
+    const first = renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -410,7 +415,7 @@ describe("a draft outliving the page it was typed on", () => {
     // Navigating away. Nothing was saved: no PATCH went out.
     first.unmount();
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -440,7 +445,7 @@ describe("a draft outliving the page it was typed on", () => {
       user: ReturnType<typeof userEvent.setup>,
       text = "Typed before they edited.",
     ) => {
-      const first = renderWithClient(
+      const first = renderSignedIn(
         <Harness
           initial={baseReport}
           render={(report) => <SummaryEditor report={report} />}
@@ -486,7 +491,7 @@ describe("a draft outliving the page it was typed on", () => {
         summary: "Their rewrite.",
         revision: 9,
       };
-      renderWithClient(
+      renderSignedIn(
         <Harness
           initial={moved}
           render={(report) => <SummaryEditor report={report} />}
@@ -532,7 +537,7 @@ describe("a draft outliving the page it was typed on", () => {
       );
       await stashADraft(user);
 
-      renderWithClient(<LiveSummary initial={moved} />);
+      renderSignedIn(<LiveSummary initial={moved} />);
       await user.click(
         screen.getByRole("button", { name: /edit the executive summary/i }),
       );
@@ -566,13 +571,11 @@ describe("a draft outliving the page it was typed on", () => {
           : jsonResponse({ ...baseReport, revision: 9 }),
       );
       window.sessionStorage.setItem(
-        draftKey(baseReport.id, "summary"),
+        draftKey(TEST_USER.id, baseReport.id, "summary"),
         JSON.stringify("Words from before the deploy."),
       );
 
-      renderWithClient(
-        <LiveSummary initial={{ ...baseReport, revision: 9 }} />,
-      );
+      renderSignedIn(<LiveSummary initial={{ ...baseReport, revision: 9 }} />);
       await user.click(
         screen.getByRole("button", { name: /edit the executive summary/i }),
       );
@@ -599,7 +602,7 @@ describe("a draft outliving the page it was typed on", () => {
       const fetchStub = stubFetch(() => jsonResponse(baseReport));
       await stashADraft(user, "Nobody else touched this.");
 
-      renderWithClient(
+      renderSignedIn(
         <Harness
           initial={baseReport}
           render={(report) => <SummaryEditor report={report} />}
@@ -658,13 +661,16 @@ describe("a draft outliving the page it was typed on", () => {
           ? jsonResponse({ ...baseReport, revision: 10 })
           : jsonResponse({ error: "conflict" }, { status: 409 });
       });
-      // Written the way the OLD build wrote it: the draft alone.
+      // Written the way a build BEFORE ANCHORS wrote it: the words with no
+      // record of what they were typed against. Still this person's key: the
+      // owner segment and the anchor arrived on different cards, and a key with
+      // no owner is a different fixture, covered in draft-stash.test.ts.
       window.sessionStorage.setItem(
-        draftKey(baseReport.id, "summary"),
+        draftKey(TEST_USER.id, baseReport.id, "summary"),
         JSON.stringify("Words from before the deploy."),
       );
 
-      renderWithClient(
+      renderSignedIn(
         <Harness
           initial={{ ...baseReport, revision: 9 }}
           render={(report) => <SummaryEditor report={report} />}
@@ -734,11 +740,140 @@ describe("a draft outliving the page it was typed on", () => {
     expect(code).not.toMatch(/baseline\.capture\(baseline\.live\)/);
   });
 
+  it("leaves the action items editor a way out after a save with a trailing blank row", async () => {
+    // The state with NO EXIT, and the reason this editor is called out by name.
+    // A trailing blank row counts as a change for the badge but is dropped
+    // before the save, so with the stash surviving the save the editor reopens
+    // holding a draft that Save then refuses with "no changes to save". There is
+    // no conflict, so no refusal panel and no reload button appear, and
+    // refreshing does not help because session storage survives a refresh. The
+    // only way out was Discard, which throws the text away.
+    const user = userEvent.setup();
+    const saved: Report = {
+      ...baseReport,
+      action_items_for_gc: ["Cure the slab", "Chase the electrician"],
+      revision: 3,
+    };
+    let done = false;
+    stubFetch((_url, init) => {
+      if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+        done = true;
+        return jsonResponse(saved);
+      }
+      return jsonResponse(done ? saved : baseReport);
+    });
+
+    renderSignedIn(
+      <Harness
+        initial={baseReport}
+        render={(report) => <ActionItemsEditor report={report} />}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /add action item/i }));
+    const boxes = screen.getAllByRole("textbox");
+    await user.type(boxes[boxes.length - 1], "Chase the electrician");
+    // The trailing blank the save will drop.
+    await user.click(screen.getByRole("button", { name: /add action item/i }));
+    await user.click(
+      screen.getByRole("button", { name: /save action items/i }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /edit the action items/i }),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    // Reopening lands on what the server has, and Save is in its ordinary
+    // nothing-to-do state rather than refusing a draft the PM cannot clear.
+    await user.click(
+      screen.getByRole("button", { name: /edit the action items/i }),
+    );
+    const reopened = screen.getAllByRole("textbox");
+    expect(reopened.map((box) => (box as HTMLInputElement).value)).toEqual([
+      "Cure the slab",
+      "Chase the electrician",
+    ]);
+    expect(
+      screen.getByRole("button", { name: /save action items/i }),
+    ).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("every stash on the page is emptied by a save that landed, as a source rule", () => {
+    // The four component tests above cover the four editors that exist today,
+    // and mutation shows each of them dies on its own. What no component test
+    // can cover is the FIFTH editor somebody adds next year: nothing in the type
+    // system pairs a stash with a success handler, so the convention would hold
+    // by memory alone, and this file's own comment about `useReportEdit.reload`
+    // is there because failure by omission already happened once here.
+    //
+    // The population, not a lower bound: a scan that matches nothing passes for
+    // the wrong reason.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(path.join(here, "report-editors.tsx"), "utf8");
+    // Comments stripped, because the ones this rule exists for name both
+    // spellings and would count themselves.
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+
+    // One per editor, plus the add form. Anchored on the assignment so the
+    // function's own declaration is not counted as a sixth call site.
+    expect([...code.matchAll(/= useDraftStash\(/g)]).toHaveLength(5);
+
+    // Every forget: four cancels, one discard, four section saves and the add
+    // form's own success. A stash created without a paired success clear moves
+    // this number without moving the one above it.
+    const forgets = [...code.matchAll(/stash\.forget\(\)/g)];
+    expect(forgets).toHaveLength(10);
+
+    // And each of the five surfaces reaches one from inside a success handler
+    // rather than only from a cancel. `onSaved` is the callback the three
+    // section editors hand to useReportEdit; `onSuccess` is the finding editor's
+    // and the add form's.
+    //
+    // MATCHED BY BRACE BALANCE, not by a character budget. The first version
+    // allowed 600 characters between the handler and the forget, and measured
+    // against the real file the finding editor's arm had about 200 to spare: a
+    // few lines added inside that handler drops the match, and the failure reads
+    // as "this editor stopped clearing the stash" when the pairing never
+    // changed. Raising the budget to clear that red is worse, because the two
+    // nearest non-matching handlers sit thousands of characters from a forget,
+    // so a generous window lets one editor's forget satisfy another's handler.
+    const bodyAfter = (openerEnd: number): string => {
+      let depth = 1;
+      let i = openerEnd;
+      while (i < code.length && depth > 0) {
+        if (code[i] === "{") depth += 1;
+        else if (code[i] === "}") depth -= 1;
+        i += 1;
+      }
+      return code.slice(openerEnd, i);
+    };
+    const clearsInside = (opener: RegExp): number =>
+      [...code.matchAll(opener)].filter((m) =>
+        bodyAfter((m.index ?? 0) + m[0].length).includes("stash.forget()"),
+      ).length;
+
+    expect(clearsInside(/useReportEdit\(report\.id, \(\) => \{/g)).toBe(3);
+    expect(clearsInside(/onSuccess: \([^)]*\) => \{/g)).toBe(2);
+    // The scan is only worth anything if it can also SEE handlers that do not
+    // clear. A matcher that found nothing at all would satisfy the two counts
+    // above the moment they were both zero.
+    const allOnSuccess = [...code.matchAll(/onSuccess: \([^)]*\) => \{/g)];
+    expect(allOnSuccess.length).toBeGreaterThan(2);
+  });
+
   it("keeps nothing once the draft matches what is stored again", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderWithClient(
+    const first = renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -753,7 +888,7 @@ describe("a draft outliving the page it was typed on", () => {
     await user.type(screen.getByRole("textbox"), baseReport.summary);
     first.unmount();
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -768,7 +903,7 @@ describe("a draft outliving the page it was typed on", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    const first = renderWithClient(
+    const first = renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -783,7 +918,7 @@ describe("a draft outliving the page it was typed on", () => {
     await user.click(screen.getByRole("button", { name: /discard changes/i }));
     first.unmount();
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -801,7 +936,7 @@ describe("when somebody else edited first", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse({ error: "conflict" }, { status: 409 }));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -875,7 +1010,7 @@ describe("when somebody else edited first", () => {
       return jsonResponse(conflicted ? theirs : baseReport);
     });
 
-    renderWithClient(<LiveHarness />);
+    renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -940,7 +1075,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderWithClient(<LiveHarness />);
+    renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1015,7 +1150,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderWithClient(<LiveHarness />);
+    renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1096,7 +1231,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    const { queryClient } = renderWithClient(<LiveHarness />);
+    const { queryClient } = renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1197,7 +1332,7 @@ describe("when somebody else edited first", () => {
       });
     });
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -1258,7 +1393,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderWithClient(<LiveHarness />);
+    renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1330,7 +1465,7 @@ describe("when somebody else edited first", () => {
       });
       return <SummaryEditor report={data ?? baseReport} />;
     }
-    renderWithClient(<LiveHarness />);
+    renderSignedIn(<LiveHarness />);
 
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
@@ -1374,7 +1509,7 @@ describe("when somebody else edited first", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -1497,6 +1632,12 @@ describe("whether their edit was in THIS section", () => {
         summary: "Marcus corrected the summary from the office.",
       }),
       theirText: /marcus corrected the summary from the office/i,
+      typedText: "My version.",
+      // What the field shows when the stash is EMPTY: the value the save came
+      // back with. Distinct from `typedText`, which is what it shows when the
+      // stash outlived the save.
+      reopenShows: "Marcus corrected the summary from the office.",
+      field: () => screen.getByRole("textbox") as HTMLTextAreaElement,
     },
     {
       name: "ActionItemsEditor",
@@ -1513,6 +1654,9 @@ describe("whether their edit was in THIS section", () => {
         action_items_for_gc: ["Marcus rewrote the action item."],
       }),
       theirText: /marcus rewrote the action item/i,
+      typedText: "My action item.",
+      reopenShows: "Marcus rewrote the action item.",
+      field: () => screen.getAllByRole("textbox")[0] as HTMLInputElement,
     },
     {
       name: "ReportDetailsEditor",
@@ -1529,6 +1673,10 @@ describe("whether their edit was in THIS section", () => {
         walkthrough_date: "Marcus set a different date.",
       }),
       theirText: /marcus set a different date/i,
+      typedText: "My date.",
+      reopenShows: "Marcus set a different date.",
+      field: () =>
+        screen.getByLabelText(/walkthrough date/i) as HTMLInputElement,
     },
     {
       name: "FindingEditor",
@@ -1556,8 +1704,103 @@ describe("whether their edit was in THIS section", () => {
         ],
       }),
       theirText: /marcus moved it to the west bay/i,
+      typedText: "My title.",
+      // This editor's own save writes the title; `changedHere` moves the
+      // LOCATION, so an emptied stash reopens on the stored title.
+      reopenShows: "Slab edge undercut",
+      field: () => screen.getByLabelText(/^title$/i) as HTMLInputElement,
     },
   ];
+
+  /**
+   * A save that LANDED must empty the stash, and a save that FAILED must not.
+   *
+   * Both directions, per editor, and the per-editor part is not padding. Three
+   * of these save through one shared hook and the fourth through its own, so a
+   * fix applied to the shared one leaves the finding editor reproducing the bug
+   * with the suite green. Measured: clearing the stash in only three of the four
+   * places passes every test that existed before this block.
+   *
+   * The discriminator is what the editor REOPENS on, not the badge. A version
+   * that dropped `clearDraft` and kept `setStashed(false)` removes the badge and
+   * leaves the words, so a badge-only assertion calls that a pass and the PM
+   * still gets their pre-save draft back over the value the server holds.
+   */
+  for (const editor of editors) {
+    describe(`${editor.name}: what a save does to the stash`, () => {
+      const saveSucceedsAs = (after: Report) => {
+        let saved = false;
+        return stubFetch((_url, init) => {
+          if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+            saved = true;
+            return jsonResponse(after);
+          }
+          return jsonResponse(saved ? after : baseReport);
+        });
+      };
+
+      it("empties the stash when the save landed", async () => {
+        const user = userEvent.setup();
+        const after = editor.changedHere();
+        saveSucceedsAs(after);
+        renderSignedIn(<LiveHarness render={editor.render} />);
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+
+        // The editor closes on success, which is how we know the save landed.
+        await waitFor(() =>
+          expect(
+            screen.getByRole("button", { name: editor.open }),
+          ).toBeInTheDocument(),
+        );
+        expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+        // And the part the badge cannot prove.
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        expect(editor.field().value).toBe(editor.reopenShows);
+        expect(editor.field().value).not.toBe(editor.typedText);
+      });
+
+      it("KEEPS the stash when the save failed", async () => {
+        // Proven separately and per editor, because this is the whole reason the
+        // stash exists. A fix that cleared on every settled mutation rather than
+        // on success satisfies the test above and throws away the paragraph of
+        // somebody standing on a jobsite with no signal.
+        const user = userEvent.setup();
+        // 500, not 409: a conflict opens the comparison panel and this is about
+        // the plain failure path.
+        stubFetch((_url, init) =>
+          (init?.method ?? "GET").toUpperCase() === "PATCH"
+            ? jsonResponse({ error: "boom" }, { status: 500 })
+            : jsonResponse(baseReport),
+        );
+        const first = renderSignedIn(<LiveHarness render={editor.render} />);
+
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        await editor.type(user);
+        await user.click(screen.getByRole("button", { name: editor.save }));
+        await screen.findByRole("alert");
+
+        // UNMOUNT AND COME BACK, not Cancel. Cancel discards the draft on
+        // purpose, so closing that way destroys the thing under test and the
+        // assertion would fail against correct code. Unmounting is also the
+        // honest reproduction: navigating away and the session expiring are the
+        // two ways an editor really disappears with words still in it, and they
+        // are what the module was written for.
+        const returned = editor.field().value;
+        expect(returned).toBe(editor.typedText);
+        first.unmount();
+
+        renderSignedIn(<LiveHarness render={editor.render} />);
+        // Announced before anything is opened, so the draft is not a surprise.
+        expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: editor.open }));
+        expect(editor.field().value).toBe(editor.typedText);
+      });
+    });
+  }
 
   it("lets two editors reload at once without failing each other", async () => {
     // Reachable because all four editors share ONE revision, so a single
@@ -1586,7 +1829,7 @@ describe("whether their edit was in THIS section", () => {
       }
       return jsonResponse(conflicted ? after : baseReport);
     });
-    renderWithClient(
+    renderSignedIn(
       <LiveHarness
         render={(report) => (
           <>
@@ -1646,7 +1889,7 @@ describe("whether their edit was in THIS section", () => {
       const arrive = async (after: Report) => {
         const user = userEvent.setup();
         serveUntilConflict(after);
-        renderWithClient(<LiveHarness render={editor.render} />);
+        renderSignedIn(<LiveHarness render={editor.render} />);
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
         await user.click(screen.getByRole("button", { name: editor.save }));
@@ -1703,7 +1946,7 @@ describe("whether their edit was in THIS section", () => {
         const user = userEvent.setup();
         const after = editor.changedHere();
         serveUntilConflict(after);
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
 
@@ -1785,7 +2028,7 @@ describe("whether their edit was in THIS section", () => {
         after: Report,
       ) => {
         const user = userEvent.setup();
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
         await user.click(screen.getByRole("button", { name: editor.open }));
@@ -1837,7 +2080,7 @@ describe("whether their edit was in THIS section", () => {
         // they had already been shown.
         const server = concurrentServer();
         const user = userEvent.setup();
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
 
@@ -1981,7 +2224,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return jsonResponse(landed ? after : baseReport);
         });
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2028,7 +2271,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return jsonResponse(moved ? after : baseReport);
         });
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2079,7 +2322,7 @@ describe("whether their edit was in THIS section", () => {
           if (!landed) return jsonResponse(baseReport);
           return jsonResponse(after);
         });
-        const { queryClient } = renderWithClient(
+        const { queryClient } = renderSignedIn(
           <LiveHarness render={editor.render} />,
         );
 
@@ -2116,7 +2359,7 @@ describe("whether their edit was in THIS section", () => {
           }
           return conflicted ? pendingForever() : jsonResponse(baseReport);
         });
-        renderWithClient(<LiveHarness render={editor.render} />);
+        renderSignedIn(<LiveHarness render={editor.render} />);
 
         await user.click(screen.getByRole("button", { name: editor.open }));
         await editor.type(user);
@@ -2185,7 +2428,7 @@ describe("whether their edit was in THIS section", () => {
     });
 
     const user = userEvent.setup();
-    const { queryClient } = renderWithClient(
+    const { queryClient } = renderSignedIn(
       <LiveHarness render={(report) => <SummaryEditor report={report} />} />,
     );
     const revisionInCache = () =>
@@ -2259,7 +2502,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -2277,7 +2520,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <SummaryEditor report={report} />}
@@ -2306,7 +2549,7 @@ describe("where focus goes when a section flips mode", () => {
     stubFetch(() => jsonResponse(baseReport));
     const empty: Report = { ...baseReport, action_items_for_gc: [] };
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={empty}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2337,7 +2580,7 @@ describe("where focus goes when a section flips mode", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2367,7 +2610,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(<Harness initial={baseReport} render={renderFinding} />);
+    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     const title = screen.getByLabelText(/^title$/i);
@@ -2396,7 +2639,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(<Harness initial={baseReport} render={renderFinding} />);
+    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     const location = screen.getByLabelText(/^location$/i);
@@ -2417,7 +2660,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(<Harness initial={baseReport} render={renderFinding} />);
+    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     await user.clear(screen.getByLabelText(/^trade$/i));
@@ -2438,7 +2681,7 @@ describe("FindingEditor", () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(<Harness initial={baseReport} render={renderFinding} />);
+    renderSignedIn(<Harness initial={baseReport} render={renderFinding} />);
 
     await user.click(screen.getByRole("button", { name: /edit finding 1/i }));
     await user.clear(screen.getByLabelText(/^title$/i));
@@ -2458,7 +2701,7 @@ describe("ActionItemsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2495,7 +2738,7 @@ describe("ActionItemsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2526,7 +2769,7 @@ describe("ActionItemsEditor", () => {
     stubFetch(() => jsonResponse(baseReport));
     const empty: Report = { ...baseReport, action_items_for_gc: [] };
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={empty}
         render={(report) => <ActionItemsEditor report={report} />}
@@ -2550,7 +2793,7 @@ describe("ReportDetailsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <ReportDetailsEditor report={report} />}
@@ -2577,7 +2820,7 @@ describe("ReportDetailsEditor", () => {
     const user = userEvent.setup();
     const fetchStub = stubFetch(() => jsonResponse(baseReport));
 
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => <ReportDetailsEditor report={report} />}
@@ -2597,5 +2840,266 @@ describe("ReportDetailsEditor", () => {
     );
     const patch = fetchStub.calls.find((c) => c.method === "PATCH")!;
     expect(body(patch)).toEqual({ ...REV, walkthrough_date: null });
+  });
+});
+
+/**
+ * WHO the stash belongs to, and what happens when that changes underneath a
+ * mounted page.
+ *
+ * The bug this closes: the key had no person in it and nothing swept it, so on a
+ * phone two project managers share, the second could restore and save the
+ * first's half-written words under their own name.
+ *
+ * The hazard the FIX introduces, which is why the owner is frozen while an
+ * editor is open: `RequireAuth` has no identity boundary. It renders its
+ * children the moment the session probe answers with any user, so a session
+ * that changes from one person to another answers the next probe and renders
+ * THIS SAME MOUNTED TREE. That is reachable with no sign out on this tab at
+ * all, because the cookie is shared between tabs and session storage is not.
+ * With the owner read live, the effect would then write the first person's words
+ * under the second one's key: worse than the bug, because it MOVES them.
+ */
+describe("whose draft it is", () => {
+  const OTHER = { id: 99, name: "Somebody Else", email: "other@tmeco.com" };
+  const meKey = () => getGetCurrentUserQueryKey();
+
+  function LiveSummaryPage() {
+    const { data } = useGetReport(baseReport.id, {
+      query: {
+        queryKey: getGetReportQueryKey(baseReport.id),
+        initialData: baseReport,
+      },
+    });
+    return <SummaryEditor report={data ?? baseReport} />;
+  }
+
+  it("keys the draft on the signed-in person", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    renderSignedIn(<LiveSummaryPage />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "Mine.");
+
+    await waitFor(() =>
+      expect(hasDraft(draftKey(TEST_USER.id, baseReport.id, "summary"))).toBe(
+        true,
+      ),
+    );
+    expect(hasDraft(draftKey(OTHER.id, baseReport.id, "summary"))).toBe(false);
+  });
+
+  /**
+   * The one that has to be driven on a MOUNTED tree.
+   *
+   * Unmounting and rendering again as the other person re-runs every state
+   * initialiser in the hook and HIDES this: the key would be rebuilt from
+   * scratch and there would be no transition to observe. The transition is the
+   * bug.
+   */
+  it("does not move an open draft to whoever the session becomes", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "Mine, mid-sentence.");
+    await waitFor(() =>
+      expect(hasDraft(draftKey(TEST_USER.id, baseReport.id, "summary"))).toBe(
+        true,
+      ),
+    );
+
+    const mine = draftKey(TEST_USER.id, baseReport.id, "summary");
+    const before = window.sessionStorage.getItem(mine);
+
+    // The session becomes somebody else while the editor is still open and
+    // still dirty. No unmount: this is what the next probe does.
+    await act(async () => {
+      queryClient.setQueryData(meKey(), { user: OTHER });
+      await Promise.resolve();
+    });
+    // Typing UNDER THE NEW IDENTITY. Three outcomes are possible here and only
+    // one is right: the words must not be written under the new owner's key
+    // (that is the draft being moved), must not be added to the previous
+    // owner's stash (that is the same leak reversed), and the previous owner's
+    // own draft must not be deleted, because it is genuinely theirs.
+    await user.type(screen.getByRole("textbox"), " Typed by somebody else.");
+
+    expect(hasDraft(draftKey(OTHER.id, baseReport.id, "summary"))).toBe(false);
+    expect(hasDraft(mine)).toBe(true);
+    expect(window.sessionStorage.getItem(mine)).toBe(before);
+    expect(window.sessionStorage.getItem(mine)).not.toContain("somebody else");
+  });
+
+  /**
+   * No owner is not the same as no draft, and the difference is the whole
+   * module. The session expiring reaches this state, and it is the case the
+   * stash was built for, so the branch has to be a plain early return. Written
+   * as "treat it like not dirty" it deletes the words on the one path that
+   * matters.
+   */
+  it("with nobody signed in, writes nothing and DELETES nothing", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    const client = createTestQueryClient();
+    client.setQueryData(meKey(), { user: null });
+    const theirs = draftKey(TEST_USER.id, baseReport.id, "summary");
+    window.sessionStorage.setItem(theirs, JSON.stringify("Still here."));
+
+    renderWithClient(<LiveSummaryPage />, client);
+
+    // No badge, because nothing can be read without knowing whose it is.
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    await user.clear(screen.getByRole("textbox"));
+    await user.type(screen.getByRole("textbox"), "Typed with no session.");
+
+    // And the draft that was already there is untouched.
+    expect(hasDraft(theirs)).toBe(true);
+    expect(window.sessionStorage.getItem(theirs)).toBe(
+      JSON.stringify("Still here."),
+    );
+    // NOTHING NEW EITHER, and this is the half the first version of this test
+    // left out. Without it, three mutations pass: dropping the early return so
+    // the words land under the literal key "null", and any owner fallback such
+    // as `draftKey(owner ?? 0, ...)`. All three file a signed-out person's
+    // typing into storage while every other assertion here stays green.
+    expect(window.sessionStorage.length).toBe(1);
+  });
+
+  /**
+   * The CLOSED half of the same condition, and nothing covered it.
+   *
+   * Mutating the resync out of the not-editing branch passes every other test
+   * in this block and reinstates the original bug: after the session changes
+   * hands the page keeps describing the previous person's key.
+   *
+   * BOTH HALVES OF THE IDENTITY CHANGE ARE DRIVEN, because production makes
+   * both: the query cache's own success handler writes the module value and the
+   * cache in one go, and the stash reads the module when an editor opens while
+   * the badge reads the rendered value. Driving only the cache is a state that
+   * cannot happen, and an earlier version of this test did exactly that and
+   * then asserted the arriving person's words came back from a key the open had
+   * never looked at.
+   */
+  it("follows the session to a different person while the editor is closed", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    // What the other person left in this tab on an earlier visit. Reachable:
+    // they were the confirmed person when they typed it, and every sweep since
+    // has been for them.
+    window.sessionStorage.setItem(
+      draftKey(OTHER.id, baseReport.id, "summary"),
+      JSON.stringify("The other person's words."),
+    );
+
+    await act(async () => {
+      noteSessionConfirmed(OTHER.id);
+      queryClient.setQueryData(meKey(), { user: OTHER });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    expect(screen.getByRole("textbox")).toHaveValue(
+      "The other person's words.",
+    );
+  });
+
+  /**
+   * And the previous person's draft does not survive the change, which is the
+   * other half of the same event. The sweep is what makes the state the test
+   * above sets up the ONLY reachable one: a tab cannot hold two people's drafts
+   * at once for longer than one confirmed probe.
+   */
+  it("takes the previous person's draft with it", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    const mine = draftKey(TEST_USER.id, baseReport.id, "summary");
+    window.sessionStorage.setItem(mine, JSON.stringify("Mine, from earlier."));
+
+    await act(async () => {
+      noteSessionConfirmed(OTHER.id);
+      queryClient.setQueryData(meKey(), { user: OTHER });
+      await Promise.resolve();
+    });
+
+    expect(hasDraft(mine)).toBe(false);
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+  });
+
+  /**
+   * The waiting draft has to be reachable, not only announced.
+   *
+   * The badge is a live region inserted already populated, and usually present
+   * at this section's first paint, which `error-panel.tsx` records as announced
+   * inconsistently and commonly not at all on iOS VoiceOver. Without the fact in
+   * the button's name, the one control a screen reader user lands on is named
+   * identically whether or not tapping it replaces what is on screen.
+   */
+  it("says in the Edit button's own name that a draft is waiting", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    window.sessionStorage.setItem(
+      draftKey(TEST_USER.id, baseReport.id, "summary"),
+      JSON.stringify("From earlier."),
+    );
+    renderSignedIn(<LiveSummaryPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Edit the executive summary, unsaved changes waiting",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not say it when there is nothing waiting", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    renderSignedIn(<LiveSummaryPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Edit the executive summary",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  /**
+   * The badge is seeded once, from the key that existed at mount. A key that
+   * arrives afterwards would otherwise never be reflected: the draft is there,
+   * the PM is told nothing, and they find it by accident on opening the editor.
+   */
+  it("announces a draft whose owner only arrives after the first render", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    const client = createTestQueryClient();
+    client.setQueryData(meKey(), { user: null });
+    window.sessionStorage.setItem(
+      draftKey(TEST_USER.id, baseReport.id, "summary"),
+      JSON.stringify("From earlier."),
+    );
+
+    renderWithClient(<LiveSummaryPage />, client);
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    await act(async () => {
+      client.setQueryData(meKey(), { user: TEST_USER });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
   });
 });

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { Finding, Report } from "@workspace/api-client-react";
 import { getGetReportQueryKey } from "@workspace/api-client-react";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   jsonResponse,
   errorResponse,
@@ -111,7 +111,7 @@ describe("ReportDetail findings order", () => {
   it("renders the findings in the order the server sent them", async () => {
     stubReport(report(GROUPED));
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     expect(await renderedTitles()).toEqual([
       "Slab undercut",
@@ -138,7 +138,7 @@ describe("ReportDetail findings order", () => {
       ]),
     );
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     expect(await renderedTitles()).toEqual([
       "Third by number, first in the array",
@@ -154,7 +154,7 @@ describe("ReportDetail findings order", () => {
     // code that is supposed to do that writing.
     stubReport(report(GROUPED));
 
-    const { queryClient } = renderWithClient(<ReportDetail />);
+    const { queryClient } = renderSignedIn(<ReportDetail />);
     expect(await renderedTitles()).toEqual([
       "Slab undercut",
       "Trim part-fitted",
@@ -209,7 +209,7 @@ describe("ReportDetail findings order", () => {
       return jsonResponse({ total_reports: 1 });
     });
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     expect(await renderedTitles()).toEqual([
       "Slab undercut",
       "Trim part-fitted",
@@ -267,7 +267,7 @@ describe("ReportDetail findings order", () => {
       return jsonResponse({ total_reports: 1 });
     });
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await user.click(
       await screen.findByRole("button", { name: /edit finding 1, Slab/i }),
     );
@@ -291,7 +291,7 @@ describe("ReportDetail finding added date", () => {
   it("shows the day the finding was added, labelled", async () => {
     stubReport(report([finding(11, 1, "NOT READY", "Slab undercut")]));
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     // Asserted through the <time> element rather than as one string, because
     // the label and the date are deliberately separate nodes: the date is
@@ -312,7 +312,7 @@ describe("ReportDetail finding added date", () => {
   it("renders the formatted day, never the raw stored value", async () => {
     stubReport(report([finding(11, 1, "NOT READY", "Slab undercut")]));
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     await screen.findByText("August 7, 2026");
     // The raw day is allowed in the dateTime ATTRIBUTE, and must not be the
@@ -332,7 +332,7 @@ describe("ReportDetail finding added date", () => {
       ]),
     );
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     // The card still renders.
     expect(await screen.findByText(/Slab undercut/i)).toBeInTheDocument();
@@ -361,7 +361,7 @@ describe("the report screen's error state", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     // h1, and this assertion is what caught the level being wrong. The loaded
     // report renders the page's only h1, the report title; this branch replaces
@@ -388,7 +388,7 @@ describe("the report screen's error state", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     const errorHeading = await screen.findByRole("heading", {
       level: 1,

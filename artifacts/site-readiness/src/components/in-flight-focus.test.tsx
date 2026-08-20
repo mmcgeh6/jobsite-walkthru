@@ -23,7 +23,7 @@ import {
   errorResponse,
   jsonResponse,
   pendingForever,
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
 } from "@/test/utils";
 
@@ -106,7 +106,7 @@ function Harness({
 
 const openSummary = async () => {
   const user = userEvent.setup();
-  renderWithClient(
+  renderSignedIn(
     <Harness
       initial={baseReport}
       render={(report) => <SummaryEditor report={report} />}
@@ -271,7 +271,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderWithClient(<LiveHarness initial={baseReport} />);
+    renderSignedIn(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -299,7 +299,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderWithClient(<LiveHarness initial={baseReport} />);
+    renderSignedIn(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -334,7 +334,7 @@ describe("the Load the latest version button", () => {
         : pendingForever(),
     );
     const user = userEvent.setup();
-    renderWithClient(<LiveHarness initial={baseReport} />);
+    renderSignedIn(<LiveHarness initial={baseReport} />);
     await user.click(
       screen.getByRole("button", { name: /edit the executive summary/i }),
     );
@@ -365,7 +365,7 @@ describe("the Add finding button", () => {
 
   const openAddForm = async () => {
     const user = userEvent.setup();
-    renderWithClient(<AddFindingSection report={emptyReport} />);
+    renderSignedIn(<AddFindingSection report={emptyReport} />);
     await user.click(screen.getByRole("button", { name: /add finding/i }));
     await user.type(screen.getByLabelText(/^title$/i), "Missing handrail");
     await user.type(screen.getByLabelText(/^location$/i), "Mezzanine stair");
@@ -422,7 +422,7 @@ describe("the finding editor", () => {
   it("keeps focus on Save while the finding save is in flight", async () => {
     stubFetch(() => pendingForever());
     const user = userEvent.setup();
-    renderWithClient(
+    renderSignedIn(
       <Harness
         initial={baseReport}
         render={(report) => (
@@ -470,7 +470,7 @@ describe("the filter bar's unavailable notices", () => {
   };
 
   const renderBar = () =>
-    renderWithClient(
+    renderSignedIn(
       <ReportFiltersBar
         filters={EMPTY_FILTERS}
         onChange={() => {}}

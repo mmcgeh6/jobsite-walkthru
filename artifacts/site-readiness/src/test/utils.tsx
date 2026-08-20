@@ -2,6 +2,11 @@ import type { ReactElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, type RenderResult } from "@testing-library/react";
 import { vi } from "vitest";
+import {
+  getGetCurrentUserQueryKey,
+  type AuthUser,
+} from "@workspace/api-client-react";
+import { noteSessionConfirmed } from "@/lib/auth";
 
 /**
  * Test harness for components that call the generated API client.
@@ -75,6 +80,61 @@ export function renderWithClient(
     queryClient,
     rerenderWithClient: (next: ReactElement) => result.rerender(wrap(next)),
   };
+}
+
+export const TEST_USER: AuthUser = {
+  id: 3,
+  email: "pm@texasmetal.example",
+  name: "Test PM",
+};
+
+/**
+ * Write a signed-in session into a client's cache, the way the app does.
+ *
+ * `AUTH_QUERY_OPTIONS` sets `staleTime` to 60 seconds, which beats the test
+ * client's own zero, so a seeded answer is not refetched during a test and no
+ * handler has to know about `/api/auth/me`.
+ */
+function seedSignedIn(
+  queryClient: QueryClient,
+  user: AuthUser = TEST_USER,
+): void {
+  queryClient.setQueryData(getGetCurrentUserQueryKey(), { user });
+  /**
+   * BOTH WRITES, because production makes both and one of them is easy to miss.
+   *
+   * `setQueryData` does NOT fire the query cache's own `onSuccess`, which is the
+   * only other place the session module records who is here. `login.tsx` carries
+   * the same pair for the same reason. Seeding only the cache leaves the module
+   * saying nobody is signed in, and the draft stash reads the module when an
+   * editor opens, so every stash in the test would quietly hold no key.
+   */
+  noteSessionConfirmed(user.id);
+}
+
+/**
+ * `renderWithClient`, with a signed-in session already in the cache.
+ *
+ * USE THIS FOR ANYTHING THAT RENDERS A REPORT EDITOR, and the reason is not
+ * convenience. The draft stash keys on the signed-in person. These components
+ * are rendered bare, without `RequireAuth` above them, so with no session in
+ * the cache the stash holds no key and every operation no-ops. The tests that
+ * assert a draft SURVIVES would go red, which is loud and fine. Every test that
+ * asserts an ABSENCE, no unsaved-work badge, the saved value rather than the
+ * draft, would go GREEN BECAUSE THE FEATURE WAS SWITCHED OFF.
+ *
+ * A separate function rather than a default inside `renderWithClient`, because
+ * the session is a precondition and it belongs at the call site. Making it the
+ * default silently authenticated every test in the file that owns
+ * `RequireAuth`, whose whole subject is what happens when nobody is signed in.
+ */
+export function renderSignedIn(
+  ui: ReactElement,
+  queryClient: QueryClient = createTestQueryClient(),
+  user: AuthUser = TEST_USER,
+): ReturnType<typeof renderWithClient> {
+  seedSignedIn(queryClient, user);
+  return renderWithClient(ui, queryClient);
 }
 
 export interface RecordedCall {

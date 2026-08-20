@@ -2,9 +2,15 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Layout } from "@/components/layout";
-import { LOGOUT_FAILED, resetSessionSignals } from "@/lib/auth";
+import {
+  LOGOUT_FAILED,
+  noteProbeAnswer,
+  noteSessionConfirmed,
+  resetSessionSignals,
+} from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
+import { draftKey, hasDraft } from "@/lib/draft-stash";
 
 const ME = "/api/auth/me";
 const LOGOUT = "/api/auth/logout";
@@ -32,6 +38,11 @@ describe("Sign Out", () => {
     // in screen is quiet passes or fails on TEST ORDERING, and goes red for
     // whoever adds an unrelated test above it.
     resetSessionSignals();
+    // jsdom keeps session storage for the whole FILE. Without this, the draft
+    // tests below leak into each other and into the tests above them, and the
+    // storage-throws test in particular passed only because the test before it
+    // left keys behind for the mock to trip over.
+    window.sessionStorage.clear();
     window.history.pushState({}, "", "/");
   });
 
@@ -171,5 +182,345 @@ describe("Sign Out", () => {
 
     expect(screen.getByText(LOGOUT_FAILED)).toBeInTheDocument();
     vi.useRealTimers();
+  });
+
+  /**
+   * The stashed drafts, which are the other thing this tab is holding on a
+   * shared phone.
+   *
+   * SIGNING OUT DOES NOT CLOSE THE TAB, so per-tab storage protects nothing on
+   * its own. Two of these are about the sweep running at all; the interesting
+   * ones are the three after them, which are about it running on the right
+   * outcome, surviving a storage that throws, and surviving the button that
+   * started it going away.
+   */
+  describe("the stashed drafts", () => {
+    const MINE = draftKey(USER.id, 5, "summary");
+    const THEIRS = draftKey(USER.id + 1, 5, "summary");
+    const LEGACY = "tme.report-draft:5:summary";
+
+    const seedDrafts = () => {
+      window.sessionStorage.setItem(MINE, JSON.stringify("Half a sentence"));
+      window.sessionStorage.setItem(THEIRS, JSON.stringify("Somebody else's"));
+      window.sessionStorage.setItem(LEGACY, JSON.stringify("From before"));
+    };
+
+    it("go, all of them, once the server has ended the session", async () => {
+      arrange(() => new Response(null, { status: 204 }));
+      renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      seedDrafts();
+
+      await pressSignOut();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+      expect(hasDraft(LEGACY)).toBe(false);
+    });
+
+    /**
+     * The mirror of the rule the editors already follow for saves, and the only
+     * thing that catches a sweep moved out of the success handler into the
+     * button's own click.
+     *
+     * A sign out that failed may not have destroyed the session. That person may
+     * still be the one holding the phone, they are still looking at the report
+     * they were writing, and throwing their paragraph away for a request that
+     * never arrived is the failure this whole module exists to prevent.
+     */
+    it("stay when the sign out FAILED, because the session may still be theirs", async () => {
+      arrange(() => Promise.reject(new TypeError("Failed to fetch")));
+      renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      seedDrafts();
+
+      await pressSignOut();
+
+      expect(await screen.findByText(LOGOUT_FAILED)).toBeInTheDocument();
+      expect(hasDraft(MINE)).toBe(true);
+    });
+
+    /**
+     * Ordering, asserted from the outside.
+     *
+     * The sweep cannot throw, because every part of it is guarded. If it ever
+     * did, and it ran BEFORE the cache clear, this handler would abort and the
+     * button would report "could not sign you out" with the previous person's
+     * reports still on screen, for a session the server really had destroyed.
+     * That false claim is worse than the bug the guard was added for.
+     */
+    it("cannot stop the sign out finishing when storage throws", async () => {
+      arrange(() => new Response(null, { status: 204 }));
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+      // SEEDED HERE, not inherited. With an empty store the sweep's loop reads
+      // a length of zero, never reaches the mocked `key`, and nothing throws:
+      // the test then proves nothing and passes on whatever the test before it
+      // happened to leave behind.
+      seedDrafts();
+      const key = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+
+      let enumerated = 0;
+      try {
+        await pressSignOut();
+        await waitFor(() => expect(window.location.pathname).toBe("/login"));
+        // Read BEFORE restoring. `mockRestore` resets the call history along
+        // with the implementation, so asserting on the spy afterwards reports
+        // zero calls whatever happened.
+        enumerated = key.mock.calls.length;
+      } finally {
+        key.mockRestore();
+      }
+
+      // The mock actually fired, so the assertions below are about a throw
+      // rather than about an empty store.
+      expect(enumerated).toBeGreaterThan(0);
+      expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined();
+      expect(screen.queryByText(LOGOUT_FAILED)).not.toBeInTheDocument();
+    });
+
+    /**
+     * The callbacks live on the HOOK, not on the `mutate` call, and this is what
+     * proves it.
+     *
+     * React Query drops per-call `mutate(_, {onSuccess})` callbacks when the
+     * observer that made the call unmounts. This button is inside `Layout`,
+     * inside the gate, inside the page, so any other query answering 401 during
+     * the sign out's own deadline takes it away: the server destroys the
+     * session and nothing clears the cache or the drafts.
+     *
+     * Unmounting the tree mid-request is the honest way to reach that, since it
+     * is what a redirect does.
+     */
+    it("go even when the button unmounted before the answer came back", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient, unmount } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+      seedDrafts();
+
+      await pressSignOut();
+      // The request has to have STARTED before the tree goes away, or this
+      // measures a mutation that never ran. An earlier version resolved a
+      // resolver that fetch had not yet handed over, so nothing fired at all
+      // and the assertions below passed against a mutation that never settled.
+      await waitFor(() => expect(answer).toBeDefined());
+      unmount();
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+    });
+
+    /**
+     * A probe answering 401 mid sign out must NOT stop the cleanup.
+     *
+     * This is the path the callback was moved onto the hook to survive, and the
+     * first version of the stale-answer guard broke it: a 401 sets the confirmed
+     * person to NOBODY, a bare inequality then read that as "the tab moved on",
+     * and a perfectly good sign out left the previous person's reports and
+     * drafts sitting in the tab. Nobody-confirmed means nobody has anything to
+     * lose here. Found by cross-model review, which had asked for the guard in
+     * the first place.
+     */
+    it("still clears up when a probe answered 401 while it was in flight", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      seedDrafts();
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+      // The session lapses under the request. Nobody is confirmed now.
+      noteProbeAnswer(401);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+    });
+
+    /**
+     * An ordinary background probe must not look like the tab changing hands.
+     *
+     * The session probe refetches on window focus and on reconnect, so on a
+     * jobsite a slow sign out overlaps one routinely. If the guard counted every
+     * confirmation rather than every CHANGE, that re-confirmation of the same
+     * person would refuse the cleanup: the server destroys the session and the
+     * previous person's reports stay on screen for whoever picks the phone up.
+     */
+    it("still clears up when a background probe re-confirms the SAME person", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      seedDrafts();
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+      // The probe answers, with the same person. Nothing changed hands.
+      noteSessionConfirmed(USER.id);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+    });
+
+    /**
+     * The sequence a bare "who is here now" guard cannot see.
+     *
+     * Somebody else arrives while the sign out is in flight, starts work, and
+     * then THEIR session lapses too. The tab now reports nobody confirmed,
+     * exactly as it would if the original person had never been replaced, so a
+     * guard that only compares the current person lets the late answer through
+     * and deletes the newcomer's draft. Their draft surviving an expiry is the
+     * one thing this whole module exists for.
+     */
+    it("does not clear up after somebody whose own session then lapsed", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+
+      // Somebody else arrives and starts typing.
+      noteSessionConfirmed(USER.id + 1);
+      const theirs = draftKey(USER.id + 1, 5, "summary");
+      window.sessionStorage.setItem(theirs, JSON.stringify("The newcomer's"));
+      queryClient.setQueryData(["/api/reports"], [{ id: 2 }]);
+      // And then their session lapses as well, so nobody is confirmed.
+      noteProbeAnswer(401);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      expect(hasDraft(theirs)).toBe(true);
+      expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
+    });
+
+    /**
+     * A sign out that answers LATE must not clear up after somebody else.
+     *
+     * Surviving an unmount is what moved this callback onto the hook, and it is
+     * the same property that makes a stale answer dangerous: if the tab has
+     * moved on to another person while the request was in flight, clearing
+     * everything now destroys the NEW person's cache and their stashed draft on
+     * behalf of a session that is already gone. Raised by cross-model review as
+     * a hazard the move introduced.
+     */
+    it("does not clear up after the NEXT person when the answer is late", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      // The person who pressed Sign out.
+      noteSessionConfirmed(USER.id);
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+
+      // Somebody else arrives on this tab before the answer does, and starts
+      // work: their report cache and their draft.
+      noteSessionConfirmed(USER.id + 1);
+      const theirs = draftKey(USER.id + 1, 5, "summary");
+      window.sessionStorage.setItem(theirs, JSON.stringify("The new person's"));
+      queryClient.setQueryData(["/api/reports"], [{ id: 2 }]);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      expect(hasDraft(theirs)).toBe(true);
+      expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
+    });
   });
 });

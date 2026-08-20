@@ -13,9 +13,37 @@
  *    open editor. That path made the error copy ("Your changes are still here")
  *    a lie on the one occasion the text really was destroyed.
  *
- * sessionStorage rather than localStorage: this is per-tab, dies with the tab,
- * and never leaks one person's half-written words into another session on a
- * shared phone. Jobsite text is client content.
+ * sessionStorage rather than localStorage: this is per-tab and dies with the
+ * tab. That is a smaller guarantee than this header used to claim, and the
+ * difference cost somebody's words being restored under another person's name.
+ *
+ * SIGNING OUT DOES NOT CLOSE THE TAB. It clears the query cache and routes to
+ * the sign in screen inside the same page, and the session expiring does the
+ * same thing, which is the exact case this module was built for. So on a phone
+ * two project managers share, the tab outlives the session and per-tab storage
+ * protects nothing on its own.
+ *
+ * What actually holds it is two things, both of which have to stay:
+ *
+ *  - The key carries the signed-in person (`draftKey`), so nothing STORED by
+ *    one person is read back under another's session. `useDraftStash` freezes
+ *    that owner at the moment an editor opens and stops writing if the session
+ *    changes hands while it is open, because a session can change from one
+ *    person to another without this tree ever unmounting: read live it would
+ *    move the first person's words under the second one's key, and frozen
+ *    without the stop it would file the second person's typing under the first.
+ *    None of that reaches what is already on SCREEN, which is React state and
+ *    needs an identity boundary above the page.
+ *  - The tab is swept whenever the person in it changes. `clearDraftsExcept`
+ *    keeps the arriving person's own, at a sign in and at a probe that comes
+ *    back with somebody new; `clearAllDrafts` keeps nobody, at a sign out that
+ *    succeeded. The arriving-person sweeps are the load-bearing ones: a session
+ *    expiring followed by somebody else signing in passes through no sign out
+ *    at all, and a second tab can change this tab's person with no sign in
+ *    here either.
+ *
+ * Jobsite text is client content, so the failure direction to prefer is losing a
+ * draft rather than showing it to the wrong person.
  */
 
 import {
@@ -27,9 +55,109 @@ import {
 
 const PREFIX = "tme.report-draft";
 
-/** Where one section's draft lives. Stable across mounts, unique per section. */
-export function draftKey(reportId: number, section: string): string {
-  return `${PREFIX}:${reportId}:${section}`;
+/** Everything this module owns shares this, separator included. */
+const OWNED_PREFIX = `${PREFIX}:`;
+
+/**
+ * Everything ONE PERSON owns, separator included.
+ *
+ * THE OWNER SEGMENT HAS TO COME FIRST, and that is not a style choice.
+ * `clearDraftsExcept` decides what to keep by matching this as a PREFIX, so an
+ * owner moved anywhere else stops matching and the sweep deletes the signed-in
+ * person's own drafts at their next sign in. An earlier version of this comment
+ * said the position carried no meaning and that no test could fail on it. Both
+ * halves were wrong: nine tests fail, and the sentence invited exactly the edit
+ * that turns a sweep into a delete.
+ *
+ * One function rather than the format written twice, for the same reason. The
+ * key and the sweep drifting apart is not an inert bug: it loses work.
+ */
+function ownerPrefix(userId: number): string {
+  return `${OWNED_PREFIX}u${userId}:`;
+}
+
+/**
+ * Where one section's draft lives. Unique per person, report and section.
+ *
+ * The owner segment is what stops a shared phone handing one person's words to
+ * the next. The exact rendered string is pinned by a test, so dropping the
+ * segment cannot pass as a refactor.
+ *
+ * A key written before the owner existed has no owner and is unreadable now,
+ * deliberately. Adopting it would mean handing a draft to whoever opened the
+ * report first, since nothing recorded who typed it. The sweeps collect those.
+ */
+export function draftKey(
+  userId: number,
+  reportId: number,
+  section: string,
+): string {
+  return `${ownerPrefix(userId)}${reportId}:${section}`;
+}
+
+/**
+ * Remove every stashed draft in this tab. Nobody is spared.
+ *
+ * A separate function from `clearDraftsExcept` rather than that one's optional
+ * argument, because an optional argument makes "delete everything" the meaning
+ * of a FORGOTTEN one. A refactor that loses the id from a keeping call site
+ * would wipe the signed-in person's own work and typecheck cleanly. Destroying
+ * everything has to be typed out.
+ */
+export function clearAllDrafts(): void {
+  sweep(null);
+}
+
+/**
+ * Remove every stashed draft in this tab except the given person's.
+ *
+ * Called wherever this tab's confirmed person changes: a sign in submitted
+ * here, and the session probe answering with somebody new. A sign out that
+ * SUCCEEDED uses `clearAllDrafts` instead. A sign out that FAILED sweeps
+ * nothing, because the session may still be alive and that person may still be
+ * the one holding the phone.
+ */
+export function clearDraftsExcept(userId: number): void {
+  sweep(ownerPrefix(userId));
+}
+
+/**
+ * FIVE THINGS HERE ARE LOAD-BEARING.
+ *
+ * The match includes the SEPARATOR. Without it this would also take a key like
+ * `tme.report-draft-settings`, which nothing writes today and which is exactly
+ * how a sweep grows teeth nobody asked for.
+ *
+ * Keys are COLLECTED BEFORE ANY ARE REMOVED. Removing inside a walk over
+ * `sessionStorage.key(i)` shifts the indices under the walk and silently skips
+ * every other match. A test with one key cannot see that.
+ *
+ * The ENUMERATION is wrapped, not just the writes. `length` and `key()` throw in
+ * the same environments `setItem` does, and this runs on the sign out path,
+ * where a throw would leave somebody looking at the previous person's reports
+ * while their session was genuinely destroyed.
+ *
+ * Every removal is wrapped SEPARATELY, so one key that cannot be removed does
+ * not keep the rest.
+ *
+ * Anchors come with the drafts, because `anchorKey` is the draft key plus a
+ * suffix and therefore matches the same prefix. A sweep that left anchors behind
+ * would leave the record of what somebody else's words were typed against.
+ */
+function sweep(keep: string | null): void {
+  const doomed = safely<string[]>(() => {
+    const found: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key === null || !key.startsWith(OWNED_PREFIX)) continue;
+      if (keep !== null && key.startsWith(keep)) continue;
+      found.push(key);
+    }
+    return found;
+  }, []);
+  for (const key of doomed) {
+    safely(() => window.sessionStorage.removeItem(key), undefined);
+  }
 }
 
 /**

@@ -10,13 +10,15 @@ import {
 import { AddFindingSection, FindingEditor } from "./report-editors";
 import { FIELD_LIMITS } from "@/lib/report-editing";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   jsonResponse,
   errorResponse,
   pendingForever,
+  TEST_USER,
   type FetchStub,
 } from "@/test/utils";
+import { draftKey } from "@/lib/draft-stash";
 
 // The draft stash is sessionStorage, keyed by report id and section, and it is
 // SUPPOSED to outlive the component: that is the whole feature, so that "Back to
@@ -91,7 +93,7 @@ const arrange = (
 
 const openForm = async () => {
   const user = userEvent.setup();
-  renderWithClient(<AddFindingSection report={report} />);
+  renderSignedIn(<AddFindingSection report={report} />);
   await user.click(screen.getByRole("button", { name: /add finding/i }));
   return user;
 };
@@ -139,7 +141,7 @@ const describedMessage = (control: HTMLElement): HTMLElement => {
 describe("AddFindingSection", () => {
   it("starts collapsed, so it does not push the findings off a phone screen", () => {
     arrange();
-    renderWithClient(<AddFindingSection report={report} />);
+    renderSignedIn(<AddFindingSection report={report} />);
     expect(
       screen.getByRole("button", { name: /add finding/i }),
     ).toBeInTheDocument();
@@ -264,7 +266,7 @@ describe("AddFindingSection", () => {
     it("keeps the photo through the refresh, and the retry saves it", async () => {
       const fetchStub = conflictThenAccept();
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       const file = photoFile("east-stair.jpg", "image/jpeg", 4096);
@@ -327,7 +329,7 @@ describe("AddFindingSection", () => {
         return creates === 0 ? jsonResponse(report) : pendingForever();
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -401,7 +403,7 @@ describe("AddFindingSection", () => {
           : jsonResponse({ ...report, revision: 8 });
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -466,7 +468,7 @@ describe("AddFindingSection", () => {
           : jsonResponse({ ...report, revision: 8 });
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -512,7 +514,7 @@ describe("AddFindingSection", () => {
           : errorResponse(500, "upstream");
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -565,7 +567,7 @@ describe("AddFindingSection", () => {
         return creates > 0 && gets > 1 ? held : jsonResponse(report);
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -620,7 +622,7 @@ describe("AddFindingSection", () => {
           : errorResponse(500, "upstream");
       });
       const user = userEvent.setup();
-      renderWithClient(<LiveAdd />);
+      renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -675,7 +677,7 @@ describe("AddFindingSection", () => {
       });
 
       const user = userEvent.setup();
-      const { queryClient } = renderWithClient(<LiveAdd />);
+      const { queryClient } = renderSignedIn(<LiveAdd />);
       await user.click(screen.getByRole("button", { name: /add finding/i }));
       await fillRequired(user);
       await user.click(
@@ -1071,7 +1073,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
     };
     arrange();
     const user = userEvent.setup();
-    renderWithClient(
+    renderSignedIn(
       <FindingEditor
         report={{ ...report, findings: [manual] }}
         finding={manual}
@@ -1104,7 +1106,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
     };
     arrange();
     const user = userEvent.setup();
-    renderWithClient(
+    renderSignedIn(
       <FindingEditor
         report={{ ...report, findings: [fromVideo] }}
         finding={fromVideo}
@@ -1789,5 +1791,42 @@ describe("AddFindingSection, a save that simply failed", () => {
 
     expect(title).toHaveFocus();
     expect(photoControl()).not.toHaveFocus();
+  });
+
+  /**
+   * One treatment for one fact, and the control carries it too.
+   *
+   * This notice said the same thing as every section's "Unsaved changes" badge
+   * and said it in a plain paragraph, so a screen reader was told by one and not
+   * the other. The name matters more than the notice: a live region inserted
+   * already populated is the shape this app has measured as commonly silent on
+   * iOS, and the button is what somebody actually reaches.
+   */
+  it("says a waiting finding in the button's own name, and announces it", async () => {
+    stubFetch(() => jsonResponse(report));
+    window.sessionStorage.setItem(
+      draftKey(TEST_USER.id, report.id, "new-finding"),
+      JSON.stringify({ title: "Half typed", location: "", description: "" }),
+    );
+
+    renderSignedIn(<AddFindingSection report={report} />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Add finding, unsaved finding waiting",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /unsaved finding here/i,
+    );
+  });
+
+  it("names the button plainly when nothing is waiting", async () => {
+    stubFetch(() => jsonResponse(report));
+    renderSignedIn(<AddFindingSection report={report} />);
+
+    expect(
+      await screen.findByRole("button", { name: "Add finding" }),
+    ).toBeInTheDocument();
   });
 });

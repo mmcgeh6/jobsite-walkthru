@@ -7,8 +7,12 @@ import { Login } from "@/pages/login";
 import {
   AUTH_QUERY_OPTIONS,
   RequireAuth,
+  currentIdentityEpoch,
+  noteProbeAnswer,
+  noteSessionConfirmed,
   resetSessionSignals,
 } from "@/lib/auth";
+import { draftKey, hasDraft } from "@/lib/draft-stash";
 import { queryClient as appQueryClient } from "@/App";
 import {
   createTestQueryClient,
@@ -472,5 +476,124 @@ describe("signing in and landing on a guarded route", () => {
 
     expect(await screen.findByText("the dashboard")).toBeInTheDocument();
     expect(window.location.pathname).toBe("/");
+  });
+});
+
+/**
+ * The single place this tab learns who it belongs to, and therefore the only
+ * place that can sweep the previous person's stashed drafts.
+ *
+ * A sign in submitted on this tab is not the only way the person changes. The
+ * cookie is shared between tabs and session storage is not, so somebody signing
+ * in on a second tab changes THIS tab's person with no sign in and no sign out
+ * here at all, and the change arrives as an ordinary probe answer. A sign in
+ * here that timed out and was later confirmed by a re-probe takes the same path.
+ * Neither reaches the sign in form's own handler.
+ */
+describe("noteSessionConfirmed and the drafts in this tab", () => {
+  const A = 41;
+  const B = 42;
+  const LEGACY = "tme.report-draft:5:summary";
+  const draftFor = (id: number) => draftKey(id, 5, "summary");
+
+  beforeEach(() => {
+    resetSessionSignals();
+    window.sessionStorage.clear();
+  });
+
+  const stash = (id: number) =>
+    window.sessionStorage.setItem(
+      draftFor(id),
+      JSON.stringify(`half a sentence from ${id}`),
+    );
+
+  it("takes the previous person's draft when the probe comes back as somebody new", () => {
+    noteSessionConfirmed(A);
+    stash(A);
+    window.sessionStorage.setItem(LEGACY, JSON.stringify("from before owners"));
+
+    // No sign in and no sign out on this tab: another tab signed in, the cookie
+    // is shared, and this is how the change arrives here.
+    noteSessionConfirmed(B);
+
+    expect(hasDraft(draftFor(A))).toBe(false);
+    // A key from before drafts carried an owner belongs to nobody, so it can
+    // never be handed over and goes with them.
+    expect(hasDraft(LEGACY)).toBe(false);
+  });
+
+  /**
+   * The guarded version of this was written first and was wrong. Guarding on
+   * `tabUserId` having changed reasons about MODULE state, and module state does
+   * not survive a reload while session storage does: refresh the tab, sign in as
+   * somebody else, and a guarded sweep sees a cold start and does nothing while
+   * the previous person's words are still sitting there.
+   */
+  it("sweeps on a FIRST confirmation too, because a reload forgets who was here", () => {
+    stash(A);
+    noteSessionConfirmed(B);
+    expect(hasDraft(draftFor(A))).toBe(false);
+  });
+
+  it("keeps the arriving person's OWN draft", () => {
+    stash(B);
+    stash(A);
+    noteSessionConfirmed(B);
+    expect(hasDraft(draftFor(B))).toBe(true);
+    expect(hasDraft(draftFor(A))).toBe(false);
+  });
+
+  /**
+   * The case the stash exists for, and the one an unconditional sweep has to
+   * survive: a session expiring under an open editor and the same person
+   * signing back in. It also covers the ordinary background probe, which
+   * confirms the same person every 60 seconds and must not cost them anything.
+   */
+  it("keeps the same person's draft across an expiry and a return", () => {
+    noteSessionConfirmed(A);
+    stash(A);
+    noteProbeAnswer(401);
+    noteSessionConfirmed(A);
+    expect(hasDraft(draftFor(A))).toBe(true);
+  });
+
+  /**
+   * The invariant the sign out guard rests on, asserted directly rather than
+   * through a scenario.
+   *
+   * A lapse is not an ARRIVAL. Nobody new is here, so anything started under
+   * the person whose session just ended is still theirs to finish, and a sign
+   * out of theirs that answers afterwards must still clean up. Counting a lapse
+   * would put back the regression where a 401 mid sign out left that person's
+   * own reports and drafts sitting in the tab.
+   */
+  it("counts arrivals, not lapses", () => {
+    noteSessionConfirmed(A);
+    const afterArrival = currentIdentityEpoch();
+    noteProbeAnswer(401);
+    expect(currentIdentityEpoch()).toBe(afterArrival);
+    // And a second lapse, which is the path a sign out intent does not absorb.
+    noteProbeAnswer(401);
+    expect(currentIdentityEpoch()).toBe(afterArrival);
+  });
+
+  it("counts a different person arriving", () => {
+    noteSessionConfirmed(A);
+    const afterA = currentIdentityEpoch();
+    noteSessionConfirmed(B);
+    expect(currentIdentityEpoch()).toBeGreaterThan(afterA);
+    // But not the same person being re-confirmed, which an ordinary background
+    // probe does every staleTime.
+    const afterB = currentIdentityEpoch();
+    noteSessionConfirmed(B);
+    expect(currentIdentityEpoch()).toBe(afterB);
+  });
+
+  it("keeps it across a repeated confirmation of the same person", () => {
+    noteSessionConfirmed(A);
+    stash(A);
+    noteSessionConfirmed(A);
+    noteSessionConfirmed(A);
+    expect(hasDraft(draftFor(A))).toBe(true);
   });
 });
