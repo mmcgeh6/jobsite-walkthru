@@ -32,6 +32,18 @@ export interface RequestDeadline {
   clientGone(): boolean;
 }
 
+/**
+ * Bound one request's wait on something outside this process.
+ *
+ * Returns a signal to hand to that work, plus the two questions the caller has to
+ * be able to answer afterwards. `done()` must be called on every path, including
+ * a throw, or the timer holds a reference to the controller for the whole budget
+ * on every request.
+ *
+ * The module comment above says WHY this is a separate unit; this is WHAT it
+ * gives you. Both were attached to the interface before, so a reader who jumped
+ * to the function found nothing.
+ */
 export function requestDeadline(
   res: DeadlineTarget,
   ms: number,
@@ -100,6 +112,14 @@ export type FailureVerdict =
   /** Our fault. */
   | "server";
 
+/**
+ * Decide which of the five things a failure on this path actually was.
+ *
+ * The two predicates are injected rather than imported so this stays free of any
+ * particular third party's error type: the caller says what "upstream" and
+ * "unusable" mean for it. The ORDER the checks run in is the substance of the
+ * function and is argued for inline.
+ */
 export function classifyDeadlineFailure(
   err: unknown,
   deadline: Pick<RequestDeadline, "expired" | "clientGone">,

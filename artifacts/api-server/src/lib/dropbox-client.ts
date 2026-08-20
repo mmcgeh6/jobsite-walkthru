@@ -902,6 +902,17 @@ class DropboxRestUploader implements DropboxUploader {
     }
   }
 
+  /**
+   * A team-only, view-only shared link for `folderPath`.
+   *
+   * The CONTRACT is on `DropboxFolderLinkClient` in `dropbox-sync-runner.ts`,
+   * where the port is declared; this is the implementation, and what follows is
+   * how it gets there. Three behaviours are measured against the real account
+   * rather than taken from the documentation, and each is noted at its branch:
+   * the conflict body carries no url, a missing scope answers on `error_summary`
+   * rather than on a status anyone would guess, and both response shapes carry
+   * the permissions this judges.
+   */
   async folderLink(folderPath: string, signal: AbortSignal): Promise<string> {
     const pathRoot = await this.resolvePathRoot(signal);
 

@@ -117,20 +117,6 @@ const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
 };
 
 /**
- * What to say when the folder link cannot be fetched.
- *
- * Keyed off the server's `reason`, never off its prose: matching an English
- * sentence would couple this component to wording the API is free to reword, and
- * the reason enum exists on that operation precisely so it does not have to.
- *
- * `folder_unknown` and `no_folder_yet` are DIFFERENT sentences, and collapsing
- * them is the trap. `folder_unknown` is only reachable once a report HAS been
- * delivered, so the panel is already showing a delivery date two rows above;
- * saying nothing has reached Dropbox there contradicts it, on the panel that
- * exists because a report the sweeper gave up on used to look identical to one
- * just delivered.
- */
-/**
  * A Dropbox https address, or nothing.
  *
  * Mirrors `assertDropboxUrl` on the server rather than trusting it, and the two
@@ -172,6 +158,20 @@ function folderLinkRetryable(error: unknown): boolean {
   return reason !== "folder_unknown";
 }
 
+/**
+ * What to say when the folder link cannot be fetched.
+ *
+ * Keyed off the server's `reason`, never off its prose: matching an English
+ * sentence would couple this component to wording the API is free to reword, and
+ * the reason enum exists on that operation precisely so it does not have to.
+ *
+ * `folder_unknown` and `no_folder_yet` are DIFFERENT sentences, and collapsing
+ * them is the trap. `folder_unknown` is only reachable once a report HAS been
+ * delivered, so the panel is already showing a delivery date two rows above;
+ * saying nothing has reached Dropbox there contradicts it, on the panel that
+ * exists because a report the sweeper gave up on used to look identical to one
+ * just delivered.
+ */
 function folderLinkMessage(error: unknown): string {
   const reason = (error as { data?: { reason?: unknown } } | null | undefined)
     ?.data?.reason;
