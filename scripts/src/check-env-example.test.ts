@@ -657,7 +657,14 @@ describe("the check scripts are wired into the required job", () => {
     ]);
   });
 
-  it.each(["check:env-example"])("%s names a module that exists", (name) => {
+  /**
+   * EVERY ONE OF THEM, not just the new one. `pnpm run` on a script whose
+   * command points at a deleted module fails loudly, but a script REMOVED from
+   * package.json while its step survives exits zero, and so does the reverse. So
+   * both halves of each wire are asserted: the step names a script that exists,
+   * and that script names a module that exists.
+   */
+  it.each(checkNames)("%s names a module that exists", (name) => {
     const command = pkg.scripts[name] ?? "";
     const file = /\.\/(\S+\.ts)/.exec(command)?.[1];
     expect(file).toBeTruthy();
