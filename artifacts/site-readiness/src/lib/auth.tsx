@@ -259,6 +259,17 @@ function SessionUnavailable({
  *    round a loop. So the message narrows where the redirect cannot.
  */
 let tabUserId: number | null = null;
+/**
+ * Bumped every time this tab's confirmed person actually CHANGES.
+ *
+ * A sign out in flight needs to know whether somebody else has been here since
+ * it started, and `tabUserId` alone cannot answer that: a session lapsing sets
+ * it back to null, so a later comparison cannot tell "nobody, still mine" from
+ * "somebody else arrived and then their session lapsed too". The second one
+ * must not be cleaned up after, because their stashed draft surviving an expiry
+ * is the entire feature. A counter that only ever goes up answers both.
+ */
+let identityEpoch = 0;
 let signOutRequestedFor: number | null = null;
 let sessionEnded = false;
 
@@ -316,8 +327,19 @@ export function noteSessionConfirmed(userId: number): void {
    * signing back in sweeps, and keeps their draft.
    */
   clearDraftsExcept(userId);
+  if (tabUserId !== userId) identityEpoch += 1;
   tabUserId = userId;
   signOutRequestedFor = null;
+}
+
+/**
+ * How many times this tab has changed hands. Read by the sign out guard.
+ *
+ * Deliberately NOT bumped by a session lapsing: nobody new arrived, so anything
+ * started under the person who is lapsing is still theirs to finish.
+ */
+export function currentIdentityEpoch(): number {
+  return identityEpoch;
 }
 
 /** Who this tab last confirmed, or null. Read by the sign out guard. */
@@ -400,6 +422,7 @@ export function clearSessionEnded(): void {
  */
 export function resetSessionSignals(): void {
   tabUserId = null;
+  identityEpoch = 0;
   signOutRequestedFor = null;
   sessionEnded = false;
 }
@@ -513,8 +536,9 @@ export const LOGOUT_FAILED =
 export function useLogoutAction() {
   const queryClient = useQueryClient();
   const [, navigate] = useLocation();
-  // Who was signed in when this sign out started. See the success handler.
-  const startedFor = useRef<number | null>(null);
+  // How many times this tab had changed hands when the sign out started. See
+  // the success handler.
+  const startedAt = useRef(0);
   const mutation = useLogout({
     request: { timeoutMs: LOGOUT_TIMEOUT_MS },
     mutation: {
@@ -530,26 +554,26 @@ export function useLogoutAction() {
        */
       onSuccess: () => {
         /**
-         * WHOSE SIGN OUT THIS WAS. Surviving an unmount is what this callback
-         * was moved here for, and it is also what makes a stale answer
-         * dangerous: if the tab moved on to somebody ELSE while the request was
-         * in flight, clearing everything now destroys the NEW person's cache and
-         * their stashed draft on behalf of a session that is already gone.
+         * HAS THIS TAB CHANGED HANDS SINCE THE REQUEST WENT OUT. Surviving an
+         * unmount is what this callback was moved here for, and it is the same
+         * property that makes a late answer dangerous: if somebody else has
+         * arrived meanwhile, clearing everything now destroys THEIR cache and
+         * THEIR stashed draft on behalf of a session that is already gone.
          *
-         * "SOMEBODY ELSE", not "anything changed", and the difference is a
-         * regression this guard had on its first attempt. A probe answering 401
-         * mid sign out sets the confirmed person to NOBODY, and comparing bare
-         * inequality then refused a perfectly good sign out and left that
-         * person's reports and drafts in the tab. That 401 is the exact path
-         * this callback was moved onto the hook to survive, so the guard was
-         * breaking the thing it stands next to. Nobody-confirmed means nobody
-         * has anything to lose here, so the cleanup runs. Found by cross-model
-         * review, twice: once to ask for the guard, once to say it was wrong.
+         * AN EPOCH, NOT A COMPARISON OF WHO IS HERE NOW, and both simpler
+         * versions were written first and both were wrong. Comparing bare
+         * inequality refused a legitimate sign out, because a probe answering
+         * 401 mid flight sets the confirmed person to NOBODY and that read as
+         * "the tab moved on": it left the person's own reports and drafts
+         * behind, on the exact path this callback was moved onto the hook to
+         * survive. Letting nobody-confirmed proceed fixed that and opened the
+         * other end: somebody arrives, starts work, their session lapses too,
+         * and the first person's late answer then deletes the newcomer's draft,
+         * which is the one thing surviving an expiry is for. Only a value that
+         * counts arrivals can tell those two apart. Found by cross-model
+         * review, over three passes.
          */
-        const confirmedNow = confirmedTabUser();
-        if (confirmedNow !== null && confirmedNow !== startedFor.current) {
-          return;
-        }
+        if (currentIdentityEpoch() !== startedAt.current) return;
         queryClient.clear();
         navigate("/login");
         // LAST, deliberately. It cannot throw (every part of it is guarded),
@@ -573,7 +597,7 @@ export function useLogoutAction() {
     // may still have destroyed the session, and that person must not then be
     // told their session ended on its own.
     noteDeliberateSignOut();
-    startedFor.current = confirmedTabUser();
+    startedAt.current = currentIdentityEpoch();
     mutation.mutate();
   };
 

@@ -391,6 +391,94 @@ describe("Sign Out", () => {
     });
 
     /**
+     * An ordinary background probe must not look like the tab changing hands.
+     *
+     * The session probe refetches on window focus and on reconnect, so on a
+     * jobsite a slow sign out overlaps one routinely. If the guard counted every
+     * confirmation rather than every CHANGE, that re-confirmation of the same
+     * person would refuse the cleanup: the server destroys the session and the
+     * previous person's reports stay on screen for whoever picks the phone up.
+     */
+    it("still clears up when a background probe re-confirms the SAME person", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      seedDrafts();
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+      // The probe answers, with the same person. Nothing changed hands.
+      noteSessionConfirmed(USER.id);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+    });
+
+    /**
+     * The sequence a bare "who is here now" guard cannot see.
+     *
+     * Somebody else arrives while the sign out is in flight, starts work, and
+     * then THEIR session lapses too. The tab now reports nobody confirmed,
+     * exactly as it would if the original person had never been replaced, so a
+     * guard that only compares the current person lets the late answer through
+     * and deletes the newcomer's draft. Their draft surviving an expiry is the
+     * one thing this whole module exists for.
+     */
+    it("does not clear up after somebody whose own session then lapsed", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+
+      // Somebody else arrives and starts typing.
+      noteSessionConfirmed(USER.id + 1);
+      const theirs = draftKey(USER.id + 1, 5, "summary");
+      window.sessionStorage.setItem(theirs, JSON.stringify("The newcomer's"));
+      queryClient.setQueryData(["/api/reports"], [{ id: 2 }]);
+      // And then their session lapses as well, so nobody is confirmed.
+      noteProbeAnswer(401);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      expect(hasDraft(theirs)).toBe(true);
+      expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
+    });
+
+    /**
      * A sign out that answers LATE must not clear up after somebody else.
      *
      * Surviving an unmount is what moved this callback onto the hook, and it is

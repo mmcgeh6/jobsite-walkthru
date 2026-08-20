@@ -492,11 +492,6 @@ describe("Login", () => {
     });
 
     /**
-     * A sign in that FAILED sweeps nothing. Nobody arrived, so nobody's words
-     * are stale, and the person still holding the phone may be the one who
-     * typed them.
-     */
-    /**
      * The sign in handler is on the HOOK, and this is what proves it.
      *
      * `Login` unmounts itself: the guard above returns a redirect the moment the
@@ -531,6 +526,11 @@ describe("Login", () => {
       expect(hasDraft(MINE)).toBe(true);
     });
 
+    /**
+     * A sign in that FAILED sweeps nothing. Nobody arrived, so nobody's words
+     * are stale, and the person still holding the phone may be the one who
+     * typed them.
+     */
     it("survive a sign in that did not work", async () => {
       arrange(() =>
         jsonResponse({ error: "Invalid email or password" }, { status: 401 }),

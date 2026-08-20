@@ -7,6 +7,7 @@ import { Login } from "@/pages/login";
 import {
   AUTH_QUERY_OPTIONS,
   RequireAuth,
+  currentIdentityEpoch,
   noteProbeAnswer,
   noteSessionConfirmed,
   resetSessionSignals,
@@ -554,6 +555,38 @@ describe("noteSessionConfirmed and the drafts in this tab", () => {
     noteProbeAnswer(401);
     noteSessionConfirmed(A);
     expect(hasDraft(draftFor(A))).toBe(true);
+  });
+
+  /**
+   * The invariant the sign out guard rests on, asserted directly rather than
+   * through a scenario.
+   *
+   * A lapse is not an ARRIVAL. Nobody new is here, so anything started under
+   * the person whose session just ended is still theirs to finish, and a sign
+   * out of theirs that answers afterwards must still clean up. Counting a lapse
+   * would put back the regression where a 401 mid sign out left that person's
+   * own reports and drafts sitting in the tab.
+   */
+  it("counts arrivals, not lapses", () => {
+    noteSessionConfirmed(A);
+    const afterArrival = currentIdentityEpoch();
+    noteProbeAnswer(401);
+    expect(currentIdentityEpoch()).toBe(afterArrival);
+    // And a second lapse, which is the path a sign out intent does not absorb.
+    noteProbeAnswer(401);
+    expect(currentIdentityEpoch()).toBe(afterArrival);
+  });
+
+  it("counts a different person arriving", () => {
+    noteSessionConfirmed(A);
+    const afterA = currentIdentityEpoch();
+    noteSessionConfirmed(B);
+    expect(currentIdentityEpoch()).toBeGreaterThan(afterA);
+    // But not the same person being re-confirmed, which an ordinary background
+    // probe does every staleTime.
+    const afterB = currentIdentityEpoch();
+    noteSessionConfirmed(B);
+    expect(currentIdentityEpoch()).toBe(afterB);
   });
 
   it("keeps it across a repeated confirmation of the same person", () => {
