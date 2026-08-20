@@ -32,15 +32,22 @@ Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
 **`pnpm run build` does not read `.env`, and that is the trap in this table.**
-Only the `scripts/dev-*.sh` and `scripts/db-*.sh` wrappers source it. The build
-needs `PORT` and `BASE_PATH` to be set in the ENVIRONMENT, and throws by name
-without them, so the working invocation is `PORT=5000 BASE_PATH=/ pnpm run
-build`. Putting them in `.env` and running the bare command still throws, which
-is how somebody following the repository's own instructions on a fresh checkout
-gets stopped. `.env.example` names them both now, with that caveat next to them,
-and `check:env-example` keeps the file complete from here on. The dev scripts
-export their own `PORT` regardless (from `API_PORT` / `WEB_PORT`), so a value in
-`.env` does not change what they listen on.
+The `scripts/*.sh` wrappers source it, all six of them, and nothing else does.
+The build needs `PORT` and `BASE_PATH` to be set in the ENVIRONMENT, and
+`artifacts/site-readiness/vite.config.ts` throws by name without them, so the
+working invocation is `PORT=5000 BASE_PATH=/ pnpm run build`. Putting them in
+`.env` and running the bare command still throws, which is how somebody
+following the repository's own instructions on a fresh checkout gets stopped.
+The api-server build needs neither, measured: it is esbuild only. `PORT` is
+separately required when the API starts, by `artifacts/api-server/src/index.ts`.
+
+`.env.example` names them both now, and `check:env-example` fails if code that
+runs or builds the product reads a variable that file does not name. It is
+one-directional: a stale line in the example is not a failure, and variables
+consumed only by `render.yaml`, the deploy workflow or a manual gate are never
+required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
+`WEB_PORT`), so a value in `.env` does not change what they listen on;
+`BASE_PATH` is only defaulted there, so a value in `.env` does take effect.
 
 | Command                                                      | What it does                                                                                   | Needs .env                                            |
 | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
@@ -199,8 +206,11 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 - **Keep `pdfkit`, `fontkit`, and `ffmpeg-static` in `external[]`** in
   `artifacts/api-server/build.mjs`. They resolve binaries/assets via `__dirname`;
   bundling them rebases those paths and breaks at runtime.
-- **`PORT` is required** by the API (`artifacts/api-server/src/index.ts` throws if
-  unset); the frontend build requires `BASE_PATH` (`vite.config.ts`).
+- **`PORT` is required** by the API when it starts
+  (`artifacts/api-server/src/index.ts` throws if unset), and the frontend BUILD
+  requires both `PORT` and `BASE_PATH` (`vite.config.ts` throws on either). The
+  api-server build requires neither. Both are named in `.env.example`, and the
+  bare `pnpm run build` does not read that file: see the note under Commands.
 - **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
   hand-rolled REST on purpose: both `DropboxUploader` methods take an
   `AbortSignal`, the runner's whole liveness argument rests on that deadline, and

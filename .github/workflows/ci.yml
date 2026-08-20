@@ -23,8 +23,9 @@ jobs:
     # therefore over eight minutes on its own.
     #
     # A green run is well under two minutes of install, typecheck, test and the
-    # two artifact gates, so 15 leaves room for a slow runner without leaving
-    # room for a hang.
+    # artifact gates, so 15 leaves room for a slow runner without leaving room
+    # for a hang. Deliberately no count of those gates: two earlier copies of
+    # this sentence said "the two" while there were five, then six.
     timeout-minutes: 15
     steps:
       # persist-credentials: false so the GITHUB_TOKEN is not left in the
@@ -54,7 +55,7 @@ jobs:
       #
       # First after install because it is the cheapest failure in the job and
       # the most trivially fixable. The accepted cost of that order: a failure
-      # here skips typecheck, the suite and the two artifact gates below, so a
+      # here skips typecheck, the suite and the artifact gates below, so a
       # PR with both a formatting nit and a type error learns them one run at a
       # time. Fast red on the trivial thing was judged worth it; if that ever
       # stops being true, `if: ${{ !cancelled() }}` on the later steps reports

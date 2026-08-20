@@ -48,6 +48,7 @@ import {
   type ScanResult,
   type Violation,
 } from "./check-docs-hygiene.js";
+import { withFixtureRepo } from "./test-support.js";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -995,27 +996,14 @@ describe("the gate as a process", () => {
   const run = (root?: string, entry = script) =>
     spawnSync(tsx, [entry], { encoding: "utf8", env: envFor(root) });
 
-  /** A throwaway git repository, because the gate's file list comes from git. */
+  // `withRepo` moved to `test-support.ts` when a third suite needed it. The
+  // shared version also scrubs GIT_DIR and its siblings, which override `cwd`:
+  // without that, a suite run from a git hook builds its fixture inside the real
+  // repository and `git add -A` stages the developer's working tree.
   const withRepo = <T>(
     files: Record<string, string>,
     fn: (root: string) => T,
-  ): T => {
-    const dir = mkdtempSync(path.join(tmpdir(), "docs-hygiene-"));
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: dir });
-      for (const [name, contents] of Object.entries(files)) {
-        const abs = path.join(dir, name);
-        mkdirSync(path.dirname(abs), { recursive: true });
-        writeFileSync(abs, contents);
-      }
-      if (Object.keys(files).length > 0) {
-        execFileSync("git", ["add", "-A"], { cwd: dir });
-      }
-      return fn(dir);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  };
+  ) => withFixtureRepo("docs-hygiene", files, fn);
 
   it("runs main at all, and exits 0 on the committed repository", () => {
     const result = run();
