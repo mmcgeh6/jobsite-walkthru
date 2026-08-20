@@ -4,12 +4,14 @@ import userEvent from "@testing-library/user-event";
 import { ManageProjectsSection } from "@/components/manage-projects";
 import { ProjectPicker } from "@/components/project-picker";
 import { JobStatusPanel } from "@/components/job-status-panel";
+import { DropboxDelivery } from "@/components/dropbox-delivery";
+import type { Report } from "@workspace/api-client-react";
 import { ReportList } from "@/components/report-list";
 import { Home } from "@/pages/home";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 
 /**
- * The four Retry surfaces driven by their own query, asserted where they live.
+ * The five Retry surfaces driven by their own query, asserted where they live.
  *
  * THE OTHER TWO ARE ASSERTED ELSEWHERE, and are listed here so this file cannot
  * be read as covering everything: the report screen's stale-refresh Retry in
@@ -17,12 +19,21 @@ import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
  * `lib/auth.test.tsx`. Both are driven by something other than a plain list
  * query, which is why they are not here.
  *
+ * THE FIFTH ARRIVED AFTER THIS FILE DID, which is the failure this header was
+ * written to prevent and did not. The Dropbox folder link's Retry shipped with
+ * no entry here and nothing anywhere asserting its in-flight state, so
+ * `isRetrying={folderLink.isFetching}` on that call site was unverified while
+ * this file's own count still said four. A guard whose completeness claim goes
+ * stale reads exactly like a guard that covers everything.
+ *
  * ONE ASSERTION PER CALL SITE, not one for the shared component. The component
  * is tested next door, and a green component says nothing about a call site
  * that forgot to pass `isRetrying`, passed the wrong query's flag, or never
  * adopted it at all. That is the failure mode this file exists for: four of the
  * six rendered identically whether or not a request was in flight, and the one
  * that did not was already correct, which is how the other four stayed broken.
+ * When a sixth appears, add it here and correct the counts in this header and in
+ * `retry-button.tsx`.
  *
  * The pattern is the same in each: fail the first request so the error panel
  * appears, then HANG the second, so the in-flight state is a state and not a
@@ -60,6 +71,49 @@ describe("the Retry on every surface that offers one", () => {
 
     await userEvent.click(
       await screen.findByRole("button", { name: /manage projects/i }),
+    );
+
+    await expectSaysItIsRetrying("Retry", "Retrying…");
+  });
+
+  /**
+   * The Dropbox folder link on a report, which is the fifth and was missing.
+   *
+   * Its query is a POST behind a `useQuery`, and a report with no delivery does
+   * not ask at all, so the fixture has to carry a delivered `dropbox_sync`
+   * before this control exists. The first request fails and the second hangs,
+   * the same shape as every other surface here.
+   */
+  it("says so on the Dropbox folder link", async () => {
+    let attempt = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      attempt += 1;
+      if (attempt === 1)
+        return Promise.reject(new TypeError("Failed to fetch"));
+      return new Promise<Response>(() => {});
+    });
+    renderWithClient(
+      <DropboxDelivery
+        report={
+          {
+            id: 12,
+            project_id: 1,
+            project_name: "Perry's",
+            overall_status: "COMPLETE",
+            findings: [],
+            revision: 1,
+            dropbox_sync: {
+              state: "synced",
+              synced_at: "2026-07-14T11:00:00Z",
+              has_stale_copy: false,
+              next_attempt_at: null,
+              can_push: true,
+              push_unavailable_reason: null,
+            },
+          } as unknown as Report
+        }
+      />,
     );
 
     await expectSaysItIsRetrying("Retry", "Retrying…");
