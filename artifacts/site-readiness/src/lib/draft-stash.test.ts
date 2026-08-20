@@ -10,6 +10,7 @@ import {
   writeDraft,
   clearDraft,
   hasDraft,
+  clearDraftsExcept,
 } from "./draft-stash";
 import {
   MAX_REVISION,
@@ -31,7 +32,8 @@ beforeEach(() => {
   sessionStorage.clear();
 });
 
-const KEY = draftKey(5, "summary");
+const OWNER = 3;
+const KEY = draftKey(OWNER, 5, "summary");
 const ANCHOR: OpenedAt = { key: '"Slab is cured."', revision: 7 };
 
 describe("a stash carries the words AND what they were typed against", () => {
@@ -326,5 +328,163 @@ describe("UNKNOWN_ANCHOR cannot be mistaken for a real one", () => {
     // outside the band, and 1 is inside it but is what a fresh report holds.
     expect(0).toBeLessThan(MIN_REVISION);
     expect(UNKNOWN_ANCHOR.revision).not.toBe(1);
+  });
+});
+
+describe("a key names WHO the draft belongs to", () => {
+  // The exact string, because nothing else can fail when the owner segment is
+  // dropped. Every other test here builds its key through draftKey, so a
+  // version that ignored userId entirely would pass all of them.
+  it("renders the owner, the report and the section", () => {
+    expect(draftKey(3, 5, "summary")).toBe("tme.report-draft:u3:5:summary");
+  });
+
+  it("keeps two people's drafts on the same section apart", () => {
+    expect(draftKey(3, 5, "summary")).not.toBe(draftKey(4, 5, "summary"));
+  });
+
+  // Ids are serial today and 0 never appears, and that is exactly the
+  // circumstance under which a falsy-id bug ships and waits. This app has
+  // already paid for one falsy sentinel.
+  it("gives owner 0 a real key, not a falsy one", () => {
+    expect(draftKey(0, 5, "summary")).toBe("tme.report-draft:u0:5:summary");
+    writeDraft(draftKey(0, 5, "summary"), JSON.stringify("Zero's words"));
+    expect(hasDraft(draftKey(0, 5, "summary"))).toBe(true);
+  });
+});
+
+describe("the sweep", () => {
+  const MINE = draftKey(OWNER, 5, "summary");
+  const ALSO_MINE = draftKey(OWNER, 9, "action-items");
+  const THEIRS = draftKey(OWNER + 1, 5, "summary");
+  const ALSO_THEIRS = draftKey(OWNER + 2, 7, "finding-4");
+  // What a build before owners existed wrote. Nothing records who typed it, so
+  // it can never be adopted and always goes.
+  const LEGACY = "tme.report-draft:5:summary";
+  // Nothing writes this today. It exists in these tests so that a sweep
+  // matching the prefix WITHOUT its separator is a failure rather than a
+  // decision nobody made.
+  const NEIGHBOUR = "tme.report-draft-settings";
+
+  const seedEverything = () => {
+    writeDraft(MINE, JSON.stringify("Mine"));
+    writeAnchor(MINE, ANCHOR);
+    writeDraft(ALSO_MINE, JSON.stringify(["Mine too"]));
+    writeAnchor(ALSO_MINE, ANCHOR);
+    writeDraft(THEIRS, JSON.stringify("Theirs"));
+    writeAnchor(THEIRS, ANCHOR);
+    writeDraft(ALSO_THEIRS, JSON.stringify("Theirs too"));
+    writeAnchor(ALSO_THEIRS, ANCHOR);
+    sessionStorage.setItem(LEGACY, JSON.stringify("From before owners"));
+    sessionStorage.setItem(NEIGHBOUR, "not a draft");
+  };
+
+  it("keeps the named person's drafts and takes everybody else's", () => {
+    seedEverything();
+    clearDraftsExcept(OWNER);
+    expect(hasDraft(MINE)).toBe(true);
+    expect(hasDraft(ALSO_MINE)).toBe(true);
+    expect(hasDraft(THEIRS)).toBe(false);
+    expect(hasDraft(ALSO_THEIRS)).toBe(false);
+    expect(hasDraft(LEGACY)).toBe(false);
+  });
+
+  // Their words are gone but the record of what those words were typed against
+  // would still be sitting there. Asserted through readStash rather than
+  // hasDraft, because hasDraft only ever looks at the draft key.
+  it("takes their anchors with their drafts", () => {
+    seedEverything();
+    clearDraftsExcept(OWNER);
+    expect(sessionStorage.getItem(`${THEIRS}:anchor`)).toBeNull();
+    expect(readStash<string>(MINE)?.openedAt).toEqual(ANCHOR);
+  });
+
+  // The one assertion that cannot be satisfied by a sweep which skips anchor
+  // keys, and the one that catches a sweep that removes inside its own index
+  // walk. Four drafts plus four anchors plus a legacy key is nine of ours.
+  it("leaves nothing of ours behind when it is given nobody", () => {
+    seedEverything();
+    clearDraftsExcept();
+    expect(sessionStorage.length).toBe(1);
+    expect(sessionStorage.getItem(NEIGHBOUR)).toBe("not a draft");
+  });
+
+  // Same prefix, no separator. A sweep written with a bare startsWith on the
+  // prefix passes every other test in this block and eats this.
+  it("does not touch a key that merely starts the same way", () => {
+    seedEverything();
+    clearDraftsExcept(OWNER);
+    expect(sessionStorage.getItem(NEIGHBOUR)).toBe("not a draft");
+  });
+
+  // The sweep has its OWN falsy-id hazard, separate from draftKey's. A version
+  // written as `userId ? keep : null` passes every test above, because none of
+  // them sweeps FOR owner 0, and it would then take that person's own drafts
+  // while claiming to protect them.
+  it("keeps owner 0's drafts when sweeping for owner 0", () => {
+    const zeros = draftKey(0, 5, "summary");
+    writeDraft(zeros, JSON.stringify("Zero's words"));
+    writeAnchor(zeros, ANCHOR);
+    writeDraft(THEIRS, JSON.stringify("Theirs"));
+    clearDraftsExcept(0);
+    expect(hasDraft(zeros)).toBe(true);
+    expect(readStash<string>(zeros)?.openedAt).toEqual(ANCHOR);
+    expect(hasDraft(THEIRS)).toBe(false);
+  });
+
+  it("is a no-op on an empty tab", () => {
+    expect(() => clearDraftsExcept(OWNER)).not.toThrow();
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  // This runs on the sign out path. A throw there would abort the handler that
+  // clears the cache and navigates, leaving somebody looking at the previous
+  // person's reports for a session that really was destroyed.
+  it("survives a session storage that throws while being READ", () => {
+    seedEverything();
+    const key = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    try {
+      expect(() => clearDraftsExcept()).not.toThrow();
+    } finally {
+      key.mockRestore();
+    }
+  });
+
+  it("survives a length that throws", () => {
+    seedEverything();
+    const length = vi
+      .spyOn(Storage.prototype, "length", "get")
+      .mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+    try {
+      expect(() => clearDraftsExcept()).not.toThrow();
+    } finally {
+      length.mockRestore();
+    }
+  });
+
+  // Each removal is guarded on its own, so one key that cannot go does not keep
+  // the rest. Wrapping the whole loop once would leave everything after the
+  // first failure in place.
+  it("removes the rest when one key refuses to go", () => {
+    seedEverything();
+    const real = Storage.prototype.removeItem;
+    const removeItem = vi
+      .spyOn(Storage.prototype, "removeItem")
+      .mockImplementation(function (this: Storage, name: string) {
+        if (name === THEIRS) throw new Error("SecurityError");
+        real.call(this, name);
+      });
+    try {
+      clearDraftsExcept(OWNER);
+    } finally {
+      removeItem.mockRestore();
+    }
+    expect(hasDraft(ALSO_THEIRS)).toBe(false);
+    expect(hasDraft(LEGACY)).toBe(false);
+    expect(hasDraft(MINE)).toBe(true);
   });
 });

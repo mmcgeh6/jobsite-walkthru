@@ -13,9 +13,30 @@
  *    open editor. That path made the error copy ("Your changes are still here")
  *    a lie on the one occasion the text really was destroyed.
  *
- * sessionStorage rather than localStorage: this is per-tab, dies with the tab,
- * and never leaks one person's half-written words into another session on a
- * shared phone. Jobsite text is client content.
+ * sessionStorage rather than localStorage: this is per-tab and dies with the
+ * tab. That is a smaller guarantee than this header used to claim, and the
+ * difference cost somebody's words being restored under another person's name.
+ *
+ * SIGNING OUT DOES NOT CLOSE THE TAB. It clears the query cache and routes to
+ * the sign in screen inside the same page, and the session expiring does the
+ * same thing, which is the exact case this module was built for. So on a phone
+ * two project managers share, the tab outlives the session and per-tab storage
+ * protects nothing on its own.
+ *
+ * What actually holds it is two things, both of which have to stay:
+ *
+ *  - The key carries the signed-in person (`draftKey`), so one person's draft
+ *    cannot be READ under another's session. `useDraftStash` freezes that owner
+ *    while an editor is open, because a session can change from one person to
+ *    another without this tree ever unmounting, and a live owner would then
+ *    write the first person's words under the second one's key.
+ *  - `clearDraftsExcept` sweeps, at sign in (keeping the signer's own) and at a
+ *    sign out that succeeded (keeping nothing). The sign in sweep is the
+ *    load-bearing one: a session expiring followed by somebody else signing in
+ *    passes through no sign out at all.
+ *
+ * Jobsite text is client content, so the failure direction to prefer is losing a
+ * draft rather than showing it to the wrong person.
  */
 
 import {
@@ -27,9 +48,75 @@ import {
 
 const PREFIX = "tme.report-draft";
 
-/** Where one section's draft lives. Stable across mounts, unique per section. */
-export function draftKey(reportId: number, section: string): string {
-  return `${PREFIX}:${reportId}:${section}`;
+/**
+ * Where one section's draft lives. Unique per person, report and section.
+ *
+ * The owner segment is what stops a shared phone handing one person's words to
+ * the next. Its POSITION carries no meaning and no test can fail on it: a key
+ * with an owner and one without are equally distinguishable whichever end it
+ * sits at. The exact rendered string is pinned by a test only so that dropping
+ * the segment cannot pass as a refactor.
+ *
+ * A key written before the owner existed has no owner and is unreadable now,
+ * deliberately. Adopting it would mean handing a draft to whoever opened the
+ * report first, since nothing recorded who typed it. `clearDraftsExcept`
+ * collects those.
+ */
+export function draftKey(
+  userId: number,
+  reportId: number,
+  section: string,
+): string {
+  return `${PREFIX}:u${userId}:${reportId}:${section}`;
+}
+
+/** Everything this module owns shares this, separator included. */
+const OWNED_PREFIX = `${PREFIX}:`;
+
+/**
+ * Remove every stashed draft in this tab except the given person's.
+ *
+ * Called at sign in with the person who just signed in, and at a sign out that
+ * SUCCEEDED with nobody. A sign out that failed may not have destroyed the
+ * session, so that person may still be here and their draft stays.
+ *
+ * FOUR THINGS HERE ARE LOAD-BEARING.
+ *
+ * The match includes the SEPARATOR. Without it this would also take a key like
+ * `tme.report-draft-settings`, which nothing writes today and which is exactly
+ * how a sweep grows teeth nobody asked for.
+ *
+ * Keys are COLLECTED BEFORE ANY ARE REMOVED. Removing inside a walk over
+ * `sessionStorage.key(i)` shifts the indices under the walk and silently skips
+ * every other match. A test with one key cannot see that.
+ *
+ * The ENUMERATION is wrapped, not just the writes. `length` and `key()` throw in
+ * the same environments `setItem` does, and this runs on the sign out path,
+ * where a throw would leave somebody looking at the previous person's reports
+ * while their session was genuinely destroyed.
+ *
+ * Every removal is wrapped SEPARATELY, so one key that cannot be removed does
+ * not keep the rest.
+ *
+ * Anchors come with the drafts, because `anchorKey` is the draft key plus a
+ * suffix and therefore matches the same prefix. A sweep that left anchors behind
+ * would leave the record of what somebody else's words were typed against.
+ */
+export function clearDraftsExcept(userId?: number): void {
+  const keep = userId === undefined ? null : `${PREFIX}:u${userId}:`;
+  const doomed = safely<string[]>(() => {
+    const found: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key === null || !key.startsWith(OWNED_PREFIX)) continue;
+      if (keep !== null && key.startsWith(keep)) continue;
+      found.push(key);
+    }
+    return found;
+  }, []);
+  for (const key of doomed) {
+    safely(() => window.sessionStorage.removeItem(key), undefined);
+  }
 }
 
 /**
