@@ -3,7 +3,10 @@ import {
   assertRelativePdfPath,
   createFolderLinkResolver,
   deriveFolderPath,
+  DEFAULT_FILL_TIMEOUT_MS,
+  DEFAULT_TTL_MS,
 } from "./dropbox-folder-link";
+import { FOLDER_LINK_DEADLINE_MS } from "../routes/reports";
 import {
   dropboxRelativePdfPath,
   DropboxSyncError,
@@ -11,6 +14,36 @@ import {
 import type { DropboxFolderLinkClient } from "./dropbox-sync-runner";
 
 const ROOT = "/TME - Houston Sales Folder/_Site Visits";
+
+/**
+ * The two budgets, and the relation between them, ENFORCED rather than
+ * remembered.
+ *
+ * `MIN_JOINABLE_FILL_MS` exists so a late caller never inherits a deadline that
+ * was not its own. That argument only holds while the route's budget is shorter
+ * than the shared fill's: raise the route's above the fill's and every request
+ * fails at the fill timeout instead, which is the same bug reintroduced from the
+ * other end. Neither file mentioned the other's number, so nothing stopped that.
+ */
+describe("the deadline ordering the resolver's design depends on", () => {
+  it("keeps the route's budget below the shared fill's", () => {
+    expect(FOLDER_LINK_DEADLINE_MS).toBeLessThan(DEFAULT_FILL_TIMEOUT_MS);
+  });
+
+  it("gives the route a budget a person could actually wait out", () => {
+    // A floor, because `12_000` becoming `1` 502s every folder-link request in
+    // production and left every route test green.
+    expect(FOLDER_LINK_DEADLINE_MS).toBeGreaterThanOrEqual(5_000);
+  });
+
+  it("caches for a window the panel's own staleTime is written against", () => {
+    // The panel sets `staleTime` to the same ten minutes. The two numbers live in
+    // different workspace packages with nothing keeping them in step, and the
+    // comment beside the panel's option claims they match, so the claim is
+    // pinned here.
+    expect(DEFAULT_TTL_MS).toBe(10 * 60_000);
+  });
+});
 
 describe("assertRelativePdfPath", () => {
   /**
@@ -170,14 +203,36 @@ describe("createFolderLinkResolver", () => {
   });
 
   /**
-   * The bug this shape exists to prevent, and it is already recorded against
-   * this client's token refresh: a shared promise that runs under the FIRST
-   * caller's signal fails every joiner when that caller goes away.
+   * THE FILL MUST NOT RUN UNDER A CALLER'S SIGNAL, and an earlier version of
+   * this test could not see that.
+   *
+   * It used a fake that IGNORED the signal it was handed, so the only thing
+   * observing caller A's abort was the outer `Promise.race`. Measured: adding
+   * `signal.addEventListener("abort", () => own.abort())` next to the fill's own
+   * controller reintroduces exactly the bug the test is named after, and all 1204
+   * api-server tests stayed green.
+   *
+   * Two assertions now, because either alone is weak. The fake reacts to its
+   * signal, so a shared fill running under A's signal actually dies when A
+   * leaves; and the signal identity is checked at the boundary, so the property
+   * is pinned even if a future fake stops reacting.
    */
   it("does not let one caller's abort fail another's lookup", async () => {
     let release: (v: string) => void = () => {};
-    const { linker } = linkerWith(
-      () => new Promise<string>((res) => (release = res)),
+    const { linker, folderLink } = linkerWith(
+      (_folder, signal) =>
+        new Promise<string>((res, rej) => {
+          // REACTS to the signal, which is the whole point: a fill running under
+          // the first caller's signal is killed when that caller walks away.
+          signal.addEventListener(
+            "abort",
+            () => rej(new Error("fill aborted")),
+            {
+              once: true,
+            },
+          );
+          release = res;
+        }),
     );
     const r = createFolderLinkResolver();
 
@@ -186,9 +241,14 @@ describe("createFolderLinkResolver", () => {
     const second = r.folderLinkFor(linker, RELATIVE, live());
     first.catch(() => {});
 
+    // The fill got its OWN signal, not A's.
+    expect(folderLink.mock.calls[0][1]).not.toBe(a.signal);
+
     a.abort();
     await expect(first).rejects.toBeTruthy();
 
+    // B is untouched and still resolves. Under the mutant this rejects with
+    // "fill aborted" instead.
     release("https://dbx/4");
     await expect(second).resolves.toBe("https://dbx/4");
   });

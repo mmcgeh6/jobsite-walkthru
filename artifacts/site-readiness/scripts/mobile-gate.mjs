@@ -672,9 +672,6 @@ await page.route("**/api/**", (route) => {
     }
   }
 
-  // A real Dropbox shared-link shape, query string included, because the panel
-  // puts it straight into an href and a bare path would not exercise the same
-  // rendering.
   // The Dropbox push. Explicit rather than left to the `default: json([])` arm
   // at the bottom, and that is not tidiness: customFetch throws only on
   // !response.ok, so an empty array with a 200 reads as SUCCESS, and the panel

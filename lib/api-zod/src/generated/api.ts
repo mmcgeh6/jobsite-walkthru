@@ -629,17 +629,18 @@ export const RequestDropboxPushParams = zod.object({
  * Answers with a link a project manager can open to see the folder this report was delivered into, which is where the general contractor reads it. The folder holds every report filed for that jobsite, not just this one.
 Takes no body. The folder is worked out by the server from the path recorded when the report was delivered, so a caller cannot choose which folder is opened or shared.
 A POST rather than a GET, even though it reads like one and is idempotent, because it can CREATE a shared link in the client's Dropbox. The session cookie is `sameSite: "lax"`, so a GET here would be reachable from a cross-site navigation, a prefetch or a crawler.
-The link is limited to the client's own Dropbox team. If a link already exists that is wider than that, this refuses rather than handing it out: it was not necessarily created by this application, and a person may have made a public one. Nothing is stored on this side, so a link revoked in Dropbox simply stops being returned.
+The link is limited to the client's own Dropbox team and to view-only access. If a link already exists that is wider on either dimension, this refuses rather than handing it out: it was not necessarily created by this application, and a person may have made a public or editable one.
+Nothing is PERSISTED on this side, so there is no stored copy to go stale. There is a bounded in-process cache, and a client is expected to cache too, so a link revoked in Dropbox keeps being returned for a short window rather than stopping immediately. An earlier version of this paragraph said it stopped being returned at once, which was the reading the implementation had already corrected once elsewhere.
 Allowed only once a report has actually been delivered at least once. That is `synced_at` being set, NOT the presence of a recorded path: the path is written when it is computed, before the folder exists and before anything uploads. It is deliberately NOT gated on the current sync state, because a report whose latest edit is still queued has a folder worth opening, and that is exactly when a PM wants to see what the contractor already has.
  * @summary A link that opens this report's Dropbox folder
  */
-export const GetDropboxFolderLinkParams = zod.object({
+export const RequestDropboxFolderLinkParams = zod.object({
   "reportId": zod.coerce.number()
 })
 
-export const GetDropboxFolderLinkResponse = zod.object({
+export const RequestDropboxFolderLinkResponse = zod.object({
   "url": zod.string().describe('An absolute https Dropbox URL. Never null and never empty: the server refuses rather than sending a blank, because a blank becomes an anchor with no address, which is not a link and not reachable by keyboard while looking exactly like the feature working.')
-}).describe('A link that opens a jobsite\'s folder in Dropbox. Limited to the client\'s own team, so only somebody signed in to their Dropbox can follow it.')
+}).describe('A link that opens a jobsite\'s folder in Dropbox. Limited to the client\'s own team and to view-only access, so only somebody signed in to their Dropbox can follow it, and following it grants no ability to change anything in the folder.')
 
 
 /**

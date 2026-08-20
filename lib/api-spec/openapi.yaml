@@ -2,6 +2,46 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.15.0 adds ONE operation, getDropboxFolderLink, and two schemas. Additive
+  # in both directions: an old bundle never calls it, and a new bundle against
+  # an old API gets Express's own 404, which the panel already renders as the
+  # link being unavailable.
+  #
+  # The operationId is `requestDropboxFolderLink`, matching its sibling
+  # `requestDropboxPush` on the same screen. It was briefly `getDropboxFolderLink`,
+  # which was the only `get*` operation in this document that is not a GET, and
+  # the cost showed up immediately in the generated client: orval emitted a
+  # MUTATION hook whose key carries no report id, so the panel could not use it.
+  # The name is what invited the wrong reading.
+  #
+  # IT IS A POST, AND THAT IS THE PART WORTH READING. The operation is
+  # idempotent and it reads like a GET, but it can CREATE a shared link in the
+  # client's Dropbox, and the session cookie is set `sameSite: "lax"`, which
+  # browsers send on top-level cross-site navigations. As a GET it would be
+  # reachable from a plain link, a speculative prefetch, a crawler or a link
+  # checker, each of which would then be creating sharing objects in someone
+  # else's storage. So the safe method is the wrong one here, and the shape
+  # matches requestDropboxPush on the same screen.
+  #
+  # It carries its own `reason` enum rather than widening ErrorResponse.code.
+  # That field's own comment calls itself "the ONE failure a client is expected
+  # to react to differently", and adding three values to it would falsify that
+  # sentence and change what every error response in this API may carry. The
+  # panel does need a code, because matching prose couples two packages to an
+  # English sentence, so the code is scoped to this operation.
+  #
+  # The link is NOT PERSISTED anywhere on our side, deliberately. A shared-link
+  # URL embeds the namespace and the path, and a frozen column carrying one is a
+  # defect this table already recorded once. Dropbox owns the fact and answers
+  # 409 with the existing link on a second create.
+  #
+  # There IS a bounded in-process cache, plus a client-side one, so "no copy" is
+  # a claim about durable state rather than about immediacy: a revoked link stays
+  # answerable for the length of both windows. The distinction is the whole point
+  # of not using a column, which would have no expiry at all.
+  #
+  # 0.14.0 adds GET /version, a public build stamp.
+  #
   # 0.13.0 adds two operations on a jobsite, PATCH and DELETE
   # /projects/{projectId}, one input schema, and two READ-ONLY fields on
   # Project. A minor rather than a major because every part is additive: an old
@@ -299,35 +339,6 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
-  # 0.15.0 adds ONE operation, getDropboxFolderLink, and two schemas. Additive
-  # in both directions: an old bundle never calls it, and a new bundle against
-  # an old API gets Express's own 404, which the panel already renders as the
-  # link being unavailable.
-  #
-  # IT IS A POST, AND THAT IS THE PART WORTH READING. The operation is
-  # idempotent and it reads like a GET, but it can CREATE a shared link in the
-  # client's Dropbox, and the session cookie is set `sameSite: "lax"`, which
-  # browsers send on top-level cross-site navigations. As a GET it would be
-  # reachable from a plain link, a speculative prefetch, a crawler or a link
-  # checker, each of which would then be creating sharing objects in someone
-  # else's storage. So the safe method is the wrong one here, and the shape
-  # matches requestDropboxPush on the same screen.
-  #
-  # It carries its own `reason` enum rather than widening ErrorResponse.code.
-  # That field's own comment calls itself "the ONE failure a client is expected
-  # to react to differently", and adding three values to it would falsify that
-  # sentence and change what every error response in this API may carry. The
-  # panel does need a code, because matching prose couples two packages to an
-  # English sentence, so the code is scoped to this operation.
-  #
-  # The link is NOT stored anywhere on our side, deliberately. A shared-link URL
-  # embeds the namespace and the path, and a frozen column carrying one is a
-  # defect this table already recorded once. Dropbox owns the fact and answers
-  # 409 with the existing link on a second create, so a copy here would be a
-  # cache with no invalidation path.
-  #
-  # 0.14.0 adds GET /version, a public build stamp.
-  #
   # This number describes THIS DOCUMENT, not a release and not the deployed
   # application. Releases here are dated git tags and the running build is a
   # commit; see ../../docs/adr/0002-versioning-and-release-identity.md for why
@@ -1667,7 +1678,7 @@ paths:
 
   /reports/{reportId}/dropbox-folder-link:
     post:
-      operationId: getDropboxFolderLink
+      operationId: requestDropboxFolderLink
       tags: [reports]
       summary: A link that opens this report's Dropbox folder
       description: >-
@@ -1685,11 +1696,17 @@ paths:
         The session cookie is `sameSite: "lax"`, so a GET here would be
         reachable from a cross-site navigation, a prefetch or a crawler.
 
-        The link is limited to the client's own Dropbox team. If a link already
-        exists that is wider than that, this refuses rather than handing it out:
-        it was not necessarily created by this application, and a person may
-        have made a public one. Nothing is stored on this side, so a link
-        revoked in Dropbox simply stops being returned.
+        The link is limited to the client's own Dropbox team and to view-only
+        access. If a link already exists that is wider on either dimension, this
+        refuses rather than handing it out: it was not necessarily created by
+        this application, and a person may have made a public or editable one.
+
+        Nothing is PERSISTED on this side, so there is no stored copy to go
+        stale. There is a bounded in-process cache, and a client is expected to
+        cache too, so a link revoked in Dropbox keeps being returned for a short
+        window rather than stopping immediately. An earlier version of this
+        paragraph said it stopped being returned at once, which was the reading
+        the implementation had already corrected once elsewhere.
 
         Allowed only once a report has actually been delivered at least once.
         That is `synced_at` being set, NOT the presence of a recorded path: the
@@ -1742,11 +1759,29 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DropboxFolderLinkUnavailable"
+        "500":
+          description: >-
+            A fault on this side, most likely the database. Kept apart from the
+            502 below on purpose: a client cannot decide whether retrying is
+            worth anything if "the third party is down" and "our database is
+            down" arrive as the same status, and the sibling requestDropboxPush
+            already answers 500 for exactly this.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: >-
             Dropbox could not be asked, or answered with nothing this product
-            will hand out. Deliberately generic: no third party's prose about
-            the client's own account crosses this boundary.
+            will hand out, which includes an existing link that is wider than
+            team-only view-only. Deliberately generic: no third party's prose
+            about the client's own account crosses this boundary.
+
+            502 rather than the 503 proofreadText uses for a slow model, and the
+            two are not interchangeable. There, the check not running is an
+            EXPECTED outcome the client is required to carry on through. Here the
+            operation itself is available and an upstream it depends on failed,
+            which is what a gateway status says.
           content:
             application/json:
               schema:
@@ -1898,7 +1933,9 @@ components:
       type: object
       description: >-
         A link that opens a jobsite's folder in Dropbox. Limited to the client's
-        own team, so only somebody signed in to their Dropbox can follow it.
+        own team and to view-only access, so only somebody signed in to their
+        Dropbox can follow it, and following it grants no ability to change
+        anything in the folder.
       properties:
         url:
           type: string

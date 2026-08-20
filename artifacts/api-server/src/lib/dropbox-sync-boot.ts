@@ -1,7 +1,7 @@
 import { statSync } from "fs";
 import {
   dropboxCredentialsFromEnv,
-  createDropboxUploader,
+  createDropboxClient,
 } from "./dropbox-client";
 import { dropboxSyncStore } from "./dropbox-sync-store";
 import { startDropboxSyncPoller } from "./dropbox-sync-runner";
@@ -137,7 +137,15 @@ export function startDropboxSync(
 
   const stop = start({
     store: dropboxSyncStore,
-    uploader: createDropboxUploader(credentials),
+    // `createDropboxClient`, not `createDropboxUploader`, so the folder-link
+    // capability is expressed in the TYPE that reaches the poller rather than
+    // discovered by a runtime probe. Both factories return the same instance
+    // today, so the feature worked either way; that is exactly the problem.
+    // Narrowing `createDropboxUploader` to honour its own declared return type,
+    // with a wrapper or a second implementation, would have turned the folder
+    // link into a permanent "delivery is off" with no type error, no failing
+    // test and no log line.
+    uploader: createDropboxClient(credentials),
     ensureFreshPdf,
     isRenderInFlight,
     // `statSync` rather than a promise-based stat: the runner reads this

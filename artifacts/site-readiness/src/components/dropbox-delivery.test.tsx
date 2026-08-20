@@ -1,6 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { useGetReport } from "@workspace/api-client-react";
@@ -512,6 +512,65 @@ describe("DropboxDelivery, the folder link", () => {
     expect(screen.queryByText(/nothing has reached dropbox/i)).toBeNull();
   });
 
+  it("says nothing has reached Dropbox yet when the reason says so", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            {
+              error: "This report has not reached Dropbox yet.",
+              reason: "no_folder_yet",
+            },
+            { status: 409 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    // The OTHER half of the pair. `folderLinkMessage` has a dedicated sentence
+    // per reason precisely so these two cannot be collapsed, and deleting this
+    // arm left every other test green.
+    expect(
+      await screen.findByText(/nothing has reached dropbox/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/folder link is not available/i)).toBeNull();
+  });
+
+  it("names the signal when the browser itself reports being offline", async () => {
+    // `onlineManager` is React Query's flag and does NOT set `navigator.onLine`,
+    // which jsdom reports as online for ever. So the copy branch that reads the
+    // browser flag was unreachable from the suite, and deleting it left all
+    // thirty tests green.
+    const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({}),
+      );
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+      expect(await screen.findByText(/check your signal/i)).toBeInTheDocument();
+    } finally {
+      onLine.mockRestore();
+    }
+  });
+
+  it("refuses a 200 whose url is not a Dropbox address", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: "https://dropbox.evil.example/scl/fo/x" })
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    // The server already parses and host-checks. This is the second half of the
+    // pair, and it matters because the value lands in an href on the one control
+    // here that leaves the page.
+    expect(
+      await screen.findByRole("button", { name: /retry/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /jobsite folder/i })).toBeNull();
+  });
+
   it("offers Retry when the lookup fails, without blaming delivery", async () => {
     const fetchStub = stubFetch((url) =>
       url.includes("dropbox-folder-link")
@@ -623,6 +682,133 @@ describe("DropboxDelivery, the folder link", () => {
    * signal. Without this test, dropping the argument is invisible: the component
    * renders identically and every other assertion here passes.
    */
+  /**
+   * THE QUERY OPTIONS, measured rather than asserted on the options object.
+   *
+   * Three of the four were unmeasured. `retry: false` was masked by the harness,
+   * because `createTestQueryClient` already sets a global `retry: false`, so the
+   * documented cost of the app default (four Dropbox calls per mount against the
+   * account whose rate limit the sweeper spends) could not be observed at all.
+   * This builds a client with the APP's retrying policy so the option under test
+   * is the one doing the work.
+   */
+  it("does not retry a failed lookup, even under a retrying client", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({}),
+    );
+    const retrying = new QueryClient({
+      defaultOptions: {
+        queries: { retry: 3, gcTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />, retrying);
+
+    await screen.findByRole("button", { name: /retry/i });
+    // Exactly one. A retry storm here competes with delivery of the client's
+    // documents, which is a worse outcome than a PM pressing Retry once.
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+  });
+
+  it("does not ask again when the panel is remounted inside the cache window", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    // `gcTime` has to outlive the unmount or the entry is collected and
+    // `staleTime` has nothing to protect. That is the harness default fighting
+    // the thing under test, same shape as the retry case above.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+    });
+    const { unmount } = renderWithClient(
+      <DropboxDelivery report={delivered()} />,
+      client,
+    );
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+
+    unmount();
+    renderWithClient(<DropboxDelivery report={delivered()} />, client);
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    // Still one. Without `staleTime` this is two, and every return to a report
+    // costs a Dropbox call.
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+  });
+
+  /**
+   * LEAVING THE REPORT CANCELS THE LOOKUP.
+   *
+   * React Query hands its query function an `AbortSignal` and aborts it when the
+   * query is cancelled. Forwarding it is what makes leaving the page stop the
+   * request, and it is also what fires the route's own `close` handler, so the
+   * server stops waiting on Dropbox at the same moment the PM stops caring.
+   *
+   * The signal is captured from the request rather than read off the stub's
+   * recorded call, because `stubFetch` records url, method and body and not the
+   * signal. Without this test, dropping the argument is invisible: the component
+   * renders identically and every other assertion here passes.
+   */
+  /**
+   * THE QUERY OPTIONS, measured rather than asserted on the options object.
+   *
+   * Three of the four were unmeasured. `retry: false` was masked by the harness,
+   * because `createTestQueryClient` already sets a global `retry: false`, so the
+   * documented cost of the app default (four Dropbox calls per mount against the
+   * account whose rate limit the sweeper spends) could not be observed at all.
+   * This builds a client with the APP's retrying policy so the option under test
+   * is the one doing the work.
+   */
+  it("does not retry a failed lookup, even under a retrying client", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({}),
+    );
+    const retrying = new QueryClient({
+      defaultOptions: {
+        queries: { retry: 3, gcTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />, retrying);
+
+    await screen.findByRole("button", { name: /retry/i });
+    // Exactly one. A retry storm here competes with delivery of the client's
+    // documents, which is a worse outcome than a PM pressing Retry once.
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+  });
+
+  it("does not ask again when the panel is remounted inside the cache window", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    // `gcTime` has to outlive the unmount or the entry is collected and
+    // `staleTime` has nothing to protect. That is the harness default fighting
+    // the thing under test, same shape as the retry case above.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+    });
+    const { unmount } = renderWithClient(
+      <DropboxDelivery report={delivered()} />,
+      client,
+    );
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+
+    unmount();
+    renderWithClient(<DropboxDelivery report={delivered()} />, client);
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    // Still one. Without `staleTime` this is two, and every return to a report
+    // costs a Dropbox call.
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+  });
+
   it("aborts the lookup when the report is left", async () => {
     let captured: AbortSignal | null | undefined;
     stubFetch((url, init) => {

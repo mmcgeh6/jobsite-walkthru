@@ -139,6 +139,7 @@ vi.mock("../lib/dropbox-sync-runner", async (importOriginal) => ({
 // resolver, because the malformed-path refusal is its validation rather than the
 // route's, and mocking it everywhere would move that guarantee out of reach.
 const { folderLinkResolver } = await import("../lib/dropbox-folder-link");
+const { DropboxSyncError } = await import("../lib/dropbox-sync-runner");
 
 let app: express.Express;
 let tempDataDir: string;
@@ -357,8 +358,11 @@ describe("POST /reports/:reportId/dropbox-folder-link", () => {
     // assertion below can actually fail. Without it, "the body does not contain
     // Dropbox's words" passes against a route that leaks a different sentence.
     const LEAK = "namespace-3232789171-quota-exceeded";
+    // A DropboxSyncError, because that is what the client raises and what the
+    // route now uses to tell a Dropbox fault from one of ours. A plain Error here
+    // would exercise the 500 path below instead, which is the point of the split.
     withLinker(async () => {
-      throw new Error(`Dropbox 429: ${LEAK}`);
+      throw new DropboxSyncError(`Dropbox 429: ${LEAK}`, "transient");
     });
     queryResults = [
       [{ reportId: 12, syncedAt: new Date(), dropboxPath: RELATIVE }],
@@ -409,6 +413,37 @@ describe("POST /reports/:reportId/dropbox-folder-link", () => {
       // Not aborted while the work was in flight, or the deadline would be
       // cancelling the very call it is meant to bound.
       await vi.waitFor(() => expect(captured!.aborted).toBe(true));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  /**
+   * OUR FAULT IS A 500, NOT A 502, and the distinction reaches the client.
+   *
+   * Both database reads sit inside the same try as the Dropbox call, so before
+   * this split a Postgres failure was reported as "Dropbox could not be asked".
+   * A caller cannot decide whether a retry is worth anything when "the third
+   * party is down" and "our database is down" arrive as one status, and the
+   * sibling push route already answers 500 for exactly this.
+   */
+  it("answers 500, not 502, when the failure is ours rather than Dropbox's", async () => {
+    withLinker(async () => "https://www.dropbox.com/scl/fo/never-reached");
+    queryResults = [];
+    queryIndex = 0;
+    // A database fault rather than a Dropbox one.
+    const boom = new Error("connection terminated unexpectedly");
+    const spy = vi
+      .spyOn(folderLinkResolver, "folderLinkFor")
+      .mockRejectedValue(boom);
+    try {
+      queryResults = [
+        [{ reportId: 12, syncedAt: new Date(), dropboxPath: RELATIVE }],
+      ];
+      const res = await post();
+      expect(res.status).toBe(500);
+      // Still generic on the way out.
+      expect(JSON.stringify(res.body)).not.toContain("connection terminated");
     } finally {
       spy.mockRestore();
     }

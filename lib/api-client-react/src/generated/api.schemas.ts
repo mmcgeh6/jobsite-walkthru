@@ -89,7 +89,7 @@ export interface ReportJob {
 }
 
 /**
- * A link that opens a jobsite's folder in Dropbox. Limited to the client's own team, so only somebody signed in to their Dropbox can follow it.
+ * A link that opens a jobsite's folder in Dropbox. Limited to the client's own team and to view-only access, so only somebody signed in to their Dropbox can follow it, and following it grants no ability to change anything in the folder.
  */
 export interface DropboxFolderLink {
   /** An absolute https Dropbox URL. Never null and never empty: the server refuses rather than sending a blank, because a blank becomes an anchor with no address, which is not a link and not reachable by keyboard while looking exactly like the feature working. */

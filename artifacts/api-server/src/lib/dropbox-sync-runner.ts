@@ -255,6 +255,12 @@ export const MAX_SYNC_PDF_BYTES = 100 * 1024 * 1024;
  * `transient` means everything about the world rather than the report: 401, 429,
  * 5xx, a connection reset, DNS.
  *
+ * NO LONGER ONLY THE UPLOADER. `dropbox-folder-link.ts` raises this type as
+ * `permanent` for a stored path that is not the shape the sweeper writes and for
+ * an unusable root, and `routes/reports.ts` branches on that kind to answer 409
+ * rather than 502. So the inventory below is the inventory of what the UPLOADER
+ * raises, not of every permanent case in the codebase.
+ *
  * In practice the uploader raises exactly ONE permanent case, and it is the file
  * being too large. This comment used to offer "a path Dropbox rejected, a
  * malformed name" as the examples, which reads as a rule and is the opposite of
@@ -342,11 +348,16 @@ export interface DropboxFolderLinkClient {
    * never stored on our side, so this is the only thing that can answer the
    * question.
    *
-   * A link revoked in Dropbox therefore stops being returned WITHIN THE CALLER'S
-   * CACHE WINDOW rather than immediately. `dropbox-folder-link.ts` holds a
-   * successful answer for ten minutes, so that is the worst case, and it is a
-   * bound rather than a promise: an earlier version of this sentence said
-   * "without anything here needing to know", which reads as instant and is not.
+   * A link revoked in Dropbox therefore stops being returned within a BOUNDED
+   * WINDOW rather than immediately, and the window is the sum of two caches, not
+   * one. `dropbox-folder-link.ts` holds a successful answer for `DEFAULT_TTL_MS`,
+   * and the panel sets its own `staleTime` to the same value on top, so the worst
+   * case is roughly twice that. This sentence has now been wrong twice in the
+   * same place, first as "without anything here needing to know", which reads as
+   * instant, then as a single ten minute bound that ignored the client. Both
+   * numbers are pinned by `dropbox-folder-link.test.ts` so the next reader can
+   * check rather than trust.
+   *
    * A dead Dropbox link shows Dropbox's own page, which is not this product
    * giving a wrong answer.
    */
@@ -1429,6 +1440,13 @@ export function activeDropboxFolderLink(): {
   client: DropboxFolderLinkClient;
   rootFolder: string;
 } | null {
+  // BOTH counts, and the second is the one the paragraph above reasons about.
+  // Registration into `activeLinkers` is conditional on the client being able to
+  // make a link while `activeConfigs` is unconditional, so two running sweepers
+  // where only one carries a capable client left `activeLinkers.size === 1` and
+  // the guard passed: it was counting link-capable pollers and claiming to count
+  // sweepers.
+  if (activeConfigs.size !== 1) return null;
   if (activeLinkers.size !== 1) return null;
   for (const entry of activeLinkers.values()) return entry;
   return null;

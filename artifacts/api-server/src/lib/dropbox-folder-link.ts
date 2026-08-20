@@ -1,4 +1,4 @@
-import { DropboxSyncError } from "./dropbox-sync-runner";
+import { DropboxSyncError, joinDropboxPath } from "./dropbox-sync-runner";
 import type { DropboxFolderLinkClient } from "./dropbox-sync-runner";
 
 /**
@@ -79,17 +79,34 @@ export function assertRelativePdfPath(relative: string): void {
  * FIRST separator and return a folder above the one the report is in.
  */
 export function deriveFolderPath(rootFolder: string, relative: string): string {
-  const root = rootFolder.replace(/^\/+|\/+$/g, "");
-  if (root === "") {
+  const cut = relative.lastIndexOf("/");
+  const folder = cut < 0 ? "" : relative.slice(0, cut);
+  try {
+    // DELEGATED, not re-implemented. `joinDropboxPath` already owns how a
+    // configured root becomes an absolute Dropbox path, including the empty-root
+    // refusal that exists so nothing writes to the top level of the client's
+    // account. An earlier version of this function copied that normalisation,
+    // which gave "how a root folder becomes a path" two sources of truth in two
+    // modules; the failure mode of them drifting is a shared link on the wrong
+    // folder.
+    //
+    // A trailing empty segment is passed as the empty string, so the join yields
+    // `/root/` and the slice below trims it back to `/root`. That case is only
+    // reachable through this function directly, because the validator rejects a
+    // separator-less path, and the test that calls it directly is what proves
+    // the guard is needed.
+    const joined = joinDropboxPath(rootFolder, folder);
+    return joined.endsWith("/") ? joined.slice(0, -1) : joined;
+  } catch (err) {
+    // Re-wrapped rather than propagated raw: this module's callers branch on
+    // `DropboxSyncError.kind`, and `joinDropboxPath` throws a plain Error.
     throw new DropboxSyncError(
-      "the Dropbox root folder is empty; refusing to name a folder at the top " +
-        "level of the account",
+      err instanceof Error
+        ? err.message
+        : "the Dropbox root folder cannot be used",
       "permanent",
     );
   }
-  const cut = relative.lastIndexOf("/");
-  const folder = cut < 0 ? "" : relative.slice(0, cut);
-  return folder === "" ? `/${root}` : `/${root}/${folder}`;
 }
 
 interface CacheEntry {
@@ -138,7 +155,7 @@ export interface FolderLinkResolverOptions {
  * way a stored column would, and a link revoked in Dropbox stops working within
  * this window without anything here knowing.
  */
-const DEFAULT_TTL_MS = 10 * 60_000;
+export const DEFAULT_TTL_MS = 10 * 60_000;
 
 /**
  * The shared fill's deadline, and it is not optional.
@@ -150,7 +167,7 @@ const DEFAULT_TTL_MS = 10 * 60_000;
  * hung create pins THAT FOLDER for the life of the process, and every later
  * caller joins a promise that never settles.
  */
-const DEFAULT_FILL_TIMEOUT_MS = 20_000;
+export const DEFAULT_FILL_TIMEOUT_MS = 20_000;
 
 /** Bounded so a long-lived process cannot grow without limit. */
 const DEFAULT_MAX_ENTRIES = 200;
@@ -184,7 +201,10 @@ export function createFolderLinkResolver(
   // Two maps, not one. A single map of promises cannot express "this value is
   // good until T" and "this lookup is in progress" at the same time, and
   // conflating them is how a failure ends up cached.
-  const done = new WeakMap<DropboxFolderLinkClient, Map<string, CacheEntry>>();
+  const cached = new WeakMap<
+    DropboxFolderLinkClient,
+    Map<string, CacheEntry>
+  >();
   const inFlight = new WeakMap<
     DropboxFolderLinkClient,
     Map<string, InFlight>
@@ -207,7 +227,7 @@ export function createFolderLinkResolver(
       assertRelativePdfPath(relative);
       const folder = deriveFolderPath(linker.rootFolder, relative);
 
-      const cache = mapFor(done, linker.client);
+      const cache = mapFor(cached, linker.client);
       const hit = cache.get(folder);
       if (hit && now() < hit.expiresAt) return hit.url;
       // Expired rather than absent: drop it so the size cap counts live entries.

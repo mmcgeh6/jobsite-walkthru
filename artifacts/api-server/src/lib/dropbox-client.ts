@@ -958,6 +958,14 @@ class DropboxRestUploader implements DropboxUploader {
     // and no code change fixes it: somebody re-runs consent and pastes a new
     // value in by hand. That is a one-line diagnosis or an afternoon, depending
     // only on whether this branch exists.
+    //
+    // `transient` DESPITE being unfixable by a retry, which reads backwards and
+    // is the same rule `classifyDropboxFailure` states above: a missing scope
+    // fails every report equally, so marking it permanent would dead-letter the
+    // whole population on one misconfiguration. The kind describes the blast
+    // radius, not the odds of the next attempt working. On this route it means a
+    // PM is told the link could not be fetched just now, which is a softer
+    // sentence than the truth; the log line above is where the truth lives.
     if (summary.startsWith("missing_scope")) {
       throw new DropboxSyncError(
         `Dropbox refused to create a shared link because this app's ` +
@@ -1177,14 +1185,31 @@ function assertDropboxUrl(url: unknown, folderPath: string): string {
  * than returning the usable one.
  */
 function acceptableLinkUrl(links: unknown[], folderPath: string): string {
-  // TWO SETS, ONE PER FIELD, and they are not interchangeable. Dropbox's
-  // `EffectiveAudience` union spells team access `team`; the older
-  // `ResolvedVisibility` union spells it `team_only`. A single allowlist over
-  // both fields is wrong in the direction that hurts: it REFUSES a genuine
-  // team-only legacy link, so a PM loses the feature on a folder that was
-  // already shared correctly.
-  const ACCEPTABLE_AUDIENCE = new Set(["team", "no_one"]);
-  const ACCEPTABLE_VISIBILITY = new Set(["team_only", "no_one"]);
+  // THREE THINGS ARE CHECKED, each an allowlist that fails closed on an input it
+  // does not recognise.
+  //
+  // Audience, which spells team access differently on its two fields. Dropbox's
+  // `EffectiveAudience` union says `team`; the older `ResolvedVisibility` union
+  // says `team_only`. One allowlist over both refuses a genuine team-only legacy
+  // link, so a PM loses the feature on a folder already shared correctly.
+  //
+  // `no_one` is NOT accepted, although it is narrower than team. A link nobody
+  // can open is not a usable answer to "show me the folder": it renders as a
+  // working control that goes nowhere, and the schema promises a PM signed in to
+  // their Dropbox can follow it. Falling through to the refusal is honest.
+  //
+  // ACCESS LEVEL, which the create pins to `viewer` and which this path did not
+  // read at all. This is the branch that runs for every folder after the first
+  // call, so the gap was on the common route: a folder somebody had shared as
+  // team-and-EDITOR in the Dropbox UI came back through this feature, handing
+  // any TME member holding the URL write and delete rights on a folder the
+  // general contractor reads, from a control labelled "Open the jobsite folder".
+  // Same argument as the audience check, on the other dimension of the
+  // permission: an existing link was not necessarily created by this
+  // application.
+  const ACCEPTABLE_AUDIENCE = new Set(["team"]);
+  const ACCEPTABLE_VISIBILITY = new Set(["team_only"]);
+  const ACCEPTABLE_ACCESS = new Set(["viewer"]);
   let sawUnacceptable = false;
 
   for (const link of links) {
@@ -1193,24 +1218,34 @@ function acceptableLinkUrl(links: unknown[], folderPath: string): string {
       link_permissions?: {
         effective_audience?: { ".tag"?: unknown };
         resolved_visibility?: { ".tag"?: unknown };
+        link_access_level?: { ".tag"?: unknown };
       };
     };
     const perms = l.link_permissions ?? {};
     const audience = perms.effective_audience?.[".tag"];
     const visibility = perms.resolved_visibility?.[".tag"];
+    const access = perms.link_access_level?.[".tag"];
 
-    // Whichever field is present has to satisfy ITS OWN set. Neither present is
-    // a refusal rather than a pass: the field is optional and nested, so a
-    // "wider than team" comparison would succeed on the one input it cannot
+    // Whichever audience field is present has to satisfy ITS OWN set. Neither
+    // present is a refusal rather than a pass: the field is optional and nested,
+    // so a "wider than team" comparison would succeed on the one input it cannot
     // understand.
-    const ok =
+    const audienceOk =
       typeof audience === "string"
         ? ACCEPTABLE_AUDIENCE.has(audience)
         : typeof visibility === "string"
           ? ACCEPTABLE_VISIBILITY.has(visibility)
           : false;
 
-    if (!ok) {
+    // Access level MAY be absent, unlike the audience, and the asymmetry is
+    // deliberate. `link_access_level` is a newer field, so a response in the
+    // older shape carries no read-write signal at all, and refusing every such
+    // link would disable the feature on an account whose API answers that way.
+    // Present, it is honoured strictly.
+    const accessOk =
+      access === undefined ? true : ACCEPTABLE_ACCESS.has(String(access));
+
+    if (!audienceOk || !accessOk) {
       sawUnacceptable = true;
       continue;
     }
@@ -1223,8 +1258,9 @@ function acceptableLinkUrl(links: unknown[], folderPath: string): string {
 
   throw new DropboxSyncError(
     sawUnacceptable
-      ? `The shared link that already exists for ${folderPath} is not limited ` +
-          `to the team, so it will not be handed out by this product.`
+      ? `The shared link that already exists for ${folderPath} is not a ` +
+          `team-only, view-only link, so it will not be handed out by this ` +
+          `product.`
       : `Dropbox listed no usable shared link for ${folderPath}.`,
     "transient",
   );
@@ -1243,10 +1279,19 @@ export function createDropboxUploader(
  *
  * A second factory rather than widening the return type of the one above, so
  * that every existing caller and every fake of `DropboxUploader` is untouched.
- * The instance is identical: `dropbox-sync-boot.ts` uses this one and hands it in
- * as the sweeper's uploader, so there is ONE access-token cache and ONE path-root
- * cache shared between delivery and the request path. Two clients would race the
- * sweeper for the same account rate limit and lose the single-flight refresh.
+ *
+ * `dropbox-sync-boot.ts` calls THIS one and hands the result in as the sweeper's
+ * uploader, so there is ONE access-token cache and ONE path-root cache shared
+ * between delivery and the request path. Two clients would race the sweeper for
+ * the same account rate limit and lose the single-flight refresh.
+ *
+ * That sentence was false for one commit, and it is worth saying why it mattered.
+ * Boot still called `createDropboxUploader`, whose declared return type has no
+ * `folderLink`, and the poller registered the capability from a runtime
+ * truthiness probe. It worked only because both factories return the same
+ * instance. Anything that made `createDropboxUploader` honour its own type would
+ * have disabled the folder link permanently with no type error and no failing
+ * test.
  */
 export function createDropboxClient(
   creds: DropboxCredentials,

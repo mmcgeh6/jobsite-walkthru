@@ -56,15 +56,6 @@ import {
 import { folderLinkResolver } from "../lib/dropbox-folder-link";
 import { requestDeadline } from "../lib/request-deadline";
 
-/**
- * How long the folder-link route waits on Dropbox before giving up.
- *
- * A person is watching this one, unlike the sweeper's own deadline, so it is far
- * shorter than the upload budget. Long enough for a token refresh plus two RPC
- * calls on a bad day, short enough that a hung Dropbox does not hold a phone's
- * request open.
- */
-const FOLDER_LINK_DEADLINE_MS = 12_000;
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { sweepReportArtifacts } from "../lib/report-artifacts";
@@ -86,6 +77,25 @@ import { overProofreadBudget } from "../lib/proofread-throttle";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
+/**
+ * How long the folder-link route waits on Dropbox before giving up.
+ *
+ * A person is watching this one, unlike the sweeper's own deadline, so it is far
+ * shorter than the upload budget. Long enough for a token refresh plus two RPC
+ * calls on a bad day, short enough that a hung Dropbox does not hold a phone's
+ * request open.
+ *
+ * MUST STAY BELOW `DEFAULT_FILL_TIMEOUT_MS` in `dropbox-folder-link.ts`, and
+ * `dropbox-folder-link.test.ts` asserts the ordering rather than trusting this
+ * sentence. The resolver refuses to let a late caller join a fill with little
+ * life left, so that it never inherits a deadline that was not its own; raise
+ * this budget above the fill's and every request fails at the fill timeout
+ * instead, which is that same bug reintroduced from the other end.
+ *
+ * Exported so a test can assert it is a real budget. `12_000` becoming `1` 502s
+ * every folder-link request in production and left the route tests green.
+ */
+export const FOLDER_LINK_DEADLINE_MS = 12_000;
 const router = Router();
 
 /**
@@ -2175,11 +2185,22 @@ router.post(
         return;
       }
 
-      // 502 and GENERIC. `classifyDropboxFailure` deliberately builds Dropbox's
-      // status and summary into the error message so the sweeper can store it in
-      // `last_error`, which makes it a third party's prose about the client's own
-      // account. It is logged and it does not cross this boundary.
+      // 500 FOR OUR FAULTS, 502 ONLY FOR DROPBOX, and the split matters to the
+      // reader. Both `db.select` calls above sit in this try, so a Postgres
+      // failure used to be reported as "Dropbox could not be asked": a client
+      // cannot tell "the third party is down" from "our database is down", and
+      // those are different retry decisions. The sibling push route answers 500
+      // for exactly that fault, as do eight other operations in the contract.
       req.log.error({ err, reportId }, "Failed to get a Dropbox folder link");
+      if (!(err instanceof DropboxSyncError)) {
+        res.status(500).json({ error: "Failed to get a Dropbox folder link" });
+        return;
+      }
+
+      // GENERIC on the way out. `classifyDropboxFailure` deliberately builds
+      // Dropbox's status and summary into the error message so the sweeper can
+      // store it in `last_error`, which makes it a third party's prose about the
+      // client's own account. It is logged and it does not cross this boundary.
       res
         .status(502)
         .json({ error: "Could not get a link to the folder just now." });

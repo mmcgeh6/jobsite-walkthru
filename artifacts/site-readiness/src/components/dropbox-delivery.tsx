@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useRequestDropboxPush,
   getGetReportQueryKey,
-  getDropboxFolderLink,
+  requestDropboxFolderLink,
 } from "@workspace/api-client-react";
 import { RetryButton } from "@/components/retry-button";
 import { ExternalLink } from "lucide-react";
@@ -130,6 +130,31 @@ const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
  * exists because a report the sweeper gave up on used to look identical to one
  * just delivered.
  */
+/**
+ * A Dropbox https address, or nothing.
+ *
+ * Mirrors `assertDropboxUrl` on the server rather than trusting it, and the two
+ * lines are worth it because of where the value goes: straight into an `href` on
+ * the one control in this panel that leaves the page. The server already parses
+ * and host-checks, so this is the second half of a belt-and-braces pair, and the
+ * cost is nil because the failure state it falls into already exists and already
+ * renders. A bare non-empty-string check would let a scheme through that React
+ * renders with a warning rather than blocking.
+ */
+function isDropboxUrl(url: unknown): url is string {
+  if (typeof url !== "string" || url === "") return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === "https:" &&
+      (host === "dropbox.com" || host.endsWith(".dropbox.com"))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function folderLinkMessage(error: unknown): string {
   const reason = (error as { data?: { reason?: unknown } } | null | undefined)
     ?.data?.reason;
@@ -174,7 +199,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
    *
    * The generated mutation hook is also unusable here for a specific reason:
    * codegen emits no query-key helper for a POST, and the mutation key it does
-   * emit is `["getDropboxFolderLink"]` with NO report id, so one report's folder
+   * emit is `["requestDropboxFolderLink"]` with NO report id, so one report's folder
    * would be shown for another's. The key below carries the id.
    *
    * FOUR OPTIONS, none of them decoration, because this app's QueryClient sets
@@ -186,19 +211,30 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * spinner that never stops, in a lift or a metal building, on the one panel
    * whose whole reason for existing is not lying about delivery.
    *
-   * `retry: false` and `refetchOnWindowFocus: false` because the app default
-   * retries a 5xx three times and refetches on every focus, which would be four
-   * Dropbox calls per mount against an account whose rate limit the sweeper also
-   * spends. A retry storm here degrades delivery of the client's documents,
-   * which is a worse outcome than a PM pressing Retry once.
+   * `retry: false` because the app default retries a 5xx three times, so a
+   * failing lookup would be four Dropbox calls per mount against an account
+   * whose rate limit the sweeper also spends. A retry storm here degrades
+   * delivery of the client's documents, which is worse than a PM pressing Retry
+   * once. Measured with a deliberately retrying client, because the test
+   * harness's own global `retry: false` otherwise masks it.
+   *
+   * `refetchOnWindowFocus: false` bounds the same cost after the stale window
+   * expires: a PM switching apps on a jobsite does it constantly, and this link
+   * effectively never changes. NO RENDERED TEST REACHES IT, and that is stated
+   * rather than papered over with one that cannot fail. Inside `staleTime`
+   * React Query will not refetch on focus anyway, and the component owns that
+   * window, so a test cannot shorten it. An earlier version of this file had a
+   * focus test that passed with the option deleted; it was removed rather than
+   * kept as coverage it did not provide.
    *
    * `staleTime` matching the server's own cache, so returning to a report does
    * not ask again.
    *
    * `enabled` twice over: nothing was ever delivered, so there is no folder; or
    * delivery is switched off on this server, in which case the route would
-   * answer `delivery_off` and this panel would render nothing, so the request is
-   * one nobody reads.
+   * answer `delivery_off` and this ROW would render nothing, so the request is
+   * one nobody reads. (The panel itself still renders: telling a PM delivery is
+   * switched off is the reason it exists.)
    */
   const linkEnabled = Boolean(sync?.synced_at) && sync?.state !== "off";
   const folderLink = useQuery({
@@ -208,7 +244,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
     // is also what fires the route's `close` handler, so the server stops
     // waiting on Dropbox at the same moment the PM stops caring.
     queryFn: async ({ signal }) => {
-      const answer = await getDropboxFolderLink(report.id, { signal });
+      const answer = await requestDropboxFolderLink(report.id, { signal });
       // CHECKED AT RUNTIME, because the generated types check nothing at
       // runtime. A 200 carrying `{}`, `[]` or `{ url: null }` would otherwise be
       // a success with `data.url` undefined, and React omits an `href` whose
@@ -216,8 +252,8 @@ export function DropboxDelivery({ report }: { report: Report }) {
       // and is neither a link nor reachable by keyboard. That is not
       // hypothetical, it is exactly what the browser gate caught when a fixture
       // arm was misplaced.
-      if (typeof answer?.url !== "string" || answer.url === "") {
-        throw new Error("the folder link response carried no address");
+      if (!isDropboxUrl(answer?.url)) {
+        throw new Error("the folder link response carried no usable address");
       }
       return answer;
     },
@@ -304,10 +340,18 @@ export function DropboxDelivery({ report }: { report: Report }) {
           anyway. Appended at the end it would be the seventh block in a panel
           that stacks under the summary on a phone.
 
-          FIXED HEIGHT IN EVERY STATE, which is what makes the placement safe. A
-          Dropbox round trip resolves long after paint, and a row that changes
-          height moves the Send again button under a thumb already travelling
-          toward it. */}
+          THE HEIGHT CLAIM, stated precisely, because an earlier version of
+          this comment said "fixed height in every state" and that was false.
+          `min-h-11` is a MINIMUM. The resolving and resolved arms are both a
+          single 44px row, so the transition a PM actually sees on a good
+          connection does not move anything. The FAILURE arm is taller, a
+          sentence plus a Retry control, and it does push the Send again button
+          down.
+
+          That is accepted rather than hidden: reserving the failure arm's height
+          in every state would cost about 28px of a phone panel permanently to
+          avoid a shift on the uncommon path. The browser gate measures both
+          arms so the numbers are visible rather than asserted. */}
       {linkEnabled && (
         <div className="min-h-11 flex items-center">
           {folderLink.isPending && !linkFailed && (

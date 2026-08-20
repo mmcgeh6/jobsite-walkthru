@@ -4,6 +4,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   runDropboxSyncTick,
   startDropboxSyncPoller,
+  activeDropboxFolderLink,
   dropboxRelativePdfPath,
   joinDropboxPath,
   transientBackoffMs,
@@ -1246,6 +1247,117 @@ describe("runDropboxSyncTick", () => {
       { reportId: 7 },
       expect.stringContaining("anchor"),
     );
+  });
+});
+
+describe("activeDropboxFolderLink", () => {
+  /**
+   * The accessor the folder-link ROUTE reads to decide whether it can answer at
+   * all, and the reason it is tested here rather than only through the route:
+   * the route mocks this module, so nothing over there exercises the lifecycle.
+   * If a stopped poller left its entry behind, the route would go on creating
+   * sharing objects in the client's Dropbox while the panel said delivery was
+   * off, which is the disagreement this whole registry exists to prevent.
+   */
+  it("is null before a poller starts, present while it runs, and null again after stop", () => {
+    expect(activeDropboxFolderLink()).toBeNull();
+
+    const h = makeHarness();
+    const linkerUploader = {
+      ...h.deps.uploader,
+      folderLink: async () => "https://www.dropbox.com/scl/fo/x",
+    };
+    const stop = startDropboxSyncPoller(
+      { ...h.deps, uploader: linkerUploader },
+      5_000,
+    );
+    try {
+      const live = activeDropboxFolderLink();
+      expect(live).not.toBeNull();
+      // The root folder travels WITH the client, not separately. They are only
+      // meaningful as a pair: the same relative path under a different root
+      // names a different folder.
+      expect(live!.rootFolder).toBe(ROOT);
+      expect(live!.client).toBe(linkerUploader);
+    } finally {
+      stop();
+    }
+
+    // The same stop function that clears the config clears this.
+    expect(activeDropboxFolderLink()).toBeNull();
+  });
+
+  it("registers nothing when the client cannot make a link", () => {
+    const h = makeHarness();
+    // The sweeper's own fake has no `folderLink`, which is every existing test
+    // in this file. Registering `undefined` would make the route answer 502
+    // where it should answer that delivery is off.
+    const stop = startDropboxSyncPoller(h.deps, 5_000);
+    try {
+      expect(activeDropboxFolderLink()).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it("refuses to guess which account when two pollers are running", () => {
+    const withLink = (url: string) => {
+      const h = makeHarness();
+      return {
+        ...h.deps,
+        uploader: { ...h.deps.uploader, folderLink: async () => url },
+      };
+    };
+    const stopA = startDropboxSyncPoller(withLink("https://dbx/a"), 5_000);
+    const stopB = startDropboxSyncPoller(withLink("https://dbx/b"), 5_000);
+    try {
+      // The OPPOSITE of activeDropboxSyncEpoch, which reports the widest cutoff,
+      // and deliberately: being wrong about an epoch costs a PM one sentence,
+      // while being wrong about which account to create a sharing object in
+      // writes into the wrong client's storage.
+      expect(activeDropboxFolderLink()).toBeNull();
+    } finally {
+      stopA();
+      stopB();
+    }
+    expect(activeDropboxFolderLink()).toBeNull();
+  });
+
+  it("comes back after the second of two pollers stops", () => {
+    const h = makeHarness();
+    const uploader = {
+      ...h.deps.uploader,
+      folderLink: async () => "https://dbx/only",
+    };
+    const stopA = startDropboxSyncPoller({ ...h.deps, uploader }, 5_000);
+    const stopB = startDropboxSyncPoller({ ...h.deps, uploader }, 5_000);
+    try {
+      expect(activeDropboxFolderLink()).toBeNull();
+      stopB();
+      // One left, so the answer is unambiguous again. An implementation that
+      // gave up permanently, or that leaked B's entry, fails here.
+      expect(activeDropboxFolderLink()).not.toBeNull();
+    } finally {
+      stopA();
+      stopB();
+    }
+  });
+
+  it("is idempotent about a stop called twice", () => {
+    const h = makeHarness();
+    const stop = startDropboxSyncPoller(
+      {
+        ...h.deps,
+        uploader: {
+          ...h.deps.uploader,
+          folderLink: async () => "https://dbx/i",
+        },
+      },
+      5_000,
+    );
+    stop();
+    stop();
+    expect(activeDropboxFolderLink()).toBeNull();
   });
 });
 
