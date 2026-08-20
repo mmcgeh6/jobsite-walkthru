@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.14.0
+ * OpenAPI spec version: 0.15.0
  */
 import {
   useMutation,
@@ -22,6 +22,8 @@ import type {
 import type {
   AuthUserResponse,
   BuildInfo,
+  DropboxFolderLink,
+  DropboxFolderLinkUnavailable,
   DropboxSync,
   ErrorResponse,
   FindingCreateInput,
@@ -1852,6 +1854,81 @@ export const useRequestDropboxPush = <TError = ErrorType<ErrorResponse | Unautho
         TContext
       > => {
       return useMutation(getRequestDropboxPushMutationOptions(options));
+    }
+
+export const getGetDropboxFolderLinkUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/dropbox-folder-link`
+}
+
+/**
+ * Answers with a link a project manager can open to see the folder this report was delivered into, which is where the general contractor reads it. The folder holds every report filed for that jobsite, not just this one.
+Takes no body. The folder is worked out by the server from the path recorded when the report was delivered, so a caller cannot choose which folder is opened or shared.
+A POST rather than a GET, even though it reads like one and is idempotent, because it can CREATE a shared link in the client's Dropbox. The session cookie is `sameSite: "lax"`, so a GET here would be reachable from a cross-site navigation, a prefetch or a crawler.
+The link is limited to the client's own Dropbox team. If a link already exists that is wider than that, this refuses rather than handing it out: it was not necessarily created by this application, and a person may have made a public one. Nothing is stored on this side, so a link revoked in Dropbox simply stops being returned.
+Allowed only once a report has actually been delivered at least once. That is `synced_at` being set, NOT the presence of a recorded path: the path is written when it is computed, before the folder exists and before anything uploads. It is deliberately NOT gated on the current sync state, because a report whose latest edit is still queued has a folder worth opening, and that is exactly when a PM wants to see what the contractor already has.
+ * @summary A link that opens this report's Dropbox folder
+ */
+export const getDropboxFolderLink = async (reportId: number, options?: RequestInit): Promise<DropboxFolderLink> => {
+
+  return customFetch<DropboxFolderLink>(getGetDropboxFolderLinkUrl(reportId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+export const getGetDropboxFolderLinkMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | DropboxFolderLinkUnavailable>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof getDropboxFolderLink>>, TError,{reportId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof getDropboxFolderLink>>, TError,{reportId: number}, TContext> => {
+
+const mutationKey = ['getDropboxFolderLink'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof getDropboxFolderLink>>, {reportId: number}> = (props) => {
+          const {reportId} = props ?? {};
+
+          return  getDropboxFolderLink(reportId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type GetDropboxFolderLinkMutationResult = NonNullable<Awaited<ReturnType<typeof getDropboxFolderLink>>>
+
+    export type GetDropboxFolderLinkMutationError = ErrorType<ErrorResponse | UnauthorizedResponse | DropboxFolderLinkUnavailable>
+
+    /**
+ * @summary A link that opens this report's Dropbox folder
+ */
+export const useGetDropboxFolderLink = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | DropboxFolderLinkUnavailable>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof getDropboxFolderLink>>, TError,{reportId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof getDropboxFolderLink>>,
+        TError,
+        {reportId: number},
+        TContext
+      > => {
+      return useMutation(getGetDropboxFolderLinkMutationOptions(options));
     }
 
 export const getGetReportStatsUrl = () => {

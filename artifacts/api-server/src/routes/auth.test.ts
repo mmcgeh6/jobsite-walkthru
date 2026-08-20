@@ -167,6 +167,30 @@ describe("auth gate", () => {
     expect(res.body).toEqual({ error: "Authentication required" });
   });
 
+  // The list above only holds if it grows with the router, and this is the entry
+  // that most needs it: the folder-link route can CREATE a shared link inside
+  // the client's own Dropbox, so an unauthenticated caller reaching it would be
+  // making access-control objects in somebody else's storage.
+  //
+  // IT HAS TO BE ASSERTED HERE rather than in the route's own test file.
+  // `reports-dropbox-folder-link.test.ts` mounts the reports router directly,
+  // while `requireAuth` is applied on the parent mount in routes/index.ts, so an
+  // auth assertion over there would answer 409 or 200 and prove nothing while
+  // reading as coverage.
+  it("blocks unauthenticated access to the Dropbox folder link", async () => {
+    const res = await request(app).post("/api/reports/1/dropbox-folder-link");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
+  // Its sibling write, for the same reason: it is the other route on this screen
+  // that reaches the client's Dropbox, and it was never asserted either.
+  it("blocks unauthenticated access to the Dropbox push", async () => {
+    const res = await request(app).post("/api/reports/1/dropbox-sync");
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
   it("returns 401 for /auth/me without a session", async () => {
     const res = await request(app).get("/api/auth/me");
     expect(res.status).toBe(401);

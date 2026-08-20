@@ -299,6 +299,33 @@ info:
   # The API and the static site are separate Render services, so both have to go
   # out together. The deploy workflow now enforces that ordering (API first);
   # before it existed, the static site shipped on its own.
+  # 0.15.0 adds ONE operation, getDropboxFolderLink, and two schemas. Additive
+  # in both directions: an old bundle never calls it, and a new bundle against
+  # an old API gets Express's own 404, which the panel already renders as the
+  # link being unavailable.
+  #
+  # IT IS A POST, AND THAT IS THE PART WORTH READING. The operation is
+  # idempotent and it reads like a GET, but it can CREATE a shared link in the
+  # client's Dropbox, and the session cookie is set `sameSite: "lax"`, which
+  # browsers send on top-level cross-site navigations. As a GET it would be
+  # reachable from a plain link, a speculative prefetch, a crawler or a link
+  # checker, each of which would then be creating sharing objects in someone
+  # else's storage. So the safe method is the wrong one here, and the shape
+  # matches requestDropboxPush on the same screen.
+  #
+  # It carries its own `reason` enum rather than widening ErrorResponse.code.
+  # That field's own comment calls itself "the ONE failure a client is expected
+  # to react to differently", and adding three values to it would falsify that
+  # sentence and change what every error response in this API may carry. The
+  # panel does need a code, because matching prose couples two packages to an
+  # English sentence, so the code is scoped to this operation.
+  #
+  # The link is NOT stored anywhere on our side, deliberately. A shared-link URL
+  # embeds the namespace and the path, and a frozen column carrying one is a
+  # defect this table already recorded once. Dropbox owns the fact and answers
+  # 409 with the existing link on a second create, so a copy here would be a
+  # cache with no invalidation path.
+  #
   # 0.14.0 adds GET /version, a public build stamp.
   #
   # This number describes THIS DOCUMENT, not a release and not the deployed
@@ -307,7 +334,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.14.0
+  version: 0.15.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1638,6 +1665,85 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /reports/{reportId}/dropbox-folder-link:
+    post:
+      operationId: getDropboxFolderLink
+      tags: [reports]
+      summary: A link that opens this report's Dropbox folder
+      description: >-
+        Answers with a link a project manager can open to see the folder this
+        report was delivered into, which is where the general contractor reads
+        it. The folder holds every report filed for that jobsite, not just this
+        one.
+
+        Takes no body. The folder is worked out by the server from the path
+        recorded when the report was delivered, so a caller cannot choose which
+        folder is opened or shared.
+
+        A POST rather than a GET, even though it reads like one and is
+        idempotent, because it can CREATE a shared link in the client's Dropbox.
+        The session cookie is `sameSite: "lax"`, so a GET here would be
+        reachable from a cross-site navigation, a prefetch or a crawler.
+
+        The link is limited to the client's own Dropbox team. If a link already
+        exists that is wider than that, this refuses rather than handing it out:
+        it was not necessarily created by this application, and a person may
+        have made a public one. Nothing is stored on this side, so a link
+        revoked in Dropbox simply stops being returned.
+
+        Allowed only once a report has actually been delivered at least once.
+        That is `synced_at` being set, NOT the presence of a recorded path: the
+        path is written when it is computed, before the folder exists and before
+        anything uploads. It is deliberately NOT gated on the current sync
+        state, because a report whose latest edit is still queued has a folder
+        worth opening, and that is exactly when a PM wants to see what the
+        contractor already has.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The folder link
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DropboxFolderLink"
+        "400":
+          description: The report id is not a plain positive integer within int4
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >-
+            There is no folder to open. The `reason` says which case, because
+            the panel says a different sentence for each and must not have to
+            infer it from prose.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DropboxFolderLinkUnavailable"
+        "502":
+          description: >-
+            Dropbox could not be asked, or answered with nothing this product
+            will hand out. Deliberately generic: no third party's prose about
+            the client's own account crosses this boundary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/stats:
     get:
       operationId: getReportStats
@@ -1779,6 +1885,47 @@ components:
         - error
         - created_at
         - updated_at
+
+    DropboxFolderLink:
+      type: object
+      description: >-
+        A link that opens a jobsite's folder in Dropbox. Limited to the client's
+        own team, so only somebody signed in to their Dropbox can follow it.
+      properties:
+        url:
+          type: string
+          description: >-
+            An absolute https Dropbox URL. Never null and never empty: the
+            server refuses rather than sending a blank, because a blank becomes
+            an anchor with no address, which is not a link and not reachable by
+            keyboard while looking exactly like the feature working.
+      required:
+        - url
+
+    DropboxFolderLinkUnavailable:
+      type: object
+      description: >-
+        Why there is no folder link. Separate from ErrorResponse's `code`
+        deliberately: that field describes itself as the one failure a client
+        reacts to differently, and widening it would change what every error in
+        this API may carry.
+      properties:
+        error:
+          type: string
+        reason:
+          type: string
+          description: >-
+            `delivery_off` means this server is not sending reports to Dropbox
+            at all, so no folder exists yet and the panel already says so.
+            `no_folder_yet` means this report has never been delivered.
+            `folder_unknown` means it HAS been delivered but the recorded path
+            cannot be read, which is why the two are not one value: the panel
+            must not tell a PM nothing has been delivered while a delivery date
+            is on screen two lines above.
+          enum: [delivery_off, no_folder_yet, folder_unknown]
+      required:
+        - error
+        - reason
 
     ErrorResponse:
       type: object
