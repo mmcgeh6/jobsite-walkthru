@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.14.0
+ * OpenAPI spec version: 0.15.0
  */
 export interface HealthStatus {
   status: string;
@@ -86,6 +86,35 @@ export interface ReportJob {
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * A link that opens a jobsite's folder in Dropbox. Limited to the client's own team and to view-only access, so only somebody signed in to their Dropbox can follow it, and following it grants no ability to change anything in the folder.
+ */
+export interface DropboxFolderLink {
+  /** An absolute https Dropbox URL. Never null and never empty: the server refuses rather than sending a blank, because a blank becomes an anchor with no address, which is not a link and not reachable by keyboard while looking exactly like the feature working. */
+  url: string;
+}
+
+/**
+ * `delivery_off` means this server is not sending reports to Dropbox at all, so no folder exists yet and the panel already says so. `no_folder_yet` means this report has never been delivered. `folder_unknown` means it HAS been delivered but the recorded path cannot be read, which is why the two are not one value: the panel must not tell a PM nothing has been delivered while a delivery date is on screen two lines above.
+ */
+export type DropboxFolderLinkUnavailableReason = typeof DropboxFolderLinkUnavailableReason[keyof typeof DropboxFolderLinkUnavailableReason];
+
+
+export const DropboxFolderLinkUnavailableReason = {
+  delivery_off: 'delivery_off',
+  no_folder_yet: 'no_folder_yet',
+  folder_unknown: 'folder_unknown',
+} as const;
+
+/**
+ * Why there is no folder link. Separate from ErrorResponse's `code` deliberately: that field describes itself as the one failure a client reacts to differently, and widening it would change what every error in this API may carry.
+ */
+export interface DropboxFolderLinkUnavailable {
+  error: string;
+  /** `delivery_off` means this server is not sending reports to Dropbox at all, so no folder exists yet and the panel already says so. `no_folder_yet` means this report has never been delivered. `folder_unknown` means it HAS been delivered but the recorded path cannot be read, which is why the two are not one value: the panel must not tell a PM nothing has been delivered while a delivery date is on screen two lines above. */
+  reason: DropboxFolderLinkUnavailableReason;
 }
 
 export type ErrorResponseCode = typeof ErrorResponseCode[keyof typeof ErrorResponseCode];

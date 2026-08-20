@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import {
   classifyDropboxFailure,
+  createDropboxClient,
   createDropboxUploader,
   dropboxCredentialsFromEnv,
   proofKey,
@@ -1277,6 +1278,614 @@ describe("uploadPdf", () => {
       "https://api.dropboxapi.com/2/users/get_current_account",
       "https://api.dropboxapi.com/2/files/get_metadata",
       "https://content.dropboxapi.com/2/files/upload",
+    ]);
+  });
+});
+
+/**
+ * `folderLink`: the shareable URL for a folder the sweeper has delivered into.
+ *
+ * Every fixture below is shaped from a real response captured against TME's
+ * account on 2026-08-19, and the one that matters most is the conflict body.
+ * Dropbox's own type declares the existing link's metadata OPTIONAL, so reading
+ * the documentation produces code that dereferences it; the real account sends
+ * the conflict with no metadata at all. Since only the first call for a folder
+ * can succeed, the no-metadata fallback is the branch that runs for every
+ * subsequent request, and it is tested as the normal path rather than the edge.
+ */
+describe("folderLink", () => {
+  const FOLDER = "/TME - Houston Sales Folder/_Site Visits/willow-bend-4";
+
+  /** A token and the account. No `files/get_metadata`: nothing is created. */
+  const beforeLink = () => [tokenOk(), accountOk()];
+
+  /**
+   * `link_permissions`, defaulting to the shape the REAL account returns.
+   *
+   * Measured 2026-08-19 on both the create response and `list_shared_links`:
+   * `effective_audience: team`, `resolved_visibility: team_only`,
+   * `link_access_level: viewer`, all three present on both paths.
+   *
+   * Defaults matter here rather than being convenience. Every field is now
+   * REQUIRED by the judge, so a fixture that omits one silently tests the
+   * absence case instead of the case it names. Pass `null` to omit a field on
+   * purpose; that is how the fail-closed tests are written.
+   */
+  const linkPermissions = ({
+    audience = "team" as string | null,
+    visibility = "team_only" as string | null,
+    access = "viewer" as string | null,
+  } = {}) => {
+    const perms: Record<string, unknown> = {};
+    if (audience !== null) perms.effective_audience = { ".tag": audience };
+    if (visibility !== null) perms.resolved_visibility = { ".tag": visibility };
+    if (access !== null) perms.link_access_level = { ".tag": access };
+    return Object.keys(perms).length ? { link_permissions: perms } : {};
+  };
+
+  /**
+   * A successful create, carrying the permissions the REAL account returns.
+   *
+   * Measured 2026-08-19: the create response's `link_permissions` holds
+   * `effective_audience: team`, `resolved_visibility: team_only` and
+   * `link_access_level: viewer`, the same three the list path carries.
+   *
+   * The fixture went through two wrong shapes before this one. First a `tag`
+   * argument that nothing read, which implied a check on the 200 path that did
+   * not exist. Then no permissions at all, which was accurate about the code and
+   * wrong about the product: the created link was the ONE link this feature
+   * never judged, so the two paths disagreed and a folder could answer 200 today
+   * and 502 for ever from the next process.
+   */
+  const createOk = (url: string, perms = {}) => ({
+    status: 200,
+    body: JSON.stringify({ ".tag": "folder", url, ...linkPermissions(perms) }),
+  });
+
+  /**
+   * The conflict EXACTLY as the real account sends it: an error tag, a summary,
+   * and nothing else. Written out rather than built from a helper so that a
+   * future edit adding metadata to this fixture is visible in review.
+   */
+  const conflictBare = () => ({
+    status: 409,
+    body: JSON.stringify({
+      error: { ".tag": "shared_link_already_exists" },
+      error_summary: "shared_link_already_exists/",
+    }),
+  });
+
+  const conflictWithMetadata = (url: string, perms = {}) => ({
+    status: 409,
+    body: JSON.stringify({
+      error: {
+        ".tag": "shared_link_already_exists",
+        shared_link_already_exists: {
+          metadata: { url, ...linkPermissions(perms) },
+        },
+      },
+      error_summary: "shared_link_already_exists/..",
+    }),
+  });
+
+  const listOk = (
+    links: Array<{
+      url: string;
+      audience?: string | null;
+      visibility?: string | null;
+      access?: string | null;
+    }>,
+    hasMore = false,
+  ) => ({
+    status: 200,
+    body: JSON.stringify({
+      links: links.map(({ url, ...perms }) => ({
+        url,
+        ...linkPermissions(perms),
+      })),
+      has_more: hasMore,
+    }),
+  });
+
+  const client = (responses: Parameters<typeof fakeFetch>[0]) => {
+    const { impl, calls } = fakeFetch(responses);
+    return { client: createDropboxClient(CREDS, { fetchImpl: impl }), calls };
+  };
+
+  it("asks for a team audience, and carries the path root header", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/aaa"),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/aaa");
+
+    const create = calls.at(-1)!;
+    expect(create.url).toBe(
+      "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
+    );
+    // The BODY, not just the call. A client asking for `public` would otherwise
+    // pass this test while granting the whole world a URL into a client folder.
+    expect(JSON.parse(String(create.body))).toEqual({
+      path: FOLDER,
+      settings: { audience: "team", access: "viewer" },
+    });
+    // Built from the id the fake account reported, so a plausible-but-wrong
+    // value cannot satisfy it.
+    expect(create.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+  });
+
+  it("refuses a 200 whose body carries no url", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ ".tag": "folder" }) },
+    ]);
+    // The alternative is `undefined` reaching the route and becoming an anchor
+    // with no href: not a link, not focusable, and read as success everywhere
+    // above.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses a 200 whose url is not https", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ url: "javascript:alert(1)" }) },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("uses the conflict metadata when it is there, without a second request", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictWithMetadata("https://www.dropbox.com/scl/fo/bbb"),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/bbb");
+    // Three: token, account, create. No list.
+    expect(calls).toHaveLength(3);
+  });
+
+  it("falls back to list_shared_links when the conflict carries no metadata", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/ccc" }]),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/ccc");
+
+    const list = calls.at(-1)!;
+    expect(list.url).toBe(
+      "https://api.dropboxapi.com/2/sharing/list_shared_links",
+    );
+    // `direct_only`, or a link on a CHILD of this folder could be returned as
+    // though it belonged to this one.
+    expect(JSON.parse(String(list.body))).toEqual({
+      path: FOLDER,
+      direct_only: true,
+    });
+    // THE SAME path root as the create. Without it the list resolves in the
+    // token owner's personal files and describes a different folder that happens
+    // to share a path string.
+    expect(list.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+  });
+
+  it("raises rather than returning undefined when the list comes back empty", async () => {
+    const { client: c } = client([...beforeLink(), conflictBare(), listOk([])]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/listed none/);
+  });
+
+  it("refuses an existing link that is public", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        { url: "https://www.dropbox.com/scl/fo/ddd", audience: "public" },
+      ]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses an existing link whose audience is ABSENT", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/eee",
+          audience: null,
+          visibility: null,
+        },
+      ]),
+    ]);
+    // The hole a "refuse anything wider than team" test would leave. The field
+    // is optional and nested, so a wider-than comparison passes when it is
+    // missing: the check fails open on the one input it cannot understand.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  /**
+   * `team_only`, NOT `team`, and the two are different unions.
+   *
+   * Dropbox spells team access `team` on the modern `effective_audience` and
+   * `team_only` on the older `resolved_visibility`. An earlier version of this
+   * test used `team` on the legacy field, a value it never carries, so it was
+   * asserting against a fiction: one allowlist over both fields looked correct
+   * and would have refused every genuine legacy team link, taking the feature
+   * away on folders that were already shared correctly.
+   */
+  it("accepts the older resolved_visibility spelling", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/fff",
+          audience: null,
+          visibility: "team_only",
+        },
+      ]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/fff");
+  });
+
+  it("refuses `team` on the legacy field, which is not a value it carries", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/ggg",
+          audience: null,
+          visibility: "team",
+        },
+      ]),
+    ]);
+    // The other half of the per-field split: an unrecognised tag on either field
+    // is a refusal, so a single shared allowlist fails this in one direction or
+    // the other whichever way it is written.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses an https url that is not a Dropbox address", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      // A 200, with a link this product will not hand to a PM. The value goes
+      // straight into an href somebody taps, so the contract's promise of a
+      // Dropbox address is enforced rather than assumed from who answered.
+      {
+        status: 200,
+        body: JSON.stringify({
+          url: "https://dropbox.evil.example/scl/fo/hhh",
+          link_permissions: {
+            effective_audience: { ".tag": "team" },
+            resolved_visibility: { ".tag": "team_only" },
+            link_access_level: { ".tag": "viewer" },
+          },
+        }),
+      },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses a bare https:// with no host", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ url: "https://" }) },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("takes the team link when a public one is listed first", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        { url: "https://www.dropbox.com/scl/fo/public", audience: "public" },
+        { url: "https://www.dropbox.com/scl/fo/team" },
+      ]),
+    ]);
+    // Taking the FIRST entry would refuse a folder that has a usable link,
+    // which is a worse answer than returning it.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/team");
+  });
+
+  it("fails closed, once, when nothing on a paginated first page is usable", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk(
+        [{ url: "https://www.dropbox.com/scl/fo/ggg", audience: "public" }],
+        true,
+      ),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/more shared links/);
+    // Did not page. A loop here holds a request open against a third party for
+    // as long as Dropbox keeps answering.
+    expect(calls).toHaveLength(4);
+  });
+
+  /**
+   * A FAILED LIST STILL EXPLAINS ITSELF.
+   *
+   * The fallback reads the response body before checking `res.ok`, and a body can
+   * only be consumed once. Handing the already-read response to the shared
+   * `fail` helper made it re-read `res.text()`, get the empty string, and build
+   * "Dropbox 429: (no body)" for a failure that did say what was wrong. Invisible
+   * in behaviour, and it is exactly the operator diagnosis this whole path exists
+   * to preserve, so it needs its own assertion rather than none.
+   */
+  it("keeps Dropbox's own summary when the fallback list fails", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      {
+        status: 429,
+        body: JSON.stringify({ error_summary: "too_many_requests/.." }),
+        headers: { "retry-after": "7" },
+      },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toMatchObject({
+      // The summary, not "(no body)". Asserted on the MESSAGE because that is
+      // what reaches the log and `last_error`.
+      message: expect.stringContaining("too_many_requests"),
+      kind: "transient",
+      // And the Retry-After, which the same re-read would have thrown away.
+      retryAfterMs: 7000,
+    });
+  });
+
+  it("names a missing sharing scope, on 403 and on 401 alike", async () => {
+    for (const status of [403, 401]) {
+      const { client: c } = client([
+        ...beforeLink(),
+        {
+          status,
+          body: JSON.stringify({ error_summary: "missing_scope/..." }),
+        },
+        // A 401 makes `authed` discard the token and send once more, so the
+        // queue needs the retry's token and its repeat of the call.
+        tokenOk(),
+        {
+          status,
+          body: JSON.stringify({ error_summary: "missing_scope/..." }),
+        },
+      ]);
+      // Matched on the SUMMARY, not the status. Dropbox answers 403 for a
+      // missing scope and 401 for a stale token; keying this on 401 would spend
+      // two refreshes per request on a permission the app does not have.
+      await expect(
+        c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+      ).rejects.toThrow(/re-issued through consent/);
+    }
+  });
+
+  it("refuses an existing team link that grants EDITOR access", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        { url: "https://www.dropbox.com/scl/fo/editor", access: "editor" },
+      ]),
+    ]);
+    // Team-only and still wrong. The create pins `access: viewer`, but an
+    // existing link was not necessarily created here, and this branch is the one
+    // that runs for every folder after the first call. A team+editor link would
+    // hand any TME member holding the URL write and delete rights on a folder
+    // the general contractor reads, from a control labelled "Open the jobsite
+    // folder".
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/view-only/);
+  });
+
+  it("refuses an existing link whose access level is unrecognised", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/max", access: "max" }]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  /**
+   * AN ABSENT ACCESS LEVEL IS NOW REFUSED, and this test used to assert the
+   * opposite.
+   *
+   * The permissive arm was justified only by a hypothetical account "whose API
+   * answers in the older shape", on the one dimension that grants write and
+   * delete on a folder the general contractor reads, directly below an audience
+   * check whose own comment says failing open on an input you cannot understand
+   * is the bug. Measured on the real account instead, 2026-08-19: BOTH the create
+   * response and `list_shared_links` carry `link_access_level`, so the exemption
+   * was protecting no observed case and the strict rule costs nothing.
+   */
+  it("refuses a team link that does not say what access it grants", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/older", access: null }]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses a link whose two audience fields disagree", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      // Acceptable on the modern field, unacceptable on the older one. An
+      // earlier version preferred `effective_audience` and short-circuited, so
+      // this was admitted on one field while the other went unread.
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/split",
+          audience: "team",
+          visibility: "public",
+        },
+      ]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  /**
+   * THE LINK WE CREATE IS JUDGED TOO, which it was not before.
+   *
+   * `settings` is a request, not a guarantee. And the two paths disagreeing was
+   * reachable with no change on Dropbox's side: a link this product created
+   * answered 200 for the cache window and the life of the process, then 502 for
+   * ever after, because every later call goes through the conflict path and is
+   * judged strictly. A PM would get a working link today and a failure tomorrow
+   * on the same report.
+   */
+  it("refuses a CREATED link that came back wider than it asked for", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/wider", {
+        audience: "public",
+        visibility: "public",
+      }),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses a CREATED link that grants editor access", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/wide-access", {
+        access: "editor",
+      }),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses a `no_one` link, which nobody could open", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/none",
+          audience: "no_one",
+          visibility: "no_one",
+        },
+      ]),
+    ]);
+    // Narrower than team and still not an answer: the control would render as
+    // working and go nowhere, and the contract promises a signed-in PM can
+    // follow it.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  /**
+   * THE CALLER'S SIGNAL REACHES BOTH HTTP CALLS.
+   *
+   * This is the stated reason the client is hand-rolled REST rather than the
+   * official SDK, whose generated methods take no per-call request options, and
+   * the resolver's whole liveness argument rests on its fill timer being able to
+   * abort a hung request. Twenty tests covered the wire format and none covered
+   * this: deleting `signal,` from both request inits left all of them green,
+   * and with that mutant a hung Dropbox pins one folder's in-flight entry for
+   * the life of the process. The sibling operations already have this assertion.
+   */
+  it("puts the caller's signal on the create AND on the fallback list", async () => {
+    const controller = new AbortController();
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/sig" }]),
+    ]);
+    await c.folderLink(FOLDER, controller.signal);
+
+    const create = calls.find((k) =>
+      k.url.endsWith("/create_shared_link_with_settings"),
+    )!;
+    const list = calls.find((k) => k.url.endsWith("/list_shared_links"))!;
+    expect(create.signal).toBe(controller.signal);
+    expect(list.signal).toBe(controller.signal);
+    // And NOT on the token refresh, which runs under its own controller so one
+    // caller's deadline cannot fail another's refresh.
+    const token = calls.find((k) => k.url.endsWith("/oauth2/token"))!;
+    expect(token.signal).not.toBe(controller.signal);
+  });
+
+  it("rejects rather than calling Dropbox when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { client: c } = client([...beforeLink(), createOk("https://dbx/x")]);
+    await expect(c.folderLink(FOLDER, controller.signal)).rejects.toBeTruthy();
+  });
+
+  it("raises a DropboxSyncError carrying a kind for any other failure", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 500, body: "upstream exploded" },
+    ]);
+    // The client's contract is the ERROR KIND, not the absence of Dropbox prose.
+    // `classifyDropboxFailure` deliberately builds the status and summary into
+    // the message so the sweeper can store it in `last_error`. The guarantee
+    // that no third-party prose reaches a browser belongs to the route's
+    // response body, and is asserted there.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toMatchObject({ kind: "transient" });
+  });
+
+  it("does not ask whether the parent folder exists", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/hhh"),
+    ]);
+    await c.folderLink(FOLDER, AbortSignal.timeout(5_000));
+    // `ensureFolder` and `uploadPdf` both run that guard because they CREATE
+    // something. This reads an existing delivered folder, so a metadata probe
+    // would be a round trip that buys nothing: Dropbox answers `path/not_found`
+    // for a missing folder anyway.
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.dropboxapi.com/oauth2/token",
+      "https://api.dropboxapi.com/2/users/get_current_account",
+      "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
     ]);
   });
 });

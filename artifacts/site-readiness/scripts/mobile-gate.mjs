@@ -395,6 +395,17 @@ const DROPBOX_SYNC_QUEUED = {
   can_push: false,
   push_unavailable_reason: "A delivery is already queued for this report.",
 };
+/**
+ * A real Dropbox shared-link URL shape, query string and all.
+ *
+ * Written out rather than shortened because the panel puts it straight into an
+ * `href` and the gate measures the rendered control: a bare path would not
+ * exercise the same rendering, and the `&` is the character most likely to
+ * expose an escaping mistake.
+ */
+const DROPBOX_FOLDER_URL =
+  "https://www.dropbox.com/scl/fo/2bwfz31jyag6zaw/AIfZMo9qVNjHPXi7FVY6oLA?rlkey=a34wbotzifpwolv1p1cbwa7oi&dl=0";
+
 const patchRequests = [];
 const createRequests = [];
 
@@ -589,6 +600,25 @@ await page.route("**/api/**", (route) => {
       contentType: "application/json",
       body: JSON.stringify(REPORT_DETAIL),
     });
+  }
+
+  // The folder link. An EXPLICIT arm, for the same reason the push below has one
+  // and spelled out there: `default: json([])` answers 200 with an empty array,
+  // `customFetch` throws only on `!response.ok`, so the panel would read
+  // `data.url` as undefined, React omits an `href` whose value is undefined, and
+  // the gate would measure an anchor that is not a link and not reachable by
+  // keyboard. It would still be FOUND by its text, which is why the assertion
+  // below reads the href rather than the label.
+  //
+  // TOP LEVEL, and that is not obvious. A first version of this arm was written
+  // one nesting level in, inside the PATCH branch, so it never ran for a POST:
+  // the request fell through to the default arm and the gate measured exactly
+  // the hrefless anchor described above. The href assertion is what caught it.
+  if (
+    route.request().method() === "POST" &&
+    url.pathname === "/api/reports/12/dropbox-folder-link"
+  ) {
+    return json({ url: DROPBOX_FOLDER_URL });
   }
 
   // The write paths, which the list-only version of this fixture never had.
@@ -1799,6 +1829,62 @@ check(
     !(await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth,
     )),
+  );
+
+  // The folder link. A LINK, not a button, and asserted as one on purpose:
+  // `role="link"` is what separates `Button asChild` wrapping an anchor from a
+  // `Button` with an onClick, and only the anchor survives a popup blocker after
+  // an await. It is also outside every other check in this file, because
+  // interaction-feedback.test.ts and the feedback section below both measure a
+  // synthetic harness of <button> elements and the push check above queries
+  // role="button".
+  const folderLink = page.getByRole("link", {
+    name: /open the jobsite folder/i,
+  });
+  await folderLink.waitFor({ state: "visible", timeout: 5000 });
+
+  const linkBox = await folderLink.boundingBox();
+  check(
+    "the folder link is a real touch target and fits the screen",
+    Boolean(
+      linkBox &&
+      linkBox.height >= MIN_TOUCH_TARGET_PX &&
+      linkBox.x >= 0 &&
+      linkBox.x + linkBox.width <= VIEWPORT.width,
+    ),
+    linkBox
+      ? `(${linkBox.width.toFixed(0)}x${linkBox.height.toFixed(0)} at x=${linkBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // The href, read off the DOM. This is what the `default: json([])` fixture arm
+  // would have broken silently: React omits an href whose value is undefined, so
+  // the control would still be found by text and would not be a link at all.
+  const href = await folderLink.getAttribute("href");
+  check(
+    "the folder link actually carries the address it was given",
+    href === DROPBOX_FOLDER_URL,
+    `(${href ?? "NO HREF"})`,
+  );
+
+  check(
+    "the folder link opens in a new tab without handing over the session",
+    (await folderLink.getAttribute("target")) === "_blank" &&
+      (await folderLink.getAttribute("rel"))?.includes("noopener") === true,
+    `(target=${await folderLink.getAttribute("target")}, rel=${await folderLink.getAttribute("rel")})`,
+  );
+
+  // The link sits ABOVE the push control, which is the placement decision this
+  // panel was reviewed on: a PM's second question is "can I see what they have"
+  // and the recovery control is disabled in five of six states. Measured rather
+  // than asserted in prose, because appending the row at the bottom is the path
+  // of least resistance and nothing else here would notice.
+  check(
+    "the folder link is placed above the recovery control",
+    Boolean(linkBox && pushBox && linkBox.y < pushBox.y),
+    linkBox && pushBox
+      ? `(link y=${linkBox.y.toFixed(0)}, push y=${pushBox.y.toFixed(0)})`
+      : "(not found)",
   );
 
   await push.click();

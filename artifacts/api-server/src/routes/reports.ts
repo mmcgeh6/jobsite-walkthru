@@ -50,7 +50,15 @@ import {
 import {
   activeDropboxSyncEpoch,
   isDropboxDeliveryRunning,
+  activeDropboxFolderLink,
+  DropboxSyncError,
 } from "../lib/dropbox-sync-runner";
+import { folderLinkResolver } from "../lib/dropbox-folder-link";
+import {
+  requestDeadline,
+  classifyDeadlineFailure,
+} from "../lib/request-deadline";
+
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { sweepReportArtifacts } from "../lib/report-artifacts";
@@ -72,6 +80,25 @@ import { overProofreadBudget } from "../lib/proofread-throttle";
 import { CreateFindingMultipartBody } from "../lib/finding-create-input";
 import { orderFindingsForDisplay } from "../lib/finding-order";
 
+/**
+ * How long the folder-link route waits on Dropbox before giving up.
+ *
+ * A person is watching this one, unlike the sweeper's own deadline, so it is far
+ * shorter than the upload budget. Long enough for a token refresh plus two RPC
+ * calls on a bad day, short enough that a hung Dropbox does not hold a phone's
+ * request open.
+ *
+ * MUST STAY BELOW `DEFAULT_FILL_TIMEOUT_MS` in `dropbox-folder-link.ts`, and
+ * `dropbox-folder-link.test.ts` asserts the ordering rather than trusting this
+ * sentence. The resolver refuses to let a late caller join a fill with little
+ * life left, so that it never inherits a deadline that was not its own; raise
+ * this budget above the fill's and every request fails at the fill timeout
+ * instead, which is that same bug reintroduced from the other end.
+ *
+ * Exported so a test can assert it is a real budget. `12_000` becoming `1` 502s
+ * every folder-link request in production and left the route tests green.
+ */
+export const FOLDER_LINK_DEADLINE_MS = 12_000;
 const router = Router();
 
 /**
@@ -2015,6 +2042,227 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to request a Dropbox push" });
   }
 });
+
+// POST /api/reports/:reportId/dropbox-folder-link
+//
+// Where a delivered report actually lives, as something a PM can tap.
+//
+// A POST for an operation that reads like a GET, and that is the one decision
+// here worth defending. Asking Dropbox for the link CREATES one when none
+// exists, and the session cookie is `sameSite: "lax"`, which browsers send on
+// top-level cross-site navigations. As a GET this would be reachable from a
+// plain link, a speculative prefetch, a crawler or a link checker, each of them
+// then creating sharing objects inside the client's own storage. It is
+// idempotent, which is what makes the panel firing it on mount reasonable.
+//
+// TAKES NO BODY, the same authorization story as the push above: the folder is
+// derived from the path recorded when the report was delivered, so there is no
+// field through which a caller could aim a link at somewhere else.
+//
+// Any signed-in PM may ask for any report's folder, which matches every other
+// route here. Worth restating rather than leaving unasked, because this one
+// creates an access-control object in the client's Dropbox rather than moving a
+// row of ours: there is no role system, so this is a consequence of the product,
+// not a decision taken in this file.
+//
+// WHAT ACCUMULATES IN THE CLIENT'S STORAGE, stated because nobody had. The first
+// request for a jobsite folder creates a durable, team-only, view-only shared
+// link inside TME's own Dropbox. Nothing here records that we created it,
+// nothing revokes it, and `list_shared_links` cannot tell ours from one a person
+// made in the Dropbox UI. Over a year that is one permanent link per jobsite
+// folder, created by this product and invisible to it.
+//
+// That is a conscious trade rather than an oversight: the alternative is storing
+// what we created, which is the column this feature exists without, plus a
+// revoke path nothing would call. It is on the card for Texas Metal to accept or
+// not, because it is a change in their storage rather than in our code. If it is
+// ever refused, `sharing/revoke_shared_link` plus a record of what we made is
+// the only way back.
+router.post(
+  "/:reportId/dropbox-folder-link",
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    // Read from the RUNNING sweeper, never from the environment. Credentials
+    // being present says this server could deliver, not that anything is
+    // delivering, and the panel already answers that question from the same
+    // source. Two sources here would let the screen say delivery is off while
+    // this route went on creating links.
+    const linker = activeDropboxFolderLink();
+    if (!linker) {
+      res.status(409).json({
+        error: "Automatic delivery to Dropbox is switched off for this site.",
+        reason: "delivery_off",
+      });
+      return;
+    }
+
+    // DECLARED BEFORE THE TRY, for two reasons. The catch has to ask which end
+    // fired, and the database reads belong inside the same budget as the Dropbox
+    // call rather than outside it. `done()` is in the outer finally, so it runs
+    // on every path including a throw from the first select.
+    const deadline = requestDeadline(res, FOLDER_LINK_DEADLINE_MS);
+
+    try {
+      // The ORM select, never db.execute. Drizzle's node-postgres driver hands
+      // back raw-SQL timestamps as STRINGS, and `synced_at` is the gate below;
+      // that mistake has already cost this feature a day of delivery once.
+      const [row] = await db
+        .select({
+          reportId: reportDropboxSyncsTable.reportId,
+          syncedAt: reportDropboxSyncsTable.syncedAt,
+          dropboxPath: reportDropboxSyncsTable.dropboxPath,
+        })
+        .from(reportDropboxSyncsTable)
+        .where(eq(reportDropboxSyncsTable.reportId, reportId));
+
+      // 404 only when the REPORT is absent. A missing sync row is a report that
+      // has never been looked at by the sweeper, which is a 409 below rather
+      // than a not-found: the report exists, the folder does not.
+      if (!row) {
+        const [report] = await db
+          .select({ id: reportsTable.id })
+          .from(reportsTable)
+          .where(eq(reportsTable.id, reportId));
+        if (!report) {
+          res.status(404).json({ error: "Report not found" });
+          return;
+        }
+      }
+
+      // THE GATE IS `synced_at`, and neither of the two obvious alternatives.
+      //
+      // Not `dropbox_path`: that column is written when the path is COMPUTED,
+      // before the folder exists and long before anything uploads, which both
+      // the runner and the schema say in their own comments. Gating on it hands
+      // out links to folders that do not exist.
+      //
+      // Not the derived sync state either. That answers "does Dropbox hold THIS
+      // revision", so gating on `synced` would hide the link on a report whose
+      // latest edit is still queued, which is exactly when a PM wants to check
+      // what the contractor already has.
+      if (!row?.syncedAt) {
+        res.status(409).json({
+          error: "This report has not reached Dropbox yet.",
+          reason: "no_folder_yet",
+        });
+        return;
+      }
+
+      // Delivered, but the recorded path is missing. A DIFFERENT reason from
+      // the one above, not a reuse, because this branch is only reachable with
+      // a delivery date already on screen: telling a PM nothing has been
+      // delivered while the panel says "Last delivered 14 July" two lines above
+      // is the contradiction this panel exists to remove.
+      if (!row.dropboxPath) {
+        req.log.warn(
+          { reportId },
+          "a delivered report has no recorded Dropbox path, so its folder cannot be named",
+        );
+        res.status(409).json({
+          error: "The folder for this report cannot be worked out.",
+          reason: "folder_unknown",
+        });
+        return;
+      }
+
+      // THE ROUTE OWNS THE DEADLINE. Express hands out no AbortSignal and
+      // `customFetch` sets no default timeout, so without this a hung Dropbox
+      // holds this request, and the phone waiting on it, indefinitely. Ended by
+      // a timer or by the client going away, whichever comes first.
+      //
+      // A helper rather than four lines here, because driving a timer through
+      // this route means fake timers inside supertest, which freezes the sockets
+      // supertest needs. `request-deadline.test.ts` drives both halves against a
+      // fake response instead. That split is load-bearing: a route-level
+      // assertion that the signal is aborted after the response is satisfied by
+      // the close handler ALONE, so deleting the timer left it green.
+      const url = await folderLinkResolver.folderLinkFor(
+        linker,
+        row.dropboxPath,
+        deadline.signal,
+      );
+      res.status(200).json({ url });
+    } catch (err) {
+      // ONE CLASSIFICATION, made where it can be tested. See
+      // `classifyDeadlineFailure`: the route's own branches cannot be driven
+      // from a supertest test, because the timer needs fake timers that freeze
+      // supertest's sockets and the abandoned branch deliberately writes no
+      // response at all.
+      const verdict = classifyDeadlineFailure(
+        err,
+        deadline,
+        (e) => e instanceof DropboxSyncError,
+        (e) => e instanceof DropboxSyncError && e.kind === "permanent",
+      );
+
+      if (verdict === "abandoned") {
+        // ORDINARY, not exceptional. React Query cancels an in-flight query when
+        // its last observer unsubscribes, so every PM who leaves a report while
+        // "Looking up the folder." is on screen lands here, which on a jobsite
+        // connection is most of them. Writing to a closed socket would throw and
+        // an error line would fill the one log where the delivery pipeline's real
+        // faults are visible.
+        req.log.debug(
+          { reportId },
+          "the folder link request was abandoned before it finished",
+        );
+        return;
+      }
+
+      if (verdict === "timeout") {
+        // A bounded wait on a third party, so 502 rather than 500, and `warn`
+        // rather than `error`: a slow Dropbox is not a broken server.
+        req.log.warn(
+          { reportId },
+          "gave up waiting on Dropbox for a folder link",
+        );
+        res
+          .status(502)
+          .json({ error: "Could not get a link to the folder just now." });
+        return;
+      }
+
+      if (verdict === "unusable") {
+        // A stored path that is not the shape the sweeper writes. The row is
+        // wrong and no retry helps, so it is the same answer as a missing path.
+        req.log.warn(
+          { err, reportId },
+          "refusing to name a Dropbox folder from a stored path that is not the shape the sweeper writes",
+        );
+        res.status(409).json({
+          error: "The folder for this report cannot be worked out.",
+          reason: "folder_unknown",
+        });
+        return;
+      }
+
+      req.log.error({ err, reportId }, "Failed to get a Dropbox folder link");
+
+      if (verdict === "server") {
+        // 500 FOR OUR FAULTS. Both selects sit inside this try, so a Postgres
+        // failure used to be reported as "Dropbox could not be asked", and a
+        // client cannot judge a retry when those arrive as one status.
+        res.status(500).json({ error: "Failed to get a Dropbox folder link" });
+        return;
+      }
+
+      // GENERIC on the way out. `classifyDropboxFailure` deliberately builds
+      // Dropbox's status and summary into the error message so the sweeper can
+      // store it in `last_error`, which makes it a third party's prose about the
+      // client's own account. It is logged and it does not cross this boundary.
+      res
+        .status(502)
+        .json({ error: "Could not get a link to the folder just now." });
+    } finally {
+      deadline.done();
+    }
+  },
+);
 
 // GET /api/reports/:reportId/screenshots/:filename
 router.get(

@@ -3,12 +3,15 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.14.0
+ * OpenAPI spec version: 0.15.0
  */
 
 export * from './authUser';
 export * from './authUserResponse';
 export * from './buildInfo';
+export * from './dropboxFolderLink';
+export * from './dropboxFolderLinkUnavailable';
+export * from './dropboxFolderLinkUnavailableReason';
 export * from './dropboxSync';
 export * from './dropboxSyncState';
 export * from './errorResponse';
