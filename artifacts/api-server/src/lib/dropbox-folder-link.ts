@@ -97,6 +97,28 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+interface InFlight {
+  promise: Promise<string>;
+  /** When this fill's own controller will abort it. */
+  deadlineAt: number;
+}
+
+/**
+ * How much of a fill's remaining life a NEW caller needs before joining it.
+ *
+ * Without this an arriving caller can inherit somebody else's nearly-expired
+ * fill: A starts a 20 second lookup and walks away at 12 seconds, the fill
+ * carries on, and B arrives at 19.9 seconds only to be failed 100ms later by a
+ * deadline that was never theirs. B has a full request budget of its own and is
+ * given none of it, which is the same class of bug as sharing a caller's
+ * AbortSignal, reached from the other end.
+ *
+ * A late arrival starts its own fill instead. That costs one extra Dropbox call
+ * in a narrow window, bounded by the same in-flight map, which is a better
+ * trade than a request that fails instantly for a reason the caller cannot see.
+ */
+const MIN_JOINABLE_FILL_MS = 3_000;
+
 export interface FolderLinkResolverOptions {
   /** Injected so a test can assert the TTL without waiting, as the client does. */
   now?: () => number;
@@ -165,7 +187,7 @@ export function createFolderLinkResolver(
   const done = new WeakMap<DropboxFolderLinkClient, Map<string, CacheEntry>>();
   const inFlight = new WeakMap<
     DropboxFolderLinkClient,
-    Map<string, Promise<string>>
+    Map<string, InFlight>
   >();
 
   const mapFor = <V>(
@@ -192,7 +214,13 @@ export function createFolderLinkResolver(
       if (hit) cache.delete(folder);
 
       const pending = mapFor(inFlight, linker.client);
-      let shared = pending.get(folder);
+      const existing = pending.get(folder);
+      // Joined only while enough of its life is left to be worth waiting on.
+      // See MIN_JOINABLE_FILL_MS.
+      let shared =
+        existing && existing.deadlineAt - now() >= MIN_JOINABLE_FILL_MS
+          ? existing.promise
+          : undefined;
 
       if (!shared) {
         // The fill runs under its OWN controller and its OWN timer, never a
@@ -222,9 +250,19 @@ export function createFolderLinkResolver(
             // leaves a rejected promise in the map, so every later caller for
             // that folder joins a promise that already failed and the folder
             // never recovers.
-            pending.delete(folder);
+            //
+            // Compare before deleting: a late arrival that refused to join this
+            // fill has already replaced the entry, and an unconditional delete
+            // here would remove ITS entry when this older fill settles, leaving
+            // a live fill nobody can join.
+            if (pending.get(folder)?.promise === shared) {
+              pending.delete(folder);
+            }
           });
-        pending.set(folder, shared);
+        pending.set(folder, {
+          promise: shared,
+          deadlineAt: now() + fillTimeoutMs,
+        });
       }
 
       // NO `shared.catch(() => {})` HERE, and its absence is deliberate.

@@ -54,6 +54,7 @@ import {
   DropboxSyncError,
 } from "../lib/dropbox-sync-runner";
 import { folderLinkResolver } from "../lib/dropbox-folder-link";
+import { requestDeadline } from "../lib/request-deadline";
 
 /**
  * How long the folder-link route waits on Dropbox before giving up.
@@ -2138,13 +2139,16 @@ router.post(
 
       // THE ROUTE OWNS THE DEADLINE. Express hands out no AbortSignal and
       // `customFetch` sets no default timeout, so without this a hung Dropbox
-      // holds this request, and the browser waiting on it, indefinitely. Aborted
-      // from both a timer and the client going away, the same way the sweeper
-      // bounds its own two calls.
-      const deadline = new AbortController();
-      const timer = setTimeout(() => deadline.abort(), FOLDER_LINK_DEADLINE_MS);
-      res.on("close", () => deadline.abort());
-
+      // holds this request, and the phone waiting on it, indefinitely. Ended by
+      // a timer or by the client going away, whichever comes first.
+      //
+      // A helper rather than four lines here, because driving a timer through
+      // this route means fake timers inside supertest, which freezes the sockets
+      // supertest needs. `request-deadline.test.ts` drives both halves against a
+      // fake response instead. That split is load-bearing: a route-level
+      // assertion that the signal is aborted after the response is satisfied by
+      // the close handler ALONE, so deleting the timer left it green.
+      const deadline = requestDeadline(res, FOLDER_LINK_DEADLINE_MS);
       try {
         const url = await folderLinkResolver.folderLinkFor(
           linker,
@@ -2153,7 +2157,7 @@ router.post(
         );
         res.status(200).json({ url });
       } finally {
-        clearTimeout(timer);
+        deadline.done();
       }
     } catch (err) {
       // A malformed stored path is raised as `permanent` by the resolver and is

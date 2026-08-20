@@ -340,8 +340,15 @@ export interface DropboxFolderLinkClient {
    * Idempotent by Dropbox's own behaviour rather than by ours: a second call for
    * the same folder answers 409 and the existing link is read back. The URL is
    * never stored on our side, so this is the only thing that can answer the
-   * question, and a link revoked in Dropbox stops being returned without
-   * anything here needing to know.
+   * question.
+   *
+   * A link revoked in Dropbox therefore stops being returned WITHIN THE CALLER'S
+   * CACHE WINDOW rather than immediately. `dropbox-folder-link.ts` holds a
+   * successful answer for ten minutes, so that is the worst case, and it is a
+   * bound rather than a promise: an earlier version of this sentence said
+   * "without anything here needing to know", which reads as instant and is not.
+   * A dead Dropbox link shows Dropbox's own page, which is not this product
+   * giving a wrong answer.
    */
   folderLink(folderPath: string, signal: AbortSignal): Promise<string>;
 }

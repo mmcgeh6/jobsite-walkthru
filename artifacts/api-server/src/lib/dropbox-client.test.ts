@@ -1482,6 +1482,16 @@ describe("folderLink", () => {
     ).rejects.toBeInstanceOf(DropboxSyncError);
   });
 
+  /**
+   * `team_only`, NOT `team`, and the two are different unions.
+   *
+   * Dropbox spells team access `team` on the modern `effective_audience` and
+   * `team_only` on the older `resolved_visibility`. An earlier version of this
+   * test used `team` on the legacy field, a value it never carries, so it was
+   * asserting against a fiction: one allowlist over both fields looked correct
+   * and would have refused every genuine legacy team link, taking the feature
+   * away on folders that were already shared correctly.
+   */
   it("accepts the older resolved_visibility spelling", async () => {
     const { client: c } = client([
       ...beforeLink(),
@@ -1489,7 +1499,7 @@ describe("folderLink", () => {
       listOk([
         {
           url: "https://www.dropbox.com/scl/fo/fff",
-          tag: "team",
+          tag: "team_only",
           modern: false,
         },
       ]),
@@ -1497,6 +1507,55 @@ describe("folderLink", () => {
     await expect(
       c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
     ).resolves.toBe("https://www.dropbox.com/scl/fo/fff");
+  });
+
+  it("refuses `team` on the legacy field, which is not a value it carries", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/ggg",
+          tag: "team",
+          modern: false,
+        },
+      ]),
+    ]);
+    // The other half of the per-field split: an unrecognised tag on either field
+    // is a refusal, so a single shared allowlist fails this in one direction or
+    // the other whichever way it is written.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses an https url that is not a Dropbox address", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      // A 200, with a link this product will not hand to a PM. The value goes
+      // straight into an href somebody taps, so the contract's promise of a
+      // Dropbox address is enforced rather than assumed from who answered.
+      {
+        status: 200,
+        body: JSON.stringify({
+          url: "https://dropbox.evil.example/scl/fo/hhh",
+          link_permissions: { effective_audience: { ".tag": "team" } },
+        }),
+      },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses a bare https:// with no host", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ url: "https://" }) },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
   });
 
   it("takes the team link when a public one is listed first", async () => {

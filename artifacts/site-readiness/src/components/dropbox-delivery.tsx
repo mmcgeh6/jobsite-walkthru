@@ -203,7 +203,24 @@ export function DropboxDelivery({ report }: { report: Report }) {
   const linkEnabled = Boolean(sync?.synced_at) && sync?.state !== "off";
   const folderLink = useQuery({
     queryKey: ["dropboxFolderLink", report.id],
-    queryFn: () => getDropboxFolderLink(report.id),
+    // `signal` is React Query's, forwarded so that leaving the report actually
+    // cancels the request rather than letting it run to its own deadline. That
+    // is also what fires the route's `close` handler, so the server stops
+    // waiting on Dropbox at the same moment the PM stops caring.
+    queryFn: async ({ signal }) => {
+      const answer = await getDropboxFolderLink(report.id, { signal });
+      // CHECKED AT RUNTIME, because the generated types check nothing at
+      // runtime. A 200 carrying `{}`, `[]` or `{ url: null }` would otherwise be
+      // a success with `data.url` undefined, and React omits an `href` whose
+      // value is undefined: the control renders, reads as the feature working,
+      // and is neither a link nor reachable by keyboard. That is not
+      // hypothetical, it is exactly what the browser gate caught when a fixture
+      // arm was misplaced.
+      if (typeof answer?.url !== "string" || answer.url === "") {
+        throw new Error("the folder link response carried no address");
+      }
+      return answer;
+    },
     enabled: linkEnabled,
     networkMode: "always",
     retry: false,
@@ -312,10 +329,14 @@ export function DropboxDelivery({ report }: { report: Report }) {
                string, and a bare anchor silently gets none of them. The press
                tint matters most here: :hover never fires on a phone, so it is
                the only confirmation a tap registered, on the one control in this
-               panel that leaves the page. Nothing in the repo would catch its
-               absence either, because the interaction-feedback test and the
-               browser gate both measure a synthetic harness of <button>
-               elements. */
+               panel that leaves the page. Two checks now cover it, and neither
+               existed before this row: a unit assertion that the className
+               carries what buttonVariants() emits, and a browser-gate assertion
+               on role="link". Everything ELSE in the repo is still blind to it,
+               which is why they had to be written: interaction-feedback.test.ts
+               and the gate's feedback section both measure a synthetic harness
+               of <button> elements, and the gate's Dropbox check queries
+               role="button". */
             <Button
               asChild
               variant="outline"

@@ -1109,10 +1109,31 @@ class DropboxRestUploader implements DropboxUploader {
  * read it as the feature working.
  */
 function assertDropboxUrl(url: unknown, folderPath: string): string {
-  if (typeof url === "string" && url.startsWith("https://")) return url;
+  // PARSED AND HOST-CHECKED, not `startsWith("https://")`.
+  //
+  // The loose test accepts the bare string "https://" and, more to the point,
+  // any https origin at all. This value goes straight into an `href` a project
+  // manager taps, so the API contract's promise of a Dropbox address has to be
+  // enforced here rather than assumed from who answered. Dropbox is a third
+  // party; trusting the shape of its response is reasonable, trusting it to
+  // never carry an unexpected origin is a different claim.
+  if (typeof url === "string") {
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol === "https:" &&
+        (host === "dropbox.com" || host.endsWith(".dropbox.com"))
+      ) {
+        return url;
+      }
+    } catch {
+      /* not a URL at all; falls through to the refusal below */
+    }
+  }
   throw new DropboxSyncError(
     `Dropbox answered about the shared link for ${folderPath} without a usable ` +
-      `address, so there is nothing to open.`,
+      `Dropbox address, so there is nothing to open.`,
     "transient",
   );
 }
@@ -1137,7 +1158,14 @@ function assertDropboxUrl(url: unknown, folderPath: string): string {
  * than returning the usable one.
  */
 function acceptableLinkUrl(links: unknown[], folderPath: string): string {
-  const ACCEPTABLE = new Set(["team", "no_one"]);
+  // TWO SETS, ONE PER FIELD, and they are not interchangeable. Dropbox's
+  // `EffectiveAudience` union spells team access `team`; the older
+  // `ResolvedVisibility` union spells it `team_only`. A single allowlist over
+  // both fields is wrong in the direction that hurts: it REFUSES a genuine
+  // team-only legacy link, so a PM loses the feature on a folder that was
+  // already shared correctly.
+  const ACCEPTABLE_AUDIENCE = new Set(["team", "no_one"]);
+  const ACCEPTABLE_VISIBILITY = new Set(["team_only", "no_one"]);
   let sawUnacceptable = false;
 
   for (const link of links) {
@@ -1149,16 +1177,29 @@ function acceptableLinkUrl(links: unknown[], folderPath: string): string {
       };
     };
     const perms = l.link_permissions ?? {};
-    // `effective_audience` is the modern field; `resolved_visibility` is what
-    // older responses carry. Neither present is a refusal, not a pass.
-    const tag =
-      perms.effective_audience?.[".tag"] ?? perms.resolved_visibility?.[".tag"];
-    if (typeof tag !== "string" || !ACCEPTABLE.has(tag)) {
+    const audience = perms.effective_audience?.[".tag"];
+    const visibility = perms.resolved_visibility?.[".tag"];
+
+    // Whichever field is present has to satisfy ITS OWN set. Neither present is
+    // a refusal rather than a pass: the field is optional and nested, so a
+    // "wider than team" comparison would succeed on the one input it cannot
+    // understand.
+    const ok =
+      typeof audience === "string"
+        ? ACCEPTABLE_AUDIENCE.has(audience)
+        : typeof visibility === "string"
+          ? ACCEPTABLE_VISIBILITY.has(visibility)
+          : false;
+
+    if (!ok) {
       sawUnacceptable = true;
       continue;
     }
-    if (typeof l.url === "string" && l.url.startsWith("https://")) return l.url;
-    sawUnacceptable = true;
+    try {
+      return assertDropboxUrl(l.url, folderPath);
+    } catch {
+      sawUnacceptable = true;
+    }
   }
 
   throw new DropboxSyncError(

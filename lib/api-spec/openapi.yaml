@@ -1730,6 +1730,14 @@ paths:
             There is no folder to open. The `reason` says which case, because
             the panel says a different sentence for each and must not have to
             infer it from prose.
+
+            NOTE ON ORDERING: `delivery_off` is answered BEFORE the report is
+            looked up, so on a server that is not sending anything to Dropbox
+            every syntactically valid id gets this rather than the 404 above.
+            That is deliberate: the answer is the same either way, and reading
+            the database to distinguish two reports that both have no folder
+            would be a query on every request for a feature that is switched
+            off.
           content:
             application/json:
               schema:

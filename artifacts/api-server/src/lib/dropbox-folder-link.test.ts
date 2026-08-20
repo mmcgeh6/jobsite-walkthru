@@ -217,6 +217,99 @@ describe("createFolderLinkResolver", () => {
     }
   });
 
+  /**
+   * A LATE ARRIVAL DOES NOT INHERIT SOMEBODY ELSE'S NEARLY-DEAD FILL.
+   *
+   * Without the joinability window, caller A starts a fill, walks away, and
+   * caller B arriving near the end of it is failed almost immediately by a
+   * deadline that was never theirs, despite having a full budget of its own.
+   * Same class of bug as sharing a caller's AbortSignal, reached from the other
+   * end.
+   */
+  it("starts its own fill rather than joining one that is about to expire", async () => {
+    let clock = 0;
+    let opened = 0;
+    const { linker, folderLink } = linkerWith(() => {
+      opened += 1;
+      // Never settles on its own, so only a deadline can end it.
+      return new Promise<string>(() => {});
+    });
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      fillTimeoutMs: 20_000,
+    });
+
+    const first = r.folderLinkFor(linker, RELATIVE, live());
+    first.catch(() => {});
+    expect(opened).toBe(1);
+
+    // Comfortably inside the window: joins, no second call.
+    clock = 5_000;
+    const joiner = r.folderLinkFor(linker, RELATIVE, live());
+    joiner.catch(() => {});
+    expect(opened).toBe(1);
+
+    // 1s of life left, under the 3s floor: gets its own.
+    clock = 19_000;
+    const late = r.folderLinkFor(linker, RELATIVE, live());
+    late.catch(() => {});
+    expect(opened).toBe(2);
+    expect(folderLink).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * The compare-before-delete half of the same change.
+   *
+   * The older fill has to FAIL for this to be observable, and that is the point
+   * rather than a convenience: a fill that SUCCEEDS populates the cache, so a
+   * later caller is legitimately served the cached value and nothing about the
+   * in-flight map is visible. A first version of this test used a successful
+   * first fill and asserted the wrong thing for that exact reason.
+   *
+   * With the guard, the failing older fill leaves the late arrival's entry
+   * alone and a third caller joins it. Without it, the older fill's cleanup
+   * evicts an entry it does not own, so a live fill is left that nobody can
+   * join and every further caller opens another.
+   */
+  it("does not evict a newer fill when an older one settles", async () => {
+    let clock = 0;
+    let opened = 0;
+    const settlers: Array<{
+      ok: (v: string) => void;
+      fail: (e: Error) => void;
+    }> = [];
+    const { linker } = linkerWith(() => {
+      opened += 1;
+      return new Promise<string>((ok, fail) => settlers.push({ ok, fail }));
+    });
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      fillTimeoutMs: 20_000,
+    });
+
+    const first = r.folderLinkFor(linker, RELATIVE, live());
+    first.catch(() => {});
+    clock = 19_000;
+    const late = r.folderLinkFor(linker, RELATIVE, live());
+    late.catch(() => {});
+    expect(opened).toBe(2);
+
+    // The OLDER fill fails, so nothing is cached and only the in-flight map can
+    // answer the next caller.
+    settlers[0].fail(new Error("the abandoned one gave up"));
+    await expect(first).rejects.toThrow(/abandoned one/);
+
+    // A caller arriving now joins the late fill rather than opening a third.
+    clock = 19_500;
+    const third = r.folderLinkFor(linker, RELATIVE, live());
+    third.catch(() => {});
+    expect(opened).toBe(2);
+
+    settlers[1].ok("https://dbx/new");
+    await expect(third).resolves.toBe("https://dbx/new");
+    await expect(late).resolves.toBe("https://dbx/new");
+  });
+
   it("clears the in-flight entry after a FAILURE, so the next call retries", async () => {
     let attempt = 0;
     const { linker, folderLink } = linkerWith(async () => {

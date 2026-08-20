@@ -11,6 +11,7 @@ import {
   jsonResponse,
   errorResponse,
   pendingForever,
+  createTestQueryClient,
 } from "@/test/utils";
 import type { FetchStub } from "@/test/utils";
 
@@ -609,6 +610,38 @@ describe("DropboxDelivery, the folder link", () => {
     }
   });
 
+  /**
+   * LEAVING THE REPORT CANCELS THE LOOKUP.
+   *
+   * React Query hands its query function an `AbortSignal` and aborts it when the
+   * query is cancelled. Forwarding it is what makes leaving the page stop the
+   * request, and it is also what fires the route's own `close` handler, so the
+   * server stops waiting on Dropbox at the same moment the PM stops caring.
+   *
+   * The signal is captured from the request rather than read off the stub's
+   * recorded call, because `stubFetch` records url, method and body and not the
+   * signal. Without this test, dropping the argument is invisible: the component
+   * renders identically and every other assertion here passes.
+   */
+  it("aborts the lookup when the report is left", async () => {
+    let captured: AbortSignal | null | undefined;
+    stubFetch((url, init) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      captured = init?.signal;
+      return pendingForever();
+    });
+
+    const { unmount } = renderWithClient(
+      <DropboxDelivery report={delivered()} />,
+    );
+    await screen.findByText(/looking up the folder/i);
+    expect(captured).toBeInstanceOf(AbortSignal);
+    expect(captured!.aborted).toBe(false);
+
+    unmount();
+    await waitFor(() => expect(captured!.aborted).toBe(true));
+  });
+
   it("reserves the row's height before the answer arrives", async () => {
     stubFetch((url) =>
       url.includes("dropbox-folder-link") ? pendingForever() : jsonResponse({}),
@@ -623,21 +656,76 @@ describe("DropboxDelivery, the folder link", () => {
     expect(resolving.parentElement?.className).toContain("min-h-11");
   });
 
-  it("asks once per report, with the report id in the key", async () => {
-    const fetchStub = stubFetch((url) =>
+  /**
+   * A 200 THAT CARRIES NOTHING USABLE IS A FAILURE, not a success.
+   *
+   * The generated types validate nothing at runtime, so a body of `{}`, `[]` or
+   * `{ url: null }` reaches the component as a successful query with
+   * `data.url` undefined. React omits an `href` whose value is undefined, so the
+   * control still renders, still reads as the feature working, and is neither a
+   * link nor reachable by keyboard. The browser gate caught exactly this shape
+   * once, from a misplaced fixture arm answering with an empty array.
+   */
+  it.each([
+    ["an empty object", {}],
+    ["an empty array", []],
+    ["a null url", { url: null }],
+    ["an empty url", { url: "" }],
+  ])("treats a 200 carrying %s as a failure, not a link", async (_l, body) => {
+    stubFetch((url) =>
       url.includes("dropbox-folder-link")
-        ? jsonResponse({ url: LINK })
+        ? jsonResponse(body)
         : jsonResponse({}),
     );
     renderWithClient(<DropboxDelivery report={delivered()} />);
-    await screen.findByRole("link", { name: /open the jobsite folder/i });
 
-    // The generated code emits NO query-key helper for a POST, and the mutation
-    // key it does emit carries no report id, so a hand-written key without one
-    // would show this report's folder for a different report.
-    const calls = linkCalls(fetchStub);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toContain("/reports/7/dropbox-folder-link");
-    expect(calls[0].method).toBe("POST");
+    expect(
+      await screen.findByRole("button", { name: /retry/i }),
+    ).toBeInTheDocument();
+    // And emphatically NOT a link with no address.
+    expect(screen.queryByRole("link", { name: /jobsite folder/i })).toBeNull();
+    expect(document.querySelector("a:not([href])")).toBeNull();
+  });
+
+  /**
+   * TWO REPORTS UNDER ONE CLIENT, because one report proves nothing.
+   *
+   * A first version of this test rendered report 7 alone and read the request
+   * URL. That passes with the key `["dropboxFolderLink"]` and no id in it, which
+   * is precisely the bug: codegen emits no query-key helper for a POST, and the
+   * mutation key it does emit carries no id, so the second report would be
+   * served the first one's cached folder.
+   */
+  it("keys the lookup by report, so one jobsite's folder is not shown for another", async () => {
+    const fetchStub = stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      // A different address per report, so a shared cache entry is visible in
+      // the rendered href rather than only in the request count.
+      return jsonResponse({
+        url: url.includes("/reports/7/") ? LINK : `${LINK}&other=8`,
+      });
+    });
+
+    const client = createTestQueryClient();
+    const { rerenderWithClient } = renderWithClient(
+      <DropboxDelivery report={delivered()} />,
+      client,
+    );
+    const first = await screen.findByRole("link", {
+      name: /open the jobsite folder/i,
+    });
+    expect(first).toHaveAttribute("href", LINK);
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+    expect(linkCalls(fetchStub)[0].method).toBe("POST");
+
+    const eight: Report = { ...delivered(), id: 8 };
+    rerenderWithClient(<DropboxDelivery report={eight} />);
+
+    await waitFor(() => expect(linkCalls(fetchStub)).toHaveLength(2));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: /open the jobsite folder/i }),
+      ).toHaveAttribute("href", `${LINK}&other=8`),
+    );
   });
 });
