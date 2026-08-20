@@ -68,6 +68,7 @@ import {
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
+import { useCurrentUser } from "@/lib/auth";
 import {
   clearDraft,
   draftKey,
@@ -182,8 +183,45 @@ function useDraftStash(
    */
   openedAt?: OpenedAt,
 ) {
-  const key = draftKey(reportId, section);
-  const [stashed, setStashed] = useState(() => hasDraft(key));
+  /**
+   * WHO the draft belongs to, and it is FROZEN while an editor is open.
+   *
+   * `RequireAuth` has no identity boundary: `auth.tsx` renders its children the
+   * moment the probe answers with any user, so a session that changes from one
+   * person to another answers the next probe and renders THIS SAME MOUNTED
+   * TREE. That is reachable with no sign out on this tab at all, because the
+   * cookie is shared between tabs and session storage is not.
+   *
+   * With the owner read live, the effect below would then write the first
+   * person's in-memory draft under the second one's key: worse than the bug
+   * this exists to fix, because it moves the words rather than merely exposing
+   * them. Frozen at open, the key cannot move while there is anything to lose.
+   *
+   * Followed live while CLOSED, so the unsaved-work badge describes whoever is
+   * actually signed in.
+   *
+   * FREEZING ALSO CLOSES A SECOND BUG, AND NOTHING TESTS THAT ONE, because
+   * freezing makes it unreachable. `writtenAnchor` below is compared by value
+   * and not by key: if the key could change while an editor was open, it would
+   * still hold the previous owner's anchor string, the comparison would find it
+   * unchanged, and the anchor would never be written under the new key. A
+   * restored draft would then resolve to UNKNOWN_ANCHOR and the PM would get the
+   * unattributed conflict path on a draft that had a perfectly good pair. A
+   * guard for it was written, measured as dead across all 807 tests, and
+   * deleted. Reading the owner live again reintroduces both.
+   *
+   * `typeof id === "number"`, never a truthiness test. Id `0` is falsy and this
+   * app has already paid for one falsy sentinel.
+   */
+  const user = useCurrentUser();
+  const liveOwner = typeof user?.id === "number" ? user.id : null;
+  const [owner, setOwner] = useState(liveOwner);
+  useEffect(() => {
+    if (!editing && owner !== liveOwner) setOwner(liveOwner);
+  }, [editing, liveOwner, owner]);
+
+  const key = owner === null ? null : draftKey(owner, reportId, section);
+  const [stashed, setStashed] = useState(() => key !== null && hasDraft(key));
   // Serialised once, and used as the effect's dependency. Depending on the
   // draft object itself would re-run this on every render, because it gets a
   // new identity each time.
@@ -199,7 +237,25 @@ function useDraftStash(
   const writtenAnchor = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!editing) return;
+    // No owner: read nothing and write nothing. The session expiring reaches
+    // this branch, which is the one path this module exists for, so it must not
+    // fall through to the clear below.
+    //
+    // Worth knowing before anybody "hardens" this: the early return is not what
+    // stops a delete here, the TYPE is. `key` is null, and every function in
+    // draft-stash takes a string, so there is no reachable mutation of this
+    // branch that removes anything. It is written as its own return for
+    // legibility, and no test can prove it, because there is nothing to prove.
+    if (key === null) return;
+    // Not editing is the REMOUNT guard, not an unmount one: unmount does not run
+    // this body at all. On a fresh mount `dirty` is false, so falling through
+    // would clear a stored draft on the first commit. What it must still do is
+    // resync the badge, because the state initialiser above ran once and a key
+    // that arrived later would otherwise never be reflected.
+    if (!editing) {
+      setStashed(hasDraft(key));
+      return;
+    }
     if (dirty) {
       // The draft goes in BARE, in the shape every previous build wrote and
       // reads. The anchor is a separate key, so a rollback reads a draft it
@@ -252,11 +308,18 @@ function useDraftStash(
      * resolves to `UNKNOWN_ANCHOR` inside `readStash`, never to now.
      */
     restore<T>(fallback: T, live: OpenedAt): StashedDraft<T> {
+      if (key === null) return { draft: fallback, openedAt: live };
       return readStash<T>(key) ?? { draft: fallback, openedAt: live };
     },
-    /** Called on a successful save and on an explicit discard. */
+    /**
+     * Called on a successful save and on an explicit discard.
+     *
+     * Every call site is a MUTATION-level handler, which matters: React Query
+     * drops per-call `mutate(_, {onSuccess})` callbacks when the observer
+     * unmounts, and these must not be droppable.
+     */
     forget() {
-      clearDraft(key);
+      if (key !== null) clearDraft(key);
       writtenAnchor.current = null;
       setStashed(false);
     },
@@ -1335,7 +1398,15 @@ export function SummaryEditor({ report }: { report: Report }) {
   const fieldId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     // Both halves come out of the same call, so restored text can never be
@@ -1430,7 +1501,15 @@ export function ActionItemsEditor({ report }: { report: Report }) {
   const itemsId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     // A report the model gave no action items opened an editor with no fields
@@ -1602,7 +1681,15 @@ export function ReportDetailsEditor({ report }: { report: Report }) {
   const statusId = useId();
   const { firstFieldRef, editButtonRef } = useSectionFocus(editing);
   const { mutate, isPending, isError, isSuccess, error, reset, reload } =
-    useReportEdit(report.id, () => setEditing(false));
+    useReportEdit(report.id, () => {
+      // A save that LANDED means the stash is holding text the server now has.
+      // Left behind it shows an unsaved-work badge for the life of the tab and
+      // reopening restores the pre-save draft over the stored value. Not in the
+      // effect's clear: this must not fire when the save FAILED, which is the
+      // whole reason the stash exists.
+      stash.forget();
+      setEditing(false);
+    });
 
   const open = () => {
     const restored = stash.restore(
@@ -2106,6 +2193,10 @@ export function FindingEditor({
               : null,
           );
           queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+          // Same rule as the three section editors: a save that landed clears
+          // the stash, a save that failed keeps it. This editor saves through a
+          // different hook, which is why the call is here rather than shared.
+          stash.forget();
           setEditing(false);
         },
       },
