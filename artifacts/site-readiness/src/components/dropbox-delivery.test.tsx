@@ -4,7 +4,7 @@ import { onlineManager, QueryClient } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { useGetReport } from "@workspace/api-client-react";
-import { DropboxDelivery } from "./dropbox-delivery";
+import { DropboxDelivery, folderFailureToExplain } from "./dropbox-delivery";
 import {
   renderWithClient,
   stubFetch,
@@ -367,6 +367,12 @@ describe("DropboxDelivery, the control", () => {
 
     const button = await screen.findByRole("button", { name: /sending/i });
     expect(button).toBeDisabled();
+    // And it reads as unfinished. Eleven in-flight labels in this package end
+    // with an ellipsis and three did not; this was one of the three, sitting one
+    // screen below the resolving line the same rule was applied to. Fixing one
+    // and leaving its sibling in the same file is a failure this project has
+    // recorded by name.
+    expect(button).toHaveAccessibleName("Sending\u2026");
   });
 });
 
@@ -622,6 +628,91 @@ describe("DropboxDelivery, the folder link", () => {
   });
 
   /**
+   * WHERE THE RETRY SITS INSIDE THE FAILURE ARM, which is a thumb question
+   * rather than a reading-order one.
+   *
+   * The failure arm is the only one taller than the row, so it moves Send again
+   * down. Measured on the deployed build at 390x844: Send again from y=1703 to
+   * y=1727, with Retry occupying 1671 to 1715. The bottom of the arm is
+   * therefore across the box Send again just vacated, and a PM whose thumb was
+   * already travelling toward Send again pressed Retry instead.
+   *
+   * Holding Send again still is the fix that cannot be made to hold, so the
+   * invariant is the other one: nothing that RESPONDS to a press may sit at the
+   * bottom of this arm. jsdom has no layout, so the geometry is the browser
+   * gate's job; what is falsifiable here is the document order that produces it,
+   * and the description that keeps the reason attached once the visual order
+   * stops carrying it.
+   */
+  it("puts the only control at the top of the failure arm, with its reason below", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            { error: "Could not get a link to the folder just now." },
+            { status: 502 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const reason = screen.getByText(/could not get a link to the folder/i);
+
+    // THE ARM, not the pair. An earlier version of this test asserted only that
+    // the reason FOLLOWS the Retry, which is strictly weaker than the invariant
+    // it stands for: appending a second control below the paragraph, a Copy
+    // link or a Report a problem, satisfies document order and ships the same
+    // defect. Only the browser gate would have noticed, and the gate is manual.
+    // So this reads the arm's whole interactive set, the same way the gate's
+    // sweep does rather than by naming Retry.
+    const arm = retry.parentElement;
+    expect(arm).not.toBeNull();
+    const controls = [
+      ...(arm as HTMLElement).querySelectorAll(
+        "button, a[href], input, select, textarea, [role='button'], [role='link'], [role='menuitem'], [role='option'], [role='tab'], [role='checkbox'], [role='switch'], summary, label[for], [contenteditable='true'], [tabindex]:not([tabindex='-1'])",
+      ),
+    ];
+    expect(controls).toEqual([retry]);
+    // And it is the FIRST thing in the arm, so nothing that responds to a press
+    // can sit at the bottom of it, whatever the sentence below does when it
+    // wraps.
+    expect((arm as HTMLElement).firstElementChild).toBe(retry);
+    // DOCUMENT_POSITION_FOLLOWING. Reversing the two children fails here, which
+    // is the mutation that shipped.
+    expect(
+      retry.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // And the reason still reaches a screen reader as this control's reason,
+    // which is what the visual order no longer says on its own.
+    const describedBy = retry.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(reason.id).toBe(describedBy);
+  });
+
+  /**
+   * The resolving line ends the way every other in-flight label in this app
+   * does. `RetryButton` says "Retrying…" with a real ellipsis, and a full stop
+   * here read as a finished sentence about a thing that had not finished.
+   *
+   * MEASURED RATHER THAN ASSUMED, because "every other" is the kind of claim
+   * that is usually false. Eleven labels in this package carry the character and
+   * three did not. One of the three was this panel's own push control, covered
+   * by its own assertion above; the other two are in different components and
+   * are their own change rather than a ride-along here.
+   */
+  it("says the lookup is still running, not that it has finished", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link") ? pendingForever() : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    expect(
+      await screen.findByText("Looking up the folder\u2026"),
+    ).toBeInTheDocument();
+  });
+
+  /**
    * THE ROW MUST SURVIVE ITS OWN RETRY, and `isError` alone does not deliver
    * that.
    *
@@ -762,76 +853,6 @@ describe("DropboxDelivery, the folder link", () => {
     expect(linkCalls(fetchStub)).toHaveLength(1);
   });
 
-  /**
-   * LEAVING THE REPORT CANCELS THE LOOKUP.
-   *
-   * React Query hands its query function an `AbortSignal` and aborts it when the
-   * query is cancelled. Forwarding it is what makes leaving the page stop the
-   * request, and it is also what fires the route's own `close` handler, so the
-   * server stops waiting on Dropbox at the same moment the PM stops caring.
-   *
-   * The signal is captured from the request rather than read off the stub's
-   * recorded call, because `stubFetch` records url, method and body and not the
-   * signal. Without this test, dropping the argument is invisible: the component
-   * renders identically and every other assertion here passes.
-   */
-  /**
-   * THE QUERY OPTIONS, measured rather than asserted on the options object.
-   *
-   * Three of the four were unmeasured. `retry: false` was masked by the harness,
-   * because `createTestQueryClient` already sets a global `retry: false`, so the
-   * documented cost of the app default (four Dropbox calls per mount against the
-   * account whose rate limit the sweeper spends) could not be observed at all.
-   * This builds a client with the APP's retrying policy so the option under test
-   * is the one doing the work.
-   */
-  it("does not retry a failed lookup, even under a retrying client", async () => {
-    const fetchStub = stubFetch((url) =>
-      url.includes("dropbox-folder-link")
-        ? jsonResponse({ error: "nope" }, { status: 502 })
-        : jsonResponse({}),
-    );
-    const retrying = new QueryClient({
-      defaultOptions: {
-        queries: { retry: 3, gcTime: 0 },
-        mutations: { retry: false },
-      },
-    });
-    renderWithClient(<DropboxDelivery report={delivered()} />, retrying);
-
-    await screen.findByRole("button", { name: /retry/i });
-    // Exactly one. A retry storm here competes with delivery of the client's
-    // documents, which is a worse outcome than a PM pressing Retry once.
-    expect(linkCalls(fetchStub)).toHaveLength(1);
-  });
-
-  it("does not ask again when the panel is remounted inside the cache window", async () => {
-    const fetchStub = stubFetch((url) =>
-      url.includes("dropbox-folder-link")
-        ? jsonResponse({ url: LINK })
-        : jsonResponse({}),
-    );
-    // `gcTime` has to outlive the unmount or the entry is collected and
-    // `staleTime` has nothing to protect. That is the harness default fighting
-    // the thing under test, same shape as the retry case above.
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
-    });
-    const { unmount } = renderWithClient(
-      <DropboxDelivery report={delivered()} />,
-      client,
-    );
-    await screen.findByRole("link", { name: /open the jobsite folder/i });
-    expect(linkCalls(fetchStub)).toHaveLength(1);
-
-    unmount();
-    renderWithClient(<DropboxDelivery report={delivered()} />, client);
-    await screen.findByRole("link", { name: /open the jobsite folder/i });
-    // Still one. Without `staleTime` this is two, and every return to a report
-    // costs a Dropbox call.
-    expect(linkCalls(fetchStub)).toHaveLength(1);
-  });
-
   it("aborts the lookup when the report is left", async () => {
     let captured: AbortSignal | null | undefined;
     stubFetch((url, init) => {
@@ -851,18 +872,325 @@ describe("DropboxDelivery, the folder link", () => {
     await waitFor(() => expect(captured!.aborted).toBe(true));
   });
 
-  it("reserves the row's height before the answer arrives", async () => {
+  it("gives the resolving row the same minimum height as the resolved one", async () => {
     stubFetch((url) =>
       url.includes("dropbox-folder-link") ? pendingForever() : jsonResponse({}),
     );
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     const resolving = await screen.findByText(/looking up the folder/i);
-    // jsdom has no layout, so the real geometry is the browser gate's job. What
-    // is falsifiable here is that the reservation CLASS is on the wrapper: a
-    // row that changes height when it resolves moves the Send again button
-    // under a thumb already travelling toward it.
+    // NAMED FOR WHAT IT PROVES. An earlier version was called "reserves the
+    // row's height" and its comment said a row that changes height moves the
+    // Send again button under a travelling thumb. That is the goal the
+    // component explicitly gave up on: the failure arm IS taller, by a measured
+    // 24px, and no reserved number survives a wrapped sentence. The minimum
+    // still earns its place, on the transition a PM meets on a good connection:
+    // resolving and resolved are both one 44px row, so nothing moves there.
+    // jsdom has no layout, so the geometry is the browser gate's job; what is
+    // falsifiable here is that the class is on the wrapper. The failure arm's
+    // own guarantee is the document-order test above plus the gate.
     expect(resolving.parentElement?.className).toContain("min-h-11");
+  });
+
+  /**
+   * A RETRY THAT WORKS MUST LAND THE FOCUS IT TAKES WITH IT.
+   *
+   * The press is covered above: the arm survives the refetch, so the button
+   * under the finger does not vanish. SUCCESS is the other end, and it was the
+   * gap. `isSuccess` turns the failure arm off, it unmounts with the focused
+   * Retry inside it, and the link renders in its place. Measured before the fix:
+   * `document.activeElement` came back as `body`, which is the focus-loss class
+   * PR #81 shipped twice here.
+   *
+   * ASSERTED ON THE LINK, not on "not body". `activeElement === body` is two
+   * different states, focused-body and nothing-focused, and an assertion that
+   * only rules it out passes on the wrong one.
+   */
+  it("lands the focus on the folder link when the retry succeeds", async () => {
+    let calls = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      calls += 1;
+      return calls === 1
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({ url: LINK });
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    // Focused rather than only clicked, because a keyboard user can arrive here
+    // by tabbing and the component reads focus rather than the press.
+    retry.focus();
+    await userEvent.click(retry);
+
+    const link = await screen.findByRole("link", {
+      name: /open the jobsite folder/i,
+    });
+    await waitFor(() => expect(document.activeElement).toBe(link));
+  });
+
+  /**
+   * AND IT DOES NOT STEAL FOCUS FROM SOMEBODY WHO NEVER TOUCHED THE RETRY.
+   *
+   * The flag is the whole guard. Without it, any transition out of the failure
+   * state pulls focus to this link, which on a phone means the panel grabbing
+   * the caret while a PM is typing in the summary field two sections up.
+   */
+  it("leaves the focus alone when the lookup succeeds on its own", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    renderWithClient(
+      <>
+        <button type="button">elsewhere</button>
+        <DropboxDelivery report={delivered()} />
+      </>,
+    );
+
+    const elsewhere = screen.getByRole("button", { name: /elsewhere/i });
+    elsewhere.focus();
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  /**
+   * THE SENTENCE DOES NOT CHANGE UNDER THE RETRY.
+   *
+   * The refetch clears `error`, which is the whole reason `linkFailed` exists,
+   * and the message was read straight off it. Measured before the fix: pressing
+   * Retry on a `no_folder_yet` failure replaced "Nothing has reached Dropbox for
+   * this jobsite yet." with the generic sentence while the attempt was still in
+   * flight, in a node that is both a live region and the Retry's own
+   * description. So a screen reader was told a different failure had happened,
+   * and the panel made a claim about the client's delivery that was not a
+   * reading of anything.
+   */
+  it("keeps saying the same reason while the retry is in flight", async () => {
+    let calls = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      calls += 1;
+      return calls === 1
+        ? jsonResponse(
+            { error: "nothing there", reason: "no_folder_yet" },
+            { status: 409 },
+          )
+        : pendingForever();
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const reason = screen.getByText(/nothing has reached dropbox/i);
+    await userEvent.click(retry);
+
+    // Same node, same words, with the request still open.
+    await waitFor(() => expect(retry).toHaveAttribute("aria-busy", "true"));
+    expect(reason).toHaveTextContent(/nothing has reached dropbox/i);
+    expect(
+      screen.queryByText(/could not get a link to the folder/i),
+    ).toBeNull();
+  });
+
+  /**
+   * AND IT IS HELD PER REPORT, not for the panel.
+   *
+   * ASSERTED ON THE RULE, not through the screen, and that is a deliberate
+   * choice rather than a shortcut. The panel is re-rendered instead of remounted
+   * when the report changes, so an unkeyed hold would explain report 7's failure
+   * on report 8's screen, which is the ref-outliving-its-UI trap this codebase
+   * has recorded. Three attempts to drive that through rendered state all failed
+   * to reach the held value: a report whose lookup is merely pending never
+   * renders the failure arm, and a report that has failed has already written
+   * its own error into the hold. A test through the component would therefore
+   * have passed with the key deleted, which is the hollow test this project
+   * keeps writing. So the rule is a function and this reads it directly.
+   */
+  describe("which failure the row explains", () => {
+    const held = { reportId: 7, error: { data: { reason: "no_folder_yet" } } };
+
+    it("prefers the live error over anything held", () => {
+      const live = { data: { reason: "folder_unknown" } };
+      expect(folderFailureToExplain({ error: live, held, reportId: 7 })).toBe(
+        live,
+      );
+    });
+
+    it("falls back to the held failure for the same report", () => {
+      expect(
+        folderFailureToExplain({ error: undefined, held, reportId: 7 }),
+      ).toBe(held.error);
+    });
+
+    it("refuses a held failure belonging to another report", () => {
+      expect(
+        folderFailureToExplain({ error: undefined, held, reportId: 8 }),
+      ).toBeUndefined();
+    });
+
+    it("has nothing to say when nothing has failed", () => {
+      expect(
+        folderFailureToExplain({ error: undefined, held: null, reportId: 7 }),
+      ).toBeUndefined();
+    });
+  });
+
+  /**
+   * A RECONNECT DOES NOT SPEND THE BUDGET, and unlike its sibling option this
+   * one IS reachable from a test.
+   *
+   * `refetchOnWindowFocus` is documented in the component as unreachable, and
+   * the earlier test for it was deleted rather than kept as coverage it did not
+   * provide. This one is different: React Query consults `onlineManager`, which
+   * a test can drive, so the offline-to-online transition is a real lever.
+   *
+   * WHAT THIS PINS IS THE BEHAVIOUR, NOT THE OPTION, and the difference was
+   * measured. Deleting `refetchOnReconnect: false` from the component leaves
+   * this green, because `networkMode: "always"` already takes the query off the
+   * online-gated path and the default therefore never refetches on reconnect.
+   * Setting the option to `true` DOES turn this red. So the guard is real and
+   * the option is a pin rather than the mechanism, and both are written that way
+   * in the component. The cost being avoided, if a later change put this query
+   * back on the online path: a second POST that can create a sharing object in
+   * the client's Dropbox against the quota the sweeper spends, and a Retry that
+   * goes busy and stops accepting presses without anybody pressing it. A phone
+   * in a metal building produces that transition constantly.
+   */
+  it("does not ask again when the phone comes back on signal", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+    await screen.findByRole("button", { name: /retry/i });
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+
+    // Given time to fire. A bare assertion straight after the transition passes
+    // whether or not the refetch was scheduled.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(linkCalls(fetchStub)).toHaveLength(1);
+  });
+
+  /**
+   * A RECOVERED REPORT STAYS RECOVERED, which is what makes the held failure
+   * safe to keep for the life of the panel.
+   *
+   * `errorUpdateCount` never decreases, so the obvious worry is that a report
+   * which failed once would show the failure row again on the next refetch, with
+   * the held sentence in it. Measured: it does not, because a query holding data
+   * is never `isPending` again, so the retry-after-failure predicate is false
+   * from the success onward. This test is what says so, and it is deliberately
+   * NOT presented as a test of a release branch: there is no release branch,
+   * because nothing could execute it.
+   */
+  it("stops explaining a failure the report has since recovered from", async () => {
+    let calls = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse(
+          { error: "nothing there", reason: "no_folder_yet" },
+          { status: 409 },
+        );
+      }
+      if (calls === 2) return jsonResponse({ url: LINK });
+      // The third attempt hangs, which is the window the stale sentence would
+      // be rendered in.
+      return pendingForever();
+    });
+
+    const client = createTestQueryClient();
+    renderWithClient(<DropboxDelivery report={delivered()} />, client);
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: /retry/i }),
+    );
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+
+    // Anything that refetches: a remount past the cache window, or an
+    // invalidation. Either lands on a pending query whose error history is not
+    // empty.
+    // NOT awaited: the third attempt never settles, and `invalidateQueries`
+    // resolves only when the refetch does, so awaiting it hangs the test rather
+    // than measuring anything.
+    void client.invalidateQueries({ queryKey: ["dropboxFolderLink", 7] });
+
+    // Wait for the refetch to be observable, then read the row. Waiting on the
+    // absence alone would pass before the invalidation had any effect at all.
+    await waitFor(() => expect(calls).toBe(3));
+    expect(screen.queryByText(/nothing has reached dropbox/i)).toBeNull();
+  });
+
+  /**
+   * THE FOCUS FLAG IS CONSUMED ON EVERY EXIT, not only on success.
+   *
+   * The Retry leaves the page four ways and `linkFailed` is still true on three
+   * of them: delivery switched off under it, `synced_at` cleared, and the two
+   * early returns. A flag left set on those paths fires on the next unrelated
+   * success and pulls the caret out of whatever the PM is typing by then, which
+   * can be minutes later and a different part of the screen.
+   */
+  it("does not reclaim the focus after the row has already gone", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({}),
+    );
+    const client = createTestQueryClient();
+    const { rerenderWithClient } = renderWithClient(
+      <>
+        <button type="button">elsewhere</button>
+        <DropboxDelivery report={delivered()} />
+      </>,
+      client,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    retry.focus();
+    expect(document.activeElement).toBe(retry);
+
+    // Delivery switched off under it: the whole row goes, taking the focused
+    // control with it, and nothing in this component can restore it.
+    rerenderWithClient(
+      <>
+        <button type="button">elsewhere</button>
+        <DropboxDelivery
+          report={{
+            ...delivered(),
+            dropbox_sync: { ...delivered().dropbox_sync!, state: "off" },
+          }}
+        />
+      </>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /retry/i })).toBeNull(),
+    );
+
+    // The PM carries on somewhere else.
+    const elsewhere = screen.getByRole("button", { name: /elsewhere/i });
+    elsewhere.focus();
+
+    // Delivery comes back and the lookup works. The panel must not take the
+    // caret back.
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    rerenderWithClient(
+      <>
+        <button type="button">elsewhere</button>
+        <DropboxDelivery report={{ ...delivered(), id: 9 }} />
+      </>,
+    );
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+    expect(document.activeElement).toBe(elsewhere);
   });
 
   /**

@@ -323,6 +323,20 @@ const REPORTS = [
   },
 ];
 
+// The pushable delivery state, NAMED because two places need it: the fixture
+// below starts here, and the folder-link failure section has to put it back.
+// That section runs after the push, which leaves the row queued and the control
+// natively disabled, and an invariant about where a control sits is worth
+// nothing when measured on a control nobody can press.
+const DROPBOX_SYNC_PUSHABLE = {
+  state: "stuck",
+  synced_at: "2026-07-14T11:00:00Z",
+  has_stale_copy: true,
+  next_attempt_at: null,
+  can_push: true,
+  push_unavailable_reason: null,
+};
+
 // The detail page's own fixture, mutable so a PATCH can be seen to land. The
 // finding's id and display_order differ on purpose: a control that edits the
 // wrong finding is invisible when both are 1.
@@ -372,14 +386,7 @@ let REPORT_DETAIL = {
   // `stuck` is the ONLY state with can_push true, so it is the only one from
   // which the push control can be exercised at all. next_attempt_at is null
   // because the spec requires that on this state.
-  dropbox_sync: {
-    state: "stuck",
-    synced_at: "2026-07-14T11:00:00Z",
-    has_stale_copy: true,
-    next_attempt_at: null,
-    can_push: true,
-    push_unavailable_reason: null,
-  },
+  dropbox_sync: DROPBOX_SYNC_PUSHABLE,
 };
 
 // The state the push flips REPORT_DETAIL into. synced_at is deliberately
@@ -410,19 +417,28 @@ const patchRequests = [];
 const createRequests = [];
 
 /**
- * Two failures this fixture can be told to produce on demand.
+ * Three failures this fixture can be told to produce on demand.
  *
- * Both are states a PM reaches on a jobsite and neither can be measured in
- * jsdom, because both are about where a person is looking on a 390px screen.
+ * All three are states a PM reaches on a jobsite and none can be measured in
+ * jsdom, because all three are about where a person is looking on a 390px
+ * screen.
  *
  * `rejectNextPhoto` makes the server refuse an uploaded photo (card 86bb9ap6n).
  * `failReportGet` makes a REFRESH of an already loaded report fail, which is
  * what a weak signal does when the app refetches on regaining focus (card
  * 86bbeuwkm). The first load must still succeed, or there is nothing on screen
  * to keep and the assertion becomes one about the error page instead.
+ * `failFolderLink` makes the folder-link lookup fail, which is the arm that
+ * changes the panel's HEIGHT and therefore where the recovery control below it
+ * sits. It shipped unmeasured and shipped wrong, so it is a third failure this
+ * fixture can produce rather than a state nobody looks at. It carries the status
+ * and body rather than being a bare flag, because the panel's copy is keyed off
+ * the server's `reason` and the three reasons produce three differently shaped
+ * arms.
  */
 let rejectNextPhoto = false;
 let failReportGet = false;
+let failFolderLink = false;
 
 const browser = await playwright.chromium.launch({ executablePath });
 const ctx = await browser.newContext({
@@ -444,20 +460,29 @@ const errors = [];
 /**
  * Console noise this gate CAUSES on purpose, and must not then report.
  *
- * Two checks now drive the fixture into failing on purpose: a photo the server
- * refuses (400) and a refresh that fails (500). Chromium logs a "Failed to load
- * resource" line for each, so the console would be dirty by design and the
- * "no console errors" check would fail for a reason that is not a defect.
+ * Three checks now drive the fixture into failing on purpose: a photo the
+ * server refuses (400), a refresh that fails (500), and a folder-link lookup
+ * that fails (502). Chromium logs a "Failed to load resource" line for each, so
+ * the console would be dirty by design and the "no console errors" check would
+ * fail for a reason that is not a defect.
  *
  * Matched narrowly, by status, rather than by dropping "Failed to load
  * resource" wholesale: an unexpected 404 on a real asset is exactly what that
- * check exists to catch, and a broad filter would swallow it. Whether these two
+ * check exists to catch, and a broad filter would swallow it. Whether these
  * failures were HANDLED is asserted by the checks around them, not here.
+ *
+ * AND EACH WINDOW CARRIES ITS OWN STATUS, which the earlier one union did not.
+ * A single pattern covering every deliberate status excuses all of them for the
+ * duration of any window, so an unexpected 502 arriving inside the photo window
+ * (which only ever asks for a 400) was invisible. The window declares what it
+ * expects and nothing else is forgiven.
  */
-const DELIBERATE_FAILURES =
-  /Failed to load resource: the server responded with a status of (400|500)/;
+const deliberateFailurePattern = (statuses) =>
+  new RegExp(
+    `Failed to load resource: the server responded with a status of (${statuses.join("|")})`,
+  );
 /**
- * Whether a deliberate failure window is open, LATCHED rather than read live.
+ * Which deliberate failure window is open, LATCHED rather than read live.
  *
  * Scoping the suppression to the windows that cause the failures is the point:
  * filtering by status alone hid every 400 and 500 for the entire journey, so a
@@ -470,22 +495,27 @@ const DELIBERATE_FAILURES =
  * that gap. Raised by the testing specialist, then by CodeRabbit, which is the
  * half that spotted the race.
  */
-let deliberateWindowOpen = false;
-const openDeliberateWindow = () => {
-  deliberateWindowOpen = true;
+let deliberateWindow = null;
+const openDeliberateWindow = (...statuses) => {
+  if (statuses.length === 0) {
+    throw new Error(
+      "openDeliberateWindow needs the status codes this window expects; a window with no pattern forgives everything.",
+    );
+  }
+  deliberateWindow = deliberateFailurePattern(statuses);
 };
 const closeDeliberateWindow = async () => {
   // Waits on the transport rather than on the app, which is what a fixed delay
   // is actually for: console events already in flight land while the latch is
   // still open.
   await new Promise((resolve) => setTimeout(resolve, 250));
-  deliberateWindowOpen = false;
+  deliberateWindow = null;
 };
 page.on(
   "console",
   (m) =>
     m.type() === "error" &&
-    !(deliberateWindowOpen && DELIBERATE_FAILURES.test(m.text())) &&
+    !(deliberateWindow && deliberateWindow.test(m.text())) &&
     errors.push(m.text()),
 );
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -618,6 +648,18 @@ await page.route("**/api/**", (route) => {
     route.request().method() === "POST" &&
     url.pathname === "/api/reports/12/dropbox-folder-link"
   ) {
+    // The SHAPE comes from the caller, because the panel keys its copy off the
+    // server's `reason` and never off the status, and the three reasons produce
+    // three different arms: a one-line sentence with a Retry, a longer sentence
+    // that wraps, and one that offers no Retry at all because no retry can help.
+    // A single hardcoded failure here measured only the shortest of the three.
+    if (failFolderLink) {
+      return route.fulfill({
+        status: failFolderLink.status,
+        contentType: "application/json",
+        body: JSON.stringify(failFolderLink.body),
+      });
+    }
     return json({ url: DROPBOX_FOLDER_URL });
   }
 
@@ -1927,6 +1969,353 @@ check(
   );
 }
 
+{
+  // THE FOLDER LINK'S FAILURE ARM, which is the one that shipped wrong.
+  //
+  // This arm is taller than the row, so it moves the recovery control below it
+  // down, and the version that shipped put its Retry at the BOTTOM: measured on
+  // the deployed build, Send again went from y=1703 to y=1727 while Retry
+  // occupied 1671 to 1715, so Retry lay across the box Send again had just
+  // vacated. A thumb already travelling toward Send again pressed Retry.
+  //
+  // WHY IT WAS MISSED, stated correctly, because the first version of this
+  // comment claimed the other two arms had been measured and only one had. The
+  // RESOLVED arm was measured before release. The resolving arm was not, and
+  // still is not by this section: the fixture answers the folder-link POST
+  // immediately, so that arm is never on screen long enough to read. The
+  // component's claim that resolving and resolved are the same 44px row is
+  // pinned by the vitest sibling, on the class rather than on the geometry.
+  //
+  // The invariant asserted here is NOT that Send again holds still. That cannot
+  // be made to hold: the arm's height is a wrapped sentence, so any reserved
+  // number is right at one width and wrong at the next. It is that nothing which
+  // responds to a press sits at the bottom of this arm, which holds at any width
+  // and for any message. That is a claim about the ARM's own growth and not
+  // about absolute position; the component records the bound and why the
+  // stronger version is false.
+  //
+  // MEASURED IN THE STATE WHERE THE DEFECT IS POSSIBLE. The section above ends
+  // by pressing Send again, which leaves the fixture queued and the control
+  // natively disabled, and an unpressable control cannot be mis-tapped: the
+  // whole invariant would have been asserted about a button nobody can reach.
+  // So the sync goes back to the pushable shape first.
+  //
+  // Every reading is taken on its own navigation, which is the only way to reach
+  // this arm at all: the resolved query is fresh for ten minutes and no
+  // interaction on the page can make it fail. Two things make readings from
+  // different navigations comparable, and both are asserted rather than assumed:
+  // the scroll offset, and an anchor box above the row.
+  REPORT_DETAIL = { ...REPORT_DETAIL, dropbox_sync: DROPBOX_SYNC_PUSHABLE };
+
+  const PANEL_ANCHOR = "section:has([data-dropbox-push]) h2";
+  const readPanel = async () => {
+    const box = (locator) => locator.boundingBox().catch(() => null);
+    return {
+      scrollY: await page.evaluate(() => window.scrollY),
+      anchor: await box(page.locator(PANEL_ANCHOR)),
+      push: await box(page.locator("[data-dropbox-push]")),
+      link: await box(
+        page.getByRole("link", { name: /open the jobsite folder/i }),
+      ),
+      retry: await box(page.getByRole("button", { name: /^retry$/i })),
+      row: await box(
+        page
+          .locator("[data-dropbox-push]")
+          .locator("..")
+          .locator("..")
+          .locator("div.min-h-11"),
+      ),
+    };
+  };
+
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+  await page
+    .getByRole("link", { name: /open the jobsite folder/i })
+    .waitFor({ state: "visible", timeout: 5000 })
+    .catch(() => {});
+  const resolved = await readPanel();
+
+  check(
+    "the resolved row was measured at all, before anything is compared to it",
+    Boolean(resolved.link && resolved.push && resolved.anchor && resolved.row),
+    `(link=${resolved.link ? "yes" : "NO"}, push=${resolved.push ? "yes" : "NO"}, anchor=${resolved.anchor ? "yes" : "NO"}, row=${resolved.row ? "yes" : "NO"})`,
+  );
+
+  // THREE SHAPES, because the arm has three and only one of them was measured.
+  // The generic sentence is the shortest and fits one line; `no_folder_yet` is
+  // longer and wraps, which is the case the component's argument against a
+  // reserved height rests on and which nothing exercised; `folder_unknown`
+  // renders NO Retry at all, so the arm is text only and the recovery control
+  // should not move by a single pixel.
+  const SHAPES = [
+    {
+      label: "the generic failure",
+      body: { error: "Dropbox did not answer." },
+      status: 502,
+      sentence: /could not get a link to the folder/i,
+      expectRetry: true,
+    },
+    {
+      label: "the longer sentence that wraps",
+      body: { error: "nothing there", reason: "no_folder_yet" },
+      status: 409,
+      sentence: /nothing has reached dropbox/i,
+      expectRetry: true,
+    },
+    {
+      label: "the failure that can never clear",
+      body: { error: "cannot work out the folder", reason: "folder_unknown" },
+      status: 409,
+      sentence: /folder link is not available/i,
+      expectRetry: false,
+    },
+  ];
+
+  for (const shape of SHAPES) {
+    failFolderLink = { status: shape.status, body: shape.body };
+    openDeliberateWindow(shape.status);
+    await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+    await page
+      .getByText(shape.sentence)
+      .waitFor({ state: "visible", timeout: 5000 })
+      .catch(() => {});
+    const failed = await readPanel();
+    const reason = await page
+      .getByText(shape.sentence)
+      .boundingBox()
+      .catch(() => null);
+
+    check(
+      `${shape.label}: the panel above the row did not move, so the two readings compare`,
+      Boolean(
+        resolved.anchor &&
+        failed.anchor &&
+        resolved.scrollY === 0 &&
+        failed.scrollY === 0 &&
+        Math.abs(resolved.anchor.y - failed.anchor.y) < 1,
+      ),
+      `(anchor ${resolved.anchor?.y?.toFixed(0)} -> ${failed.anchor?.y?.toFixed(0)}, scroll ${resolved.scrollY} -> ${failed.scrollY})`,
+    );
+
+    check(
+      `${shape.label}: the reason is on screen and inside the panel`,
+      Boolean(
+        reason &&
+        reason.height > 0 &&
+        reason.x >= 0 &&
+        reason.x + reason.width <= VIEWPORT.width,
+      ),
+      reason
+        ? `(${reason.width.toFixed(0)}x${reason.height.toFixed(0)} at x=${reason.x.toFixed(0)}, ${Math.round(reason.height / 16)} line(s))`
+        : "(not found)",
+    );
+
+    if (shape.expectRetry) {
+      check(
+        `${shape.label}: the Retry is a full-size target that fits the width`,
+        Boolean(
+          failed.retry &&
+          failed.retry.height >= MIN_TOUCH_TARGET_PX - SUBPIXEL_TOLERANCE_PX &&
+          failed.retry.x >= 0 &&
+          failed.retry.x + failed.retry.width <= VIEWPORT.width,
+        ),
+        failed.retry
+          ? `(${failed.retry.width.toFixed(0)}x${failed.retry.height.toFixed(1)} at x=${failed.retry.x.toFixed(0)})`
+          : "(not found)",
+      );
+
+      // The positive half of the design: the control inherits the position the
+      // resolved link held, so a thumb reaching for the link finds a control
+      // where it expected one. Two pixels rather than equality, because both
+      // boxes are fractional.
+      check(
+        `${shape.label}: the Retry takes the position the folder link had`,
+        Boolean(
+          failed.retry &&
+          resolved.link &&
+          reason &&
+          Math.abs(failed.retry.y - resolved.link.y) < 2 &&
+          failed.retry.y < reason.y,
+        ),
+        failed.retry && resolved.link && reason
+          ? `(retry y=${failed.retry.y.toFixed(0)}, link y=${resolved.link.y.toFixed(0)}, reason y=${reason.y.toFixed(0)})`
+          : "(not found)",
+      );
+    } else {
+      check(
+        `${shape.label}: offers no control at all, so nothing can move under a thumb`,
+        failed.retry === null,
+        failed.retry ? "(a Retry is present)" : "(none, as designed)",
+      );
+      check(
+        `${shape.label}: leaves the recovery control exactly where it was`,
+        Boolean(
+          resolved.push &&
+          failed.push &&
+          Math.abs(failed.push.y - resolved.push.y) < 1,
+        ),
+        resolved.push && failed.push
+          ? `(${resolved.push.y.toFixed(0)} -> ${failed.push.y.toFixed(0)})`
+          : "(not found)",
+      );
+    }
+
+    // THE DISPLACEMENT EQUALS THE ROW'S OWN GROWTH, which is the falsifiable
+    // form of what an earlier version of this section asserted. That version
+    // read `failedPush.y >= resolvedPush.y`, which cannot fail: the row floors
+    // at 44px and the failure arm is never shorter, so the control can only move
+    // down, and the check passed identically on the implementation that shipped
+    // the defect. This one goes red if anything ELSE in the panel starts moving.
+    check(
+      `${shape.label}: the recovery control moved by the row's growth and nothing else`,
+      Boolean(
+        resolved.push &&
+        failed.push &&
+        resolved.row &&
+        failed.row &&
+        Math.abs(
+          failed.push.y -
+            resolved.push.y -
+            (failed.row.height - resolved.row.height),
+        ) < 1,
+      ),
+      resolved.push && failed.push && resolved.row && failed.row
+        ? `(push +${(failed.push.y - resolved.push.y).toFixed(0)}px, row +${(failed.row.height - resolved.row.height).toFixed(0)}px)`
+        : "(not found)",
+    );
+
+    // THE SWEEP, and it reports what it EXAMINED rather than only what it found.
+    // A bare `length === 0` reads the same whether the layout is right, the
+    // selector list matched nothing, the two rects are in different frames, or
+    // the evaluate ran against a page with no panel on it. So the unfiltered set
+    // is measured first and has to contain the push control, which necessarily
+    // overlaps its own old box whenever it moved by less than its height. That is
+    // the live recorder this check needs to mean anything.
+    const sweep = await page.evaluate((vacated) => {
+      const overlaps = (r) =>
+        r.width > 0 &&
+        r.height > 0 &&
+        r.top < vacated.y + vacated.height &&
+        r.bottom > vacated.y &&
+        r.left < vacated.x + vacated.width &&
+        r.right > vacated.x;
+      const push = document.querySelector("[data-dropbox-push]");
+      const candidates = [
+        ...document.querySelectorAll(
+          "button, a[href], input, select, textarea, summary, label[for], [contenteditable='true'], [role='button'], [role='link'], [role='menuitem'], [role='menuitemradio'], [role='option'], [role='tab'], [role='checkbox'], [role='switch'], [tabindex]:not([tabindex='-1'])",
+        ),
+      ];
+      const name = (el) =>
+        `${el.tagName.toLowerCase()}:${(el.textContent ?? "").trim().slice(0, 24) || el.getAttribute("aria-label") || "(no name)"}`;
+      const over = candidates.filter((el) =>
+        overlaps(el.getBoundingClientRect()),
+      );
+      return {
+        scanned: candidates.length,
+        pushFound: Boolean(push),
+        overlapping: over.map(name),
+        intruders: over.filter((el) => el !== push).map(name),
+      };
+    }, resolved.push);
+
+    check(
+      `${shape.label}: the sweep is alive, and found the control it excludes`,
+      sweep.scanned > 0 &&
+        sweep.pushFound &&
+        sweep.overlapping.length > sweep.intruders.length,
+      `(scanned ${sweep.scanned}, over the box ${sweep.overlapping.length}, excluded ${sweep.overlapping.length - sweep.intruders.length})`,
+    );
+
+    check(
+      `${shape.label}: no control sits where the recovery control was`,
+      sweep.intruders.length === 0,
+      sweep.intruders.length ? `(${sweep.intruders.join(", ")})` : "(none)",
+    );
+
+    await page.screenshot({
+      path: `${OUT}/15-dropbox-link-failed-${SHAPES.indexOf(shape)}.png`,
+    });
+    failFolderLink = false;
+    await closeDeliberateWindow();
+  }
+
+  // PRESS IT AND LET IT WORK, which is the transition the fix creates and
+  // nothing measured. Retry occupies exactly the box the anchor will occupy, so a
+  // successful retry swaps a control that opens Dropbox in a new tab into the
+  // place the finger just pressed, and the component moves focus there on
+  // purpose. Both halves are decisions, so both are recorded here rather than
+  // left as side effects. The label is "Retrying…" while in flight, which is why
+  // the press is found by the resting name and the outcome by the link's.
+  failFolderLink = { status: 502, body: { error: "Dropbox did not answer." } };
+  openDeliberateWindow(502);
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+  const pressed = page.getByRole("button", { name: /^retry$/i });
+  await pressed.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+  // IN DOCUMENT COORDINATES, not viewport ones, and this cost a red run to
+  // learn. `boundingBox()` is relative to the viewport, and moving focus to the
+  // recovered link makes the browser scroll it into view, so the two readings
+  // came back 1022 and 400 for boxes that are in the same place on the page. Any
+  // comparison across an action that can scroll has to add the offset back.
+  const docBox = async (locator) => {
+    const box = await locator.boundingBox().catch(() => null);
+    if (!box) return null;
+    const scrollY = await page.evaluate(() => window.scrollY);
+    return { ...box, y: box.y + scrollY };
+  };
+  const pressedBox = await docBox(pressed);
+  failFolderLink = false;
+  await pressed.click().catch(() => {});
+  const recovered = page.getByRole("link", {
+    name: /open the jobsite folder/i,
+  });
+  await recovered.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+  const recoveredBox = await docBox(recovered);
+
+  check(
+    "a retry that works puts the folder link exactly where the Retry was",
+    Boolean(
+      pressedBox &&
+      recoveredBox &&
+      Math.abs(pressedBox.y - recoveredBox.y) < 2 &&
+      Math.abs(pressedBox.height - recoveredBox.height) < 2,
+    ),
+    pressedBox && recoveredBox
+      ? `(retry y=${pressedBox.y.toFixed(0)}h${pressedBox.height.toFixed(0)}, link y=${recoveredBox.y.toFixed(0)}h${recoveredBox.height.toFixed(0)}, both in page coordinates)`
+      : "(not found)",
+  );
+
+  // jsdom can prove focus moved; only a browser can prove it moved to something
+  // a person can act on. Without this the successful retry drops focus to
+  // `body`, which is the focus-loss class this codebase has shipped twice.
+  check(
+    "and the focus lands on it rather than on the document body",
+    await page.evaluate(
+      () =>
+        document.activeElement instanceof HTMLAnchorElement &&
+        /open the jobsite folder/i.test(
+          document.activeElement.textContent ?? "",
+        ),
+    ),
+    `(activeElement=${await page.evaluate(() => `${document.activeElement?.tagName}:${(document.activeElement?.textContent ?? "").trim().slice(0, 24)}`)})`,
+  );
+
+  await closeDeliberateWindow();
+
+  // BACK TO A RESOLVED ROW BEFORE LEAVING, and this is not tidiness. The
+  // stale-refresh section far below reuses this same `page`, and a failed folder
+  // link leaves a SECOND control labelled Retry on the report page: that section
+  // looked one up by name page-wide, found two, threw on the strict-mode
+  // violation and reported "not found" for a control that was on screen. Its
+  // lookups are narrowed to their own data attribute now, so this is the second
+  // of two guards rather than the only one. Worth knowing: this block re-loads
+  // the shared page, so it is the load every section after it starts from.
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+  await page
+    .getByRole("link", { name: /open the jobsite folder/i })
+    .waitFor({ state: "visible", timeout: 5000 })
+    .catch(() => {});
+}
+
 // ─── The sign in screen (card 86bb0vkqd) ───────────────────────────────────
 //
 // A SECOND PAGE, not a second context. Routing in this file is per page, so a
@@ -2854,7 +3243,7 @@ check(
 // -----------------------------------------------------------------------
 
 failReportGet = true;
-openDeliberateWindow();
+openDeliberateWindow(500);
 await page.evaluate(() => {
   // A real hidden -> visible TRANSITION, not one event.
   //
@@ -2947,8 +3336,16 @@ if (sawStaleNotice) {
       : "(not found)",
   );
 
+  // BY ITS OWN HANDLE, not by name. `^retry$` matches page-wide, and the
+  // Dropbox folder link's failure arm puts a second Retry on this very page, so
+  // the name lookup threw a strict-mode violation and the catch below reported
+  // "not found" for a control sitting on screen. The Retry-label contrast check
+  // further DOWN this section already reads the same attribute; these two were
+  // the outliers. The durable argument for the attribute is not the second Retry
+  // though: this control's own label becomes "Retrying…" while it is working, so
+  // a name lookup loses it exactly when the section is watching it.
   const retryBox = await page
-    .getByRole("button", { name: /^retry$/i })
+    .locator("[data-stale-refresh-retry]")
     .boundingBox()
     .catch(() => null);
   check(
@@ -2996,7 +3393,7 @@ if (sawStaleNotice) {
   // about data that is now fresh, which is its own defect.
   failReportGet = false;
   await page
-    .getByRole("button", { name: /^retry$/i })
+    .locator("[data-stale-refresh-retry]")
     .click()
     .catch(() => {});
   let noticeCleared = true;
@@ -3309,7 +3706,7 @@ await page.getByLabel(/deficiency/i).fill("No handrail on the east stair.");
 // -----------------------------------------------------------------------
 
 rejectNextPhoto = true;
-openDeliberateWindow();
+openDeliberateWindow(400);
 await page
   .getByRole("button", { name: /^add finding$/i })
   .last()
