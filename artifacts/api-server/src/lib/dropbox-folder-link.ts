@@ -114,6 +114,31 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+/**
+ * A remembered FAILURE, and this is the guard that stops a cosmetic feature
+ * fault becoming a delivery outage.
+ *
+ * Only successes were cached, so every failure mode of this route was an
+ * unthrottled call against the one Dropbox rate-limit bucket that report
+ * DELIVERY spends. A folder stuck in a permanently-refused state, an editor
+ * link, a renamed folder, a revoked scope, was re-asked on every panel mount and
+ * every press of a Retry button wired straight to `refetch()`. Several PMs on
+ * several jobsites during a slow patch drives the account to 429; the sweeper's
+ * next upload reads that 429 as a transient failure and doubles its backoff
+ * toward the thirty minute ceiling, and the client's documents stop arriving.
+ * `last_error` would then record Dropbox's rate-limit prose as the reason a
+ * report was not delivered.
+ *
+ * A 429's own `Retry-After` is honoured as the window when Dropbox sends one,
+ * because this file already quotes their guidance that a rate-limited request
+ * still counts against the limit. Asking again inside that window is the one
+ * thing guaranteed not to help.
+ */
+interface FailureEntry {
+  error: unknown;
+  expiresAt: number;
+}
+
 interface InFlight {
   promise: Promise<string>;
   /** When this fill's own controller will abort it. */
@@ -143,6 +168,7 @@ export interface FolderLinkResolverOptions {
   /** The shared fill's own deadline. See the comment on `fillTimeoutMs`. */
   fillTimeoutMs?: number;
   maxEntries?: number;
+  failureTtlMs?: number;
 }
 
 /**
@@ -173,6 +199,16 @@ export const DEFAULT_FILL_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_ENTRIES = 200;
 
 /**
+ * How long a remembered failure suppresses another attempt.
+ *
+ * Far shorter than the success TTL, deliberately. A success is a fact that
+ * changes rarely; a failure is often something a person is fixing in the Dropbox
+ * UI right now, so the window has to be long enough to stop a Retry-button loop
+ * and short enough that a fix is visible in under a minute.
+ */
+const DEFAULT_FAILURE_TTL_MS = 30_000;
+
+/**
  * A folder-link lookup with a cache, per Dropbox client instance.
  *
  * KEYED PER CLIENT, not by a global map of absolute paths, and that closes a
@@ -197,6 +233,7 @@ export function createFolderLinkResolver(
   const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
   const fillTimeoutMs = opts.fillTimeoutMs ?? DEFAULT_FILL_TIMEOUT_MS;
   const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  const failureTtlMs = opts.failureTtlMs ?? DEFAULT_FAILURE_TTL_MS;
 
   // Two maps, not one. A single map of promises cannot express "this value is
   // good until T" and "this lookup is in progress" at the same time, and
@@ -208,6 +245,10 @@ export function createFolderLinkResolver(
   const inFlight = new WeakMap<
     DropboxFolderLinkClient,
     Map<string, InFlight>
+  >();
+  const failures = new WeakMap<
+    DropboxFolderLinkClient,
+    Map<string, FailureEntry>
   >();
 
   const mapFor = <V>(
@@ -242,6 +283,25 @@ export function createFolderLinkResolver(
           ? existing.promise
           : undefined;
 
+      // A REMEMBERED FAILURE COSTS NOTHING TO SERVE, which is the whole point:
+      // the alternative is one Dropbox call per panel mount and per press of a
+      // Retry button, against the bucket report delivery spends.
+      //
+      // CHECKED AFTER THE IN-FLIGHT MAP, and the order was the other way round
+      // first. A live attempt is newer information than a past failure: with the
+      // failure consulted first, an older fill that was abandoned and then failed
+      // would suppress a fill that was still running and about to succeed, so a
+      // caller was handed a stale error while the answer was seconds away. Only
+      // when nothing is in flight does the remembered failure decide.
+      const failed = mapFor(failures, linker.client);
+      if (!shared) {
+        const priorFailure = failed.get(folder);
+        if (priorFailure && now() < priorFailure.expiresAt) {
+          throw priorFailure.error;
+        }
+        if (priorFailure) failed.delete(folder);
+      }
+
       if (!shared) {
         // The fill runs under its OWN controller and its OWN timer, never a
         // caller's signal. Sharing the initiator's signal is the trap: caller B
@@ -255,6 +315,9 @@ export function createFolderLinkResolver(
           .then((url) => {
             const entry = { url, expiresAt: now() + ttlMs };
             cache.set(folder, entry);
+            // A success is newer information than the failure before it, so the
+            // remembered failure goes rather than sitting there for its window.
+            failed.delete(folder);
             // FIFO, enforced after every insertion rather than on a schedule.
             // `Map` iterates in insertion order, so the first key is the oldest.
             while (cache.size > maxEntries) {
@@ -263,6 +326,24 @@ export function createFolderLinkResolver(
               cache.delete(oldest.value);
             }
             return url;
+          })
+          .catch((err: unknown) => {
+            // Remembered, with Dropbox's own Retry-After as the window when it
+            // sent one. `classifyDropboxFailure` computes `retryAfterMs` for a
+            // 429 and this used to discard it, then re-ask immediately.
+            const retryAfter = (err as { retryAfterMs?: unknown })
+              ?.retryAfterMs;
+            const window =
+              typeof retryAfter === "number" && retryAfter > 0
+                ? Math.max(retryAfter, failureTtlMs)
+                : failureTtlMs;
+            failed.set(folder, { error: err, expiresAt: now() + window });
+            while (failed.size > maxEntries) {
+              const oldest = failed.keys().next();
+              if (oldest.done) break;
+              failed.delete(oldest.value);
+            }
+            throw err;
           })
           .finally(() => {
             clearTimeout(timer);

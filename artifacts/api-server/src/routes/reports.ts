@@ -54,7 +54,10 @@ import {
   DropboxSyncError,
 } from "../lib/dropbox-sync-runner";
 import { folderLinkResolver } from "../lib/dropbox-folder-link";
-import { requestDeadline } from "../lib/request-deadline";
+import {
+  requestDeadline,
+  classifyDeadlineFailure,
+} from "../lib/request-deadline";
 
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
@@ -2061,6 +2064,20 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
 // creates an access-control object in the client's Dropbox rather than moving a
 // row of ours: there is no role system, so this is a consequence of the product,
 // not a decision taken in this file.
+//
+// WHAT ACCUMULATES IN THE CLIENT'S STORAGE, stated because nobody had. The first
+// request for a jobsite folder creates a durable, team-only, view-only shared
+// link inside TME's own Dropbox. Nothing here records that we created it,
+// nothing revokes it, and `list_shared_links` cannot tell ours from one a person
+// made in the Dropbox UI. Over a year that is one permanent link per jobsite
+// folder, created by this product and invisible to it.
+//
+// That is a conscious trade rather than an oversight: the alternative is storing
+// what we created, which is the column this feature exists without, plus a
+// revoke path nothing would call. It is on the card for Texas Metal to accept or
+// not, because it is a change in their storage rather than in our code. If it is
+// ever refused, `sharing/revoke_shared_link` plus a record of what we made is
+// the only way back.
 router.post(
   "/:reportId/dropbox-folder-link",
   async (req: Request, res: Response) => {
@@ -2083,6 +2100,12 @@ router.post(
       });
       return;
     }
+
+    // DECLARED BEFORE THE TRY, for two reasons. The catch has to ask which end
+    // fired, and the database reads belong inside the same budget as the Dropbox
+    // call rather than outside it. `done()` is in the outer finally, so it runs
+    // on every path including a throw from the first select.
+    const deadline = requestDeadline(res, FOLDER_LINK_DEADLINE_MS);
 
     try {
       // The ORM select, never db.execute. Drizzle's node-postgres driver hands
@@ -2158,22 +2181,55 @@ router.post(
       // fake response instead. That split is load-bearing: a route-level
       // assertion that the signal is aborted after the response is satisfied by
       // the close handler ALONE, so deleting the timer left it green.
-      const deadline = requestDeadline(res, FOLDER_LINK_DEADLINE_MS);
-      try {
-        const url = await folderLinkResolver.folderLinkFor(
-          linker,
-          row.dropboxPath,
-          deadline.signal,
-        );
-        res.status(200).json({ url });
-      } finally {
-        deadline.done();
-      }
+      const url = await folderLinkResolver.folderLinkFor(
+        linker,
+        row.dropboxPath,
+        deadline.signal,
+      );
+      res.status(200).json({ url });
     } catch (err) {
-      // A malformed stored path is raised as `permanent` by the resolver and is
-      // not a server fault: the row is wrong, and no retry helps. It is the same
-      // answer as a missing path, for the same reason.
-      if (err instanceof DropboxSyncError && err.kind === "permanent") {
+      // ONE CLASSIFICATION, made where it can be tested. See
+      // `classifyDeadlineFailure`: the route's own branches cannot be driven
+      // from a supertest test, because the timer needs fake timers that freeze
+      // supertest's sockets and the abandoned branch deliberately writes no
+      // response at all.
+      const verdict = classifyDeadlineFailure(
+        err,
+        deadline,
+        (e) => e instanceof DropboxSyncError,
+        (e) => e instanceof DropboxSyncError && e.kind === "permanent",
+      );
+
+      if (verdict === "abandoned") {
+        // ORDINARY, not exceptional. React Query cancels an in-flight query when
+        // its last observer unsubscribes, so every PM who leaves a report while
+        // "Looking up the folder." is on screen lands here, which on a jobsite
+        // connection is most of them. Writing to a closed socket would throw and
+        // an error line would fill the one log where the delivery pipeline's real
+        // faults are visible.
+        req.log.debug(
+          { reportId },
+          "the folder link request was abandoned before it finished",
+        );
+        return;
+      }
+
+      if (verdict === "timeout") {
+        // A bounded wait on a third party, so 502 rather than 500, and `warn`
+        // rather than `error`: a slow Dropbox is not a broken server.
+        req.log.warn(
+          { reportId },
+          "gave up waiting on Dropbox for a folder link",
+        );
+        res
+          .status(502)
+          .json({ error: "Could not get a link to the folder just now." });
+        return;
+      }
+
+      if (verdict === "unusable") {
+        // A stored path that is not the shape the sweeper writes. The row is
+        // wrong and no retry helps, so it is the same answer as a missing path.
         req.log.warn(
           { err, reportId },
           "refusing to name a Dropbox folder from a stored path that is not the shape the sweeper writes",
@@ -2185,14 +2241,12 @@ router.post(
         return;
       }
 
-      // 500 FOR OUR FAULTS, 502 ONLY FOR DROPBOX, and the split matters to the
-      // reader. Both `db.select` calls above sit in this try, so a Postgres
-      // failure used to be reported as "Dropbox could not be asked": a client
-      // cannot tell "the third party is down" from "our database is down", and
-      // those are different retry decisions. The sibling push route answers 500
-      // for exactly that fault, as do eight other operations in the contract.
       req.log.error({ err, reportId }, "Failed to get a Dropbox folder link");
-      if (!(err instanceof DropboxSyncError)) {
+
+      if (verdict === "server") {
+        // 500 FOR OUR FAULTS. Both selects sit inside this try, so a Postgres
+        // failure used to be reported as "Dropbox could not be asked", and a
+        // client cannot judge a retry when those arrive as one status.
         res.status(500).json({ error: "Failed to get a Dropbox folder link" });
         return;
       }
@@ -2204,6 +2258,8 @@ router.post(
       res
         .status(502)
         .json({ error: "Could not get a link to the folder just now." });
+    } finally {
+      deadline.done();
     }
   },
 );

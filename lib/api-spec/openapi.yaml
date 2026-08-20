@@ -1708,6 +1708,12 @@ paths:
         paragraph said it stopped being returned at once, which was the reading
         the implementation had already corrected once elsewhere.
 
+        WHAT ACCUMULATES: the first request for a jobsite folder creates a
+        durable shared link inside the client's own Dropbox, and nothing here
+        records or revokes it. Over time that is one permanent team-only,
+        view-only link per jobsite folder, created by this product and
+        indistinguishable from one a person made in the Dropbox UI.
+
         Allowed only once a report has actually been delivered at least once.
         That is `synced_at` being set, NOT the presence of a recorded path: the
         path is written when it is computed, before the folder exists and before

@@ -155,6 +155,23 @@ function isDropboxUrl(url: unknown): url is string {
   }
 }
 
+/**
+ * Whether pressing Retry could ever change the answer.
+ *
+ * `folder_unknown` comes from a stored path that is not the shape the sweeper
+ * writes. The server raises it as permanent precisely because no retry helps, so
+ * a Retry button there is a control whose only effect is another request that
+ * fails identically, for ever. That contradicts this panel's own rule about
+ * controls carrying a visible reason, and it is the human half of the
+ * rate-limit problem the server now caches failures to bound: the one failure a
+ * PM is most likely to press repeatedly is the one that can never clear.
+ */
+function folderLinkRetryable(error: unknown): boolean {
+  const reason = (error as { data?: { reason?: unknown } } | null | undefined)
+    ?.data?.reason;
+  return reason !== "folder_unknown";
+}
+
 function folderLinkMessage(error: unknown): string {
   const reason = (error as { data?: { reason?: unknown } } | null | undefined)
     ?.data?.reason;
@@ -418,13 +435,15 @@ export function DropboxDelivery({ report }: { report: Report }) {
               >
                 {folderLinkMessage(folderLink.error)}
               </p>
-              <RetryButton
-                variant="outline"
-                className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
-                isRetrying={folderLink.isFetching}
-                label="Retry"
-                onRetry={() => void folderLink.refetch()}
-              />
+              {folderLinkRetryable(folderLink.error) && (
+                <RetryButton
+                  variant="outline"
+                  className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
+                  isRetrying={folderLink.isFetching}
+                  label="Retry"
+                  onRetry={() => void folderLink.refetch()}
+                />
+              )}
             </div>
           )}
         </div>

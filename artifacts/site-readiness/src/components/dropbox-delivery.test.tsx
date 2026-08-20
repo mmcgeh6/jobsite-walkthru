@@ -571,6 +571,29 @@ describe("DropboxDelivery, the folder link", () => {
     expect(screen.queryByRole("link", { name: /jobsite folder/i })).toBeNull();
   });
 
+  it("offers no Retry for a failure that can never clear", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            {
+              error: "The folder for this report cannot be worked out.",
+              reason: "folder_unknown",
+            },
+            { status: 409 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    expect(
+      await screen.findByText(/folder link is not available/i),
+    ).toBeInTheDocument();
+    // The server raises this one as permanent because no retry helps, so a
+    // Retry button here is a control whose only effect is another identical
+    // failure, and it is the one a PM would press hardest.
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
+
   it("offers Retry when the lookup fails, without blaming delivery", async () => {
     const fetchStub = stubFetch((url) =>
       url.includes("dropbox-folder-link")

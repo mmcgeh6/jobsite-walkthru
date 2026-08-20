@@ -370,34 +370,115 @@ describe("createFolderLinkResolver", () => {
     await expect(late).resolves.toBe("https://dbx/new");
   });
 
-  it("clears the in-flight entry after a FAILURE, so the next call retries", async () => {
-    let attempt = 0;
+  /**
+   * A FAILURE IS REMEMBERED, and that is the guard that stops a cosmetic feature
+   * fault becoming a delivery outage.
+   *
+   * These two tests used to assert the opposite, that a failure is never cached
+   * and the next call retries immediately. That was the hole: a folder stuck in a
+   * permanently-refused state, an editor link, a renamed folder, a revoked scope,
+   * was re-asked on every panel mount and every press of a Retry button wired
+   * straight to `refetch()`, against the one Dropbox rate-limit bucket report
+   * delivery spends. Enough of that and the sweeper reads the resulting 429 as a
+   * transient failure and doubles its backoff toward the thirty minute ceiling,
+   * so the client's documents stop arriving.
+   */
+  it("serves a remembered failure without asking Dropbox again", async () => {
+    let clock = 0;
     const { linker, folderLink } = linkerWith(async () => {
-      attempt += 1;
-      if (attempt === 1) throw new Error("dropbox said no");
-      return "https://dbx/5";
+      throw new Error("dropbox said no");
     });
-    const r = createFolderLinkResolver();
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      failureTtlMs: 30_000,
+    });
 
     await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow(
       /dropbox said no/,
     );
-    // Clearing only on success leaves a rejected promise in the map and the
-    // folder never recovers.
+    clock = 29_999;
+    // Same error, and NO second request.
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow(
+      /dropbox said no/,
+    );
+    expect(folderLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("tries again once the failure window is over", async () => {
+    let clock = 0;
+    let attempt = 0;
+    const { linker, folderLink } = linkerWith(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("dropbox said no");
+      return "https://dbx/recovered";
+    });
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      failureTtlMs: 30_000,
+    });
+
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    clock = 30_001;
+    // Short enough that a person fixing the sharing settings in the Dropbox UI
+    // sees the effect in well under a minute.
     await expect(r.folderLinkFor(linker, RELATIVE, live())).resolves.toBe(
-      "https://dbx/5",
+      "https://dbx/recovered",
     );
     expect(folderLink).toHaveBeenCalledTimes(2);
   });
 
-  it("does not cache a failure", async () => {
+  it("honours a 429's own Retry-After as the window", async () => {
+    let clock = 0;
     const { linker, folderLink } = linkerWith(async () => {
-      throw new Error("nope");
+      const err = new Error("Dropbox 429: too_many_requests") as Error & {
+        retryAfterMs?: number;
+      };
+      // What `classifyDropboxFailure` computes for a 429 and this used to throw
+      // away before re-asking immediately, which is the one thing guaranteed not
+      // to help: a rate-limited request still counts against the limit.
+      err.retryAfterMs = 300_000;
+      throw err;
     });
-    const r = createFolderLinkResolver();
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      failureTtlMs: 30_000,
+    });
+
     await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    // Past the default window, nowhere near Dropbox's.
+    clock = 60_000;
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    expect(folderLink).toHaveBeenCalledTimes(1);
+
+    clock = 300_001;
     await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
     expect(folderLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a remembered failure outlive a later success", async () => {
+    let clock = 0;
+    let attempt = 0;
+    const { linker } = linkerWith(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("transient");
+      return "https://dbx/ok-now";
+    });
+    const r = createFolderLinkResolver({
+      now: () => clock,
+      failureTtlMs: 10,
+      ttlMs: 60_000,
+    });
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).rejects.toThrow();
+    clock = 11;
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/ok-now",
+    );
+    // And the success is what answers from then on, rather than the stale
+    // failure entry being consulted first.
+    clock = 12;
+    await expect(r.folderLinkFor(linker, RELATIVE, live())).resolves.toBe(
+      "https://dbx/ok-now",
+    );
   });
 
   /**

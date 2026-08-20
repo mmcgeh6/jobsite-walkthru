@@ -997,9 +997,9 @@ class DropboxRestUploader implements DropboxUploader {
    * not focusable, and indistinguishable from success to everything upstream.
    */
   private urlFromCreate(raw: string, folderPath: string): string {
-    let url: unknown;
+    let created: unknown;
     try {
-      url = (JSON.parse(raw) as { url?: unknown }).url;
+      created = JSON.parse(raw);
     } catch {
       throw new DropboxSyncError(
         `Dropbox accepted the shared link request for ${folderPath} with a ` +
@@ -1007,7 +1007,28 @@ class DropboxRestUploader implements DropboxUploader {
         "transient",
       );
     }
-    return assertDropboxUrl(url, folderPath);
+    // JUDGED BY THE SAME RULES AS A LINK WE FIND, and this used to read `.url`
+    // and nothing else. Two things were wrong with that, and the second is
+    // reachable today with no change on Dropbox's side.
+    //
+    // `settings` is a REQUEST, not a guarantee. If a team policy or a namespace
+    // default ever makes Dropbox honour it partially, the wider link would be
+    // handed out AND cached on the one path that writes the sharing object into
+    // the client's storage.
+    //
+    // And the two paths disagreed about what is acceptable. A link this product
+    // created answered 200 for the cache window and the life of the process,
+    // then 502 for ever afterwards, because every later call goes through the
+    // conflict path and is judged strictly. A PM would get a working link today
+    // and "Could not get a link to the folder just now" tomorrow on the same
+    // report, with nothing connecting the two. Reusing one judge makes the paths
+    // agree by construction rather than by care.
+    //
+    // Measured on the real account 2026-08-19: the create response carries the
+    // full `link_permissions`, with `effective_audience: team`,
+    // `resolved_visibility: team_only` and `link_access_level: viewer`, so
+    // there is no case where the created body cannot be judged.
+    return acceptableLinkUrl([created], folderPath);
   }
 
   /**
@@ -1226,24 +1247,36 @@ function acceptableLinkUrl(links: unknown[], folderPath: string): string {
     const visibility = perms.resolved_visibility?.[".tag"];
     const access = perms.link_access_level?.[".tag"];
 
-    // Whichever audience field is present has to satisfy ITS OWN set. Neither
-    // present is a refusal rather than a pass: the field is optional and nested,
-    // so a "wider than team" comparison would succeed on the one input it cannot
-    // understand.
+    // EVERY audience field that is PRESENT has to satisfy its own set, and at
+    // least one has to be present. An earlier version preferred
+    // `effective_audience` and short-circuited, so a link carrying an acceptable
+    // `effective_audience` alongside a `resolved_visibility` this product does
+    // not accept was admitted on one field while the other went unread. Nothing
+    // establishes that the two cannot disagree, and the whole reason for reading
+    // permissions here is that an existing link was not necessarily created by
+    // this application. Measured on the real account: both are present and they
+    // agree, `team` and `team_only`.
+    const audiencePresent =
+      typeof audience === "string" || typeof visibility === "string";
     const audienceOk =
-      typeof audience === "string"
-        ? ACCEPTABLE_AUDIENCE.has(audience)
-        : typeof visibility === "string"
-          ? ACCEPTABLE_VISIBILITY.has(visibility)
-          : false;
+      audiencePresent &&
+      (typeof audience !== "string" || ACCEPTABLE_AUDIENCE.has(audience)) &&
+      (typeof visibility !== "string" || ACCEPTABLE_VISIBILITY.has(visibility));
 
-    // Access level MAY be absent, unlike the audience, and the asymmetry is
-    // deliberate. `link_access_level` is a newer field, so a response in the
-    // older shape carries no read-write signal at all, and refusing every such
-    // link would disable the feature on an account whose API answers that way.
-    // Present, it is honoured strictly.
+    // ACCESS LEVEL IS REQUIRED, not "honoured when present".
+    //
+    // An earlier version accepted a missing `link_access_level` on the argument
+    // that it is a newer field and an older-shaped response would otherwise lose
+    // the feature. That argument was hypothetical, and it failed open on the one
+    // dimension that grants write and delete on a folder the general contractor
+    // reads, directly below an audience check whose own comment says failing open
+    // on an input you cannot understand is the bug.
+    //
+    // Measured instead, on the real account, 2026-08-19: BOTH the create response
+    // and `list_shared_links` carry `link_access_level`, so requiring it costs
+    // nothing here and the exemption was protecting no observed case.
     const accessOk =
-      access === undefined ? true : ACCEPTABLE_ACCESS.has(String(access));
+      typeof access === "string" && ACCEPTABLE_ACCESS.has(access);
 
     if (!audienceOk || !accessOk) {
       sawUnacceptable = true;
@@ -1258,9 +1291,10 @@ function acceptableLinkUrl(links: unknown[], folderPath: string): string {
 
   throw new DropboxSyncError(
     sawUnacceptable
-      ? `The shared link that already exists for ${folderPath} is not a ` +
-          `team-only, view-only link, so it will not be handed out by this ` +
-          `product.`
+      ? `The shared link Dropbox reports for ${folderPath} is not a team-only, ` +
+          `view-only link, so it will not be handed out by this product. This ` +
+          `judges a link we just created by the same rules as one we find, ` +
+          `because settings are a request rather than a guarantee.`
       : `Dropbox listed no usable shared link for ${folderPath}.`,
     "transient",
   );

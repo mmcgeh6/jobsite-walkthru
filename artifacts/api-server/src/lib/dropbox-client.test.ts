@@ -1299,40 +1299,47 @@ describe("folderLink", () => {
   /** A token and the account. No `files/get_metadata`: nothing is created. */
   const beforeLink = () => [tokenOk(), accountOk()];
 
-  const linkPermissions = (
-    tag: string | null,
-    modern = true,
-    access?: string,
-  ) =>
-    tag === null && access === undefined
-      ? {}
-      : {
-          link_permissions: {
-            ...(tag === null
-              ? {}
-              : modern
-                ? { effective_audience: { ".tag": tag } }
-                : { resolved_visibility: { ".tag": tag } }),
-            ...(access === undefined
-              ? {}
-              : { link_access_level: { ".tag": access } }),
-          },
-        };
+  /**
+   * `link_permissions`, defaulting to the shape the REAL account returns.
+   *
+   * Measured 2026-08-19 on both the create response and `list_shared_links`:
+   * `effective_audience: team`, `resolved_visibility: team_only`,
+   * `link_access_level: viewer`, all three present on both paths.
+   *
+   * Defaults matter here rather than being convenience. Every field is now
+   * REQUIRED by the judge, so a fixture that omits one silently tests the
+   * absence case instead of the case it names. Pass `null` to omit a field on
+   * purpose; that is how the fail-closed tests are written.
+   */
+  const linkPermissions = ({
+    audience = "team" as string | null,
+    visibility = "team_only" as string | null,
+    access = "viewer" as string | null,
+  } = {}) => {
+    const perms: Record<string, unknown> = {};
+    if (audience !== null) perms.effective_audience = { ".tag": audience };
+    if (visibility !== null) perms.resolved_visibility = { ".tag": visibility };
+    if (access !== null) perms.link_access_level = { ".tag": access };
+    return Object.keys(perms).length ? { link_permissions: perms } : {};
+  };
 
   /**
-   * A successful create.
+   * A successful create, carrying the permissions the REAL account returns.
    *
-   * NO permissions in the body, deliberately. `urlFromCreate` does not read them
-   * and it should not have to: the create asked for `audience: team` and
-   * `access: viewer`, so Dropbox either honoured the settings or failed. An
-   * earlier version of this fixture carried a `tag` argument that nothing read,
-   * which implied an audience check on the 200 path that does not exist. The
-   * audience and access-level allowlists live on the CONFLICT path, where the
-   * link was not necessarily created by this application.
+   * Measured 2026-08-19: the create response's `link_permissions` holds
+   * `effective_audience: team`, `resolved_visibility: team_only` and
+   * `link_access_level: viewer`, the same three the list path carries.
+   *
+   * The fixture went through two wrong shapes before this one. First a `tag`
+   * argument that nothing read, which implied a check on the 200 path that did
+   * not exist. Then no permissions at all, which was accurate about the code and
+   * wrong about the product: the created link was the ONE link this feature
+   * never judged, so the two paths disagreed and a folder could answer 200 today
+   * and 502 for ever from the next process.
    */
-  const createOk = (url: string) => ({
+  const createOk = (url: string, perms = {}) => ({
     status: 200,
-    body: JSON.stringify({ ".tag": "folder", url }),
+    body: JSON.stringify({ ".tag": "folder", url, ...linkPermissions(perms) }),
   });
 
   /**
@@ -1348,13 +1355,13 @@ describe("folderLink", () => {
     }),
   });
 
-  const conflictWithMetadata = (url: string, tag = "team") => ({
+  const conflictWithMetadata = (url: string, perms = {}) => ({
     status: 409,
     body: JSON.stringify({
       error: {
         ".tag": "shared_link_already_exists",
         shared_link_already_exists: {
-          metadata: { url, ...linkPermissions(tag) },
+          metadata: { url, ...linkPermissions(perms) },
         },
       },
       error_summary: "shared_link_already_exists/..",
@@ -1364,21 +1371,17 @@ describe("folderLink", () => {
   const listOk = (
     links: Array<{
       url: string;
-      tag?: string | null;
-      modern?: boolean;
-      access?: string;
+      audience?: string | null;
+      visibility?: string | null;
+      access?: string | null;
     }>,
     hasMore = false,
   ) => ({
     status: 200,
     body: JSON.stringify({
-      links: links.map((l) => ({
-        url: l.url,
-        ...linkPermissions(
-          l.tag === undefined ? "team" : l.tag,
-          l.modern,
-          l.access,
-        ),
+      links: links.map(({ url, ...perms }) => ({
+        url,
+        ...linkPermissions(perms),
       })),
       has_more: hasMore,
     }),
@@ -1488,18 +1491,26 @@ describe("folderLink", () => {
     const { client: c } = client([
       ...beforeLink(),
       conflictBare(),
-      listOk([{ url: "https://www.dropbox.com/scl/fo/ddd", tag: "public" }]),
+      listOk([
+        { url: "https://www.dropbox.com/scl/fo/ddd", audience: "public" },
+      ]),
     ]);
     await expect(
       c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
-    ).rejects.toThrow(/team-only, view-only/);
+    ).rejects.toThrow(/team-only,\s+view-only/);
   });
 
   it("refuses an existing link whose audience is ABSENT", async () => {
     const { client: c } = client([
       ...beforeLink(),
       conflictBare(),
-      listOk([{ url: "https://www.dropbox.com/scl/fo/eee", tag: null }]),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/eee",
+          audience: null,
+          visibility: null,
+        },
+      ]),
     ]);
     // The hole a "refuse anything wider than team" test would leave. The field
     // is optional and nested, so a wider-than comparison passes when it is
@@ -1526,8 +1537,8 @@ describe("folderLink", () => {
       listOk([
         {
           url: "https://www.dropbox.com/scl/fo/fff",
-          tag: "team_only",
-          modern: false,
+          audience: null,
+          visibility: "team_only",
         },
       ]),
     ]);
@@ -1543,8 +1554,8 @@ describe("folderLink", () => {
       listOk([
         {
           url: "https://www.dropbox.com/scl/fo/ggg",
-          tag: "team",
-          modern: false,
+          audience: null,
+          visibility: "team",
         },
       ]),
     ]);
@@ -1566,7 +1577,11 @@ describe("folderLink", () => {
         status: 200,
         body: JSON.stringify({
           url: "https://dropbox.evil.example/scl/fo/hhh",
-          link_permissions: { effective_audience: { ".tag": "team" } },
+          link_permissions: {
+            effective_audience: { ".tag": "team" },
+            resolved_visibility: { ".tag": "team_only" },
+            link_access_level: { ".tag": "viewer" },
+          },
         }),
       },
     ]);
@@ -1590,8 +1605,8 @@ describe("folderLink", () => {
       ...beforeLink(),
       conflictBare(),
       listOk([
-        { url: "https://www.dropbox.com/scl/fo/public", tag: "public" },
-        { url: "https://www.dropbox.com/scl/fo/team", tag: "team" },
+        { url: "https://www.dropbox.com/scl/fo/public", audience: "public" },
+        { url: "https://www.dropbox.com/scl/fo/team" },
       ]),
     ]);
     // Taking the FIRST entry would refuse a folder that has a usable link,
@@ -1606,7 +1621,7 @@ describe("folderLink", () => {
       ...beforeLink(),
       conflictBare(),
       listOk(
-        [{ url: "https://www.dropbox.com/scl/fo/ggg", tag: "public" }],
+        [{ url: "https://www.dropbox.com/scl/fo/ggg", audience: "public" }],
         true,
       ),
     ]);
@@ -1680,11 +1695,7 @@ describe("folderLink", () => {
       ...beforeLink(),
       conflictBare(),
       listOk([
-        {
-          url: "https://www.dropbox.com/scl/fo/editor",
-          tag: "team",
-          access: "editor",
-        },
+        { url: "https://www.dropbox.com/scl/fo/editor", access: "editor" },
       ]),
     ]);
     // Team-only and still wrong. The create pins `access: viewer`, but an
@@ -1702,39 +1713,102 @@ describe("folderLink", () => {
     const { client: c } = client([
       ...beforeLink(),
       conflictBare(),
-      listOk([
-        {
-          url: "https://www.dropbox.com/scl/fo/max",
-          tag: "team",
-          access: "max",
-        },
-      ]),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/max", access: "max" }]),
     ]);
     await expect(
       c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
     ).rejects.toBeInstanceOf(DropboxSyncError);
   });
 
-  it("accepts a team link whose access level is absent", async () => {
+  /**
+   * AN ABSENT ACCESS LEVEL IS NOW REFUSED, and this test used to assert the
+   * opposite.
+   *
+   * The permissive arm was justified only by a hypothetical account "whose API
+   * answers in the older shape", on the one dimension that grants write and
+   * delete on a folder the general contractor reads, directly below an audience
+   * check whose own comment says failing open on an input you cannot understand
+   * is the bug. Measured on the real account instead, 2026-08-19: BOTH the create
+   * response and `list_shared_links` carry `link_access_level`, so the exemption
+   * was protecting no observed case and the strict rule costs nothing.
+   */
+  it("refuses a team link that does not say what access it grants", async () => {
     const { client: c } = client([
       ...beforeLink(),
       conflictBare(),
-      listOk([{ url: "https://www.dropbox.com/scl/fo/older", tag: "team" }]),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/older", access: null }]),
     ]);
-    // The one place the access check is deliberately permissive: the field is
-    // newer than the audience fields, so an account answering in the older shape
-    // carries no read-write signal, and refusing those would disable the feature
-    // rather than protect anything.
     await expect(
       c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
-    ).resolves.toBe("https://www.dropbox.com/scl/fo/older");
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses a link whose two audience fields disagree", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      // Acceptable on the modern field, unacceptable on the older one. An
+      // earlier version preferred `effective_audience` and short-circuited, so
+      // this was admitted on one field while the other went unread.
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/split",
+          audience: "team",
+          visibility: "public",
+        },
+      ]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  /**
+   * THE LINK WE CREATE IS JUDGED TOO, which it was not before.
+   *
+   * `settings` is a request, not a guarantee. And the two paths disagreeing was
+   * reachable with no change on Dropbox's side: a link this product created
+   * answered 200 for the cache window and the life of the process, then 502 for
+   * ever after, because every later call goes through the conflict path and is
+   * judged strictly. A PM would get a working link today and a failure tomorrow
+   * on the same report.
+   */
+  it("refuses a CREATED link that came back wider than it asked for", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/wider", {
+        audience: "public",
+        visibility: "public",
+      }),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
+  });
+
+  it("refuses a CREATED link that grants editor access", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/wide-access", {
+        access: "editor",
+      }),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/team-only,\s+view-only/);
   });
 
   it("refuses a `no_one` link, which nobody could open", async () => {
     const { client: c } = client([
       ...beforeLink(),
       conflictBare(),
-      listOk([{ url: "https://www.dropbox.com/scl/fo/none", tag: "no_one" }]),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/none",
+          audience: "no_one",
+          visibility: "no_one",
+        },
+      ]),
     ]);
     // Narrower than team and still not an answer: the control would render as
     // working and go nowhere, and the contract promises a signed-in PM can

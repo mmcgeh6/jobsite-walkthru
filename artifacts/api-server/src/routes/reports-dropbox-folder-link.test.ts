@@ -167,6 +167,10 @@ beforeAll(async () => {
     const record = (level: string) => (_obj?: unknown, msg?: string) =>
       logged.push({ level, msg: msg ?? "" });
     (req as unknown as { log: Record<string, unknown> }).log = {
+      // `debug` included because the route uses it for the abandoned-request
+      // path. Without it that branch threw inside the catch, which is a
+      // confusing second failure on top of the first.
+      debug: record("debug"),
       info: record("info"),
       warn: record("warn"),
       error: record("error"),
