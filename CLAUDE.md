@@ -31,23 +31,42 @@ lib/api-client-react       @workspace/api-client-react  generated React Query ho
 Run from the repo root. `.env` column marks commands that need a database or env
 (the dev scripts source `scripts/_load-env.sh`).
 
-| Command                                                      | What it does                                                                                   | Needs .env                                     |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `pnpm run typecheck`                                         | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                             |
-| `pnpm run test`                                              | Run vitest across every package that defines a test                                            | no                                             |
-| `pnpm run build`                                             | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | yes (frontend build reads `PORT`+`BASE_PATH`)  |
-| `pnpm run format:check`                                      | Prettier check (runs in CI; required to merge)                                                 | no                                             |
-| `pnpm -w run format`                                         | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                             |
-| `./scripts/dev-api.sh`                                       | Build + run the API locally                                                                    | yes                                            |
-| `./scripts/dev-web.sh`                                       | Run the Vite dev server                                                                        | yes                                            |
-| `./scripts/db-push.sh`                                       | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                            |
-| `./scripts/db-migrate.sh`                                    | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                            |
-| `pnpm --filter @workspace/db run generate`                   | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`) |
-| `pnpm --filter @workspace/api-spec run codegen`              | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                             |
-| `pnpm --filter @workspace/scripts run check:migrations`      | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                             |
-| `pnpm --filter @workspace/scripts run check:render-config`   | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                             |
-| `pnpm --filter @workspace/scripts run check:docs-hygiene`    | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                             |
-| `pnpm --filter @workspace/scripts run check:deploy-workflow` | The deploy workflow's permission split: the job with the hosting key cannot write to the repo  | no                                             |
+**`pnpm run build` does not read `.env`, and that is the trap in this table.**
+The `scripts/*.sh` wrappers source it, all six of them, and nothing else does.
+The build needs `PORT` and `BASE_PATH` to be set in the ENVIRONMENT, and
+`artifacts/site-readiness/vite.config.ts` throws by name without them, so the
+working invocation is `PORT=5000 BASE_PATH=/ pnpm run build`. Putting them in
+`.env` and running the bare command still throws, which is how somebody
+following the repository's own instructions on a fresh checkout gets stopped.
+The api-server build needs neither, measured: it is esbuild only. `PORT` is
+separately required when the API starts, by `artifacts/api-server/src/index.ts`.
+
+`.env.example` names them both now, and `check:env-example` fails if code that
+runs or builds the product reads a variable that file does not name. It is
+one-directional: a stale line in the example is not a failure, and variables
+consumed only by `render.yaml`, the deploy workflow or a manual gate are never
+required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
+`WEB_PORT`), so a value in `.env` does not change what they listen on;
+`BASE_PATH` is only defaulted there, so a value in `.env` does take effect.
+
+| Command                                                      | What it does                                                                                   | Needs .env                                            |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `pnpm run typecheck`                                         | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                                    |
+| `pnpm run test`                                              | Run vitest across every package that defines a test                                            | no                                                    |
+| `pnpm run build`                                             | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | no, but see below: `PORT` and `BASE_PATH` must be SET |
+| `pnpm run format:check`                                      | Prettier check (runs in CI; required to merge)                                                 | no                                                    |
+| `pnpm -w run format`                                         | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                                    |
+| `./scripts/dev-api.sh`                                       | Build + run the API locally                                                                    | yes                                                   |
+| `./scripts/dev-web.sh`                                       | Run the Vite dev server                                                                        | yes                                                   |
+| `./scripts/db-push.sh`                                       | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                                   |
+| `./scripts/db-migrate.sh`                                    | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                                   |
+| `pnpm --filter @workspace/db run generate`                   | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`)        |
+| `pnpm --filter @workspace/api-spec run codegen`              | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                                    |
+| `pnpm --filter @workspace/scripts run check:migrations`      | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                                    |
+| `pnpm --filter @workspace/scripts run check:render-config`   | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                                    |
+| `pnpm --filter @workspace/scripts run check:docs-hygiene`    | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                                    |
+| `pnpm --filter @workspace/scripts run check:deploy-workflow` | The deploy workflow's permission split: the job with the hosting key cannot write to the repo  | no                                                    |
+| `pnpm --filter @workspace/scripts run check:env-example`     | Every variable the product's own code reads has a line in `.env.example`                       | no                                                    |
 
 **Manual gates, not in CI.** Some checks cannot run under `pnpm run test`, each
 because it needs something deliberately absent from the repo. They are easy to
@@ -109,13 +128,14 @@ passes on a file that has drifted from production; whether the two agree is
 answered by reading the Render dashboard.
 
 CI (`.github/workflows/ci.yml`) runs `format:check` + `typecheck` + `test` on
-every PR, then five gates for artifacts a compiler cannot check: the committed
+every PR, then six gates for artifacts a compiler cannot check: the committed
 API clients must match `openapi.yaml`, migrations must be ordered and immutable,
 `render.yaml` must be structurally sound, committed documentation must be
 readable off the machine that wrote it (no path into somebody's home directory,
-no relative link that resolves to nothing tracked), and the deploy workflow must
+no relative link that resolves to nothing tracked), the deploy workflow must
 keep the job holding the hosting key separate from the one that can write to
-this repository.
+this repository, and every environment variable the product reads must have a
+line in `.env.example`.
 
 **A single line can opt out of the docs check, and it must say why.** Write an
 HTML comment on that line whose body is the word docs-hygiene-ignore, a colon,
@@ -186,8 +206,11 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 - **Keep `pdfkit`, `fontkit`, and `ffmpeg-static` in `external[]`** in
   `artifacts/api-server/build.mjs`. They resolve binaries/assets via `__dirname`;
   bundling them rebases those paths and breaks at runtime.
-- **`PORT` is required** by the API (`artifacts/api-server/src/index.ts` throws if
-  unset); the frontend build requires `BASE_PATH` (`vite.config.ts`).
+- **`PORT` is required** by the API when it starts
+  (`artifacts/api-server/src/index.ts` throws if unset), and the frontend BUILD
+  requires both `PORT` and `BASE_PATH` (`vite.config.ts` throws on either). The
+  api-server build requires neither. Both are named in `.env.example`, and the
+  bare `pnpm run build` does not read that file: see the note under Commands.
 - **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
   hand-rolled REST on purpose: both `DropboxUploader` methods take an
   `AbortSignal`, the runner's whole liveness argument rests on that deadline, and

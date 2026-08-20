@@ -155,11 +155,17 @@ describe("isMainModule", () => {
 const GUARDED_ENTRY_POINTS = [
   "check-deploy-workflow.ts",
   "check-docs-hygiene.ts",
+  "check-env-example.ts",
   "check-migrations.ts",
   "check-render-config.ts",
 ] as const;
 
-const NO_MAIN_FUNCTION = ["hello.ts", "is-main-module.ts"] as const;
+const NO_MAIN_FUNCTION = [
+  "hello.ts",
+  "is-main-module.ts",
+  // Helpers the test suites share. Nothing imports them at run time.
+  "test-support.ts",
+] as const;
 
 describe("every module in this directory", () => {
   // RECURSIVE. A flat listing enumerates only what sits directly here, so a

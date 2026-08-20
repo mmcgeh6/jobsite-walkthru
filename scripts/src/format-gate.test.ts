@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stepCommands, stepRunning } from "./test-support.js";
 
 /**
  * Structural assertions that the formatting gate is still a gate.
@@ -55,68 +56,12 @@ function fileInfo(relative: string): { ignored: boolean } {
   return JSON.parse(out) as { ignored: boolean };
 }
 
-/**
- * The commands each step of one job runs, in step order.
- *
- * Hand-rolled rather than a YAML parse because `scripts` has three
- * devDependencies and adding a parser for one assertion would rewrite
- * pnpm-workspace.yaml wholesale (see the header of that file).
- *
- * Reading the structure is what makes this honest. A grep for the string
- * "format:check" passes against a ci.yml where the step is deleted and only the
- * comment above it survives, and that comment mentions the script three times.
- * A line beginning `#` cannot match here.
- *
- * The first version of this matched `- run:` only, which cross-model review
- * pointed out is over-fitted: giving the step a `name:`, quoting the command,
- * or using a `run: |` block are all ordinary YAML that would have failed the
- * test without the gate having changed at all. A guard that cries wolf gets
- * deleted, so it handles all four forms.
- */
-function stepCommands(workflow: string, jobName: string): string[][] {
-  const lines = workflow.split("\n");
-  const start = lines.findIndex((l) =>
-    new RegExp(`^  ${jobName}:\\s*$`).test(l),
-  );
-  if (start === -1) return [];
-
-  const steps: string[][] = [];
-  let current: string[] | null = null;
-
-  for (let i = start + 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    // A non-blank line at two-space indent starts the next job.
-    if (/^ {2}\S/.test(line)) break;
-    if (/^\s*-\s/.test(line)) {
-      current = [];
-      steps.push(current);
-    }
-    // `- run: x` and a `run: x` belonging to a named step both land here.
-    const m = /^(\s*)(?:-\s*)?run:\s*(.*?)\s*$/.exec(line);
-    if (!m || current === null) continue;
-
-    const [, indent, rawValue] = m;
-    if (/^[|>]/.test(rawValue)) {
-      // Block scalar: every following line indented past the key belongs to it.
-      for (let j = i + 1; j < lines.length; j += 1) {
-        if (lines[j].trim() === "") continue;
-        const deeper = /^(\s*)/.exec(lines[j])?.[1].length ?? 0;
-        if (deeper <= indent.length) break;
-        current.push(lines[j].trim());
-      }
-    } else {
-      current.push(rawValue.replace(/^["'](.*)["']$/, "$1"));
-    }
-  }
-  return steps;
-}
-
-/** Index of the step that runs `command`, or -1. */
-function stepRunning(workflow: string, jobName: string, command: string) {
-  return stepCommands(workflow, jobName).findIndex((cmds) =>
-    cmds.includes(command),
-  );
-}
+// The two helpers that used to live here, `stepCommands` and `stepRunning`, are
+// in `test-support.ts` now. A third suite needed them and a second copy of a
+// workflow parser is a second thing to keep in step; the reasoning they carried
+// is on the shared version. It handles a named step, a quoted command and a
+// `run: |` block as well as a bare `- run:`, because all four are ordinary YAML
+// and a guard that cries wolf gets deleted.
 
 const CI = ".github/workflows/ci.yml";
 const FORMAT_CHECK = "pnpm run format:check";
