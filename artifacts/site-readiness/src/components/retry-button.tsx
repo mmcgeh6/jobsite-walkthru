@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
  * The Retry control every failed panel in this app offers, which now says when
  * it is working.
  *
- * THE DEFECT. Four of the six Retry controls in this product rendered
+ * THE DEFECT. Four of the seven Retry controls in this product rendered
  * identically whether or not a request was in flight. On jobsite cellular the
  * request that failed once takes seconds to fail again, so the PM taps, nothing
  * on screen changes, and the only reasonable conclusion is that the button is
@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
  * this project has made repeatedly. Hence one control.
  *
  * IT OWNS BEHAVIOUR AND NEVER LAYOUT, and that split is the whole design. The
- * six call sites genuinely differ: a compact panel, a required form field dead
+ * seven call sites genuinely differ: a compact panel, a required form field dead
  * end, a passive monitor, a centred empty state, a stale data warning, and a
  * full page session panel. A component that also owned the surrounding box
  * would be a false consolidation and five of them would have to fight it.

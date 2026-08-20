@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useRequestDropboxPush,
@@ -6,6 +6,7 @@ import {
   requestDropboxFolderLink,
 } from "@workspace/api-client-react";
 import { RetryButton } from "@/components/retry-button";
+import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { ExternalLink } from "lucide-react";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
@@ -193,6 +194,36 @@ function folderLinkMessage(error: unknown): string {
   return "Could not get a link to the folder just now.";
 }
 
+/**
+ * Which failure this row should explain: the live one, or the one being held.
+ *
+ * EXPORTED AND TESTED DIRECTLY, because the interesting half cannot be reached
+ * through the component. The report key exists so a held failure cannot explain
+ * report 7's problem on report 8's screen, and three separate attempts to drive
+ * that through rendered state all failed to reach it: switching to a pending
+ * report never renders the failure arm at all, and any report that HAS failed
+ * has already overwritten the held value through the effect. Rather than keep a
+ * condition nothing can execute, or delete a guard against a wrong claim about
+ * the client's delivery, the rule is a function and the function is pinned.
+ *
+ * `held` is deliberately not cleared on success. See the effect that writes it.
+ */
+export function folderFailureToExplain({
+  error,
+  held,
+  reportId,
+}: {
+  error: unknown;
+  held: { reportId: number; error: unknown } | null;
+  reportId: number;
+}): unknown {
+  // The live error always wins, so the held copy only speaks in the window where
+  // a refetch has cleared it.
+  if (error) return error;
+  if (!held) return undefined;
+  return held.reportId === reportId ? held.error : undefined;
+}
+
 export function DropboxDelivery({ report }: { report: Report }) {
   const queryClient = useQueryClient();
   const sync = report.dropbox_sync;
@@ -201,6 +232,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
   // rendered in a list.
   const headingId = useId();
   const reasonId = useId();
+  const folderReasonId = useId();
 
   /**
    * The link to the folder this report was delivered into.
@@ -237,7 +269,23 @@ export function DropboxDelivery({ report }: { report: Report }) {
    *
    * `refetchOnWindowFocus: false` bounds the same cost after the stale window
    * expires: a PM switching apps on a jobsite does it constantly, and this link
-   * effectively never changes. NO RENDERED TEST REACHES IT, and that is stated
+   * effectively never changes.
+   *
+   * `refetchOnReconnect: false` IS A NO-OP TODAY, and it is written down as one
+   * rather than credited with a saving it does not make. Review raised the
+   * reconnect refetch as an unbounded cost on a phone in a metal building, which
+   * would be true of a normal query: measured against React Query, the default
+   * refetches on an offline-to-online transition. It does not here, because
+   * `networkMode: "always"` takes the query out of the online-gated path
+   * entirely, so there is nothing to resume and the default already behaves as
+   * false. Measured both ways: setting this to `true` produces the second
+   * request, and deleting the line produces none.
+   *
+   * It stays because the behaviour is worth pinning and the pin is cheap: the
+   * cost it WOULD have is real, a second POST that can create a sharing object
+   * in the client's Dropbox against the quota the sweeper spends, plus a Retry
+   * that goes busy and stops accepting presses under a thumb that never asked
+   * for anything. What actually holds that today is the test, not this line. NO RENDERED TEST REACHES IT, and that is stated
    * rather than papered over with one that cannot fail. Inside `staleTime`
    * React Query will not refetch on focus anyway, and the component owns that
    * window, so a test cannot shorten it. An earlier version of this file had a
@@ -278,6 +326,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
     networkMode: "always",
     retry: false,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     staleTime: 10 * 60_000,
   });
 
@@ -289,10 +338,133 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * row that holds the Retry button the moment it is pressed, taking keyboard
    * focus to `body` with it: the recorded five-surface bug on this codebase.
    * `errorUpdateCount` is what survives the reset.
+   *
+   * Through the SHARED helper, not a second copy of the predicate. Four sibling
+   * panels already import it and `query-retry.test.ts` pins its three cases; the
+   * hand-rolled copy that used to live here was pinned by nothing, in the one
+   * file where this predicate also decides a geometric invariant.
    */
-  const linkFailed =
-    folderLink.isError ||
-    (folderLink.isPending && folderLink.errorUpdateCount > 0);
+  const linkFailed = folderLink.isError || isRetryingAfterFailure(folderLink);
+
+  /**
+   * THE FAILURE THIS ARM IS EXPLAINING, HELD rather than re-read.
+   *
+   * `folderLink.error` is CLEARED by the refetch, which is the same fact
+   * `linkFailed` above exists for. Read straight through to
+   * `folderLinkMessage`, that means the sentence changes the instant Retry is
+   * pressed: measured, "Nothing has reached Dropbox for this jobsite yet."
+   * became "Could not get a link to the folder just now." while the retry was
+   * still in flight. Three things go wrong at once, all on the channel this row
+   * now leans on. The live region announces a finished failure for an attempt
+   * that has not finished. A reason-specific claim about the client's delivery
+   * is swapped for a different one, on the panel whose whole purpose is not
+   * lying about delivery. And the Retry's `aria-describedby` target, which is
+   * what actually delivers the reason, starts describing a failure that did not
+   * happen.
+   *
+   * IN STATE AND IN AN EFFECT, not written to a ref during render. React can
+   * discard a completed render, and a ref written on the way past keeps the
+   * value from a render that never committed; this project has that recorded.
+   * Landing one render late costs nothing here, because the first render of this
+   * arm still has the real `error` in hand and only the retry window reads the
+   * held copy.
+   *
+   * KEYED BY REPORT, because the panel is re-rendered rather than remounted when
+   * the report changes, so an unkeyed hold would explain report 7's failure on
+   * report 8's screen. That is the ref-outliving-its-UI trap, also recorded.
+   */
+  const [heldFailure, setHeldFailure] = useState<{
+    reportId: number;
+    error: unknown;
+  } | null>(null);
+  useEffect(() => {
+    if (!folderLink.error) return;
+    setHeldFailure({ reportId: report.id, error: folderLink.error });
+    // NO RELEASE ON SUCCESS, and that is measured rather than an omission.
+    // `errorUpdateCount` never decreases, so the obvious worry is a query that
+    // failed once explaining itself for ever. It cannot: once the query holds
+    // data, `isPending` is false on every later refetch, so
+    // `isRetryingAfterFailure` is false, `linkFailed` is false, and this arm is
+    // never rendered again to read the held value. A release branch here would
+    // be a branch nothing can execute, which this project treats as a smell
+    // rather than as safety.
+  }, [folderLink.error, report.id]);
+  const folderFailure = folderFailureToExplain({
+    error: folderLink.error,
+    held: heldFailure,
+    reportId: report.id,
+  });
+
+  /**
+   * WHERE THE FOCUS GOES WHEN THE RETRY WORKS, which is not the same question as
+   * where it goes when the Retry is PRESSED.
+   *
+   * The press is already handled: `linkFailed` above keeps this arm mounted
+   * through the refetch, so the button under the finger survives. The SUCCESS
+   * is the case that was missing. `isSuccess` turns `linkFailed` off, the whole
+   * arm unmounts with the focused Retry inside it, and the link renders in its
+   * place with nothing sending focus there. Measured before writing this:
+   * `document.activeElement` came back as `body`. That is the focus-loss class
+   * PR #81 shipped twice on this codebase, and `RetryButton`'s own header says
+   * in as many words that landing focus after the unmount is the call site's
+   * job, because only the call site knows the successor.
+   *
+   * The successor here is the folder link, and it is the ideal one: same box,
+   * same 44px, and it is the thing the PM was reaching for in the first place.
+   * Moving focus to it is also the whole announcement, so no live region is
+   * added: a screen reader reads the newly focused control, whose accessible
+   * name already says the folder link is here.
+   *
+   * `onFocus`/`onBlur` rather than `onClick`, copied from `report-detail.tsx`
+   * for the reason stated there: a keyboard user can arrive on this control by
+   * tabbing and never press it, and React fires no blur on unmount, so the flag
+   * is still true at the moment the arm disappears from under it.
+   */
+  const folderLinkRef = useRef<HTMLAnchorElement>(null);
+  const retryHadFocus = useRef(false);
+  /**
+   * Whether the Retry is on screen AT ALL, mirroring the conditions the markup
+   * below uses, and NOT just `linkFailed`.
+   *
+   * `linkFailed` is one of four ways that button leaves the page. The others are
+   * delivery being switched off under it, `synced_at` clearing, and the two early
+   * returns for a missing or unknown sync state, and on every one of those
+   * `linkFailed` is still TRUE. Keying the effect on it alone means the flag is
+   * never consumed on those paths: focus drops to `body` with nothing restoring
+   * it, and the flag stays set until some later, unrelated success fires the
+   * effect and yanks the caret out of whatever the PM is typing by then. That is
+   * the ref-outliving-its-UI trap, which this project has recorded and which the
+   * comment below used to claim to be guarding while guarding one exit of four.
+   *
+   * The cost is that this expression has to keep agreeing with the markup. It is
+   * the lesser of the two evils: a mismatch here loses a focus move, where the
+   * flag leak silently steals focus later.
+   */
+  const retryRendered = Boolean(
+    sync &&
+    PRESENTATION[sync.state] &&
+    linkEnabled &&
+    linkFailed &&
+    folderLinkRetryable(folderFailure),
+  );
+  useEffect(() => {
+    if (retryRendered) return;
+    if (!retryHadFocus.current) return;
+    // Consumed on every path where the control is gone, not only the one this
+    // was written for. `focus()` on a null ref is a no-op, so the paths with no
+    // successor cost nothing and still clear the flag.
+    retryHadFocus.current = false;
+    folderLinkRef.current?.focus();
+    // BOTH DEPENDENCIES, and the second is what makes the guard above
+    // falsifiable rather than decorative. Keyed on `retryRendered` alone the
+    // effect fires once at mount, while the query is still pending and there is
+    // no anchor to focus, and never again on a lookup that simply succeeds:
+    // deleting the had-focus guard then measured GREEN across the whole file,
+    // because nothing ever reached the line it protects. With `isSuccess` here
+    // the effect also runs on the plain success path, where the guard is the
+    // only thing stopping this panel pulling the caret out of whatever the PM
+    // was typing in.
+  }, [retryRendered, folderLink.isSuccess]);
 
   const push = useRequestDropboxPush({
     mutation: {
@@ -363,12 +535,44 @@ export function DropboxDelivery({ report }: { report: Report }) {
           single 44px row, so the transition a PM actually sees on a good
           connection does not move anything. The FAILURE arm is taller, a
           sentence plus a Retry control, and it does push the Send again button
-          down.
+          down. Measured on the deployed build at 390x844: 24px, with the
+          one-line message.
 
-          That is accepted rather than hidden: reserving the failure arm's height
-          in every state would cost about 28px of a phone panel permanently to
-          avoid a shift on the uncommon path. The browser gate measures both
-          arms so the numbers are visible rather than asserted. */}
+          THE SHIFT IS NOT THE DEFECT, AND CHASING IT IS THE TRAP. What was
+          shipped put the Retry control at the BOTTOM of this arm, which landed
+          it across the box Send again had just vacated, so a thumb already
+          travelling toward Send again pressed Retry. Holding Send again still
+          instead is the fix that cannot be made to hold: the arm's height is
+          a wrapped sentence, so any reserved number is right at one width and
+          one string and wrong at the next, and the longest of these messages
+          already wraps to two lines at 390px. A reserve also spends that space
+          on every successful lookup, which is the common path.
+
+          So the invariant this file keeps is the one that matters to a thumb:
+          NOTHING THAT RESPONDS TO A PRESS SITS AT THE BOTTOM OF THIS ARM. Retry
+          takes the top, exactly where the resolved link was, which is the
+          position a thumb reaching for the link expects a control in. Everything
+          below it is inert text, however it wraps, so the worst outcome of a
+          mis-timed tap is that nothing happens, on a layout that has by then
+          finished moving. That holds at any width, in any locale, and for any
+          message this row grows later, none of which is true of a reserved
+          height.
+
+          THE BOUND, because the stronger claim is false and was written here
+          first. This is a guarantee about THIS ARM's own growth, which is the
+          reflow the defect came from, and not about absolute position. Measured
+          at 390px: Retry ends 12px above the box Send again held, so anything
+          ELSE in the panel that grows by more than that carries Retry into it,
+          and the panel has such a thing. A delivery state changing under a
+          failed lookup swaps a two-line status sentence for a three-line one
+          and mounts the "Last delivered" row that the delivered state
+          suppresses. Ordering inside one arm cannot answer that, and neither can
+          a reserve; what would is not letting the panel reflow under a thumb at
+          all, which is a different and larger question than this row.
+
+          The browser gate measures it in the FAILED state rather than only the
+          resolving and resolved ones, which is what the shipped version left
+          unmeasured and is why this reached production. */}
       {linkEnabled && (
         <div className="min-h-11 flex items-center">
           {folderLink.isPending && !linkFailed && (
@@ -379,7 +583,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
                `disabled` attribute, so the alternative is swapping the element
                under the finger. */
             <p className="text-muted-foreground font-normal text-xs">
-              Looking up the folder.
+              Looking up the folder…
             </p>
           )}
 
@@ -404,6 +608,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
               className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
             >
               <a
+                ref={folderLinkRef}
                 href={folderLink.data.url}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -416,34 +621,86 @@ export function DropboxDelivery({ report }: { report: Report }) {
 
           {linkFailed && (
             <div className="w-full space-y-2">
-              {/* MUTED, never destructive. In direct sunlight, red under a
+              {/* THE CONTROL FIRST, AND THE SENTENCE UNDER IT.
+                  DOM order and visual order AGREE here, which is worth saying
+                  plainly because the obvious reading of this markup is that
+                  they do not: Retry is both the first child and the topmost
+                  box. What IS inverted is only the SEMANTIC order, a control
+                  announced before its explanation, and `aria-describedby`
+                  closes that at the control while the sentence stays one node
+                  away for anyone reading the panel linearly. A keyboard user
+                  gains outright: before this, tabbing reached a Retry with no
+                  attached reason at all and skipped the text entirely.
+
+                  DO NOT "RESTORE" THE ORDER. The reason is geometry rather than
+                  taste: this arm is the only one taller than the row, so
+                  whatever sits at its top inherits the position the resolved
+                  arm's link had, and whatever sits at its bottom is what a
+                  thumb already travelling toward Send again arrives at. A
+                  control at the bottom is a control under a thumb aimed at a
+                  different one. Inert text there costs a PM one tap that does
+                  nothing, on a layout that has by then stopped moving. Putting
+                  the paragraph back first re-ships the defect, and the browser
+                  gate is what says so.
+
+                  The `aria-describedby` reference cannot dangle: the paragraph
+                  renders whenever this arm does, and the button is the
+                  conditional half. It is also the pattern the push control below
+                  uses, with one difference that matters and is written down
+                  there: that control is natively `disabled`, so its own
+                  description is unreachable by focus.
+
+                  MUTED, never destructive. In direct sunlight, red under a
                   green Delivered check reads at a glance as delivery being
                   broken. A link lookup failing is not a stop.
 
                   It also says nothing about delivery, deliberately: any mention
                   of Dropbox having or not having the report would contradict the
                   status line three rows above. */}
-              {/* POLITE, because this row appears asynchronously. A sighted PM
-                  watches the resolving line become a failure; without a live
-                  region a screen reader user gets silence and then a Retry
-                  button with no stated reason. Polite rather than assertive:
-                  nothing here interrupts, and the panel's push outcome below
-                  uses the same politeness for the same reason. */}
-              <p
-                aria-live="polite"
-                className="text-muted-foreground font-normal text-xs"
-              >
-                {folderLinkMessage(folderLink.error)}
-              </p>
-              {folderLinkRetryable(folderLink.error) && (
+              {folderLinkRetryable(folderFailure) && (
                 <RetryButton
                   variant="outline"
                   className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
                   isRetrying={folderLink.isFetching}
                   label="Retry"
                   onRetry={() => void folderLink.refetch()}
+                  aria-describedby={folderReasonId}
+                  onFocus={() => {
+                    retryHadFocus.current = true;
+                  }}
+                  onBlur={() => {
+                    retryHadFocus.current = false;
+                  }}
                 />
               )}
+              {/* POLITE, because this row appears asynchronously. A sighted PM
+                  watches the resolving line become a failure. Polite rather
+                  than assertive: nothing here interrupts, and the panel's push
+                  outcome below uses the same politeness for the same reason.
+
+                  WHAT IT DOES NOT DO, stated because an earlier version of this
+                  comment credited it with the whole guarantee. This paragraph
+                  is mounted ALREADY POPULATED, inside a subtree that appears at
+                  the same moment, and `error-panel.tsx` records the measurement
+                  that a live region inserted already populated is announced
+                  inconsistently, iOS VoiceOver commonly not at all. So the
+                  thing that actually delivers the reason is the
+                  `aria-describedby` above, at the control. The live region is
+                  the belt, not the braces.
+
+                  The shape that WOULD announce reliably is the push outcome
+                  below: permanently mounted, only its children changing. Doing
+                  that here means a paragraph present in every arm of this row,
+                  which changes the row's height accounting, and the row's
+                  height is the whole subject of this card. It is deliberately a
+                  separate change rather than a ride-along. */}
+              <p
+                id={folderReasonId}
+                aria-live="polite"
+                className="text-muted-foreground font-normal text-xs"
+              >
+                {folderLinkMessage(folderFailure)}
+              </p>
             </div>
           )}
         </div>
@@ -473,6 +730,16 @@ export function DropboxDelivery({ report }: { report: Report }) {
           // that a screen reader reaches while reading the panel, and the device
           // this runs on is a phone in a gloved hand. A focusable button that
           // accepts a tap and does nothing is the worse failure of the two.
+          //
+          // THE RULE, because this panel now holds one control of each kind and
+          // the next one will be copied from whichever is nearer. A control that
+          // is unavailable BEFORE the user arrives takes `disabled`: there is no
+          // focus to lose. A control that becomes unavailable WHILE it holds
+          // focus takes `aria-disabled` plus a press guard, which is the Retry
+          // above. The cost of `disabled` is that it makes this button's own
+          // `aria-describedby` unreachable by focus, so the adjacent-text
+          // argument in the paragraph above is load-bearing here rather than
+          // belt-and-braces.
           // Gated on the SAME condition the paragraph is, or the reference
           // dangles for the duration of the request: the reason unmounts while
           // the push is in flight and the attribute would still point at it.
@@ -482,6 +749,17 @@ export function DropboxDelivery({ report }: { report: Report }) {
               : undefined
           }
           onClick={() => push.mutate({ reportId: report.id })}
+          // A HANDLE OF ITS OWN, for the browser gate. That gate has to identify
+          // this control in order to EXCLUDE it from a sweep of everything that
+          // overlaps the box it used to hold, and it was doing so by matching
+          // the label text. The label is not stable: it reads "Sending…" while a
+          // push is in flight, and any rewording drops the match, at which point
+          // the button is reported as an intruder over its own box and the gate
+          // fails on a non-defect. Same reasoning as the stale-refresh Retry's
+          // own attribute, and it stays on THIS control alone: a selector that
+          // matches two elements throws there, which reads as "not measured"
+          // rather than as a failure.
+          data-dropbox-push=""
         >
           {push.isPending ? (
             <>
@@ -492,7 +770,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
                 className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
-              Sending
+              Sending…
             </>
           ) : (
             "Send again"
