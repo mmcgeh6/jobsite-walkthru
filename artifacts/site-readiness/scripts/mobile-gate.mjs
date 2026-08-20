@@ -2142,10 +2142,20 @@ check(
           : "(not found)",
       );
     } else {
+      // COUNTED, not read off a null box. `boundingBox().catch(() => null)`
+      // returns null for three different reasons: no control exists, one exists
+      // but is not laid out, and the name lookup matched more than one element
+      // and threw a strict-mode violation. An assertion on null goes green on all
+      // three, which is the hollow shape this file warns about elsewhere and
+      // which a second page-wide Retry has already caused once here. A count
+      // distinguishes absence from a failure to measure. Raised by review.
+      const retryCount = await page
+        .getByRole("button", { name: /^retry$/i })
+        .count();
       check(
         `${shape.label}: offers no control at all, so nothing can move under a thumb`,
-        failed.retry === null,
-        failed.retry ? "(a Retry is present)" : "(none, as designed)",
+        retryCount === 0,
+        `(${retryCount} Retry control(s) on the page)`,
       );
       check(
         `${shape.label}: leaves the recovery control exactly where it was`,
