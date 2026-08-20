@@ -11,6 +11,7 @@ import {
   type FetchStub,
 } from "@/test/utils";
 import { resetSessionSignals } from "@/lib/auth";
+import { draftKey, hasDraft } from "@/lib/draft-stash";
 
 const ME = "/api/auth/me";
 const LOGIN = "/api/auth/login";
@@ -36,6 +37,7 @@ describe("Login", () => {
     // in screen is quiet passes or fails on TEST ORDERING, and goes red for
     // whoever adds an unrelated test above it.
     resetSessionSignals();
+    window.sessionStorage.clear();
     window.history.pushState({}, "", "/login");
   });
 
@@ -50,6 +52,15 @@ describe("Login", () => {
       if (url === LOGIN) return onLogin();
       return jsonResponse({ user: null });
     });
+  }
+
+  /**
+   * The sign in screen with nobody in the cache, which is the state it is
+   * reached in. Named rather than inlined so the draft tests below read as
+   * "arrive signed out, sign in" rather than repeating the render.
+   */
+  function renderSignedOut() {
+    return renderWithClient(<Login />);
   }
 
   async function signIn() {
@@ -429,5 +440,76 @@ describe("Login", () => {
     // assertion for the session probe lives in auth.test.tsx.
     expect(LOGIN_MUTATION_OPTIONS.mutation.networkMode).toBe("always");
     expect(LOGIN_MUTATION_OPTIONS.request.timeoutMs).toBeGreaterThan(0);
+  });
+
+  /**
+   * The stashed drafts of whoever used this tab before.
+   *
+   * SIGNING IN IS THE SWEEP THAT MATTERS, and the sign out one is the smaller
+   * half. Signing out is not how a session usually ends here: it expires, the
+   * tab stays open on the sign in screen, and the next person signs in having
+   * passed through no sign out at all. Nothing had ever removed the previous
+   * person's half-written words on that path.
+   */
+  describe("drafts left in this tab", () => {
+    const THEIRS = draftKey(USER.id + 1, 5, "summary");
+    const MINE = draftKey(USER.id, 5, "summary");
+    // Written by a build from before drafts carried an owner. Nothing records
+    // who typed it, so it can never be handed to anybody.
+    const LEGACY = "tme.report-draft:5:summary";
+
+    const seedDrafts = () => {
+      window.sessionStorage.setItem(THEIRS, JSON.stringify("Not mine"));
+      window.sessionStorage.setItem(MINE, JSON.stringify("Mine, from before"));
+      window.sessionStorage.setItem(LEGACY, JSON.stringify("From before"));
+    };
+
+    it("go when somebody ELSE signs in, with no sign out anywhere", async () => {
+      arrange(() => jsonResponse({ user: USER }));
+      renderSignedOut();
+      seedDrafts();
+
+      await signIn();
+
+      await waitFor(() => expect(hasDraft(THEIRS)).toBe(false));
+      expect(hasDraft(LEGACY)).toBe(false);
+    });
+
+    /**
+     * The case the stash exists for, and the one the sweep must not break: a
+     * session expiring under an open editor, and the SAME person signing back
+     * in to carry on. This is why the sweep is scoped rather than total.
+     */
+    it("survive when the SAME person signs back in", async () => {
+      arrange(() => jsonResponse({ user: USER }));
+      renderSignedOut();
+      seedDrafts();
+
+      await signIn();
+
+      await waitFor(() => expect(hasDraft(THEIRS)).toBe(false));
+      expect(hasDraft(MINE)).toBe(true);
+    });
+
+    /**
+     * A sign in that FAILED sweeps nothing. Nobody arrived, so nobody's words
+     * are stale, and the person still holding the phone may be the one who
+     * typed them.
+     */
+    it("survive a sign in that did not work", async () => {
+      arrange(() =>
+        jsonResponse({ error: "Invalid email or password" }, { status: 401 }),
+      );
+      renderSignedOut();
+      seedDrafts();
+
+      await signIn();
+
+      expect(
+        await screen.findByText("Invalid email or password"),
+      ).toBeInTheDocument();
+      expect(hasDraft(THEIRS)).toBe(true);
+      expect(hasDraft(MINE)).toBe(true);
+    });
   });
 });

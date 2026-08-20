@@ -23,6 +23,7 @@ import {
   isTransportFailure,
   isUnauthorized,
 } from "@/lib/api-errors";
+import { clearDraftsExcept } from "@/lib/draft-stash";
 
 /**
  * What went wrong, and how loudly to say it.
@@ -229,6 +230,19 @@ export function Login() {
           // It also clears any stale sign out intent, which is the other half.
           // Found independently by three reviewers.
           noteSessionConfirmed(signedIn.user.id);
+          // THIS IS THE SWEEP THAT ACTUALLY CLOSES THE SHARED-PHONE CASE, and
+          // the sign out one is the smaller half. Signing out is not how a
+          // session usually ends here: it expires, the tab stays open, and the
+          // next person signs in on the same tab having passed through no sign
+          // out at all. Nothing had ever removed the first person's stashed
+          // words on that path.
+          //
+          // Scoped, so this person's OWN draft survives an expiry followed by
+          // signing back in, which is the case the stash was built for. Keys
+          // written before drafts carried an owner have nobody to belong to, so
+          // they go here too: adopting one would mean handing a draft to
+          // whoever opened the report first.
+          clearDraftsExcept(signedIn.user.id);
           navigate("/");
         },
         onError: (error) => {

@@ -5,6 +5,7 @@ import { Layout } from "@/components/layout";
 import { LOGOUT_FAILED, resetSessionSignals } from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
+import { draftKey, hasDraft } from "@/lib/draft-stash";
 
 const ME = "/api/auth/me";
 const LOGOUT = "/api/auth/logout";
@@ -171,5 +172,153 @@ describe("Sign Out", () => {
 
     expect(screen.getByText(LOGOUT_FAILED)).toBeInTheDocument();
     vi.useRealTimers();
+  });
+
+  /**
+   * The stashed drafts, which are the other thing this tab is holding on a
+   * shared phone.
+   *
+   * SIGNING OUT DOES NOT CLOSE THE TAB, so per-tab storage protects nothing on
+   * its own. Two of these are about the sweep running at all; the interesting
+   * ones are the three after them, which are about it running on the right
+   * outcome, surviving a storage that throws, and surviving the button that
+   * started it going away.
+   */
+  describe("the stashed drafts", () => {
+    const MINE = draftKey(USER.id, 5, "summary");
+    const THEIRS = draftKey(USER.id + 1, 5, "summary");
+    const LEGACY = "tme.report-draft:5:summary";
+
+    const seedDrafts = () => {
+      window.sessionStorage.setItem(MINE, JSON.stringify("Half a sentence"));
+      window.sessionStorage.setItem(THEIRS, JSON.stringify("Somebody else's"));
+      window.sessionStorage.setItem(LEGACY, JSON.stringify("From before"));
+    };
+
+    it("go, all of them, once the server has ended the session", async () => {
+      arrange(() => new Response(null, { status: 204 }));
+      renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      seedDrafts();
+
+      await pressSignOut();
+
+      await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+      expect(hasDraft(LEGACY)).toBe(false);
+    });
+
+    /**
+     * The mirror of the rule the editors already follow for saves, and the only
+     * thing that catches a sweep moved out of the success handler into the
+     * button's own click.
+     *
+     * A sign out that failed may not have destroyed the session. That person may
+     * still be the one holding the phone, they are still looking at the report
+     * they were writing, and throwing their paragraph away for a request that
+     * never arrived is the failure this whole module exists to prevent.
+     */
+    it("stay when the sign out FAILED, because the session may still be theirs", async () => {
+      arrange(() => Promise.reject(new TypeError("Failed to fetch")));
+      renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      seedDrafts();
+
+      await pressSignOut();
+
+      expect(await screen.findByText(LOGOUT_FAILED)).toBeInTheDocument();
+      expect(hasDraft(MINE)).toBe(true);
+    });
+
+    /**
+     * Ordering, asserted from the outside.
+     *
+     * The sweep cannot throw, because every part of it is guarded. If it ever
+     * did, and it ran BEFORE the cache clear, this handler would abort and the
+     * button would report "could not sign you out" with the previous person's
+     * reports still on screen, for a session the server really had destroyed.
+     * That false claim is worse than the bug the guard was added for.
+     */
+    it("cannot stop the sign out finishing when storage throws", async () => {
+      arrange(() => new Response(null, { status: 204 }));
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+      const key = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+
+      try {
+        await pressSignOut();
+        await waitFor(() => expect(window.location.pathname).toBe("/login"));
+      } finally {
+        key.mockRestore();
+      }
+
+      expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined();
+      expect(screen.queryByText(LOGOUT_FAILED)).not.toBeInTheDocument();
+    });
+
+    /**
+     * The callbacks live on the HOOK, not on the `mutate` call, and this is what
+     * proves it.
+     *
+     * React Query drops per-call `mutate(_, {onSuccess})` callbacks when the
+     * observer that made the call unmounts. This button is inside `Layout`,
+     * inside the gate, inside the page, so any other query answering 401 during
+     * the sign out's own deadline takes it away: the server destroys the
+     * session and nothing clears the cache or the drafts.
+     *
+     * Unmounting the tree mid-request is the honest way to reach that, since it
+     * is what a redirect does.
+     */
+    it("go even when the button unmounted before the answer came back", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient, unmount } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+      seedDrafts();
+
+      await pressSignOut();
+      // The request has to have STARTED before the tree goes away, or this
+      // measures a mutation that never ran. An earlier version resolved a
+      // resolver that fetch had not yet handed over, so nothing fired at all
+      // and the assertions below passed against a mutation that never settled.
+      await waitFor(() => expect(answer).toBeDefined());
+      unmount();
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+    });
   });
 });

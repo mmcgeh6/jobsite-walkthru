@@ -14,6 +14,7 @@ import {
   isSettledClientError,
   shouldRetryQuery,
 } from "@/lib/query-retry";
+import { clearDraftsExcept } from "./draft-stash";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -484,7 +485,34 @@ export function useLogoutAction() {
   const [, navigate] = useLocation();
   const mutation = useLogout({
     request: { timeoutMs: LOGOUT_TIMEOUT_MS },
-    mutation: { networkMode: "always" },
+    mutation: {
+      networkMode: "always",
+      /**
+       * ON THE HOOK, NOT ON THE `mutate` CALL, and that is a fix rather than a
+       * tidy-up. React Query drops per-call `mutate(_, {onSuccess})` callbacks
+       * when the observer unmounts. This button lives in `Layout`, inside
+       * `RequireAuth`, inside the page, so any other query answering 401 during
+       * the sign out's own deadline unmounts it: the server destroyed the
+       * session and nothing here ran. Callbacks in the hook's options run off
+       * the mutation itself and survive that.
+       */
+      onSuccess: () => {
+        queryClient.clear();
+        navigate("/login");
+        // LAST, deliberately. It cannot throw (every part of it is guarded),
+        // but if it ever did, running it first would abort this handler and
+        // report LOGOUT_FAILED with the previous person's reports still on
+        // screen, for a session that really was destroyed. That false claim is
+        // the failure this function's own comment above says was worse than the
+        // bug it replaced.
+        //
+        // No argument: a sign out keeps nobody's draft. A sign out that FAILED
+        // never reaches here, and that is correct, because the session may
+        // still be alive and that person may still be the one holding the
+        // phone.
+        clearDraftsExcept();
+      },
+    },
   });
 
   const logout = () => {
@@ -492,12 +520,7 @@ export function useLogoutAction() {
     // may still have destroyed the session, and that person must not then be
     // told their session ended on its own.
     noteDeliberateSignOut();
-    mutation.mutate(undefined, {
-      onSuccess: () => {
-        queryClient.clear();
-        navigate("/login");
-      },
-    });
+    mutation.mutate();
   };
 
   return {
