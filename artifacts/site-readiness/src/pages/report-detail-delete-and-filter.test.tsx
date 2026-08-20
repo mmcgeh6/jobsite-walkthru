@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Finding, Report } from "@workspace/api-client-react";
-import { renderWithClient, stubFetch, jsonResponse } from "@/test/utils";
+import { renderSignedIn, stubFetch, jsonResponse } from "@/test/utils";
 import { ReportDetail } from "./report-detail";
 
 // What this file protects: cards 86bb8wx7f (delete a finding) and 86bb8wx19
@@ -119,7 +119,7 @@ describe("deleting a finding", () => {
   it("does not delete on the first tap", async () => {
     const user = userEvent.setup();
     const fetchStub = stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -142,7 +142,7 @@ describe("deleting a finding", () => {
       finding(11, 2, "COMPLETE", "Hood cleared"),
     ]);
     const fetchStub = stubReportWithDelete(report(THREE), remaining);
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -165,7 +165,7 @@ describe("deleting a finding", () => {
       finding(11, 2, "COMPLETE", "Hood cleared"),
     ]);
     stubReportWithDelete(report(THREE), remaining);
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -194,7 +194,7 @@ describe("deleting a finding", () => {
       finding(11, 2, "COMPLETE", "Hood cleared"),
     ]);
     stubReportWithDelete(report(THREE), remaining);
-    const { container } = renderWithClient(<ReportDetail />);
+    const { container } = renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -240,7 +240,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -288,7 +288,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -322,7 +322,7 @@ describe("deleting a finding", () => {
   it("returns focus to the Delete button when the confirmation is cancelled", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -342,7 +342,7 @@ describe("deleting a finding", () => {
       finding(11, 2, "COMPLETE", "Hood cleared"),
     ]);
     stubReportWithDelete(report(THREE), remaining);
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -376,7 +376,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -409,7 +409,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -428,7 +428,7 @@ describe("deleting a finding", () => {
   it("cancels back to a single Delete button without sending anything", async () => {
     const user = userEvent.setup();
     const fetchStub = stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -451,7 +451,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Slab undercut"));
@@ -506,7 +506,7 @@ describe("deleting a finding", () => {
       if (url.startsWith("/api/reports/5")) return jsonResponse(report(THREE));
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(deleteButtonFor("Trim part-fitted"));
@@ -536,7 +536,7 @@ describe("deleting a finding", () => {
 
   it("names the finding in the button, so the list does not read as eleven identical Deletes", async () => {
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     // Each card's control carries its own accessible name. A bare "Delete"
@@ -551,7 +551,7 @@ describe("deleting a finding", () => {
 describe("filtering findings by readiness", () => {
   it("groups the filter controls so a screen reader knows what they are", async () => {
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     // The positive half of the query the empty-report test uses negatively.
@@ -565,7 +565,7 @@ describe("filtering findings by readiness", () => {
   it("narrows the list to the chosen status", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(screen.getByRole("button", { name: "Not Ready" }));
@@ -576,7 +576,7 @@ describe("filtering findings by readiness", () => {
   it("says how many findings the filter is hiding", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(screen.getByRole("button", { name: "Not Ready" }));
@@ -590,7 +590,7 @@ describe("filtering findings by readiness", () => {
 
   it("says nothing about hidden findings when nothing is hidden", async () => {
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     expect(screen.queryByText(/hidden by this filter/)).not.toBeInTheDocument();
@@ -599,7 +599,7 @@ describe("filtering findings by readiness", () => {
   it("marks the active filter as pressed, since the visual answer announces nothing", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     expect(screen.getByRole("button", { name: "All" })).toHaveAttribute(
@@ -622,7 +622,7 @@ describe("filtering findings by readiness", () => {
   it("sends no request when the filter changes", async () => {
     const user = userEvent.setup();
     const fetchStub = stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
     const before = fetchStub.callsTo("/api/reports/5").length;
 
@@ -638,7 +638,7 @@ describe("filtering findings by readiness", () => {
   it("leaves the PDF link alone, so a filtered view never becomes a filtered deliverable", async () => {
     const user = userEvent.setup();
     stubReportWithDelete(report(THREE));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(screen.getByRole("button", { name: "Complete" }));
@@ -659,7 +659,7 @@ describe("filtering findings by readiness", () => {
         finding(13, 2, "PARTIALLY READY", "Trim part-fitted"),
       ]),
     );
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(screen.getByRole("button", { name: "Complete" }));
@@ -686,7 +686,7 @@ describe("filtering findings by readiness", () => {
 
   it("shows no filter control at all when the report has no findings", async () => {
     stubReportWithDelete(report([]));
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     expect(
       await screen.findByText(/No specific findings documented/),
@@ -711,7 +711,7 @@ describe("delete and filter together", () => {
       finding(11, 2, "COMPLETE", "Hood cleared"),
     ]);
     stubReportWithDelete(report(THREE), remaining);
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
     await renderedTitles();
 
     await user.click(screen.getByRole("button", { name: "Not Ready" }));

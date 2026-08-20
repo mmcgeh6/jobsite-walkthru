@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, render, waitFor } from "@testing-library/react";
 import {
   QueryClient,
   QueryClientProvider,
@@ -34,37 +34,41 @@ function setup(ran: string[]) {
       <Thing />
     </QueryClientProvider>,
   );
-  return { ...r, resolve: () => answer?.() };
+  return {
+    ...r,
+    resolve: () => answer?.(),
+    resolverReady: () => answer !== undefined,
+  };
 }
 
 describe("react-query mutate() callback survival", () => {
   // The control. Without it a broken probe reports the interesting result.
   it("fires both while the component is still there", async () => {
     const ran: string[] = [];
-    const { getByRole, resolve } = setup(ran);
+    const { getByRole, resolve, resolverReady } = setup(ran);
     act(() => getByRole("button").click());
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
+    // Waited for, not slept through: the resolver does not exist until
+    // `mutationFn` has run, and an earlier version of this probe resolved an
+    // undefined one and reported that NEITHER callback fired.
+    await waitFor(() => expect(resolverReady()).toBe(true));
     await act(async () => {
       resolve();
-      await new Promise((r) => setTimeout(r, 20));
     });
-    expect(ran).toEqual(["hook-level", "per-call"]);
+    await waitFor(() => expect(ran).toEqual(["hook-level", "per-call"]));
   });
 
   it("drops the per-call callback, keeps the one on the hook", async () => {
     const ran: string[] = [];
-    const { getByRole, unmount, resolve } = setup(ran);
+    const { getByRole, unmount, resolve, resolverReady } = setup(ran);
     act(() => getByRole("button").click());
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
+    await waitFor(() => expect(resolverReady()).toBe(true));
     unmount();
     await act(async () => {
       resolve();
-      await new Promise((r) => setTimeout(r, 50));
     });
-    expect(ran).toEqual(["hook-level"]);
+    // The positive half first, so the negative half below cannot pass on a
+    // mutation that simply never settled.
+    await waitFor(() => expect(ran).toContain("hook-level"));
+    expect(ran).not.toContain("per-call");
   });
 });

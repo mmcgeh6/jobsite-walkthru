@@ -63,26 +63,6 @@ export function createTestQueryClient(): QueryClient {
  * for a prop change: testing-library's bare `rerender` would replace the whole
  * tree including the provider, remounting every hook and refetching.
  */
-export const TEST_USER: AuthUser = {
-  id: 3,
-  email: "pm@texasmetal.example",
-  name: "Test PM",
-};
-
-/**
- * Write a signed-in session into a client's cache, the way the app does.
- *
- * `AUTH_QUERY_OPTIONS` sets `staleTime` to 60 seconds, which beats the test
- * client's own zero, so a seeded answer is not refetched during a test and no
- * handler has to know about `/api/auth/me`.
- */
-export function seedSignedIn(
-  queryClient: QueryClient,
-  user: AuthUser = TEST_USER,
-): void {
-  queryClient.setQueryData(getGetCurrentUserQueryKey(), { user });
-}
-
 export function renderWithClient(
   ui: ReactElement,
   queryClient: QueryClient = createTestQueryClient(),
@@ -99,6 +79,26 @@ export function renderWithClient(
     queryClient,
     rerenderWithClient: (next: ReactElement) => result.rerender(wrap(next)),
   };
+}
+
+export const TEST_USER: AuthUser = {
+  id: 3,
+  email: "pm@texasmetal.example",
+  name: "Test PM",
+};
+
+/**
+ * Write a signed-in session into a client's cache, the way the app does.
+ *
+ * `AUTH_QUERY_OPTIONS` sets `staleTime` to 60 seconds, which beats the test
+ * client's own zero, so a seeded answer is not refetched during a test and no
+ * handler has to know about `/api/auth/me`.
+ */
+function seedSignedIn(
+  queryClient: QueryClient,
+  user: AuthUser = TEST_USER,
+): void {
+  queryClient.setQueryData(getGetCurrentUserQueryKey(), { user });
 }
 
 /**

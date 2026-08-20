@@ -2,7 +2,11 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Layout } from "@/components/layout";
-import { LOGOUT_FAILED, resetSessionSignals } from "@/lib/auth";
+import {
+  LOGOUT_FAILED,
+  noteSessionConfirmed,
+  resetSessionSignals,
+} from "@/lib/auth";
 import { QueryClient } from "@tanstack/react-query";
 import { jsonResponse, renderWithClient, stubFetch } from "@/test/utils";
 import { draftKey, hasDraft } from "@/lib/draft-stash";
@@ -33,6 +37,11 @@ describe("Sign Out", () => {
     // in screen is quiet passes or fails on TEST ORDERING, and goes red for
     // whoever adds an unrelated test above it.
     resetSessionSignals();
+    // jsdom keeps session storage for the whole FILE. Without this, the draft
+    // tests below leak into each other and into the tests above them, and the
+    // storage-throws test in particular passed only because the test before it
+    // left keys behind for the mock to trip over.
+    window.sessionStorage.clear();
     window.history.pushState({}, "", "/");
   });
 
@@ -257,17 +266,30 @@ describe("Sign Out", () => {
         clientThatKeepsData(),
       );
       queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+      // SEEDED HERE, not inherited. With an empty store the sweep's loop reads
+      // a length of zero, never reaches the mocked `key`, and nothing throws:
+      // the test then proves nothing and passes on whatever the test before it
+      // happened to leave behind.
+      seedDrafts();
       const key = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
         throw new Error("SecurityError");
       });
 
+      let enumerated = 0;
       try {
         await pressSignOut();
         await waitFor(() => expect(window.location.pathname).toBe("/login"));
+        // Read BEFORE restoring. `mockRestore` resets the call history along
+        // with the implementation, so asserting on the spy afterwards reports
+        // zero calls whatever happened.
+        enumerated = key.mock.calls.length;
       } finally {
         key.mockRestore();
       }
 
+      // The mock actually fired, so the assertions below are about a throw
+      // rather than about an empty store.
+      expect(enumerated).toBeGreaterThan(0);
       expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined();
       expect(screen.queryByText(LOGOUT_FAILED)).not.toBeInTheDocument();
     });
@@ -319,6 +341,51 @@ describe("Sign Out", () => {
       );
       expect(hasDraft(MINE)).toBe(false);
       expect(hasDraft(THEIRS)).toBe(false);
+    });
+
+    /**
+     * A sign out that answers LATE must not clear up after somebody else.
+     *
+     * Surviving an unmount is what moved this callback onto the hook, and it is
+     * the same property that makes a stale answer dangerous: if the tab has
+     * moved on to another person while the request was in flight, clearing
+     * everything now destroys the NEW person's cache and their stashed draft on
+     * behalf of a session that is already gone. Raised by cross-model review as
+     * a hazard the move introduced.
+     */
+    it("does not clear up after the NEXT person when the answer is late", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      // The person who pressed Sign out.
+      noteSessionConfirmed(USER.id);
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+
+      // Somebody else arrives on this tab before the answer does, and starts
+      // work: their report cache and their draft.
+      noteSessionConfirmed(USER.id + 1);
+      const theirs = draftKey(USER.id + 1, 5, "summary");
+      window.sessionStorage.setItem(theirs, JSON.stringify("The new person's"));
+      queryClient.setQueryData(["/api/reports"], [{ id: 2 }]);
+
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      expect(hasDraft(theirs)).toBe(true);
+      expect(queryClient.getQueryData(["/api/reports"])).toBeDefined();
     });
   });
 });

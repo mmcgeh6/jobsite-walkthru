@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { screen, waitFor, act } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RequestTimeoutError } from "@workspace/api-client-react";
 import { LOGIN_MUTATION_OPTIONS, Login } from "@/pages/login";
@@ -496,6 +496,41 @@ describe("Login", () => {
      * are stale, and the person still holding the phone may be the one who
      * typed them.
      */
+    /**
+     * The sign in handler is on the HOOK, and this is what proves it.
+     *
+     * `Login` unmounts itself: the guard above returns a redirect the moment the
+     * session probe answers with a user, and that probe refetches on window
+     * focus (unlocking the phone while typing a password), on reconnect, and
+     * from this screen's own transport-failure branch. Landing in that window
+     * took a per-call callback with it, so the sweep never ran and the tab went
+     * on rendering as the PREVIOUS person for the probe's whole staleTime.
+     */
+    it("go even when the sign in screen unmounted before the answer", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { unmount } = renderSignedOut();
+      seedDrafts();
+
+      await signIn();
+      // The request has to have STARTED, or this measures a mutation that never
+      // ran and passes for the wrong reason.
+      await waitFor(() => expect(answer).toBeDefined());
+      unmount();
+      await act(async () => {
+        answer?.(jsonResponse({ user: USER }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() => expect(hasDraft(THEIRS)).toBe(false));
+      expect(hasDraft(MINE)).toBe(true);
+    });
+
     it("survive a sign in that did not work", async () => {
       arrange(() =>
         jsonResponse({ error: "Invalid email or password" }, { status: 401 }),

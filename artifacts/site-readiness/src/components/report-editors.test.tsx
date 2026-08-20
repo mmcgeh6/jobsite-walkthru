@@ -835,18 +835,37 @@ describe("a draft outliving the page it was typed on", () => {
     // rather than only from a cancel. `onSaved` is the callback the three
     // section editors hand to useReportEdit; `onSuccess` is the finding editor's
     // and the add form's.
-    const inSuccess = [
-      ...code.matchAll(
-        /useReportEdit\(report\.id, \(\) => \{[\s\S]{0,200}?stash\.forget\(\)/g,
-      ),
-    ];
-    expect(inSuccess).toHaveLength(3);
-    const inOnSuccess = [
-      ...code.matchAll(
-        /onSuccess: \([^)]*\) => \{[\s\S]{0,600}?stash\.forget\(\)/g,
-      ),
-    ];
-    expect(inOnSuccess).toHaveLength(2);
+    //
+    // MATCHED BY BRACE BALANCE, not by a character budget. The first version
+    // allowed 600 characters between the handler and the forget, and measured
+    // against the real file the finding editor's arm had about 200 to spare: a
+    // few lines added inside that handler drops the match, and the failure reads
+    // as "this editor stopped clearing the stash" when the pairing never
+    // changed. Raising the budget to clear that red is worse, because the two
+    // nearest non-matching handlers sit thousands of characters from a forget,
+    // so a generous window lets one editor's forget satisfy another's handler.
+    const bodyAfter = (openerEnd: number): string => {
+      let depth = 1;
+      let i = openerEnd;
+      while (i < code.length && depth > 0) {
+        if (code[i] === "{") depth += 1;
+        else if (code[i] === "}") depth -= 1;
+        i += 1;
+      }
+      return code.slice(openerEnd, i);
+    };
+    const clearsInside = (opener: RegExp): number =>
+      [...code.matchAll(opener)].filter((m) =>
+        bodyAfter((m.index ?? 0) + m[0].length).includes("stash.forget()"),
+      ).length;
+
+    expect(clearsInside(/useReportEdit\(report\.id, \(\) => \{/g)).toBe(3);
+    expect(clearsInside(/onSuccess: \([^)]*\) => \{/g)).toBe(2);
+    // The scan is only worth anything if it can also SEE handlers that do not
+    // clear. A matcher that found nothing at all would satisfy the two counts
+    // above the moment they were both zero.
+    const allOnSuccess = [...code.matchAll(/onSuccess: \([^)]*\) => \{/g)];
+    expect(allOnSuccess.length).toBeGreaterThan(2);
   });
 
   it("keeps nothing once the draft matches what is stored again", async () => {
@@ -2897,19 +2916,26 @@ describe("whose draft it is", () => {
       ),
     );
 
+    const mine = draftKey(TEST_USER.id, baseReport.id, "summary");
+    const before = window.sessionStorage.getItem(mine);
+
     // The session becomes somebody else while the editor is still open and
     // still dirty. No unmount: this is what the next probe does.
     await act(async () => {
       queryClient.setQueryData(meKey(), { user: OTHER });
       await Promise.resolve();
     });
-    // Give the effect every chance to run under the new identity.
-    await user.type(screen.getByRole("textbox"), " More.");
+    // Typing UNDER THE NEW IDENTITY. Three outcomes are possible here and only
+    // one is right: the words must not be written under the new owner's key
+    // (that is the draft being moved), must not be added to the previous
+    // owner's stash (that is the same leak reversed), and the previous owner's
+    // own draft must not be deleted, because it is genuinely theirs.
+    await user.type(screen.getByRole("textbox"), " Typed by somebody else.");
 
     expect(hasDraft(draftKey(OTHER.id, baseReport.id, "summary"))).toBe(false);
-    expect(hasDraft(draftKey(TEST_USER.id, baseReport.id, "summary"))).toBe(
-      true,
-    );
+    expect(hasDraft(mine)).toBe(true);
+    expect(window.sessionStorage.getItem(mine)).toBe(before);
+    expect(window.sessionStorage.getItem(mine)).not.toContain("somebody else");
   });
 
   /**
@@ -2942,6 +2968,83 @@ describe("whose draft it is", () => {
     expect(window.sessionStorage.getItem(theirs)).toBe(
       JSON.stringify("Still here."),
     );
+    // NOTHING NEW EITHER, and this is the half the first version of this test
+    // left out. Without it, three mutations pass: dropping the early return so
+    // the words land under the literal key "null", and any owner fallback such
+    // as `draftKey(owner ?? 0, ...)`. All three file a signed-out person's
+    // typing into storage while every other assertion here stays green.
+    expect(window.sessionStorage.length).toBe(1);
+  });
+
+  /**
+   * The CLOSED half of the same condition, and nothing covered it.
+   *
+   * Mutating the sync to `owner === null && owner !== liveOwner` passes every
+   * other test in this block and reinstates the original bug: after the session
+   * changes hands the page keeps the previous person's key, shows their badge,
+   * and the new person can open the editor onto their words.
+   */
+  it("follows the session to a different person while the editor is closed", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => jsonResponse(baseReport));
+    const client = createTestQueryClient();
+    client.setQueryData(meKey(), { user: TEST_USER });
+    window.sessionStorage.setItem(
+      draftKey(OTHER.id, baseReport.id, "summary"),
+      JSON.stringify("The other person's words."),
+    );
+
+    renderWithClient(<LiveSummaryPage />, client);
+    // Not theirs, so nothing is announced.
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    await act(async () => {
+      client.setQueryData(meKey(), { user: OTHER });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /edit the executive summary/i }),
+    );
+    expect(screen.getByRole("textbox")).toHaveValue(
+      "The other person's words.",
+    );
+  });
+
+  /**
+   * The waiting draft has to be reachable, not only announced.
+   *
+   * The badge is a live region inserted already populated, and usually present
+   * at this section's first paint, which `error-panel.tsx` records as announced
+   * inconsistently and commonly not at all on iOS VoiceOver. Without the fact in
+   * the button's name, the one control a screen reader user lands on is named
+   * identically whether or not tapping it replaces what is on screen.
+   */
+  it("says in the Edit button's own name that a draft is waiting", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    window.sessionStorage.setItem(
+      draftKey(TEST_USER.id, baseReport.id, "summary"),
+      JSON.stringify("From earlier."),
+    );
+    renderSignedIn(<LiveSummaryPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Edit the executive summary, unsaved changes waiting",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not say it when there is nothing waiting", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    renderSignedIn(<LiveSummaryPage />);
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Edit the executive summary",
+      }),
+    ).toBeInTheDocument();
   });
 
   /**

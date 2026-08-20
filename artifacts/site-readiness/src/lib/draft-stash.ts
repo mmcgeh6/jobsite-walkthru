@@ -25,15 +25,22 @@
  *
  * What actually holds it is two things, both of which have to stay:
  *
- *  - The key carries the signed-in person (`draftKey`), so one person's draft
- *    cannot be READ under another's session. `useDraftStash` freezes that owner
- *    while an editor is open, because a session can change from one person to
- *    another without this tree ever unmounting, and a live owner would then
- *    write the first person's words under the second one's key.
- *  - `clearDraftsExcept` sweeps, at sign in (keeping the signer's own) and at a
- *    sign out that succeeded (keeping nothing). The sign in sweep is the
- *    load-bearing one: a session expiring followed by somebody else signing in
- *    passes through no sign out at all.
+ *  - The key carries the signed-in person (`draftKey`), so nothing STORED by
+ *    one person is read back under another's session. `useDraftStash` freezes
+ *    that owner at the moment an editor opens and stops writing if the session
+ *    changes hands while it is open, because a session can change from one
+ *    person to another without this tree ever unmounting: read live it would
+ *    move the first person's words under the second one's key, and frozen
+ *    without the stop it would file the second person's typing under the first.
+ *    None of that reaches what is already on SCREEN, which is React state and
+ *    needs an identity boundary above the page.
+ *  - The tab is swept whenever the person in it changes. `clearDraftsExcept`
+ *    keeps the arriving person's own, at a sign in and at a probe that comes
+ *    back with somebody new; `clearAllDrafts` keeps nobody, at a sign out that
+ *    succeeded. The arriving-person sweeps are the load-bearing ones: a session
+ *    expiring followed by somebody else signing in passes through no sign out
+ *    at all, and a second tab can change this tab's person with no sign in
+ *    here either.
  *
  * Jobsite text is client content, so the failure direction to prefer is losing a
  * draft rather than showing it to the wrong person.
@@ -48,39 +55,74 @@ import {
 
 const PREFIX = "tme.report-draft";
 
+/** Everything this module owns shares this, separator included. */
+const OWNED_PREFIX = `${PREFIX}:`;
+
+/**
+ * Everything ONE PERSON owns, separator included.
+ *
+ * THE OWNER SEGMENT HAS TO COME FIRST, and that is not a style choice.
+ * `clearDraftsExcept` decides what to keep by matching this as a PREFIX, so an
+ * owner moved anywhere else stops matching and the sweep deletes the signed-in
+ * person's own drafts at their next sign in. An earlier version of this comment
+ * said the position carried no meaning and that no test could fail on it. Both
+ * halves were wrong: nine tests fail, and the sentence invited exactly the edit
+ * that turns a sweep into a delete.
+ *
+ * One function rather than the format written twice, for the same reason. The
+ * key and the sweep drifting apart is not an inert bug: it loses work.
+ */
+function ownerPrefix(userId: number): string {
+  return `${OWNED_PREFIX}u${userId}:`;
+}
+
 /**
  * Where one section's draft lives. Unique per person, report and section.
  *
  * The owner segment is what stops a shared phone handing one person's words to
- * the next. Its POSITION carries no meaning and no test can fail on it: a key
- * with an owner and one without are equally distinguishable whichever end it
- * sits at. The exact rendered string is pinned by a test only so that dropping
- * the segment cannot pass as a refactor.
+ * the next. The exact rendered string is pinned by a test, so dropping the
+ * segment cannot pass as a refactor.
  *
  * A key written before the owner existed has no owner and is unreadable now,
  * deliberately. Adopting it would mean handing a draft to whoever opened the
- * report first, since nothing recorded who typed it. `clearDraftsExcept`
- * collects those.
+ * report first, since nothing recorded who typed it. The sweeps collect those.
  */
 export function draftKey(
   userId: number,
   reportId: number,
   section: string,
 ): string {
-  return `${PREFIX}:u${userId}:${reportId}:${section}`;
+  return `${ownerPrefix(userId)}${reportId}:${section}`;
 }
 
-/** Everything this module owns shares this, separator included. */
-const OWNED_PREFIX = `${PREFIX}:`;
+/**
+ * Remove every stashed draft in this tab. Nobody is spared.
+ *
+ * A separate function from `clearDraftsExcept` rather than that one's optional
+ * argument, because an optional argument makes "delete everything" the meaning
+ * of a FORGOTTEN one. A refactor that loses the id from a keeping call site
+ * would wipe the signed-in person's own work and typecheck cleanly. Destroying
+ * everything has to be typed out.
+ */
+export function clearAllDrafts(): void {
+  sweep(null);
+}
 
 /**
  * Remove every stashed draft in this tab except the given person's.
  *
- * Called at sign in with the person who just signed in, and at a sign out that
- * SUCCEEDED with nobody. A sign out that failed may not have destroyed the
- * session, so that person may still be here and their draft stays.
- *
- * FOUR THINGS HERE ARE LOAD-BEARING.
+ * Called wherever this tab's confirmed person changes: a sign in submitted
+ * here, and the session probe answering with somebody new. A sign out that
+ * SUCCEEDED uses `clearAllDrafts` instead. A sign out that FAILED sweeps
+ * nothing, because the session may still be alive and that person may still be
+ * the one holding the phone.
+ */
+export function clearDraftsExcept(userId: number): void {
+  sweep(ownerPrefix(userId));
+}
+
+/**
+ * FIVE THINGS HERE ARE LOAD-BEARING.
  *
  * The match includes the SEPARATOR. Without it this would also take a key like
  * `tme.report-draft-settings`, which nothing writes today and which is exactly
@@ -102,8 +144,7 @@ const OWNED_PREFIX = `${PREFIX}:`;
  * suffix and therefore matches the same prefix. A sweep that left anchors behind
  * would leave the record of what somebody else's words were typed against.
  */
-export function clearDraftsExcept(userId?: number): void {
-  const keep = userId === undefined ? null : `${PREFIX}:u${userId}:`;
+function sweep(keep: string | null): void {
   const doomed = safely<string[]>(() => {
     const found: string[] = [];
     for (let i = 0; i < window.sessionStorage.length; i += 1) {

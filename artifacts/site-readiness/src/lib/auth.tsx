@@ -14,7 +14,7 @@ import {
   isSettledClientError,
   shouldRetryQuery,
 } from "@/lib/query-retry";
-import { clearDraftsExcept } from "./draft-stash";
+import { clearAllDrafts, clearDraftsExcept } from "./draft-stash";
 
 /**
  * How long the session probe waits before giving up, and how long the whole
@@ -291,8 +291,38 @@ export function noteDeliberateSignOut(): void {
  * stale, and a genuine expiry an hour later must still be explained.
  */
 export function noteSessionConfirmed(userId: number): void {
+  /**
+   * THE SINGLE PLACE THIS TAB LEARNS WHO IT BELONGS TO, which is why the draft
+   * sweep lives here rather than only at the sign in form.
+   *
+   * A sign in submitted on this tab is not the only way the person changes.
+   * The cookie is shared between tabs and session storage is not, so somebody
+   * signing in on tab 2 changes tab 1's person with no sign in and no sign out
+   * on tab 1 at all. A sign in here that timed out and was then confirmed by a
+   * re-probe takes the redirect path and never reaches the form's own success
+   * handler either. Both were reachable and neither was swept, which is the
+   * original bug with extra steps. Raised by three reviewers, independently.
+   *
+   * UNCONDITIONAL, and the guarded version was written first and was wrong.
+   * Guarding on `tabUserId` having changed reasons about MODULE state, and
+   * module state does not outlive a reload while session storage does: reload
+   * the tab, sign in as somebody else, and the guard sees a cold start and
+   * sweeps nothing while the previous person's drafts are still sitting there.
+   * That is the original bug, reached by pressing refresh.
+   *
+   * Safe to run on every confirmation, including the ordinary background probe,
+   * because the sweep KEEPS the confirmed person's own. That is also what makes
+   * the case the stash exists for work: a session expiring and the same person
+   * signing back in sweeps, and keeps their draft.
+   */
+  clearDraftsExcept(userId);
   tabUserId = userId;
   signOutRequestedFor = null;
+}
+
+/** Who this tab last confirmed, or null. Read by the sign out guard. */
+export function confirmedTabUser(): number | null {
+  return tabUserId;
 }
 
 /**
@@ -483,6 +513,8 @@ export const LOGOUT_FAILED =
 export function useLogoutAction() {
   const queryClient = useQueryClient();
   const [, navigate] = useLocation();
+  // Who was signed in when this sign out started. See the success handler.
+  const startedFor = useRef<number | null>(null);
   const mutation = useLogout({
     request: { timeoutMs: LOGOUT_TIMEOUT_MS },
     mutation: {
@@ -497,6 +529,15 @@ export function useLogoutAction() {
        * the mutation itself and survive that.
        */
       onSuccess: () => {
+        /**
+         * WHOSE SIGN OUT THIS WAS. Surviving an unmount is what this callback
+         * was moved here for, and it is also what makes a stale answer
+         * dangerous: if the tab moved on to somebody else while the request was
+         * in flight, clearing everything now destroys the NEW person's cache and
+         * their stashed draft on behalf of a session that is already gone.
+         * Raised by cross-model review, as a hazard the move introduced.
+         */
+        if (startedFor.current !== confirmedTabUser()) return;
         queryClient.clear();
         navigate("/login");
         // LAST, deliberately. It cannot throw (every part of it is guarded),
@@ -510,7 +551,7 @@ export function useLogoutAction() {
         // never reaches here, and that is correct, because the session may
         // still be alive and that person may still be the one holding the
         // phone.
-        clearDraftsExcept();
+        clearAllDrafts();
       },
     },
   });
@@ -520,6 +561,7 @@ export function useLogoutAction() {
     // may still have destroyed the session, and that person must not then be
     // told their session ended on its own.
     noteDeliberateSignOut();
+    startedFor.current = confirmedTabUser();
     mutation.mutate();
   };
 

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { Finding, Report } from "@workspace/api-client-react";
 import { getGetReportQueryKey } from "@workspace/api-client-react";
 import {
-  renderWithClient,
+  renderSignedIn,
   stubFetch,
   jsonResponse,
   errorResponse,
@@ -112,7 +112,7 @@ beforeEach(() => {
 
 async function renderLoadedReport() {
   const swap = stubSwappableReport();
-  const rendered = renderWithClient(<ReportDetail />);
+  const rendered = renderSignedIn(<ReportDetail />);
   expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
 
   /**
@@ -388,7 +388,7 @@ describe("a refresh that fails, with a report already on screen", () => {
         return jsonResponse({ user: null }, { status: 401 });
       return jsonResponse({ total_reports: 1 });
     });
-    renderWithClient(<ReportDetail />);
+    renderSignedIn(<ReportDetail />);
 
     expect(
       await screen.findByText(/could not be found or an error occurred/i),

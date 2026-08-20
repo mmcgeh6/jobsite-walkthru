@@ -11,6 +11,7 @@ import {
   clearDraft,
   hasDraft,
   clearDraftsExcept,
+  clearAllDrafts,
 } from "./draft-stash";
 import {
   MAX_REVISION,
@@ -402,9 +403,9 @@ describe("the sweep", () => {
   // The one assertion that cannot be satisfied by a sweep which skips anchor
   // keys, and the one that catches a sweep that removes inside its own index
   // walk. Four drafts plus four anchors plus a legacy key is nine of ours.
-  it("leaves nothing of ours behind when it is given nobody", () => {
+  it("leaves nothing of ours behind when it is told to keep nobody", () => {
     seedEverything();
-    clearDraftsExcept();
+    clearAllDrafts();
     expect(sessionStorage.length).toBe(1);
     expect(sessionStorage.getItem(NEIGHBOUR)).toBe("not a draft");
   });
@@ -446,7 +447,7 @@ describe("the sweep", () => {
       throw new Error("SecurityError");
     });
     try {
-      expect(() => clearDraftsExcept()).not.toThrow();
+      expect(() => clearAllDrafts()).not.toThrow();
     } finally {
       key.mockRestore();
     }
@@ -460,7 +461,7 @@ describe("the sweep", () => {
         throw new Error("SecurityError");
       });
     try {
-      expect(() => clearDraftsExcept()).not.toThrow();
+      expect(() => clearAllDrafts()).not.toThrow();
     } finally {
       length.mockRestore();
     }
@@ -483,6 +484,10 @@ describe("the sweep", () => {
     } finally {
       removeItem.mockRestore();
     }
+    // The one that refused is still there, which is what proves the mock took
+    // effect. Without it this passes equally against a removal that happened
+    // anyway, and then it is not testing the per-key guard at all.
+    expect(hasDraft(THEIRS)).toBe(true);
     expect(hasDraft(ALSO_THEIRS)).toBe(false);
     expect(hasDraft(LEGACY)).toBe(false);
     expect(hasDraft(MINE)).toBe(true);
