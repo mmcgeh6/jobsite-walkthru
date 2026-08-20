@@ -313,6 +313,39 @@ export interface DropboxUploader {
   ): Promise<void>;
 }
 
+/**
+ * A shareable URL for a folder this sweeper has delivered into.
+ *
+ * SEPARATE from `DropboxUploader` rather than a third method on it, because the
+ * sweeper never calls this and every fake of that interface would otherwise have
+ * to implement an operation it does not use. The concrete client implements
+ * both; `createDropboxUploader` still returns the narrow one, so nothing that
+ * fakes the sweeper's port changes.
+ *
+ * DECLARED HERE, not in `dropbox-client.ts`, and that is about the import graph
+ * rather than about where it reads best. Today `dropbox-client.ts` imports
+ * `DropboxSyncError` and `DropboxUploader` from this file and this file imports
+ * nothing from the client. Declaring the port next to its implementation and
+ * importing it back for `DropboxSyncDeps` would make that a cycle.
+ *
+ * Takes an `AbortSignal` like the other two, for the same reason the official
+ * SDK was rejected for this client: every call on this path has to be bounded by
+ * the caller that knows the deadline. Here that caller is a request rather than
+ * a lease, and Express hands out no signal of its own, so the route builds one.
+ */
+export interface DropboxFolderLinkClient {
+  /**
+   * A team-only shared link for `folderPath`, creating one if none exists.
+   *
+   * Idempotent by Dropbox's own behaviour rather than by ours: a second call for
+   * the same folder answers 409 and the existing link is read back. The URL is
+   * never stored on our side, so this is the only thing that can answer the
+   * question, and a link revoked in Dropbox stops being returned without
+   * anything here needing to know.
+   */
+  folderLink(folderPath: string, signal: AbortSignal): Promise<string>;
+}
+
 export interface DropboxSyncConfig {
   /**
    * e.g. `/TME - Houston Sales Folder/_Site Visits`. A config value rather than
@@ -348,7 +381,13 @@ export interface DropboxSyncConfig {
 
 export interface DropboxSyncDeps {
   store: DropboxSyncStore;
-  uploader: DropboxUploader;
+  /**
+   * `Partial<DropboxFolderLinkClient>` in the intersection, not a required
+   * second field, so every existing fake of this port keeps compiling. The
+   * sweeper itself never reads `folderLink`; it is here only so the poller can
+   * publish it for the request path, next to the config it already publishes.
+   */
+  uploader: DropboxUploader & Partial<DropboxFolderLinkClient>;
   /** `ensureFreshPdf`. Injected so a test never renders a real PDF. */
   ensureFreshPdf(reportId: number): Promise<string | null>;
   /** `isRenderInFlight` from ensure-fresh-pdf. */
@@ -1254,9 +1293,30 @@ export function startDropboxSyncPoller(
     stopped = true;
     pollersRunning -= 1;
     activeConfigs.delete(stopper);
+    activeLinkers.delete(stopper);
     clearInterval(timer);
   };
   activeConfigs.set(stopper, deps.config);
+  // Registered on the same lifecycle as the config, deliberately, and inside
+  // the poller rather than around it.
+  //
+  // Registering in `dropbox-sync-boot.ts` would look equivalent and is not: its
+  // own tests inject a `start` that starts nothing, so `started: true` with
+  // `pollersRunning === 0` is reachable, and a linker registered there would
+  // hand the request path a live REST client while `isDropboxDeliveryRunning()`
+  // answered false. The panel would say delivery is off while the route went on
+  // creating sharing objects in the client's account, which is the two-sources
+  // disagreement the accessors above exist to prevent.
+  //
+  // Only when the client can actually do it. A fake uploader in a test has no
+  // `folderLink`, and registering `undefined` would make the route answer 502
+  // where it should answer `delivery_off`.
+  if (deps.uploader.folderLink) {
+    activeLinkers.set(stopper, {
+      client: deps.uploader as DropboxFolderLinkClient,
+      rootFolder: deps.config.rootFolder,
+    });
+  }
   return stopper;
 }
 
@@ -1270,6 +1330,23 @@ export function startDropboxSyncPoller(
 let pollersRunning = 0;
 /** One entry per RUNNING poller, keyed by its own stop function. */
 const activeConfigs = new Map<() => void, DropboxSyncConfig>();
+
+/**
+ * What the request path needs to hand a PM a link to a delivered folder.
+ *
+ * The client and the root folder together or not at all, because they are only
+ * meaningful as a pair: the same relative path under a different root names a
+ * different folder, and a caller given one without the other would have to reach
+ * for the environment for the rest, which is the second source of truth the
+ * accessors below refuse to become.
+ *
+ * Same key and same lifecycle as `activeConfigs`, so the stop function clears
+ * both and a stopped sweeper takes the capability with it.
+ */
+const activeLinkers = new Map<
+  () => void,
+  { client: DropboxFolderLinkClient; rootFolder: string }
+>();
 
 /**
  * Whether this server is delivering reports to Dropbox at all.
@@ -1320,4 +1397,32 @@ export function activeDropboxSyncEpoch(): Date | null {
     }
   }
   return earliest;
+}
+
+/**
+ * The client and root folder of the RUNNING sweeper, or null when none is.
+ *
+ * Read by the route that shows a PM where a delivered report landed. Same
+ * argument as the two accessors above: taken from the poller rather than from
+ * the environment, because credentials being present says the server COULD
+ * deliver, not that anything is delivering, and a route answering from the
+ * environment would tell a PM a folder link is available on a deployment where
+ * nothing has ever been sent.
+ *
+ * REFUSES ON MORE THAN ONE, which is the OPPOSITE of what
+ * `activeDropboxSyncEpoch` does directly above, and the asymmetry is the point.
+ * That one reports the widest cutoff because being wrong costs a PM one
+ * sentence. This one produces a WRITE into somebody's Dropbox account, and with
+ * two sweepers running there is no way to know which account a sharing object
+ * belongs in. Guessing would create it in the wrong client's storage, so the
+ * feature goes quiet instead. Nothing starts two today; "nobody does this" is a
+ * property of today's callers, not of the code.
+ */
+export function activeDropboxFolderLink(): {
+  client: DropboxFolderLinkClient;
+  rootFolder: string;
+} | null {
+  if (activeLinkers.size !== 1) return null;
+  for (const entry of activeLinkers.values()) return entry;
+  return null;
 }

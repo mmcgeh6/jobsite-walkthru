@@ -1,5 +1,9 @@
 import { readFile, stat } from "fs/promises";
-import { DropboxSyncError, type DropboxUploader } from "./dropbox-sync-runner";
+import {
+  DropboxSyncError,
+  type DropboxUploader,
+  type DropboxFolderLinkClient,
+} from "./dropbox-sync-runner";
 
 /**
  * The Dropbox half of the PDF sweeper: the only file here that knows HTTP.
@@ -897,6 +901,273 @@ class DropboxRestUploader implements DropboxUploader {
       );
     }
   }
+
+  async folderLink(folderPath: string, signal: AbortSignal): Promise<string> {
+    const pathRoot = await this.resolvePathRoot(signal);
+
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${RPC_URL}/sharing/create_shared_link_with_settings`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+          },
+          body: JSON.stringify({
+            path: folderPath,
+            // `team`, not `public`. The reader of this link is a PM who already
+            // has access to the folder, so a public-unlisted URL into a client's
+            // storage would grant more than the feature needs. Measured against
+            // the real account on 2026-08-19: this account permits `public`,
+            // `team` and `no_one`, and asking for `team` comes back with
+            // `effective_audience: team`.
+            settings: { audience: "team", access: "viewer" },
+          }),
+        }),
+      signal,
+    );
+
+    const raw = await res.text().catch(() => "");
+
+    if (res.ok) return this.urlFromCreate(raw, folderPath);
+
+    let parsed: DropboxErrorBody | undefined;
+    try {
+      parsed = JSON.parse(raw) as DropboxErrorBody;
+    } catch {
+      /* text/plain; classifyDropboxFailure still has the raw body */
+    }
+
+    const summary = parsed?.error_summary ?? "";
+
+    // A SCOPE failure, named rather than left generic, and matched on the
+    // summary rather than on the status.
+    //
+    // The status is the trap. Dropbox answers 403 for a missing scope and 401
+    // for an invalid access token, and `authed` treats 401 as "the cached token
+    // is stale, discard it and send once more". Keying this on 401 would spend
+    // two token refreshes on every request for a permission the app does not
+    // have; keying it on 403 alone would miss it if Dropbox ever answers the
+    // other one.
+    //
+    // Worth naming because of what it cannot be diagnosed from otherwise. A
+    // refresh token carries the scopes granted when it was ISSUED, so a token
+    // minted before `sharing.write` was enabled fails every call here for ever
+    // and no code change fixes it: somebody re-runs consent and pastes a new
+    // value in by hand. That is a one-line diagnosis or an afternoon, depending
+    // only on whether this branch exists.
+    if (summary.startsWith("missing_scope")) {
+      throw new DropboxSyncError(
+        `Dropbox refused to create a shared link because this app's ` +
+          `credentials do not carry the sharing permission. A refresh token ` +
+          `holds the scopes it was granted when it was issued, so enabling the ` +
+          `scope is not enough on its own: the stored DROPBOX_REFRESH_TOKEN has ` +
+          `to be re-issued through consent and replaced.`,
+        "transient",
+      );
+    }
+
+    if (summary.startsWith("shared_link_already_exists")) {
+      return this.existingFolderLink(raw, folderPath, pathRoot, signal);
+    }
+
+    throw classifyDropboxFailure(
+      res.status,
+      parsed,
+      raw,
+      res.headers.get("retry-after"),
+    );
+  }
+
+  /**
+   * The url out of a successful create, checked rather than trusted.
+   *
+   * A body that parses but carries no url would otherwise return `undefined` as
+   * a string to the route, which renders an anchor with no `href`: not a link,
+   * not focusable, and indistinguishable from success to everything upstream.
+   */
+  private urlFromCreate(raw: string, folderPath: string): string {
+    let url: unknown;
+    try {
+      url = (JSON.parse(raw) as { url?: unknown }).url;
+    } catch {
+      throw new DropboxSyncError(
+        `Dropbox accepted the shared link request for ${folderPath} with a ` +
+          `body that is not readable, so there is no link to hand back.`,
+        "transient",
+      );
+    }
+    return assertDropboxUrl(url, folderPath);
+  }
+
+  /**
+   * The link that already exists for a folder.
+   *
+   * THE FALLBACK IS THE PATH THAT ACTUALLY RUNS, and this is measured rather
+   * than assumed. Dropbox's own type declares the conflict's metadata optional,
+   * so reading the documentation leads to code that dereferences it; against the
+   * real account on 2026-08-19 the 409 body was exactly
+   * `{"error":{".tag":"shared_link_already_exists"},"error_summary":"shared_link_already_exists/"}`
+   * with no metadata and no url. Since the first call for any folder is the only
+   * one that can succeed, every later call for that folder takes this route.
+   */
+  private async existingFolderLink(
+    conflictBody: string,
+    folderPath: string,
+    pathRoot: string | null,
+    signal: AbortSignal,
+  ): Promise<string> {
+    // Use the metadata when it IS there. Cheaper by a round trip, and the
+    // branch has to exist anyway because the field is documented as possible.
+    try {
+      const meta = (
+        JSON.parse(conflictBody) as {
+          error?: { shared_link_already_exists?: { metadata?: unknown } };
+        }
+      ).error?.shared_link_already_exists?.metadata;
+      if (meta) return acceptableLinkUrl([meta], folderPath);
+    } catch {
+      /* fall through to the list, which is the normal case anyway */
+    }
+
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${RPC_URL}/sharing/list_shared_links`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            // The SAME header as the create. Without it this call resolves in
+            // the token owner's personal files while the create resolved in the
+            // team space, so it would list links for a different folder that
+            // happens to share a path string, which is the misfiling failure
+            // this whole client was rebuilt around.
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+          },
+          // `direct_only`, so a link on a CHILD of this folder cannot be
+          // returned as though it were this folder's.
+          body: JSON.stringify({ path: folderPath, direct_only: true }),
+        }),
+      signal,
+    );
+
+    const raw = await res.text().catch(() => "");
+    if (!res.ok) await this.fail(res);
+
+    let links: unknown[];
+    let hasMore = false;
+    try {
+      const body = JSON.parse(raw) as { links?: unknown[]; has_more?: boolean };
+      links = body.links ?? [];
+      hasMore = body.has_more === true;
+    } catch {
+      throw new DropboxSyncError(
+        `Dropbox listed the shared links for ${folderPath} with a body that is ` +
+          `not readable.`,
+        "transient",
+      );
+    }
+
+    if (links.length === 0) {
+      // Not `undefined`, and not a second create. Dropbox said a link exists
+      // and then listed none, so the two answers disagree and inventing a third
+      // is worse than saying so.
+      throw new DropboxSyncError(
+        `Dropbox reported an existing shared link for ${folderPath} and then ` +
+          `listed none, so there is no link to hand back.`,
+        "transient",
+      );
+    }
+
+    try {
+      return acceptableLinkUrl(links, folderPath);
+    } catch (err) {
+      // FAILS CLOSED after one page, rather than paging for ever. A folder with
+      // enough links to paginate is not a shape this product creates, and a loop
+      // here would hold a request open against a third party for as long as
+      // Dropbox kept answering.
+      if (hasMore) {
+        throw new DropboxSyncError(
+          `Dropbox has more shared links for ${folderPath} than one page, and ` +
+            `none on the first page can be handed to a project manager.`,
+          "transient",
+        );
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * A Dropbox https url, or a refusal.
+ *
+ * Checked because `undefined` reaching the route becomes an anchor with no
+ * `href`, which is not a link and not focusable, and every layer above would
+ * read it as the feature working.
+ */
+function assertDropboxUrl(url: unknown, folderPath: string): string {
+  if (typeof url === "string" && url.startsWith("https://")) return url;
+  throw new DropboxSyncError(
+    `Dropbox answered about the shared link for ${folderPath} without a usable ` +
+      `address, so there is nothing to open.`,
+    "transient",
+  );
+}
+
+/**
+ * The first link in `links` this product is willing to hand to a PM.
+ *
+ * THE AUDIENCE CHECK IS AN ALLOWLIST, and "refuse anything wider than team"
+ * would have been the wrong shape. The audience field is optional and nested, so
+ * a wider-than test passes when it is ABSENT: the check fails open on exactly
+ * the input it cannot understand. Accept `team` and `no_one`, refuse everything
+ * else including missing and unrecognised.
+ *
+ * Reading the audience matters because an existing link was not necessarily
+ * created here. Asking for team settings on a create that FAILED proves nothing
+ * about the link that already exists, and a person may have made a public one in
+ * the Dropbox UI. Handing that to a PM and calling it this feature working is
+ * the outcome worth refusing.
+ *
+ * SCANS rather than taking the first, because a folder carrying both a public
+ * and a team link has a usable link, and refusing it would be a worse answer
+ * than returning the usable one.
+ */
+function acceptableLinkUrl(links: unknown[], folderPath: string): string {
+  const ACCEPTABLE = new Set(["team", "no_one"]);
+  let sawUnacceptable = false;
+
+  for (const link of links) {
+    const l = link as {
+      url?: unknown;
+      link_permissions?: {
+        effective_audience?: { ".tag"?: unknown };
+        resolved_visibility?: { ".tag"?: unknown };
+      };
+    };
+    const perms = l.link_permissions ?? {};
+    // `effective_audience` is the modern field; `resolved_visibility` is what
+    // older responses carry. Neither present is a refusal, not a pass.
+    const tag =
+      perms.effective_audience?.[".tag"] ?? perms.resolved_visibility?.[".tag"];
+    if (typeof tag !== "string" || !ACCEPTABLE.has(tag)) {
+      sawUnacceptable = true;
+      continue;
+    }
+    if (typeof l.url === "string" && l.url.startsWith("https://")) return l.url;
+    sawUnacceptable = true;
+  }
+
+  throw new DropboxSyncError(
+    sawUnacceptable
+      ? `The shared link that already exists for ${folderPath} is not limited ` +
+          `to the team, so it will not be handed out by this product.`
+      : `Dropbox listed no usable shared link for ${folderPath}.`,
+    "transient",
+  );
 }
 
 /** Build the uploader the sweeper's `DropboxSyncDeps` expects. */
@@ -904,5 +1175,22 @@ export function createDropboxUploader(
   creds: DropboxCredentials,
   opts: DropboxClientOptions = {},
 ): DropboxUploader {
+  return new DropboxRestUploader(creds, opts);
+}
+
+/**
+ * The same client, typed so the request path can also ask for a folder link.
+ *
+ * A second factory rather than widening the return type of the one above, so
+ * that every existing caller and every fake of `DropboxUploader` is untouched.
+ * The instance is identical: `dropbox-sync-boot.ts` uses this one and hands it in
+ * as the sweeper's uploader, so there is ONE access-token cache and ONE path-root
+ * cache shared between delivery and the request path. Two clients would race the
+ * sweeper for the same account rate limit and lose the single-flight refresh.
+ */
+export function createDropboxClient(
+  creds: DropboxCredentials,
+  opts: DropboxClientOptions = {},
+): DropboxUploader & DropboxFolderLinkClient {
   return new DropboxRestUploader(creds, opts);
 }

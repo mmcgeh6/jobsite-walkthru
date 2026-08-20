@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import {
   classifyDropboxFailure,
+  createDropboxClient,
   createDropboxUploader,
   dropboxCredentialsFromEnv,
   proofKey,
@@ -1277,6 +1278,314 @@ describe("uploadPdf", () => {
       "https://api.dropboxapi.com/2/users/get_current_account",
       "https://api.dropboxapi.com/2/files/get_metadata",
       "https://content.dropboxapi.com/2/files/upload",
+    ]);
+  });
+});
+
+/**
+ * `folderLink`: the shareable URL for a folder the sweeper has delivered into.
+ *
+ * Every fixture below is shaped from a real response captured against TME's
+ * account on 2026-08-19, and the one that matters most is the conflict body.
+ * Dropbox's own type declares the existing link's metadata OPTIONAL, so reading
+ * the documentation produces code that dereferences it; the real account sends
+ * the conflict with no metadata at all. Since only the first call for a folder
+ * can succeed, the no-metadata fallback is the branch that runs for every
+ * subsequent request, and it is tested as the normal path rather than the edge.
+ */
+describe("folderLink", () => {
+  const FOLDER = "/TME - Houston Sales Folder/_Site Visits/willow-bend-4";
+
+  /** A token and the account. No `files/get_metadata`: nothing is created. */
+  const beforeLink = () => [tokenOk(), accountOk()];
+
+  const linkPermissions = (tag: string | null, modern = true) =>
+    tag === null
+      ? {}
+      : {
+          link_permissions: modern
+            ? { effective_audience: { ".tag": tag } }
+            : { resolved_visibility: { ".tag": tag } },
+        };
+
+  const createOk = (url: string, tag = "team") => ({
+    status: 200,
+    body: JSON.stringify({
+      ".tag": "folder",
+      url,
+      ...linkPermissions(tag),
+    }),
+  });
+
+  /**
+   * The conflict EXACTLY as the real account sends it: an error tag, a summary,
+   * and nothing else. Written out rather than built from a helper so that a
+   * future edit adding metadata to this fixture is visible in review.
+   */
+  const conflictBare = () => ({
+    status: 409,
+    body: JSON.stringify({
+      error: { ".tag": "shared_link_already_exists" },
+      error_summary: "shared_link_already_exists/",
+    }),
+  });
+
+  const conflictWithMetadata = (url: string, tag = "team") => ({
+    status: 409,
+    body: JSON.stringify({
+      error: {
+        ".tag": "shared_link_already_exists",
+        shared_link_already_exists: {
+          metadata: { url, ...linkPermissions(tag) },
+        },
+      },
+      error_summary: "shared_link_already_exists/..",
+    }),
+  });
+
+  const listOk = (
+    links: Array<{ url: string; tag?: string | null; modern?: boolean }>,
+    hasMore = false,
+  ) => ({
+    status: 200,
+    body: JSON.stringify({
+      links: links.map((l) => ({
+        url: l.url,
+        ...linkPermissions(l.tag === undefined ? "team" : l.tag, l.modern),
+      })),
+      has_more: hasMore,
+    }),
+  });
+
+  const client = (responses: Parameters<typeof fakeFetch>[0]) => {
+    const { impl, calls } = fakeFetch(responses);
+    return { client: createDropboxClient(CREDS, { fetchImpl: impl }), calls };
+  };
+
+  it("asks for a team audience, and carries the path root header", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/aaa"),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/aaa");
+
+    const create = calls.at(-1)!;
+    expect(create.url).toBe(
+      "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
+    );
+    // The BODY, not just the call. A client asking for `public` would otherwise
+    // pass this test while granting the whole world a URL into a client folder.
+    expect(JSON.parse(String(create.body))).toEqual({
+      path: FOLDER,
+      settings: { audience: "team", access: "viewer" },
+    });
+    // Built from the id the fake account reported, so a plausible-but-wrong
+    // value cannot satisfy it.
+    expect(create.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+  });
+
+  it("refuses a 200 whose body carries no url", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ ".tag": "folder" }) },
+    ]);
+    // The alternative is `undefined` reaching the route and becoming an anchor
+    // with no href: not a link, not focusable, and read as success everywhere
+    // above.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("refuses a 200 whose url is not https", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 200, body: JSON.stringify({ url: "javascript:alert(1)" }) },
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("uses the conflict metadata when it is there, without a second request", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictWithMetadata("https://www.dropbox.com/scl/fo/bbb"),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/bbb");
+    // Three: token, account, create. No list.
+    expect(calls).toHaveLength(3);
+  });
+
+  it("falls back to list_shared_links when the conflict carries no metadata", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/ccc" }]),
+    ]);
+
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/ccc");
+
+    const list = calls.at(-1)!;
+    expect(list.url).toBe(
+      "https://api.dropboxapi.com/2/sharing/list_shared_links",
+    );
+    // `direct_only`, or a link on a CHILD of this folder could be returned as
+    // though it belonged to this one.
+    expect(JSON.parse(String(list.body))).toEqual({
+      path: FOLDER,
+      direct_only: true,
+    });
+    // THE SAME path root as the create. Without it the list resolves in the
+    // token owner's personal files and describes a different folder that happens
+    // to share a path string.
+    expect(list.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+  });
+
+  it("raises rather than returning undefined when the list comes back empty", async () => {
+    const { client: c } = client([...beforeLink(), conflictBare(), listOk([])]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/listed none/);
+  });
+
+  it("refuses an existing link that is public", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/ddd", tag: "public" }]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/not limited\s+to the team/);
+  });
+
+  it("refuses an existing link whose audience is ABSENT", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([{ url: "https://www.dropbox.com/scl/fo/eee", tag: null }]),
+    ]);
+    // The hole a "refuse anything wider than team" test would leave. The field
+    // is optional and nested, so a wider-than comparison passes when it is
+    // missing: the check fails open on the one input it cannot understand.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toBeInstanceOf(DropboxSyncError);
+  });
+
+  it("accepts the older resolved_visibility spelling", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        {
+          url: "https://www.dropbox.com/scl/fo/fff",
+          tag: "team",
+          modern: false,
+        },
+      ]),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/fff");
+  });
+
+  it("takes the team link when a public one is listed first", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk([
+        { url: "https://www.dropbox.com/scl/fo/public", tag: "public" },
+        { url: "https://www.dropbox.com/scl/fo/team", tag: "team" },
+      ]),
+    ]);
+    // Taking the FIRST entry would refuse a folder that has a usable link,
+    // which is a worse answer than returning it.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).resolves.toBe("https://www.dropbox.com/scl/fo/team");
+  });
+
+  it("fails closed, once, when nothing on a paginated first page is usable", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      conflictBare(),
+      listOk(
+        [{ url: "https://www.dropbox.com/scl/fo/ggg", tag: "public" }],
+        true,
+      ),
+    ]);
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/more shared links/);
+    // Did not page. A loop here holds a request open against a third party for
+    // as long as Dropbox keeps answering.
+    expect(calls).toHaveLength(4);
+  });
+
+  it("names a missing sharing scope, on 403 and on 401 alike", async () => {
+    for (const status of [403, 401]) {
+      const { client: c } = client([
+        ...beforeLink(),
+        {
+          status,
+          body: JSON.stringify({ error_summary: "missing_scope/..." }),
+        },
+        // A 401 makes `authed` discard the token and send once more, so the
+        // queue needs the retry's token and its repeat of the call.
+        tokenOk(),
+        {
+          status,
+          body: JSON.stringify({ error_summary: "missing_scope/..." }),
+        },
+      ]);
+      // Matched on the SUMMARY, not the status. Dropbox answers 403 for a
+      // missing scope and 401 for a stale token; keying this on 401 would spend
+      // two refreshes per request on a permission the app does not have.
+      await expect(
+        c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+      ).rejects.toThrow(/re-issued through consent/);
+    }
+  });
+
+  it("raises a DropboxSyncError carrying a kind for any other failure", async () => {
+    const { client: c } = client([
+      ...beforeLink(),
+      { status: 500, body: "upstream exploded" },
+    ]);
+    // The client's contract is the ERROR KIND, not the absence of Dropbox prose.
+    // `classifyDropboxFailure` deliberately builds the status and summary into
+    // the message so the sweeper can store it in `last_error`. The guarantee
+    // that no third-party prose reaches a browser belongs to the route's
+    // response body, and is asserted there.
+    await expect(
+      c.folderLink(FOLDER, AbortSignal.timeout(5_000)),
+    ).rejects.toMatchObject({ kind: "transient" });
+  });
+
+  it("does not ask whether the parent folder exists", async () => {
+    const { client: c, calls } = client([
+      ...beforeLink(),
+      createOk("https://www.dropbox.com/scl/fo/hhh"),
+    ]);
+    await c.folderLink(FOLDER, AbortSignal.timeout(5_000));
+    // `ensureFolder` and `uploadPdf` both run that guard because they CREATE
+    // something. This reads an existing delivered folder, so a metadata probe
+    // would be a round trip that buys nothing: Dropbox answers `path/not_found`
+    // for a missing folder anyway.
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.dropboxapi.com/oauth2/token",
+      "https://api.dropboxapi.com/2/users/get_current_account",
+      "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
     ]);
   });
 });
