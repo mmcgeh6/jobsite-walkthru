@@ -19,6 +19,7 @@ import {
 } from "./report-editors";
 import { draftKey, hasDraft } from "@/lib/draft-stash";
 import { getGetCurrentUserQueryKey } from "@workspace/api-client-react";
+import { noteSessionConfirmed } from "@/lib/auth";
 import {
   errorResponse,
   jsonResponse,
@@ -2979,27 +2980,35 @@ describe("whose draft it is", () => {
   /**
    * The CLOSED half of the same condition, and nothing covered it.
    *
-   * Mutating the sync to `owner === null && owner !== liveOwner` passes every
-   * other test in this block and reinstates the original bug: after the session
-   * changes hands the page keeps the previous person's key, shows their badge,
-   * and the new person can open the editor onto their words.
+   * Mutating the resync out of the not-editing branch passes every other test
+   * in this block and reinstates the original bug: after the session changes
+   * hands the page keeps describing the previous person's key.
+   *
+   * BOTH HALVES OF THE IDENTITY CHANGE ARE DRIVEN, because production makes
+   * both: the query cache's own success handler writes the module value and the
+   * cache in one go, and the stash reads the module when an editor opens while
+   * the badge reads the rendered value. Driving only the cache is a state that
+   * cannot happen, and an earlier version of this test did exactly that and
+   * then asserted the arriving person's words came back from a key the open had
+   * never looked at.
    */
   it("follows the session to a different person while the editor is closed", async () => {
     const user = userEvent.setup();
     stubFetch(() => jsonResponse(baseReport));
-    const client = createTestQueryClient();
-    client.setQueryData(meKey(), { user: TEST_USER });
+    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    // What the other person left in this tab on an earlier visit. Reachable:
+    // they were the confirmed person when they typed it, and every sweep since
+    // has been for them.
     window.sessionStorage.setItem(
       draftKey(OTHER.id, baseReport.id, "summary"),
       JSON.stringify("The other person's words."),
     );
 
-    renderWithClient(<LiveSummaryPage />, client);
-    // Not theirs, so nothing is announced.
-    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
-
     await act(async () => {
-      client.setQueryData(meKey(), { user: OTHER });
+      noteSessionConfirmed(OTHER.id);
+      queryClient.setQueryData(meKey(), { user: OTHER });
       await Promise.resolve();
     });
 
@@ -3010,6 +3019,28 @@ describe("whose draft it is", () => {
     expect(screen.getByRole("textbox")).toHaveValue(
       "The other person's words.",
     );
+  });
+
+  /**
+   * And the previous person's draft does not survive the change, which is the
+   * other half of the same event. The sweep is what makes the state the test
+   * above sets up the ONLY reachable one: a tab cannot hold two people's drafts
+   * at once for longer than one confirmed probe.
+   */
+  it("takes the previous person's draft with it", async () => {
+    stubFetch(() => jsonResponse(baseReport));
+    const { queryClient } = renderSignedIn(<LiveSummaryPage />);
+    const mine = draftKey(TEST_USER.id, baseReport.id, "summary");
+    window.sessionStorage.setItem(mine, JSON.stringify("Mine, from earlier."));
+
+    await act(async () => {
+      noteSessionConfirmed(OTHER.id);
+      queryClient.setQueryData(meKey(), { user: OTHER });
+      await Promise.resolve();
+    });
+
+    expect(hasDraft(mine)).toBe(false);
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
   });
 
   /**

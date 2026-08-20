@@ -6,6 +6,7 @@ import {
   getGetCurrentUserQueryKey,
   type AuthUser,
 } from "@workspace/api-client-react";
+import { noteSessionConfirmed } from "@/lib/auth";
 
 /**
  * Test harness for components that call the generated API client.
@@ -99,6 +100,16 @@ function seedSignedIn(
   user: AuthUser = TEST_USER,
 ): void {
   queryClient.setQueryData(getGetCurrentUserQueryKey(), { user });
+  /**
+   * BOTH WRITES, because production makes both and one of them is easy to miss.
+   *
+   * `setQueryData` does NOT fire the query cache's own `onSuccess`, which is the
+   * only other place the session module records who is here. `login.tsx` carries
+   * the same pair for the same reason. Seeding only the cache leaves the module
+   * saying nobody is signed in, and the draft stash reads the module when an
+   * editor opens, so every stash in the test would quietly hold no key.
+   */
+  noteSessionConfirmed(user.id);
 }
 
 /**

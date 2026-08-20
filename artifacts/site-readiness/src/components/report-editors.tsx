@@ -68,7 +68,7 @@ import {
   type ReportDetailsDraft,
   type SaveState,
 } from "@/lib/report-editing";
-import { useCurrentUser } from "@/lib/auth";
+import { confirmedTabUser, useCurrentUser } from "@/lib/auth";
 import {
   clearDraft,
   draftKey,
@@ -357,9 +357,28 @@ function useDraftStash(
      * and the first write. Every editor calls this in the handler that opens it.
      */
     restore<T>(fallback: T, live: OpenedAt): StashedDraft<T> {
-      frozenOwner.current = liveOwner;
+      /**
+       * FROM THE MODULE, NOT FROM THE RENDER, and that is what makes the freeze
+       * actually atomic rather than merely earlier.
+       *
+       * `useCurrentUser()` is a rendered value, and React Query updates its
+       * observer before it notifies React. So between a probe confirming a new
+       * person and the re-render that reports them, this handler closes over the
+       * PREVIOUS one: a tap in that window froze the wrong owner, failed to
+       * restore the arriving person's own draft, and then stopped stashing
+       * because the frozen owner no longer matched. `noteSessionConfirmed`
+       * writes the module value synchronously from the query cache's own success
+       * handler, ahead of any render, so reading it here is reading the session
+       * as it is at the moment of the tap. Found by cross-model review, which
+       * also noted that the tests for this flush inside `act` before clicking
+       * and so cannot see the window at all.
+       */
+      const openingOwner = confirmedTabUser() ?? liveOwner;
+      frozenOwner.current = openingOwner;
       const openingKey =
-        liveOwner === null ? null : draftKey(liveOwner, reportId, section);
+        openingOwner === null
+          ? null
+          : draftKey(openingOwner, reportId, section);
       if (openingKey === null) return { draft: fallback, openedAt: live };
       return readStash<T>(openingKey) ?? { draft: fallback, openedAt: live };
     },
@@ -3051,13 +3070,29 @@ export function AddFindingSection({ report }: { report: Report }) {
             });
             setEditing(true);
           }}
+          // The waiting draft is in the name here for the same reason it is on
+          // every section's Edit button: the notice below is announced on
+          // insertion, which is the case that commonly does not announce at
+          // all, and this is the control somebody actually lands on. Appended,
+          // so the name still starts with the visible words.
+          aria-label={
+            stash.stashed ? "Add finding, unsaved finding waiting" : undefined
+          }
           className="rounded-none font-bold uppercase tracking-wider min-h-11 touch-manipulation w-full sm:w-auto"
         >
           <Plus className="w-4 h-4 mr-2" aria-hidden="true" />
           Add finding
         </Button>
+        {/* ONE TREATMENT FOR ONE FACT. This said the same thing as every
+            section's badge and said it in a plain paragraph, so a PM learned
+            one visual language for "your work is still here" and then met a
+            different one further down the same page, and a screen reader was
+            told by one and not the other. Same live region, same colour. */}
         {stash.stashed && (
-          <p className="mt-2 text-xs font-mono uppercase text-muted-foreground">
+          <p
+            role="status"
+            className="mt-2 text-xs font-mono uppercase text-amber-700"
+          >
             You have an unsaved finding here.
           </p>
         )}

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { Layout } from "@/components/layout";
 import {
   LOGOUT_FAILED,
+  noteProbeAnswer,
   noteSessionConfirmed,
   resetSessionSignals,
 } from "@/lib/auth";
@@ -331,6 +332,52 @@ describe("Sign Out", () => {
       // and the assertions below passed against a mutation that never settled.
       await waitFor(() => expect(answer).toBeDefined());
       unmount();
+      await act(async () => {
+        answer?.(new Response(null, { status: 204 }));
+        await new Promise((settle) => setTimeout(settle, 20));
+      });
+
+      await waitFor(() =>
+        expect(queryClient.getQueryData(["/api/reports"])).toBeUndefined(),
+      );
+      expect(hasDraft(MINE)).toBe(false);
+      expect(hasDraft(THEIRS)).toBe(false);
+    });
+
+    /**
+     * A probe answering 401 mid sign out must NOT stop the cleanup.
+     *
+     * This is the path the callback was moved onto the hook to survive, and the
+     * first version of the stale-answer guard broke it: a 401 sets the confirmed
+     * person to NOBODY, a bare inequality then read that as "the tab moved on",
+     * and a perfectly good sign out left the previous person's reports and
+     * drafts sitting in the tab. Nobody-confirmed means nobody has anything to
+     * lose here. Found by cross-model review, which had asked for the guard in
+     * the first place.
+     */
+    it("still clears up when a probe answered 401 while it was in flight", async () => {
+      let answer: ((response: Response) => void) | undefined;
+      arrange(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { queryClient } = renderWithClient(
+        <Layout>
+          <p>the dashboard</p>
+        </Layout>,
+        clientThatKeepsData(),
+      );
+      noteSessionConfirmed(USER.id);
+      seedDrafts();
+      queryClient.setQueryData(["/api/reports"], [{ id: 1 }]);
+
+      await pressSignOut();
+      await waitFor(() => expect(answer).toBeDefined());
+      // The session lapses under the request. Nobody is confirmed now.
+      noteProbeAnswer(401);
+
       await act(async () => {
         answer?.(new Response(null, { status: 204 }));
         await new Promise((settle) => setTimeout(settle, 20));

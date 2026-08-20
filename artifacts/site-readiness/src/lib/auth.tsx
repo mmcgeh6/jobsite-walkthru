@@ -532,12 +532,24 @@ export function useLogoutAction() {
         /**
          * WHOSE SIGN OUT THIS WAS. Surviving an unmount is what this callback
          * was moved here for, and it is also what makes a stale answer
-         * dangerous: if the tab moved on to somebody else while the request was
+         * dangerous: if the tab moved on to somebody ELSE while the request was
          * in flight, clearing everything now destroys the NEW person's cache and
          * their stashed draft on behalf of a session that is already gone.
-         * Raised by cross-model review, as a hazard the move introduced.
+         *
+         * "SOMEBODY ELSE", not "anything changed", and the difference is a
+         * regression this guard had on its first attempt. A probe answering 401
+         * mid sign out sets the confirmed person to NOBODY, and comparing bare
+         * inequality then refused a perfectly good sign out and left that
+         * person's reports and drafts in the tab. That 401 is the exact path
+         * this callback was moved onto the hook to survive, so the guard was
+         * breaking the thing it stands next to. Nobody-confirmed means nobody
+         * has anything to lose here, so the cleanup runs. Found by cross-model
+         * review, twice: once to ask for the guard, once to say it was wrong.
          */
-        if (startedFor.current !== confirmedTabUser()) return;
+        const confirmedNow = confirmedTabUser();
+        if (confirmedNow !== null && confirmedNow !== startedFor.current) {
+          return;
+        }
         queryClient.clear();
         navigate("/login");
         // LAST, deliberately. It cannot throw (every part of it is guarded),
