@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { useGetReport } from "@workspace/api-client-react";
@@ -11,6 +12,7 @@ import {
   errorResponse,
   pendingForever,
 } from "@/test/utils";
+import type { FetchStub } from "@/test/utils";
 
 // What this file protects: that the panel never tells a PM the general
 // contractor has a document they do not have, and that the one control here
@@ -364,5 +366,278 @@ describe("DropboxDelivery, the control", () => {
 
     const button = await screen.findByRole("button", { name: /sending/i });
     expect(button).toBeDisabled();
+  });
+});
+
+/**
+ * The folder link: the row that tells a PM where the report actually is.
+ *
+ * Every fixture here sets `synced_at`, because that is the gate. The route
+ * refuses on anything else, and the panel does not ask.
+ */
+describe("DropboxDelivery, the folder link", () => {
+  const delivered = (over: Partial<DropboxSync> = {}) =>
+    report({
+      state: "synced",
+      synced_at: "2026-08-11T10:00:00.000Z",
+      ...over,
+    });
+
+  const LINK = "https://www.dropbox.com/scl/fo/abc?rlkey=xyz&dl=0";
+
+  /**
+   * The folder-link requests the component actually made.
+   *
+   * `callsTo` compares the whole URL for equality, so a path fragment matches
+   * nothing and every assertion built on it would read as "no requests" whatever
+   * the component did. Filtered here instead, which is also what makes the
+   * two absence assertions below falsifiable.
+   */
+  const linkCalls = (stub: FetchStub) =>
+    stub.calls.filter((c) => c.url.includes("dropbox-folder-link"));
+
+  it("renders a real link to the folder once the report has been delivered", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const link = await screen.findByRole("link", {
+      name: /open the jobsite folder/i,
+    });
+    expect(link).toHaveAttribute("href", LINK);
+    // A new tab, and `noopener` with it: this is a link into a third party from
+    // a page holding a session.
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+  });
+
+  /**
+   * A HAND-WRITTEN ANCHOR WOULD PASS EVERY OTHER TEST IN THIS FILE.
+   *
+   * `buttonVariants()` carries the press tint, the focus ring,
+   * `touch-manipulation` and the icon sizing in its base string, and none of it
+   * reaches an anchor that does not go through `Button asChild`. Losing
+   * `active-elevate-2` is the one that costs a PM something real: `:hover` never
+   * fires on a phone, so the press tint is the only confirmation a tap
+   * registered, on the one control here that leaves the page over bad cellular.
+   *
+   * Nothing else in the repo would catch it. `interaction-feedback.test.ts` and
+   * the browser gate both measure a synthetic harness of `button` elements, and
+   * the gate's Dropbox block queries `role="button"`, so an anchor is outside
+   * all three.
+   */
+  it("renders the link through the shared Button, not as a bare anchor", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const link = await screen.findByRole("link", {
+      name: /open the jobsite folder/i,
+    });
+    // Read off what the primitive emits rather than hardcoded here, so this
+    // cannot drift from the component it is protecting.
+    for (const cls of [
+      "hover-elevate",
+      "active-elevate-2",
+      "touch-manipulation",
+    ]) {
+      expect(link.className).toContain(cls);
+    }
+  });
+
+  it("asks for nothing when the report has never been delivered", async () => {
+    const fetchStub = stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({ state: "pending", synced_at: null })}
+      />,
+    );
+
+    expect(await screen.findByText("Queued")).toBeInTheDocument();
+    // A REAL absence, which is only falsifiable because the stub records every
+    // call. There is no folder, so asking would spend a Dropbox round trip on an
+    // answer nobody can use.
+    expect(linkCalls(fetchStub)).toHaveLength(0);
+    expect(
+      screen.queryByRole("link", { name: /jobsite folder/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("asks for nothing when delivery is switched off, even for a delivered report", async () => {
+    const fetchStub = stubFetch(() => jsonResponse({}));
+    // A REAL state, not one invented for the test: deriveDropboxSyncStatus
+    // checks `enabled` first and preserves `synced_at`, so a report delivered in
+    // July on a server where delivery has since been switched off looks exactly
+    // like this. The folder exists; the route would answer `delivery_off`.
+    renderWithClient(<DropboxDelivery report={delivered({ state: "off" })} />);
+
+    expect(await screen.findByText("Not sending")).toBeInTheDocument();
+    expect(linkCalls(fetchStub)).toHaveLength(0);
+  });
+
+  it("does not deny a delivery it can see when the folder cannot be named", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? // NOT errorResponse(), which wraps its argument in `{ detail }`.
+          // The component reads `reason` off the top level of the body, the way
+          // the API sends it, so a wrapped fixture would exercise the fallback
+          // sentence while looking like it exercised this one.
+          jsonResponse(
+            {
+              error: "The folder for this report cannot be worked out.",
+              reason: "folder_unknown",
+            },
+            { status: 409 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(
+      <DropboxDelivery report={delivered({ state: "pending" })} />,
+    );
+
+    expect(
+      await screen.findByText(/folder link is not available/i),
+    ).toBeInTheDocument();
+    // THE CONTRADICTION THIS AVOIDS. `Last delivered` is on screen, so copy
+    // saying nothing has reached Dropbox would deny a delivery the same panel is
+    // reporting two rows above.
+    expect(screen.getByText(/^Last delivered/)).toBeInTheDocument();
+    expect(screen.queryByText(/nothing has reached dropbox/i)).toBeNull();
+  });
+
+  it("offers Retry when the lookup fails, without blaming delivery", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse(
+            { error: "Could not get a link to the folder just now." },
+            { status: 502 },
+          )
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    expect(
+      await screen.findByText(/could not get a link to the folder/i),
+    ).toBeInTheDocument();
+    // Says nothing about delivery. Anything about Dropbox having or not having
+    // the report would contradict the "Delivered" line above it.
+    expect(screen.getByText("Delivered")).toBeInTheDocument();
+
+    const before = linkCalls(fetchStub).length;
+    await userEvent.click(screen.getByRole("button", { name: /retry/i }));
+    // A REAL second request has to reach the stub. Against a mocked hook this
+    // assertion would only prove a stub was called.
+    await waitFor(() =>
+      expect(linkCalls(fetchStub).length).toBeGreaterThan(before),
+    );
+  });
+
+  /**
+   * THE ROW MUST SURVIVE ITS OWN RETRY, and `isError` alone does not deliver
+   * that.
+   *
+   * This query holds no data when it fails, and refetching a data-less query
+   * resets it to `pending` with `error` cleared. So a row rendered on `isError`
+   * unmounts the instant Retry is pressed, taking the pressed button with it and
+   * dropping keyboard focus to `body`. That is the recorded five-surface bug on
+   * this codebase, and the guard is `errorUpdateCount`.
+   */
+  it("keeps the failure row and the focus while its own Retry is in flight", async () => {
+    let calls = 0;
+    stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      calls += 1;
+      // First attempt fails; the retry never settles, which is the window the
+      // bug lives in.
+      return calls === 1
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : pendingForever();
+    });
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    retry.focus();
+    await userEvent.click(retry);
+
+    // Still there, and still holding focus. A row keyed on `isError` is gone by
+    // now and `document.activeElement` is the body.
+    await waitFor(() => expect(retry).toBeInTheDocument());
+    expect(retry).toHaveAttribute("aria-busy", "true");
+    expect(document.activeElement).toBe(retry);
+  });
+
+  /**
+   * OFFLINE, DRIVEN THROUGH THE REAL LEVER.
+   *
+   * A first version of this test threw a TypeError from the fetch stub and
+   * asserted the Retry appeared. That passes with or without
+   * `networkMode: "always"`, because the query function is still CALLED: jsdom
+   * reports the browser online for ever, so the paused path is unreachable that
+   * way and deleting the option left the whole file green.
+   *
+   * `onlineManager` is what React Query actually consults. With it turned off
+   * and no `networkMode`, the query function is never invoked at all: no
+   * request, so no error, so no Retry, and `isPending` stays true. That is a
+   * spinner that never stops, in a lift or a metal building, on the panel whose
+   * whole reason for existing is not lying about delivery.
+   */
+  it("still asks, and can still fail, when the browser reports itself offline", async () => {
+    const fetchStub = stubFetch((url) => {
+      if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+      return jsonResponse({ error: "no route to host" }, { status: 502 });
+    });
+    onlineManager.setOnline(false);
+    try {
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      // The request happens despite the browser saying otherwise, which is the
+      // whole point of the option.
+      await waitFor(() => expect(linkCalls(fetchStub)).toHaveLength(1));
+      expect(
+        await screen.findByRole("button", { name: /retry/i }),
+      ).toBeInTheDocument();
+      // And it is NOT sitting on the resolving copy for ever.
+      expect(screen.queryByText(/looking up the folder/i)).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("reserves the row's height before the answer arrives", async () => {
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link") ? pendingForever() : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const resolving = await screen.findByText(/looking up the folder/i);
+    // jsdom has no layout, so the real geometry is the browser gate's job. What
+    // is falsifiable here is that the reservation CLASS is on the wrapper: a
+    // row that changes height when it resolves moves the Send again button
+    // under a thumb already travelling toward it.
+    expect(resolving.parentElement?.className).toContain("min-h-11");
+  });
+
+  it("asks once per report, with the report id in the key", async () => {
+    const fetchStub = stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ url: LINK })
+        : jsonResponse({}),
+    );
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+    await screen.findByRole("link", { name: /open the jobsite folder/i });
+
+    // The generated code emits NO query-key helper for a POST, and the mutation
+    // key it does emit carries no report id, so a hand-written key without one
+    // would show this report's folder for a different report.
+    const calls = linkCalls(fetchStub);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toContain("/reports/7/dropbox-folder-link");
+    expect(calls[0].method).toBe("POST");
   });
 });

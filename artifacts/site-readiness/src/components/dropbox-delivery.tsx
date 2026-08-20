@@ -1,9 +1,12 @@
 import { useId } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useRequestDropboxPush,
   getGetReportQueryKey,
+  getDropboxFolderLink,
 } from "@workspace/api-client-react";
+import { RetryButton } from "@/components/retry-button";
+import { ExternalLink } from "lucide-react";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Check, Clock, CloudOff, RefreshCw } from "lucide-react";
@@ -113,6 +116,41 @@ const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
   stuck: "Recorded. This report is still not being retried automatically.",
 };
 
+/**
+ * What to say when the folder link cannot be fetched.
+ *
+ * Keyed off the server's `reason`, never off its prose: matching an English
+ * sentence would couple this component to wording the API is free to reword, and
+ * the reason enum exists on that operation precisely so it does not have to.
+ *
+ * `folder_unknown` and `no_folder_yet` are DIFFERENT sentences, and collapsing
+ * them is the trap. `folder_unknown` is only reachable once a report HAS been
+ * delivered, so the panel is already showing a delivery date two rows above;
+ * saying nothing has reached Dropbox there contradicts it, on the panel that
+ * exists because a report the sweeper gave up on used to look identical to one
+ * just delivered.
+ */
+function folderLinkMessage(error: unknown): string {
+  const reason = (error as { data?: { reason?: unknown } } | null | undefined)
+    ?.data?.reason;
+
+  if (reason === "folder_unknown") {
+    return "The folder link is not available for this report.";
+  }
+  if (reason === "no_folder_yet") {
+    return "Nothing has reached Dropbox for this jobsite yet.";
+  }
+  // Offline included. React Query is configured with networkMode "always" here
+  // so a lost connection arrives as a real failure rather than a paused query
+  // that spins for ever, and this is the sentence it lands on. Lifted verbatim
+  // from the report refresh failure on the same screen: same device, same
+  // failure, same words.
+  if (!navigator.onLine) {
+    return "Check your signal. Getting the folder link needs a connection.";
+  }
+  return "Could not get a link to the folder just now.";
+}
+
 export function DropboxDelivery({ report }: { report: Report }) {
   const queryClient = useQueryClient();
   const sync = report.dropbox_sync;
@@ -121,6 +159,70 @@ export function DropboxDelivery({ report }: { report: Report }) {
   // rendered in a list.
   const headingId = useId();
   const reasonId = useId();
+
+  /**
+   * The link to the folder this report was delivered into.
+   *
+   * A `useQuery` around the generated POST function rather than the generated
+   * MUTATION hook, and every part of that is deliberate.
+   *
+   * The operation is a POST because it can create a shared link in the client's
+   * Dropbox and the session cookie is `sameSite: "lax"`, so a GET would be
+   * reachable from a cross-site navigation or a prefetch. But it is idempotent
+   * and it answers a question rather than performing an action, so the client
+   * wants caching and a Retry, which is a query's shape and not a mutation's.
+   *
+   * The generated mutation hook is also unusable here for a specific reason:
+   * codegen emits no query-key helper for a POST, and the mutation key it does
+   * emit is `["getDropboxFolderLink"]` with NO report id, so one report's folder
+   * would be shown for another's. The key below carries the id.
+   *
+   * FOUR OPTIONS, none of them decoration, because this app's QueryClient sets
+   * only `retry` and nothing else:
+   *
+   * `networkMode: "always"` because React Query does not call a query function
+   * at all when it believes the browser is offline. Without it there is no
+   * request, so no error, so no Retry, and `isPending` stays true for ever: a
+   * spinner that never stops, in a lift or a metal building, on the one panel
+   * whose whole reason for existing is not lying about delivery.
+   *
+   * `retry: false` and `refetchOnWindowFocus: false` because the app default
+   * retries a 5xx three times and refetches on every focus, which would be four
+   * Dropbox calls per mount against an account whose rate limit the sweeper also
+   * spends. A retry storm here degrades delivery of the client's documents,
+   * which is a worse outcome than a PM pressing Retry once.
+   *
+   * `staleTime` matching the server's own cache, so returning to a report does
+   * not ask again.
+   *
+   * `enabled` twice over: nothing was ever delivered, so there is no folder; or
+   * delivery is switched off on this server, in which case the route would
+   * answer `delivery_off` and this panel would render nothing, so the request is
+   * one nobody reads.
+   */
+  const linkEnabled = Boolean(sync?.synced_at) && sync?.state !== "off";
+  const folderLink = useQuery({
+    queryKey: ["dropboxFolderLink", report.id],
+    queryFn: () => getDropboxFolderLink(report.id),
+    enabled: linkEnabled,
+    networkMode: "always",
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 10 * 60_000,
+  });
+
+  /**
+   * Whether the failure row should be on screen, which is NOT `isError`.
+   *
+   * This query holds no data when it fails, and refetching a data-less query
+   * resets it to `pending` with `error` cleared. So `isError` alone unmounts the
+   * row that holds the Retry button the moment it is pressed, taking keyboard
+   * focus to `body` with it: the recorded five-surface bug on this codebase.
+   * `errorUpdateCount` is what survives the reset.
+   */
+  const linkFailed =
+    folderLink.isError ||
+    (folderLink.isPending && folderLink.errorUpdateCount > 0);
 
   const push = useRequestDropboxPush({
     mutation: {
@@ -173,6 +275,85 @@ export function DropboxDelivery({ report }: { report: Report }) {
         <p className="text-muted-foreground font-normal text-xs">
           Last delivered {format(new Date(sync.synced_at), "PPP 'at' p")}
         </p>
+      )}
+
+      {/* WHERE THE REPORT ACTUALLY IS, and it sits HERE rather than at the
+          bottom of the panel.
+          
+          A PM's questions on this panel, in order: does the contractor have
+          this, can I see what they have, can I make it go again. The link is the
+          second, so it belongs beside the delivery lines above it and ahead of
+          the recovery control below, which is disabled in five of the six states
+          anyway. Appended at the end it would be the seventh block in a panel
+          that stacks under the summary on a phone.
+
+          FIXED HEIGHT IN EVERY STATE, which is what makes the placement safe. A
+          Dropbox round trip resolves long after paint, and a row that changes
+          height moves the Send again button under a thumb already travelling
+          toward it. */}
+      {linkEnabled && (
+        <div className="min-h-11 flex items-center">
+          {folderLink.isPending && !linkFailed && (
+            /* No control at all yet, and NOT a disabled one. There is nothing
+               to disable: the link does not exist until the answer arrives, and
+               a disabled control tells a PM the feature is unavailable to them,
+               which is a different and wrong claim. An anchor also takes no
+               `disabled` attribute, so the alternative is swapping the element
+               under the finger. */
+            <p className="text-muted-foreground font-normal text-xs">
+              Looking up the folder.
+            </p>
+          )}
+
+          {folderLink.isSuccess && (
+            /* `Button asChild` wrapping a real anchor, never a hand-written
+               <a>. buttonVariants() carries hover-elevate, active-elevate-2,
+               the focus ring, touch-manipulation and the icon sizing in its base
+               string, and a bare anchor silently gets none of them. The press
+               tint matters most here: :hover never fires on a phone, so it is
+               the only confirmation a tap registered, on the one control in this
+               panel that leaves the page. Nothing in the repo would catch its
+               absence either, because the interaction-feedback test and the
+               browser gate both measure a synthetic harness of <button>
+               elements. */
+            <Button
+              asChild
+              variant="outline"
+              className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
+            >
+              <a
+                href={folderLink.data.url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExternalLink className="w-4 h-4 mr-2" aria-hidden="true" />
+                Open the jobsite folder
+              </a>
+            </Button>
+          )}
+
+          {linkFailed && (
+            <div className="w-full space-y-2">
+              {/* MUTED, never destructive. In direct sunlight, red under a
+                  green Delivered check reads at a glance as delivery being
+                  broken. A link lookup failing is not a stop.
+
+                  It also says nothing about delivery, deliberately: any mention
+                  of Dropbox having or not having the report would contradict the
+                  status line three rows above. */}
+              <p className="text-muted-foreground font-normal text-xs">
+                {folderLinkMessage(folderLink.error)}
+              </p>
+              <RetryButton
+                variant="outline"
+                className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
+                isRetrying={folderLink.isFetching}
+                label="Retry"
+                onRetry={() => void folderLink.refetch()}
+              />
+            </div>
+          )}
+        </div>
       )}
 
       {/* Rendered in every state, disabled where it does not apply, because a
