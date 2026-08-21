@@ -26,6 +26,21 @@ const WORKFLOW = ".github/workflows/deploy.yml";
 /** The key whose exposure the split exists to bound. */
 const HOSTING_SECRET = "RENDER_API_KEY";
 
+/**
+ * The step that refuses to ship a commit that is no longer the tip.
+ *
+ * Compared as a WHOLE command, like the release command below, for the reason
+ * written on that one: anything appended to it wins.
+ */
+const GUARD_COMMAND = "node scripts/deploy-commit-guard.mjs";
+
+/** What actually changes the hosting service, and with which argument. */
+const DEPLOY_SCRIPT = "scripts/render-deploy.sh";
+const EXPECTED_DEPLOYS = [
+  './scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
+  './scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"',
+];
+
 export interface Failure {
   readonly rule: string;
   readonly detail: string;
@@ -211,6 +226,110 @@ export function checkWorkflow(source: string): {
         "the deploy job only runs on the default branch",
         `expected github.ref == 'refs/heads/main', found ${String(deploy.if ?? "(absent)")}`,
       );
+    }
+
+    // THE FRESHNESS GUARD, and the rules below are all about the ways a step
+    // can be present and do nothing. The deploy pins Render to $GITHUB_SHA,
+    // which is fixed when the run is created, so a re-run of an older run ships
+    // that commit unless something refuses first. That refusal is one step in
+    // this file, and "a step named like this exists" is satisfied by a step
+    // that cannot fail.
+    const deploySteps = (
+      Array.isArray(deploy.steps) ? deploy.steps : []
+    ).filter((step) => step !== null && typeof step === "object") as Record<
+      string,
+      unknown
+    >[];
+    const command = (step: Record<string, unknown>): string =>
+      String(step["run"] ?? "").trim();
+
+    // EXACTLY ONE, and its whole command compared against the literal. Not a
+    // substring: `node scripts/deploy-commit-guard.mjs || true` contains the
+    // command and always succeeds, which is the same bypass the branch guard
+    // above already paid for twice. Not the step NAME either, because a rename
+    // is free and this rule would not notice.
+    const guardIndexes = deploySteps
+      .map((step, index) => (command(step) === GUARD_COMMAND ? index : -1))
+      .filter((index) => index >= 0);
+    if (guardIndexes.length !== 1) {
+      add(
+        "the deploy job refuses a superseded commit",
+        `expected exactly one step whose whole command is "${GUARD_COMMAND}", found ${guardIndexes.length}`,
+      );
+    }
+
+    // The deploy commands, also whole and also exact. Without this the guard
+    // could go on validating $GITHUB_SHA while the deploy below was changed to
+    // pin something else, and the guard would be checking a value nothing
+    // ships. Same class as the rule above: correct today, silently pointless
+    // after one edit.
+    const deployIndexes = deploySteps
+      .map((step, index) =>
+        command(step).includes(DEPLOY_SCRIPT) ? index : -1,
+      )
+      .filter((index) => index >= 0);
+    const deployCommands = deployIndexes.map((index) =>
+      command(deploySteps[index] as Record<string, unknown>),
+    );
+    const missing = EXPECTED_DEPLOYS.filter(
+      (expected) => !deployCommands.includes(expected),
+    );
+    if (missing.length > 0) {
+      add(
+        "the deploy job deploys the commit the guard checked",
+        `expected each of ${JSON.stringify(EXPECTED_DEPLOYS)}, missing ${JSON.stringify(missing)}; found ${JSON.stringify(deployCommands)}`,
+      );
+    }
+
+    if (guardIndexes.length === 1 && deployIndexes.length > 0) {
+      // BEFORE EVERY ONE OF THEM. "Before the first" would accept a guard
+      // wedged between the API deploy and the static site deploy, which is
+      // after production has already changed.
+      const guardAt = guardIndexes[0] as number;
+      const early = deployIndexes.filter((index) => index < guardAt);
+      if (early.length > 0) {
+        add(
+          "nothing reaches the hosting service before the guard",
+          `${early.length} deploy step(s) run before the guard at step ${guardAt + 1}`,
+        );
+      }
+    }
+
+    for (const index of guardIndexes) {
+      const step = deploySteps[index] as Record<string, unknown>;
+      // A step that is allowed to fail is a step that refuses and is ignored.
+      // The job carries on to the deploy, and every test in this repository
+      // stays green.
+      if (step["continue-on-error"] !== undefined) {
+        add(
+          "the guard's refusal stops the job",
+          `the guard step sets continue-on-error: ${String(step["continue-on-error"])}`,
+        );
+      }
+      // And a condition is how a step is disabled without deleting it.
+      if (step["if"] !== undefined) {
+        add(
+          "the guard always runs",
+          `the guard step carries a condition (${String(step["if"])}), so it can be skipped`,
+        );
+      }
+      // It reads a branch through the API, so it needs the workflow token, and
+      // it must take it from `github.token` rather than the secrets context:
+      // this is the job holding the hosting key, and the whole file is about
+      // what that job is allowed to hold.
+      const stepStrings = strings(step);
+      if (!stepStrings.some((text) => text.includes("github.token"))) {
+        add(
+          "the guard can read the branch it checks",
+          "the guard step does not pass github.token, so reading the tip fails on a private repository",
+        );
+      }
+      if (stepStrings.some((text) => text.includes(HOSTING_SECRET))) {
+        add(
+          "the guard holds no hosting credential",
+          `the guard step references ${HOSTING_SECRET}; it runs before the deploy and needs nothing from the hosting account`,
+        );
+      }
     }
   }
 

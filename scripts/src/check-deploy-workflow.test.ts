@@ -36,10 +36,18 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: deploy
+      - name: Refuse to deploy a commit that is no longer the tip
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/deploy-commit-guard.mjs
+      - name: deploy the api
         env:
           RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
-        run: ./scripts/render-deploy.sh
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+      - name: deploy the web
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"
   tag:
     needs: deploy
     if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
@@ -118,12 +126,12 @@ describe("it catches the split being undone", () => {
       `    permissions:
       contents: read
     steps:
-      - name: deploy`,
+      - name: Refuse`,
       `    permissions:
       contents: read
       packages: read
     steps:
-      - name: deploy`,
+      - name: Refuse`,
     );
     expect(rules(broken)).toContain("the deploy job is read-only");
   });
@@ -230,10 +238,17 @@ describe("it catches the tag job losing its guards", () => {
   });
 
   it("refuses another secret in the tag job", () => {
+    // QUALIFIED BY THE COMMAND BELOW IT. The freshness guard in the deploy
+    // job also passes `github.token`, so the bare line is no longer unique and
+    // `replace` took the first one: the mutation landed on the deploy job and
+    // this test stopped exercising the tag job at all while still mutating
+    // something.
     const broken = SOUND.replace(
-      `          GITHUB_TOKEN: \${{ github.token }}`,
       `          GITHUB_TOKEN: \${{ github.token }}
-          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}`,
+        run: node scripts/release-tag.mjs`,
+      `          GITHUB_TOKEN: \${{ github.token }}
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: node scripts/release-tag.mjs`,
     );
     expect(rules(broken)).toContain("the tag job holds no secret at all");
   });
@@ -368,9 +383,13 @@ describe("a secret can hide in either syntax", () => {
     ["          EXTRA: \${{ secrets['EXTRA_SECRET'] }}"],
     ["          EXTRA: \${{ secrets.EXTRA_SECRET }}"],
   ])("refuses %s in the tag job", (line) => {
+    // Qualified for the same reason as above: the guard step carries the same
+    // token line, and an unqualified anchor mutates the wrong job.
     const broken = SOUND.replace(
-      "          GITHUB_TOKEN: \${{ github.token }}",
-      `          GITHUB_TOKEN: \${{ github.token }}\n${line}`,
+      `          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+      `          GITHUB_TOKEN: \${{ github.token }}\n${line}
+        run: node scripts/release-tag.mjs`,
     );
     expect(broken).not.toBe(SOUND);
     expect(rules(broken)).toContain("the tag job holds no secret at all");
@@ -633,4 +652,159 @@ describe("a run that checked nothing is not a pass", () => {
     ).toBe(2);
     expect(messages.join("\n")).toContain("could not read");
   });
+});
+
+describe("the step that refuses a superseded commit", () => {
+  /**
+   * The deploy pins the host to `$GITHUB_SHA`, which is fixed when the RUN is
+   * created. So a re-run of an older run ships that commit unless one step
+   * refuses first, and every mutation below is a way for that step to be
+   * present and do nothing. "A step with the right name exists" is the version
+   * of this rule that catches none of them.
+   */
+  const GUARD = `      - name: Refuse to deploy a commit that is no longer the tip
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/deploy-commit-guard.mjs
+`;
+  const API = `      - name: deploy the api
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+`;
+  const WEB = `      - name: deploy the web
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"
+`;
+
+  // Every fixture below is derived from SOUND by string surgery, so a fixture
+  // that silently failed to change would pass by accident. Asserted, not hoped.
+  const mutate = (from: string, to: string): string => {
+    const broken = SOUND.replace(from, to);
+    expect(broken).not.toBe(SOUND);
+    return broken;
+  };
+
+  it("notices the step being deleted outright", () => {
+    expect(rules(mutate(GUARD, ""))).toContain(
+      "the deploy job refuses a superseded commit",
+    );
+  });
+
+  // The bypass this repository has already paid for three times on the two
+  // conditions in this same file. Appending anything to a command that must be
+  // able to fail makes it unable to fail, and a substring check cannot see it.
+  it("notices the command being made unable to fail", () => {
+    expect(
+      rules(
+        mutate(
+          "run: node scripts/deploy-commit-guard.mjs",
+          "run: node scripts/deploy-commit-guard.mjs || true",
+        ),
+      ),
+    ).toContain("the deploy job refuses a superseded commit");
+  });
+
+  // The other half of that: a step is disabled by being allowed to fail, and
+  // then the job carries on to the deploy with nothing having been checked.
+  it("notices the step being allowed to fail", () => {
+    expect(
+      rules(
+        mutate(
+          "        run: node scripts/deploy-commit-guard.mjs",
+          "        continue-on-error: true\n        run: node scripts/deploy-commit-guard.mjs",
+        ),
+      ),
+    ).toContain("the guard's refusal stops the job");
+  });
+
+  it("notices a condition that could skip it", () => {
+    expect(
+      rules(
+        mutate(
+          "        run: node scripts/deploy-commit-guard.mjs",
+          "        if: false\n        run: node scripts/deploy-commit-guard.mjs",
+        ),
+      ),
+    ).toContain("the guard always runs");
+  });
+
+  // A rename is free and must stay free. A rule keyed on the step's NAME would
+  // be disarmed by an ordinary tidy-up, which is why this one reads the command.
+  it("does not care what the step is called", () => {
+    const renamed = mutate(
+      "- name: Refuse to deploy a commit that is no longer the tip",
+      "- name: freshness check",
+    );
+    expect(rules(renamed)).toEqual([]);
+  });
+
+  it("notices a second copy, which makes the position ambiguous", () => {
+    expect(rules(mutate(GUARD, GUARD + GUARD))).toContain(
+      "the deploy job refuses a superseded commit",
+    );
+  });
+
+  // Position is the point. A guard that runs after the API has shipped and
+  // migrated has verified nothing that had not already happened.
+  it("notices it running after the api deploy", () => {
+    const moved = mutate(GUARD + API, API + GUARD);
+    expect(rules(moved)).toContain(
+      "nothing reaches the hosting service before the guard",
+    );
+  });
+
+  // BEFORE EVERY DEPLOY, not before the first one. Wedged between the two it
+  // would pass a check written as "precedes the first deploy step", while
+  // production had already changed.
+  it("notices it running between the two deploys", () => {
+    const moved = mutate(GUARD + API + WEB, API + GUARD + WEB);
+    expect(rules(moved)).toContain(
+      "nothing reaches the hosting service before the guard",
+    );
+  });
+
+  // On a private repository an unauthenticated read is a 404, so dropping the
+  // token does not disable the guard loudly. It makes it exit 2 on every run,
+  // which reads as a broken deploy rather than as a missing credential.
+  it("notices the token being dropped", () => {
+    expect(
+      rules(
+        mutate(
+          "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",
+          "        run: node scripts/deploy-commit-guard.mjs",
+        ),
+      ),
+    ).toContain("the guard can read the branch it checks");
+  });
+
+  // It runs before anything is deployed and needs nothing from the hosting
+  // account, so the key appearing here is the permission split leaking into one
+  // more step.
+  it("notices the hosting key being handed to it", () => {
+    expect(
+      rules(
+        mutate(
+          "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",
+          "          GITHUB_TOKEN: \${{ github.token }}\n          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}\n        run: node scripts/deploy-commit-guard.mjs",
+        ),
+      ),
+    ).toContain("the guard holds no hosting credential");
+  });
+
+  // The guard validates $GITHUB_SHA. If a deploy command stops passing that
+  // value, the guard is still green and is checking something nothing ships.
+  it.each([
+    ['./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"', "api"],
+    ['./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"', "web"],
+  ])(
+    "notices the %s deploy no longer pinning the commit it checked",
+    (command) => {
+      const broken = mutate(command, command.replace(' "$GITHUB_SHA"', ""));
+      expect(rules(broken)).toContain(
+        "the deploy job deploys the commit the guard checked",
+      );
+    },
+  );
 });

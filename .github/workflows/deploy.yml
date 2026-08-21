@@ -71,8 +71,24 @@ permissions:
 
 # Serialise deploys. cancel-in-progress is deliberately false: cancelling a run
 # mid-deploy does not cancel the Render deploy it started, it just removes the
-# only thing watching it. Queueing instead means two quick merges deploy in
-# commit order and the last one wins, which is what you want.
+# only thing watching it.
+#
+# THIS DOES NOT ORDER DEPLOYS, and an earlier version of this comment claimed it
+# did, in two ways that are both wrong.
+#
+# One: at most one run is PENDING per group, so a third rapid merge replaces the
+# waiting second one rather than joining a queue behind it. Its code ships
+# inside a later run. The Versioning section of CLAUDE.md draws the consequence
+# for release names.
+#
+# Two: a re-run is created for its OWN commit, which can be days old, and is
+# ordered against nothing. "The last one wins" was never true of that path, and
+# it is the path that rolls production back.
+#
+# What actually enforces order is the guard step in the deploy job, immediately
+# before the first call that changes the hosting service. Note what it cannot
+# reach: a re-run executes the workflow file as it was at that run's commit, so
+# every run created before that guard merged has no guard in it.
 concurrency:
   group: deploy-production
   cancel-in-progress: false
@@ -143,6 +159,32 @@ jobs:
           PORT: "3000"
           BASE_PATH: /
         run: pnpm run build
+
+      # LAST THING BEFORE THE HOSTING SERVICE CHANGES. The deploy below pins
+      # Render to $GITHUB_SHA, which is fixed when the RUN is created rather
+      # than when it executes, so pressing "Re-run jobs" on an older run ships
+      # that run's commit: production rolls back and that commit's migration
+      # runs again. This refuses instead.
+      #
+      # Here rather than at the top of the job, because everything above takes
+      # several minutes and a commit can stop being current while it runs.
+      #
+      # It reads the tip only for a re-run or a manual dispatch. A first attempt
+      # of a push cannot be stale, and checking it there would be actively
+      # wrong: the paths-ignore list above means a docs-only merge creates no
+      # run, so it would move the tip, refuse the only run in flight, and ship
+      # nothing at all. The guard's own header carries the rest.
+      #
+      # Only this deploy is guarded, not the static site below. Once the API has
+      # shipped and migrated, refusing the front end would leave production in
+      # the mismatched state the ordering exists to prevent, so this one answer
+      # authorises both. `check:deploy-workflow` pins the position and the exact
+      # commands, because "the step is present" is defeated by an appended
+      # `|| true`, by `continue-on-error`, and by a rename.
+      - name: Refuse to deploy a commit that is no longer the tip
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/deploy-commit-guard.mjs
 
       # The Render credential is scoped to the steps that actually deploy. At job
       # level it would also be in the environment for `pnpm install` (which runs
