@@ -247,16 +247,6 @@ describe("the commit is the branch", () => {
     expect(said(result)).toContain("is the tip of main");
   });
 
-  // Reachable through replication lag right after a merge. This commit contains
-  // the tip, so deploying it deploys the tip.
-  it("deploys when the commit is ahead of the branch", async () => {
-    fixture.state = "ahead";
-    fixture.tip = TIP;
-    const result = await run();
-    expect(result.status).toBe(0);
-    expect(said(result)).toContain("ahead of main");
-  });
-
   // A pass must be distinguishable from a command that never ran. Exit 0 with
   // no output is exactly what a broken entry-point condition produces.
   it("says so, so a silent exit cannot be mistaken for a pass", async () => {
@@ -298,6 +288,34 @@ describe("the commit is behind the branch", () => {
   it("says nothing was deployed and what to do instead", async () => {
     const result = await run(RERUN);
     expect(said(result)).toContain("Nothing was deployed");
+    expect(said(result)).toContain("Actions tab");
+  });
+});
+
+describe("the branch does not contain the commit", () => {
+  // `ahead` has two causes and the answer cannot tell them apart: a replica
+  // still serving the previous head, or the branch reset back to an ancestor.
+  // The second is a rollback in progress, and deploying over it re-ships what
+  // was removed along with its migration, so both are refused. An earlier
+  // version deployed on `ahead` reasoning only about the first. (review: codex)
+  beforeEach(() => {
+    fixture.state = "ahead";
+    fixture.tip = TIP;
+  });
+
+  it.each([
+    ["a first attempt of a push", MERGE],
+    ["a re-run", RERUN],
+    ["a manual dispatch", DISPATCH],
+  ])("refuses %s", async (_label, how) => {
+    const result = await run(how);
+    expect(result.status).toBe(1);
+    expect(said(result)).toContain("AHEAD of main");
+  });
+
+  it("names a reset as the likely cause and says how to recover", async () => {
+    const result = await run(MERGE);
+    expect(said(result)).toContain("reset back");
     expect(said(result)).toContain("Actions tab");
   });
 });
@@ -725,7 +743,11 @@ describe("it does nothing at all when it is merely imported", () => {
   // code inside whatever imported it. This file imports it at the top, so a
   // regression here would also poison the suite.
   it("exports without deciding anything", async () => {
-    const importer = path.join(HERE, "..", `.deploy-guard-import-probe-${process.pid}.mjs`);
+    const importer = path.join(
+      HERE,
+      "..",
+      `.deploy-guard-import-probe-${process.pid}.mjs`,
+    );
     writeFileSync(
       importer,
       `import * as guard from ${JSON.stringify(SCRIPT)};\n` +

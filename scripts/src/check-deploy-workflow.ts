@@ -46,6 +46,14 @@ const GUARD_COMMAND = "node scripts/deploy-commit-guard.mjs";
  * leaving the next person to discover it as a red required check.
  */
 const DEPLOY_SCRIPT = "scripts/render-deploy.sh";
+
+/**
+ * Environment names that change what the guard believes or how long it waits.
+ *
+ * The api base decides which host it trusts to answer "you are the branch", and
+ * the tunables decide whether a comparison gets a chance to finish at all.
+ */
+const SENSITIVE_GUARD_ENV = /^(GITHUB_API_URL|DEPLOY_GUARD_)/;
 const EXPECTED_DEPLOYS = [
   './scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
   './scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"',
@@ -374,8 +382,13 @@ export function checkWorkflow(source: string): {
         step["env"] !== null && typeof step["env"] === "object"
           ? (step["env"] as Record<string, unknown>)
           : {};
+      // THE EXPRESSION FORM ONLY. An earlier version also accepted a bare
+      // `github.token`, which is fine in an `if:` and is literal text in an
+      // `env:` block: the guard would send `Bearer github.token`, answer 401 or
+      // 404 on every run, block every re-run and send every merge down the
+      // fail-open path. (review: codex)
       const tokenValue = tight(stepEnv["GITHUB_TOKEN"]);
-      if (!["${{github.token}}", "github.token"].includes(tokenValue)) {
+      if (tokenValue !== "${{github.token}}") {
         add(
           "the guard can read the branch it checks",
           `expected env GITHUB_TOKEN to be \${{ github.token }}, found ${String(stepEnv["GITHUB_TOKEN"] ?? "(absent)")}`,
@@ -398,6 +411,30 @@ export function checkWorkflow(source: string): {
           "the guard's environment is the runner's",
           `the guard step also sets ${injected.join(", ")}; it takes nothing but the workflow token`,
         );
+      }
+
+      // EVERY SCOPE THE STEP INHERITS, not only its own block. A step's
+      // environment is the workflow's, then the job's, then its own, so
+      // `DEPLOY_GUARD_TEST` plus a one millisecond deadline under
+      // `jobs.deploy.env` passed the rule above while making every comparison
+      // abort. First-attempt pushes then deploy unchecked and every re-run is
+      // blocked, which is the guard defeated from a scope it never read.
+      // (review: codex)
+      const inherited = [
+        ["workflow", workflowEnv],
+        ["the deploy job", (deploy as { env?: unknown }).env],
+      ] as const;
+      for (const [where, scope] of inherited) {
+        if (scope === null || typeof scope !== "object") continue;
+        const sensitive = Object.keys(scope as Record<string, unknown>).filter(
+          (key) => SENSITIVE_GUARD_ENV.test(key),
+        );
+        if (sensitive.length > 0) {
+          add(
+            "the guard's environment is the runner's",
+            `${where} sets ${sensitive.join(", ")}, which the guard step inherits`,
+          );
+        }
       }
       if (strings(step).some((text) => text.includes(HOSTING_SECRET))) {
         add(

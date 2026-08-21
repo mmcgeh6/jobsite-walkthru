@@ -902,6 +902,44 @@ describe("the ways a green gate could still let a stale commit through", () => {
     );
   });
 
+  // A bare `github.token` is literal text inside an env block, so the guard
+  // would send it verbatim and answer 401 on every run.
+  it("notices the token written in the form that does not evaluate", () => {
+    const broken = mutate(
+      "          GITHUB_TOKEN: \${{ github.token }}",
+      "          GITHUB_TOKEN: github.token",
+    );
+    expect(rules(broken)).toContain("the guard can read the branch it checks");
+  });
+
+  // The scopes the step INHERITS. Setting these one level up passed a rule that
+  // only read the step's own block, while making every comparison abort.
+  it.each([
+    [
+      "the deploy job",
+      `  deploy:
+    if: github.ref == 'refs/heads/main'`,
+      `  deploy:
+    env:
+      DEPLOY_GUARD_TEST: '1'
+      DEPLOY_GUARD_TIMEOUT_MS: '1'
+    if: github.ref == 'refs/heads/main'`,
+    ],
+    [
+      "the workflow",
+      `name: Deploy
+permissions:`,
+      `name: Deploy
+env:
+  GITHUB_API_URL: https://example.test
+permissions:`,
+    ],
+  ])("notices guard tunables inherited from %s", (_where, from, to) => {
+    expect(rules(mutate(from, to))).toContain(
+      "the guard's environment is the runner's",
+    );
+  });
+
   it("notices a retry knob injected into the guard's environment", () => {
     const injected = mutate(
       "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",

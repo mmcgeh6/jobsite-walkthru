@@ -495,13 +495,29 @@ export async function run(env, log, errorLog, sleep = realSleep) {
   }
 
   if (state === "ahead") {
-    // This commit is a descendant of what the API called the tip, so deploying
-    // it also deploys the tip. Reachable through replication lag right after a
-    // merge.
-    log(
-      `${NAME}: ${cfg.sha} is ahead of ${cfg.branch} (read as ${tip}). Deploying.`,
+    // REFUSED, and an earlier version of this deployed it. `ahead` means this
+    // commit contains commits the branch does not, which has two causes that
+    // are indistinguishable in the answer: a replica still serving the previous
+    // head, or the branch RESET BACK to an ancestor. The second is a rollback
+    // somebody is performing, and deploying over it re-ships the code that was
+    // removed along with its migration.
+    //
+    // Refusing both is the safe reading. The lag case is implausible by the
+    // time this step runs, minutes of install and build after the push, and if
+    // it ever happens the cost is one re-dispatch. Getting the reset case wrong
+    // costs a production rollback that nothing will correct. (review: codex)
+    errorLog(
+      `${NAME}: REFUSED. This run is for ${cfg.sha}, which is AHEAD of ` +
+        `${cfg.branch} (now ${tip}): the branch does not contain it. ` +
+        `Nothing was deployed.`,
     );
-    return 0;
+    errorLog(
+      `${NAME}: that is what ${cfg.branch} being reset back to an earlier ` +
+        `commit looks like, and deploying would undo it. If instead the branch ` +
+        `really is at ${cfg.sha} and this read was stale, run this workflow ` +
+        `again from the Actions tab.`,
+    );
+    return 1;
   }
 
   if (state === "diverged") {
