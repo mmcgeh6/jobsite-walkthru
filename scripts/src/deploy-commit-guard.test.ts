@@ -1,49 +1,51 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawn } from "node:child_process";
-import { writeFileSync, rmSync } from "node:fs";
+import { writeFileSync, rmSync, readFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+// A bare-node command, deliberately not TypeScript: it runs under plain `node`
+// in the deploy job, so it ships no declarations. Imported anyway so the pure
+// decisions below are falsifiable directly, which the spawn tests cannot do.
+// @ts-expect-error - no types for a .mjs command
+import * as guard from "../deploy-commit-guard.mjs";
+const { readEnv, isRerunOrDispatch, backoffMs } = guard;
 
 /**
  * Guards `scripts/deploy-commit-guard.mjs`, the step that stands between a
  * superseded commit and production.
  *
- * THE SUBJECT IS THE REAL COMMAND, spawned the way the workflow spawns it. Same
- * design as `release-tag.test.ts` and for the same reason: everything
- * interesting here is in how a request is built and how a response is
- * classified, so a test that imported a helper could pass while the command the
- * deploy job runs was broken. The seam is the API base url, a `node:http`
- * server on loopback stands in for GitHub, and the assertions are about the
- * requests that server received.
+ * TWO LAYERS, and both are needed. The spawn tests are the end-to-end proof:
+ * the real command, run the way the workflow runs it, against a `node:http`
+ * server on loopback standing in for GitHub. The unit tests underneath them
+ * exist because a spawn cannot reach every branch. Measured, before they were
+ * added: five separate mutations inside the retry classifier and the
+ * environment reader survived the entire spawned suite, including one that
+ * deleted the retry on a network error and one that turned the production
+ * request deadline into zero.
+ *
+ * What that does NOT mean is mocking the command out. Every decision the
+ * workflow depends on is still asserted against the real process.
  *
  * THE CHILD ENVIRONMENT IS AN EXPLICIT ALLOWLIST, not a spread of the ambient
  * one with deletions. On a developer machine `gh` is authenticated, so a mutant
  * that fell back to a default host would read the client's private repository
  * from the test suite. The guard refuses to start without `GITHUB_API_URL` for
- * the same reason, and one test below pins that.
+ * the same reason, and a source scan below refuses an absolute URL literal in
+ * the command at all.
  *
- * Two things this file cannot do, said out loud so nobody reads more into a
- * green run. It cannot observe a workflow run, so "the deploy step never ran"
- * is not assertable here; the ordering lives in `check-deploy-workflow.test.ts`
- * instead. And a loopback server proves every request the subject MADE was
- * relative, which is containment, not proof that egress is impossible.
+ * One thing this file cannot do, said out loud: it cannot observe a workflow
+ * run, so "the deploy step never executed" is not assertable here. The ordering
+ * and the step's inability to be skipped live in
+ * `check-deploy-workflow.test.ts`.
  */
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "../deploy-commit-guard.mjs");
 
 const SHA = "a".repeat(40);
-const OTHER_SHA = "b".repeat(40);
-/**
- * Differs from SHA only in the LAST character.
- *
- * Its whole job is to kill a prefix comparison. A fixture that differs in the
- * first character cannot tell `===` from `startsWith`, or from a comparison
- * that slices to the short form the way a person reads a sha.
- */
-const NEARLY_SHA = "a".repeat(39) + "b";
+const TIP = "b".repeat(40);
 
 interface Recorded {
   method: string;
@@ -52,32 +54,35 @@ interface Recorded {
 }
 
 interface Fixture {
-  /** The tip to answer with. */
+  /** The comparison verdict to answer with. */
+  state?: string;
+  /** The branch commit to report. */
   tip?: string;
-  /** Status for the branch read. Defaults to 200. */
+  /** Status for the comparison. Defaults to 200. */
   status?: number;
   /** Headers to send alongside a non-200, to model a rate limit. */
   headers?: Record<string, string>;
   /**
    * Fail this many times with `failureStatus` before answering normally.
    *
-   * Separate from `status` deliberately. Reusing one field for both the
-   * transient failures and the steady state meant a fixture could never
-   * RECOVER, so the three retry tests measured a permanent failure and looked
-   * like a broken retry loop.
+   * Separate from `status` deliberately. One field for both the transient
+   * failures and the steady state meant a fixture could never RECOVER, so the
+   * retry tests measured a permanent failure and read as a broken retry loop.
    */
   failuresFirst?: number;
   /** The status the first `failuresFirst` answers carry. Defaults to 500. */
   failureStatus?: number;
-  /** Answer 200 with a list rather than one branch. */
+  /** Answer 200 with a list rather than a comparison. */
   notAnObject?: boolean;
   /** Answer 200 with a body that is not JSON at all. */
   notJson?: boolean;
-  /** Answer 200 with an object carrying no usable commit sha. */
-  noSha?: boolean;
+  /** Answer 200 with no usable branch commit. */
+  noTip?: boolean;
   /** Never answer, to model a hung connection. */
   hangs?: boolean;
-  /** Send headers and then stall the body, which is a different code path. */
+  /** Hang for the first N requests only, then answer. */
+  hangsFirst?: number;
+  /** Send headers and then stall the body, a different code path. */
   stallsBody?: boolean;
 }
 
@@ -97,9 +102,13 @@ beforeEach(async () => {
     });
 
     if (fixture.hangs === true) return;
+    if ((fixture.hangsFirst ?? 0) > 0) {
+      fixture.hangsFirst = (fixture.hangsFirst ?? 0) - 1;
+      return;
+    }
     if (fixture.stallsBody === true) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.write('{"commit":');
+      res.write('{"status":');
       return;
     }
 
@@ -124,20 +133,15 @@ beforeEach(async () => {
     }
 
     res.writeHead(200, { "content-type": "application/json" });
-    if (fixture.notJson === true) {
-      res.end("{not json at all");
-      return;
-    }
+    if (fixture.notJson === true) return void res.end("{not json at all");
     if (fixture.notAnObject === true) {
-      res.end(JSON.stringify([{ commit: { sha: fixture.tip ?? SHA } }]));
-      return;
-    }
-    if (fixture.noSha === true) {
-      res.end(JSON.stringify({ commit: { sha: "abc123" } }));
-      return;
+      return void res.end(JSON.stringify([{ status: "identical" }]));
     }
     res.end(
-      JSON.stringify({ name: "main", commit: { sha: fixture.tip ?? SHA } }),
+      JSON.stringify({
+        status: fixture.state ?? "identical",
+        base_commit: fixture.noTip === true ? {} : { sha: fixture.tip ?? SHA },
+      }),
     );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -151,10 +155,10 @@ afterEach(async () => {
 /**
  * Runs the real command and resolves when it exits.
  *
- * ASYNCHRONOUS. `spawnSync` deadlocks against a loopback server that lives in
- * this process, which `release-tag.test.ts` documents having measured: the
- * child waits on a request this process can no longer answer, and every
- * assertion reports an empty stdout and a null status.
+ * ASYNCHRONOUS. `spawnSync` deadlocks against a loopback server living in this
+ * process, which `release-tag.test.ts` documents having measured: the child
+ * waits on a request this process can no longer answer, and every assertion
+ * reports an empty stdout and a null status.
  */
 async function run(
   overrides: Record<string, string | undefined> = {},
@@ -166,15 +170,21 @@ async function run(
     GITHUB_REF: "refs/heads/main",
     GITHUB_SHA: SHA,
     GITHUB_TOKEN: "test-token",
-    // A re-run, so the tip is read. The path that skips the read has to say so
-    // explicitly, which keeps "it checked" from being the accident of a default.
+    // A re-run by default, so a superseded commit is refused. The path that
+    // tolerates being behind has to say so explicitly, which keeps "it
+    // refused" from being the accident of a default.
     GITHUB_EVENT_NAME: "push",
     GITHUB_RUN_ATTEMPT: "2",
-    // Retrying is behaviour with its own tests below. Leaving it on by default
-    // would only make every failure case wait.
+    // Without this the three below are IGNORED, by design.
+    DEPLOY_GUARD_TEST: "1",
+    // Retrying is behaviour with its own tests. On by default it would only
+    // make every failure case wait.
     DEPLOY_GUARD_ATTEMPTS: "1",
     DEPLOY_GUARD_DELAY_MS: "0",
-    DEPLOY_GUARD_TIMEOUT_MS: "2000",
+    // Long enough to prove a deadline fires, short enough that the waiting
+    // tests do not eat this package's deliberate 5s budget. At 2000 two of
+    // them measured over 2s each, which is 41% of it. (review: testing)
+    DEPLOY_GUARD_TIMEOUT_MS: "300",
   };
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) delete env[key];
@@ -198,222 +208,280 @@ async function run(
   });
 }
 
-/** Both streams, because the verdict is on stdout and the refusal on stderr. */
+/** Both streams: the verdict is on stdout and the refusal on stderr. */
 const said = (r: { stdout: string; stderr: string }): string =>
   `${r.stdout}${r.stderr}`;
 
-const branchReads = (): Recorded[] =>
-  received.filter((r) => r.url.includes("/branches/"));
+const comparisons = (): Recorded[] =>
+  received.filter((r) => r.url.includes("/compare/"));
 
-describe("a run that cannot be pinned to a stale commit", () => {
-  // The dominant path: an ordinary merge. It must not read the tip at all, and
-  // that is a correctness requirement rather than an optimisation. The workflow
-  // ignores pushes that touch only documentation, so such a push creates no
-  // run; comparing against the tip here would refuse the only run in flight
-  // and ship nothing.
-  it("deploys a first-attempt push without reading the tip", async () => {
-    fixture.tip = OTHER_SHA;
-    const result = await run({
-      GITHUB_EVENT_NAME: "push",
-      GITHUB_RUN_ATTEMPT: "1",
-    });
-    expect(result.status).toBe(0);
-    expect(branchReads()).toHaveLength(0);
+/** The push that every ordinary merge is. */
+const MERGE = { GITHUB_EVENT_NAME: "push", GITHUB_RUN_ATTEMPT: "1" };
+const RERUN = { GITHUB_EVENT_NAME: "push", GITHUB_RUN_ATTEMPT: "2" };
+const DISPATCH = {
+  GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_RUN_ATTEMPT: "1",
+};
+
+describe("what it asks", () => {
+  // ONE call, not two. Reading the tip and then comparing would leave a window
+  // between the two reads, and the comparison response already carries the
+  // branch commit.
+  it("compares the run's commit against the branch in one request", async () => {
+    await run();
+    expect(comparisons()).toHaveLength(1);
+    expect(comparisons()[0]?.url).toContain(`/compare/main...${SHA}`);
   });
 
-  // A pass must be distinguishable from a command that never ran. An exit of 0
-  // with no output is exactly what a broken entry-point condition produces, and
-  // this repository has shipped that defect before.
-  it("says so, so a silent exit cannot be mistaken for a pass", async () => {
-    const result = await run({
-      GITHUB_EVENT_NAME: "push",
-      GITHUB_RUN_ATTEMPT: "1",
-    });
-    expect(said(result)).toContain("deploy-commit-guard:");
-    expect(said(result)).toContain("Not reading the tip");
-  });
-
-  // The skip is on BOTH conditions. Attempt alone would let a manual dispatch
-  // through, and the event alone would let a re-run through, which is the case
-  // the whole guard exists for.
-  it("still reads the tip for a re-run of a push", async () => {
-    fixture.tip = SHA;
-    const result = await run({
-      GITHUB_EVENT_NAME: "push",
-      GITHUB_RUN_ATTEMPT: "2",
-    });
-    expect(result.status).toBe(0);
-    expect(branchReads()).toHaveLength(1);
-  });
-
-  it("still reads the tip for a first-attempt manual dispatch", async () => {
-    fixture.tip = SHA;
-    const result = await run({
-      GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_RUN_ATTEMPT: "1",
-    });
-    expect(result.status).toBe(0);
-    expect(branchReads()).toHaveLength(1);
+  it("names the branch from the ref it was given", async () => {
+    await run({ GITHUB_REF: "refs/heads/release-train" });
+    expect(comparisons()[0]?.url).toContain("/compare/release-train...");
   });
 });
 
-describe("the refusal", () => {
-  it("refuses when the tip has moved, and names both commits", async () => {
-    fixture.tip = OTHER_SHA;
-    const result = await run();
-    expect(result.status).toBe(1);
-    expect(said(result)).toContain("REFUSED");
-    expect(said(result)).toContain(SHA);
-    expect(said(result)).toContain(OTHER_SHA);
-  });
-
-  // Somebody pressed a button expecting a deploy. A refusal that does not say
-  // what to press instead is a dead end, and the recovery is not obvious: it is
-  // a fresh run on the branch, not another press of the same button.
-  it("says nothing was deployed and what to do instead", async () => {
-    fixture.tip = OTHER_SHA;
-    const result = await run();
-    expect(said(result)).toContain("Nothing was deployed");
-    expect(said(result)).toContain("Actions tab");
-  });
-
-  it("refuses a superseded manual dispatch too", async () => {
-    fixture.tip = OTHER_SHA;
-    const result = await run({
-      GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_RUN_ATTEMPT: "1",
-    });
-    expect(result.status).toBe(1);
-  });
-
-  // Kills a prefix comparison, and a comparison that shortens either side to
-  // the form a person reads. Differing in the last character only is the case
-  // every other fixture here would pass.
-  it("refuses a tip that differs only in the final character", async () => {
-    fixture.tip = NEARLY_SHA;
-    const result = await run();
-    expect(result.status).toBe(1);
-  });
-});
-
-describe("comparing the two commits", () => {
-  it("deploys when they match", async () => {
-    fixture.tip = SHA;
+describe("the commit is the branch", () => {
+  it("deploys when the comparison is identical", async () => {
+    fixture.state = "identical";
     const result = await run();
     expect(result.status).toBe(0);
     expect(said(result)).toContain("is the tip of main");
   });
 
-  // The two sides arrive from different places and either can be upper case.
-  // Refusing on case alone would block a legitimate deploy, which is the
-  // failure direction that stops all shipping.
-  it("ignores case, because the two sides come from different places", async () => {
-    fixture.tip = SHA.toUpperCase();
+  // Reachable through replication lag right after a merge. This commit contains
+  // the tip, so deploying it deploys the tip.
+  it("deploys when the commit is ahead of the branch", async () => {
+    fixture.state = "ahead";
+    fixture.tip = TIP;
     const result = await run();
     expect(result.status).toBe(0);
+    expect(said(result)).toContain("ahead of main");
+  });
+
+  // A pass must be distinguishable from a command that never ran. Exit 0 with
+  // no output is exactly what a broken entry-point condition produces.
+  it("says so, so a silent exit cannot be mistaken for a pass", async () => {
+    const result = await run();
+    expect(said(result)).toContain("deploy-commit-guard:");
   });
 });
 
-describe("a tip that cannot be read is not a tip that moved", () => {
-  // Every case here is exit 2, never 1. Reporting "your commit is stale" when
-  // the truth is "I could not tell" is a plausible sounding lie, and it sends
-  // the reader to the wrong place.
-  it("refuses to decide on a list instead of one branch", async () => {
-    fixture.notAnObject = true;
-    const result = await run();
-    expect(result.status).toBe(2);
+describe("the commit is behind the branch", () => {
+  beforeEach(() => {
+    fixture.state = "behind";
+    fixture.tip = TIP;
   });
 
-  it("refuses to decide on a body that is not JSON", async () => {
-    fixture.notJson = true;
-    expect((await run()).status).toBe(2);
+  // THE CASE THAT MADE EQUALITY THE WRONG QUESTION. paths-ignore means a
+  // documentation-only merge creates no run of its own, so it moves the branch
+  // while leaving the code deploy in flight as the only run there is. Refusing
+  // here would ship nothing at all.
+  it("deploys for a first attempt of a push", async () => {
+    const result = await run(MERGE);
+    expect(result.status).toBe(0);
+    expect(said(result)).toContain("behind main");
   });
 
-  it("refuses to decide when the sha is not a commit", async () => {
-    fixture.noSha = true;
-    const result = await run();
+  // Somebody pressed a button asking for THAT commit, so behind is a rollback
+  // request.
+  it("refuses a re-run", async () => {
+    const result = await run(RERUN);
+    expect(result.status).toBe(1);
+    expect(said(result)).toContain("REFUSED");
+    expect(said(result)).toContain(SHA);
+    expect(said(result)).toContain(TIP);
+  });
+
+  it("refuses a manual dispatch", async () => {
+    expect((await run(DISPATCH)).status).toBe(1);
+  });
+
+  it("says nothing was deployed and what to do instead", async () => {
+    const result = await run(RERUN);
+    expect(said(result)).toContain("Nothing was deployed");
+    expect(said(result)).toContain("Actions tab");
+  });
+});
+
+describe("the commit has diverged from the branch", () => {
+  beforeEach(() => {
+    fixture.state = "diverged";
+    fixture.tip = TIP;
+  });
+
+  // The one the earlier design missed entirely. A force-push or reset moved the
+  // branch out from under this commit, so no later run will deploy over it and
+  // its migration is about to be applied. Refused however the run was created,
+  // and that is the difference from `behind`.
+  it("refuses a first attempt of a push, unlike behind", async () => {
+    const result = await run(MERGE);
+    expect(result.status).toBe(1);
+    expect(said(result)).toContain("NOT on main");
+  });
+
+  it("refuses a re-run", async () => {
+    expect((await run(RERUN)).status).toBe(1);
+  });
+
+  it("refuses a manual dispatch", async () => {
+    expect((await run(DISPATCH)).status).toBe(1);
+  });
+
+  // The operator needs to know which incident this is: narrowly avoiding a
+  // rollback and standing on a rewritten branch need different responses.
+  it("says the branch was moved rather than merely advanced", async () => {
+    const result = await run(MERGE);
+    expect(said(result)).toContain("moved or rewritten");
+  });
+});
+
+describe("an answer that cannot be read", () => {
+  // Asymmetric on purpose, and this is the whole liveness argument. A re-run or
+  // dispatch could be asking for an older commit, so an unreadable answer
+  // blocks. An ordinary merge deployed with nothing checked before this guard
+  // existed, so blocking it would make the guard the reason production cannot
+  // be updated during a GitHub incident.
+  it.each([
+    ["a list instead of a comparison", { notAnObject: true }],
+    ["a body that is not JSON", { notJson: true }],
+    ["no branch commit", { noTip: true }],
+    ["an unknown comparison status", { state: "sideways" }],
+    ["a hung request", { hangs: true }],
+    ["a stalled body", { stallsBody: true }],
+    ["a permanent server error", { status: 503 }],
+  ])("blocks a re-run on %s", async (_label, patch) => {
+    Object.assign(fixture, patch);
+    const result = await run(RERUN);
     expect(result.status).toBe(2);
     expect(said(result)).not.toContain("REFUSED");
   });
 
-  it("refuses to decide when the request hangs", async () => {
+  it("deploys a first-attempt push anyway, loudly", async () => {
     fixture.hangs = true;
-    expect((await run()).status).toBe(2);
+    const result = await run(MERGE);
+    expect(result.status).toBe(0);
+    expect(said(result)).toContain("::warning::");
+    expect(said(result)).toContain("without checking it");
   });
 
-  // Headers then silence is a different code path from no answer at all: the
-  // deadline has to cover reading the body, not just getting a response object.
-  it("refuses to decide when the body stalls", async () => {
-    fixture.stallsBody = true;
-    expect((await run()).status).toBe(2);
+  it("blocks a manual dispatch", async () => {
+    fixture.hangs = true;
+    expect((await run(DISPATCH)).status).toBe(2);
   });
 });
 
-describe("telling a broken guard apart from a moved commit", () => {
-  // A missing token, a rename or a deleted branch fails on EVERY run. Treating
-  // that as a transient blip would make this a permanent outage wearing the
-  // message of a stale commit, so it gets its own sentence.
+describe("telling a broken guard apart from a passing blip", () => {
+  // A missing token, a rename or an unknown commit fails on EVERY run. Calling
+  // that transient would make this a permanent outage wearing the message of a
+  // blip, so each kind gets its own advice line. An earlier version set a
+  // `kind` field and never read it, so the distinction reached nobody.
   it.each([401, 404, 403])(
     "names itself as misconfigured on HTTP %i",
     async (status) => {
       fixture.status = status;
-      const result = await run();
+      const result = await run(RERUN);
       expect(result.status).toBe(2);
       expect(said(result)).toContain("misconfigured");
+      expect(said(result)).toContain("will fail on every run");
     },
   );
 
   it("does not retry a configuration failure", async () => {
     fixture.status = 404;
-    await run({ DEPLOY_GUARD_ATTEMPTS: "3" });
-    expect(branchReads()).toHaveLength(1);
+    await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "3" });
+    expect(comparisons()).toHaveLength(1);
   });
 
-  it("does not call a transient failure misconfigured", async () => {
+  it("calls a server error transient and says re-running is safe", async () => {
     fixture.status = 500;
-    const result = await run();
+    const result = await run(RERUN);
     expect(result.status).toBe(2);
     expect(said(result)).not.toContain("misconfigured");
+    expect(said(result)).toContain("Re-running this job is safe");
+  });
+
+  // A 403 carrying rate-limit headers with a NON-zero remaining count is a
+  // permission failure, not a rate limit. Without this the `=== "0"` comparison
+  // is unfalsifiable: relaxing it to `!== null` retried a plain permission 403
+  // three times and reported it as transient. (review: testing, by mutation)
+  it("does not mistake a permission 403 for a rate limit", async () => {
+    fixture.status = 403;
+    fixture.headers = { "x-ratelimit-remaining": "4999" };
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "3" });
+    expect(result.status).toBe(2);
+    expect(said(result)).toContain("misconfigured");
+    expect(comparisons()).toHaveLength(1);
   });
 });
 
 describe("bounded retries", () => {
   it("recovers when a transient failure clears", async () => {
-    fixture.tip = SHA;
     fixture.failuresFirst = 2;
     fixture.failureStatus = 500;
-    const result = await run({ DEPLOY_GUARD_ATTEMPTS: "3" });
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "3" });
     expect(result.status).toBe(0);
-    expect(branchReads()).toHaveLength(3);
+    expect(comparisons()).toHaveLength(3);
   });
 
-  // Pins the count. Without this, deleting the loop and keeping one attempt
-  // measures identical on every other test in this file.
+  // Pins the count. Deleting the loop and keeping one attempt measures
+  // identical on every other test here.
   it("stops after the attempts it was given", async () => {
     fixture.status = 503;
-    const result = await run({ DEPLOY_GUARD_ATTEMPTS: "3" });
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "3" });
     expect(result.status).toBe(2);
-    expect(branchReads()).toHaveLength(3);
+    expect(comparisons()).toHaveLength(3);
   });
 
-  // A 403 is both a permission failure and a rate limit, and they need
-  // opposite treatment. The headers are the only thing that separates them, so
-  // both directions are pinned: this one retries, the one above does not.
-  it("retries a 403 that is a rate limit", async () => {
-    fixture.tip = SHA;
+  // The retry inside the CATCH, which is a different branch from an HTTP
+  // status. Every earlier retry test drove statuses, and the two that reached
+  // the catch ran with one attempt, so deleting this branch entirely left the
+  // whole suite green. (review: testing, by mutation)
+  it("retries a request that never answered", async () => {
+    fixture.hangsFirst = 1;
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
+    expect(result.status).toBe(0);
+    expect(comparisons()).toHaveLength(2);
+  });
+
+  // Both halves of the rate-limit discriminator, separately. Every 403 fixture
+  // used to carry the remaining-count header, so the `retry-after` half of the
+  // `||` was never the reason a retry happened and deleting it stayed green.
+  it("retries a 403 that carries only retry-after", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 403;
+    fixture.headers = { "retry-after": "1" };
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
+    expect(result.status).toBe(0);
+    expect(comparisons()).toHaveLength(2);
+  });
+
+  it("retries a 403 that carries only an exhausted rate limit", async () => {
     fixture.failuresFirst = 1;
     fixture.failureStatus = 403;
     fixture.headers = { "x-ratelimit-remaining": "0" };
-    const result = await run({ DEPLOY_GUARD_ATTEMPTS: "2" });
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
     expect(result.status).toBe(0);
-    expect(branchReads()).toHaveLength(2);
   });
 
   it("retries a 429", async () => {
-    fixture.tip = SHA;
     fixture.failuresFirst = 1;
     fixture.failureStatus = 429;
-    const result = await run({ DEPLOY_GUARD_ATTEMPTS: "2" });
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
+    expect(result.status).toBe(0);
+  });
+
+  // The wait itself is asserted against `backoffMs` directly, below. Proving it
+  // through the command would mean the test actually sleeping for the capped
+  // 30 seconds, which is six times this package's whole budget: the log line
+  // is printed before the sleep, but `run` resolves on exit.
+  it("says how long it is waiting, so the number is observable", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 429;
+    const result = await run({
+      ...RERUN,
+      DEPLOY_GUARD_ATTEMPTS: "2",
+      DEPLOY_GUARD_DELAY_MS: "0",
+    });
+    expect(said(result)).toContain("waiting 0ms");
     expect(result.status).toBe(0);
   });
 });
@@ -421,8 +489,8 @@ describe("bounded retries", () => {
 describe("it will not start without the things it decides with", () => {
   // GITHUB_API_URL has no default ON PURPOSE, unlike the sibling script. This
   // command is spawned by a test suite on machines where `gh` is logged in, and
-  // a default host would turn a broken fixture into a live read of the client's
-  // private repository.
+  // a default host would turn a broken fixture into a live read of a private
+  // repository.
   it("refuses to run with no api base rather than guessing one", async () => {
     const result = await run({ GITHUB_API_URL: undefined });
     expect(result.status).toBe(2);
@@ -431,13 +499,21 @@ describe("it will not start without the things it decides with", () => {
 
   it.each([
     ["GITHUB_REPOSITORY", "not-owner-slash-name"],
+    ["GITHUB_REPOSITORY", "/name"],
+    ["GITHUB_REPOSITORY", "owner/"],
+    ["GITHUB_REPOSITORY", "owner/name/extra"],
     ["GITHUB_SHA", "abc123"],
     ["GITHUB_REF", "refs/tags/v2026.01.01"],
     ["GITHUB_RUN_ATTEMPT", "not-a-number"],
-  ])("refuses to decide when %s is unusable", async (name, value) => {
+    ["GITHUB_RUN_ATTEMPT", "0"],
+    ["GITHUB_RUN_ATTEMPT", "-1"],
+    ["GITHUB_RUN_ATTEMPT", "1.5"],
+  ])("refuses to decide when %s is %s", async (name, value) => {
     const result = await run({ [name]: value });
     expect(result.status).toBe(2);
     expect(said(result)).toContain("deploy-commit-guard:");
+    // Nothing is asked before the environment makes sense.
+    expect(comparisons()).toHaveLength(0);
   });
 
   it.each([
@@ -452,65 +528,222 @@ describe("it will not start without the things it decides with", () => {
 });
 
 describe("containment and authentication", () => {
-  // Asserted rather than assumed. If the command ever addressed an absolute
-  // url, this suite would be reading a real repository and nothing else here
-  // would notice.
-  it("addresses every request to the injected base", async () => {
-    fixture.tip = SHA;
-    await run();
-    expect(received.length).toBeGreaterThan(0);
-    for (const request of received) {
-      expect(request.url.startsWith("http")).toBe(false);
-    }
+  // A SOURCE SCAN, because the assertion this replaced could not fail.
+  // `req.url` from a node server is origin-form for everything undici sends, so
+  // "every recorded url is relative" was true no matter what, and it could only
+  // ever inspect requests that ARRIVED: a mutant making one loopback call and
+  // one call to the real API passed it. (review: testing)
+  it("contains no absolute url at all, so there is no host to fall back to", () => {
+    const source = readFileSync(SCRIPT, "utf8");
+    const withoutComments = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    expect(withoutComments).not.toMatch(/https?:\/\//);
   });
 
-  // Deleting the authorization header entirely has to fail something. Against a
-  // private repository an unauthenticated read is a 404, so without this the
-  // only symptom would be a guard that always exits 2.
-  it("authenticates the branch read", async () => {
-    fixture.tip = SHA;
-    const result = await run({ GITHUB_TOKEN: "canary-token" });
+  // Deleting the authorization header has to fail something. Against a private
+  // repository an unauthenticated read is a 404, so without this the only
+  // symptom would be a guard that always exits 2.
+  it("authenticates the comparison", async () => {
+    const result = await run();
     expect(result.status).toBe(0);
-    const reads = branchReads();
-    expect(reads.length).toBeGreaterThan(0);
-    for (const read of reads) {
-      expect(read.headers["authorization"]).toBe("Bearer canary-token");
-    }
+    expect(comparisons()).toHaveLength(1);
+    expect(comparisons()[0]?.headers["authorization"]).toBe(
+      "Bearer test-token",
+    );
   });
 
-  it("reads the branch named by the ref it was given", async () => {
-    fixture.tip = SHA;
-    await run({ GITHUB_REF: "refs/heads/release-train" });
-    expect(branchReads()[0]?.url).toContain("/branches/release-train");
+  it("keeps the token out of its output", async () => {
+    fixture.hangs = true;
+    const result = await run({ ...RERUN, GITHUB_TOKEN: "canary-token" });
+    expect(said(result)).not.toContain("canary-token");
+  });
+});
+
+describe("the decisions, directly", () => {
+  // These exist because a spawn cannot reach them. Each one below was verified
+  // to survive the spawned suite as a mutation before it was written.
+
+  describe("isRerunOrDispatch", () => {
+    it.each([
+      ["push", 1, false],
+      ["push", 2, true],
+      ["push", 7, true],
+      ["workflow_dispatch", 1, true],
+      ["workflow_dispatch", 2, true],
+      ["schedule", 1, true],
+    ])("%s attempt %i", (eventName, attempt, expected) => {
+      expect(isRerunOrDispatch({ eventName, attempt })).toBe(expected);
+    });
+  });
+
+  describe("backoffMs", () => {
+    const headers = (entries: Record<string, string>): Headers =>
+      new Headers(entries);
+
+    it("falls back to the plain delay when the server said nothing", () => {
+      expect(backoffMs(headers({}), 3000)).toBe(3000);
+    });
+
+    // GitHub's secondary rate limit asks for tens of seconds and retrying
+    // inside that window can extend the block, so the header wins over the
+    // plain delay when it is longer.
+    it("honours retry-after when it is longer than the delay", () => {
+      expect(backoffMs(headers({ "retry-after": "12" }), 3000)).toBe(12000);
+    });
+
+    it("keeps the delay as a floor when retry-after is shorter", () => {
+      expect(backoffMs(headers({ "retry-after": "1" }), 3000)).toBe(3000);
+    });
+
+    // The cap is what stops honouring the header from becoming the thing that
+    // holds the deploy concurrency group.
+    it("caps a hostile retry-after at 30 seconds", () => {
+      expect(backoffMs(headers({ "retry-after": "9999" }), 3000)).toBe(30000);
+    });
+
+    it("uses the rate limit reset when there is no retry-after", () => {
+      const soon = Math.floor((Date.now() + 8000) / 1000);
+      const wait = backoffMs(
+        headers({ "x-ratelimit-reset": String(soon) }),
+        100,
+      );
+      expect(wait).toBeGreaterThan(3000);
+      expect(wait).toBeLessThanOrEqual(30000);
+    });
+
+    it("ignores a reset that has already passed", () => {
+      const past = Math.floor((Date.now() - 60000) / 1000);
+      expect(
+        backoffMs(headers({ "x-ratelimit-reset": String(past) }), 250),
+      ).toBe(250);
+    });
+
+    it.each(["", "not-a-number", "-5"])(
+      "ignores an unusable retry-after (%s)",
+      (value) => {
+        expect(backoffMs(headers({ "retry-after": value }), 250)).toBe(250);
+      },
+    );
+  });
+
+  describe("readEnv", () => {
+    const sound = {
+      GITHUB_API_URL: "https://api.example.test",
+      GITHUB_REPOSITORY: "owner/name",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_SHA: SHA,
+      GITHUB_TOKEN: "t",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_RUN_ATTEMPT: "1",
+    };
+
+    // THE VALUES PRODUCTION ACTUALLY RUNS WITH. The spawn harness injects all
+    // three tunables on every run, so nothing else in this file reads the
+    // defaults. Measured: turning the default deadline into 0, which aborts
+    // every request in production and blocks every deploy, and the default
+    // attempts into 1, both left the entire spawned suite green.
+    it("defaults to three attempts, a 3s wait and a 10s deadline", () => {
+      const cfg = readEnv({ ...sound });
+      expect(cfg.attempts).toBe(3);
+      expect(cfg.delayMs).toBe(3000);
+      expect(cfg.timeoutMs).toBe(10000);
+    });
+
+    // The knobs are the shape of a repository-level Actions variable, which
+    // lands in the runner environment. Without the opt-in they are ignored, so
+    // one of those cannot retune the guard in production.
+    it("ignores the tunables without the test opt-in", () => {
+      const cfg = readEnv({
+        ...sound,
+        DEPLOY_GUARD_ATTEMPTS: "99",
+        DEPLOY_GUARD_DELAY_MS: "1",
+        DEPLOY_GUARD_TIMEOUT_MS: "1",
+      });
+      expect(cfg.attempts).toBe(3);
+      expect(cfg.timeoutMs).toBe(10000);
+    });
+
+    it("honours them with it", () => {
+      const cfg = readEnv({
+        ...sound,
+        DEPLOY_GUARD_TEST: "1",
+        DEPLOY_GUARD_ATTEMPTS: "5",
+        DEPLOY_GUARD_TIMEOUT_MS: "50",
+      });
+      expect(cfg.attempts).toBe(5);
+      expect(cfg.timeoutMs).toBe(50);
+    });
+
+    // Zero is a legal wait and the harness injects it. Rejecting it as "not
+    // positive" substituted the 3s default, so three attempts slept for six
+    // seconds and the retry tests failed as timeouts rather than as anything
+    // about retrying. A deadline of zero is not legal: it aborts everything.
+    it("accepts a wait of zero but not a deadline of zero", () => {
+      const both = {
+        ...sound,
+        DEPLOY_GUARD_TEST: "1",
+        DEPLOY_GUARD_DELAY_MS: "0",
+        DEPLOY_GUARD_TIMEOUT_MS: "0",
+      };
+      expect(readEnv(both).delayMs).toBe(0);
+      expect(readEnv(both).timeoutMs).toBe(10000);
+    });
+
+    it("splits the repository into owner and name", () => {
+      const cfg = readEnv({
+        ...sound,
+        GITHUB_REPOSITORY: "some-org/some.repo",
+      });
+      expect(cfg.owner).toBe("some-org");
+      expect(cfg.repo).toBe("some.repo");
+    });
+
+    it("strips a trailing slash from the api base", () => {
+      expect(
+        readEnv({ ...sound, GITHUB_API_URL: "https://x.test//" }).apiUrl,
+      ).toBe("https://x.test");
+    });
+
+    it.each([
+      ["owner/na me", "a space"],
+      ["owner/na?me", "a query"],
+      ["owner/..", "dot segments"],
+      ["owner/name/extra", "an extra segment"],
+    ])("refuses the repository %s (%s)", (repository) => {
+      expect(() =>
+        readEnv({ ...sound, GITHUB_REPOSITORY: repository }),
+      ).toThrow();
+    });
   });
 });
 
 describe("it does nothing at all when it is merely imported", () => {
-  // The direction no spawn of the command itself can reach. If the entry-point
+  // The direction no spawn of the command can reach. If the entry-point
   // condition were deleted, running it would still work and every test above
   // would still pass, while importing it would run the guard and set an exit
-  // code inside whatever imported it.
+  // code inside whatever imported it. This file imports it at the top, so a
+  // regression here would also poison the suite.
   it("exports without deciding anything", async () => {
-    const importer = path.join(HERE, "..", `import-probe-${process.pid}.mjs`);
+    const importer = path.join(HERE, "..", `.deploy-guard-import-probe-${process.pid}.mjs`);
     writeFileSync(
       importer,
       `import * as guard from ${JSON.stringify(SCRIPT)};\n` +
         `console.log("imported", typeof guard.run);\n`,
     );
     try {
-      const result = await new Promise<{
-        status: number | null;
-        out: string;
-      }>((resolve, reject) => {
-        const child = spawn(process.execPath, [importer], {
-          env: { PATH: process.env["PATH"] ?? "" },
-        });
-        let out = "";
-        child.stdout.on("data", (c) => (out += c));
-        child.stderr.on("data", (c) => (out += c));
-        child.on("error", reject);
-        child.on("close", (status) => resolve({ status, out }));
-      });
+      const result = await new Promise<{ status: number | null; out: string }>(
+        (resolve, reject) => {
+          const child = spawn(process.execPath, [importer], {
+            env: { PATH: process.env["PATH"] ?? "" },
+          });
+          let out = "";
+          child.stdout.on("data", (c) => (out += c));
+          child.stderr.on("data", (c) => (out += c));
+          child.on("error", reject);
+          child.on("close", (status) => resolve({ status, out }));
+        },
+      );
       expect(result.status).toBe(0);
       expect(result.out).toContain("imported function");
       expect(result.out).not.toContain("deploy-commit-guard:");
