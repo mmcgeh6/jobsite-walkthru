@@ -375,6 +375,30 @@ export function checkWorkflow(source: string): {
       );
     }
 
+    // AND BEFORE EVERY STEP THAT HOLDS THE HOSTING KEY. Before the guard is not
+    // enough: the credential preflight held the key at step 1 while this check
+    // reported at step 8, so a tampered preflight ran with the credential in
+    // scope and the check that would have caught it had not happened yet.
+    // (review: CodeRabbit)
+    if (selfCheckAt >= 0) {
+      const early = deploySteps
+        .map((step, index) =>
+          index < selfCheckAt &&
+          strings(step).some(
+            (text) => text.includes(HOSTING_SECRET) || referencesSecrets(text),
+          )
+            ? index + 1
+            : 0,
+        )
+        .filter((position) => position > 0);
+      if (early.length > 0) {
+        add(
+          "nothing holds the hosting key before this workflow is checked",
+          `step(s) ${early.join(", ")} hold ${HOSTING_SECRET} before the self-check at step ${selfCheckAt + 1}`,
+        );
+      }
+    }
+
     // EVERY STEP WHOSE EXECUTION IS NOT OPTIONAL, in one loop.
     //
     // Three separate rules used to say this about three separate steps, and

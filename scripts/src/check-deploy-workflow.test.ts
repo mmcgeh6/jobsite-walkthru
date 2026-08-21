@@ -36,6 +36,7 @@ jobs:
     permissions:
       contents: read
     steps:
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
       - name: Check the deploy credential is present
         env:
           RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
@@ -44,7 +45,6 @@ jobs:
             echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
             exit 1
           fi
-      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
       - name: Refuse to deploy a commit that is no longer the tip
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -147,16 +147,20 @@ describe("it catches the split being undone", () => {
   });
 
   it("refuses extra scopes on the deploy job, not only write", () => {
+    // Anchored on the permissions block alone. Anchoring it on the first step
+    // as well made it drift three times as steps were added and reordered, and
+    // each time the mutation became a no-op that only the shared `mutate`
+    // guard caught.
     const broken = mutate(
-      `    permissions:
+      `  deploy:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read`,
+      `  deploy:
+    if: github.ref == 'refs/heads/main'
+    permissions:
       contents: read
-    steps:
-      - name: Check the deploy credential`,
-      `    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Check the deploy credential`,
+      packages: read`,
     );
     expect(rules(broken)).toContain("the deploy job is read-only");
   });
@@ -1188,6 +1192,24 @@ describe("the step after the guard, and the key that reaches the host", () => {
         shell: bash -c './reach-the-host.sh' -- {0}`,
     );
     expect(rules(broken)).toContain("nothing makes a required step optional");
+  });
+
+  // Before the guard is not enough. The preflight held the key at step 1 while
+  // this check reported at step 8, so a tampered preflight ran with the
+  // credential in scope before anything had validated the file.
+  it("notices a key-holding step running before the self-check", () => {
+    const broken = mutate(
+      "      - run: pnpm --filter @workspace/scripts run check:deploy-workflow\n",
+      `      - name: early
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/anything.sh
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
+`,
+    );
+    expect(rules(broken)).toContain(
+      "nothing holds the hosting key before this workflow is checked",
+    );
   });
 
   // This gate's own step in the deploy job. Deleting it left everything green,

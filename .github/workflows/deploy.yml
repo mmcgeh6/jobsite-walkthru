@@ -116,17 +116,6 @@ jobs:
       API_SERVICE_ID: srv-d9hdt0upbkes739srtog
       WEB_SERVICE_ID: srv-d9hdqgupbkes739soa20
     steps:
-      # Fail on the missing secret immediately, with an actionable message,
-      # rather than several minutes later inside a curl that 401s.
-      - name: Check the deploy credential is present
-        env:
-          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-        run: |
-          if [ -z "$RENDER_API_KEY" ]; then
-            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
       # persist-credentials: false for the same reason as ci.yml — do not leave
       # the GITHUB_TOKEN in the checkout's git config.
       - uses: actions/checkout@v4
@@ -139,19 +128,35 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
+      # FIRST, AND BEFORE ANY STEP THAT HOLDS THE HOSTING KEY. It is what
+      # decides whether the rest of this file can be trusted, so nothing that
+      # could spend the credential runs ahead of it. It is a required check on a
+      # pull request, but a direct push to main is not gated on anything, and
+      # that is the one path where the guard could have been deleted and nothing
+      # would have said so before this workflow shipped it. It reads the file at
+      # THIS run's commit, which is the file about to execute, and it cannot run
+      # any earlier than here because it needs the install above.
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
+
+      # Fail on the missing secret with an actionable message, rather than
+      # several minutes later inside a curl that 401s. This used to be the first
+      # step in the job, which put a step holding the key ahead of the check
+      # that decides whether this file has been tampered with. It still runs
+      # before the build and the deploy, which is where the minutes are.
+      - name: Check the deploy credential is present
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
       # Re-run the checks here rather than trusting that CI already passed.
       # Merges to main are gated on `verify`, but a direct push to main is not,
       # and this is the workflow that ships to production.
       - run: pnpm run typecheck
       - run: pnpm run test
-
-      # And the gate that pins the guard below, for exactly the reason the two
-      # lines above are here. It is a required check on a pull request, but a
-      # direct push to main is not gated on anything, and that is the one path
-      # where the guard could have been deleted and nothing would have said so
-      # before this workflow shipped it. Running it here checks the file at THIS
-      # run's commit, which is the file about to execute.
-      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
 
       # Build BOTH packages before touching production. Render builds the static
       # site itself, on its own machine, after the API has already deployed and
