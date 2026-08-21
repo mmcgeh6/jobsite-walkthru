@@ -106,7 +106,11 @@ function tight(expression: unknown): string {
  * firing on prose that merely contains it. (review: codex)
  */
 function referencesSecrets(text: string): boolean {
-  return text.includes("${{") && /\bsecrets\b/.test(text);
+  // CASE-INSENSITIVE. Actions context names, expression functions and string
+  // comparisons are all case-insensitive, so `${{ toJSON(SECRETS) }}` and
+  // `${{ Secrets.X }}` evaluate exactly like the lower-case spellings while a
+  // case-sensitive pattern reports clean. (review: CodeRabbit)
+  return text.includes("${{") && /\bsecrets\b/i.test(text);
 }
 
 function permissionEntries(permissions: unknown): [string, string][] {
@@ -504,7 +508,9 @@ export function checkWorkflow(source: string): {
     // (review: codex)
     const secretRefs = strings(tag).flatMap((text) => [
       ...text.matchAll(
-        /secrets\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['"]([^'"]+)['"]\s*\])/g,
+        // The `i` is load-bearing: `${{ SECRETS.FOO }}` evaluates, because
+        // context names are case-insensitive. (review: CodeRabbit)
+        /secrets\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['"]([^'"]+)['"]\s*\])/gi,
       ),
     ]);
     if (secretRefs.length > 0) {

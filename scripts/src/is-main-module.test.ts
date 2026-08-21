@@ -389,6 +389,17 @@ describe("every bare-node command in scripts/", () => {
     )
     .map((entry) => entry.name)
     .sort();
+  // CODE ONLY, and MORE THAN ONE SPELLING. A string scan over the whole file
+  // accepted a mention inside a comment as if it were an import, and knew only
+  // the subscript form, so `process.argv.at(1)` was a hand-rolled guard it
+  // could not see. Stripping comments is not a parser and does not pretend to
+  // be one; it removes the half of the problem that a parser would, at the cost
+  // of a regex. (review: CodeRabbit)
+  const code = (name: string): string =>
+    read(name)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+
   const guarded = commands.filter(
     (name) => name !== SHARED && read(name).includes("isMainModule"),
   );
@@ -403,11 +414,11 @@ describe("every bare-node command in scripts/", () => {
   });
 
   it.each(guarded)("%s imports the shared guard", (name) => {
-    expect(read(name)).toContain(`from "./${SHARED}"`);
+    expect(code(name)).toContain(`from "./${SHARED}"`);
   });
 
   it.each(guarded)("%s does not re-declare it", (name) => {
-    expect(read(name)).not.toContain("function isMainModule");
+    expect(code(name)).not.toContain("function isMainModule");
   });
 
   // EVERY `.mjs` here, not only the classified ones. A file that hand-rolled
@@ -419,8 +430,10 @@ describe("every bare-node command in scripts/", () => {
     (name) => {
       // Assembled, never written whole: a literal here would be a hit in the
       // directory this reads, the same discipline the scan above uses.
-      const forbidden = "process." + "argv[1]";
-      expect(read(name)).not.toContain(forbidden);
+      const subscript = "argv" + "[1]";
+      const method = "argv" + ".at(";
+      expect(code(name)).not.toContain(subscript);
+      expect(code(name)).not.toContain(method);
     },
   );
 });

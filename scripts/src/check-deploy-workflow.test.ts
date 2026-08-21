@@ -996,6 +996,31 @@ permissions:`,
     },
   );
 
+  // Context names are case-insensitive in Actions, so every one of these
+  // evaluates. A case-sensitive pattern reported clean on all three.
+  it.each([
+    ["${{ SECRETS.FOO }}"],
+    ["${{ Secrets.Foo }}"],
+    ["${{ toJSON(SECRETS) }}"],
+  ])("notices %s at job level whatever its case", (value) => {
+    const broken = mutate(
+      `  deploy:\n    if: github.ref == 'refs/heads/main'`,
+      `  deploy:\n    env:\n      ALL: ${value}\n    if: github.ref == 'refs/heads/main'`,
+    );
+    expect(rules(broken)).toContain("no secret is declared job-wide");
+  });
+
+  it("notices a mixed-case secret in the tag job", () => {
+    const broken = mutate(
+      `          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/release-tag.mjs`,
+      `          GITHUB_TOKEN: \${{ github.token }}
+          EXTRA: \${{ SECRETS.EXTRA }}
+        run: node scripts/release-tag.mjs`,
+    );
+    expect(rules(broken)).toContain("the tag job holds no secret at all");
+  });
+
   // The looser match must not fire on prose, which is why it also requires the
   // expression delimiter.
   it("does not fire on a job-level value that merely says the word", () => {
