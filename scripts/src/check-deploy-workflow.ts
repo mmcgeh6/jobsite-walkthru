@@ -35,6 +35,16 @@ const HOSTING_SECRET = "RENDER_API_KEY";
 const GUARD_COMMAND = "node scripts/deploy-commit-guard.mjs";
 
 /**
+ * This gate, run by the deploy job itself.
+ *
+ * A pull request is gated on it; a direct push to the default branch is gated
+ * on nothing. Running it there is what makes every rule in this file apply to
+ * the file that is about to execute.
+ */
+const SELF_CHECK_COMMAND =
+  "pnpm --filter @workspace/scripts run check:deploy-workflow";
+
+/**
  * What actually changes the hosting service, and with which argument.
  *
  * VERBATIM COPIES of the `run:` lines in the workflow, and the same three
@@ -54,6 +64,17 @@ const DEPLOY_SCRIPT = "scripts/render-deploy.sh";
  * the tunables decide whether a comparison gets a chance to finish at all.
  */
 const SENSITIVE_GUARD_ENV = /^(GITHUB_API_URL|DEPLOY_GUARD_)/;
+
+/**
+ * The one other step allowed to hold the hosting key.
+ *
+ * It reads the key only to fail immediately on a missing secret, rather than
+ * several minutes later inside a request that 401s, and it never spends it.
+ */
+const CREDENTIAL_PREFLIGHT = `if [ -z "$RENDER_API_KEY" ]; then
+  echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
+  exit 1
+fi`;
 const EXPECTED_DEPLOYS = [
   './scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
   './scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"',
@@ -333,6 +354,45 @@ export function checkWorkflow(source: string): {
       );
     }
 
+    // F3: THIS GATE'S OWN STEP. The deploy job runs it because a direct push to
+    // the default branch is gated on nothing, which is the one path where the
+    // guard could be deleted and shipped before anything said so. Deleting that
+    // step left everything green, so the step that exists to catch a deletion
+    // was itself deletable. Before the guard, so a bad workflow is refused
+    // before anything is compared.
+    const selfCheckAt = deploySteps.findIndex(
+      (step) => command(step) === SELF_CHECK_COMMAND,
+    );
+    if (selfCheckAt < 0) {
+      add(
+        "the deploy job checks this workflow before trusting it",
+        `expected a step whose whole command is "${SELF_CHECK_COMMAND}"`,
+      );
+    } else if (guardIndexes.length === 1 && selfCheckAt > guardIndexes[0]!) {
+      add(
+        "the deploy job checks this workflow before trusting it",
+        `it runs at step ${selfCheckAt + 1}, after the guard at step ${guardIndexes[0]! + 1}`,
+      );
+    }
+
+    // F1: THE THING GUARDED, not only the guard. Every key that can neutralise
+    // the guard step can also be put on the deploy step, where it is worse: the
+    // guard refuses, goes red, and Render deploys anyway with its migration, so
+    // the run reads as "failed" rather than as "shipped the wrong commit".
+    // `if: always()` is enough. The guard's own rules took three passes to get
+    // right and none of them looked one step to the right.
+    for (const index of deployIndexes) {
+      const step = deploySteps[index] as Record<string, unknown>;
+      for (const key of ["if", "continue-on-error", "shell"]) {
+        if (step[key] !== undefined) {
+          add(
+            "nothing overrides the guard's refusal",
+            `deploy step ${index + 1} sets ${key}: ${String(step[key])}, so it can run after the guard refused`,
+          );
+        }
+      }
+    }
+
     if (guardIndexes.length === 1 && deployIndexes.length > 0) {
       // IMMEDIATELY BEFORE THE FIRST ONE, and before every one of them.
       //
@@ -458,6 +518,35 @@ export function checkWorkflow(source: string): {
             : undefined,
         ],
       ] as const;
+      // F6: and a shell override moves up the same way. Lower stakes than on
+      // the step, because a shell that swallows the guard swallows the deploy
+      // commands too, but it is the same shape as the variables above and the
+      // rule that refuses it on the step says why.
+      const defaultShell = (value: unknown): unknown =>
+        value !== null && typeof value === "object"
+          ? (value as { run?: unknown }).run !== null &&
+            typeof (value as { run?: unknown }).run === "object"
+            ? ((value as { run: { shell?: unknown } }).run.shell ?? undefined)
+            : undefined
+          : undefined;
+      const shellScopes = [
+        [
+          "workflow",
+          defaultShell((parsed as { defaults?: unknown })?.defaults),
+        ],
+        [
+          "the deploy job",
+          defaultShell((deploy as { defaults?: unknown }).defaults),
+        ],
+      ] as const;
+      for (const [where, shell] of shellScopes) {
+        if (shell !== undefined) {
+          add(
+            "the guard runs in the default shell",
+            `${where} sets a default run shell (${String(shell)}), which the guard step inherits`,
+          );
+        }
+      }
       for (const [where, scope] of inherited) {
         if (scope === null || typeof scope !== "object") continue;
         const sensitive = Object.keys(scope as Record<string, unknown>).filter(
@@ -476,6 +565,57 @@ export function checkWorkflow(source: string): {
           `the guard step references ${HOSTING_SECRET}; it runs before the deploy and needs nothing from the hosting account`,
         );
       }
+    }
+  }
+
+  // F2: EVERY RULE ABOVE IS SCOPED to `jobs.deploy` and to a run line naming one
+  // script, so "nothing reaches the hosting service before the guard" actually
+  // meant "no run line containing that filename, in this one job". Measured to
+  // pass: a second job holding the hosting key and calling the deploy script
+  // with no guard at all, an action given the key before the guard, and a raw
+  // curl to the hosting API before the guard.
+  //
+  // What every one of those needs is the KEY, so bound the key instead of
+  // enumerating the ways to spend it. It belongs to one job, and inside that
+  // job to the two steps the rules above pin.
+  const keyJobs = Object.entries(jobs).filter(([, job]) =>
+    strings(job).some((text) => text.includes(HOSTING_SECRET)),
+  );
+  const keyJobNames = keyJobs.map(([name]) => name);
+  if (keyJobNames.length > 1 || (keyJobNames[0] ?? "deploy") !== "deploy") {
+    add(
+      "only the deploy job can reach the hosting service",
+      `${HOSTING_SECRET} appears in ${JSON.stringify(keyJobNames)}; it belongs to the deploy job alone, which is the only one the guard protects`,
+    );
+  }
+  if (deploy !== undefined) {
+    const steps = (Array.isArray(deploy.steps) ? deploy.steps : []).filter(
+      (step) => step !== null && typeof step === "object",
+    ) as Record<string, unknown>[];
+    const holders = steps
+      .map((step, index) =>
+        strings(step).some((text) => text.includes(HOSTING_SECRET))
+          ? index
+          : -1,
+      )
+      .filter((index) => index >= 0);
+    // The preflight is allowed to hold it and is pinned by exact command like
+    // the deploy pair, because it reads the key to fail fast on a missing
+    // secret and never spends it. Editing that step means editing this
+    // constant, which is the same cost the deploy commands already carry and is
+    // documented there.
+    const allowed = [...EXPECTED_DEPLOYS, CREDENTIAL_PREFLIGHT];
+    const pinned = steps
+      .map((step, index) =>
+        allowed.includes(String(step["run"] ?? "").trim()) ? index : -1,
+      )
+      .filter((index) => index >= 0);
+    const unpinned = holders.filter((index) => !pinned.includes(index));
+    if (unpinned.length > 0) {
+      add(
+        "only the pinned deploy steps hold the hosting key",
+        `step(s) ${unpinned.map((i) => i + 1).join(", ")} in the deploy job hold ${HOSTING_SECRET} without being one of the commands this file pins (the two deploys, or the credential preflight)`,
+      );
     }
   }
 
@@ -529,18 +669,38 @@ export function checkWorkflow(source: string): {
     // clause makes the condition always true, and a contains-check cannot see
     // that. Both the skipped guard and the branch guard are checked here at
     // once, because they are one expression.
-    const condition = tight(tag.if);
-    const quotes = ["'", '"'];
-    const wantedConditions = quotes.flatMap((q) =>
-      quotes.flatMap((r) => {
-        const body = `always()&&needs.deploy.result!=${q}skipped${q}&&github.ref==${r}refs/heads/main${r}`;
-        return [body, `\${{${body}}}`];
-      }),
-    );
-    if (!wantedConditions.includes(condition)) {
+    // F5: AS A SET, not as one ordered string. Every accepted spelling below
+    // fixes the order of the three conjuncts, so moving the branch guard next
+    // to the other ref check, which is semantically identical and is exactly
+    // the tidy-up somebody makes, failed a REQUIRED check and blocked all
+    // shipping. `|| true` still fails, because it lands inside a conjunct that
+    // matches nothing, and an inverted operator still fails for the same
+    // reason.
+    const conjuncts = tight(tag.if)
+      .replace(/^\$\{\{/, "")
+      .replace(/\}\}$/, "")
+      .split("&&")
+      .filter((part) => part !== "");
+    const acceptable = new Set([
+      "always()",
+      "needs.deploy.result!='skipped'",
+      'needs.deploy.result!="skipped"',
+      "github.ref=='refs/heads/main'",
+      'github.ref=="refs/heads/main"',
+    ]);
+    const required = [
+      ["always()"],
+      ["needs.deploy.result!='skipped'", 'needs.deploy.result!="skipped"'],
+      ["github.ref=='refs/heads/main'", 'github.ref=="refs/heads/main"'],
+    ];
+    const sound =
+      conjuncts.length === 3 &&
+      conjuncts.every((part) => acceptable.has(part)) &&
+      required.every((forms) => forms.some((form) => conjuncts.includes(form)));
+    if (!sound) {
       add(
         "the tag job runs only after a real deploy on the default branch",
-        `expected always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main', found ${String(tag.if ?? "(absent)")}`,
+        `expected always(), needs.deploy.result != 'skipped' and github.ref == 'refs/heads/main' in any order, found ${String(tag.if ?? "(absent)")}`,
       );
     }
 

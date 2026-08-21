@@ -84,6 +84,8 @@ interface Fixture {
   hangsFirst?: number;
   /** Send headers and then stall the body, a different code path. */
   stallsBody?: boolean;
+  /** Answer 302 to this path, which must not be followed. */
+  redirectsTo?: string;
 }
 
 let server: http.Server;
@@ -101,6 +103,11 @@ beforeEach(async () => {
       headers: { ...req.headers },
     });
 
+    if (fixture.redirectsTo !== undefined && req.url !== fixture.redirectsTo) {
+      res.writeHead(302, { location: fixture.redirectsTo });
+      res.end();
+      return;
+    }
     if (fixture.hangs === true) return;
     if ((fixture.hangsFirst ?? 0) > 0) {
       fixture.hangsFirst = (fixture.hangsFirst ?? 0) - 1;
@@ -501,6 +508,107 @@ describe("bounded retries", () => {
     });
     expect(said(result)).toContain("waiting 0ms");
     expect(result.status).toBe(0);
+  });
+});
+
+describe("the retry loop, with the sleep recorded", () => {
+  // CALLED DIRECTLY, with the sleep seam the command already exports and the
+  // suite never used. Four things were measured surviving the spawned suite
+  // whole, because a spawn can only observe an exit code and a log line: the
+  // backoff being replaced by the flat delay, the token scrub being made the
+  // identity, the redirect refusal being turned back into following, and either
+  // request header being dropped.
+  const directEnv = (
+    overrides: Record<string, string | undefined> = {},
+  ): Record<string, string> => {
+    const env: Record<string, string> = {
+      GITHUB_API_URL: base,
+      GITHUB_REPOSITORY: "owner/name",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_SHA: SHA,
+      GITHUB_TOKEN: "test-token",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_RUN_ATTEMPT: "2",
+      DEPLOY_GUARD_TEST: "1",
+      DEPLOY_GUARD_ATTEMPTS: "2",
+      DEPLOY_GUARD_DELAY_MS: "0",
+      DEPLOY_GUARD_TIMEOUT_MS: "300",
+    };
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+    return env;
+  };
+
+  const called = async (
+    env: Record<string, string>,
+  ): Promise<{ code: number; waits: number[]; out: string }> => {
+    const waits: number[] = [];
+    let out = "";
+    const code = await guard.run(
+      env,
+      (line: string) => (out += `${line}\n`),
+      (line: string) => (out += `${line}\n`),
+      async (ms: number) => void waits.push(ms),
+    );
+    return { code, waits, out };
+  };
+
+  it("waits as long as the server asked", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 429;
+    fixture.headers = { "retry-after": "12" };
+    const { code, waits } = await called(directEnv());
+    expect(code).toBe(0);
+    expect(waits).toEqual([12000]);
+  });
+
+  // The only thing that makes the cap load-bearing on the real path.
+  it("caps a hostile retry-after", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 429;
+    fixture.headers = { "retry-after": "9999" };
+    const { code, waits } = await called(directEnv());
+    expect(code).toBe(0);
+    expect(waits).toEqual([30000]);
+  });
+
+  it("uses the plain delay when the server asked for nothing", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 500;
+    const { waits } = await called(directEnv({ DEPLOY_GUARD_DELAY_MS: "250" }));
+    expect(waits).toEqual([250]);
+  });
+
+  // undici puts an offending header VALUE in its own error message, so a token
+  // carrying a control character is the case the scrub exists for. The earlier
+  // assertion drove a hung request, whose abort message never contains it, so
+  // making the scrub the identity function changed nothing.
+  it("scrubs the token out of a message that really contains it", async () => {
+    const { code, out } = await called(
+      directEnv({ GITHUB_TOKEN: "canary\u0000token" }),
+    );
+    expect(code).toBe(2);
+    expect(out).not.toContain("canary");
+    expect(out).toContain("***");
+  });
+
+  // A comparison has no legitimate redirect, and following one would follow it
+  // while holding a credential. The target answers a usable comparison, so a
+  // guard that followed would exit 0 and this asserts it does not.
+  it("refuses a redirect rather than following it", async () => {
+    fixture.redirectsTo = "/elsewhere";
+    const { code } = await called(directEnv({ DEPLOY_GUARD_ATTEMPTS: "1" }));
+    expect(code).toBe(2);
+    expect(received.some((r) => r.url === "/elsewhere")).toBe(false);
+  });
+
+  it("identifies itself and pins the api version", async () => {
+    await called(directEnv());
+    const first = comparisons()[0];
+    expect(first?.headers["user-agent"]).toContain("tme-deploy-commit-guard");
+    expect(first?.headers["x-github-api-version"]).toBe("2022-11-28");
   });
 });
 

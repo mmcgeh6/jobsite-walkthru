@@ -36,6 +36,7 @@ jobs:
     permissions:
       contents: read
     steps:
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
       - name: Refuse to deploy a commit that is no longer the tip
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -142,12 +143,12 @@ describe("it catches the split being undone", () => {
       `    permissions:
       contents: read
     steps:
-      - name: Refuse`,
+      - run: pnpm`,
       `    permissions:
       contents: read
       packages: read
     steps:
-      - name: Refuse`,
+      - run: pnpm`,
     );
     expect(rules(broken)).toContain("the deploy job is read-only");
   });
@@ -1058,5 +1059,148 @@ permissions:`,
     if: github.ref == 'refs/heads/main'`,
     );
     expect(rules(broken)).toContain("no secret is declared job-wide");
+  });
+});
+
+describe("the step after the guard, and the key that reaches the host", () => {
+  /**
+   * Everything below was measured PASSING against the committed workflow after
+   * the guard's own rules were finished. Each one leaves the guard intact and
+   * makes it irrelevant, which is the shape the guard's rules took three passes
+   * to close on the guard itself and nobody had looked for one step to the
+   * right.
+   */
+  const API = `      - name: deploy the api
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+`;
+
+  // THE WORST ONE. The guard refuses, its step goes red, and the deploy runs
+  // anyway with its migration, so the run reads as failed rather than as having
+  // shipped the wrong commit.
+  it.each([
+    ["if", "always()"],
+    ["if", "\${{ success() || failure() }}"],
+    ["continue-on-error", "true"],
+    ["shell", "bash -c 'exit 0' -- {0}"],
+  ])("notices %s: %s on the deploy step", (key, value) => {
+    const broken = mutate(
+      '        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
+      `        ${key}: ${value}\n        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"`,
+    );
+    expect(rules(broken)).toContain("nothing overrides the guard's refusal");
+  });
+
+  // Every other rule is scoped to this one job and to a run line naming one
+  // script, so the honest bound is the KEY: without it nothing can reach the
+  // host, and with it every shape is covered at once.
+  it("notices a second job holding the hosting key", () => {
+    const broken = mutate(
+      "  tag:",
+      `  hotfix:
+    permissions:
+      contents: read
+    steps:
+      - name: ship
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+  tag:`,
+    );
+    expect(rules(broken)).toContain(
+      "only the deploy job can reach the hosting service",
+    );
+  });
+
+  it.each([
+    [
+      "an action given the key",
+      `      - name: sneaky
+        uses: some/render-deploy-action@v1
+        with:
+          api-key: \${{ secrets.RENDER_API_KEY }}
+`,
+    ],
+    [
+      "another command handed the key",
+      `      - name: sneaky
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/some-other-deploy.sh
+`,
+    ],
+  ])("notices %s inside the deploy job", (_label, step) => {
+    const broken = mutate(API, step + API);
+    expect(rules(broken)).toContain(
+      "only the pinned deploy steps hold the hosting key",
+    );
+  });
+
+  // This gate's own step in the deploy job. Deleting it left everything green,
+  // so the step that exists to catch a deletion was itself deletable.
+  it("notices its own step being removed from the deploy job", () => {
+    const broken = mutate(
+      "      - run: pnpm --filter @workspace/scripts run check:deploy-workflow\n",
+      "",
+    );
+    expect(rules(broken)).toContain(
+      "the deploy job checks this workflow before trusting it",
+    );
+  });
+
+  // A default shell one scope up reaches the guard step.
+  it.each([
+    [
+      "the deploy job",
+      "  deploy:\n",
+      "  deploy:\n    defaults:\n      run:\n        shell: bash -e {0}\n",
+    ],
+    [
+      "the workflow",
+      "jobs:\n",
+      "defaults:\n  run:\n    shell: bash -e {0}\njobs:\n",
+    ],
+  ])("notices a default shell set at %s level", (_where, from, to) => {
+    expect(rules(mutate(from, to))).toContain(
+      "the guard runs in the default shell",
+    );
+  });
+});
+
+describe("the tag job's condition is a set, not a sentence", () => {
+  // A REQUIRED check blocking all shipping is the failure direction that had
+  // less attention than the bypass direction. Reordering two conjuncts is
+  // semantically identical and is exactly the tidy-up somebody makes.
+  it("accepts the same three conjuncts in another order", () => {
+    const reordered = mutate(
+      "    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'",
+      "    if: always() && github.ref == 'refs/heads/main' && needs.deploy.result != 'skipped'",
+    );
+    expect(rules(reordered)).toEqual([]);
+  });
+
+  // And still refuses the things exactness was protecting.
+  it.each([
+    [
+      "an appended || true",
+      "    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main' || true",
+    ],
+    [
+      "an inverted skipped guard",
+      "    if: always() && needs.deploy.result == 'skipped' && github.ref == 'refs/heads/main'",
+    ],
+    [
+      "a missing branch guard",
+      "    if: always() && needs.deploy.result != 'skipped'",
+    ],
+  ])("still refuses %s", (_label, condition) => {
+    const broken = mutate(
+      "    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'",
+      condition,
+    );
+    expect(rules(broken)).toContain(
+      "the tag job runs only after a real deploy on the default branch",
+    );
   });
 });
