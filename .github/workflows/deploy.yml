@@ -71,8 +71,24 @@ permissions:
 
 # Serialise deploys. cancel-in-progress is deliberately false: cancelling a run
 # mid-deploy does not cancel the Render deploy it started, it just removes the
-# only thing watching it. Queueing instead means two quick merges deploy in
-# commit order and the last one wins, which is what you want.
+# only thing watching it.
+#
+# THIS DOES NOT ORDER DEPLOYS, and an earlier version of this comment claimed it
+# did, in two ways that are both wrong.
+#
+# One: at most one run is PENDING per group, so a third rapid merge replaces the
+# waiting second one rather than joining a queue behind it. Its code ships
+# inside a later run. The Versioning section of CLAUDE.md draws the consequence
+# for release names.
+#
+# Two: a re-run is created for its OWN commit, which can be days old, and is
+# ordered against nothing. "The last one wins" was never true of that path, and
+# it is the path that rolls production back.
+#
+# What actually enforces order is the guard step in the deploy job, immediately
+# before the first call that changes the hosting service. Note what it cannot
+# reach: a re-run executes the workflow file as it was at that run's commit, so
+# every run created before that guard merged has no guard in it.
 concurrency:
   group: deploy-production
   cancel-in-progress: false
@@ -100,17 +116,6 @@ jobs:
       API_SERVICE_ID: srv-d9hdt0upbkes739srtog
       WEB_SERVICE_ID: srv-d9hdqgupbkes739soa20
     steps:
-      # Fail on the missing secret immediately, with an actionable message,
-      # rather than several minutes later inside a curl that 401s.
-      - name: Check the deploy credential is present
-        env:
-          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-        run: |
-          if [ -z "$RENDER_API_KEY" ]; then
-            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
       # persist-credentials: false for the same reason as ci.yml — do not leave
       # the GITHUB_TOKEN in the checkout's git config.
       - uses: actions/checkout@v4
@@ -122,6 +127,30 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+
+      # FIRST, AND BEFORE ANY STEP THAT HOLDS THE HOSTING KEY. It is what
+      # decides whether the rest of this file can be trusted, so nothing that
+      # could spend the credential runs ahead of it. It is a required check on a
+      # pull request, but a direct push to main is not gated on anything, and
+      # that is the one path where the guard could have been deleted and nothing
+      # would have said so before this workflow shipped it. It reads the file at
+      # THIS run's commit, which is the file about to execute, and it cannot run
+      # any earlier than here because it needs the install above.
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
+
+      # Fail on the missing secret with an actionable message, rather than
+      # several minutes later inside a curl that 401s. This used to be the first
+      # step in the job, which put a step holding the key ahead of the check
+      # that decides whether this file has been tampered with. It still runs
+      # before the build and the deploy, which is where the minutes are.
+      - name: Check the deploy credential is present
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
 
       # Re-run the checks here rather than trusting that CI already passed.
       # Merges to main are gated on `verify`, but a direct push to main is not,
@@ -143,6 +172,38 @@ jobs:
           PORT: "3000"
           BASE_PATH: /
         run: pnpm run build
+
+      # LAST THING BEFORE THE HOSTING SERVICE CHANGES. The deploy below pins
+      # Render to $GITHUB_SHA, which is fixed when the RUN is created rather
+      # than when it executes, so pressing "Re-run jobs" on an older run ships
+      # that run's commit: production rolls back and that commit's migration
+      # runs again. This refuses instead.
+      #
+      # Here rather than at the top of the job, because everything above takes
+      # several minutes and a commit can stop being current while it runs.
+      #
+      # It asks about REACHABILITY, not equality. A commit merely behind the
+      # branch is fine for an ordinary merge, because a later run ships the
+      # newer one or the newer one changed nothing this workflow deploys (see
+      # paths-ignore above). A commit that has DIVERGED is refused whatever
+      # created the run: the branch was moved out from under it, so no later run
+      # will deploy over it. The guard's own header carries the rest.
+      #
+      # Only this deploy is guarded, not the static site below. Once the API has
+      # shipped and migrated, refusing the front end would leave production in
+      # the mismatched state the ordering exists to prevent, so this one answer
+      # authorises both. Note what that means for the second one: the static
+      # site is deployed on an answer that is as old as the API deploy took,
+      # which is minutes rather than the seconds that separate this step from
+      # the first deploy.
+      #
+      # `check:deploy-workflow` pins the position and the exact commands,
+      # because "the step is present" is defeated by an appended `|| true`, by
+      # `continue-on-error`, by a condition, and by a rename.
+      - name: Refuse to deploy a commit that is no longer the tip
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/deploy-commit-guard.mjs
 
       # The Render credential is scoped to the steps that actually deploy. At job
       # level it would also be in the environment for `pnpm install` (which runs

@@ -351,3 +351,89 @@ describe("each command as a process", () => {
     20000,
   );
 });
+
+/**
+ * The bare-node commands, which this file could not see at all.
+ *
+ * `scripts/*.mjs` runs under plain `node`, so it cannot import the TypeScript
+ * helper above, and the scan of `src` therefore never looked at it. Two copies
+ * of the condition had accumulated there, and a third was nearly added: the
+ * whole reason the helper exists is that the broken spelling reads as correct,
+ * so unwatched copies are exactly the shape of the defect.
+ *
+ * There are now two implementations by design, one per language, and this block
+ * is what keeps a THIRD from appearing. `scripts/is-main-module.mjs` is the
+ * bare-node one; any command that decides whether it is the entry point must
+ * import it.
+ *
+ * Classified by what each file DOES rather than from a list, because several
+ * `.mjs` files here are scripts that simply run when invoked and have no entry
+ * point condition to get wrong. A list would have to be maintained; this does
+ * not, and it still catches the case that matters.
+ */
+describe("every bare-node command in scripts/", () => {
+  const SHARED = "is-main-module.mjs";
+  const dir = path.join(repoRoot, "scripts");
+  const read = (name: string): string =>
+    readFileSync(path.join(dir, name), "utf8");
+  // DOT-PREFIXED NAMES ARE SKIPPED, and that is not tidiness: two suites in
+  // this package write a temporary importer into this directory to prove their
+  // command does nothing when merely imported, and this scan raced one of them.
+  // A real command is not named with a leading dot, and both probes are.
+  const commands = readdirSync(dir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.endsWith(".mjs") &&
+        !entry.name.startsWith("."),
+    )
+    .map((entry) => entry.name)
+    .sort();
+  // CODE ONLY, and MORE THAN ONE SPELLING. A string scan over the whole file
+  // accepted a mention inside a comment as if it were an import, and knew only
+  // the subscript form, so `process.argv.at(1)` was a hand-rolled guard it
+  // could not see. Stripping comments is not a parser and does not pretend to
+  // be one; it removes the half of the problem that a parser would, at the cost
+  // of a regex. (review: CodeRabbit)
+  const code = (name: string): string =>
+    read(name)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+
+  const guarded = commands.filter(
+    (name) => name !== SHARED && read(name).includes("isMainModule"),
+  );
+
+  // FAILS OPEN OTHERWISE. A glob that matched nothing, or a classifier that
+  // put everything in the other bucket, would make every assertion below
+  // vacuous, and this file's whole subject is a check that silently stops
+  // checking.
+  it("finds the commands it is supposed to scan", () => {
+    expect(commands).toContain(SHARED);
+    expect(guarded.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it.each(guarded)("%s imports the shared guard", (name) => {
+    expect(code(name)).toContain(`from "./${SHARED}"`);
+  });
+
+  it.each(guarded)("%s does not re-declare it", (name) => {
+    expect(code(name)).not.toContain("function isMainModule");
+  });
+
+  // EVERY `.mjs` here, not only the classified ones. A file that hand-rolled
+  // the comparison without ever using the name would be the copy this block
+  // exists to prevent, and the classifier above would have filed it as needing
+  // nothing.
+  it.each(commands.filter((name) => name !== SHARED))(
+    "%s does not hand-roll the comparison",
+    (name) => {
+      // Assembled, never written whole: a literal here would be a hit in the
+      // directory this reads, the same discipline the scan above uses.
+      const subscript = "argv" + "[1]";
+      const method = "argv" + ".at(";
+      expect(code(name)).not.toContain(subscript);
+      expect(code(name)).not.toContain(method);
+    },
+  );
+});

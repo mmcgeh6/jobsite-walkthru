@@ -652,6 +652,54 @@ deploy. It can also be run by hand from the Actions tab to redeploy `main`
 without a new commit; it refuses to run on any other ref, because a manual run
 picks its own branch and would otherwise ship a feature branch to production.
 
+**A deploy is pinned to the commit its RUN was created for, not to whatever is
+on `main` when it executes**, and one step exists because of it. Pressing
+"Re-run jobs" on an older run would otherwise ship that run's commit: production
+rolls back and that commit's migration runs again, with nothing warning and
+nothing refusing. `scripts/deploy-commit-guard.mjs` runs immediately before the
+first call that changes the hosting service and refuses when the run's commit is
+no longer the tip. Three things about it are worth knowing before you read a red
+run:
+
+- **It asks about reachability, not equality**, and the two answers differ.
+  A commit merely BEHIND the branch is deployed for an ordinary merge and
+  refused for a re-run or a manual dispatch: on a merge a newer run ships the
+  newer commit, or the newer commit changed only paths this workflow ignores,
+  while on a re-run somebody asked for that older commit specifically. A commit
+  that has DIVERGED, meaning the branch was force-pushed or reset out from under
+  it, is refused however the run was created, because nothing will ever deploy
+  over it. Equality would have refused the merge case, and a documentation-only
+  merge landing during a deploy is exactly that shape: it creates no run of its
+  own, so refusing the code deploy in flight would ship nothing at all.
+- **A commit the branch does not contain AT ALL is refused, however the run was
+  created.** If the comparison answers `ahead`, this commit carries commits
+  `main` does not, which is what `main` being reset back to an earlier commit
+  looks like, and deploying would undo that reset and re-run the removed
+  migration. The other cause is a stale read, so if the branch really is at that
+  commit, running the workflow by hand on `main` is the recovery.
+- **It cannot protect a run that already existed.** A re-run executes the
+  workflow file as it was at that run's commit, so runs created before the guard
+  merged carry no guard. They stop being re-runnable after 30 days.
+- **When it cannot decide, what happens depends on the run.** A re-run or a
+  dispatch is blocked (exit 2), because either could be asking for an older
+  commit on purpose. A first attempt of a push deploys with a loud warning,
+  because before this guard existed that deploy went ahead with nothing checked,
+  and making the guard the reason production cannot be updated during a GitHub
+  API incident would be a worse failure than the one it fixes. It always says
+  which kind of failure it hit: a missing token fails on every run, a 503 does
+  not.
+
+A manual run on the current tip still deploys, which is what makes it the
+recovery for a refusal. It is not free: that path is a full production deploy
+with its migration.
+
+**A refusal leaves the `tag` job GREEN, and that is not the release being
+named.** `tag` is `always() && needs.deploy.result != 'skipped'`, and a refusal
+is a failure rather than a skip, so the job runs, asks `GET /api/version` what
+production is serving, finds it is not this commit, reports that there is
+nothing to name and exits 0. The pair to read is deploy red, tag green, nothing
+shipped.
+
 - **Order is load-bearing: API first, static site second.** The API deploy also
   runs the schema migration (Render's `preDeployCommand`), and the API is the
   side that answers requests. Shipping the front end first points a new client
@@ -743,7 +791,11 @@ that button re-runs the tagging alone and redeploys nothing. The script is
 idempotent, so it is safe to run twice.
 
 If the deploy job is ALSO red, the same button does re-run it, and re-running it
-is a production deploy with its schema migration. Name the release by hand in
+is a production deploy with its schema migration. Since the commit guard landed
+there is a second outcome: if `main` has moved on since that run was created, the
+re-run now refuses at the guard and deploys nothing, which is a red job rather
+than a rollback. Deploy the current tip by running the workflow by hand on
+`main`, which creates a run for it. Name the release by hand in
 that case; the job prints the commands. That button is also reported to hand a
 dependent job the previous attempt's outputs, which is a second reason not to
 reach for it while the deploy is red.
