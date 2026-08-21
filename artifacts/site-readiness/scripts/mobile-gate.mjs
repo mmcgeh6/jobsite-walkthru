@@ -5088,6 +5088,7 @@ console.log("\n-- the typeface the floors were measured against --");
     controlFailure = req.failure()?.errorText ?? "";
     resolveFailure();
   };
+  let failureTimeout;
   page.on("requestfailed", noteControl);
   try {
     await page
@@ -5095,9 +5096,14 @@ console.log("\n-- the typeface the floors were measured against --");
       .catch(() => null);
     await Promise.race([
       failureSeen,
-      new Promise((r) => setTimeout(r, 10_000)),
+      new Promise((r) => {
+        failureTimeout = setTimeout(r, 10_000);
+      }),
     ]);
   } finally {
+    // Cleared whichever side of the race won: a pending timer holds the event
+    // loop open, and this gate's exit code is the whole point of it.
+    clearTimeout(failureTimeout);
     page.off("requestfailed", noteControl);
   }
 
