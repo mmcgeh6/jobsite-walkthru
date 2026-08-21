@@ -530,7 +530,11 @@ describe("it will not start without the things it decides with", () => {
     const result = await run({ [name]: value });
     expect(result.status).toBe(2);
     expect(said(result)).toContain("deploy-commit-guard:");
-    // Nothing is asked before the environment makes sense.
+    // Every one of these fails on every run until somebody changes something,
+    // so they all carry the config advice rather than "try again". Two of them
+    // were left on the default kind, which said the opposite.
+    expect(said(result)).toContain("will fail on every run");
+    // And nothing is asked before the environment makes sense.
     expect(comparisons()).toHaveLength(0);
   });
 

@@ -190,7 +190,11 @@ export function readEnv(env) {
     // Exit 2 rather than sliding into "that is not the branch". A short or
     // non-hex value would differ from every valid commit and the run would
     // report a stale commit, which is a plausible sounding lie.
-    throw new Fatal(`nothing to decide with: GITHUB_SHA is not a commit`, 2);
+    throw new Fatal(
+      `nothing to decide with: GITHUB_SHA is not a commit`,
+      2,
+      "config",
+    );
   }
   const branch = ref.startsWith("refs/heads/")
     ? ref.slice("refs/heads/".length)
@@ -203,6 +207,7 @@ export function readEnv(env) {
     throw new Fatal(
       `nothing to decide with: GITHUB_REF is not a branch (${ref})`,
       2,
+      "config",
     );
   }
   // ANCHORED, both halves. Splitting on the first slash accepted a name still
@@ -225,6 +230,7 @@ export function readEnv(env) {
     throw new Fatal(
       `nothing to decide with: GITHUB_RUN_ATTEMPT is not a positive integer`,
       2,
+      "config",
     );
   }
   // The tunables are gated behind an explicit opt-in. They are documented

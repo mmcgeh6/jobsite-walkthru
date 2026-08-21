@@ -671,6 +671,12 @@ run:
   over it. Equality would have refused the merge case, and a documentation-only
   merge landing during a deploy is exactly that shape: it creates no run of its
   own, so refusing the code deploy in flight would ship nothing at all.
+- **A commit the branch does not contain AT ALL is refused, however the run was
+  created.** If the comparison answers `ahead`, this commit carries commits
+  `main` does not, which is what `main` being reset back to an earlier commit
+  looks like, and deploying would undo that reset and re-run the removed
+  migration. The other cause is a stale read, so if the branch really is at that
+  commit, running the workflow by hand on `main` is the recovery.
 - **It cannot protect a run that already existed.** A re-run executes the
   workflow file as it was at that run's commit, so runs created before the guard
   merged carry no guard. They stop being re-runnable after 30 days.
