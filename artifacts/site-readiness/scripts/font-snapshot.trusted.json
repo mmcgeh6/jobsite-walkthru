@@ -1,0 +1,4 @@
+{
+  "note": "sha256 of the CONTENT of a font snapshot manifest, which the manual browser gate refuses to run without. Regenerate with capture-font-snapshot.mjs and commit only this file; the snapshot itself stays outside the repository. See font-snapshot.mjs for what this does and does not prove.",
+  "manifestSha256": "5888f79dddd0d57acc9c4652d2e1ba82389e3a2f0eb60d86e726fa57e087d911"
+}
