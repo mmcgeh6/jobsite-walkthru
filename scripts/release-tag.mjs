@@ -31,9 +31,7 @@
  *      a gate that passed.
  */
 
-import { realpathSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main-module.mjs";
 
 const UA = "tme-release-tagger";
 
@@ -516,41 +514,7 @@ function printRecovery(env, errorLog) {
   errorLog("");
 }
 
-/**
- * Whether node was asked to run THIS file.
- *
- * The same shape as `scripts/src/is-main-module.ts`, written out rather than
- * imported because that module is TypeScript and this file runs under bare
- * node. Both halves matter and both are recorded there:
- *
- * - REALPATH BOTH SIDES. Node resolves symlinks when it derives
- *   `import.meta.url` and leaves `process.argv[1]` exactly as typed, so the two
- *   disagree the moment any component of the path is a symlink. The condition
- *   is then false, `main` never runs, and the process prints nothing and exits
- *   0. That was measured on another gate here, reached through a symlink.
- * - FALL BACK TO THE UNRESOLVED COMPARISON, never to false. `realpathSync`
- *   throws if the path is gone, and returning false there is the same defect
- *   arrived at differently: a step that decides not to run is a step that exits
- *   0 having done nothing.
- */
-function isMainModule(moduleUrl, argv) {
-  const entry = argv[1];
-  if (!entry) return false;
-  let self;
-  try {
-    self = fileURLToPath(moduleUrl);
-  } catch {
-    return false;
-  }
-  const resolved = path.resolve(entry);
-  try {
-    return realpathSync(self) === realpathSync(resolved);
-  } catch {
-    return self === resolved;
-  }
-}
-
-if (isMainModule(import.meta.url, process.argv)) {
+if (isMainModule(import.meta.url)) {
   try {
     process.exitCode = await run(
       process.env,
