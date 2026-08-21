@@ -26,10 +26,11 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
-    // `scripts/**` is here for serve-dist.test.ts, which covers the static file
-    // server behind the manual browser gate. That server is the one piece of
-    // gate machinery a normal test CAN reach, and leaving it out of this glob
-    // meant its only possible check was a person running the gate by hand.
+    // `scripts/**` is here for the pieces of the manual browser gate a normal
+    // test CAN reach: serve-dist.test.ts covers the static file server, and
+    // font-snapshot.test.ts covers the offline typeface snapshot. Both were
+    // extracted out of the gate for exactly that reason: logic left inline there
+    // can only ever be checked by a person running the gate by hand.
     // Scoped: this config sets no `root`, and the repo's test script is
     // `pnpm -r --if-present run test`, so each package runs its own config.
     //

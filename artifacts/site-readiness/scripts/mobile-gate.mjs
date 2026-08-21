@@ -23,6 +23,18 @@
 // PLAYWRIGHT_PACKAGE_ROOT at the directory holding the package that has it:
 //   PLAYWRIGHT_PACKAGE_ROOT=/path/to/somewhere node .../mobile-gate.mjs
 //
+// It ALSO needs an offline typeface snapshot, and exits 2 without one, because
+// every pixel floor here reads painted glyphs and the app fetches its typeface
+// from a third party. Capture one into a directory OUTSIDE this repository:
+//   MOBILE_GATE_FONT_ROOT=/path/to/snapshot \
+//     node artifacts/site-readiness/scripts/capture-font-snapshot.mjs
+// then pass the same variable to this script. See font-snapshot.mjs for why the
+// faces are not committed and what the committed digest does and does not prove.
+//
+// FONT_DEBUG=1 traces every stylesheet the route rewrote and every request it
+// blocked, with the document that asked. Useful when a run reports the wrong
+// typeface and you need to know which page.
+//
 // The TARGET_BASE form points the same assertions at the DEPLOYED bundle, which
 // is how production was verified without needing the QA account's password.
 
@@ -31,8 +43,24 @@ import fs from "node:fs";
 import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
-import { createRequire } from "node:module";
-import { createHandler } from "./serve-dist.mjs";
+import { createHandler, resolveFile } from "./serve-dist.mjs";
+import {
+  launchOptions,
+  resolveChromium,
+  resolvePlaywright,
+} from "./resolve-playwright.mjs";
+import {
+  FONT_MOUNT,
+  FontSnapshotError,
+  SNAPSHOT_ENV,
+  assertCapturedWith,
+  familiesIn,
+  loadSnapshot,
+  localName,
+  paintedFaceVerdict,
+  readImportUrl,
+  rewriteStylesheet,
+} from "./font-snapshot.mjs";
 
 const VIEWPORT = { width: 390, height: 844 };
 const MIN_TOUCH_TARGET_PX = 44;
@@ -143,6 +171,14 @@ async function measurePressedWayBack(target) {
       nodeId,
       forcedPseudoClasses: ["hover", "active"],
     });
+    // The scan below samples GLYPHS, so the face that painted them is recorded
+    // like every other glyph measurement in this file. Without it the "every
+    // glyph sampled" claim was false for this path.
+    const backFonts = await cdp
+      .send("CSS.getPlatformFontsForNode", { nodeId })
+      .then((r) => r.fonts)
+      .catch(() => null);
+    recordPaintedFace("app", '[data-error-panel="back"] pressed', backFonts);
     // 6% across is inside the 16px padding on a control ~199px wide, so it is
     // the pressed surface rather than any glyph.
     const fill = await pixelAt(target, '[data-error-panel="back"]', 0.06, 0.5);
@@ -175,59 +211,6 @@ async function measurePressedWayBack(target) {
 
 const DIST = path.resolve(import.meta.dirname, "..", "dist", "public");
 const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "tme-mobile-gate");
-
-/**
- * Find a playwright install without adding one to this repo.
- *
- * The path is resolved rather than hardcoded because it moves: an earlier note
- * pinned chromium-1148 and by the next card that build had been replaced by
- * chromium-1228, with the inner directory renamed from chrome-linux to
- * chrome-linux64 as well.
- */
-function resolvePlaywright() {
-  const candidates = [
-    process.env.PLAYWRIGHT_PACKAGE_ROOT
-      ? path.join(process.env.PLAYWRIGHT_PACKAGE_ROOT, "package.json")
-      : null,
-    path.join(process.cwd(), "package.json"),
-    path.join(import.meta.dirname, "..", "package.json"),
-  ].filter(Boolean);
-  for (const from of candidates) {
-    try {
-      return createRequire(from)("playwright");
-    } catch {
-      // Try the next one.
-    }
-  }
-  return null;
-}
-
-/**
- * Ask playwright which browser build IT expects, rather than guessing.
- *
- * The first version of this globbed ~/.cache/ms-playwright and took the highest
- * build number. That is wrong: this machine holds several builds, and the
- * newest one belongs to a different playwright version. Launching it segfaults
- * immediately (`process did exit: signal=SIGSEGV`), which reads like a broken
- * script rather than a mismatched pair. The module and the browser have to come
- * from the same install, and executablePath() is what states that pairing.
- */
-function resolveChromium(pw) {
-  try {
-    const exe = pw.chromium.executablePath();
-    if (exe && fs.existsSync(exe)) return exe;
-  } catch {
-    // Skipping loudly is the correct outcome, see below.
-  }
-  // There used to be a fallback here that scanned ~/.cache/ms-playwright and
-  // took the first chromium build it found. It was removed because it defeats
-  // the reason executablePath() is used at all: this machine holds several
-  // builds, the newest belongs to a different playwright version, and launching
-  // a mismatched one exits with SIGSEGV. A fallback that reintroduces the exact
-  // failure the primary path exists to avoid is worse than no fallback, because
-  // the segfault reads as a broken script rather than a missing install.
-  return null;
-}
 
 /**
  * What a skip exits with, and why it is no longer `0`.
@@ -273,6 +256,109 @@ if (!fs.existsSync(DIST) && !process.env.TARGET_BASE) {
       "  Build first: PORT=5000 BASE_PATH=/ pnpm --filter @workspace/site-readiness run build",
   );
   process.exit(EXIT_NOTHING_CHECKED);
+}
+
+// ---------------------------------------------------------------------------
+// The offline typeface snapshot. Validated BEFORE the browser launches, because
+// none of this needs one, and a snapshot problem should be readable without
+// waiting for a browser to come up.
+//
+// The two failure kinds get DIFFERENT exit codes on purpose. No snapshot at all
+// is `2`, nothing was checked, the same as an absent playwright. A snapshot that
+// is PRESENT and wrong is `1`, a failure: it is not a skip, and giving it the
+// skip code would rebuild the confusion this gate's exit codes exist to prevent.
+//
+// The import URL is deliberately NOT compared here. Under TARGET_BASE there is
+// no local build to read, so a preflight comparison would either read a stale
+// local `dist` or be skipped in exactly the mode where the stylesheet is least
+// under our control. The interceptor compares against the bytes it actually
+// received instead, which is correct in both modes.
+const TRUSTED_PATH = path.resolve(
+  import.meta.dirname,
+  "font-snapshot.trusted.json",
+);
+let fontSnapshot = null;
+try {
+  // Read, never guarded on existence. `loadSnapshot` treats an absent digest as
+  // `invalid`, because this is a tracked file: on a working checkout it is never
+  // missing, and an earlier version that passed `null` when it could not find it
+  // disarmed the only external check while every other validation still passed.
+  let trusted = null;
+  try {
+    trusted = JSON.parse(fs.readFileSync(TRUSTED_PATH, "utf8"));
+  } catch {
+    trusted = null;
+  }
+  fontSnapshot = loadSnapshot({ root: process.env[SNAPSHOT_ENV], trusted });
+  console.log(
+    `font snapshot: ${fontSnapshot.manifest.faces.length} faces from ${process.env[SNAPSHOT_ENV]}`,
+  );
+} catch (e) {
+  if (!(e instanceof FontSnapshotError)) throw e;
+  if (e.kind === "missing") {
+    console.log(
+      `SKIPPED (nothing was checked): ${e.message}\n` +
+        "  Every pixel floor in this gate reads PAINTED glyphs, and the app fetches its\n" +
+        "  typeface from a third party, so without a local snapshot the numbers are only\n" +
+        "  as reliable as somebody else's font server. Measured: with the face absent,\n" +
+        "  two readability floors are crossed by the fallback alone.\n" +
+        "  Capture one, outside this repository, then re-run:\n" +
+        `    ${SNAPSHOT_ENV}=<dir> PLAYWRIGHT_PACKAGE_ROOT=<dir> \\\n` +
+        "      node artifacts/site-readiness/scripts/capture-font-snapshot.mjs",
+    );
+    process.exit(EXIT_NOTHING_CHECKED);
+  }
+  console.error(
+    `FAILED: the font snapshot is present and wrong.\n  ${e.message}`,
+  );
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// Which typeface actually painted the glyphs that were sampled.
+//
+// WHY THIS IS NOT OPTIONAL, and why it is the load-bearing half of the whole
+// snapshot arrangement. Measured with the typeface absent: `outline`, `ghost`
+// and `default` all still clear the 4.5 readability floor (4.974, 4.974, 6.752).
+// Only `destructive` and `secondary` fail. So a COMPLETE font failure is
+// detected by 2 of the 5 variants today, and any theme change that lifts those
+// two makes it invisible to every pixel assertion in this file. The pixel floors
+// cannot be the detector; this can.
+//
+// WHY NOT `document.fonts.check`, which is the obvious in-page answer: it was
+// probed and it returns TRUE with the typeface entirely absent. It is a false
+// instrument, so anything built on it is hollow.
+const paintedFaces = [];
+
+/** Every platform font Chromium actually used to paint a node. */
+async function platformFontsFor(target, selector) {
+  const cdp = await target.context().newCDPSession(target);
+  try {
+    await cdp.send("DOM.enable");
+    await cdp.send("CSS.enable");
+    const { root } = await cdp.send("DOM.getDocument");
+    const { nodeId } = await cdp.send("DOM.querySelector", {
+      nodeId: root.nodeId,
+      selector,
+    });
+    if (!nodeId) return null;
+    const { fonts } = await cdp.send("CSS.getPlatformFontsForNode", { nodeId });
+    return fonts;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+// `surface` separates the two populations, and the separation is the point. Most
+// records come from the two synthetic harnesses; only four come from real app
+// pages. A single global "at least one was recorded" floor is satisfied by the
+// harness records alone, so all four app-page samples could stop being recorded
+// and the check would still pass. That is the same `>= 1` shape this file rejects
+// for the stylesheet counters.
+function recordPaintedFace(surface, where, fonts) {
+  const verdict = paintedFaceVerdict(fonts, familiesIn(fontSnapshot.importUrl));
+  paintedFaces.push({ surface, where, ...verdict });
+  return verdict;
 }
 
 fs.mkdirSync(OUT, { recursive: true });
@@ -440,14 +526,449 @@ let rejectNextPhoto = false;
 let failReportGet = false;
 let failFolderLink = false;
 
-const browser = await playwright.chromium.launch({ executablePath });
+// Through the shared helper, because passing executablePath changes the
+// User-Agent and the font snapshot is captured against it. See
+// resolve-playwright.mjs for the measurement.
+// Checked here rather than relying on the skip guard 280 lines above: that guard
+// is what makes this unreachable today, and `launch(null)` throws a property
+// access rather than the readable message the guard exists to print.
+const launch = launchOptions(playwright);
+if (!launch) {
+  console.log(
+    "SKIPPED (nothing was checked): playwright resolved but its chromium is not downloaded.",
+  );
+  process.exit(EXIT_NOTHING_CHECKED);
+}
+const browser = await playwright.chromium.launch(launch);
+
+// The launched browser's own User-Agent, checked against the one the snapshot was
+// captured with. This is the one mistake nothing else in the arrangement can
+// catch: `fonts.googleapis.com` negotiates on the UA behind a BYTE IDENTICAL
+// url. Measured on the real endpoint, same request: this Chromium's UA gets 18
+// woff2 files split by unicode-range, 215.6 KB, while a bare fetch with no UA
+// override gets 9 TTF files with no subsetting, 844.9 KB. That is a different
+// font programme, not a smaller one, and comparing the url cannot see it.
+{
+  const uaCtx = await browser.newContext();
+  const uaPage = await uaCtx.newPage();
+  const userAgent = await uaPage.evaluate(() => navigator.userAgent);
+  await uaCtx.close();
+  // Through the shared module, so the message has ONE home. An earlier version
+  // re-implemented the comparison here while `loadSnapshot` carried a
+  // near-identical copy that no caller ever reached, so the tested branch and
+  // the shipped branch were different code.
+  try {
+    assertCapturedWith(fontSnapshot.manifest, userAgent);
+  } catch (e) {
+    await browser.close();
+    server.close();
+    console.error(
+      `FAILED: the font snapshot is present and wrong.\n  ${e.message}`,
+    );
+    process.exit(1);
+  }
+}
+
+// How many stylesheet responses each context REWROTE, and how many the browser
+// actually SAW. Two independent recorders, compared at the end.
+//
+// A bare "no request left the origin" assertion cannot carry this on its own:
+// with the faces served locally, zero outbound font requests is the EXPECTED
+// steady state, so it reads identically to "the interception never ran", "this
+// context was never routed", and "no stylesheet loaded at all". That is an
+// absence with no live recorder, which is a defect this repository has shipped
+// more than once.
+//
+// `>= 1` per context would not do either: it passes when eight of nine page
+// loads silently bypassed the route. Counting SEEN separately, from the page's
+// own `response` event rather than from inside the route handler, is what makes
+// the comparison mean something: a load that missed the route still produces a
+// seen stylesheet with no matching rewrite.
+const fontRouting = new Map();
+
+/**
+ * ONE definition of "this request is out of scope", used by the route's abort
+ * arm, the `request` recorder and the `requestfailed` collector.
+ *
+ * Two things were wrong before it existed. The test was `url.startsWith(base)`,
+ * and a serialised-string prefix is not an origin: under TARGET_BASE, where the
+ * base is a real host, `https://app.example.com.evil.com/x.woff2` satisfies it,
+ * so the request skips the abort AND is recorded by neither witness. The
+ * two-recorder design was sharing one flawed predicate. And the exemptions
+ * disagreed between the arms: `blob:` and `chrome-extension:` were exempt from
+ * the recorder but not from the abort, so a routed `blob:` was aborted with zero
+ * evidence anywhere. The photo preview in this app renders
+ * `URL.createObjectURL(file)`, so that is real traffic on a measured page.
+ */
+const BASE_ORIGIN = (() => {
+  try {
+    return new URL(base).origin;
+  } catch {
+    return null;
+  }
+})();
+
+/** Schemes that never leave the machine and are nobody's business here. */
+const LOCAL_SCHEMES = [
+  "data:",
+  "about:",
+  "blob:",
+  "chrome-extension:",
+  "chrome:",
+];
+
+function isOutOfScope(url) {
+  if (LOCAL_SCHEMES.some((scheme) => url.startsWith(scheme))) return false;
+  try {
+    return new URL(url).origin !== BASE_ORIGIN;
+  } catch {
+    // An unparseable url is out of scope by definition: nothing here can serve
+    // it and nothing should let it through unexamined.
+    return true;
+  }
+}
+
+/**
+ * Off-origin hosts this run is allowed to reach for, named explicitly.
+ *
+ * CLOSED BY DEFAULT: with nothing set, EVERY off-origin request fails the run.
+ *
+ * An earlier version decided by playwright's resource type, failing only a
+ * `font` or a `stylesheet` and merely printing the rest. That is a claim about
+ * the transport rather than about what the bytes become: a face fetched with
+ * `fetch` and installed through the `FontFace` constructor reports as `fetch`,
+ * so the one thing this exists to catch could land in the bucket that is only
+ * printed.
+ *
+ * The exception it existed for is real, which is why there is an escape hatch
+ * rather than no allowance at all. Under TARGET_BASE the deployed bundle
+ * initialises error monitoring when its DSN is configured, and `render.yaml`
+ * does set `VITE_SENTRY_DSN` on the static site, so it posts to an ingest host
+ * that has nothing to do with the typeface. Naming that host is a deliberate and
+ * visible act rather than a category the code decides for itself.
+ *
+ * Everything off-origin is ABORTED either way. This only decides the verdict.
+ */
+const ALLOWED_OFF_ORIGIN = new Set(
+  (process.env.MOBILE_GATE_ALLOWED_OFF_ORIGIN ?? "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean),
+);
+
+function isAllowedOffOrigin(url) {
+  try {
+    return ALLOWED_OFF_ORIGIN.has(new URL(url).host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A request for a face out of the snapshot.
+ *
+ * The PATHNAME, not the whole url. `url.includes(FONT_MOUNT)` also matches a url
+ * that merely carries the string in its query, which would be diverted into the
+ * face arm and aborted as a missing face while the asset collector deliberately
+ * ignores anything containing the mount.
+ */
+function isFontMount(url) {
+  try {
+    return new URL(url).pathname.startsWith(`${FONT_MOUNT}/`);
+  } catch {
+    return false;
+  }
+}
+
+// Asset failures from EVERY page in every context.
+//
+// The original collector further down is attached to `page` alone, so the six
+// secondary pages and the desktop harness have none: a same-origin stylesheet
+// could 404 on any of them and never reach an assertion. That hole predates this
+// change, but the snapshot mechanism's entire surface is those pages, so leaving
+// it would mean the mechanism's own failures land in an array nobody reads.
+// Declared before `installFontSnapshot` because that is where it is filled, and a
+// `const` referenced by a listener that fires earlier would throw on the
+// temporal dead zone rather than collect anything.
+const crossPageAssetFailures = [];
+
+// The primary page, for the "its own collector already has this" exclusions
+// below. A `let` declared HERE rather than a read of the `const page` 250 lines
+// down, for the same temporal-dead-zone reason as the array above: these
+// listeners are attached before that binding is initialised, and the margin is
+// one request wide. If a page were ever added above it, or `newPage()` ever
+// produced traffic, the read would throw inside an event handler and surface as
+// an unhandled rejection rather than as a gate failure.
+let primaryPage = null;
+
+/**
+ * The app stylesheet, rewritten, fetched ONCE and kept.
+ *
+ * Read outside the browser rather than with `route.fetch()`. Both work; this one
+ * keeps the browser's CSS parser off the path of a response that is only ever
+ * meant to reach this script, and it costs one read instead of thirteen.
+ *
+ * Keeping the result matters on its own: the app loads this stylesheet 13 times
+ * in one run, and recomputing a 131 KB rewrite each time is pure waste.
+ */
+const preparedStylesheets = new Map();
+function prepareStylesheet(url, { mount } = {}) {
+  const key = `${url}|${mount ?? ""}`;
+  // The PROMISE is memoised, not the resolved value. Storing the value leaves a
+  // window between the first await and the first write in which concurrent
+  // callers all miss the cache, so under TARGET_BASE every one of them performs
+  // its own fetch and its own 131 KB rewrite, and the docstring above is false in
+  // the one mode where the read is expensive.
+  if (!preparedStylesheets.has(key)) {
+    preparedStylesheets.set(key, prepareStylesheetOnce(url, mount));
+  }
+  return preparedStylesheets.get(key);
+}
+
+async function prepareStylesheetOnce(url, mount) {
+  let source = null;
+  if (process.env.TARGET_BASE) {
+    // Outside the browser, for the deployed-bundle mode. `redirect: "error"`
+    // because a same-origin css url that redirects to a CDN would otherwise be
+    // fetched off-origin here and reported as a same-origin fulfilled response,
+    // with the "nothing left the target origin" assertion still green. Bounded,
+    // because a hung fetch inside a route handler hangs the whole run with no
+    // message.
+    const res = await fetch(url, {
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => null);
+    if (res?.ok) source = await res.text().catch(() => null);
+  } else {
+    // THROUGH THE SERVER'S OWN RESOLVER, not a second copy of it. `resolveFile`
+    // already decodes the percent encoding, clamps a malformed sequence rather
+    // than throwing, refuses a sibling directory whose name merely begins with
+    // the same characters, and repeats the containment decision on the paths the
+    // filesystem actually resolves to, so a symlink cannot walk out. A
+    // hand-rolled `startsWith` here disagreed with it on all four counts, and
+    // the harness would then have measured css the app server would never serve.
+    const { file, clamped } = resolveFile(DIST, new URL(url).pathname);
+    // `clamped` is the containment refusal. An unknown path is NOT clamped: it
+    // falls through to the app shell, which for a `.css` request means HTML
+    // dressed as a stylesheet, so the extension is checked too.
+    if (!clamped && path.extname(file) === ".css") {
+      source = fs.readFileSync(file, "utf8");
+    }
+  }
+  if (source === null) return null;
+
+  // Matched by CONTENT, never by filename. The built name is hashed
+  // (`index-DJYIQqqh.css`) and changes on every content change, so a filename
+  // match would silently stop matching after any rebuild and the whole
+  // mechanism would quietly do nothing.
+  if (!readImportUrl(source)) return { rewritten: false, body: source };
+  // A rewrite REFUSAL is a failure of this mechanism, and the caller already has
+  // one shape for that. `rewriteStylesheet` throws for two reasons besides the
+  // absent import: a face url the captured stylesheet does not reference, and a
+  // third-party host surviving into the result. Letting either escape rejects
+  // inside a route handler, so the request is never resolved, the reason is lost,
+  // and the memoised promise re-throws on every later load of the same
+  // stylesheet. Caught here, it lands in `stats.unprepared` with the url and the
+  // reason, aborts the request and fails the run.
+  try {
+    return {
+      rewritten: true,
+      body: rewriteStylesheet(source, {
+        importUrl: fontSnapshot.importUrl,
+        stylesheet: fontSnapshot.stylesheet,
+        faceUrls: [...fontSnapshot.faces.keys()],
+        ...(mount ? { mount } : {}),
+      }),
+    };
+  } catch (e) {
+    if (!(e instanceof FontSnapshotError)) throw e;
+    return { rewritten: false, body: null, reason: e.message.split("\n")[0] };
+  }
+}
+
+/**
+ * Serve the app's typeface from this origin, for every page in a context.
+ *
+ * Installed at CONTEXT scope and BEFORE any page exists, which matters twice
+ * over. Every other route in this file is page-scoped, so a page-scoped version
+ * here would miss the six secondary pages; and this gate has TWO contexts, the
+ * second one created 3800 lines further down for the desktop harness. That
+ * second context is the trap: its assertions read fills and heights, both of
+ * which are font-independent, so a desktop context with no typeface at all
+ * measures GREEN. Verified by probe: a context route does reach pages created
+ * after it, and it does intercept the stylesheet subresource of an
+ * `about:blank` document produced by `setContent`, which is how both harnesses
+ * are built.
+ */
+async function installFontSnapshot(context, label) {
+  const stats = {
+    label,
+    rewritten: 0,
+    seen: 0,
+    passedThrough: 0,
+    facesServed: 0,
+    offOrigin: [],
+    offOriginOther: [],
+    unprepared: [],
+  };
+  fontRouting.set(label, stats);
+
+  // Attached through the context's own `page` event rather than to each page by
+  // hand, so a page added to this file later is covered without anybody
+  // remembering to. That is the same failure this helper exists to fix.
+  context.on("page", (p) => {
+    p.on("response", (r) => {
+      const u = r.url();
+      if (!isOutOfScope(u) && new URL(u).pathname.endsWith(".css"))
+        stats.seen++;
+      // Same exclusions as the original collector: /api/** is fulfilled by the
+      // route handler and the login section provokes a 401 on purpose, so
+      // neither is an asset that failed to arrive.
+      //
+      // `p !== page` because the original page already carries its own collector
+      // pair from before this change. Without the exclusion every failure on the
+      // busiest page is recorded twice, and the label prefix stops the `Set`
+      // below from collapsing them, so the printed count doubles.
+      if (p !== primaryPage && r.status() >= 400 && !u.includes("/api/")) {
+        crossPageAssetFailures.push(`${label}: ${r.status()} ${u}`);
+      }
+    });
+    // OFF-ORIGIN REQUESTS ARE RECORDED HERE, not only in the route's abort arm.
+    //
+    // Recording inside the arm that aborts makes the record and the guard the
+    // same line, so deleting the guard deletes the evidence: nothing leaves the
+    // origin, nothing is recorded, and "no request left the target origin"
+    // passes while every face comes from Google. This listener records
+    // independently of whether anything aborts, which is the same two-recorder
+    // shape as `rewritten` against `seen` below.
+    p.on("request", (req) => {
+      const u = req.url();
+      if (!isOutOfScope(u)) return;
+      const record = `${u} <- ${req.resourceType()} asked for by ${req.frame()?.url() ?? "unknown frame"}`;
+      if (isAllowedOffOrigin(u)) stats.offOriginOther.push(record);
+      else stats.offOrigin.push(record);
+    });
+
+    // The network-layer half. A blocked or refused request never fires a
+    // `response` event at all, which is precisely the shape this gate is exposed
+    // to now that the off-origin guard aborts.
+    p.on("requestfailed", (req) => {
+      const u = req.url();
+      if (p === primaryPage) return; // its own collector already has this
+      if (u.includes("/api/")) return;
+      // An abort by the off-origin guard is reported by its own check, with the
+      // url. Counting it here too would report one defect twice and make the
+      // asset assertion fire for something that is not a missing asset.
+      if (isFontMount(u) || isOutOfScope(u)) return;
+      crossPageAssetFailures.push(
+        `${label}: ${req.failure()?.errorText ?? "request failed"} ${u}`,
+      );
+    });
+  });
+
+  await context.route("**/*", async (route) => {
+    const url = route.request().url();
+
+    // The origin check comes FIRST, so nothing off-origin can be diverted into
+    // an arm below by carrying the right string in its path.
+    //
+    // WITHIN THIS HANDLER everything out of scope is aborted, and the recorder
+    // above decides whether that fails the run. Not "globally": playwright gives
+    // page routes precedence over context routes, so the six page-scoped
+    // `**/api/**` handlers elsewhere in this file are consulted first and would
+    // fulfil a matching url whatever its origin. Nothing off-origin matches that
+    // pattern today, because this app's api is same-origin, but the claim is
+    // about this handler rather than about every request the run makes.
+    if (isOutOfScope(url)) {
+      // Recorded by the `request` listener above, not here, so that deleting
+      // this abort cannot also delete the evidence that it was needed.
+      if (process.env.FONT_DEBUG) {
+        console.error(
+          `[off-origin] type=${route.request().resourceType()} frame=${route.request().frame()?.url()}`,
+        );
+      }
+      return route.abort("blockedbyclient");
+    }
+
+    // The faces themselves, from the snapshot in memory. An allowlist: `wanted`
+    // is matched against the names the snapshot actually holds, so no arbitrary
+    // file is reachable through this arm.
+    //
+    // Synthetic same-origin urls rather than `data:` urls embedded in the
+    // stylesheet, deliberately. A deployed host can carry `font-src 'self'`,
+    // which rejects `data:` fonts and lands us back on the fallback, and
+    // TARGET_BASE points these same assertions at that host. It also avoids
+    // base64 inflating 215.6 KB to about 290 KB on every stylesheet response.
+    if (isFontMount(url)) {
+      const wanted = path.basename(new URL(url).pathname);
+      const face = [...fontSnapshot.faces.values()].find(
+        (f) => localName(f.url) === wanted,
+      );
+      if (!face) {
+        stats.unprepared.push(`snapshot has no face for ${wanted}`);
+        return route.abort("blockedbyclient");
+      }
+      stats.facesServed++;
+      return route.fulfill({
+        status: 200,
+        contentType: "font/woff2",
+        body: face.bytes,
+      });
+    }
+
+    if (new URL(url).pathname.endsWith(".css")) {
+      const prepared = await prepareStylesheet(url);
+      // NOT `route.continue()`. Passing an unpreparable stylesheet through hands
+      // the browser the original, import and all, and the run then measures the
+      // fallback while every counter here still reads clean. A stylesheet this
+      // mechanism cannot prepare is a failure of the mechanism.
+      if (!prepared) {
+        stats.unprepared.push(url);
+        return route.abort("blockedbyclient");
+      }
+      if (prepared.body === null) {
+        stats.unprepared.push(`${url}: ${prepared.reason}`);
+        return route.abort("blockedbyclient");
+      }
+      if (prepared.rewritten) stats.rewritten++;
+      else stats.passedThrough++;
+      // Fresh headers, deliberately. The upstream response may be compressed,
+      // and copying its `content-encoding` or `content-length` onto a decoded,
+      // rewritten body describes bytes that are not there.
+      if (process.env.FONT_DEBUG) {
+        console.error(
+          `[css ${label}] rewritten=${prepared.rewritten} bytes=${prepared.body.length} url=${url} frame=${route.request().frame()?.url()}`,
+        );
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "text/css",
+        body: prepared.body,
+      });
+    }
+
+    // `fallback`, not `continue`. Playwright specifies that `continue()` sends
+    // the request immediately without consulting any other handler, while
+    // `fallback()` passes it to the next matching one. This handler matches
+    // everything, so `continue` here would shadow any handler registered before
+    // it; `fallback` defers to the next handler and then to the network,
+    // leaving a request this mechanism has no business in untouched.
+    return route.fallback();
+  });
+}
+
 const ctx = await browser.newContext({
   viewport: VIEWPORT,
   deviceScaleFactor: 2,
   isMobile: true,
   hasTouch: true,
+  // So a service worker added to this app later cannot serve a stylesheet from
+  // its own cache and bypass the routing above.
+  serviceWorkers: "block",
 });
+await installFontSnapshot(ctx, "mobile");
 const page = await ctx.newPage();
+primaryPage = page;
 // The dropzone click handler opens a real file chooser, and the focus-ring
 // section clicks it on purpose. Headless Chromium has no dialog to show, so
 // this costs nothing today; without it, anyone who flips `headless: false` to
@@ -553,6 +1074,12 @@ page.on("response", (r) => {
 page.on("requestfailed", (req) => {
   const url = req.url();
   if (url.includes("/api/")) return;
+  // The same two exclusions the cross-page collector carries. Without them every
+  // request the off-origin guard deliberately aborts lands here as a missing
+  // asset and fails this check for something that is not one, which is the
+  // outcome the newer collector's own comment argues against. One shared pair of
+  // predicates rather than two lists that can drift.
+  if (isFontMount(url) || isOutOfScope(url)) return;
   assetFailures.push(`${req.failure()?.errorText ?? "request failed"} ${url}`);
 });
 
@@ -3960,25 +4487,6 @@ const PRESS_FLOOR = 1.2;
 // nothing fails instead of passing on a technicality.
 const HOVER_FLOOR = 1.08;
 
-// BUTTON-HARNESS-START
-// The drift guard in `src/components/interaction-feedback.test.ts` slices the
-// file between these two markers and matches only inside. It used to match the
-// whole file, which was silently disarmed the moment a second harness elsewhere
-// happened to contain the same tokens: a `min-h-11` written for the select
-// separation harness satisfied a claim about the button harness, and deleting
-// the real ones stayed green. Keep the markers.
-const VARIANT_CLASSES = {
-  default: "bg-primary text-primary-foreground border border-primary-border",
-  destructive:
-    "bg-destructive text-destructive-foreground shadow-sm border border-destructive-border",
-  outline:
-    "border [border-color:var(--button-outline)] shadow-xs active:shadow-none",
-  secondary:
-    "border bg-secondary text-secondary-foreground border border-secondary-border",
-  ghost: "border border-transparent",
-  link: "text-primary underline-offset-4 hover:underline [--elevate-1:0] [--elevate-2:0]",
-};
-
 // A harness page rather than the app itself. Two of the six variants are not
 // reachable by driving the UI: `secondary` has no call site at all and
 // `default` only implicit ones, so "walk the app and tap things" cannot cover
@@ -4002,13 +4510,71 @@ if (!cssHref) {
   );
 }
 
+// THE HARNESS GETS THE STYLESHEET INLINE, NOT THROUGH A LINK, and that is the
+// second half of making this check font-deterministic.
+//
+// Measured: with the link, the harness stylesheet request never reached the route
+// at all. Thirteen requests were intercepted and rewritten on this page, none of
+// them from the harness document, and the harness ended up with the ORIGINAL
+// stylesheet, `@import` and all, from the browser's own cache. It then asked
+// Google for the typeface, was refused by the origin guard, and painted
+// Liberation Sans while every counter still read clean.
+//
+// Inlining removes the request, so there is nothing to cache and nothing to
+// intercept. It keeps the property the link was there for, because these are the
+// SHIPPED bytes rather than a hand-written copy: the same prepared body the route
+// serves to the app pages.
+//
+// The font urls have to be ABSOLUTE here. Inside a `<style>` on an `about:blank`
+// document a root-relative `url(/...)` resolves against nothing.
+const harnessCss = await prepareStylesheet(new URL(cssHref, base).href, {
+  mount: `${base}${FONT_MOUNT}`,
+});
+// `.rewritten`, not merely truthy. `prepareStylesheet` returns a pass-through
+// when the body it read carries no font import, and a 200 that is not the
+// stylesheet is exactly that: under TARGET_BASE a single-page-app fallback
+// answers 200 with index.html for a missing asset, so `harnessStyle` would be
+// `<style>` wrapped around HTML, both harnesses would render unstyled, and every
+// press and hover contrast would read 1.000 as a false PRODUCT failure. The
+// counters cannot see it, because the harnesses take their stylesheet inline and
+// never touch the route.
+if (!harnessCss || !harnessCss.rewritten) {
+  throw new Error(
+    "could not prepare the built stylesheet for the interaction harness" +
+      (harnessCss
+        ? ": the response carried no font import, so it is not the app stylesheet."
+        : ": nothing readable at that url.") +
+      " The harness would render unstyled and report every state as unchanged.",
+  );
+}
+const harnessStyle = `<style>${harnessCss.body}</style>`;
+
+// BUTTON-HARNESS-START
+// The drift guard in `src/components/interaction-feedback.test.ts` slices the
+// file between these two markers and matches only inside. It used to match the
+// whole file, which was silently disarmed the moment a second harness elsewhere
+// happened to contain the same tokens: a `min-h-11` written for the select
+// separation harness satisfied a claim about the button harness, and deleting
+// the real ones stayed green. Keep the markers.
+const VARIANT_CLASSES = {
+  default: "bg-primary text-primary-foreground border border-primary-border",
+  destructive:
+    "bg-destructive text-destructive-foreground shadow-sm border border-destructive-border",
+  outline:
+    "border [border-color:var(--button-outline)] shadow-xs active:shadow-none",
+  secondary:
+    "border bg-secondary text-secondary-foreground border border-secondary-border",
+  ghost: "border border-transparent",
+  link: "text-primary underline-offset-4 hover:underline [--elevate-1:0] [--elevate-2:0]",
+};
+
 // Absolute, not the relative href the app uses. `setContent` leaves the page on
 // about:blank, so a relative stylesheet resolves against nothing and the page
 // renders unstyled. That failure is quiet in the worst way: every contrast reads
 // 1.000, which looks exactly like "the feature is broken" rather than "the test
 // harness never loaded any CSS".
 const harness = `<!doctype html><html><head>
-<link rel="stylesheet" href="${new URL(cssHref, base).href}"></head>
+${harnessStyle}</head>
 <body style="margin:0;background:hsl(210 10% 96%)">
 <div style="padding:16px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
 ${Object.entries(VARIANT_CLASSES)
@@ -4055,7 +4621,11 @@ ${Object.entries(VARIANT_CLASSES)
  */
 async function paintedTextContrast(target, selector) {
   const box = await target.locator(selector).boundingBox();
-  if (!box || box.width < 16 || box.height < 16) return null;
+  if (!box || box.width < 16 || box.height < 16) {
+    if (process.env.FONT_DEBUG)
+      console.error(`[ptc] ${selector} NO BOX ${JSON.stringify(box)}`);
+    return null;
+  }
 
   const relLum = ([r, g, b]) => {
     const f = (c) => {
@@ -4104,7 +4674,27 @@ async function paintedTextContrast(target, selector) {
   // text is invisible". Returning it as a number makes a broken probe
   // indistinguishable from a real contrast failure. The caller reports "not
   // measured", which is a demand to fix the probe rather than the panel.
-  if (best < 0.0005) return null;
+  if (best < 0.0005) {
+    if (process.env.FONT_DEBUG) {
+      console.error(
+        `[ptc] ${selector} UNIFORM best=${best} box=${JSON.stringify(box)} ground=${JSON.stringify(ground)}`,
+      );
+    }
+    return null;
+  }
+
+  // AFTER the sampling, never before it. Recorded here rather than at each call
+  // site so every glyph measurement in this file is covered, and one added later
+  // is covered without anybody remembering to.
+  //
+  // The ordering is not taste. With this call ahead of the grid, four panel
+  // measurements came back "not measured", which means every sample matched the
+  // ground: enabling the DOM and CSS agents on a fresh session immediately
+  // before sampling perturbs what gets sampled. That is the probe reporting a
+  // product defect that does not exist, which is the exact failure mode the
+  // "null rather than 1.000" rule above exists to prevent.
+  recordPaintedFace("app", selector, await platformFontsFor(target, selector));
+
   return ratioOf(ground, furthest);
 }
 
@@ -4226,10 +4816,34 @@ async function readButton(target, cdp, root, id, pseudos) {
   // border and its antialiased edge. Sampling near the top edge instead cost
   // `destructive` 0.15 of measured contrast and would have set the floor from
   // an artifact.
-  const fill = await pixelAt(target, selector, 0.06, 0.5);
-  const label = await pixelAt(target, selector, 0.5, 0.5);
-  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
-  return { fill, label };
+  try {
+    const fill = await pixelAt(target, selector, 0.06, 0.5);
+    const label = await pixelAt(target, selector, 0.5, 0.5);
+    // The `label` pixel above IS a glyph sample, so the face that painted it is
+    // recorded here too. The session and the nodeId are already in hand, so this
+    // costs one protocol call rather than a new session.
+    const { fonts } = await cdp.send("CSS.getPlatformFontsForNode", { nodeId });
+    recordPaintedFace("harness", `${targetLabel(target)} ${selector}`, fonts);
+    return { fill, label };
+  } finally {
+    // In a `finally`, matching `measurePressedWayBack`. Without it a throw in any
+    // of the four awaits above leaves the control stuck in hover and active for
+    // the rest of the run, and every later measurement of it is wrong. That
+    // pattern was already established elsewhere in this file after a review bot
+    // raised it; this path is where it was missing.
+    await cdp
+      .send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] })
+      .catch(() => {});
+  }
+}
+
+/**
+ * Which of the two harness contexts a measurement came from, for the failure
+ * detail. Not async: an await inside a forced pseudo state is an extra window in
+ * which a throw would leave the control stuck.
+ */
+function targetLabel(target) {
+  return target.viewportSize()?.width === VIEWPORT.width ? "mobile" : "desktop";
 }
 
 async function measureAll(target, label) {
@@ -4254,6 +4868,10 @@ async function measureAll(target, label) {
 }
 
 await page.setContent(harness, { waitUntil: "networkidle" });
+// See the note on the desktop harness: with the stylesheet fulfilled from memory
+// and no font request going out, `networkidle` resolves before layout has
+// necessarily settled.
+await page.evaluate(() => document.fonts.ready);
 const onPhone = await measureAll(page, "touch, hover: none");
 
 const tinted = Object.keys(VARIANT_CLASSES).filter((v) => v !== "link");
@@ -4292,9 +4910,23 @@ for (const id of ["disabled", "aria"]) {
 // stylesheet with the utilities deleted.
 const desktopCtx = await browser.newContext({
   viewport: { width: 1280, height: 800 },
+  serviceWorkers: "block",
 });
+// The second context, and the reason `installFontSnapshot` takes a context at
+// all. Without this line the desktop half fetches the unrewritten stylesheet
+// from Google on every run, the "nothing left the origin" claim is false, and
+// the flake is not removed but relocated to the half nobody measures: every
+// assertion below reads a FILL or a HEIGHT, both of which are font-independent,
+// so a desktop context with no typeface measures green.
+await installFontSnapshot(desktopCtx, "desktop");
 const desktop = await desktopCtx.newPage();
 await desktop.setContent(harness, { waitUntil: "networkidle" });
+// `networkidle` changes meaning once the stylesheet is fulfilled from memory and
+// no font request goes out: it resolves earlier, and layout can still be
+// settling when the first box is measured. `document.fonts.ready` is a different
+// instrument and a legitimate one, unlike `document.fonts.check`, which was
+// measured returning true with the typeface entirely absent.
+await desktop.evaluate(() => document.fonts.ready);
 const onDesktop = await measureAll(desktop, "pointer, hover: hover");
 
 for (const v of tinted) {
@@ -4363,7 +4995,7 @@ await desktopCtx.close();
 console.log("\n-- dropdown row separation --");
 
 const sepHarness = `<!doctype html><html><head>
-<link rel="stylesheet" href="${new URL(cssHref, base).href}"></head>
+${harnessStyle}</head>
 <body style="margin:0">
 <div id="flat" data-radix-select-viewport class="p-2 [&_[role=option]+[role=option]]:mt-2">
   <div role="option" class="min-h-11 flex items-center">Ready</div>
@@ -4379,6 +5011,10 @@ const sepHarness = `<!doctype html><html><head>
 </body></html>`;
 
 await page.setContent(sepHarness);
+// The other two harnesses wait, and so does this one. Its numbers happen not to
+// be face-sensitive today, because the height is floored by a minimum and the
+// pitch comes from a margin, but relying on that is relying on luck.
+await page.evaluate(() => document.fonts.ready);
 for (const shape of ["flat", "grouped"]) {
   const boxes = await page
     .locator(`#${shape} [role="option"]`)
@@ -4406,6 +5042,229 @@ check(
   "the group label does not collect the row margin",
   labelTop === "0px",
   `(margin-top: ${labelTop})`,
+);
+
+// ---------------------------------------------------------------------------
+// The typeface snapshot, asserted. Each check below exists because the others
+// cannot carry it.
+console.log("\n-- the typeface the floors were measured against --");
+
+// 0. A LIVE CONTROL FOR THE OFF-ORIGIN RECORDER, deliberately first.
+//
+// Everything below reports that nothing left the origin, and in a healthy run
+// that is an ABSENCE: no page asks for anything off-origin, so the assertion
+// reads identically whether the recorder works, was never attached, or was
+// attached to a page that does not exist. This file already applies that
+// argument to the painted-face check and to the stylesheet counters, and left
+// this one resting on an inference: that `installFontSnapshot` is awaited before
+// `newPage()` in both contexts. Nothing guarded that ordering.
+//
+// So one off-origin request is made ON PURPOSE and the recorder is required to
+// have seen it. The request never leaves: the route aborts it, which is the
+// other half being proven at the same time. The record is then removed, so the
+// assertions below still measure only what the app did.
+{
+  const control = "https://off-origin-control.invalid/probe.woff2";
+  const stats = fontRouting.get("mobile");
+  const before = stats.offOrigin.length;
+  // The REASON it failed, not merely that it failed. A host that does not
+  // resolve fails on its own, so "the fetch threw" would pass with the abort
+  // deleted. `ERR_BLOCKED_BY_CLIENT` is what the route's own abort produces and
+  // nothing else here does, which is what makes this prove the abort too.
+  //
+  // AWAITED, not inferred from the in-page fetch settling. `page.evaluate`
+  // resolves when the fetch rejects inside the page, and nothing guarantees the
+  // `requestfailed` event has reached this process by then, so reading the
+  // variable one statement later drops a late event and fails the control
+  // intermittently. The listener is removed in a `finally` so a timeout does not
+  // leave it attached for the rest of the run.
+  let controlFailure = null;
+  let resolveFailure;
+  const failureSeen = new Promise((r) => {
+    resolveFailure = r;
+  });
+  const noteControl = (req) => {
+    if (req.url() !== control) return;
+    controlFailure = req.failure()?.errorText ?? "";
+    resolveFailure();
+  };
+  let failureTimeout;
+  page.on("requestfailed", noteControl);
+  try {
+    await page
+      .evaluate((u) => fetch(u).catch(() => null), control)
+      .catch(() => null);
+    await Promise.race([
+      failureSeen,
+      new Promise((r) => {
+        failureTimeout = setTimeout(r, 10_000);
+      }),
+    ]);
+  } finally {
+    // Cleared whichever side of the race won: a pending timer holds the event
+    // loop open, and this gate's exit code is the whole point of it.
+    clearTimeout(failureTimeout);
+    page.off("requestfailed", noteControl);
+  }
+
+  const seenIt = stats.offOrigin.some((r) => r.startsWith(control));
+  check(
+    "a deliberate off-origin request is recorded, and blocked by this gate",
+    stats.offOrigin.length === before + 1 &&
+      seenIt &&
+      (controlFailure ?? "").includes("ERR_BLOCKED_BY_CLIENT"),
+    `recorded ${stats.offOrigin.length - before} of 1, failure was ${controlFailure ?? "(none seen)"}`,
+  );
+  // Removed by identity, not by truncating to `before`: truncation would also
+  // discard a real off-origin request that arrived while this one was in flight.
+  const at = stats.offOrigin.findIndex((r) => r.startsWith(control));
+  if (at !== -1) stats.offOrigin.splice(at, 1);
+}
+
+// 1. A LIVE NEGATIVE CONTROL. Injected by script rather than into the harness
+// markup, so it stays outside the BUTTON-HARNESS markers that
+// interaction-feedback.test.ts slices between; that guard has already been
+// disarmed once by a second harness appearing inside its range.
+//
+// Without this, a CDP call that begins returning a stale or empty result reads
+// as a pass on every node, and the assertion above becomes agreeable rather than
+// live. It is the same reason the hover section runs a desktop context: a
+// negative with no live recorder measures nothing.
+// On the mobile page, not the desktop one: `desktopCtx` is closed by code that
+// already existed, well before this section runs.
+await page.evaluate(() => {
+  const el = document.createElement("p");
+  el.id = "font-negative-control";
+  el.style.fontFamily = '"No Such Family Anywhere", monospace';
+  el.textContent = "control";
+  document.body.appendChild(el);
+});
+// Laid out before it is asked about. `CSS.getPlatformFontsForNode` reports the
+// faces that PAINTED a node, so a node appended and queried in the same tick can
+// answer with an empty list, which this check reads as "the probe could not
+// resolve it" and fails. Observed once during a mutation run. Reading a bounding
+// box forces layout, which is what makes the answer deterministic.
+await page.locator("#font-negative-control").boundingBox();
+const controlFonts = await platformFontsFor(page, "#font-negative-control");
+const controlVerdict = paintedFaceVerdict(
+  controlFonts ?? [],
+  familiesIn(fontSnapshot.importUrl),
+);
+check(
+  "the painted-face check can still tell a fallback apart from the real thing",
+  controlVerdict.measured === true && controlVerdict.ok === false,
+  `control reported ${JSON.stringify(controlFonts)}`,
+);
+
+// 2. EVERY glyph sampled this run was painted in the app's own typeface.
+//
+// `.some(isCustomFont)` is the tempting form and it passes the case that
+// matters. Probed across three states: a complete face reports ONE custom
+// record, no face reports ONE fallback record, and an INCOMPLETE face reports
+// TWO, one custom for the glyphs it holds and one fallback for the rest. A
+// partial snapshot is exactly the third, so the requirement is that every record
+// on the node is custom and in an expected family.
+const wrongFace = paintedFaces.filter((f) => f.measured && !f.ok);
+const unmeasured = paintedFaces.filter((f) => !f.measured);
+check(
+  `every glyph sampled was painted in the app's own typeface (${paintedFaces.length} nodes)`,
+  paintedFaces.length > 0 && wrongFace.length === 0,
+  wrongFace.map((f) => `${f.where}: ${f.why}`).join(" | "),
+);
+// A probe that could not resolve its node is NOT a wrong typeface, and reporting
+// it as one would be this file's own "null rather than 1.000" rule broken. It is
+// still a failure, because a check that measured nothing proves nothing.
+check(
+  "every painted-face probe resolved the node it was asked about",
+  unmeasured.length === 0,
+  unmeasured.map((f) => `${f.where}: ${f.why}`).join(" | "),
+);
+
+// PER-SURFACE FLOORS, because a single total cannot carry this.
+//
+// Roughly nine tenths of the records come from the two synthetic harnesses, whose
+// stylesheet is inlined and never travels the route at all. Only SIX come from
+// real app pages: four `paintedTextContrast` call sites and two
+// `measurePressedWayBack` calls. Each of those returns early on a small box or a
+// uniform sample, which this file treats as a legitimate "not measured", so they
+// could silently stop recording while a global `> 0` stayed green on harness
+// nodes alone.
+//
+// The app floor is the number a full run produces, not a fraction of it. A floor
+// of four would let both not-found probes disappear and still pass, which is the
+// same `>= 1` weakness one size up.
+const bySurface = (name) =>
+  paintedFaces.filter((f) => f.surface === name).length;
+const APP_PAGE_FLOOR = 6;
+const HARNESS_FLOOR = 30;
+check(
+  `glyphs were sampled on both surfaces (app ${bySurface("app")}, harness ${bySurface("harness")})`,
+  bySurface("app") >= APP_PAGE_FLOOR && bySurface("harness") >= HARNESS_FLOOR,
+  `floors are app >= ${APP_PAGE_FLOOR}, harness >= ${HARNESS_FLOOR}; a drop means a call site stopped recording`,
+);
+
+// 3. Both recorders agree, per context.
+//
+// `seen` is counted from each page's own `response` event and `rewritten` from
+// inside the route handler, so they are independent. A page load that bypassed
+// the route produces a seen stylesheet with no matching rewrite. An exact
+// equality rather than `>= 1`, because `>= 1` passes when eight of nine loads
+// silently missed.
+for (const stats of fontRouting.values()) {
+  // Closed by default: anything off-origin fails unless its host was named in
+  // MOBILE_GATE_ALLOWED_OFF_ORIGIN. Nothing leaves the origin either way.
+  check(
+    `no request left the target origin (${stats.label})`,
+    stats.offOrigin.length === 0,
+    stats.offOrigin.join(", "),
+  );
+  if (stats.offOriginOther.length) {
+    console.log(
+      `  note (${stats.label}): ${stats.offOriginOther.length} off-origin request(s) to an explicitly allowed host were blocked, not failed: ` +
+        stats.offOriginOther.join(", "),
+    );
+  }
+  // WHAT THIS DOES AND DOES NOT ENFORCE, stated precisely, because an earlier
+  // version of this comment claimed more.
+  //
+  // `seen` is counted from each page's own response event and `rewritten` and
+  // `passedThrough` from inside the route handler, so the two sides are
+  // independent recorders: a stylesheet load that bypassed the route entirely
+  // shows up as a seen response with no matching route call. It does NOT catch a
+  // load served from the browser's memory cache, which fires no response event
+  // and no route call and so increments neither. That is not a hole this
+  // arithmetic can close, and it is why the painted-face check above exists.
+  //
+  // `rewritten + passedThrough`, not `rewritten` alone: `seen` counts every
+  // same-origin stylesheet, and a build that emits a second chunk without the
+  // font import is legitimately passed through. Comparing `rewritten` to `seen`
+  // would report that as a broken mechanism.
+  //
+  // NOT `rewritten > 0`: both harnesses take their stylesheet inline now, so a
+  // context that only renders a harness legitimately loads none. What stops a
+  // vacuous pass is `facesServed`, because a context that painted nothing from
+  // the snapshot served no face whatever its stylesheet count.
+  check(
+    `every stylesheet the ${stats.label} context loaded was served from the snapshot`,
+    stats.rewritten + stats.passedThrough === stats.seen &&
+      stats.unprepared.length === 0 &&
+      stats.facesServed > 0,
+    `rewrote ${stats.rewritten}, passed through ${stats.passedThrough}, browser saw ${stats.seen}, faces served ${stats.facesServed}` +
+      (stats.unprepared.length
+        ? `, COULD NOT PREPARE ${stats.unprepared.join(", ")}`
+        : ""),
+  );
+}
+
+// 4. The asset assertion, re-run and widened. The original is evaluated once,
+// hundreds of lines above, and BOTH harnesses load after it, so anything failing
+// during the harness phase went onto an array nobody read again. It also listens
+// on one page out of eight. This one covers every page in both contexts and runs
+// after everything has loaded.
+check(
+  `every asset every page asked for arrived (${crossPageAssetFailures.length + assetFailures.length} failures)`,
+  crossPageAssetFailures.length === 0 && assetFailures.length === 0,
+  [...new Set([...assetFailures, ...crossPageAssetFailures])].join(", "),
 );
 
 await ctx.close();

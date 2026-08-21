@@ -73,11 +73,12 @@ because it needs something deliberately absent from the repo. They are easy to
 miss precisely because nothing reminds you, so they are listed here rather than
 only in the gotchas below.
 
-| Gate                                                          | What it proves                                                                       | What it needs                        | Exit when it cannot run |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------ | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`       | Touch targets, layout and interaction feedback in a real browser                     | `PLAYWRIGHT_PACKAGE_ROOT`            | `2` (see below)         |
-| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` | The Dropbox sweeper's SQL, and the schema's delete rules, execute                    | `PGLITE_PATH`                        | `2`                     |
-| `node artifacts/api-server/scripts/projects-live-harness.mjs` | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below** | `PGLITE_PATH` + `PGLITE_SOCKET_PATH` | `2`                     |
+| Gate                                                              | What it proves                                                                        | What it needs                                       | Exit when it cannot run |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`           | Touch targets, layout and interaction feedback in a real browser                      | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `2` (see below)         |
+| `node artifacts/site-readiness/scripts/capture-font-snapshot.mjs` | Captures the typeface snapshot the browser check measures against, ONLINE and by hand | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `1`                     |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`     | The Dropbox sweeper's SQL, and the schema's delete rules, execute                     | `PGLITE_PATH`                                       | `2`                     |
+| `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**  | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
 
 **The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
 rather than by accident.** Ten consecutive runs on an idle machine: seven
@@ -382,6 +383,85 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   and the gate skips loudly when it finds none. Let playwright choose its own
   browser via `chromium.executablePath()` rather than globbing the cache: this
   machine holds several builds and launching a mismatched one segfaults.
+
+  **It measures glyphs, so it needs the app's own typeface, and it gets it from
+  a snapshot resolved from `MOBILE_GATE_FONT_ROOT`.** `src/index.css` line 1
+  imports two families from a third party and Vite keeps that import in the
+  built stylesheet, so every glyph measurement used to depend on somebody
+  else's font server. The flake measurement is recorded in the gate itself, next
+  to the asset collector, and is deliberately not restated here: two copies of
+  one count is how they end up disagreeing. Capture a snapshot with
+  `capture-font-snapshot.mjs`, into a directory OUTSIDE this repository, and the
+  gate exits `2` without one.
+
+  Five things about that arrangement are load-bearing, each measured rather than
+  reasoned:
+  - **Blocking the request and measuring the fallback is not an option.** With
+    the face absent, `destructive` pressed-label contrast falls 4.954 to 3.155
+    and `secondary` 10.564 to 4.327, both through the 4.5 floor, while all ten
+    press and hover tint numbers are byte identical because those sample the
+    button fill rather than the glyph. This gate asserts absolute floors, not a
+    golden image, so a floor measured against a face nobody is served is a floor
+    that has quietly changed meaning.
+  - **The faces are not committed, and the argument for committing is already
+    false.** The set is 18 files and 215.6 KB, both families are OFL 1.1 so the
+    licence text has to travel with them, and this repository is a deliverable.
+    The one thing committing would buy is "the gate runs on a fresh clone",
+    which it does not: it needs a machine-resolved playwright either way. What
+    IS committed is `font-snapshot.trusted.json`, the digest of the snapshot
+    manifest's CONTENT, because hashes stored inside the snapshot only prove it
+    agrees with itself. It is REQUIRED, not optional: an earlier version skipped
+    the comparison when the file was absent, so deleting one tracked file
+    disarmed the only external check while every other validation still passed.
+    The digest deliberately excludes `capturedAt` and the chromium version,
+    because hashing a timestamp would pin a capture instant rather than a set of
+    bytes, so a re-capture of identical fonts would churn a committed file and a
+    fresh checkout would be told its own snapshot is wrong. It pins
+    reproducibility, not authenticity.
+  - **The capture must launch the browser exactly as the gate does.** The
+    stylesheet response is User-Agent negotiated behind a byte-identical url:
+    this Chromium's UA gets 18 woff2 files split by unicode-range at 215.6 KB, a
+    bare fetch with no UA override gets 9 TTF files with no subsetting at
+    844.9 KB. And passing `executablePath` to `chromium.launch` CHANGES the
+    reported User-Agent on the same binary. Both scripts go through
+    `resolve-playwright.mjs` for that reason, and the gate refuses a snapshot
+    captured with a different UA.
+  - **Both harnesses take the stylesheet inline, not through a `<link>`.** With
+    a link, the harness request never reached the route at all: thirteen
+    requests were intercepted and rewritten on that page, none from the harness
+    document, and the harness ended up with the original stylesheet from the
+    browser's own cache, asked a third party for the typeface, and painted the
+    fallback while every counter still read clean. The inline copy is the same
+    prepared body the route serves, so it is still the shipped bytes.
+  - **The painted face is asserted per node, and `document.fonts.check` cannot
+    do it.** That API was measured returning `true` with the typeface entirely
+    absent. The gate reads Chromium's platform-font report instead, and requires
+    EVERY record on a sampled node to be a custom face in an expected family:
+    probed, a complete face reports one custom record, no face reports one
+    fallback record, and an INCOMPLETE face reports two, so `.some(isCustomFont)`
+    passes the case a partial snapshot produces. Weight is deliberately not
+    asserted, because Chivo arrives as one variable file and a 400 node and a
+    700 node both report "Chivo Medium". A dropped weight is covered by the
+    committed manifest digest, not by any check inside the gate, and an earlier
+    version of this bullet credited a face-count validation that does not
+    exist.
+
+  **Everything off-origin is blocked AND fails the run, unless its host is named
+  in `MOBILE_GATE_ALLOWED_OFF_ORIGIN`.** Closed by default. An earlier version
+  decided by playwright's resource type, failing only a `font` or a `stylesheet`,
+  which is a claim about the transport rather than about what the bytes become: a
+  face fetched with `fetch` and installed through `FontFace` reports as `fetch`.
+  The escape hatch exists because `TARGET_BASE` points these assertions at the
+  deployed bundle, which initialises error monitoring when its DSN is configured,
+  and `render.yaml` does set `VITE_SENTRY_DSN` on the static site. Naming that
+  host is a visible act; a category the code picks for itself is not.
+
+  The pure parts live in `scripts/font-snapshot.mjs` so vitest can reach them,
+  the same reason `serve-dist.mjs` sits next door. What vitest cannot reach is
+  whether the mechanism was actually installed on every context, so the gate
+  counts stylesheets rewritten against stylesheets the browser saw, from two
+  independent recorders, and carries a live negative control node in a family
+  that does not exist.
 
   Its interaction-feedback section reads **pixels**, not computed styles, and
   that is the point: the rejected first design for that feature changed the
