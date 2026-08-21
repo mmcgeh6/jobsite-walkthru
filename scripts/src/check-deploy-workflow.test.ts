@@ -940,6 +940,76 @@ permissions:`,
     );
   });
 
+  // A shell override can exit 0 without ever running the command, while the
+  // exact-command rule still sees the right text.
+  it("notices a custom shell that need not run the command", () => {
+    const broken = mutate(
+      "        run: node scripts/deploy-commit-guard.mjs",
+      "        shell: bash -c 'exit 0' -- {0}\n        run: node scripts/deploy-commit-guard.mjs",
+    );
+    expect(rules(broken)).toContain("the guard runs in the default shell");
+  });
+
+  // A job container's env reaches its run steps, and is a third scope.
+  it("notices guard tunables inherited from a job container", () => {
+    const broken = mutate(
+      `  deploy:
+    if: github.ref == 'refs/heads/main'`,
+      `  deploy:
+    container:
+      image: node:22
+      env:
+        DEPLOY_GUARD_TEST: '1'
+        DEPLOY_GUARD_TIMEOUT_MS: '1'
+    if: github.ref == 'refs/heads/main'`,
+    );
+    expect(rules(broken)).toContain("the guard's environment is the runner's");
+  });
+
+  // The secrets context referenced WHOLE, which matches neither of the two
+  // property spellings the earlier rule knew.
+  it.each([
+    [
+      "the workflow",
+      `name: Deploy
+permissions:`,
+      `name: Deploy
+env:
+  ALL: \${{ toJSON(secrets) }}
+permissions:`,
+      "no secret is declared workflow-wide",
+    ],
+    [
+      "the deploy job",
+      `  deploy:
+    if: github.ref == 'refs/heads/main'`,
+      `  deploy:
+    env:
+      ALL: \${{ toJSON(secrets) }}
+    if: github.ref == 'refs/heads/main'`,
+      "no secret is declared job-wide",
+    ],
+  ])(
+    "notices the whole secrets context at %s level",
+    (_where, from, to, rule) => {
+      expect(rules(mutate(from, to))).toContain(rule);
+    },
+  );
+
+  // The looser match must not fire on prose, which is why it also requires the
+  // expression delimiter.
+  it("does not fire on a job-level value that merely says the word", () => {
+    const fine = mutate(
+      `  deploy:
+    if: github.ref == 'refs/heads/main'`,
+      `  deploy:
+    env:
+      NOTE: 'no secrets are set here'
+    if: github.ref == 'refs/heads/main'`,
+    );
+    expect(rules(fine)).toEqual([]);
+  });
+
   it("notices a retry knob injected into the guard's environment", () => {
     const injected = mutate(
       "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",

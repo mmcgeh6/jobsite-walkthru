@@ -96,6 +96,19 @@ function tight(expression: unknown): string {
   return String(expression ?? "").replace(/\s+/g, "");
 }
 
+/**
+ * Whether a value reaches for the secrets context.
+ *
+ * THE CONTEXT ITSELF, not only a property of it. `secrets.` and `secrets[` were
+ * the two spellings an earlier version knew, and `${{ toJSON(secrets) }}`
+ * evaluates to every secret at once while matching neither. Requiring the
+ * expression delimiter alongside the word is what keeps the looser match from
+ * firing on prose that merely contains it. (review: codex)
+ */
+function referencesSecrets(text: string): boolean {
+  return text.includes("${{") && /\bsecrets\b/.test(text);
+}
+
 function permissionEntries(permissions: unknown): [string, string][] {
   if (permissions === null || typeof permissions !== "object") return [];
   return Object.entries(permissions as Record<string, unknown>).map(
@@ -153,10 +166,7 @@ export function checkWorkflow(source: string): {
       `${HOSTING_SECRET} is declared at workflow level, where every job inherits it`,
     );
   }
-  const workflowSecrets = strings(workflowEnv).flatMap((text) => [
-    ...text.matchAll(/secrets[.[]/g),
-  ]);
-  if (workflowSecrets.length > 0) {
+  if (strings(workflowEnv).some(referencesSecrets)) {
     add(
       "no secret is declared workflow-wide",
       "a secret is declared at workflow level, where every job inherits it",
@@ -200,7 +210,7 @@ export function checkWorkflow(source: string): {
     // above refuses the same thing one level up, but nothing refused it at job
     // level for any secret other than the hosting key. (review: security)
     const jobEnv = (job as { env?: unknown })?.env;
-    if (strings(jobEnv).some((text) => /secrets[.[]/.test(text))) {
+    if (strings(jobEnv).some(referencesSecrets)) {
       add(
         "no secret is declared job-wide",
         `job ${name} declares a secret at job level, where every step inherits it, including the dependency install`,
@@ -359,6 +369,17 @@ export function checkWorkflow(source: string): {
           `the guard step sets continue-on-error: ${String(step["continue-on-error"])}`,
         );
       }
+      // A CUSTOM SHELL can make the command a no-op while leaving its text
+      // untouched: `shell: bash -c 'exit 0' -- {0}` exits successfully without
+      // running the generated script, and the exact-command rule above sees
+      // nothing wrong. Same class as an appended `|| true`. (review: codex)
+      if (step["shell"] !== undefined) {
+        add(
+          "the guard runs in the default shell",
+          `the guard step sets shell: ${String(step["shell"])}, which can exit 0 without running the command`,
+        );
+      }
+
       // And a condition is how a step is disabled without deleting it.
       if (step["if"] !== undefined) {
         add(
@@ -420,9 +441,18 @@ export function checkWorkflow(source: string): {
       // abort. First-attempt pushes then deploy unchecked and every re-run is
       // blocked, which is the guard defeated from a scope it never read.
       // (review: codex)
+      const container = (deploy as { container?: unknown }).container;
       const inherited = [
         ["workflow", workflowEnv],
         ["the deploy job", (deploy as { env?: unknown }).env],
+        // A job container's env reaches its run steps too, and is a third
+        // place none of the above reads. (review: codex)
+        [
+          "the deploy job's container",
+          container !== null && typeof container === "object"
+            ? (container as { env?: unknown }).env
+            : undefined,
+        ],
       ] as const;
       for (const [where, scope] of inherited) {
         if (scope === null || typeof scope !== "object") continue;
