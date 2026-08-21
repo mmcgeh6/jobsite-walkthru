@@ -145,6 +145,14 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm run test
 
+      # And the gate that pins the guard below, for exactly the reason the two
+      # lines above are here. It is a required check on a pull request, but a
+      # direct push to main is not gated on anything, and that is the one path
+      # where the guard could have been deleted and nothing would have said so
+      # before this workflow shipped it. Running it here checks the file at THIS
+      # run's commit, which is the file about to execute.
+      - run: pnpm --filter @workspace/scripts run check:deploy-workflow
+
       # Build BOTH packages before touching production. Render builds the static
       # site itself, on its own machine, after the API has already deployed and
       # migrated. A Vite-only failure that typecheck and tests do not catch would
@@ -169,18 +177,24 @@ jobs:
       # Here rather than at the top of the job, because everything above takes
       # several minutes and a commit can stop being current while it runs.
       #
-      # It reads the tip only for a re-run or a manual dispatch. A first attempt
-      # of a push cannot be stale, and checking it there would be actively
-      # wrong: the paths-ignore list above means a docs-only merge creates no
-      # run, so it would move the tip, refuse the only run in flight, and ship
-      # nothing at all. The guard's own header carries the rest.
+      # It asks about REACHABILITY, not equality. A commit merely behind the
+      # branch is fine for an ordinary merge, because a later run ships the
+      # newer one or the newer one changed nothing this workflow deploys (see
+      # paths-ignore above). A commit that has DIVERGED is refused whatever
+      # created the run: the branch was moved out from under it, so no later run
+      # will deploy over it. The guard's own header carries the rest.
       #
       # Only this deploy is guarded, not the static site below. Once the API has
       # shipped and migrated, refusing the front end would leave production in
       # the mismatched state the ordering exists to prevent, so this one answer
-      # authorises both. `check:deploy-workflow` pins the position and the exact
-      # commands, because "the step is present" is defeated by an appended
-      # `|| true`, by `continue-on-error`, and by a rename.
+      # authorises both. Note what that means for the second one: the static
+      # site is deployed on an answer that is as old as the API deploy took,
+      # which is minutes rather than the seconds that separate this step from
+      # the first deploy.
+      #
+      # `check:deploy-workflow` pins the position and the exact commands,
+      # because "the step is present" is defeated by an appended `|| true`, by
+      # `continue-on-error`, by a condition, and by a rename.
       - name: Refuse to deploy a commit that is no longer the tip
         env:
           GITHUB_TOKEN: ${{ github.token }}

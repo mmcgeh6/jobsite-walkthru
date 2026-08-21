@@ -34,7 +34,17 @@ const HOSTING_SECRET = "RENDER_API_KEY";
  */
 const GUARD_COMMAND = "node scripts/deploy-commit-guard.mjs";
 
-/** What actually changes the hosting service, and with which argument. */
+/**
+ * What actually changes the hosting service, and with which argument.
+ *
+ * VERBATIM COPIES of the `run:` lines in the workflow, and the same three
+ * literals appear a third time in the `SOUND` fixture of this file's test. That
+ * is deliberate: exactness is what makes the rules unbypassable. The cost is
+ * that a legitimate workflow edit, adding a flag, renaming a script, or turning
+ * a `run:` into a multi-line block, has to change this file and that fixture
+ * too, and a multi-line block will not match at all. Say so here rather than
+ * leaving the next person to discover it as a red required check.
+ */
 const DEPLOY_SCRIPT = "scripts/render-deploy.sh";
 const EXPECTED_DEPLOYS = [
   './scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
@@ -175,6 +185,20 @@ export function checkWorkflow(source: string): {
       );
     }
 
+    // A JOB-LEVEL env BLOCK IS THE WHOLE JOB'S ENVIRONMENT, including
+    // `pnpm install`, which runs dependency lifecycle scripts, plus the test
+    // run and the build. The deploy job's own comment scopes the hosting key to
+    // the deploy steps for exactly that reason, and the workflow-level scan
+    // above refuses the same thing one level up, but nothing refused it at job
+    // level for any secret other than the hosting key. (review: security)
+    const jobEnv = (job as { env?: unknown })?.env;
+    if (strings(jobEnv).some((text) => /secrets[.[]/.test(text))) {
+      add(
+        "no secret is declared job-wide",
+        `job ${name} declares a secret at job level, where every step inherits it, including the dependency install`,
+      );
+    }
+
     // Stated on the job rather than inherited, so raising the workflow default
     // later cannot quietly widen it.
     if (holdsHostingKey && entries.length === 0) {
@@ -271,21 +295,42 @@ export function checkWorkflow(source: string): {
     const deployCommands = deployIndexes.map((index) =>
       command(deploySteps[index] as Record<string, unknown>),
     );
-    const missing = EXPECTED_DEPLOYS.filter(
-      (expected) => !deployCommands.includes(expected),
-    );
-    if (missing.length > 0) {
+    // THE WHOLE SET, IN ORDER, not "the expected ones are present". A subset
+    // check passes on a workflow that keeps both expected commands and ADDS a
+    // third call pinning something else, which redeploys or re-migrates a
+    // commit this guard never validated. The tag job below already refuses
+    // stray commands for the same reason; leaving the two jobs asymmetric here
+    // was an omission rather than a decision. (review: codex, maintainability)
+    const sameDeploys =
+      deployCommands.length === EXPECTED_DEPLOYS.length &&
+      deployCommands.every((found, index) => found === EXPECTED_DEPLOYS[index]);
+    if (!sameDeploys) {
       add(
         "the deploy job deploys the commit the guard checked",
-        `expected each of ${JSON.stringify(EXPECTED_DEPLOYS)}, missing ${JSON.stringify(missing)}; found ${JSON.stringify(deployCommands)}`,
+        `expected exactly ${JSON.stringify(EXPECTED_DEPLOYS)}, found ${JSON.stringify(deployCommands)}`,
       );
     }
 
     if (guardIndexes.length === 1 && deployIndexes.length > 0) {
-      // BEFORE EVERY ONE OF THEM. "Before the first" would accept a guard
-      // wedged between the API deploy and the static site deploy, which is
-      // after production has already changed.
+      // IMMEDIATELY BEFORE THE FIRST ONE, and before every one of them.
+      //
+      // Two separate rules, because each catches something the other cannot.
+      // "Before every deploy" alone accepts a guard wedged between the API
+      // deploy and the static site deploy, which is after production has
+      // already changed. "Immediately before the first" alone would accept a
+      // guard that runs first and then a stray deploy earlier in a later
+      // reordering. Adjacency is the one the window depends on: any step
+      // inserted between the answer and the deploy widens the gap in which the
+      // branch can advance, and this file and CLAUDE.md both promise it is
+      // seconds. (review: codex)
       const guardAt = guardIndexes[0] as number;
+      const firstDeploy = Math.min(...deployIndexes);
+      if (firstDeploy !== guardAt + 1) {
+        add(
+          "nothing runs between the guard and the deploy",
+          `the guard is step ${guardAt + 1} and the first deploy is step ${firstDeploy + 1}; they must be adjacent`,
+        );
+      }
       const early = deployIndexes.filter((index) => index < guardAt);
       if (early.length > 0) {
         add(
@@ -317,14 +362,44 @@ export function checkWorkflow(source: string): {
       // it must take it from `github.token` rather than the secrets context:
       // this is the job holding the hosting key, and the whole file is about
       // what that job is allowed to hold.
-      const stepStrings = strings(step);
-      if (!stepStrings.some((text) => text.includes("github.token"))) {
+      //
+      // THE ENV ENTRY, not any string in the step. An earlier version asked
+      // whether `github.token` appeared anywhere inside the step, and
+      // `strings()` walks the step's NAME too, so renaming the step after the
+      // token satisfied it with the env block deleted. The guard then gets no
+      // token, answers 404 on a private repository, and exits 2 on every
+      // re-run and dispatch: every deploy blocked, by a gate that was green.
+      // (review: codex, security)
+      const stepEnv =
+        step["env"] !== null && typeof step["env"] === "object"
+          ? (step["env"] as Record<string, unknown>)
+          : {};
+      const tokenValue = tight(stepEnv["GITHUB_TOKEN"]);
+      if (!["${{github.token}}", "github.token"].includes(tokenValue)) {
         add(
           "the guard can read the branch it checks",
-          "the guard step does not pass github.token, so reading the tip fails on a private repository",
+          `expected env GITHUB_TOKEN to be \${{ github.token }}, found ${String(stepEnv["GITHUB_TOKEN"] ?? "(absent)")}`,
         );
       }
-      if (stepStrings.some((text) => text.includes(HOSTING_SECRET))) {
+
+      // AND NOTHING ELSE IN ITS ENVIRONMENT. Two of the guard's variables are
+      // load-bearing in a way that is invisible here: `GITHUB_API_URL` is the
+      // base of the request it trusts, so pointing it at any host that answers
+      // with the run's own sha turns the refusal into an approval, and the
+      // `DEPLOY_GUARD_*` knobs are test tunables that can stretch one attempt
+      // long enough to hold the deploy concurrency group. The runner sets the
+      // api base itself; nothing in this workflow has a reason to. (review:
+      // security)
+      const injected = Object.keys(stepEnv).filter(
+        (key) => key !== "GITHUB_TOKEN",
+      );
+      if (injected.length > 0) {
+        add(
+          "the guard's environment is the runner's",
+          `the guard step also sets ${injected.join(", ")}; it takes nothing but the workflow token`,
+        );
+      }
+      if (strings(step).some((text) => text.includes(HOSTING_SECRET))) {
         add(
           "the guard holds no hosting credential",
           `the guard step references ${HOSTING_SECRET}; it runs before the deploy and needs nothing from the hosting account`,

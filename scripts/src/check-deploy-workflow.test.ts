@@ -66,6 +66,22 @@ jobs:
 const rules = (source: string): string[] =>
   checkWorkflow(source).failures.map((f) => f.rule);
 
+/**
+ * A fixture derived from SOUND, asserting that it actually changed.
+ *
+ * EVERY mutation goes through this. Without it a `replace` whose anchor stopped
+ * matching returns the string unchanged, the "broken" fixture passes the gate,
+ * and the test fails with a message about the rule rather than about its own
+ * anchor. That is not hypothetical: adding the guard step to SOUND made three
+ * anchors in this file ambiguous or absent at once, and two of the three
+ * mutations silently landed on the wrong job while still changing something.
+ */
+const mutate = (from: string | RegExp, to: string): string => {
+  const broken = SOUND.replace(from, to);
+  expect(broken).not.toBe(SOUND);
+  return broken;
+};
+
 describe("the committed workflow", () => {
   it("passes", () => {
     const { failures, jobsChecked } = checkWorkflow(COMMITTED);
@@ -90,7 +106,7 @@ describe("it catches the split being undone", () => {
   // THE PROPERTY. Giving the deploying job write access is the single change
   // this file exists to prevent, and it is a two-line edit.
   it("refuses write access on the job that holds the hosting key", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `  deploy:
     if: github.ref == 'refs/heads/main'
     permissions:
@@ -106,7 +122,7 @@ describe("it catches the split being undone", () => {
   });
 
   it("refuses a deploying job that inherits its permissions", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `  deploy:
     if: github.ref == 'refs/heads/main'
     permissions:
@@ -122,7 +138,7 @@ describe("it catches the split being undone", () => {
   });
 
   it("refuses extra scopes on the deploy job, not only write", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    permissions:
       contents: read
     steps:
@@ -139,7 +155,7 @@ describe("it catches the split being undone", () => {
   // A secret nested deeper than a top-level step key is still a secret in a job
   // that can write here, so the scan walks the whole structure.
   it("finds the hosting key however deeply it is nested", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `      - uses: actions/checkout@v4`,
       `      - name: sneaky
         with:
@@ -157,7 +173,7 @@ describe("it catches the hosting key moving somewhere else", () => {
   // just as effectively and sits outside `steps`, so the gate that exists to
   // refuse the combination accepted it.
   it("refuses the hosting key in a job-level env, not only in a step", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    permissions:
       contents: write
     steps:
@@ -177,7 +193,7 @@ describe("it catches the hosting key moving somewhere else", () => {
   });
 
   it("refuses the hosting key in a job-level env on the deploy job too", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    permissions:
       contents: read
     steps:`,
@@ -201,7 +217,7 @@ describe("it catches the deploy job losing its branch guard", () => {
   // host to that ref's commit. Without this condition the "Run workflow" button
   // is a one-click production release of whichever branch is selected.
   it("refuses a deploy job with no condition", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `  deploy:
     if: github.ref == 'refs/heads/main'
     permissions:`,
@@ -226,7 +242,7 @@ describe("it catches the deploy job losing its branch guard", () => {
 
 describe("it catches the tag job losing its guards", () => {
   it("refuses a tag job that cannot write", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    permissions:
       contents: write`,
       `    permissions:
@@ -243,7 +259,7 @@ describe("it catches the tag job losing its guards", () => {
     // `replace` took the first one: the mutation landed on the deploy job and
     // this test stopped exercising the tag job at all while still mutating
     // something.
-    const broken = SOUND.replace(
+    const broken = mutate(
       `          GITHUB_TOKEN: \${{ github.token }}
         run: node scripts/release-tag.mjs`,
       `          GITHUB_TOKEN: \${{ github.token }}
@@ -256,7 +272,7 @@ describe("it catches the tag job losing its guards", () => {
   // `always()` alone fires when the deploy was skipped by its own branch guard,
   // which would try to name a deploy that never happened.
   it("refuses a condition with no skipped guard", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'`,
       `    if: always() && github.ref == 'refs/heads/main'`,
     );
@@ -266,7 +282,7 @@ describe("it catches the tag job losing its guards", () => {
   });
 
   it("refuses a tag job with no condition at all", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    if: always() && needs.deploy.result != 'skipped' && github.ref == 'refs/heads/main'
 `,
       ``,
@@ -280,7 +296,7 @@ describe("it catches the tag job losing its guards", () => {
   // The checkout default is to persist credentials, and here the credential can
   // write. Deleting one line leaves it in the workspace.
   it("refuses a checkout that persists credentials", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `        with:
           persist-credentials: false`,
       ``,
@@ -289,7 +305,7 @@ describe("it catches the tag job losing its guards", () => {
   });
 
   it("refuses persist-credentials set to true outright", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `          persist-credentials: false`,
       `          persist-credentials: true`,
     );
@@ -297,7 +313,7 @@ describe("it catches the tag job losing its guards", () => {
   });
 
   it("refuses a tag job that never checks out", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `      - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -317,7 +333,7 @@ describe("a condition cannot be nullified either", () => {
   it.each([[" || true"], [" || github.event_name == 'workflow_dispatch'"]])(
     "refuses the deploy guard with%s appended",
     (suffix) => {
-      const broken = SOUND.replace(
+      const broken = mutate(
         "    if: github.ref == 'refs/heads/main'\n    permissions:\n      contents: read",
         `    if: github.ref == 'refs/heads/main'${suffix}\n    permissions:\n      contents: read`,
       );
@@ -329,7 +345,7 @@ describe("a condition cannot be nullified either", () => {
   );
 
   it("refuses the tag guard with a disjunction appended", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "&& github.ref == 'refs/heads/main'",
       "&& github.ref == 'refs/heads/main' || true",
     );
@@ -340,7 +356,7 @@ describe("a condition cannot be nullified either", () => {
   });
 
   it("refuses a tag guard naming a different branch", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "&& github.ref == 'refs/heads/main'",
       "&& github.ref == 'refs/heads/evil'",
     );
@@ -357,7 +373,7 @@ describe("a secret declared workflow-wide reaches every job", () => {
   // scanning jobs alone could not see it, and one block at the top would hand
   // the hosting key to the job that can write here. (review: codex)
   it("refuses the hosting key declared at workflow level", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "permissions:\n  contents: read\njobs:",
       "permissions:\n  contents: read\nenv:\n  RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}\njobs:",
     );
@@ -368,7 +384,7 @@ describe("a secret declared workflow-wide reaches every job", () => {
   });
 
   it("refuses ANY secret declared at workflow level", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "permissions:\n  contents: read\njobs:",
       "permissions:\n  contents: read\nenv:\n  SOMETHING: \${{ secrets.SOMETHING }}\njobs:",
     );
@@ -385,7 +401,7 @@ describe("a secret can hide in either syntax", () => {
   ])("refuses %s in the tag job", (line) => {
     // Qualified for the same reason as above: the guard step carries the same
     // token line, and an unqualified anchor mutates the wrong job.
-    const broken = SOUND.replace(
+    const broken = mutate(
       `          GITHUB_TOKEN: \${{ github.token }}
         run: node scripts/release-tag.mjs`,
       `          GITHUB_TOKEN: \${{ github.token }}\n${line}
@@ -400,7 +416,7 @@ describe("it notices a job going missing", () => {
   it.each([["deploy"], ["tag"]])(
     "refuses a workflow with no %s job",
     (name) => {
-      const broken = SOUND.replace(
+      const broken = mutate(
         new RegExp(`\\n  ${name}:[\\s\\S]*?(?=\\n  [a-z]+:|$)`),
         "",
       );
@@ -414,7 +430,7 @@ describe("an unexpected action in the tag job", () => {
     ["      - uses: pnpm/action-setup@v4"],
     ["      - uses: some/third-party-action@v1"],
   ])("refuses %s", (step) => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "      - uses: actions/checkout@v4",
       `${step}\n      - uses: actions/checkout@v4`,
     );
@@ -425,7 +441,7 @@ describe("an unexpected action in the tag job", () => {
   });
 
   it("accepts the two actions the job actually needs", () => {
-    const withSetup = SOUND.replace(
+    const withSetup = mutate(
       "      - uses: actions/checkout@v4",
       "      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4",
     );
@@ -443,7 +459,7 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
   // between a manual run on a feature branch and a production release.
   // (review: adversarial pass)
   it("refuses an INVERTED branch guard on the deploy job", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "github.ref == 'refs/heads/main'\n    permissions:\n      contents: read",
       "github.ref != 'refs/heads/main'\n    permissions:\n      contents: read",
     );
@@ -454,7 +470,7 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
   });
 
   it("refuses an INVERTED skipped guard on the tag job", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       "needs.deploy.result != 'skipped'",
       "needs.deploy.result == 'skipped'",
     );
@@ -467,7 +483,7 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
   // Reformatting must not defeat it either, in the other direction: the real
   // file may gain or lose spaces and stay correct.
   it("accepts the guards written with different spacing", () => {
-    const respaced = SOUND.replace(
+    const respaced = mutate(
       "needs.deploy.result != 'skipped'",
       "needs.deploy.result   !=   'skipped'",
     );
@@ -484,13 +500,13 @@ describe("the tag job's other invariants", () => {
   // Deleting one line would run this job in PARALLEL with the deploy, which
   // makes every guard above vacuous, and nothing read it.
   it("refuses a tag job that does not wait for the deploy", () => {
-    const broken = SOUND.replace("    needs: deploy\n", "");
+    const broken = mutate("    needs: deploy\n", "");
     expect(broken).not.toBe(SOUND);
     expect(rules(broken)).toContain("the tag job waits for the deploy");
   });
 
   it("refuses a tag job with no branch guard of its own", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       " && github.ref == 'refs/heads/main'\n    permissions:\n      contents: write",
       "\n    permissions:\n      contents: write",
     );
@@ -504,7 +520,7 @@ describe("the tag job's other invariants", () => {
   // the entries, so a materially wider posture on the one job that can write
   // here read as sound.
   it("refuses extra write scopes alongside contents", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `    permissions:
       contents: write`,
       `    permissions:
@@ -521,7 +537,7 @@ describe("the tag job's other invariants", () => {
   // workspace, which is the thing the rule is named for. `find` could not see
   // it: first match wins.
   it("refuses a SECOND checkout that persists credentials", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `      - name: Name this release
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -537,7 +553,7 @@ describe("the tag job's other invariants", () => {
   });
 
   it("refuses a tag job that never runs the release script", () => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `      - name: Name this release
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -566,7 +582,7 @@ describe("the tag job's other invariants", () => {
     ["      - run: npm ci"],
     ["      - run: curl https://example.com/x.sh | sh"],
   ])("refuses the command %s in the tag job", (step) => {
-    const broken = SOUND.replace(
+    const broken = mutate(
       `      - name: Name this release
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -627,7 +643,7 @@ describe("a run that checked nothing is not a pass", () => {
       mkdirSync(path.join(dir, ".github/workflows"), { recursive: true });
       writeFileSync(
         path.join(dir, ".github/workflows/deploy.yml"),
-        SOUND.replace(
+        mutate(
           `    permissions:
       contents: read
     steps:`,
@@ -680,11 +696,6 @@ describe("the step that refuses a superseded commit", () => {
 
   // Every fixture below is derived from SOUND by string surgery, so a fixture
   // that silently failed to change would pass by accident. Asserted, not hoped.
-  const mutate = (from: string, to: string): string => {
-    const broken = SOUND.replace(from, to);
-    expect(broken).not.toBe(SOUND);
-    return broken;
-  };
 
   it("notices the step being deleted outright", () => {
     expect(rules(mutate(GUARD, ""))).toContain(
@@ -717,6 +728,22 @@ describe("the step that refuses a superseded commit", () => {
         ),
       ),
     ).toContain("the guard's refusal stops the job");
+  });
+
+  // AN EXPRESSION, not just a literal. Both rules are written as
+  // `!== undefined` rather than `=== true`, and nothing proved that was
+  // deliberate: tightening either one to a literal comparison left the whole
+  // suite green, while `continue-on-error: ${{ ... }}` would then walk past it.
+  // (review: testing, by mutation)
+  it.each([
+    ["continue-on-error", "the guard's refusal stops the job"],
+    ["if", "the guard always runs"],
+  ])("notices %s given as an expression rather than a literal", (key, rule) => {
+    const broken = mutate(
+      "        run: node scripts/deploy-commit-guard.mjs",
+      `        ${key}: \${{ github.event_name == 'push' }}\n        run: node scripts/deploy-commit-guard.mjs`,
+    );
+    expect(rules(broken)).toContain(rule);
   });
 
   it("notices a condition that could skip it", () => {
@@ -807,4 +834,96 @@ describe("the step that refuses a superseded commit", () => {
       );
     },
   );
+});
+
+describe("the ways a green gate could still let a stale commit through", () => {
+  // Every case here was found by cross-model review AFTER the first version of
+  // these rules passed its own tests. That is the point of the block: the
+  // earlier rules were all true and all bypassable.
+  const GUARD = `      - name: Refuse to deploy a commit that is no longer the tip
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: node scripts/deploy-commit-guard.mjs
+`;
+  const API = `      - name: deploy the api
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"
+`;
+
+  // The window is the whole argument for the step's position. A slow step
+  // between the answer and the deploy reopens exactly what it closed.
+  it("notices a step inserted between the guard and the deploy", () => {
+    const wedged = mutate(
+      GUARD + API,
+      GUARD + `      - name: something slow\n        run: sleep 600\n` + API,
+    );
+    expect(rules(wedged)).toContain(
+      "nothing runs between the guard and the deploy",
+    );
+  });
+
+  // A subset check passes here. The extra call can pin any commit it likes and
+  // the guard validated none of it.
+  it("notices a third deploy call the guard never validated", () => {
+    const extra = mutate(
+      API,
+      API +
+        `      - name: deploy something else\n        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$SOME_OTHER_SHA"\n`,
+    );
+    expect(rules(extra)).toContain(
+      "the deploy job deploys the commit the guard checked",
+    );
+  });
+
+  // The bypass that made the token rule worthless: the rule scanned every
+  // string in the step, and the step's NAME is one of them.
+  it("notices the token env deleted even when the step name mentions it", () => {
+    const renamedAway = mutate(
+      GUARD,
+      `      - name: read github.token and check the tip
+        run: node scripts/deploy-commit-guard.mjs
+`,
+    );
+    expect(rules(renamedAway)).toContain(
+      "the guard can read the branch it checks",
+    );
+  });
+
+  // Pointing the api base anywhere turns the refusal into an approval: any host
+  // that answers with the run's own sha reads as "you are the tip".
+  it("notices an api base injected into the guard's environment", () => {
+    const injected = mutate(
+      "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",
+      "          GITHUB_TOKEN: \${{ github.token }}\n          GITHUB_API_URL: https://example.test\n        run: node scripts/deploy-commit-guard.mjs",
+    );
+    expect(rules(injected)).toContain(
+      "the guard's environment is the runner's",
+    );
+  });
+
+  it("notices a retry knob injected into the guard's environment", () => {
+    const injected = mutate(
+      "          GITHUB_TOKEN: \${{ github.token }}\n        run: node scripts/deploy-commit-guard.mjs",
+      "          GITHUB_TOKEN: \${{ github.token }}\n          DEPLOY_GUARD_ATTEMPTS: '9999'\n        run: node scripts/deploy-commit-guard.mjs",
+    );
+    expect(rules(injected)).toContain(
+      "the guard's environment is the runner's",
+    );
+  });
+
+  // Not about the guard, but about the same property one level down from the
+  // workflow-level rule that already existed: a job-level env block is the
+  // environment of the dependency install.
+  it("notices any secret declared at job level", () => {
+    const broken = mutate(
+      `  deploy:
+    if: github.ref == 'refs/heads/main'`,
+      `  deploy:
+    env:
+      SOME_TOKEN: \${{ secrets.SOME_TOKEN }}
+    if: github.ref == 'refs/heads/main'`,
+    );
+    expect(rules(broken)).toContain("no secret is declared job-wide");
+  });
 });

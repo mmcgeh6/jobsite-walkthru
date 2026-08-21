@@ -661,24 +661,38 @@ first call that changes the hosting service and refuses when the run's commit is
 no longer the tip. Three things about it are worth knowing before you read a red
 run:
 
-- **It reads the tip only for a re-run or a manual dispatch.** A first attempt of
-  a push cannot be stale, and checking it there would be wrong rather than
-  merely wasted: `paths-ignore` means a documentation-only merge creates no run
-  at all, so it would move the tip, refuse the only run in flight, and ship
-  nothing. Regenerating the changelog is exactly that shape.
+- **It asks about reachability, not equality**, and the two answers differ.
+  A commit merely BEHIND the branch is deployed for an ordinary merge and
+  refused for a re-run or a manual dispatch: on a merge a newer run ships the
+  newer commit, or the newer commit changed only paths this workflow ignores,
+  while on a re-run somebody asked for that older commit specifically. A commit
+  that has DIVERGED, meaning the branch was force-pushed or reset out from under
+  it, is refused however the run was created, because nothing will ever deploy
+  over it. Equality would have refused the merge case, and a documentation-only
+  merge landing during a deploy is exactly that shape: it creates no run of its
+  own, so refusing the code deploy in flight would ship nothing at all.
 - **It cannot protect a run that already existed.** A re-run executes the
   workflow file as it was at that run's commit, so runs created before the guard
   merged carry no guard. They stop being re-runnable after 30 days.
-- **It blocks when it cannot decide** (exit 2), and says whether that is a
-  transient failure or a misconfigured guard, because a missing token fails on
-  every run rather than clearing on its own. Blocking is the deliberate choice:
-  a blocked deploy leaves production on known-good code, while a stale one
-  rolls it back and re-runs an older migration, and Render's rollback does not
-  revert a schema.
+- **When it cannot decide, what happens depends on the run.** A re-run or a
+  dispatch is blocked (exit 2), because either could be asking for an older
+  commit on purpose. A first attempt of a push deploys with a loud warning,
+  because before this guard existed that deploy went ahead with nothing checked,
+  and making the guard the reason production cannot be updated during a GitHub
+  API incident would be a worse failure than the one it fixes. It always says
+  which kind of failure it hit: a missing token fails on every run, a 503 does
+  not.
 
 A manual run on the current tip still deploys, which is what makes it the
 recovery for a refusal. It is not free: that path is a full production deploy
 with its migration.
+
+**A refusal leaves the `tag` job GREEN, and that is not the release being
+named.** `tag` is `always() && needs.deploy.result != 'skipped'`, and a refusal
+is a failure rather than a skip, so the job runs, asks `GET /api/version` what
+production is serving, finds it is not this commit, reports that there is
+nothing to name and exits 0. The pair to read is deploy red, tag green, nothing
+shipped.
 
 - **Order is load-bearing: API first, static site second.** The API deploy also
   runs the schema migration (Render's `preDeployCommand`), and the API is the
