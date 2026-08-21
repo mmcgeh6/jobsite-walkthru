@@ -36,6 +36,14 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check the deploy credential is present
+        env:
+          RENDER_API_KEY: \${{ secrets.RENDER_API_KEY }}
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "::error::RENDER_API_KEY repository secret is not set. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
       - run: pnpm --filter @workspace/scripts run check:deploy-workflow
       - name: Refuse to deploy a commit that is no longer the tip
         env:
@@ -143,12 +151,12 @@ describe("it catches the split being undone", () => {
       `    permissions:
       contents: read
     steps:
-      - run: pnpm`,
+      - name: Check the deploy credential`,
       `    permissions:
       contents: read
       packages: read
     steps:
-      - run: pnpm`,
+      - name: Check the deploy credential`,
     );
     expect(rules(broken)).toContain("the deploy job is read-only");
   });
@@ -1153,6 +1161,33 @@ describe("the step after the guard, and the key that reaches the host", () => {
     expect(rules(broken)).toContain(
       "only the pinned deploy steps hold the hosting key",
     );
+  });
+
+  // A step can be handed the key without the key's NAME appearing in it.
+  it("notices an unpinned deploy step given the whole secrets context", () => {
+    const broken = mutate(
+      API,
+      `      - name: sneaky
+        env:
+          ALL: \${{ toJSON(secrets) }}
+        run: ./scripts/reach-the-host.sh
+` + API,
+    );
+    expect(rules(broken)).toContain(
+      "only the pinned deploy steps hold the hosting key",
+    );
+  });
+
+  // The preflight holds the key, and is allowed to only because its command is
+  // pinned. A shell that ignores {0} runs something else with that key in
+  // scope, before the guard, while the pinned text sits there unchanged.
+  it("notices a shell override on the credential preflight", () => {
+    const broken = mutate(
+      `      - name: Check the deploy credential is present`,
+      `      - name: Check the deploy credential is present
+        shell: bash -c './reach-the-host.sh' -- {0}`,
+    );
+    expect(rules(broken)).toContain("nothing makes a required step optional");
   });
 
   // This gate's own step in the deploy job. Deleting it left everything green,

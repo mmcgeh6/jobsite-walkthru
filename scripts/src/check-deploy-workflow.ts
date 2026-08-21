@@ -388,10 +388,18 @@ export function checkWorkflow(source: string): {
     // failed rather than as having shipped the wrong commit. But the guard and
     // this file's own self-check are the same shape, and enumerating them one
     // at a time is how the third one got missed.
+    const preflightAt = deploySteps.findIndex(
+      (step) => command(step) === CREDENTIAL_PREFLIGHT,
+    );
     const mustRun: [string, number[]][] = [
       ["the guard", guardIndexes],
       ["a deploy", deployIndexes],
       ["the workflow self-check", selfCheckAt >= 0 ? [selfCheckAt] : []],
+      // The preflight holds the hosting key and is allowed to only because its
+      // command is pinned. A shell override that ignores `{0}` runs something
+      // else entirely with that key in scope, before the guard, while the
+      // pinned text sits there unchanged. (review: codex)
+      ["the credential preflight", preflightAt >= 0 ? [preflightAt] : []],
     ];
     for (const [what, indexes] of mustRun) {
       for (const index of indexes) {
@@ -590,9 +598,15 @@ export function checkWorkflow(source: string): {
     const steps = (Array.isArray(deploy.steps) ? deploy.steps : []).filter(
       (step) => step !== null && typeof step === "object",
     ) as Record<string, unknown>[];
+    // BY NAME OR BY THE WHOLE CONTEXT. `ALL: ${{ toJSON(secrets) }}` hands the
+    // step the hosting key without the key's name appearing anywhere in it, so
+    // a literal search excluded the step and it could reach the host before the
+    // guard. (review: codex)
     const holders = steps
       .map((step, index) =>
-        strings(step).some((text) => text.includes(HOSTING_SECRET))
+        strings(step).some(
+          (text) => text.includes(HOSTING_SECRET) || referencesSecrets(text),
+        )
           ? index
           : -1,
       )
@@ -644,6 +658,12 @@ export function checkWorkflow(source: string): {
     // workflow token from `github.token`, which is not the secrets context at
     // all, so the correct rule is that it reaches for no secret whatsoever.
     // (review: codex)
+    if (strings(tag).some(referencesSecrets)) {
+      add(
+        "the tag job holds no secret at all",
+        "the tag job reaches for the secrets context; it takes the workflow token from github.token and nothing else",
+      );
+    }
     const secretRefs = strings(tag).flatMap((text) => [
       ...text.matchAll(
         // The `i` is load-bearing: `${{ SECRETS.FOO }}` evaluates, because
