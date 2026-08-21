@@ -212,6 +212,16 @@ function readNamed(p, what) {
  * cannot see it.
  */
 export function assertCapturedWith(manifest, userAgent) {
+  // Refused rather than skipped. Both sides of this comparison can be absent,
+  // and `undefined !== undefined` is false, so a manifest with no recorded
+  // User-Agent and a caller with nothing to compare would agree with each other
+  // and pass. This is the one check the whole arrangement rests on.
+  if (typeof userAgent !== "string" || userAgent === "") {
+    throw invalid(
+      `no User-Agent to compare the snapshot against, so the check that it was\n` +
+        `  captured from this browser cannot be made.`,
+    );
+  }
   const captured = manifest.capturedWith?.userAgent;
   if (captured !== userAgent) {
     throw invalid(
@@ -220,18 +230,6 @@ export function assertCapturedWith(manifest, userAgent) {
         `  snapshot ${captured ?? "(none recorded)"}\n` +
         `  The stylesheet is UA negotiated, so this is a snapshot of different files\n` +
         `  behind an identical url. Re-capture with capture-font-snapshot.mjs.`,
-    );
-  }
-}
-
-/** The import the app asks for, compared against the snapshot's recorded one. */
-export function assertImportUrl(manifest, appImportUrl) {
-  if (manifest.importUrl !== appImportUrl) {
-    throw invalid(
-      `the snapshot was captured for a different font request than the app makes now.\n` +
-        `  app      ${appImportUrl}\n` +
-        `  snapshot ${manifest.importUrl}\n` +
-        `  Re-capture with capture-font-snapshot.mjs.`,
     );
   }
 }
@@ -250,8 +248,18 @@ export function assertImportUrl(manifest, appImportUrl) {
  * the only external check while every other validation still passed: a self
  * certified snapshot exited 0. That is the repository's own "a guard must
  * require, not search" written as a bug.
+ *
+ * It takes NO optional validations. It used to take an expected import url and
+ * an expected User-Agent and run each one only when the caller passed a truthy
+ * value, which is the same defect one level up: nothing passed either, so both
+ * comparisons were dead while reading as though the contract were enforced
+ * here. The User-Agent comparison cannot live here anyway, because it needs a
+ * browser this runs before, so it is `assertCapturedWith` and the caller makes
+ * it after launch. The import url is compared by `rewriteStylesheet`, against
+ * the stylesheet the app actually serves rather than against a string a caller
+ * chose, which is the stronger of the two.
  */
-export function loadSnapshot({ root, trusted, appImportUrl, userAgent }) {
+export function loadSnapshot({ root, trusted }) {
   if (!root) {
     throw missing(
       `no ${SNAPSHOT_ENV} set, so the typeface the floors are measured against is whatever the network returns.`,
@@ -345,9 +353,6 @@ export function loadSnapshot({ root, trusted, appImportUrl, userAgent }) {
       );
     }
   }
-
-  if (appImportUrl) assertImportUrl(manifest, appImportUrl);
-  if (userAgent) assertCapturedWith(manifest, userAgent);
 
   const stylesheetPath = confinedPath(
     root,

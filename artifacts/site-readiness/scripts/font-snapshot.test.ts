@@ -23,7 +23,6 @@ import {
   FontSnapshotError,
   SNAPSHOT_ENV,
   assertCapturedWith,
-  assertImportUrl,
   canonicalise,
   digestedContent,
   faceUrlsIn,
@@ -286,12 +285,7 @@ describe("rewriting the app stylesheet", () => {
 describe("loading a snapshot from disk", () => {
   it("accepts a snapshot that is internally consistent and matches its digest", () => {
     const { root, trusted } = writeSnapshot();
-    const snap = loadSnapshot({
-      root,
-      trusted,
-      appImportUrl: IMPORT_URL,
-      userAgent: UA,
-    });
+    const snap = loadSnapshot({ root, trusted });
     expect(snap.faces.size).toBe(2);
     expect(snap.importUrl).toBe(IMPORT_URL);
   });
@@ -605,16 +599,8 @@ describe("loading a snapshot from disk", () => {
   });
 });
 
-describe("the two comparisons that need something loadSnapshot does not have", () => {
-  it("refuses a snapshot captured for a different font request", () => {
-    const { manifest } = writeSnapshot();
-    expectInvalid(
-      () => assertImportUrl(manifest, IMPORT_URL.replace("400;500", "400")),
-      "different font request",
-    );
-  });
-
-  // The url check CANNOT catch this: the response is User-Agent negotiated
+describe("the comparison that needs something loadSnapshot does not have", () => {
+  // Comparing the url CANNOT catch this: the response is User-Agent negotiated
   // behind a byte-identical url. Measured on the real endpoint, same request: a
   // browser UA gets 18 woff2 files at 215.6 KB, a bare fetch with no override
   // gets 9 TTF files at 844.9 KB with no subsetting. A different font programme,
@@ -627,10 +613,27 @@ describe("the two comparisons that need something loadSnapshot does not have", (
     );
   });
 
-  it("accepts the matching pair", () => {
+  it("accepts the User-Agent it was captured with", () => {
     const { manifest } = writeSnapshot();
-    expect(() => assertImportUrl(manifest, IMPORT_URL)).not.toThrow();
     expect(() => assertCapturedWith(manifest, UA)).not.toThrow();
+  });
+
+  // The parameter used to be optional, and nothing passed it. An absent
+  // User-Agent must be a refusal rather than a skip.
+  //
+  // THE MANIFEST HERE RECORDS NONE EITHER, and that is the whole test. Against a
+  // manifest that DOES record one, an absent argument is refused by the equality
+  // check on its own, so the case measures green with the guard deleted. Both
+  // sides absent is the case only the guard covers: `undefined !== undefined` is
+  // false, so the two agree with each other and nothing is compared.
+  it("refuses an absent User-Agent rather than skipping the comparison", () => {
+    const { manifest } = writeSnapshot();
+    delete (manifest.capturedWith as { userAgent?: string }).userAgent;
+    expectInvalid(() => assertCapturedWith(manifest, undefined), "User-Agent");
+    expectInvalid(() => assertCapturedWith(manifest, ""), "User-Agent");
+    // And the ordinary case still refuses, with a manifest that does record one.
+    const { manifest: recorded } = writeSnapshot();
+    expectInvalid(() => assertCapturedWith(recorded, undefined), "User-Agent");
   });
 });
 
@@ -661,6 +664,24 @@ describe("the committed digest", () => {
     const { manifest } = writeSnapshot();
     const before = manifestDigest(manifest);
     (manifest.capturedWith as { userAgent: string }).userAgent = "other";
+    expect(manifestDigest(manifest)).not.toBe(before);
+  });
+
+  // The per-file hash check catches a TAMPERED licence file, because the
+  // recorded hash then disagrees with the bytes. It cannot catch a substituted
+  // licence whose recorded hash was updated to match. Only the committed digest
+  // can, and only while `licences` is inside it.
+  it("changes when a licence hash changes", () => {
+    const { manifest } = writeSnapshot();
+    const before = manifestDigest(manifest);
+    (manifest.licences as { sha256: string }[])[0].sha256 = "0".repeat(64);
+    expect(manifestDigest(manifest)).not.toBe(before);
+  });
+
+  it("changes when a licence is dropped", () => {
+    const { manifest } = writeSnapshot();
+    const before = manifestDigest(manifest);
+    (manifest.licences as unknown[]).pop();
     expect(manifestDigest(manifest)).not.toBe(before);
   });
 

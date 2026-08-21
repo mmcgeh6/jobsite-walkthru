@@ -5071,15 +5071,35 @@ console.log("\n-- the typeface the floors were measured against --");
   // resolve fails on its own, so "the fetch threw" would pass with the abort
   // deleted. `ERR_BLOCKED_BY_CLIENT` is what the route's own abort produces and
   // nothing else here does, which is what makes this prove the abort too.
+  //
+  // AWAITED, not inferred from the in-page fetch settling. `page.evaluate`
+  // resolves when the fetch rejects inside the page, and nothing guarantees the
+  // `requestfailed` event has reached this process by then, so reading the
+  // variable one statement later drops a late event and fails the control
+  // intermittently. The listener is removed in a `finally` so a timeout does not
+  // leave it attached for the rest of the run.
   let controlFailure = null;
+  let resolveFailure;
+  const failureSeen = new Promise((r) => {
+    resolveFailure = r;
+  });
   const noteControl = (req) => {
-    if (req.url() === control) controlFailure = req.failure()?.errorText ?? "";
+    if (req.url() !== control) return;
+    controlFailure = req.failure()?.errorText ?? "";
+    resolveFailure();
   };
   page.on("requestfailed", noteControl);
-  await page
-    .evaluate((u) => fetch(u).catch(() => null), control)
-    .catch(() => null);
-  page.off("requestfailed", noteControl);
+  try {
+    await page
+      .evaluate((u) => fetch(u).catch(() => null), control)
+      .catch(() => null);
+    await Promise.race([
+      failureSeen,
+      new Promise((r) => setTimeout(r, 10_000)),
+    ]);
+  } finally {
+    page.off("requestfailed", noteControl);
+  }
 
   const seenIt = stats.offOrigin.some((r) => r.startsWith(control));
   check(
