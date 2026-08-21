@@ -1113,6 +1113,24 @@ describe("the step after the guard, and the key that reaches the host", () => {
     );
   });
 
+  // `secrets: inherit` hands over every secret while the literal name appears
+  // nowhere, so a name search saw only the word "inherit".
+  it.each([["inherit"], ["\n        RENDER_API_KEY: x"]])(
+    "notices a job inheriting secrets (%s)",
+    (secrets) => {
+      const broken = mutate(
+        "  tag:",
+        `  reusable:
+    uses: ./.github/workflows/ship.yml
+    secrets: ${secrets}
+  tag:`,
+      );
+      expect(rules(broken)).toContain(
+        "only the deploy job can reach the hosting service",
+      );
+    },
+  );
+
   it.each([
     [
       "an action given the key",

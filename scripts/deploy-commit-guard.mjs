@@ -304,13 +304,21 @@ export function backoffMs(headers, fallbackMs) {
  * treatment: one clears on its own, the other never does. The headers are what
  * separate them.
  */
-function isTransient(status, headers) {
+function isTransient(status, headers, body) {
   if (status === 429 || status >= 500) return true;
   if (status !== 403) return false;
-  return (
+  if (
     headers.get("retry-after") !== null ||
     headers.get("x-ratelimit-remaining") === "0"
-  );
+  ) {
+    return true;
+  }
+  // A SECONDARY rate limit can arrive with neither header: no `retry-after`,
+  // and the primary quota untouched. Classified from the body, because the
+  // alternative is telling the operator that a temporary refusal will fail on
+  // every future run. If the wording ever changes this falls back to the
+  // previous behaviour rather than to something worse. (review: codex)
+  return /secondary[ -]rate[ -]limit/i.test(body);
 }
 
 /** Whatever the token is, it never reaches a log line. */
@@ -406,7 +414,7 @@ async function compare(cfg, log, sleep) {
       return { state, tip };
     }
 
-    if (isTransient(status, headers)) {
+    if (isTransient(status, headers, body)) {
       last = `HTTP ${status}`;
       if (attempt < cfg.attempts) {
         const wait = backoffMs(headers, cfg.delayMs);
@@ -423,9 +431,27 @@ async function compare(cfg, log, sleep) {
       );
     }
 
-    // 401, 404, a 403 that is not a rate limit: this fails identically on every
-    // run, so it is named as a misconfigured guard rather than as a blip. On a
-    // private repository a bad or absent token answers 404, and so does a
+    // A REWRITE ONTO UNRELATED HISTORY does not answer `diverged`. It answers
+    // 404 with "No common ancestor", which every 404 above was treating as
+    // unreadable, so a first attempt of a push fell through to the fail-open
+    // path and deployed the orphaned commit. That is the one thing this guard
+    // refuses unconditionally, reached through the door for API failures.
+    //
+    // Matched on the message, which is the only signal the response carries. If
+    // the wording ever changes this returns to being an unreadable 404, which
+    // is where it was before, rather than to anything worse. (review: codex)
+    if (status === 404 && /common ancestor/i.test(body)) {
+      throw new Fatal(
+        `${cfg.sha} and ${cfg.branch} have no common ancestor: the branch has ` +
+          `been rewritten onto unrelated history`,
+        1,
+        "rewritten",
+      );
+    }
+
+    // 401, other 404s, a 403 that is not a rate limit: this fails identically on
+    // every run, so it is named as a misconfigured guard rather than as a blip.
+    // On a private repository a bad or absent token answers 404, and so does a
     // commit the repository has never heard of, which is why the message names
     // both rather than guessing.
     throw new Fatal(
@@ -447,6 +473,7 @@ async function compare(cfg, log, sleep) {
 const ADVICE = {
   config: `${NAME}: this will fail on every run until it is fixed. It is not that your commit is stale.`,
   transient: `${NAME}: this cleared on its own before now. Re-running this job is safe.`,
+  rewritten: `${NAME}: the branch no longer shares any history with this commit.`,
   undecidable: `${NAME}: the answer arrived and made no sense. Read the line above before re-running.`,
 };
 
@@ -472,6 +499,16 @@ export async function run(env, log, errorLog, sleep = realSleep) {
     if (!(err instanceof Fatal)) throw err;
     errorLog(`${NAME}: ${err.message}`);
     errorLog(ADVICE[err.kind] ?? ADVICE.undecidable);
+    if (err.kind === "rewritten") {
+      // Never fails open. This is the diverged verdict arriving as an error
+      // rather than as a status, and diverged is refused however the run was
+      // created.
+      errorLog(
+        `${NAME}: REFUSED. Nothing was deployed. No later run would deploy ` +
+          `over ${cfg.sha}, and its migration would still have run.`,
+      );
+      return err.code;
+    }
     if (byHand) {
       // A re-run or a dispatch is the case with a real rollback behind it, so
       // an unreadable answer blocks.

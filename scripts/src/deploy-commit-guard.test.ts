@@ -86,6 +86,8 @@ interface Fixture {
   stallsBody?: boolean;
   /** Answer 302 to this path, which must not be followed. */
   redirectsTo?: string;
+  /** The message to put in a non-200 body. */
+  message?: string;
 }
 
 let server: http.Server;
@@ -125,7 +127,7 @@ beforeEach(async () => {
         "content-type": "application/json",
         ...(fixture.headers ?? {}),
       });
-      res.end(JSON.stringify({ message: "later" }));
+      res.end(JSON.stringify({ message: fixture.message ?? "later" }));
       return;
     }
 
@@ -135,7 +137,7 @@ beforeEach(async () => {
         "content-type": "application/json",
         ...(fixture.headers ?? {}),
       });
-      res.end(JSON.stringify({ message: "no" }));
+      res.end(JSON.stringify({ message: fixture.message ?? "no" }));
       return;
     }
 
@@ -438,6 +440,45 @@ describe("telling a broken guard apart from a passing blip", () => {
   });
 });
 
+describe("a branch rewritten onto unrelated history", () => {
+  // IT DOES NOT ANSWER `diverged`. It answers 404 with "No common ancestor",
+  // which every other 404 here is treated as unreadable, so a first attempt of
+  // a push fell through to the fail-open path and deployed the orphaned commit.
+  // That is the one verdict this guard refuses unconditionally, reached through
+  // the door meant for API failures. (review: codex)
+  beforeEach(() => {
+    fixture.status = 404;
+    fixture.message =
+      "No common ancestor between main and 0000000000000000000000000000000000000000.";
+  });
+
+  it.each([
+    ["a first attempt of a push", MERGE],
+    ["a re-run", RERUN],
+    ["a manual dispatch", DISPATCH],
+  ])("refuses %s rather than failing open", async (_label, how) => {
+    const result = await run(how);
+    expect(result.status).toBe(1);
+    expect(said(result)).toContain("no common ancestor");
+    expect(said(result)).toContain("REFUSED");
+    expect(said(result)).not.toContain("::warning::");
+  });
+
+  it("is not reported as a misconfigured guard", async () => {
+    const result = await run(MERGE);
+    expect(said(result)).not.toContain("misconfigured");
+  });
+
+  // An ordinary 404 stays unreadable, so the new branch cannot swallow the
+  // missing-token case.
+  it("leaves an ordinary 404 as undecidable", async () => {
+    fixture.message = "Not Found";
+    const result = await run(RERUN);
+    expect(result.status).toBe(2);
+    expect(said(result)).toContain("misconfigured");
+  });
+});
+
 describe("bounded retries", () => {
   it("recovers when a transient failure clears", async () => {
     fixture.failuresFirst = 2;
@@ -485,6 +526,17 @@ describe("bounded retries", () => {
     fixture.headers = { "x-ratelimit-remaining": "0" };
     const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
     expect(result.status).toBe(0);
+  });
+
+  // A SECONDARY rate limit can arrive with neither header, and calling it a
+  // configuration failure tells the operator every future run will fail.
+  it("retries a headerless secondary rate limit", async () => {
+    fixture.failuresFirst = 1;
+    fixture.failureStatus = 403;
+    fixture.message = "You have exceeded a secondary rate limit.";
+    const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
+    expect(result.status).toBe(0);
+    expect(comparisons()).toHaveLength(2);
   });
 
   it("retries a 429", async () => {

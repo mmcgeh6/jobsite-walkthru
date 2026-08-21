@@ -578,8 +578,19 @@ export function checkWorkflow(source: string): {
   // What every one of those needs is the KEY, so bound the key instead of
   // enumerating the ways to spend it. It belongs to one job, and inside that
   // job to the two steps the rules above pin.
-  const keyJobs = Object.entries(jobs).filter(([, job]) =>
-    strings(job).some((text) => text.includes(HOSTING_SECRET)),
+  // `secrets: inherit` HANDS OVER EVERY SECRET while the literal name appears
+  // nowhere: a reusable-workflow job carrying it receives the hosting key and
+  // can deploy with no guard in front of it, and a name search saw only the
+  // word "inherit". (review: codex)
+  const inheritsSecrets = (job: Job): boolean => {
+    const secrets = (job as { secrets?: unknown })?.secrets;
+    if (secrets === "inherit") return true;
+    return secrets !== null && typeof secrets === "object";
+  };
+  const keyJobs = Object.entries(jobs).filter(
+    ([, job]) =>
+      strings(job).some((text) => text.includes(HOSTING_SECRET)) ||
+      inheritsSecrets(job),
   );
   const keyJobNames = keyJobs.map(([name]) => name);
   if (keyJobNames.length > 1 || (keyJobNames[0] ?? "deploy") !== "deploy") {
