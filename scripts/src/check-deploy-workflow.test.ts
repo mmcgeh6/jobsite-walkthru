@@ -728,7 +728,7 @@ describe("the step that refuses a superseded commit", () => {
           "        continue-on-error: true\n        run: node scripts/deploy-commit-guard.mjs",
         ),
       ),
-    ).toContain("the guard's refusal stops the job");
+    ).toContain("nothing makes a required step optional");
   });
 
   // AN EXPRESSION, not just a literal. Both rules are written as
@@ -737,8 +737,8 @@ describe("the step that refuses a superseded commit", () => {
   // suite green, while `continue-on-error: ${{ ... }}` would then walk past it.
   // (review: testing, by mutation)
   it.each([
-    ["continue-on-error", "the guard's refusal stops the job"],
-    ["if", "the guard always runs"],
+    ["continue-on-error", "nothing makes a required step optional"],
+    ["if", "nothing makes a required step optional"],
   ])("notices %s given as an expression rather than a literal", (key, rule) => {
     const broken = mutate(
       "        run: node scripts/deploy-commit-guard.mjs",
@@ -755,7 +755,7 @@ describe("the step that refuses a superseded commit", () => {
           "        if: false\n        run: node scripts/deploy-commit-guard.mjs",
         ),
       ),
-    ).toContain("the guard always runs");
+    ).toContain("nothing makes a required step optional");
   });
 
   // A rename is free and must stay free. A rule keyed on the step's NAME would
@@ -948,7 +948,7 @@ permissions:`,
       "        run: node scripts/deploy-commit-guard.mjs",
       "        shell: bash -c 'exit 0' -- {0}\n        run: node scripts/deploy-commit-guard.mjs",
     );
-    expect(rules(broken)).toContain("the guard runs in the default shell");
+    expect(rules(broken)).toContain("nothing makes a required step optional");
   });
 
   // A job container's env reaches its run steps, and is a third scope.
@@ -1089,7 +1089,7 @@ describe("the step after the guard, and the key that reaches the host", () => {
       '        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"',
       `        ${key}: ${value}\n        run: ./scripts/render-deploy.sh "$API_SERVICE_ID" api "$GITHUB_SHA"`,
     );
-    expect(rules(broken)).toContain("nothing overrides the guard's refusal");
+    expect(rules(broken)).toContain("nothing makes a required step optional");
   });
 
   // Every other rule is scoped to this one job and to a run line naming one

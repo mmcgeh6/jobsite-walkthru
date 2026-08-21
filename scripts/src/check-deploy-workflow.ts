@@ -375,20 +375,34 @@ export function checkWorkflow(source: string): {
       );
     }
 
-    // F1: THE THING GUARDED, not only the guard. Every key that can neutralise
-    // the guard step can also be put on the deploy step, where it is worse: the
-    // guard refuses, goes red, and Render deploys anyway with its migration, so
-    // the run reads as "failed" rather than as "shipped the wrong commit".
-    // `if: always()` is enough. The guard's own rules took three passes to get
-    // right and none of them looked one step to the right.
-    for (const index of deployIndexes) {
-      const step = deploySteps[index] as Record<string, unknown>;
-      for (const key of ["if", "continue-on-error", "shell"]) {
-        if (step[key] !== undefined) {
-          add(
-            "nothing overrides the guard's refusal",
-            `deploy step ${index + 1} sets ${key}: ${String(step[key])}, so it can run after the guard refused`,
-          );
+    // EVERY STEP WHOSE EXECUTION IS NOT OPTIONAL, in one loop.
+    //
+    // Three separate rules used to say this about three separate steps, and
+    // each was added only after somebody found the bypass on that particular
+    // one: a condition, a `continue-on-error`, or a shell that exits without
+    // running the command leaves the command text and the position untouched,
+    // so every check keyed on those still passes.
+    //
+    // The deploy steps are the worst case. The guard refuses, its step goes
+    // red, and the deploy runs anyway with its migration, so the run reads as
+    // failed rather than as having shipped the wrong commit. But the guard and
+    // this file's own self-check are the same shape, and enumerating them one
+    // at a time is how the third one got missed.
+    const mustRun: [string, number[]][] = [
+      ["the guard", guardIndexes],
+      ["a deploy", deployIndexes],
+      ["the workflow self-check", selfCheckAt >= 0 ? [selfCheckAt] : []],
+    ];
+    for (const [what, indexes] of mustRun) {
+      for (const index of indexes) {
+        const step = deploySteps[index] as Record<string, unknown>;
+        for (const key of ["if", "continue-on-error", "shell"]) {
+          if (step[key] !== undefined) {
+            add(
+              "nothing makes a required step optional",
+              `${what} step (${index + 1}) sets ${key}: ${String(step[key])}, so it can be skipped or its failure ignored`,
+            );
+          }
         }
       }
     }
@@ -424,33 +438,6 @@ export function checkWorkflow(source: string): {
 
     for (const index of guardIndexes) {
       const step = deploySteps[index] as Record<string, unknown>;
-      // A step that is allowed to fail is a step that refuses and is ignored.
-      // The job carries on to the deploy, and every test in this repository
-      // stays green.
-      if (step["continue-on-error"] !== undefined) {
-        add(
-          "the guard's refusal stops the job",
-          `the guard step sets continue-on-error: ${String(step["continue-on-error"])}`,
-        );
-      }
-      // A CUSTOM SHELL can make the command a no-op while leaving its text
-      // untouched: `shell: bash -c 'exit 0' -- {0}` exits successfully without
-      // running the generated script, and the exact-command rule above sees
-      // nothing wrong. Same class as an appended `|| true`. (review: codex)
-      if (step["shell"] !== undefined) {
-        add(
-          "the guard runs in the default shell",
-          `the guard step sets shell: ${String(step["shell"])}, which can exit 0 without running the command`,
-        );
-      }
-
-      // And a condition is how a step is disabled without deleting it.
-      if (step["if"] !== undefined) {
-        add(
-          "the guard always runs",
-          `the guard step carries a condition (${String(step["if"])}), so it can be skipped`,
-        );
-      }
       // It reads a branch through the API, so it needs the workflow token, and
       // it must take it from `github.token` rather than the secrets context:
       // this is the job holding the hosting key, and the whole file is about
