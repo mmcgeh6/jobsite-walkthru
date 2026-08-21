@@ -652,6 +652,34 @@ deploy. It can also be run by hand from the Actions tab to redeploy `main`
 without a new commit; it refuses to run on any other ref, because a manual run
 picks its own branch and would otherwise ship a feature branch to production.
 
+**A deploy is pinned to the commit its RUN was created for, not to whatever is
+on `main` when it executes**, and one step exists because of it. Pressing
+"Re-run jobs" on an older run would otherwise ship that run's commit: production
+rolls back and that commit's migration runs again, with nothing warning and
+nothing refusing. `scripts/deploy-commit-guard.mjs` runs immediately before the
+first call that changes the hosting service and refuses when the run's commit is
+no longer the tip. Three things about it are worth knowing before you read a red
+run:
+
+- **It reads the tip only for a re-run or a manual dispatch.** A first attempt of
+  a push cannot be stale, and checking it there would be wrong rather than
+  merely wasted: `paths-ignore` means a documentation-only merge creates no run
+  at all, so it would move the tip, refuse the only run in flight, and ship
+  nothing. Regenerating the changelog is exactly that shape.
+- **It cannot protect a run that already existed.** A re-run executes the
+  workflow file as it was at that run's commit, so runs created before the guard
+  merged carry no guard. They stop being re-runnable after 30 days.
+- **It blocks when it cannot decide** (exit 2), and says whether that is a
+  transient failure or a misconfigured guard, because a missing token fails on
+  every run rather than clearing on its own. Blocking is the deliberate choice:
+  a blocked deploy leaves production on known-good code, while a stale one
+  rolls it back and re-runs an older migration, and Render's rollback does not
+  revert a schema.
+
+A manual run on the current tip still deploys, which is what makes it the
+recovery for a refusal. It is not free: that path is a full production deploy
+with its migration.
+
 - **Order is load-bearing: API first, static site second.** The API deploy also
   runs the schema migration (Render's `preDeployCommand`), and the API is the
   side that answers requests. Shipping the front end first points a new client
@@ -743,7 +771,11 @@ that button re-runs the tagging alone and redeploys nothing. The script is
 idempotent, so it is safe to run twice.
 
 If the deploy job is ALSO red, the same button does re-run it, and re-running it
-is a production deploy with its schema migration. Name the release by hand in
+is a production deploy with its schema migration. Since the commit guard landed
+there is a second outcome: if `main` has moved on since that run was created, the
+re-run now refuses at the guard and deploys nothing, which is a red job rather
+than a rollback. Deploy the current tip by running the workflow by hand on
+`main`, which creates a run for it. Name the release by hand in
 that case; the job prints the commands. That button is also reported to hand a
 dependent job the previous attempt's outputs, which is a second reason not to
 reach for it while the deploy is red.
