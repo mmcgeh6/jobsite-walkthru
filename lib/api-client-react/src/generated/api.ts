@@ -1726,8 +1726,8 @@ export const getGetFindingFrameThumbnailUrl = (reportId: number,
 }
 
 /**
- * The 720p copy the strip renders. Roughly 80KB whatever the source resolution, which is the property that keeps opening a picker affordable on a jobsite connection regardless of what the project manager filmed with.
-TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve eleven full frames, which is about 2.5MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
+ * The rail-sized copy the strip renders. Its height is capped rather than fixed, since a source shorter than the cap keeps its own, so it costs roughly the same whatever the source resolution, which is the property that keeps opening a picker affordable on a jobsite connection regardless of what the project manager filmed with. Measured against real 1080x1920 walkthrough frames, a ten frame strip is about 281KB of these. That figure describes strips extracted since the cap was last lowered; strips taken before it keep their larger thumbnails until they age out, so a client may see either.
+TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve all ten full frames, which is about 2.4MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
 
  * @summary One alternate frame at strip size, as JPEG
  */

@@ -372,9 +372,10 @@ export const findingFrameCandidatesTable = pgTable(
     frameIndex: integer("frame_index").notNull(),
     // Full resolution, for the swap. The PDF embeds this one.
     path: text("path").notNull(),
-    // 720p, for the strip. Roughly 80KB whatever the source resolution, which
-    // is the property that keeps storage independent of whether the PM filmed
-    // at 1080p or 4K, and keeps eleven thumbnails inside a jobsite connection.
+    // Rail-sized, for the strip. Capped by `STRIP_THUMB_HEIGHT`, so it costs
+    // roughly the same whatever the source resolution: that independence is what
+    // keeps storage the same whether the PM filmed at 1080p or 4K, and keeps a
+    // whole strip of them inside a jobsite connection.
     thumbPath: text("thumb_path").notNull(),
     // Offset into the walkthrough video, in MILLISECONDS.
     //

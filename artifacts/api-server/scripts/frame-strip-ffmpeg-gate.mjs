@@ -48,7 +48,7 @@ const PKG = path.join(HERE, "..");
 
 /** Where the shipped constants and the producer's argv come from. */
 const STRIP_FPS = 1;
-const STRIP_THUMB_HEIGHT = 720;
+const STRIP_THUMB_HEIGHT = 400;
 const CLIP_SECONDS = 120;
 
 let checks = 0;
@@ -205,10 +205,56 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
     );
     process.exit(1);
   }
+
+  // THE SHAPE CHECK ABOVE IS NOT ENOUGH, and this gate shipped believing it
+  // was. It asserts the module still writes `min(${STRIP_THUMB_HEIGHT},ih)`,
+  // which is a claim about the TEMPLATE and says nothing about the VALUE. The
+  // copies at the top of this file are hand-synced, so the product's cap could
+  // move while this gate went on measuring the old one and reporting green,
+  // which is exactly the state this section's own header calls worse than no
+  // gate. It is not hypothetical: the cap moved from 720 while this gate was
+  // being written, and only a person remembering to edit two files kept them
+  // equal.
+  //
+  // Anchored to the declaration on purpose. An unanchored search matches the
+  // constant's name inside its own docblock, and that docblock quotes several
+  // numbers.
+  const pinned = { STRIP_THUMB_HEIGHT, STRIP_FPS };
+  for (const [name, mine] of Object.entries(pinned)) {
+    const found = [
+      ...src.matchAll(
+        new RegExp(`^export const ${name}\\s*=\\s*(\\d+)\\s*;`, "gm"),
+      ),
+    ];
+    const theirs = found.length === 1 ? Number(found[0][1]) : null;
+    check(
+      `this gate's copy of ${name} equals the module's`,
+      theirs === mine,
+      theirs === null
+        ? `(expected exactly one exported declaration, found ${found.length})`
+        : `(gate ${mine}, module ${theirs})`,
+    );
+    if (theirs !== mine) {
+      console.error(
+        `\n${name} is ${mine} here and ${theirs} in frame-strip.ts. This gate\n` +
+          "would measure a cap the product does not use. Fix the copy above.\n",
+      );
+      process.exit(1);
+    }
+  }
 }
 
 const clip = makeClip("walkthrough.mp4", "640x360", CLIP_SECONDS);
 const tall = makeClip("tall.mp4", "1920x1080", 3);
+// STRICTLY BELOW THE CAP, WITH MARGIN, and it has to be its own clip rather
+// than `clip`. `clip` is 360 tall against a cap of 400, so it is still under
+// the cap and would still measure the property, but only by 40px: the version
+// of this change that capped at 360 put it exactly ON the cap, where
+// `min(360,360)` neither upscales nor downscales and the check below would have
+// passed while measuring nothing. A dedicated clip at 240 means the next person
+// to move the cap has to move it a long way before this check quietly stops
+// testing anything.
+const short = makeClip("short.mp4", "426x240", 3);
 
 // THE ASSERTION THE FEATURE NEEDED. Both counts, and they must be EQUAL: an
 // unbounded branch shows up here as 90 against 10, and the pairing then silently
@@ -253,13 +299,13 @@ const tall = makeClip("tall.mp4", "1920x1080", 3);
   );
 }
 
-// THE OTHER SIDE OF `min(720,ih)`, which a bare `scale=-2:720` breaks: a 360p
-// walkthrough upscaled produces a "thumbnail" LARGER than the frame it is a
-// thumbnail of, which is the opposite of the property the storage argument
-// rests on.
+// THE OTHER SIDE OF `min(cap,ih)`, which a bare `scale=-2:<cap>` breaks: a
+// walkthrough filmed below the cap, upscaled, produces a "thumbnail" LARGER
+// than the frame it is a thumbnail of, which is the opposite of the property
+// the storage argument rests on.
 {
   const dir = path.join(tmp, "d");
-  run(clip, dir, 30, 2);
+  run(short, dir, 0, 2);
   const fullSize = fs.statSync(path.join(dir, "strip_001.jpg")).size;
   const thumbSize = fs.statSync(path.join(dir, "thumb_001.jpg")).size;
   check(

@@ -89,7 +89,8 @@ describe("the strip window", () => {
 
   // The two windows must not converge. If someone parameterises frame-extractor
   // and points both at it, this is the assertion that goes red: a strip as wide
-  // as the sharpness window offers eleven pictures of the same instant, which
+  // as the sharpness window offers a strip of pictures of the same instant,
+  // which
   // is the whole defect this feature exists to fix.
   it("is far wider than the one second the sharpness pass uses", () => {
     expect(STRIP_LEAD_SECONDS + STRIP_TRAIL_SECONDS).toBeGreaterThanOrEqual(6);

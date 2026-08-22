@@ -2022,7 +2022,7 @@ function streamHandle(
   });
   // DESTROYED WHEN THE RESPONSE CLOSES, and `pipe` does not do this for you.
   // It unpipes on close and leaves the source paused, so a descriptor this
-  // route opened deliberately stays open until garbage collection. Eleven lazy
+  // route opened deliberately stays open until garbage collection. Ten lazy
   // thumbnails cancelling as a strip scrolls, on a connection that drops, is
   // the ordinary case rather than the adversarial one, and the ceiling is
   // EMFILE for the whole process.
@@ -2036,7 +2036,7 @@ function streamHandle(
  * Shared by the thumbnail and the full-size routes, which are two paths rather
  * than one path with a `size` parameter. A repeated query parameter arrives as
  * an array, so `size === "thumb"` would be false for `?size=thumb&size=thumb`
- * and the route would quietly serve eleven full frames to a jobsite connection.
+ * and the route would quietly serve all ten full frames to a jobsite connection.
  * Two paths cannot express that bug, and they are separately cacheable.
  */
 async function serveCandidateImage(
@@ -2091,7 +2091,10 @@ async function serveCandidateImage(
     // Immutable, and it is true rather than optimistic: the bytes at
     // (report, finding, index) are written once by the extraction and never
     // rewritten. A choice does not change them, it withdraws them. Without this
-    // the strip re-downloads about 880KB every time it opens.
+    // the strip re-downloads its thumbnails every time it opens: measured on
+    // real 1080x1920 footage, about 281KB for a ten frame strip. Strips
+    // extracted before the cap was last lowered keep their larger thumbnails
+    // until the retention sweep takes them, so the served population is mixed.
     res.setHeader("Cache-Control", "private, max-age=604800, immutable");
     streamHandle(req, res, opened.handle, contained.path);
   } catch (err) {

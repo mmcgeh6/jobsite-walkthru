@@ -213,7 +213,7 @@ describe("the strip itself", () => {
     return fetchStub;
   }
 
-  it("is one radiogroup, not eleven buttons", async () => {
+  it("is one radiogroup, not one tab stop per frame", async () => {
     await openStrip();
     expect(screen.getAllByRole("radio")).toHaveLength(3);
   });
@@ -324,7 +324,7 @@ describe("the strip itself", () => {
       .getAllByRole("radio")[0]
       .querySelector("img") as HTMLImageElement;
     expect(thumb).toHaveAttribute("loading", "lazy");
-    // Intrinsic dimensions, so eleven tiles arriving over LTE do not reflow the
+    // Intrinsic dimensions, so a rail of tiles arriving over LTE does not reflow the
     // rail under the PM's thumb as each one lands.
     expect(thumb).toHaveAttribute("width");
     expect(thumb).toHaveAttribute("height");

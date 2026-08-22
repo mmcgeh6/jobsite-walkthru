@@ -118,9 +118,9 @@ describe("the strip's ffmpeg invocation", () => {
     expect(graph).toContain(`fps=${STRIP_FPS}`);
   });
 
-  // A bare 720 would UPSCALE a 480p walkthrough, producing a thumbnail larger
-  // than the frame it is a thumbnail of. `min(h,ih)` is what stops that, and it
-  // is one token that is trivially lost in an edit.
+  // A bare cap would UPSCALE a walkthrough filmed shorter than it, producing a
+  // thumbnail larger than the frame it is a thumbnail of. `min(h,ih)` is what
+  // stops that, and it is one token that is trivially lost in an edit.
   it("caps the thumbnail at the source height rather than forcing one", async () => {
     await ffmpegStripProducer({
       videoPath: "/v.mp4",
@@ -199,9 +199,9 @@ describe("the strip's ffmpeg invocation", () => {
   });
 
   // WHICH FILTER LABEL FEEDS WHICH FILENAME. Swapping the two labels stores the
-  // 720p branch in the column the schema calls "full resolution, for the swap"
-  // and the full frames in the one whose whole justification is that it is
-  // roughly 80KB whatever the source. Counting `-map` flags cannot see it, and
+  // rail-sized branch in the column the schema calls "full resolution, for the
+  // swap" and the full frames in the one whose whole justification is that it
+  // costs the same whatever the source. Counting `-map` flags cannot see it, and
   // that is what the earlier version of this file did.
   it("maps [full] to the full frame and [thumb] to the thumbnail", async () => {
     await ffmpegStripProducer({
