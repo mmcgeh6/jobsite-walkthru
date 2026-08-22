@@ -3,6 +3,7 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { openRegularFile } from "./open-regular-file";
+import { copyFrameExclusive, discardFrame } from "./frame-candidates";
 
 /**
  * THE GUARD THAT REPLACED `containedIn` ON THE READ PATH.
@@ -121,5 +122,84 @@ describe("opening a stored path for reading", () => {
     const contents = await opened.handle.readFile("utf8");
     expect(contents).toBe("frame bytes");
     await opened.handle.close();
+  });
+});
+
+/**
+ * The write side of the picker, which the store's recording fake cannot reach.
+ *
+ * Two properties, and neither is theoretical. The first is the reason the write
+ * is exclusive at all; the second is what stops that exclusivity from turning a
+ * single crashed attempt into a permanent refusal.
+ */
+describe("adopting a frame onto disk", () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "adopt-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("writes the chosen bytes under the new name", async () => {
+    const from = path.join(dir, "strip_003.jpg");
+    const to = path.join(dir, "frame_1042.jpg");
+    await fs.writeFile(from, "CHOSEN");
+
+    await copyFrameExclusive(from, to);
+
+    expect(await fs.readFile(to, "utf8")).toBe("CHOSEN");
+  });
+
+  // A CRASHED ATTEMPT MUST NOT POISON THE RETRY. The destination is derived
+  // from the row id, so it is byte-for-byte the same target every time. An
+  // exclusive create that refused its own leftover would leave the database
+  // saying no choice happened while the disk made that choice impossible for
+  // ever.
+  it("tolerates its own leftover from a rolled-back attempt", async () => {
+    const from = path.join(dir, "strip_003.jpg");
+    const to = path.join(dir, "frame_1042.jpg");
+    await fs.writeFile(from, "CHOSEN");
+    await fs.writeFile(to, "CHOSEN");
+
+    await expect(copyFrameExclusive(from, to)).resolves.toBeUndefined();
+    expect(await fs.readFile(to, "utf8")).toBe("CHOSEN");
+  });
+
+  // The control, and it is what keeps the tolerance above from being a plain
+  // overwrite: a name already holding SOMETHING ELSE is the collision the
+  // exclusive create exists for, and it still refuses.
+  it("refuses a name already holding different bytes", async () => {
+    const from = path.join(dir, "strip_003.jpg");
+    const to = path.join(dir, "frame_1042.jpg");
+    await fs.writeFile(from, "CHOSEN");
+    await fs.writeFile(to, "SOMEBODY ELSE'S SCREENSHOT");
+
+    await expect(copyFrameExclusive(from, to)).rejects.toThrow();
+    expect(await fs.readFile(to, "utf8")).toBe("SOMEBODY ELSE'S SCREENSHOT");
+  });
+
+  // The source goes through the same refusal the serving route uses, or a
+  // symlink refused on the read side gets adopted through the back door and
+  // then served as a screenshot for ever.
+  it("refuses to adopt a symlinked source", async () => {
+    const outside = path.join(dir, "secret.txt");
+    await fs.writeFile(outside, "not a frame");
+    const from = path.join(dir, "strip_003.jpg");
+    await fs.symlink(outside, from);
+
+    await expect(
+      copyFrameExclusive(from, path.join(dir, "frame_1042.jpg")),
+    ).rejects.toThrow(/not a regular file/);
+  });
+
+  it("discards a frame without complaining about one already gone", async () => {
+    const at = path.join(dir, "frame_1042.jpg");
+    await fs.writeFile(at, "x");
+    await discardFrame(at);
+    expect(await fs.readFile(at, "utf8").catch(() => null)).toBeNull();
+    await expect(discardFrame(at)).resolves.toBeUndefined();
   });
 });

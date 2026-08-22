@@ -73,13 +73,13 @@ because it needs something deliberately absent from the repo. They are easy to
 miss precisely because nothing reminds you, so they are listed here rather than
 only in the gotchas below.
 
-| Gate                                                              | What it proves                                                                        | What it needs                                       | Exit when it cannot run |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------- |
-| `node artifacts/site-readiness/scripts/mobile-gate.mjs`           | Touch targets, layout and interaction feedback in a real browser                      | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `2` (see below)         |
-| `node artifacts/site-readiness/scripts/capture-font-snapshot.mjs` | Captures the typeface snapshot the browser check measures against, ONLINE and by hand | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `1`                     |
-| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`     | The Dropbox sweeper's SQL, and the schema's delete rules, execute                     | `PGLITE_PATH`                                       | `2`                     |
-| `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**  | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
-| `node artifacts/api-server/scripts/frame-strip-ffmpeg-gate.mjs`   | The alternate-frame extraction against a REAL ffmpeg, counting the files it wrote     | a runnable ffmpeg, see below                        | `2`                     |
+| Gate                                                              | What it proves                                                                            | What it needs                                       | Exit when it cannot run |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------- |
+| `node artifacts/site-readiness/scripts/mobile-gate.mjs`           | Touch targets, layout and interaction feedback in a real browser                          | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `2` (see below)         |
+| `node artifacts/site-readiness/scripts/capture-font-snapshot.mjs` | Captures the typeface snapshot the browser check measures against, ONLINE and by hand     | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `1`                     |
+| `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`     | The Dropbox sweeper's SQL, the schema's delete rules and the frame picker's claim execute | `PGLITE_PATH`                                       | `2`                     |
+| `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**      | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
+| `node artifacts/api-server/scripts/frame-strip-ffmpeg-gate.mjs`   | The alternate-frame extraction against a REAL ffmpeg, counting the files it wrote         | a runnable ffmpeg, see below                        | `2`                     |
 
 **The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
 rather than by accident.** Ten consecutive runs on an idle machine: seven
@@ -662,9 +662,20 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   isolated. An earlier version of that section claimed to reproduce the race and
   was running a hand-written stand-in to do it.
 
-  **It also carries the one guarantee that has nothing to do with Dropbox**, in
-  section 10, and it is here for the same reason everything else is: this is the
-  only file in the repository that runs SQL against the real schema. Deleting a
+  **It also carries the two guarantees that have nothing to do with Dropbox**,
+  in sections 10 and 11, and they are here for the same reason everything else
+  is: this is the only file in the repository that runs SQL against the real
+  schema.
+
+  Section 11 is the frame picker's claim, its row lock and its two stamps. A
+  joined multi-table statement with `FOR UPDATE` and a conditional update is the
+  exact shape that has gone wrong here three times through a green suite, and a
+  recording fake can only ever say which statement was asked for. Its drift
+  fragments are searched in `frame-candidates.ts` ALONE rather than in the
+  shared haystack the Dropbox fragments use, and that is not tidiness: the
+  report-scope expression it checks also appears three times in `reports.ts`,
+  so against the shared pile, deleting the scope clause that carries the
+  picker's whole authorization left the section green. Deleting a
   report removes its findings, its job row and its Dropbox tracking row entirely
   through foreign keys, so `DELETE /reports/:id` issues one DELETE and that
   statement names only `reports`. It reads `findings` separately beforehand, for

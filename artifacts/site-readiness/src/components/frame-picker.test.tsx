@@ -218,11 +218,48 @@ describe("the strip itself", () => {
     expect(radios[2]).toHaveAccessibleName(/frame 3, \+3s/i);
   });
 
-  it("moves the selection with the arrow keys", async () => {
+  // FROM THE FOCUSED TILE, not from the selection. With nothing selected yet,
+  // computing from `selected` gives -1 and the first arrow press lands back on
+  // the tile that already had focus: the rail looks frozen on exactly the
+  // keystroke that decides whether somebody keeps using the keyboard.
+  it("moves to the NEXT frame on the first arrow press, with nothing selected", async () => {
     await openStrip();
-    const radios = screen.getAllByRole("radio");
-    radios[0].focus();
+    screen.getAllByRole("radio")[0].focus();
     await userEvent.keyboard("{ArrowRight}");
+
+    await waitFor(() =>
+      expect(screen.getAllByRole("radio")[1]).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+    expect(screen.getAllByRole("radio")[0]).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
+  // Focus travels with the selection, or the next Tab leaves the rail from a
+  // tile whose tabIndex has already flipped to -1.
+  it("keeps focus on the frame it selected", async () => {
+    await openStrip();
+    screen.getAllByRole("radio")[0].focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await waitFor(() => expect(screen.getAllByRole("radio")[1]).toHaveFocus());
+    expect(screen.getAllByRole("radio")[1]).toHaveAttribute("tabindex", "0");
+  });
+
+  it("walks the rail and stops at both ends", async () => {
+    await openStrip();
+    screen.getAllByRole("radio")[0].focus();
+    await userEvent.keyboard("{ArrowRight}{ArrowRight}{ArrowRight}");
+    await waitFor(() =>
+      expect(screen.getAllByRole("radio")[2]).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+    await userEvent.keyboard("{Home}");
     await waitFor(() =>
       expect(screen.getAllByRole("radio")[0]).toHaveAttribute(
         "aria-checked",
@@ -341,7 +378,7 @@ describe("committing a choice", () => {
   });
 
   it("does not send while offline, and says why", async () => {
-    await openAndSelect();
+    const fetchStub = await openAndSelect();
     onlineManager.setOnline(false);
 
     await userEvent.click(
@@ -352,6 +389,12 @@ describe("committing a choice", () => {
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/offline/i);
+    // THE ASSERTION THE NAME PROMISES. Without it the test passes on a
+    // component that posts anyway and merely also says "offline", which is the
+    // worse of the two failures: React Query would hold that mutation and fire
+    // it on reconnect, replacing a delivered picture minutes after the PM
+    // walked away from the screen.
+    expect(fetchStub.callsTo(CHOOSE_URL)).toEqual([]);
   });
 
   it("keeps the panel open and explains when the write fails", async () => {

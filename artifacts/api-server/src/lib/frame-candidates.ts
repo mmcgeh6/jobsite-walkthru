@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import { openRegularFile } from "./open-regular-file";
 import { and, eq, asc, isNull, sql } from "drizzle-orm";
 import {
   findingFrameCandidatesTable,
@@ -151,6 +152,27 @@ export async function listCandidates(
   return rows.filter((r) => isLive(r, now));
 }
 
+/**
+ * Take the report's row before anything under it.
+ *
+ * ONE ORDER FOR THE WHOLE PRODUCT. `patchFinding`, `addFinding` and
+ * `deleteFinding` all reach the report before the finding, so any transaction
+ * here that took a finding or a candidate first would deadlock against an
+ * ordinary edit arriving at the same instant. Which side Postgres aborts is not
+ * ours to choose, and the side that loses may be the one that has already
+ * written a file.
+ */
+async function lockReport(
+  db: CandidateDb,
+  reportId: number,
+): Promise<Array<{ id: number }>> {
+  return db
+    .select({ id: reportsTable.id })
+    .from(reportsTable)
+    .where(eq(reportsTable.id, reportId))
+    .for("update");
+}
+
 export type ChooseOutcome =
   | {
       ok: true;
@@ -178,6 +200,11 @@ export interface ChooseArgs {
    * ordinary rejected promise rather than a partially applied transaction.
    */
   copyFrame: (from: string, to: string) => Promise<void>;
+  /**
+   * Removes a frame this call wrote, when the write that follows it fails.
+   * Optional so a test can leave it out and see the copy stand.
+   */
+  discardFrame?: (at: string) => Promise<void>;
 }
 
 /**
@@ -215,6 +242,19 @@ export async function chooseCandidate(
   args: ChooseArgs,
 ): Promise<ChooseOutcome> {
   const { reportId, findingId, frameIndex, now } = args;
+
+  // 0. THE REPORT FIRST. Not because anything is read from it here, but because
+  //    of the ORDER: every other write in this product takes the report's row
+  //    before it takes a finding's, and a transaction that reversed that would
+  //    deadlock against an ordinary finding edit arriving at the same moment.
+  //    Postgres resolves a deadlock by aborting one side, and the side it
+  //    aborts might be this one, half way through, which is a far worse outcome
+  //    here than a moment of waiting.
+  //
+  //    A bare lock rather than the bump, so a refusal below still writes
+  //    nothing.
+  const held = await lockReport(db, reportId);
+  if (held.length === 0) return { ok: false, kind: "not_found" };
 
   // 1. CLAIM. Locked, scoped, and unfiltered by liveness on purpose: the branch
   //    below needs to tell "no such index" from "expired" from "already chosen",
@@ -291,10 +331,28 @@ export async function chooseCandidate(
   //    the strip being listed. They are stamped together because a commit that
   //    carried only one of them would leave a finding that is chosen and still
   //    offers a picker, or listed and no longer choosable.
-  await db
+  // CONDITIONAL, even though the row is already locked above.
+  //
+  // Under the lock this can only match, so the predicate looks like noise. It
+  // is here because it is the difference between one mechanism and two: if the
+  // lock is ever weakened, moved or lost to a refactor, an unconditional stamp
+  // silently starts overwriting a live choice while this one starts refusing.
+  // It also means the statement the SQL gate runs against the real schema is
+  // the statement the product runs, rather than a stricter one written to make
+  // a gate look thorough.
+  const claimed = await db
     .update(findingFrameCandidatesTable)
     .set({ chosenAt: now })
-    .where(eq(findingFrameCandidatesTable.id, target.id));
+    .where(
+      and(
+        eq(findingFrameCandidatesTable.id, target.id),
+        isNull(findingFrameCandidatesTable.chosenAt),
+        isNull(findingFrameCandidatesTable.reclaimedAt),
+      ),
+    )
+    .returning({ id: findingFrameCandidatesTable.id });
+
+  if (claimed.length === 0) return { ok: false, kind: "already_chosen" };
 
   await db
     .update(findingFrameCandidatesTable)
@@ -307,20 +365,32 @@ export async function chooseCandidate(
     );
 
   // 4. The only filesystem act, and it creates rather than replaces.
+  //
+  //    THE COPY IS UNDONE IF ANYTHING AFTER IT FAILS. The destination name is
+  //    derived from the row id, so it is the same on every attempt: a rollback
+  //    that left the file behind would make the exclusive create refuse for
+  //    ever, and the database would say no choice happened while the filesystem
+  //    made that choice impossible. Removing it here covers the rollback; the
+  //    reader below covers a process that died before it could.
   const dir = path.dirname(target.screenshotPath ?? target.path);
   const newPath = path.join(dir, chosenScreenshotName(target.id));
   await args.copyFrame(target.path, newPath);
 
-  // 5. The pointer. `original_screenshot_path` is written only when it is still
-  //    null, so a restore followed by anything else can never lose the frame the
-  //    pipeline originally picked.
-  await db
-    .update(findingsTable)
-    .set({
-      screenshotPath: newPath,
-      originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.screenshotPath})`,
-    })
-    .where(eq(findingsTable.id, findingId));
+  try {
+    // 5. The pointer. `original_screenshot_path` is written only when it is
+    //    still null, so a restore followed by anything else can never lose the
+    //    frame the pipeline originally picked.
+    await db
+      .update(findingsTable)
+      .set({
+        screenshotPath: newPath,
+        originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.screenshotPath})`,
+      })
+      .where(eq(findingsTable.id, findingId));
+  } catch (err) {
+    await args.discardFrame?.(newPath);
+    throw err;
+  }
 
   return {
     ok: true,
@@ -359,6 +429,10 @@ export async function restoreOriginal(
     userId: number | null;
   },
 ): Promise<RestoreOutcome> {
+  // The report first, for the deadlock reason `chooseCandidate` gives above.
+  const held = await lockReport(db, args.reportId);
+  if (held.length === 0) return { ok: false, kind: "not_found" };
+
   const found = await db
     .select({
       id: findingsTable.id,
@@ -403,6 +477,17 @@ export async function restoreOriginal(
     })
     .where(eq(findingsTable.id, args.findingId));
 
+  // THE CHOICE IS UNDONE TOO, and forgetting this leaves the finding reporting
+  // `chosen` for ever: the surface keeps saying the picture was replaced when it
+  // is back to the original, keeps offering a restore that then 404s, and the
+  // retry branch of `chooseCandidate` reads the stale stamp as a live choice and
+  // answers 200 to a request that changes nothing. The rows stay RECLAIMED,
+  // because the alternates really are gone.
+  await db
+    .update(findingFrameCandidatesTable)
+    .set({ chosenAt: null })
+    .where(eq(findingFrameCandidatesTable.findingId, args.findingId));
+
   return { ok: true, restoredPath: finding.originalScreenshotPath };
 }
 
@@ -413,11 +498,51 @@ export async function restoreOriginal(
  * a collision should be impossible, and "should be impossible" is exactly the
  * class of assumption that ends with one finding's screenshot silently
  * overwriting another's. An exclusive create turns that into a failed request.
+ *
+ * EEXIST IS TOLERATED WHEN THE BYTES ALREADY MATCH, and that branch is not
+ * defensive padding. The destination is deterministic, so an attempt that died
+ * between this write and its commit leaves exactly this file behind, and every
+ * later attempt would then be refused for ever by the guard meant to protect
+ * it. Identical bytes mean the leftover IS what this call was about to write.
+ * Different bytes mean something else owns the name, which is the case the
+ * guard exists for and still throws.
+ *
+ * THE SOURCE IS OPENED WITH THE SAME REFUSAL THE SERVING ROUTE USES. A stored
+ * path whose final component is a symlink is refused on the read side, and
+ * adopting one here would let it through the back door and then serve it for
+ * ever as a screenshot.
  */
 export async function copyFrameExclusive(
   from: string,
   to: string,
 ): Promise<void> {
-  const bytes = await fs.readFile(from);
-  await fs.writeFile(to, bytes, { flag: "wx" });
+  const opened = await openRegularFile(from);
+  if (!opened.ok) {
+    throw new Error(`refusing to adopt a frame that is not a regular file`);
+  }
+  let bytes: Buffer;
+  try {
+    bytes = await opened.handle.readFile();
+  } finally {
+    await opened.handle.close();
+  }
+
+  try {
+    await fs.writeFile(to, bytes, { flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const existing = await openRegularFile(to);
+    if (!existing.ok) throw err;
+    try {
+      const already = await existing.handle.readFile();
+      if (!already.equals(bytes)) throw err;
+    } finally {
+      await existing.handle.close();
+    }
+  }
+}
+
+/** Undo a frame this process wrote, when the write after it failed. */
+export async function discardFrame(at: string): Promise<void> {
+  await fs.rm(at, { force: true });
 }

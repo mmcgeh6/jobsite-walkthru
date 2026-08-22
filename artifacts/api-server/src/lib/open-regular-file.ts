@@ -20,11 +20,20 @@ import fsSync from "fs";
  * `O_NOFOLLOW` alone happily opens.
  *
  * IT RETURNS THE OPEN DESCRIPTOR, and that is the second reason this exists.
- * Checking a path and then opening it by name is two syscalls with a gap, and
- * the reclamation sweep runs in this same process on its own hour. Streaming
- * from a descriptor already held means a file removed mid-response finishes
- * being sent instead of erroring, and a file removed before the open is a clean
- * refusal rather than a 500 on an entirely routine race.
+ * Streaming from a descriptor already held means a file the reclamation sweep
+ * removes mid-response finishes being sent instead of erroring, and a file
+ * removed before the open is a clean refusal rather than a 500 on an entirely
+ * routine race. That sweep runs in this same process, on its own hour, so the
+ * race is ordinary rather than exotic.
+ *
+ * WHAT THIS DOES NOT CLOSE, said plainly because an earlier version of this
+ * comment claimed it did. The caller's containment check and this open are
+ * still two separate calls, and `O_NOFOLLOW` refuses only the FINAL component.
+ * A symlink swapped into an intermediate directory between the two would be
+ * followed. Nothing closes that short of `openat` with `O_NOFOLLOW` on every
+ * segment, which Node does not expose, and the residual risk is accepted for
+ * one reason: every directory on this path is created and written by this
+ * server, so an attacker who can plant a link inside it already has the disk.
  *
  * Containment is still worth checking by the caller, as defence in depth. It is
  * not the authorization: that is the report scope in the row lookup.

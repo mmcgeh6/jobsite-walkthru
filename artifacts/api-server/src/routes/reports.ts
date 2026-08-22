@@ -69,6 +69,7 @@ import {
   chooseCandidate,
   restoreOriginal,
   copyFrameExclusive,
+  discardFrame,
 } from "../lib/frame-candidates";
 import { openRegularFile } from "../lib/open-regular-file";
 import { removeStripDirectory } from "../lib/frame-strip-retention";
@@ -1961,11 +1962,14 @@ function parseFrameIndex(raw: unknown): number | null {
 /**
  * Stream an already-open descriptor.
  *
- * Separate from `streamFile` because the descriptor is the point: the check and
- * the open are one syscall, so the reclamation sweep cannot remove the file in
- * between, and a file unlinked mid-response finishes being sent rather than
+ * Separate from `streamFile` because the descriptor is the point: a file the
+ * reclamation sweep unlinks mid-response finishes being sent rather than
  * erroring. `streamFile` opens by name and is correct for paths nothing else in
  * this process removes on a timer.
+ *
+ * It does NOT make the containment check and the open atomic, and an earlier
+ * version of this comment said it did. See `open-regular-file.ts` for what is
+ * and is not closed.
  */
 function streamHandle(
   req: Request,
@@ -2224,6 +2228,7 @@ router.post(
           userId,
           now: new Date(),
           copyFrame: copyFrameExclusive,
+          discardFrame,
         }),
       );
 

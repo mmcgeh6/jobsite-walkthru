@@ -163,6 +163,24 @@ describe("naming the adopted frame", () => {
     expect(CHOSEN_NAME_OFFSET).toBeGreaterThanOrEqual(1000);
     expect(chosenScreenshotName(1)).toBe("frame_1001.jpg");
   });
+
+  // UNIQUENESS, which the two assertions above do not cover between them: both
+  // of them pass on a function that returns the constant "frame_1001.jpg" for
+  // every candidate, and that function would have one finding's chosen frame
+  // overwrite another's inside the same report directory. Every distinct id
+  // must produce a distinct name.
+  it("gives every candidate its own name", () => {
+    const ids = [1, 2, 3, 41, 42, 1000, 123456];
+    const names = ids.map(chosenScreenshotName);
+    expect(new Set(names).size).toBe(ids.length);
+  });
+
+  // And the name is a function of the ID alone, so two calls for the same row
+  // agree. A retry after a rollback depends on this: the leftover file is
+  // recognised as this call's own only because the name is stable.
+  it("is stable for one candidate", () => {
+    expect(chosenScreenshotName(42)).toBe(chosenScreenshotName(42));
+  });
 });
 
 describe("which rows a caller may still see", () => {
@@ -259,14 +277,16 @@ describe("adopting a candidate", () => {
   it("claims under FOR UPDATE before anything else happens", async () => {
     const r = recorder();
     r.selectRows = [row()];
-    r.returning = [[{ id: 7 }]];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
 
     await chooseCandidate(r.db, ARGS);
 
-    // The claim is the FIRST statement, and it locks. A bare select here means
-    // two taps can both pass the check.
+    // The REPORT is locked first, then the candidate, and both before any
+    // write. Locking the candidate first would deadlock against an ordinary
+    // finding edit, which takes the report first everywhere else in this
+    // product.
     expect(r.calls[0]).toBe("select");
-    expect(r.calls).toContain("for:update");
+    expect(r.calls.filter((c) => c === "for:update").length).toBe(2);
     expect(r.calls.indexOf("for:update")).toBeLessThan(
       r.calls.indexOf("update"),
     );
@@ -276,7 +296,7 @@ describe("adopting a candidate", () => {
     const r = recorder();
     const target = row();
     r.selectRows = [target];
-    r.returning = [[{ id: 7 }]];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
 
     const out = await chooseCandidate(r.db, ARGS);
 
@@ -304,7 +324,7 @@ describe("adopting a candidate", () => {
   it("stamps updated_at and updated_by on the report", async () => {
     const r = recorder();
     r.selectRows = [row()];
-    r.returning = [[{ id: 7 }]];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
 
     await chooseCandidate(r.db, ARGS);
 
@@ -317,7 +337,7 @@ describe("adopting a candidate", () => {
   it("stamps chosen_at and reclaimed_at, in that order, after the bump", async () => {
     const r = recorder();
     r.selectRows = [row()];
-    r.returning = [[{ id: 7 }]];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
 
     await chooseCandidate(r.db, ARGS);
 
@@ -333,7 +353,7 @@ describe("adopting a candidate", () => {
     async function refusal(
       rows: CandidateRow[],
       over: Partial<typeof ARGS> = {},
-      returning: unknown[][] = [[{ id: 7 }]],
+      returning: unknown[][] = [[{ id: 7 }], [{ id: 42 }]],
     ) {
       const r = recorder();
       r.selectRows = rows;
@@ -409,6 +429,52 @@ describe("adopting a candidate", () => {
   });
 });
 
+describe("when the write after the copy fails", () => {
+  // THE ORPHAN HAS TO GO, or the retry is poisoned for ever. The destination
+  // name is derived from the row id, so it is identical on every attempt: a
+  // rollback that left the file behind would make the exclusive create refuse
+  // the next try, and the database would say no choice happened while the
+  // filesystem made that choice impossible.
+  it("removes the frame it just wrote", async () => {
+    const r = recorder();
+    r.selectRows = [row()];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+    const discarded: string[] = [];
+
+    // The pointer update is the fourth `.set`, so failing on it puts the
+    // failure exactly where the copy has already happened.
+    let sets = 0;
+    const failing = {
+      ...r.db,
+      update: (...a: unknown[]) => {
+        const node = (
+          r.db as unknown as { update: (...x: unknown[]) => any }
+        ).update(...a);
+        const realSet = node.set;
+        node.set = (...b: unknown[]) => {
+          sets += 1;
+          if (sets === 4) throw new Error("the transaction went away");
+          return realSet(...b);
+        };
+        return node;
+      },
+    } as unknown as typeof r.db;
+
+    await expect(
+      chooseCandidate(failing, {
+        ...ARGS,
+        discardFrame: async (at: string) => {
+          discarded.push(at);
+        },
+      }),
+    ).rejects.toThrow(/transaction went away/);
+
+    expect(discarded).toEqual([
+      path.join("/data/screenshots/report_a", chosenScreenshotName(42)),
+    ]);
+  });
+});
+
 describe("putting the original back", () => {
   it("moves the pointer back and clears the record", async () => {
     const r = recorder();
@@ -418,7 +484,7 @@ describe("putting the original back", () => {
         originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
       },
     ];
-    r.returning = [[{ id: 7 }]];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
 
     const out = await restoreOriginal(r.db, {
       reportId: 7,
@@ -450,6 +516,53 @@ describe("putting the original back", () => {
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
     expect(r.sets).toEqual([]);
+  });
+
+  // WITHOUT THIS THE FINDING STAYS "chosen" FOR EVER. The rows keep their
+  // `chosen_at`, so the payload keeps reporting a replacement that has been
+  // undone, the surface keeps offering a restore that then 404s, and
+  // `chooseCandidate` reads the stale stamp as a live choice and answers 200 to
+  // a request that changes nothing.
+  it("clears the choice as well as the pointer", async () => {
+    const r = recorder();
+    r.selectRows = [
+      {
+        id: 11,
+        originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+      },
+    ];
+    r.returning = [[{ id: 7 }]];
+
+    await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+    });
+
+    expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
+      "revision,updatedAt,updatedBy",
+      "originalScreenshotPath,screenshotPath",
+      "chosenAt",
+    ]);
+    expect(r.sets[2]).toEqual({ chosenAt: null });
+  });
+
+  // The rows stay RECLAIMED, because the alternates really are gone. Clearing
+  // that too would put a strip back on screen whose every thumbnail 404s.
+  it("does not un-reclaim the alternates", async () => {
+    const r = recorder();
+    r.selectRows = [{ id: 11, originalScreenshotPath: "/x/frame_2.jpg" }];
+    r.returning = [[{ id: 7 }]];
+
+    await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+    });
+
+    expect(r.sets.some((x) => "reclaimedAt" in x)).toBe(false);
   });
 
   it("refuses a stale revision and writes nothing to the finding", async () => {

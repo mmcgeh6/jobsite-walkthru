@@ -67,6 +67,13 @@ const STORE = path.join(LIB, "dropbox-sync-store.ts");
  * noticing, which is the exact failure the fragment list exists to prevent.
  */
 const SQL_HELPERS = path.join(LIB, "dropbox-sync-sql.ts");
+/**
+ * The picker's store, read by the drift check for the same reason the Dropbox
+ * store is. Section 11 copies its statements, so without this the gate would
+ * happily go on measuring a claim, a lock and a stamp the product had stopped
+ * issuing, and report green about code that is not running.
+ */
+const FRAME_CANDIDATES = path.join(LIB, "frame-candidates.ts");
 // Not a sweeper file. Section 10 holds a copy of the delete route's
 // "is this artifact still somebody else's" predicate, so it is subject to the
 // same staleness this file's section 0 exists to catch.
@@ -216,6 +223,16 @@ section("0. the statements here still match the ones the server runs");
   const squash = (s) => s.replace(/\s+/g, " ").trim();
   const route = fs.readFileSync(REPORTS_ROUTE, "utf8");
   const haystack = squash(`${store}\n${helpers}\n${route}`);
+  // THE PICKER'S FRAGMENTS ARE SEARCHED IN ITS OWN MODULE, not in the pile.
+  //
+  // Measured, after writing them the other way first: deleting the report scope
+  // from `frame-candidates.ts` left this section GREEN, because the same
+  // expression appears three times in `reports.ts` for unrelated reads and the
+  // shared haystack could not tell which file it had found it in. A drift check
+  // that answers about the wrong file is worse than none, because it is quoted
+  // as coverage. Same shape as the source scan this repository has already
+  // shipped a note about.
+  const pickerHaystack = squash(fs.readFileSync(FRAME_CANDIDATES, "utf8"));
   //
   // The list is deliberately long. An earlier version checked five fragments
   // and CLAUDE.md claimed on that basis that editing the store without editing
@@ -427,6 +444,44 @@ section("0. the statements here still match the ones the server runs");
   // no copy at all.
   for (const [name, fragment] of fragments) {
     check(name, haystack.includes(squash(fragment)));
+  }
+
+  const pickerFragments = [
+    [
+      "picker: the claim is scoped by the REPORT, not only the finding",
+      "eq(findingsTable.reportId, reportId)",
+    ],
+    [
+      "picker: the claim takes a row lock on the candidate",
+      'for("update", { of: findingFrameCandidatesTable })',
+    ],
+    [
+      "picker: the stamp refuses a row already chosen",
+      "isNull(findingFrameCandidatesTable.chosenAt)",
+    ],
+    [
+      "picker: the stamp refuses a row already reclaimed",
+      "isNull(findingFrameCandidatesTable.reclaimedAt)",
+    ],
+    [
+      "picker: the report is locked before anything under it",
+      '.from(reportsTable) .where(eq(reportsTable.id, reportId)) .for("update")',
+    ],
+    [
+      "picker: the bump is guarded on the revision the caller saw",
+      "eq(reportsTable.revision, args.expectedRevision)",
+    ],
+    [
+      "picker: the bump moves updated_at, which Dropbox delivery anchors on",
+      "updatedAt: sql`now()`",
+    ],
+    [
+      "picker: a restore clears the choice as well as the pointer",
+      "set({ chosenAt: null })",
+    ],
+  ];
+  for (const [name, fragment] of pickerFragments) {
+    check(name, pickerHaystack.includes(squash(fragment)));
   }
 }
 

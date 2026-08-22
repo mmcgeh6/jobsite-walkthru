@@ -72,7 +72,16 @@ export function FramePicker({
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [showingCurrent, setShowingCurrent] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  // The revision the PM is CONFIRMING AGAINST, frozen when they arm the action.
+  //
+  // Not read at send time, and the difference is the whole point of a two-step
+  // confirm on a destructive action. The report refetches on window focus and on
+  // reconnect, so between the two taps a newer revision can arrive; sending that
+  // one would mean the server accepts a change confirmed against a document the
+  // PM never saw. Frozen, a report that moved underneath them is refused with a
+  // conflict, which is the correct answer. This repository has the same lesson
+  // written down twice already about the finding editors.
+  const [confirming, setConfirming] = useState<number | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const outcomeRef = useRef<HTMLParagraphElement>(null);
@@ -124,34 +133,36 @@ export function FramePicker({
   // resolves quickly commits its pending and error states together, so an
   // effect watching `isError` go false never runs, and the stale message stays
   // on screen. The finding editors carry the same note for the same reason.
+  const armedRevision = confirming;
+
   const beginChoose = () => {
     setFailed(null);
     if (!onlineManager.isOnline()) {
       setFailed(
         "You are offline, so nothing was changed. Try again on signal.",
       );
-      setConfirming(false);
+      setConfirming(null);
       return;
     }
-    if (selected === null) return;
+    if (selected === null || armedRevision === null) return;
     choose.mutate(
       {
         reportId: report.id,
         findingId: finding.id,
         data: {
           frame_index: selected,
-          expected_revision: report.revision,
+          expected_revision: armedRevision,
         },
       },
       {
         onError: () => {
-          setConfirming(false);
+          setConfirming(null);
           setFailed(
             "That did not go through, so nothing was changed. Try again.",
           );
         },
         onSuccess: () => {
-          setConfirming(false);
+          setConfirming(null);
           setOpen(false);
           // NOT back to the trigger, and this is the one place where the
           // obvious move is wrong. A successful choice flips this finding's
@@ -173,7 +184,7 @@ export function FramePicker({
   useEffect(() => {
     if (selected !== null && !frames.some((f) => f.frame_index === selected)) {
       setSelected(null);
-      setConfirming(false);
+      setConfirming(null);
     }
   }, [frames, selected]);
 
@@ -231,7 +242,7 @@ export function FramePicker({
         onClick={() => {
           setOpen((o) => !o);
           setFailed(null);
-          setConfirming(false);
+          setConfirming(null);
         }}
       >
         <Images className="w-4 h-4 mr-2 flex-shrink-0" aria-hidden="true" />
@@ -362,21 +373,46 @@ export function FramePicker({
                 aria-label="Other frames from around this moment"
                 className="flex gap-2 overflow-x-auto overscroll-x-contain pb-2"
                 onKeyDown={(e) => {
-                  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                  const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+                  if (!keys.includes(e.key)) return;
                   e.preventDefault();
-                  const at = frames.findIndex(
-                    (f) => f.frame_index === selected,
+
+                  // FROM THE FOCUSED TILE, not from `selected`. They are the
+                  // same once a PM has chosen one and they are NOT the same
+                  // before that: with nothing selected, computing from
+                  // `selected` gives -1, and an arrow press then lands back on
+                  // the tile that already had focus. The rail looks frozen on
+                  // the first keystroke, which is the one that decides whether
+                  // somebody keeps using the keyboard.
+                  const tiles = Array.from(
+                    e.currentTarget.querySelectorAll<HTMLButtonElement>(
+                      '[role="radio"]',
+                    ),
                   );
-                  const next =
-                    e.key === "ArrowRight"
-                      ? Math.min(frames.length - 1, at + 1)
-                      : Math.max(0, at - 1);
-                  const target = frames[at === -1 ? 0 : next];
-                  if (target) {
-                    setSelected(target.frame_index);
-                    setShowingCurrent(false);
-                    setConfirming(false);
-                  }
+                  const at = Math.max(
+                    0,
+                    tiles.indexOf(document.activeElement as HTMLButtonElement),
+                  );
+                  const to =
+                    e.key === "Home"
+                      ? 0
+                      : e.key === "End"
+                        ? frames.length - 1
+                        : e.key === "ArrowRight"
+                          ? Math.min(frames.length - 1, at + 1)
+                          : Math.max(0, at - 1);
+
+                  const target = frames[to];
+                  if (!target) return;
+                  setSelected(target.frame_index);
+                  setShowingCurrent(false);
+                  setConfirming(null);
+                  // Focus MOVES WITH the selection. Without this the tile that
+                  // had focus keeps it while its `tabIndex` flips to -1, so the
+                  // next Tab leaves the rail from a node that is no longer part
+                  // of it and the next arrow press computes from the wrong
+                  // place.
+                  tiles[to]?.focus();
                 }}
               >
                 {frames.map((f) => {
@@ -395,7 +431,7 @@ export function FramePicker({
                       onClick={() => {
                         setSelected(f.frame_index);
                         setShowingCurrent(false);
-                        setConfirming(false);
+                        setConfirming(null);
                       }}
                       className={`flex-shrink-0 min-h-11 min-w-11 w-[104px] border-2 p-0 ${
                         isSelected ? "border-primary" : "border-transparent"
@@ -455,7 +491,7 @@ export function FramePicker({
                   keyboard, and the attribute tells assistive technology. */}
               <Button
                 type="button"
-                variant={confirming ? "destructive" : "default"}
+                variant={confirming !== null ? "destructive" : "default"}
                 size="sm"
                 className={`min-h-11 w-full ${
                   selected === null || choose.isPending
@@ -465,8 +501,8 @@ export function FramePicker({
                 aria-disabled={selected === null || choose.isPending}
                 onClick={() => {
                   if (selected === null || choose.isPending) return;
-                  if (!confirming) {
-                    setConfirming(true);
+                  if (confirming === null) {
+                    setConfirming(report.revision);
                     return;
                   }
                   beginChoose();
@@ -480,7 +516,7 @@ export function FramePicker({
                     />
                     Replacing…
                   </>
-                ) : confirming ? (
+                ) : confirming !== null ? (
                   "Tap again to replace the picture"
                 ) : (
                   "Use this frame"
@@ -509,7 +545,9 @@ export function RestoreOriginalFrame({
   report: Report;
   finding: Finding;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  // Frozen on the first tap, for the reason the picker's own copy of this state
+  // gives: the report can refetch between the two taps.
+  const [confirming, setConfirming] = useState<number | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const restore = useChooseFindingFrame({
@@ -538,7 +576,7 @@ export function RestoreOriginalFrame({
       )}
       <Button
         type="button"
-        variant={confirming ? "destructive" : "outline"}
+        variant={confirming !== null ? "destructive" : "outline"}
         size="sm"
         className={`min-h-11 w-full ${
           restore.isPending ? "pointer-events-none opacity-50" : ""
@@ -546,14 +584,14 @@ export function RestoreOriginalFrame({
         aria-disabled={restore.isPending}
         onClick={() => {
           if (restore.isPending) return;
-          if (!confirming) {
-            setConfirming(true);
+          if (confirming === null) {
+            setConfirming(report.revision);
             return;
           }
           setFailed(null);
           if (!onlineManager.isOnline()) {
             setFailed("You are offline, so nothing was changed.");
-            setConfirming(false);
+            setConfirming(null);
             return;
           }
           restore.mutate(
@@ -562,15 +600,15 @@ export function RestoreOriginalFrame({
               findingId: finding.id,
               data: {
                 restore_original: true,
-                expected_revision: report.revision,
+                expected_revision: confirming,
               },
             },
             {
               onError: () => {
-                setConfirming(false);
+                setConfirming(null);
                 setFailed("That did not go through, so nothing was changed.");
               },
-              onSuccess: () => setConfirming(false),
+              onSuccess: () => setConfirming(null),
             },
           );
         }}
@@ -578,7 +616,7 @@ export function RestoreOriginalFrame({
         <span className="text-xs">
           {restore.isPending
             ? "Putting it back…"
-            : confirming
+            : confirming !== null
               ? "Tap again to put the original back"
               : "Put the original picture back"}
         </span>

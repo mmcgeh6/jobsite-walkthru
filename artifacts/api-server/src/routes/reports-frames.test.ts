@@ -463,8 +463,11 @@ const reportRow = {
  * slides the report read off the end and this file goes red rather than
  * silently asserting against the wrong rows.
  */
-function chooseQueue(claim: unknown[], writes = 3) {
+function chooseQueue(claim: unknown[], writes = 2) {
   return [
+    // The report lock comes first. Any row will do: the store only asks whether
+    // the report exists.
+    [{ id: 7 }],
     claim,
     ...Array.from({ length: writes }, () => []),
     [
@@ -481,7 +484,7 @@ function chooseQueue(claim: unknown[], writes = 3) {
 describe("choosing a frame", () => {
   function happyPath() {
     queryResults = chooseQueue([candidate()]);
-    returningResults = [[{ id: 7 }]];
+    returningResults = [[{ id: 7 }], [{ id: 42 }]];
   }
 
   it("refuses a body that asks for both, and one that asks for neither", async () => {
@@ -514,7 +517,7 @@ describe("choosing a frame", () => {
   });
 
   it("maps a missing index to 404 and writes nothing", async () => {
-    queryResults = [[candidate({ frameIndex: 1 })]];
+    queryResults = [[{ id: 7 }], [candidate({ frameIndex: 1 })]];
     const res = await request(app)
       .post("/api/reports/7/findings/11/frame")
       .send({ frame_index: 3, expected_revision: 4 });
@@ -523,7 +526,7 @@ describe("choosing a frame", () => {
   });
 
   it("maps a reclaimed row to 410, which is not a 404", async () => {
-    queryResults = [[candidate({ reclaimedAt: new Date() })]];
+    queryResults = [[{ id: 7 }], [candidate({ reclaimedAt: new Date() })]];
     const res = await request(app)
       .post("/api/reports/7/findings/11/frame")
       .send({ frame_index: 3, expected_revision: 4 });
@@ -533,6 +536,7 @@ describe("choosing a frame", () => {
 
   it("maps a different frame already chosen to 409", async () => {
     queryResults = [
+      [{ id: 7 }],
       [
         candidate({ id: 1, frameIndex: 1, chosenAt: new Date() }),
         candidate({ id: 2, frameIndex: 3 }),
@@ -546,7 +550,7 @@ describe("choosing a frame", () => {
   });
 
   it("maps a stale revision to 409 and copies no file", async () => {
-    queryResults = [[candidate()]];
+    queryResults = [[{ id: 7 }], [candidate()]];
     returningResults = [[]];
     const res = await request(app)
       .post("/api/reports/7/findings/11/frame")
@@ -600,6 +604,8 @@ describe("choosing a frame", () => {
 describe("restoring the original", () => {
   it("moves the pointer back and clears the column", async () => {
     // The finding read, one write, then the report response.
+    // lock, finding read, the pointer write, the chosen_at clear, then the
+    // report response.
     queryResults = chooseQueue(
       [
         {
@@ -608,9 +614,9 @@ describe("restoring the original", () => {
             "/data/uploads/screenshots/report_a/frame_2.jpg",
         },
       ],
-      1,
+      2,
     );
-    returningResults = [[{ id: 7 }]];
+    returningResults = [[{ id: 7 }], [{ id: 42 }]];
 
     const res = await request(app)
       .post("/api/reports/7/findings/11/frame")
@@ -625,7 +631,7 @@ describe("restoring the original", () => {
   });
 
   it("answers 404 on a finding that was never changed", async () => {
-    queryResults = [[{ id: 11, originalScreenshotPath: null }]];
+    queryResults = [[{ id: 7 }], [{ id: 11, originalScreenshotPath: null }]];
     const res = await request(app)
       .post("/api/reports/7/findings/11/frame")
       .send({ restore_original: true, expected_revision: 4 });
