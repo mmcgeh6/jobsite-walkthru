@@ -132,6 +132,41 @@ export type GeminiReportResult = z.infer<typeof GeminiReportResultSchema>;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * How long a freshly uploaded video may stay in PROCESSING, and how often to
+ * ask. Exported so `gemini.test.ts` can DERIVE its fake-clock advance from the
+ * budget instead of restating it. That coupling is the point: with the number
+ * written out in both places, lowering the cap passes the suite, and a one
+ * minute cap abandons every walkthrough Gemini needs longer than a minute to
+ * process, which is the large-video case this budget exists for. ADR 0001
+ * records the cap as well, and that copy is prose rather than a second source
+ * of truth.
+ */
+export const POLL_TIMEOUT_MS = 10 * 60 * 1000;
+export const POLL_INTERVAL_MS = 3000;
+
+/**
+ * The deadline on the best-effort cleanup DELETE, and it is a liveness bound
+ * rather than a nicety. The SDK installs an AbortController only when a
+ * timeout or a signal is supplied, and this client is built with neither, so
+ * without this the call is a single unbounded `fetch`. Cleanup now runs on
+ * every failure exit, `job-runner.ts` has no per-job timeout, and job
+ * concurrency is 1, so one stalled DELETE would hold the whole report queue
+ * behind it while a PM watches the analysing stage. Ten seconds is generous
+ * for deleting a name the server already knows, and an abort lands in the
+ * catch this code already has.
+ *
+ * A SIGNAL, NOT `httpOptions.timeout`, and the two are not interchangeable.
+ * The signal branch builds a per-call AbortController and stops there. The
+ * timeout branch also reaches into undici's GLOBAL dispatcher and raises its
+ * header and body timeouts for the whole process, which would silently change
+ * the timeout behaviour of `dropbox-client.ts`, a hand-rolled REST client over
+ * the same global fetch whose sweeper runs on a 30 second tick in production.
+ * Nothing in this repository sets `httpOptions` today. Do not "simplify" this
+ * into the SDK-native spelling.
+ */
+export const CLEANUP_TIMEOUT_MS = 10_000;
+
 // The exact video MIME strings the Gemini API documents as supported, verbatim.
 // Source: https://ai.google.dev/gemini-api/docs/video-understanding (checked
 // 2026-07-24). Note Gemini uses "video/mov", not "video/quicktime", and does not
@@ -263,62 +298,110 @@ export async function analyzeVideo(
     },
   });
 
-  logger.info(
-    { fileName: uploadedFile.name },
-    "Video uploaded, polling for ACTIVE state",
-  );
-
-  const timeoutMs = 10 * 60 * 1000;
-  const startTime = Date.now();
-
-  let fileInfo = await ai.files.get({ name: uploadedFile.name! });
-
-  while (fileInfo.state !== "ACTIVE") {
-    if (Date.now() - startTime > timeoutMs) {
-      throw new Error("Timed out waiting for Gemini file to become ACTIVE");
-    }
-    if (fileInfo.state === "FAILED") {
-      throw new Error("Gemini file processing failed");
-    }
-    await sleep(3000);
-    fileInfo = await ai.files.get({ name: uploadedFile.name! });
-    logger.info({ state: fileInfo.state }, "File state");
-  }
-
-  logger.info("File is ACTIVE, generating content");
-
-  const response = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            fileData: {
-              fileUri: fileInfo.uri!,
-              mimeType: resolvedMimeType,
-            },
-          },
-          { text: SYSTEM_PROMPT },
-        ],
-      },
-    ],
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: RESPONSE_SCHEMA,
-    },
-  });
-
-  const text = response.text;
-  logger.info({ textLength: text?.length }, "Received response from Gemini");
-
-  // Analysis is done with the uploaded file, so delete it now — before any
-  // throw below — so a malformed response does not leave it orphaned on the
-  // Gemini side. Cleanup failure is non-fatal.
+  // EVERYTHING THAT CAN THROW WHILE THE UPLOAD EXISTS GOES INSIDE THIS TRY.
+  //
+  // Four exits sit between the upload and the delete, and none of them used to
+  // delete anything: the file reports FAILED, the poll passes its budget, a
+  // poll request errors, and `generateContent` errors. The old cleanup sat
+  // after `generateContent` and before the response was parsed, so the only
+  // covered exits were the parse throws below, under a comment claiming it ran
+  // "before any throw below".
+  //
+  // The `finally` is what makes this exhaustive rather than a list of the exits
+  // somebody remembered. It begins the moment the upload RESOLVES, which is the
+  // earliest point at which a name exists to delete: an upload that rejects
+  // after the server already committed the file is the one orphan this cannot
+  // reach, because the name never arrives here. Moving the upload inside the
+  // try does not fix that and is not harmless. Measured rather than assumed:
+  // the caller's error does survive, because the undefined dereference happens
+  // inside the delete's own try and its catch absorbs the TypeError. What you
+  // get is a cleanup attempt for a file that was never created and a logged
+  // TypeError on every failed upload, with an error handler written for API
+  // failures quietly covering a logic mistake.
+  //
+  // NOTHING INSIDE THE FINALLY MAY THROW, AND NOTHING MAY HANG. A `finally`
+  // that throws replaces the error being propagated, and one that never settles
+  // means the error is never delivered at all; either way the cause is gone
+  // before `job-runner.ts` can log it and send it to Sentry, and the PM-facing
+  // message is one fixed sentence regardless. That is why the delete is
+  // wrapped, why its own logging is wrapped, and why it carries a deadline.
+  //
+  // What this does NOT promise is that the file is gone. A delete the API
+  // rejects, or one that outruns its deadline, is logged and abandoned, because
+  // there is no retry budget here and Gemini expires uploads on its own. The
+  // guarantee is that the call is always made and always waited for, not that
+  // it always succeeds.
+  //
+  // The response is read and logged inside the try so that the delete still
+  // happens at exactly the point it used to on the success path: after the
+  // model answers, before anything parses that answer.
+  let text: string | undefined;
   try {
-    await ai.files.delete({ name: uploadedFile.name! });
-  } catch (err) {
-    logger.warn({ err }, "Failed to delete uploaded Gemini file");
+    logger.info(
+      { fileName: uploadedFile.name },
+      "Video uploaded, polling for ACTIVE state",
+    );
+
+    const startTime = Date.now();
+
+    let fileInfo = await ai.files.get({ name: uploadedFile.name! });
+
+    while (fileInfo.state !== "ACTIVE") {
+      if (Date.now() - startTime > POLL_TIMEOUT_MS) {
+        throw new Error("Timed out waiting for Gemini file to become ACTIVE");
+      }
+      if (fileInfo.state === "FAILED") {
+        throw new Error("Gemini file processing failed");
+      }
+      await sleep(POLL_INTERVAL_MS);
+      fileInfo = await ai.files.get({ name: uploadedFile.name! });
+      logger.info({ state: fileInfo.state }, "File state");
+    }
+
+    logger.info("File is ACTIVE, generating content");
+
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              fileData: {
+                fileUri: fileInfo.uri!,
+                mimeType: resolvedMimeType,
+              },
+            },
+            { text: SYSTEM_PROMPT },
+          ],
+        },
+      ],
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: RESPONSE_SCHEMA,
+      },
+    });
+
+    text = response.text;
+    logger.info({ textLength: text?.length }, "Received response from Gemini");
+  } finally {
+    // NOTHING IN HERE MAY THROW, including the logging. The delete's own catch
+    // is not sufficient on its own: a logger whose destination has been torn
+    // down throws from inside that catch, and the escaping error would be the
+    // one the caller sees instead of the real cause.
+    try {
+      await ai.files.delete({
+        name: uploadedFile.name!,
+        config: { abortSignal: AbortSignal.timeout(CLEANUP_TIMEOUT_MS) },
+      });
+    } catch (err) {
+      try {
+        logger.warn({ err }, "Failed to delete uploaded Gemini file");
+      } catch {
+        // A logger that cannot write is not worth losing the caller's error
+        // over, and there is nowhere left to report it to.
+      }
+    }
   }
 
   if (!text) {
@@ -344,8 +427,11 @@ export async function analyzeVideo(
 
   // safeParse (not parse) so the specific failing paths are logged before we
   // throw. The thrown messages are deliberately generic and free of raw model
-  // output: reports.ts catches this error and puts err.message in the 500 body,
-  // so it reaches the client.
+  // output, and the reason is NOT that they reach the client: this function is
+  // only ever called from `report-pipeline.ts`, under `job-runner.ts`, which
+  // replaces the message with one fixed sentence before a PM sees it. It logs
+  // the real error and sends it to Sentry, though, so a message carrying model
+  // output would land in both.
   const validation = GeminiReportResultSchema.safeParse(parsed);
   if (!validation.success) {
     logger.error(
