@@ -71,6 +71,7 @@ import {
   restoreOriginal,
   copyFrameExclusive,
   discardFrame,
+  refusalFromRollback,
 } from "../lib/frame-candidates";
 import { openRegularFile } from "../lib/open-regular-file";
 import { removeStripDirectory } from "../lib/frame-strip-retention";
@@ -2230,14 +2231,24 @@ router.post(
       const userId = req.user?.id ?? null;
 
       if (restoring) {
-        const outcome = await db.transaction((tx) =>
-          restoreOriginal(tx, {
-            reportId,
-            findingId,
-            expectedRevision: body.expected_revision,
-            userId,
-          }),
-        );
+        const outcome = await db
+          .transaction((tx) =>
+            restoreOriginal(tx, {
+              reportId,
+              findingId,
+              expectedRevision: body.expected_revision,
+              userId,
+              originalIsUsable: async (candidate) => {
+                const contained = await containedIn(SCREENSHOTS_DIR, candidate);
+                if (contained.kind !== "inside") return false;
+                const opened = await openRegularFile(contained.path);
+                if (!opened.ok) return false;
+                await opened.handle.close();
+                return true;
+              },
+            }),
+          )
+          .catch(refusalFromRollback);
         if (!outcome.ok) {
           if (outcome.kind === "revision_conflict") {
             res.status(409).json({
@@ -2268,20 +2279,29 @@ router.post(
         return;
       }
 
-      const outcome = await db.transaction((tx) =>
-        chooseCandidate(tx, {
-          reportId,
-          findingId,
-          frameIndex: bodyIndex as number,
-          expectedRevision: body.expected_revision,
-          userId,
-          now: new Date(),
-          copyFrame: copyFrameExclusive,
-          discardFrame,
-          withinRoot: async (candidate) =>
-            (await containedIn(SCREENSHOTS_DIR, candidate)).kind === "inside",
-        }),
-      );
+      // THE CATCH IS CHAINED ONTO THE TRANSACTION, never inside the callback.
+      // A rollback sentinel caught inside its own callback never crosses the
+      // transaction boundary, so the writes it was raised to undo commit
+      // anyway: the mechanism is present, correct in shape, and completely
+      // inert. Three of the four review rounds on this feature left a version
+      // of that behind. The three other guarded transactions in this file are
+      // written the same way for the same reason.
+      const outcome = await db
+        .transaction((tx) =>
+          chooseCandidate(tx, {
+            reportId,
+            findingId,
+            frameIndex: bodyIndex as number,
+            expectedRevision: body.expected_revision,
+            userId,
+            now: new Date(),
+            copyFrame: copyFrameExclusive,
+            discardFrame,
+            withinRoot: async (candidate) =>
+              (await containedIn(SCREENSHOTS_DIR, candidate)).kind === "inside",
+          }),
+        )
+        .catch(refusalFromRollback);
 
       if (!outcome.ok) {
         switch (outcome.kind) {

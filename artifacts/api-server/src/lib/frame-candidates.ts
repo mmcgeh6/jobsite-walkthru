@@ -191,10 +191,30 @@ async function lockReport(
  * it four times. This is the same pattern, local to this module so it can be
  * thrown from inside the transaction callback and caught at its edge.
  */
-class RollbackWith extends Error {
+export class RollbackWith extends Error {
   constructor(readonly kind: ChooseRefusalKind) {
     super(kind);
   }
+}
+
+/**
+ * Turn an escaped sentinel back into an outcome.
+ *
+ * CALLED OUTSIDE `db.transaction`, never inside it, and that is the whole
+ * point. An earlier version caught the sentinel in a wrapper around this
+ * module's own transaction callback, so the throw never crossed the transaction
+ * boundary and the writes it was raised to undo committed anyway: the rollback
+ * mechanism was present, correct in shape, and completely inert. Four review
+ * rounds landed on this one function and three of them left a version of this
+ * defect behind.
+ *
+ * `routes/reports.ts` has the same helper inline on three transactions, always
+ * in a `.catch` chained onto the transaction rather than inside the callback.
+ * This is that, named.
+ */
+export function refusalFromRollback(err: unknown): ChooseOutcome {
+  if (err instanceof RollbackWith) return { ok: false, kind: err.kind };
+  throw err;
 }
 
 export type ChooseRefusalKind =
@@ -229,7 +249,8 @@ export interface ChooseArgs {
    * every branch below without a filesystem, and so a write failure is an
    * ordinary rejected promise rather than a partially applied transaction.
    */
-  copyFrame: (from: string, to: string) => Promise<void>;
+  /** Resolves true when it CREATED the file, false when one was already there. */
+  copyFrame: (from: string, to: string) => Promise<boolean>;
   /**
    * Answers whether a path this module is about to write is inside the
    * screenshots tree. Injected, like `copyFrame`, so this module keeps taking
@@ -274,21 +295,6 @@ export interface ChooseArgs {
  * `restoreOriginal` possible at all.
  */
 export async function chooseCandidate(
-  db: CandidateDb,
-  args: ChooseArgs,
-): Promise<ChooseOutcome> {
-  try {
-    return await runChoose(db, args);
-  } catch (err) {
-    // The sentinel has already rolled the transaction back by escaping the
-    // callback. Turning it into an outcome here keeps one shape for the route
-    // and keeps the rollback mechanism out of the route's vocabulary.
-    if (err instanceof RollbackWith) return { ok: false, kind: err.kind };
-    throw err;
-  }
-}
-
-async function runChoose(
   db: CandidateDb,
   args: ChooseArgs,
 ): Promise<ChooseOutcome> {
@@ -459,17 +465,16 @@ async function runChoose(
   //    extraction failed, and falling back to the candidate's own directory put
   //    the adopted frame inside `strip_<n>/`, which the route removes seconds
   //    later.
-  try {
-    await args.copyFrame(target.path, newPath);
-  } catch (err) {
-    // A SHORT WRITE POISONS THE NAME FOR EVER otherwise. `ENOSPC` on a 10GB
-    // disk can leave a truncated file and throw: the transaction rolls back
-    // correctly, but the leftover then fails the byte-equality branch on every
-    // later attempt and that index becomes permanently unusable. Discarding
-    // here is what keeps the retry clean.
-    await args.discardFrame?.(newPath);
-    throw err;
-  }
+  // Whether THIS call created the file, so the undo below removes only what it
+  // is responsible for. A leftover from a crashed earlier attempt is tolerated
+  // by the copy (identical bytes, same deterministic name) and must not then be
+  // removed on a failure that has nothing to do with it.
+  //    A FAILING COPY CLEANS UP AFTER ITSELF, and the caller deliberately does
+  //    not. Discarding here on any throw would delete a destination this call
+  //    did not create: an unreadable source and a pre-existing file with
+  //    DIFFERENT bytes both throw, and the second one is somebody else's file,
+  //    which is the exact case the exclusive create exists to protect.
+  const created = await args.copyFrame(target.path, newPath);
 
   try {
     // 5. The pointer. `original_screenshot_path` is written only when it is
@@ -483,7 +488,7 @@ async function runChoose(
       })
       .where(eq(findingsTable.id, findingId));
   } catch (err) {
-    await args.discardFrame?.(newPath);
+    if (created) await args.discardFrame?.(newPath);
     throw err;
   }
 
@@ -522,6 +527,14 @@ export async function restoreOriginal(
     findingId: number;
     expectedRevision: number;
     userId: number | null;
+    /**
+     * Whether the recorded original is still a readable regular file inside the
+     * tree. Checked because this is the one writer of `screenshot_path` in this
+     * feature that would otherwise trust the database unconditionally: pointing
+     * a delivered report at a path whose bytes are gone answers 200 and then
+     * renders a broken image on every screen that shows it.
+     */
+    originalIsUsable: (candidate: string) => Promise<boolean>;
   },
 ): Promise<RestoreOutcome> {
   // The report first, for the deadlock reason `chooseCandidate` gives above.
@@ -543,7 +556,12 @@ export async function restoreOriginal(
     .for("update");
 
   const finding = found[0];
-  if (!finding || finding.originalScreenshotPath === null) {
+  if (!finding || !finding.originalScreenshotPath) {
+    return { ok: false, kind: "not_found" };
+  }
+
+  // BEFORE the bump, like every other refusal on this path.
+  if (!(await args.originalIsUsable(finding.originalScreenshotPath))) {
     return { ok: false, kind: "not_found" };
   }
 
@@ -615,7 +633,7 @@ export async function restoreOriginal(
 export async function copyFrameExclusive(
   from: string,
   to: string,
-): Promise<void> {
+): Promise<boolean> {
   const opened = await openRegularFile(from);
   if (!opened.ok) {
     throw new Error(`refusing to adopt a frame that is not a regular file`);
@@ -629,8 +647,19 @@ export async function copyFrameExclusive(
 
   try {
     await fs.writeFile(to, bytes, { flag: "wx" });
+    return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      // A SHORT WRITE POISONS THE NAME FOR EVER otherwise. `ENOSPC` on a 10GB
+      // disk can leave a truncated file behind and throw, and that leftover
+      // then fails the byte-equality branch below on every later attempt, so
+      // that one candidate becomes permanently unadoptable. Only this function
+      // knows the write was its own, which is why the cleanup is here rather
+      // than at the caller: a caller discarding on any throw would delete a
+      // pre-existing file with different bytes, which is somebody else's.
+      await fs.rm(to, { force: true }).catch(() => {});
+      throw err;
+    }
     const existing = await openRegularFile(to);
     if (!existing.ok) throw err;
     try {
@@ -639,6 +668,9 @@ export async function copyFrameExclusive(
     } finally {
       await existing.handle.close();
     }
+    // It was already there and it is byte-for-byte what this call would have
+    // written, so the adoption can proceed. It is NOT this call's to remove.
+    return false;
   }
 }
 

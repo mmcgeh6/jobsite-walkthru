@@ -9,6 +9,7 @@ import {
   chooseCandidate,
   restoreOriginal,
   candidateRowsQuery,
+  RollbackWith,
   type CandidateRow,
   type CandidateDb,
 } from "./frame-candidates";
@@ -127,15 +128,22 @@ function recorder(): Recorder {
 const copied: Array<[string, string]> = [];
 const copyFrame = async (from: string, to: string) => {
   copied.push([from, to]);
+  // True: this call created it. The real one answers false when it found an
+  // identical leftover from a crashed attempt, so the undo removes only what
+  // this call is responsible for.
+  return true;
 };
 
 beforeEach(() => {
   copied.length = 0;
   rootAllows = true;
+  originalReadable = true;
 });
 
 /** True unless a test says otherwise, so containment is exercised explicitly. */
 let rootAllows = true;
+/** Whether the recorded original is still a readable regular file. */
+let originalReadable = true;
 
 const ARGS = {
   reportId: 7,
@@ -483,9 +491,17 @@ describe("adopting a candidate", () => {
     // The bump wins, the stamp matches nothing.
     r.returning = [[{ id: 7 }], []];
 
-    const out = await chooseCandidate(r.db, ARGS);
+    // IT MUST THROW, not return. This function IS the transaction callback and
+    // drizzle rolls back only on a throw, so a returned refusal here would
+    // COMMIT the revision bump above it: the PDF would rebuild and the report
+    // would re-deliver to the contractor for a choice that did not happen. An
+    // earlier version caught the sentinel in a wrapper inside this module, so
+    // the throw never crossed the transaction boundary and the rollback was
+    // inert while looking correct in every other way.
+    await expect(chooseCandidate(r.db, ARGS)).rejects.toBeInstanceOf(
+      RollbackWith,
+    );
 
-    expect(out).toEqual({ ok: false, kind: "already_chosen" });
     expect(copied).toEqual([]);
     // The bump was attempted and the stamp was attempted; nothing after them
     // ran, and the throw is what undoes the bump.
@@ -573,6 +589,7 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(out).toEqual({
@@ -594,6 +611,7 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
@@ -625,6 +643,7 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
@@ -646,6 +665,7 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(r.sets.some((x) => "reclaimedAt" in x)).toBe(false);
@@ -665,9 +685,33 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
+    expect(r.sets).toEqual([]);
+  });
+
+  // The one writer of `screenshot_path` in this feature that would otherwise
+  // trust the database unconditionally. Pointing a delivered report at a path
+  // whose bytes are gone answers 200 and then renders a broken image on every
+  // screen that shows it.
+  it("refuses when the recorded original is no longer readable", async () => {
+    const r = recorder();
+    r.selectRows = [{ id: 11, originalScreenshotPath: "/x/frame_2.jpg" }];
+    r.returning = [[{ id: 7 }]];
+    originalReadable = false;
+
+    const out = await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+      originalIsUsable: async () => originalReadable,
+    });
+
+    expect(out).toEqual({ ok: false, kind: "not_found" });
+    // Before the bump, like every other refusal on this path.
     expect(r.sets).toEqual([]);
   });
 
@@ -681,6 +725,7 @@ describe("putting the original back", () => {
       findingId: 11,
       expectedRevision: 4,
       userId: 99,
+      originalIsUsable: async () => originalReadable,
     });
 
     expect(out).toEqual({ ok: false, kind: "revision_conflict" });

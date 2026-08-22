@@ -148,7 +148,8 @@ describe("adopting a frame onto disk", () => {
     const to = path.join(dir, "frame_1042.jpg");
     await fs.writeFile(from, "CHOSEN");
 
-    await copyFrameExclusive(from, to);
+    // TRUE: this call created it, so undoing it is this call's responsibility.
+    await expect(copyFrameExclusive(from, to)).resolves.toBe(true);
 
     expect(await fs.readFile(to, "utf8")).toBe("CHOSEN");
   });
@@ -164,20 +165,40 @@ describe("adopting a frame onto disk", () => {
     await fs.writeFile(from, "CHOSEN");
     await fs.writeFile(to, "CHOSEN");
 
-    await expect(copyFrameExclusive(from, to)).resolves.toBeUndefined();
+    // FALSE: it did not create this file. The caller uses that to decide
+    // whether an undo is its to perform, so a leftover from a crashed earlier
+    // attempt is not removed by a failure that has nothing to do with it.
+    await expect(copyFrameExclusive(from, to)).resolves.toBe(false);
     expect(await fs.readFile(to, "utf8")).toBe("CHOSEN");
   });
 
   // The control, and it is what keeps the tolerance above from being a plain
   // overwrite: a name already holding SOMETHING ELSE is the collision the
   // exclusive create exists for, and it still refuses.
-  it("refuses a name already holding different bytes", async () => {
+  //
+  // IT ALSO LEAVES THAT FILE ALONE. The cleanup for a short write lives inside
+  // this function precisely so it can tell "the bytes I just wrote" from "a
+  // file that was already here", and an earlier version discarded at the caller
+  // on ANY throw, which deleted the very file the refusal was protecting.
+  it("refuses a name already holding different bytes, and does not delete it", async () => {
     const from = path.join(dir, "strip_003.jpg");
     const to = path.join(dir, "frame_1042.jpg");
     await fs.writeFile(from, "CHOSEN");
     await fs.writeFile(to, "SOMEBODY ELSE'S SCREENSHOT");
 
     await expect(copyFrameExclusive(from, to)).rejects.toThrow();
+    expect(await fs.readFile(to, "utf8")).toBe("SOMEBODY ELSE'S SCREENSHOT");
+  });
+
+  // Same property from the other direction: a source that cannot be read throws
+  // before anything is written, and nothing at the destination is touched.
+  it("leaves an existing destination alone when the source is unreadable", async () => {
+    const to = path.join(dir, "frame_1042.jpg");
+    await fs.writeFile(to, "SOMEBODY ELSE'S SCREENSHOT");
+
+    await expect(
+      copyFrameExclusive(path.join(dir, "gone.jpg"), to),
+    ).rejects.toThrow(/not a regular file/);
     expect(await fs.readFile(to, "utf8")).toBe("SOMEBODY ELSE'S SCREENSHOT");
   });
 

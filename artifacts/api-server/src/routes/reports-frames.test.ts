@@ -562,6 +562,27 @@ describe("choosing a frame", () => {
     expect(setValues).toEqual([]);
   });
 
+  // THE ESCAPED SENTINEL, mapped at the route. This is the assertion that the
+  // rollback is real rather than shaped like one: `chooseCandidate` throws when
+  // the claim loses its race, and the only thing that turns that into a 409
+  // instead of a 500 is the catch being chained onto the transaction rather
+  // than living inside its callback. An earlier version caught it inside, so
+  // the throw never crossed the boundary and the revision bump committed.
+  it("maps a lost claim race to 409 without leaving a file behind", async () => {
+    queryResults = chooseQueue([candidate()]);
+    // The bump wins, the conditional stamp matches nothing.
+    returningResults = [[{ id: 7 }], []];
+
+    const res = await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ frame_index: 3, expected_revision: 4 });
+
+    expect(res.status).toBe(409);
+    expect(
+      fs.readdirSync(path.join(dataDir, "uploads", "screenshots", "report_a")),
+    ).toEqual(["strip_2"]);
+  });
+
   it("maps a stale revision to 409 and copies no file", async () => {
     queryResults = [[{ id: 7 }], [candidate()]];
     returningResults = [[]];
@@ -617,15 +638,20 @@ describe("choosing a frame", () => {
 describe("restoring the original", () => {
   it("moves the pointer back and clears the column", async () => {
     // The finding read, one write, then the report response.
+    // A REAL FILE, because the route now checks the recorded original is still
+    // readable before pointing a delivered report at it.
+    const original = path.join(
+      dataDir,
+      "uploads",
+      "screenshots",
+      "report_a",
+      "frame_2.jpg",
+    );
+    fs.writeFileSync(original, "THE ORIGINAL");
+
     // lock, finding read, the pointer write, then the report response.
     queryResults = chooseQueue(
-      [
-        {
-          id: 11,
-          originalScreenshotPath:
-            "/data/uploads/screenshots/report_a/frame_2.jpg",
-        },
-      ],
+      [{ id: 11, originalScreenshotPath: original }],
       1,
     );
     returningResults = [[{ id: 7 }], [{ id: 42 }]];
@@ -637,9 +663,37 @@ describe("restoring the original", () => {
     expect(res.status).toBe(200);
     const pointer = setValues.find((s) => "screenshotPath" in s.values);
     expect(pointer?.values).toEqual({
-      screenshotPath: "/data/uploads/screenshots/report_a/frame_2.jpg",
+      screenshotPath: original,
       originalScreenshotPath: null,
     });
+  });
+
+  it("refuses when the recorded original is no longer on disk", async () => {
+    queryResults = chooseQueue(
+      [
+        {
+          id: 11,
+          originalScreenshotPath: path.join(
+            dataDir,
+            "uploads",
+            "screenshots",
+            "report_a",
+            "frame_gone.jpg",
+          ),
+        },
+      ],
+      1,
+    );
+
+    const res = await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ restore_original: true, expected_revision: 4 });
+
+    // 404 and NOT 200. Answering success here points a delivered report at a
+    // path whose bytes are gone, which renders as a broken image everywhere it
+    // appears including the contractor's PDF.
+    expect(res.status).toBe(404);
+    expect(setValues).toEqual([]);
   });
 
   it("answers 404 on a finding that was never changed", async () => {
