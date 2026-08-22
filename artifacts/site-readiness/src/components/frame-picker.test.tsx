@@ -712,6 +712,80 @@ describe("putting the original back", () => {
     ).not.toBeInTheDocument();
   });
 
+  // ANNOUNCED THE MOMENT THE WRITE LANDS, before any refetch. At that instant
+  // the props still say the control is available, so a line rendered only in
+  // the branch the control disappears into is computed and discarded, the ref
+  // is null and the focus call is a silent no-op. The announcement then depends
+  // on the refetch landing at all, and offline or a 5xx on the GET ends with the
+  // restore done and nothing said.
+  it("announces before the report has refetched", async () => {
+    const fetchStub = stubFetch(() => jsonResponse(REPORT));
+    renderSignedIn(
+      <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+    await waitFor(() => expect(fetchStub.callsTo(CHOOSE_URL)).toHaveLength(1));
+
+    // The props have NOT changed: this is still the branch with the control on
+    // it, which is exactly the render the earlier version had nothing on.
+    const outcome = await screen.findByRole("status");
+    expect(outcome).toHaveTextContent(/original picture is back/i);
+    await waitFor(() => expect(outcome).toHaveFocus());
+  });
+
+  // AND IT EXPIRES. An earlier version recorded the revision and then gated on
+  // "not null", which is the boolean its own comment called wrong: the line
+  // stayed on screen through every later edit to the report.
+  it("stops showing the outcome once the report moves on", async () => {
+    stubFetch(() => jsonResponse(REPORT));
+
+    function Harness() {
+      const [rev, setRev] = useState(5);
+      return (
+        <>
+          <button type="button" onClick={() => setRev((r) => r + 1)}>
+            somebody else edited
+          </button>
+          <RestoreOriginalFrame
+            report={{ ...REPORT, revision: rev }}
+            finding={chosenFinding()}
+          />
+        </>
+      );
+    }
+    renderSignedIn(<Harness />);
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+    expect(await screen.findByRole("status")).toBeInTheDocument();
+
+    // Two unrelated edits later, the sentence about a restore is stale.
+    await userEvent.click(
+      screen.getByRole("button", { name: /somebody else edited/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /somebody else edited/i }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByRole("status")).not.toBeInTheDocument(),
+    );
+  });
+
   it("renders nothing on a finding that was never changed", () => {
     stubFetch(() => jsonResponse({}));
     const { container } = renderSignedIn(

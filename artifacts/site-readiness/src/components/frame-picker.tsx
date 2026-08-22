@@ -743,7 +743,16 @@ export function RestoreOriginalFrame({
 
   // Rendered even once the control is gone, which is the point: it is the only
   // thing left to announce the outcome and the only thing left to hold focus.
-  const outcome = restoredAt !== null && (
+  // COMPARED, not merely recorded. An earlier version stored the revision and
+  // then gated on `restoredAt !== null`, which is exactly the boolean the
+  // comment above says is wrong: the line stayed on screen through every later
+  // edit to the report. The picker's own line carries the same comparison.
+  // Shown from the moment the write resolves until the report moves past it.
+  // `>=` rather than `===` because the props lag the mutation: at the instant
+  // `restoredAt` is set the component still holds the OLD revision, and an
+  // equality on `revision - 1` would hide the line for exactly the render where
+  // it is the only thing announcing the outcome.
+  const outcome = restoredAt !== null && report.revision <= restoredAt + 1 && (
     <p
       ref={outcomeRef}
       tabIndex={-1}
@@ -769,6 +778,15 @@ export function RestoreOriginalFrame({
 
   return (
     <div className="mt-2 space-y-2">
+      {/* RENDERED IN BOTH BRANCHES, and an earlier version put it only in the
+          one the control disappears into. At the moment the write resolves the
+          props have not changed yet, so this branch is still the one on screen:
+          the line was computed and discarded, `outcomeRef.current` was null, and
+          the focus call was a silent no-op. The announcement then depended
+          entirely on the refetch landing, so offline, a 5xx on the GET, or a
+          response still carrying the old block all ended with the restore done
+          and nothing said. */}
+      {outcome}
       {failed && (
         <p role="alert" className="text-xs font-medium">
           {failed}

@@ -153,3 +153,40 @@ export function describeFrameAvailability(
     canRestore: false,
   };
 }
+
+/**
+ * The wire shape, which is NOT the shape above.
+ *
+ * Every key this API sends is snake_case and every one of them is written by
+ * hand at the payload boundary. `frames` was the exception: the object was
+ * passed through whole, which was invisible for as long as every key inside it
+ * was a single word. `canRestore` is the first multi-word key in it, and it went
+ * out camelCase while the contract and the client both read `can_restore`, so
+ * the control that reads it never rendered at all.
+ *
+ * Both sides of that had tests and both passed, because each asserted its own
+ * spelling: the route tests pinned the camelCase the code produced, and the
+ * component fixtures were hand-written in the snake_case the contract declares.
+ * A function with the mapping in it, tested for the exact keys it emits, is what
+ * makes the two halves meet.
+ */
+export type WireFrameAvailability =
+  | { available: true; count: number }
+  | {
+      available: false;
+      count: 0;
+      reason: Exclude<FrameAvailability, { available: true }>["reason"];
+      can_restore: boolean;
+    };
+
+export function toWireFrameAvailability(
+  value: FrameAvailability,
+): WireFrameAvailability {
+  if (value.available) return { available: true, count: value.count };
+  return {
+    available: false,
+    count: 0,
+    reason: value.reason,
+    can_restore: value.canRestore,
+  };
+}

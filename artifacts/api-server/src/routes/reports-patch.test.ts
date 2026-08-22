@@ -846,19 +846,19 @@ describe("the detail response after the id change", () => {
         available: false,
         count: 0,
         reason: "expired",
-        canRestore: false,
+        can_restore: false,
       });
       expect(byId[2]).toEqual({
         available: false,
         count: 0,
         reason: "expired",
-        canRestore: false,
+        can_restore: false,
       });
       expect(byId[3]).toEqual({
         available: false,
         count: 0,
         reason: "never_captured",
-        canRestore: false,
+        can_restore: false,
       });
     });
 
@@ -898,7 +898,7 @@ describe("the detail response after the id change", () => {
         available: false,
         count: 0,
         reason: "chosen",
-        canRestore: false,
+        can_restore: false,
       });
     });
 

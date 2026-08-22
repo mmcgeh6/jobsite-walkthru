@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { describeFrameAvailability } from "./frame-availability";
+import {
+  describeFrameAvailability,
+  toWireFrameAvailability,
+} from "./frame-availability";
 
 const AI = "/data/uploads/screenshots/report_abc/frame_3.jpg";
 const PHOTO =
@@ -201,5 +204,73 @@ describe("describing what a PM can switch to", () => {
         count: 3,
       });
     });
+  });
+});
+
+describe("the wire shape", () => {
+  /**
+   * THE KEYS, asserted exactly.
+   *
+   * Every key this API sends is snake_case, and `frames` used to be sent as the
+   * internal object whole. That was invisible while every key inside it was one
+   * word; `canRestore` was the first multi-word key and it went out camelCase
+   * against a contract and a client that both read `can_restore`, so the control
+   * reading it never rendered.
+   *
+   * Both halves had tests and both passed, each against its own spelling. This
+   * asserts the exact key set, so a camelCase key added here fails rather than
+   * arriving on the wire.
+   */
+  it("sends snake_case, and nothing else, on an unavailable finding", () => {
+    const wire = toWireFrameAvailability(
+      describeFrameAvailability(0, AI, true, "ai", true, true),
+    );
+    expect(Object.keys(wire).sort()).toEqual([
+      "available",
+      "can_restore",
+      "count",
+      "reason",
+    ]);
+    expect(wire).toEqual({
+      available: false,
+      count: 0,
+      reason: "chosen",
+      can_restore: true,
+    });
+  });
+
+  it("carries only the two keys the available arm declares", () => {
+    const wire = toWireFrameAvailability(describeFrameAvailability(3, AI));
+    expect(Object.keys(wire).sort()).toEqual(["available", "count"]);
+    expect(wire).toEqual({ available: true, count: 3 });
+  });
+
+  // The mapping, not just the naming: a false must not arrive as a true.
+  it("carries the restorability through rather than defaulting it", () => {
+    for (const canRestore of [true, false]) {
+      expect(
+        toWireFrameAvailability(
+          describeFrameAvailability(0, AI, true, "ai", true, canRestore),
+        ),
+      ).toMatchObject({ can_restore: canRestore });
+    }
+  });
+
+  // NOTHING ANYWHERE IN THE OBJECT IS camelCase. The class of bug, not the
+  // instance: a sixth field added in camelCase fails here.
+  it("emits no camelCase key on any reason", () => {
+    const camel = /[a-z][A-Z]/;
+    for (const value of [
+      describeFrameAvailability(3, AI),
+      describeFrameAvailability(0, AI),
+      describeFrameAvailability(0, AI, true),
+      describeFrameAvailability(0, null),
+      describeFrameAvailability(0, PHOTO),
+      describeFrameAvailability(0, AI, true, "ai", true, true),
+    ]) {
+      for (const key of Object.keys(toWireFrameAvailability(value))) {
+        expect(key).not.toMatch(camel);
+      }
+    }
   });
 });

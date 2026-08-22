@@ -75,7 +75,10 @@ import {
 } from "../lib/frame-candidates";
 import { openRegularFile } from "../lib/open-regular-file";
 import { removeStripDirectory } from "../lib/frame-strip-retention";
-import { describeFrameAvailability } from "../lib/frame-availability";
+import {
+  describeFrameAvailability,
+  toWireFrameAvailability,
+} from "../lib/frame-availability";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { sweepReportArtifacts, containedIn } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
@@ -769,17 +772,22 @@ async function buildReportResponse(reportId: number) {
         // available" over all of them reads as a broken feature rather than as
         // a report that predates one, and that is most of what a PM will see
         // for the first weeks.
-        frames: describeFrameAvailability(
-          framesByFinding.get(f.id) ?? 0,
-          f.screenshotPath,
-          everHadFrames.has(f.id),
-          f.source,
-          chosenFindings.has(f.id),
-          // TRUTHY, not `!== null`, for the third time in this feature and
-          // for the same reason: a row whose column is absent answers true to
-          // `!== null`, and here that offers a PM a restore control that 404s
-          // on every tap.
-          Boolean(f.originalScreenshotPath),
+        // THROUGH THE WIRE MAPPER. Passing the object straight out sent
+        // `canRestore` camelCase into a payload whose every other multi-word
+        // key is snake_case, and the client reads `can_restore`.
+        frames: toWireFrameAvailability(
+          describeFrameAvailability(
+            framesByFinding.get(f.id) ?? 0,
+            f.screenshotPath,
+            everHadFrames.has(f.id),
+            f.source,
+            chosenFindings.has(f.id),
+            // TRUTHY, not `!== null`, for the third time in this feature and
+            // for the same reason: a row whose column is absent answers true to
+            // `!== null`, and here that offers a PM a restore control that 404s
+            // on every tap.
+            Boolean(f.originalScreenshotPath),
+          ),
         ),
       }),
     ),
