@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.15.0
+ * OpenAPI spec version: 0.16.0
  */
 import * as zod from 'zod';
 
@@ -237,6 +237,8 @@ export const GetReportParams = zod.object({
 })
 
 export const getReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const getReportResponseFindingsItemFramesThreeCountMin = 0;
+
 
 
 export const GetReportResponse = zod.object({
@@ -264,7 +266,16 @@ export const GetReportResponse = zod.object({
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
-  "added_on": zod.string().regex(getReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
+  "added_on": zod.string().regex(getReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(getReportResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
@@ -308,6 +319,8 @@ export const PatchReportBody = zod.object({
 }).describe('Report-level fields a PM may correct. Every field except expected_revision is optional and only the ones present are written, so a client can send one field without having to round-trip the rest.')
 
 export const patchReportResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const patchReportResponseFindingsItemFramesThreeCountMin = 0;
+
 
 
 export const PatchReportResponse = zod.object({
@@ -335,7 +348,16 @@ export const PatchReportResponse = zod.object({
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
-  "added_on": zod.string().regex(patchReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
+  "added_on": zod.string().regex(patchReportResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(patchReportResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
@@ -440,6 +462,8 @@ export const PatchFindingBody = zod.object({
 }).describe('Fields of a single finding a PM may correct. timestamp and screenshot_url are absent on purpose: both point at a specific moment of video, and letting text drift from the frame it was extracted from is how a report starts describing a picture it is not showing.')
 
 export const patchFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const patchFindingResponseFindingsItemFramesThreeCountMin = 0;
+
 
 
 export const PatchFindingResponse = zod.object({
@@ -467,7 +491,16 @@ export const PatchFindingResponse = zod.object({
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
-  "added_on": zod.string().regex(patchFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
+  "added_on": zod.string().regex(patchFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(patchFindingResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),
@@ -503,6 +536,8 @@ export const DeleteFindingBody = zod.object({
 }).describe('Everything a delete needs, which is only the guard.\nminProperties is 1, not 2 as on FindingUpdateInput, and the route that reads this registers no controlKeys. On a patch, a body carrying nothing but expected_revision asks for no change and is a 400. On a delete it is the entire request: the finding named in the path is what is being removed, and the revision is what says the caller was looking at the report as it stands.')
 
 export const deleteFindingResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const deleteFindingResponseFindingsItemFramesThreeCountMin = 0;
+
 
 
 export const DeleteFindingResponse = zod.object({
@@ -530,7 +565,16 @@ export const DeleteFindingResponse = zod.object({
   "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
   "trade": zod.string().nullish(),
   "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
-  "added_on": zod.string().regex(deleteFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.')
+  "added_on": zod.string().regex(deleteFindingResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(deleteFindingResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
   "created_at": zod.string(),

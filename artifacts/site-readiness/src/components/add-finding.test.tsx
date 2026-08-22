@@ -1070,6 +1070,11 @@ describe("FindingEditor, a finding with no timestamp", () => {
       trade: null,
       screenshot_url: null,
       added_on: "2026-08-07",
+      frames: {
+        available: false as const,
+        count: 0 as const,
+        reason: "never_captured" as const,
+      },
     };
     arrange();
     const user = userEvent.setup();
@@ -1103,6 +1108,11 @@ describe("FindingEditor, a finding with no timestamp", () => {
       trade: null,
       screenshot_url: null,
       added_on: "2026-08-07",
+      frames: {
+        available: false as const,
+        count: 0 as const,
+        reason: "never_captured" as const,
+      },
     };
     arrange();
     const user = userEvent.setup();

@@ -248,6 +248,16 @@ vi.mock("@workspace/db", () => {
   c.then = then;
   tx.then = then;
   return {
+    // The route reads a finding's alternate frames alongside its findings, so a
+    // fake without this table makes eq()/inArray() compare undefined and every
+    // detail request 500s. Columns only: no test here asserts on frames, and
+    // the availability logic is pinned in frame-availability.test.ts against
+    // the real function rather than through a fake that would answer whatever
+    // its fixture invented.
+    findingFrameCandidatesTable: fakeTable("finding_frame_candidates", [
+      "findingId",
+      "expiresAt",
+    ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       insert: (...args: unknown[]) => c.insert(...args),

@@ -79,6 +79,7 @@ only in the gotchas below.
 | `node artifacts/site-readiness/scripts/capture-font-snapshot.mjs` | Captures the typeface snapshot the browser check measures against, ONLINE and by hand | `PLAYWRIGHT_PACKAGE_ROOT` + `MOBILE_GATE_FONT_ROOT` | `1`                     |
 | `node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs`     | The Dropbox sweeper's SQL, and the schema's delete rules, execute                     | `PGLITE_PATH`                                       | `2`                     |
 | `node artifacts/api-server/scripts/projects-live-harness.mjs`     | The project routes, through the REAL `pg` driver. **Flaky by instrument, see below**  | `PGLITE_PATH` + `PGLITE_SOCKET_PATH`                | `2`                     |
+| `node artifacts/api-server/scripts/frame-strip-ffmpeg-gate.mjs`   | The alternate-frame extraction against a REAL ffmpeg, counting the files it wrote     | a runnable ffmpeg, see below                        | `2`                     |
 
 **The projects harness is DIAGNOSTIC, not a gate, and it is flaky on purpose
 rather than by accident.** Ten consecutive runs on an idle machine: seven
@@ -110,7 +111,25 @@ were invisible to the 23 route tests, which run against a recording fake:
   reports the code as correct. `projects-count-sql.test.ts` pins this and needs
   no database.
 
-**All three gates exit `2` for "nothing was checked"**, so a skip is never
+**The frame-strip gate needs an ffmpeg this repository does not reliably have.**
+`ffmpeg-static` is a dependency of the api-server, but it is NOT listed in
+`onlyBuiltDependencies` in `pnpm-workspace.yaml`, so its postinstall never runs
+and the binary is never downloaded. `resolveFfmpegBin` then falls back to
+whatever is on PATH, which on a CI runner is nothing. That is why this is a gate
+rather than a test, and it is also worth knowing on its own: the bundled path
+that `frame-extractor.ts` prefers is unreachable on a fresh install, so every
+extraction in production is using the system binary the Render image installs.
+
+What it catches that the suite cannot: `-t` after `-i` is an ffmpeg OUTPUT
+option, so it bounds only the output that follows it and the thumbnail branch
+runs to end of video. Measured on a 2 minute clip with a 10 second window, ninety
+thumbnails instead of ten. The argv test now asserts the flag's SCOPE and kills
+that mutation on its own; this gate is what proves the arguments produce what
+that test believes they produce. It also refuses to run at all when its copy of
+the argv has drifted from `frame-strip.ts`, because a gate measuring something
+the product no longer does reports green about code that is not running.
+
+\*\*All four gates exit `2` for "nothing was checked", so a skip is never
 readable as a pass. The mobile gate exited `0` until 2026-08-16 and this section
 recorded that as a defect to avoid copying rather than to fix. It is fixed now,
 and what forced it is worth keeping: the gate was run ten times in a row against

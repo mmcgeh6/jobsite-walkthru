@@ -55,6 +55,16 @@ const baseFinding: Finding = {
   trade: "Concrete",
   screenshot_url: null,
   added_on: "2026-08-07",
+  // The state every report generated before alternate frames existed is in,
+  // permanently: its walkthrough video was deleted within an hour, so the
+  // frames can never be captured. Chosen as the fixture default deliberately,
+  // because it is what most of the board holds and a fixture that quietly
+  // assumed frames were available would test the rarer case.
+  frames: {
+    available: false as const,
+    count: 0 as const,
+    reason: "never_captured" as const,
+  },
 };
 
 const baseReport: Report = {

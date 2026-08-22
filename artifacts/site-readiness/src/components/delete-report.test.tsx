@@ -73,6 +73,11 @@ const baseReport: Report = {
       trade: "Concrete",
       screenshot_url: null,
       added_on: "2026-08-07",
+      frames: {
+        available: false as const,
+        count: 0 as const,
+        reason: "never_captured" as const,
+      },
     },
   ],
   action_items_for_gc: ["Cure the slab"],

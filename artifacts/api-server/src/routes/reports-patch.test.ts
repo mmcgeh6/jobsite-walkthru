@@ -153,6 +153,16 @@ vi.mock("@workspace/db", () => {
   const tx = makeChain("tx:");
 
   return {
+    // The route reads a finding's alternate frames alongside its findings, so a
+    // fake without this table makes eq()/inArray() compare undefined and every
+    // detail request 500s. Columns only: no test here asserts on frames, and
+    // the availability logic is pinned in frame-availability.test.ts against
+    // the real function rather than through a fake that would answer whatever
+    // its fixture invented.
+    findingFrameCandidatesTable: fakeTable("finding_frame_candidates", [
+      "findingId",
+      "expiresAt",
+    ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
@@ -757,6 +767,154 @@ describe("the detail response after the id change", () => {
     expect(res.body.findings[0].added_on).toBe("2026-01-15");
     // A day, not a timestamp: no time component can leak into it.
     expect(res.body.findings[0].added_on).not.toContain("T");
+  });
+
+  // WHAT A PM CAN SWITCH THE SCREENSHOT TO, and why not when they cannot.
+  //
+  // Before these three, the frame query was the last statement in the
+  // transaction and every fixture in this repository left its slot empty, so
+  // the loop that reads it never executed once in 1307 tests. Review measured
+  // five separate mutations of this block surviving: counting expired rows as
+  // live, counting reclaimed ones, hard-coding the count to zero, hard-coding
+  // "never had frames", and dropping the clause that scopes the query to THIS
+  // report's findings.
+  describe("the alternate frames on each finding", () => {
+    const findingRow = (id: number) => ({
+      id,
+      reportId: 5,
+      findingOrder: id,
+      timestamp: "00:42",
+      title: `Finding ${id}`,
+      location: "East bay",
+      description: "d",
+      status: "NOT READY",
+      trade: null,
+      screenshotPath: `/data/report_x/frame_${id}.jpg`,
+      createdAt: new Date("2026-01-16T01:30:00Z"),
+    });
+
+    const future = new Date(Date.now() + 60 * 60 * 1000);
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+
+    function seed(frames: unknown[]) {
+      queryResults = [
+        [
+          {
+            report: reportRow,
+            ownerName: "Garrett Harman",
+            projectName: "Perry's",
+          },
+        ],
+        [findingRow(1), findingRow(2), findingRow(3)],
+        frames,
+      ];
+    }
+
+    it("reports live frames as available, with their count", async () => {
+      seed([
+        { findingId: 1, expiresAt: future, reclaimedAt: null },
+        { findingId: 1, expiresAt: future, reclaimedAt: null },
+      ]);
+      const res = await request(app).get("/5");
+      expect(res.status).toBe(200);
+      const byId = Object.fromEntries(
+        (res.body.findings as Array<{ id: number; frames: unknown }>).map(
+          (f) => [f.id, f.frames],
+        ),
+      );
+      expect(byId[1]).toEqual({ available: true, count: 2 });
+    });
+
+    // The three ways a finding ends up with nothing, each of which the surface
+    // has to word differently. Asserted together so a single reason cannot
+    // stand in for all of them.
+    it("tells apart expired, reclaimed and never captured", async () => {
+      seed([
+        // Finding 1: rows exist, past their expiry, sweep has not run yet.
+        { findingId: 1, expiresAt: past, reclaimedAt: null },
+        // Finding 2: rows exist and the sweep has taken the files.
+        { findingId: 2, expiresAt: past, reclaimedAt: past },
+        // Finding 3: no rows at all.
+      ]);
+      const res = await request(app).get("/5");
+      const byId = Object.fromEntries(
+        (res.body.findings as Array<{ id: number; frames: unknown }>).map(
+          (f) => [f.id, f.frames],
+        ),
+      );
+      expect(byId[1]).toEqual({
+        available: false,
+        count: 0,
+        reason: "expired",
+      });
+      expect(byId[2]).toEqual({
+        available: false,
+        count: 0,
+        reason: "expired",
+      });
+      expect(byId[3]).toEqual({
+        available: false,
+        count: 0,
+        reason: "never_captured",
+      });
+    });
+
+    // A row that is live and one that is not, on the SAME finding. Counting the
+    // expired one is the mutation that reports frames the picker would 404 on.
+    it("counts only the live rows when a finding has both", async () => {
+      seed([
+        { findingId: 1, expiresAt: future, reclaimedAt: null },
+        { findingId: 1, expiresAt: past, reclaimedAt: null },
+        { findingId: 1, expiresAt: future, reclaimedAt: past },
+      ]);
+      const res = await request(app).get("/5");
+      const first = (
+        res.body.findings as Array<{ id: number; frames: unknown }>
+      ).find((f) => f.id === 1);
+      expect(first?.frames).toEqual({ available: true, count: 1 });
+    });
+
+    // SCOPED TO THIS REPORT'S FINDINGS, asserted on the RENDERED CONDITION. The
+    // clause is what stops one report reporting another report's frames, and an
+    // earlier version of this test accepted the `from` tag on its own with an
+    // `||`, so dropping the whole where survived it. The fake records conditions
+    // with their values, which is what lets this name the ids.
+    it("asks only for the findings of the report being read", async () => {
+      seed([]);
+      await request(app).get("/5");
+      // The condition on the frame query, which is the LAST where in the
+      // transaction. Named by its column so this cannot be satisfied by one of
+      // the two earlier clauses.
+      const framesWhere = builderCalls.find((c) =>
+        c.startsWith("tx:where:finding_frame_candidates.findingId"),
+      );
+      expect(framesWhere).toBe(
+        "tx:where:finding_frame_candidates.findingId in",
+      );
+      // And the query really is scoped: an unconditional read tags as <none>.
+      expect(builderCalls).not.toContain("tx:where:<none>");
+    });
+
+    // The query is skipped entirely when there is nothing to ask about, so a
+    // report with no findings costs one statement rather than two.
+    it("does not ask at all when the report has no findings", async () => {
+      queryResults = [
+        [
+          {
+            report: reportRow,
+            ownerName: "Garrett Harman",
+            projectName: "Perry's",
+          },
+        ],
+        [],
+      ];
+      const res = await request(app).get("/5");
+      expect(res.status).toBe(200);
+      expect(res.body.findings).toEqual([]);
+      expect(
+        builderCalls.filter((c) => c.includes("finding_frame_candidates")),
+      ).toHaveLength(0);
+    });
   });
 });
 

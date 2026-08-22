@@ -2,6 +2,14 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.16.0 adds ONE field, `frames`, to Finding, and the FrameAvailability schema
+  # it points at. The field is REQUIRED, which is a breaking change for a reader
+  # that validates and a no-op for one that does not: the single builder of a
+  # Finding always populates it, and the only consumer of this document is built
+  # from it in the same commit. Required rather than optional deliberately, so a
+  # surface can never be handed a finding with no answer about its frames and
+  # have to invent one.
+  #
   # 0.15.0 adds ONE operation, getDropboxFolderLink, and two schemas. Additive
   # in both directions: an old bundle never calls it, and a new bundle against
   # an old API gets Express's own 404, which the panel already renders as the
@@ -345,7 +353,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.15.0
+  version: 0.16.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -2602,6 +2610,8 @@ components:
             Findings that predate this field carry their report's creation date,
             backfilled in migration 0011. That is the closest true answer
             available, not a guess.
+        frames:
+          $ref: "#/components/schemas/FrameAvailability"
       required:
         - id
         - display_order
@@ -2611,6 +2621,73 @@ components:
         - description
         - status
         - added_on
+        - frames
+
+    FrameAvailability:
+      type: object
+      description: >-
+        Whether this finding's screenshot can be swapped for another moment of
+        the walkthrough, and when it cannot, WHY not.
+
+        Carried on the finding rather than fetched per finding, deliberately.
+        The alternative is one request per finding to discover there is nothing
+        to show, over a jobsite connection, and for every report generated
+        before this feature existed every one of those answers "none".
+
+        A REASON RATHER THAN A BARE ZERO, because four completely different
+        facts look identical on a screen and only one of them is worth
+        apologising for. A surface handed a count alone can only say "no frames
+        available", which reads as a broken product on the reports where it is
+        simply describing history.
+      properties:
+        available:
+          type: boolean
+        count:
+          type: integer
+          minimum: 0
+          description: How many alternate frames a PM can currently choose from.
+        reason:
+          type: string
+          enum:
+            - never_captured
+            - manual_photo
+            - extraction_failed
+            - expired
+          description: >-
+            Present exactly when `available` is false.
+
+            `never_captured`: the report predates this feature. Its walkthrough
+            video was deleted within an hour of generation, so the frames can
+            never be captured retroactively. This is not a failure and should
+            not be worded as one.
+
+            `manual_photo`: the PM photographed this rather than filming it, so
+            there is no moment in a video to choose from. Offering to change the
+            frame of a photograph is nonsense rather than a limitation.
+
+            `extraction_failed`: the finding has no screenshot at all. The
+            missing picture is the visible problem; this is a consequence.
+
+            `expired`: frames were captured and have since been reclaimed. The
+            only one of the four where a PM might have expected something.
+      # `reason` is present EXACTLY when `available` is false, and the schema
+      # says so rather than leaving it to prose. Without the branches a generated
+      # client types `reason` as optional on both arms, so a surface reading it
+      # on an unavailable finding has to handle an undefined that cannot occur,
+      # and one forgetting to read it on the available arm compiles fine. The
+      # TypeScript union in `frame-availability.ts` already carries this; the
+      # contract is the half other people read.
+      oneOf:
+        - required: [available, count]
+          properties:
+            available:
+              const: true
+          not:
+            required: [reason]
+        - required: [available, count, reason]
+          properties:
+            available:
+              const: false
 
     DropboxSync:
       type: object

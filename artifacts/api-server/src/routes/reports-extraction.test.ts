@@ -54,6 +54,17 @@ vi.mock("../lib/gemini", () => ({
   })),
 }));
 
+// MOCKED WHOLE, because the strip is a separate concern from what this file
+// tests and its own suites cover it. Without this the pipeline's strip block
+// throws on its first line here and the pipeline's catch swallows it, so the
+// block executes and produces nothing on every run of every test in this file
+// while looking exercised. Found by review: `frame-strip.ts` imports six
+// symbols from `frame-extractor`, and the mock below defines three.
+vi.mock("../lib/frame-strip", () => ({
+  extractStrip: vi.fn(async () => ({ success: true, frames: [] })),
+  stripDirName: (n: number) => `strip_${n}`,
+}));
+
 vi.mock("../lib/frame-extractor", () => ({
   getVideoDuration: vi.fn(async () => 600),
   // null = "the file carried no on-site date", the pre-card behaviour.
