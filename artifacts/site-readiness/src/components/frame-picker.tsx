@@ -388,10 +388,11 @@ export function FramePicker({
                   this wall visible", which is the exact discrimination this
                   feature exists to enable.
 
-                  `object-contain`, never `object-cover`: the card crops its
-                  screenshot and the PDF does not, so judging a crop here would
-                  mean picking a frame whose subject the delivered document then
-                  cuts off. */}
+                  Fitted, never cropped: the card crops its screenshot and the
+                  PDF does not, so judging a crop here would mean picking a
+                  frame whose subject the delivered document then cuts off.
+                  (Both fit modes are described rather than named here, because
+                  Tailwind v4 scans comments and a name becomes a real rule.) */}
               {/* The preview is the instrument the decision is made from, and
                   it is a full-size JPEG over a jobsite connection. Without
                   these two states the PM watches an unexplained black box. */}
@@ -494,7 +495,7 @@ export function FramePicker({
                 Compare with the picture it shows now
               </Button>
 
-              {/* One tab stop, not eleven. Arrow keys move the selection, which
+              {/* One tab stop, not one per frame. Arrow keys move the selection, which
                   also moves the preview, so the keyboard path is the same act
                   as the touch path rather than a parallel one. */}
               <div

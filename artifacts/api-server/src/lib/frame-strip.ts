@@ -54,18 +54,52 @@ export const STRIP_FPS = 1;
 /**
  * The height of the thumbnail served into the strip.
  *
- * A `-q:v 2` JPEG at 720p is roughly 80KB WHATEVER THE SOURCE RESOLUTION, and
- * that independence is the whole point. Serving the full frames instead ties
- * the cost of opening a picker to what the PM happened to film with: measured
- * on production screenshots of 1080p footage a frame is 170 to 314KB, so eleven
- * of them is 2.5MB, and the same walkthrough shot at 4K would be four times
- * that. This repo's own estimate of a jobsite connection is roughly 1Mbps down,
- * which makes the difference between a strip that appears and a strip that
- * takes twenty seconds.
+ * A `-q:v 2` JPEG at a CAPPED HEIGHT costs roughly the same whatever the source
+ * resolution, and that independence is the whole point. Capped rather than
+ * fixed: a walkthrough filmed shorter than the cap keeps its own height, so
+ * this is a ceiling on the cost and not a promised dimension. Serving the full frames
+ * instead ties the cost of opening a picker to what the PM happened to film
+ * with: measured on production screenshots of 1080p footage a frame is 170 to
+ * 314KB, so the ten of them a window yields is 2.4MB, and the same walkthrough
+ * shot at 4K would be four times that. This repo's own estimate of a jobsite connection is
+ * roughly 1Mbps down, which makes the difference between a strip that appears
+ * and a strip that takes twenty seconds.
+ *
+ * THE NUMBER COMES FROM THE TILE, not from a video preset, and that is the part
+ * worth not undoing. The rail renders each thumbnail into a fixed 100x100 box,
+ * fitted rather than cropped, and this client's footage is 1080x1920, so a
+ * frame fits that box by its HEIGHT: 56x100 CSS pixels, which is 100 device
+ * pixels per unit of screen density. At 4x that is 400.
+ *
+ * 4x rather than the 3x every iPhone reports, because Android flagships go
+ * above 3 and nothing here can see which handsets these PMs carry.
+ *
+ * Measured with this repo's own ffmpeg against three real production frames at
+ * 1080x1920, over a ten frame strip, all at `-q:v 2`: 667KB of thumbnails at a
+ * cap of 720, 281KB at 400, 235KB at 360, 176KB at 300. So this cap saves
+ * 386KB against the old one, and covering 4x rather than 3x costs 105KB of
+ * that. Paying 105 to stop guessing at handsets is the trade, and it is a good
+ * one only because the 386 is already banked.
+ *
+ * The full frames are deliberately untouched at 2.4MB, because the preview is
+ * the instrument the choice is actually made from and the rail only has to
+ * answer which wall this is.
+ *
+ * The rail's tile size is asserted on the frontend, in
+ * `frame-picker-tile-size.test.ts`, because nothing else connects these two
+ * numbers: growing the tile without raising this cap makes every thumbnail
+ * blurry and no test in this package can see it.
+ *
+ * A landscape source is over-provisioned by this, since scaling by height gives
+ * a 16:9 frame more width than the tile can show. Left alone deliberately: the
+ * axis is the existing design, and this client films portrait.
  *
  * Never an upscale: a walkthrough filmed below this height keeps its own.
  */
-export const STRIP_THUMB_HEIGHT = 720;
+// Read as SOURCE TEXT by frame-picker-tile-size in the site-readiness package,
+// which asserts this clears the rail tile it is sized for. A rename here
+// surfaces there as a failed read.
+export const STRIP_THUMB_HEIGHT = 400;
 
 /**
  * What the two files are called, and the capture group that says WHICH one.
@@ -150,7 +184,7 @@ export interface StripFrame {
   frameIndex: number;
   /** Full resolution, for the swap. Absolute. */
   path: string;
-  /** 720p, for the strip. Absolute. */
+  /** Capped at `STRIP_THUMB_HEIGHT`, for the strip. Absolute. */
   thumbPath: string;
   /** Offset into the walkthrough video, milliseconds. */
   offsetMs: number;
@@ -179,9 +213,9 @@ export type StripProducer = (args: StripProducerArgs) => Promise<void>;
  * for no gain, and this file's neighbour records that the cost here is
  * dominated by startup and seek rather than by decode.
  *
- * `min(720,ih)` rather than a bare 720: a walkthrough filmed at 480p would
- * otherwise be UPSCALED, producing a thumbnail larger than the frame it is a
- * thumbnail of.
+ * `min(cap,ih)` rather than a bare cap: a walkthrough filmed shorter than
+ * `STRIP_THUMB_HEIGHT` would otherwise be UPSCALED, producing a thumbnail
+ * larger than the frame it is a thumbnail of.
  *
  * `-2` on the width keeps the aspect ratio and rounds to an even number, which
  * costs nothing here and is what every other consumer of a scaled stream
@@ -210,7 +244,12 @@ export const ffmpegStripProducer: StripProducer = async ({
       // follows it, so the thumbnail branch would run to end of video. Measured
       // with this repo's own ffmpeg-static against a 2 minute clip and a 10
       // second window: 10 strip frames and NINETY thumbnails, 2.9MB instead of
-      // 588KB, and 1.54s instead of 0.23s. On a 20 minute walkthrough that is
+      // 588KB, and 1.54s instead of 0.23s. Those byte figures were measured
+      // while the thumbnail cap was 720 and are kept as taken rather than
+      // rescaled. A lower cap shrinks both sides, and the ninety-thumbnail
+      // side more than the ten, so the gap is narrower now than these numbers
+      // show. The file COUNT is what the flag's scope actually governs, and
+      // that does not move with the cap at all. On a 20 minute walkthrough that is
       // roughly 1190 files for one finding. The strip frames are byte identical
       // either way, so this placement is a pure win and the wrong one is
       // invisible in the output a reader checks.

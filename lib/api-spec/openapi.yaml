@@ -1543,15 +1543,22 @@ paths:
       tags: [reports]
       summary: One alternate frame at strip size, as JPEG
       description: >
-        The 720p copy the strip renders. Roughly 80KB whatever the source
-        resolution, which is the property that keeps opening a picker affordable
-        on a jobsite connection regardless of what the project manager filmed
-        with.
+        The rail-sized copy the strip renders. Its HEIGHT is capped, rather
+        than fixed, since a source shorter than the cap keeps its own. Capping
+        the height is what keeps opening a picker affordable on a jobsite
+        connection whatever the project manager filmed at: a 4K walkthrough and
+        a 1080p one cost the same here. It does NOT make every walkthrough cost
+        the same, because a landscape frame scaled to a given height is wider
+        than a portrait one, so a landscape strip runs several times larger.
+        Measured against real 1080x1920 portrait walkthrough frames, a ten frame
+        strip is about 281KB of these. That figure describes strips extracted since the cap was last
+        lowered; strips taken before it keep their larger thumbnails until they
+        age out, so a client may see either.
 
         TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is
         worth keeping. A repeated query parameter arrives as an array, so a
         `size === "thumb"` test would be false for `?size=thumb&size=thumb` and
-        the route would quietly serve eleven full frames, which is about 2.5MB,
+        the route would quietly serve all ten full frames, which is about 2.4MB,
         to the connection this whole design exists to protect. Two paths cannot
         express that bug. They are also separately cacheable, which one
         parameterised path is not.
@@ -2966,9 +2973,9 @@ components:
         thumb_url:
           type: string
           description: >-
-            The 720p copy, for the strip. Built by the server, like every other
-            url in this document: nothing in the client hand-assembles an API
-            path, and a client that started would own the encoding rules.
+            The rail-sized copy, for the strip. Built by the server, like every
+            other url in this document: nothing in the client hand-assembles an
+            API path, and a client that started would own the encoding rules.
         full_url:
           type: string
           description: The frame itself, for the preview a person judges from.

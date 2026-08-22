@@ -346,7 +346,7 @@ describe("serving one frame", () => {
 
   // The two routes must serve DIFFERENT bytes. Without this, a route that wired
   // both to the thumbnail passes every other assertion here, and the preview a
-  // PM makes a permanent decision from would silently be the 720p copy.
+  // PM makes a permanent decision from would silently be the rail-sized copy.
   it("serves the full frame on the image route", async () => {
     queryResults = [[candidate()]];
     const res = await request(app).get(

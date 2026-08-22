@@ -14,7 +14,7 @@ export interface FrameStripEntry {
   /** Signed milliseconds from the moment the finding describes, so a negative value is before it. THIS is what a surface renders.
   Computed here rather than by the client for two reasons. The finding's own timestamp is a text column, so a client would have to parse "HH:MM:SS" to subtract it, and this repository keeps that kind of parsing off the client on purpose. And an absolute offset rendered as a time puts a third MM:SS value beside the finding's timestamp and its date, which is a collision this product has already had to fix once. */
   relative_ms: number;
-  /** The 720p copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules. */
+  /** The rail-sized copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules. */
   thumb_url: string;
   /** The frame itself, for the preview a person judges from. */
   full_url: string;

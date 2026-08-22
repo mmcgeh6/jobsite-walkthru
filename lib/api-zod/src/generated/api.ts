@@ -609,15 +609,15 @@ export const ListFindingFramesResponse = zod.object({
   "frame_index": zod.number().describe('The candidate\'s own index, and what a caller sends back to choose it. NOT a position in this array: extraction can drop a frame when only one of its two sizes arrives, so the indices have gaps and a client must never assume 1..n.'),
   "offset_ms": zod.number().describe('Where this frame sits in the walkthrough video, in milliseconds from its start. Carried for the record rather than for display.'),
   "relative_ms": zod.number().describe('Signed milliseconds from the moment the finding describes, so a negative value is before it. THIS is what a surface renders.\nComputed here rather than by the client for two reasons. The finding\'s own timestamp is a text column, so a client would have to parse \"HH:MM:SS\" to subtract it, and this repository keeps that kind of parsing off the client on purpose. And an absolute offset rendered as a time puts a third MM:SS value beside the finding\'s timestamp and its date, which is a collision this product has already had to fix once.'),
-  "thumb_url": zod.string().describe('The 720p copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules.'),
+  "thumb_url": zod.string().describe('The rail-sized copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules.'),
   "full_url": zod.string().describe('The frame itself, for the preview a person judges from.')
 }))
 }).describe('The alternate frames a project manager can choose between for one finding, in capture order.')
 
 
 /**
- * The 720p copy the strip renders. Roughly 80KB whatever the source resolution, which is the property that keeps opening a picker affordable on a jobsite connection regardless of what the project manager filmed with.
-TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve eleven full frames, which is about 2.5MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
+ * The rail-sized copy the strip renders. Its HEIGHT is capped, rather than fixed, since a source shorter than the cap keeps its own. Capping the height is what keeps opening a picker affordable on a jobsite connection whatever the project manager filmed at: a 4K walkthrough and a 1080p one cost the same here. It does NOT make every walkthrough cost the same, because a landscape frame scaled to a given height is wider than a portrait one, so a landscape strip runs several times larger. Measured against real 1080x1920 portrait walkthrough frames, a ten frame strip is about 281KB of these. That figure describes strips extracted since the cap was last lowered; strips taken before it keep their larger thumbnails until they age out, so a client may see either.
+TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve all ten full frames, which is about 2.4MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
 
  * @summary One alternate frame at strip size, as JPEG
  */
