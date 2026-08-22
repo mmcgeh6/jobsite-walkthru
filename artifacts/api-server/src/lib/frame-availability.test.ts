@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { describeFrameAvailability } from "./frame-availability";
+import {
+  describeFrameAvailability,
+  toWireFrameAvailability,
+} from "./frame-availability";
 
 const AI = "/data/uploads/screenshots/report_abc/frame_3.jpg";
 const PHOTO =
@@ -21,6 +24,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "never_captured",
+      canRestore: false,
     });
   });
 
@@ -32,6 +36,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "expired",
+      canRestore: false,
     });
   });
 
@@ -42,6 +47,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "manual_photo",
+      canRestore: false,
     });
   });
 
@@ -63,6 +69,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "manual_photo",
+      canRestore: false,
     });
   });
 
@@ -82,6 +89,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "extraction_failed",
+      canRestore: false,
     });
   });
 
@@ -107,13 +115,16 @@ describe("describing what a PM can switch to", () => {
 
   // THE INVARIANT, and it is what a client is allowed to rely on: a zero count
   // always carries a reason, so no surface ever has to render "unavailable"
-  // with nothing to say. Exhaustive over the four inputs that produce zero.
+  // with nothing to say. Exhaustive over the five inputs that produce zero, and
+  // the count below is what keeps it exhaustive: adding a sixth reason without
+  // a case here fails this test rather than passing quietly.
   it("never returns a zero count without a reason", () => {
     const cases = [
       describeFrameAvailability(0, AI),
       describeFrameAvailability(0, AI, true),
       describeFrameAvailability(0, PHOTO),
       describeFrameAvailability(0, null),
+      describeFrameAvailability(1, AI, true, "ai", true),
     ];
     for (const c of cases) {
       expect(c.available).toBe(false);
@@ -124,7 +135,7 @@ describe("describing what a PM can switch to", () => {
     // answer.
     expect(
       new Set(cases.map((c) => (c as { reason: string }).reason)).size,
-    ).toBe(4);
+    ).toBe(5);
   });
 
   // The manual shape is matched on the BASENAME. A directory that happens to
@@ -145,5 +156,121 @@ describe("describing what a PM can switch to", () => {
     expect(describeFrameAvailability(0, "/x/photo_0123.jpg")).toMatchObject({
       reason: "never_captured",
     });
+  });
+
+  describe("the fifth reason: a PM already chose", () => {
+    // The whole point of the column. A choice stamps `chosen_at` and
+    // `reclaimed_at` in one commit, so WITHOUT this reason the finding falls
+    // through to `expired`, whose own documentation calls it "the only one worth
+    // apologising for". Apologising to somebody for their own tap, one second
+    // after they took it, is the failure the fifth reason exists to prevent.
+    it("reports chosen rather than expired", () => {
+      expect(describeFrameAvailability(0, AI, true, "ai", true)).toEqual({
+        available: false,
+        count: 0,
+        reason: "chosen",
+        canRestore: false,
+      });
+    });
+
+    // THE ORDERING CASE. A chosen finding is ALSO reclaimed and ALSO once had
+    // frames, so both branches match and only their order decides the answer.
+    // Moving the chosen check below the `hasEverHadFrames` one makes this go
+    // red; nothing else in this file does.
+    it("beats expired when both are true, which is always", () => {
+      const chosen = describeFrameAvailability(0, AI, true, "ai", true);
+      const swept = describeFrameAvailability(0, AI, true, "ai", false);
+      expect(chosen).toMatchObject({ reason: "chosen" });
+      expect(swept).toMatchObject({ reason: "expired" });
+    });
+
+    // Live rows and a choice cannot coexist today, because the same commit
+    // writes both stamps. The branch is still ordered above the count on
+    // purpose: a future writer that withdrew a strip without reclaiming it would
+    // otherwise be reported as available and then refuse when tapped, and
+    // offering a control that cannot work is worse than not offering it.
+    it("beats a live count, so a resolved finding never offers a picker", () => {
+      expect(describeFrameAvailability(11, AI, true, "ai", true)).toEqual({
+        available: false,
+        count: 0,
+        reason: "chosen",
+        canRestore: false,
+      });
+    });
+
+    it("defaults to not chosen, so existing callers are unaffected", () => {
+      expect(describeFrameAvailability(3, AI)).toEqual({
+        available: true,
+        count: 3,
+      });
+    });
+  });
+});
+
+describe("the wire shape", () => {
+  /**
+   * THE KEYS, asserted exactly.
+   *
+   * Every key this API sends is snake_case, and `frames` used to be sent as the
+   * internal object whole. That was invisible while every key inside it was one
+   * word; `canRestore` was the first multi-word key and it went out camelCase
+   * against a contract and a client that both read `can_restore`, so the control
+   * reading it never rendered.
+   *
+   * Both halves had tests and both passed, each against its own spelling. This
+   * asserts the exact key set, so a camelCase key added here fails rather than
+   * arriving on the wire.
+   */
+  it("sends snake_case, and nothing else, on an unavailable finding", () => {
+    const wire = toWireFrameAvailability(
+      describeFrameAvailability(0, AI, true, "ai", true, true),
+    );
+    expect(Object.keys(wire).sort()).toEqual([
+      "available",
+      "can_restore",
+      "count",
+      "reason",
+    ]);
+    expect(wire).toEqual({
+      available: false,
+      count: 0,
+      reason: "chosen",
+      can_restore: true,
+    });
+  });
+
+  it("carries only the two keys the available arm declares", () => {
+    const wire = toWireFrameAvailability(describeFrameAvailability(3, AI));
+    expect(Object.keys(wire).sort()).toEqual(["available", "count"]);
+    expect(wire).toEqual({ available: true, count: 3 });
+  });
+
+  // The mapping, not just the naming: a false must not arrive as a true.
+  it("carries the restorability through rather than defaulting it", () => {
+    for (const canRestore of [true, false]) {
+      expect(
+        toWireFrameAvailability(
+          describeFrameAvailability(0, AI, true, "ai", true, canRestore),
+        ),
+      ).toMatchObject({ can_restore: canRestore });
+    }
+  });
+
+  // NOTHING ANYWHERE IN THE OBJECT IS camelCase. The class of bug, not the
+  // instance: a sixth field added in camelCase fails here.
+  it("emits no camelCase key on any reason", () => {
+    const camel = /[a-z][A-Z]/;
+    for (const value of [
+      describeFrameAvailability(3, AI),
+      describeFrameAvailability(0, AI),
+      describeFrameAvailability(0, AI, true),
+      describeFrameAvailability(0, null),
+      describeFrameAvailability(0, PHOTO),
+      describeFrameAvailability(0, AI, true, "ai", true, true),
+    ]) {
+      for (const key of Object.keys(toWireFrameAvailability(value))) {
+        expect(key).not.toMatch(camel);
+      }
+    }
   });
 });

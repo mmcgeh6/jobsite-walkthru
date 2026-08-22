@@ -846,16 +846,19 @@ describe("the detail response after the id change", () => {
         available: false,
         count: 0,
         reason: "expired",
+        can_restore: false,
       });
       expect(byId[2]).toEqual({
         available: false,
         count: 0,
         reason: "expired",
+        can_restore: false,
       });
       expect(byId[3]).toEqual({
         available: false,
         count: 0,
         reason: "never_captured",
+        can_restore: false,
       });
     });
 
@@ -872,6 +875,43 @@ describe("the detail response after the id change", () => {
         res.body.findings as Array<{ id: number; frames: unknown }>
       ).find((f) => f.id === 1);
       expect(first?.frames).toEqual({ available: true, count: 1 });
+    });
+
+    // THE FIFTH REASON, AT THE ROUTE, which is the only place it can be seen.
+    //
+    // `frame-availability.test.ts` proves the FUNCTION answers `chosen`. This
+    // proves the PAYLOAD does, and the two are different claims with a real gap
+    // between them: the assembly here has to select `chosen_at` and collect it
+    // ABOVE the reclaimed filter. Getting either wrong leaves every finding a
+    // PM has resolved reporting `expired` instead, telling them their frames
+    // aged out one second after they deliberately picked one, with the unit
+    // test still green.
+    it("reports chosen rather than expired once a frame was picked", async () => {
+      seed([
+        { findingId: 1, expiresAt: future, reclaimedAt: past, chosenAt: past },
+      ]);
+      const res = await request(app).get("/5");
+      const first = (
+        res.body.findings as Array<{ id: number; frames: unknown }>
+      ).find((f) => f.id === 1);
+      expect(first?.frames).toEqual({
+        available: false,
+        count: 0,
+        reason: "chosen",
+        can_restore: false,
+      });
+    });
+
+    // The control, and it is what makes the case above mean anything: the SAME
+    // reclaimed row without the stamp is still `expired`. Without it, an
+    // assembly that hardcoded "chosen" would pass.
+    it("still reports expired for a strip nobody picked from", async () => {
+      seed([{ findingId: 1, expiresAt: future, reclaimedAt: past }]);
+      const res = await request(app).get("/5");
+      const first = (
+        res.body.findings as Array<{ id: number; frames: unknown }>
+      ).find((f) => f.id === 1);
+      expect(first?.frames).toMatchObject({ reason: "expired" });
     });
 
     // SCOPED TO THIS REPORT'S FINDINGS, asserted on the RENDERED CONDITION. The

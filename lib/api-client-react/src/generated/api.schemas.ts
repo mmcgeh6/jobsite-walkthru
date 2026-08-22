@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.16.0
+ * OpenAPI spec version: 0.17.0
  */
 export interface HealthStatus {
   status: string;
@@ -436,7 +436,8 @@ export const FindingStatus = {
 `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
 `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
 `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
-`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.
+`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
+`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.
  */
 export type FrameAvailabilityReason = typeof FrameAvailabilityReason[keyof typeof FrameAvailabilityReason];
 
@@ -446,6 +447,7 @@ export const FrameAvailabilityReason = {
   manual_photo: 'manual_photo',
   extraction_failed: 'extraction_failed',
   expired: 'expired',
+  chosen: 'chosen',
 } as const;
 
 /**
@@ -466,8 +468,13 @@ export type FrameAvailability = ({
   `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
   `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
   `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
-  `expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something. */
+  `expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
+  `chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action. */
   reason?: FrameAvailabilityReason;
+  /** Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.
+  A SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.
+  It is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings. */
+  can_restore?: boolean;
 }) | ({
   available: false;
 } & {
@@ -481,8 +488,13 @@ export type FrameAvailability = ({
   `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
   `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
   `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
-  `expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something. */
+  `expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
+  `chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action. */
   reason?: FrameAvailabilityReason;
+  /** Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.
+  A SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.
+  It is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings. */
+  can_restore?: boolean;
 });
 
 export interface Finding {
@@ -517,6 +529,45 @@ export interface Finding {
      */
   added_on: string;
   frames: FrameAvailability;
+}
+
+export interface FrameStripEntry {
+  /** The candidate's own index, and what a caller sends back to choose it. NOT a position in this array: extraction can drop a frame when only one of its two sizes arrives, so the indices have gaps and a client must never assume 1..n. */
+  frame_index: number;
+  /** Where this frame sits in the walkthrough video, in milliseconds from its start. Carried for the record rather than for display. */
+  offset_ms: number;
+  /** Signed milliseconds from the moment the finding describes, so a negative value is before it. THIS is what a surface renders.
+  Computed here rather than by the client for two reasons. The finding's own timestamp is a text column, so a client would have to parse "HH:MM:SS" to subtract it, and this repository keeps that kind of parsing off the client on purpose. And an absolute offset rendered as a time puts a third MM:SS value beside the finding's timestamp and its date, which is a collision this product has already had to fix once. */
+  relative_ms: number;
+  /** The 720p copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules. */
+  thumb_url: string;
+  /** The frame itself, for the preview a person judges from. */
+  full_url: string;
+}
+
+/**
+ * The alternate frames a project manager can choose between for one finding, in capture order.
+ */
+export interface FrameStrip {
+  frames: FrameStripEntry[];
+}
+
+/**
+ * Exactly one of `frame_index` and `restore_original` is meaningful. Sending both, or neither, is a 400 rather than a guess: this operation changes what a general contractor receives, and inferring intent from an ambiguous body is not a thing to do on that path.
+ */
+export interface FrameChoiceInput {
+  /**
+     * The candidate to adopt. 1-based, taken from a FrameStripEntry, never computed from a position.
+     * @minimum 1
+     */
+  frame_index?: number;
+  /** Put back the frame the pipeline picked. Only meaningful on a finding whose screenshot was replaced. */
+  restore_original?: boolean;
+  /**
+     * The report revision the caller was looking at. The write is refused if the report has moved since, exactly as patchReport and patchFinding do, because this changes the delivered document.
+     * @minimum 1
+     */
+  expected_revision: number;
 }
 
 /**
@@ -668,6 +719,11 @@ export interface ReportStats {
   complete_count: number;
   total_findings: number;
 }
+
+/**
+ * No such report or finding, no live candidate at that index, or its file is gone. All one answer: a caller learns nothing from the difference, and a file disappearing under a routine reclamation sweep is not an error.
+ */
+export type FrameNotFoundResponse = ErrorResponse;
 
 /**
  * Authentication required

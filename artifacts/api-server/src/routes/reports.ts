@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
+import type { FileHandle } from "fs/promises";
 import { randomBytes } from "crypto";
 import { db } from "@workspace/db";
 import {
@@ -20,6 +21,7 @@ import {
   count,
   inArray,
   and,
+  or,
   ilike,
   isNull,
   sql,
@@ -32,6 +34,7 @@ import {
   DeleteReportBody,
   ProofreadTextBody,
   ProofreadTextResponse,
+  ChooseFindingFrameBody,
 } from "@workspace/api-zod";
 import {
   validateQuery,
@@ -61,13 +64,28 @@ import {
 } from "../lib/request-deadline";
 
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
-import { describeFrameAvailability } from "../lib/frame-availability";
+import { timestampToSeconds } from "../lib/frame-extractor";
+import {
+  listCandidates,
+  chooseCandidate,
+  restoreOriginal,
+  copyFrameExclusive,
+  discardFrame,
+  refusalFromRollback,
+} from "../lib/frame-candidates";
+import { openRegularFile } from "../lib/open-regular-file";
+import { removeStripDirectory } from "../lib/frame-strip-retention";
+import {
+  describeFrameAvailability,
+  toWireFrameAvailability,
+} from "../lib/frame-availability";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
-import { sweepReportArtifacts } from "../lib/report-artifacts";
+import { sweepReportArtifacts, containedIn } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
 import {
   VIDEOS_DIR,
   PHOTO_STAGING_DIR,
+  SCREENSHOTS_DIR,
   manualPhotoDir,
 } from "../lib/storage-paths";
 import {
@@ -629,6 +647,15 @@ async function buildReportResponse(reportId: number) {
                 // frames EXISTED and are gone, which is a different sentence to
                 // a PM than "this report predates the feature".
                 reclaimedAt: findingFrameCandidatesTable.reclaimedAt,
+                // Selected BECAUSE the fifth reason is otherwise unreachable in
+                // production while its unit test stays green. A choice reclaims
+                // every one of the finding's rows, so a payload built without
+                // this column reports `expired` for a finding the PM resolved
+                // themselves, which is the exact lie `chosen_at` was added to
+                // stop. The lie lives here, in the assembly, not in
+                // `describeFrameAvailability`, and only a route-level test can
+                // see it.
+                chosenAt: findingFrameCandidatesTable.chosenAt,
               })
               .from(findingFrameCandidatesTable)
               .where(
@@ -662,12 +689,23 @@ async function buildReportResponse(reportId: number) {
   const now = Date.now();
   const framesByFinding = new Map<number, number>();
   const everHadFrames = new Set<number>();
+  const chosenFindings = new Set<number>();
   for (const r of frameRows) {
     // Counted BEFORE the two filters, deliberately: this is the "there were
     // frames at some point" fact, and moving it below either `continue` makes
     // `expired` unreachable and silently reports every reclaimed strip as one
     // that never existed.
     everHadFrames.add(r.findingId);
+    // Same reasoning, same position, and for the same reason it must stay above
+    // the filters: a chosen row is reclaimed in the same commit, so recording it
+    // after the `reclaimedAt` guard would make `chosen` unreachable for ever.
+    // TRUTHY, not `!== null`, and the difference is not style. A row whose
+    // column is absent rather than null answers true to `!== null`, and the
+    // consequence is inverted from the usual: a finding wrongly reported as
+    // chosen HIDES the picker for ever and can never be corrected, because the
+    // strip it would have offered is purged on the choice it never made. A
+    // timestamp is always truthy, so this reads the column and nothing else.
+    if (r.chosenAt) chosenFindings.add(r.findingId);
     if (r.reclaimedAt !== null) continue;
     if (r.expiresAt.getTime() <= now) continue;
     framesByFinding.set(
@@ -734,11 +772,22 @@ async function buildReportResponse(reportId: number) {
         // available" over all of them reads as a broken feature rather than as
         // a report that predates one, and that is most of what a PM will see
         // for the first weeks.
-        frames: describeFrameAvailability(
-          framesByFinding.get(f.id) ?? 0,
-          f.screenshotPath,
-          everHadFrames.has(f.id),
-          f.source,
+        // THROUGH THE WIRE MAPPER. Passing the object straight out sent
+        // `canRestore` camelCase into a payload whose every other multi-word
+        // key is snake_case, and the client reads `can_restore`.
+        frames: toWireFrameAvailability(
+          describeFrameAvailability(
+            framesByFinding.get(f.id) ?? 0,
+            f.screenshotPath,
+            everHadFrames.has(f.id),
+            f.source,
+            chosenFindings.has(f.id),
+            // TRUTHY, not `!== null`, for the third time in this feature and
+            // for the same reason: a row whose column is absent answers true to
+            // `!== null`, and here that offers a PM a restore control that 404s
+            // on every tap.
+            Boolean(f.originalScreenshotPath),
+          ),
         ),
       }),
     ),
@@ -1172,8 +1221,16 @@ router.delete(
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
                 .where(
+                  // `original_screenshot_path` is here for the same reason
+                  // `screenshot_path` is. After a PM replaces a picture it is
+                  // the ONLY column naming the frame the pipeline chose, and a
+                  // guard written to distrust the one-report-one-directory
+                  // convention cannot then trust it for a second path column
+                  // added later.
                   sql`(starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})
-                       OR ${findingsTable.screenshotPath} = ${directory})`,
+                       OR ${findingsTable.screenshotPath} = ${directory}
+                       OR starts_with(${findingsTable.originalScreenshotPath}, ${directory + path.sep})
+                       OR ${findingsTable.originalScreenshotPath} = ${directory})`,
                 )
                 .limit(1);
               return row !== undefined;
@@ -1187,7 +1244,12 @@ router.delete(
               const [finding] = await db
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
-                .where(eq(findingsTable.screenshotPath, file))
+                .where(
+                  or(
+                    eq(findingsTable.screenshotPath, file),
+                    eq(findingsTable.originalScreenshotPath, file),
+                  ),
+                )
                 .limit(1);
               if (finding !== undefined) return true;
               const [report] = await db
@@ -1681,6 +1743,11 @@ router.delete(
               title: findingsTable.title,
               status: findingsTable.status,
               screenshotPath: findingsTable.screenshotPath,
+              // BOTH paths, because a finding can now own two files. Deleting
+              // one whose picture a PM replaced orphans the adopted frame AND
+              // the one the pipeline chose, and a record that names one of them
+              // is not the complete record the line below claims to be.
+              originalScreenshotPath: findingsTable.originalScreenshotPath,
             });
 
           // Rolls the parent bump back with it, exactly as the PATCH does. It
@@ -1724,6 +1791,7 @@ router.delete(
           deletedTitle: outcome.title,
           deletedStatus: outcome.status,
           orphanedScreenshot: outcome.screenshotPath,
+          orphanedOriginalScreenshot: outcome.originalScreenshotPath,
         },
         "deleted a finding",
       );
@@ -1899,6 +1967,417 @@ router.post(
 // This is where a PDF is brought up to date, not the PATCH routes. See
 // ensure-fresh-pdf.ts for why the work sits on the download rather than on the
 // edit.
+/**
+ * THE FRAME PICKER. Three routes, and the shared rules are here rather than
+ * repeated on each.
+ *
+ * AUTHORIZATION IS THE REPORT SCOPE IN THE ROW LOOKUP, not the containment check
+ * that follows it. `candidateRowsQuery` names the report and the finding in one
+ * statement, so a candidate is unreachable through any other report's URL.
+ * Containment and `O_NOFOLLOW` are defence in depth against a stored path, which
+ * is a different threat. Saying which is which decides what the tests assert:
+ * the cross-report case has to use a REAL index on a REAL finding of another
+ * report, because a case using a nonexistent index passes with the scope clause
+ * deleted.
+ *
+ * THE CLIENT SENDS INTEGERS AND NEVER A FILENAME, so `SERVABLE_SCREENSHOT_FILENAME`
+ * gains no third alternation from this feature. The frame a PM adopts is written
+ * as `frame_<n>.jpg`, which that alternation already accepts.
+ */
+
+/** The 1-based index of a candidate, parsed like every other integer in a URL. */
+function parseFrameIndex(raw: unknown): number | null {
+  // parsePathId, not a bare parseInt, and the same reasoning: "3abc" must not
+  // read as 3. It also rejects 0 and negatives, which is right for a 1-based
+  // index and is the difference between a 400 and a 404 for `/frames/0/image`.
+  return parsePathId(raw);
+}
+
+/**
+ * Stream an already-open descriptor.
+ *
+ * Separate from `streamFile` because the descriptor is the point: a file the
+ * reclamation sweep unlinks mid-response finishes being sent rather than
+ * erroring. `streamFile` opens by name and is correct for paths nothing else in
+ * this process removes on a timer.
+ *
+ * It does NOT make the containment check and the open atomic, and an earlier
+ * version of this comment said it did. See `open-regular-file.ts` for what is
+ * and is not closed.
+ */
+function streamHandle(
+  req: Request,
+  res: Response,
+  handle: FileHandle,
+  filePath: string,
+): void {
+  const stream = handle.createReadStream({ autoClose: true });
+  stream.on("error", (err) => {
+    req.log.error({ err, filePath }, "Failed to serve frame");
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.status(500).json({ error: "Failed to serve frame" });
+  });
+  // DESTROYED WHEN THE RESPONSE CLOSES, and `pipe` does not do this for you.
+  // It unpipes on close and leaves the source paused, so a descriptor this
+  // route opened deliberately stays open until garbage collection. Eleven lazy
+  // thumbnails cancelling as a strip scrolls, on a connection that drops, is
+  // the ordinary case rather than the adversarial one, and the ceiling is
+  // EMFILE for the whole process.
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+}
+
+/**
+ * Serve one candidate's bytes, at one of the two stored sizes.
+ *
+ * Shared by the thumbnail and the full-size routes, which are two paths rather
+ * than one path with a `size` parameter. A repeated query parameter arrives as
+ * an array, so `size === "thumb"` would be false for `?size=thumb&size=thumb`
+ * and the route would quietly serve eleven full frames to a jobsite connection.
+ * Two paths cannot express that bug, and they are separately cacheable.
+ */
+async function serveCandidateImage(
+  req: Request,
+  res: Response,
+  which: "thumb" | "full",
+): Promise<void> {
+  const reportId = parsePathId(req.params.reportId);
+  const findingId = parsePathId(req.params.findingId);
+  const frameIndex = parseFrameIndex(req.params.frameIndex);
+  if (reportId === null || findingId === null || frameIndex === null) {
+    res.status(400).json({ error: "Invalid request" });
+    return;
+  }
+
+  try {
+    const live = await listCandidates(db, reportId, findingId, new Date());
+    const row = live.find((r) => r.frameIndex === frameIndex);
+    // THE SAME LIVENESS FILTER AS THE LIST, deliberately. The URL is
+    // deterministic, so a looser filter here would keep serving a frame that a
+    // choice has already withdrawn, for as long as its unlink is pending.
+    if (!row) {
+      res.status(404).json({ error: "Frame not found" });
+      return;
+    }
+
+    const filePath = which === "thumb" ? row.thumbPath : row.path;
+    const contained = await containedIn(SCREENSHOTS_DIR, filePath);
+    if (contained.kind !== "inside") {
+      // Defence in depth, and a refusal is logged rather than surfaced: a stored
+      // path that has left the tree is an operator problem, and the caller
+      // learns nothing useful from the distinction.
+      req.log.error(
+        { filePath, reason: contained.kind },
+        "Refused to serve a frame from outside the screenshots tree",
+      );
+      res.status(404).json({ error: "Frame not found" });
+      return;
+    }
+
+    const opened = await openRegularFile(contained.path);
+    if (!opened.ok) {
+      // ENOENT here is ROUTINE, not an error: the sweep removes strip
+      // directories on its own hour and a PM can be looking at a strip when it
+      // goes. A 500 would report a server fault for the system working.
+      res.status(404).json({ error: "Frame not found" });
+      return;
+    }
+
+    res.setHeader("Content-Type", "image/jpeg");
+    res.setHeader("Content-Length", String(opened.size));
+    // Immutable, and it is true rather than optimistic: the bytes at
+    // (report, finding, index) are written once by the extraction and never
+    // rewritten. A choice does not change them, it withdraws them. Without this
+    // the strip re-downloads about 880KB every time it opens.
+    res.setHeader("Cache-Control", "private, max-age=604800, immutable");
+    streamHandle(req, res, opened.handle, contained.path);
+  } catch (err) {
+    req.log.error({ err }, "Failed to serve frame");
+    res.status(500).json({ error: "Failed to serve frame" });
+  }
+}
+
+// GET /api/reports/:reportId/findings/:findingId/frames
+router.get(
+  "/:reportId/findings/:findingId/frames",
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const rows = await listCandidates(db, reportId, findingId, new Date());
+      if (rows.length === 0) {
+        // An empty strip and a finding that does not belong to this report are
+        // the same answer for the same reason patchFinding gives: telling them
+        // apart confirms the existence of a finding under a guessed report.
+        res.status(404).json({ error: "No frames available" });
+        return;
+      }
+
+      const base = `/api/reports/${reportId}/findings/${findingId}/frames`;
+      const narratedMs = narratedMomentMs(rows);
+      res.json({
+        frames: rows.map((r) => ({
+          frame_index: r.frameIndex,
+          offset_ms: r.offsetMs,
+          // Signed, and relative to the moment the finding describes. Computed
+          // here because the finding's timestamp is a TEXT column, so a client
+          // would have to parse "HH:MM:SS" to subtract it, and because an
+          // absolute time rendered in the picker would put a third MM:SS value
+          // beside the finding's own timestamp and its date, which is a
+          // collision this product has already had to fix once.
+          relative_ms: r.offsetMs - narratedMs,
+          thumb_url: `${base}/${r.frameIndex}/thumbnail`,
+          full_url: `${base}/${r.frameIndex}/image`,
+        })),
+      });
+    } catch (err) {
+      req.log.error({ err }, "Failed to list frames");
+      res.status(500).json({ error: "Failed to list frames" });
+    }
+  },
+);
+
+/**
+ * The moment the finding describes, in milliseconds, as the offsets measure it.
+ *
+ * FROM THE FINDING'S OWN TIMESTAMP, not from the midpoint of the frames. The
+ * midpoint is the same number only when the window was not clamped, and
+ * `stripWindow` clamps at both ends: a finding two seconds into a walkthrough
+ * gets a window starting at zero, so its frames run from minus two to plus five
+ * and their midpoint is a second and a half AFTER the thing being described. A
+ * strip that labelled that midpoint "the narrated moment" would be wrong by more
+ * than the sampling interval, on exactly the findings at the edges of a video.
+ *
+ * The fallback exists because this must not be able to emit NaN into JSON.
+ * `timestampToSeconds` answers NaN for a string it cannot parse, and while
+ * `extractStrip` refuses to capture anything for such a finding, that invariant
+ * lives in another module and this one does not get to assume it. Where the
+ * timestamp is unusable the window midpoint is the best available answer and is
+ * off by at most the clamp.
+ */
+function narratedMomentMs(
+  rows: ReadonlyArray<{ offsetMs: number; findingTimestamp: string | null }>,
+): number {
+  const stamp = rows[0]?.findingTimestamp;
+  if (stamp) {
+    const seconds = timestampToSeconds(stamp);
+    if (Number.isFinite(seconds)) return Math.round(seconds * 1000);
+  }
+  const offsets = rows.map((r) => r.offsetMs);
+  return Math.round((Math.min(...offsets) + Math.max(...offsets)) / 2);
+}
+
+// GET .../frames/:frameIndex/thumbnail
+router.get(
+  "/:reportId/findings/:findingId/frames/:frameIndex/thumbnail",
+  async (req: Request, res: Response) => {
+    await serveCandidateImage(req, res, "thumb");
+  },
+);
+
+// GET .../frames/:frameIndex/image
+router.get(
+  "/:reportId/findings/:findingId/frames/:frameIndex/image",
+  async (req: Request, res: Response) => {
+    await serveCandidateImage(req, res, "full");
+  },
+);
+
+// POST /api/reports/:reportId/findings/:findingId/frame
+router.post(
+  "/:reportId/findings/:findingId/frame",
+  validateBody(ChooseFindingFrameBody, { controlKeys: CONTROL_KEYS }),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, ChooseFindingFrameBody);
+
+      if (!isUsableRevision(body.expected_revision)) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
+      // EXACTLY ONE of the two, and neither is inferred. This operation changes
+      // what a general contractor receives, so an ambiguous body is refused
+      // rather than resolved by a default. The generated zod marks both optional
+      // because OpenAPI cannot express "one of these", so the choice is made
+      // here.
+      const restoring = body.restore_original === true;
+      const adopting = body.frame_index !== undefined;
+      if (restoring === adopting) {
+        res.status(400).json({
+          error: "Send either frame_index or restore_original, not both",
+        });
+        return;
+      }
+
+      // THE SAME PARSER THE URL FORM USES. `Number.isInteger` alone accepts 0
+      // and negatives, which then reach the store and come back as 404: a
+      // caller is sent looking for a frame that cannot exist under a 1-based
+      // index, and the two spellings of the same value disagree about which
+      // status they answer. One parser, one contract.
+      const bodyIndex = adopting ? parseFrameIndex(body.frame_index) : null;
+      if (adopting && bodyIndex === null) {
+        res.status(400).json({ error: "Invalid frame_index" });
+        return;
+      }
+
+      const userId = req.user?.id ?? null;
+
+      if (restoring) {
+        const outcome = await db
+          .transaction((tx) =>
+            restoreOriginal(tx, {
+              reportId,
+              findingId,
+              expectedRevision: body.expected_revision,
+              userId,
+              originalIsUsable: async (candidate) => {
+                const contained = await containedIn(SCREENSHOTS_DIR, candidate);
+                if (contained.kind !== "inside") return false;
+                const opened = await openRegularFile(contained.path);
+                if (!opened.ok) return false;
+                await opened.handle.close();
+                return true;
+              },
+            }),
+          )
+          .catch(refusalFromRollback);
+        if (!outcome.ok) {
+          if (outcome.kind === "revision_conflict") {
+            res.status(409).json({
+              error: "This report changed while you were looking at it",
+            });
+            return;
+          }
+          res.status(404).json({ error: "Nothing to restore" });
+          return;
+        }
+        // Committed, so a failed read-back is not a failed restore. See the
+        // note on the adopt path below.
+        const report = await buildReportResponse(reportId).catch((err) => {
+          req.log.error(
+            { err },
+            "Restored the original but could not read the report back",
+          );
+          return null;
+        });
+        if (!report) {
+          // 204, the same answer `deleteFinding` gives for the same situation.
+          // A 200 with an invented body would violate the declared `Report`
+          // response and hand a typed client an object with no `revision`.
+          res.status(204).end();
+          return;
+        }
+        res.json(report);
+        return;
+      }
+
+      // THE CATCH IS CHAINED ONTO THE TRANSACTION, never inside the callback.
+      // A rollback sentinel caught inside its own callback never crosses the
+      // transaction boundary, so the writes it was raised to undo commit
+      // anyway: the mechanism is present, correct in shape, and completely
+      // inert. Three of the four review rounds on this feature left a version
+      // of that behind. The three other guarded transactions in this file are
+      // written the same way for the same reason.
+      const outcome = await db
+        .transaction((tx) =>
+          chooseCandidate(tx, {
+            reportId,
+            findingId,
+            frameIndex: bodyIndex as number,
+            expectedRevision: body.expected_revision,
+            userId,
+            now: new Date(),
+            copyFrame: copyFrameExclusive,
+            discardFrame,
+            withinRoot: async (candidate) =>
+              (await containedIn(SCREENSHOTS_DIR, candidate)).kind === "inside",
+          }),
+        )
+        .catch(refusalFromRollback);
+
+      if (!outcome.ok) {
+        switch (outcome.kind) {
+          case "not_found":
+            res.status(404).json({ error: "Frame not found" });
+            return;
+          case "gone":
+            res.status(410).json({
+              error: "Those frames are no longer available",
+            });
+            return;
+          case "already_chosen":
+            res.status(409).json({
+              error: "A different frame was already chosen for this finding",
+            });
+            return;
+          default:
+            res.status(409).json({
+              error: "This report changed while you were looking at it",
+            });
+            return;
+        }
+      }
+
+      // AFTER the commit, and never inside it. The purge is disk housekeeping
+      // and the choice is already durable, so a failure here is a leak the
+      // hourly sweep collects rather than a request the PM should be told
+      // failed. It is also why the rows are reclaimed in the transaction: a row
+      // marked reclaimed is not listed and not servable, whatever the
+      // filesystem does next.
+      if (!outcome.repeat && outcome.stripDir) {
+        const removal = await removeStripDirectory(
+          SCREENSHOTS_DIR,
+          outcome.stripDir,
+        );
+        if (!removal.removed && removal.reason !== "absent") {
+          req.log.warn(
+            { dir: outcome.stripDir, reason: removal.reason },
+            "Could not purge a strip directory after a choice",
+          );
+        }
+      }
+
+      // THE WRITE HAS COMMITTED BY HERE, so a failure reading the report back
+      // is not a failed choice. Answering 500 would tell a PM their change did
+      // not land when it did, and on a permanent action that is the worst
+      // available lie: the sensible response to it is to try again, and the
+      // retry is only harmless because the repeat branch exists. Same treatment
+      // the finding delete already gives its own read-back.
+      const report = await buildReportResponse(reportId).catch((err) => {
+        req.log.error(
+          { err },
+          "Chose a frame but could not read the report back",
+        );
+        return null;
+      });
+      if (!report) {
+        res.status(204).end();
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err }, "Failed to choose a frame");
+      res.status(500).json({ error: "Failed to choose a frame" });
+    }
+  },
+);
+
 router.get("/:reportId/pdf", async (req: Request, res: Response) => {
   const reportId = parsePathId(req.params.reportId);
   if (reportId === null) {

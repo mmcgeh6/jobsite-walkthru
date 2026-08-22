@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.16.0
+ * OpenAPI spec version: 0.17.0
  */
 import * as zod from 'zod';
 
@@ -274,7 +274,8 @@ export const GetReportResponse = zod.object({
 })]).and(zod.object({
   "available": zod.boolean().optional(),
   "count": zod.number().min(getReportResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
-  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
 })).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
@@ -356,7 +357,8 @@ export const PatchReportResponse = zod.object({
 })]).and(zod.object({
   "available": zod.boolean().optional(),
   "count": zod.number().min(patchReportResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
-  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
 })).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
@@ -499,7 +501,8 @@ export const PatchFindingResponse = zod.object({
 })]).and(zod.object({
   "available": zod.boolean().optional(),
   "count": zod.number().min(patchFindingResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
-  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
 })).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),
@@ -573,7 +576,137 @@ export const DeleteFindingResponse = zod.object({
 })]).and(zod.object({
   "available": zod.boolean().optional(),
   "count": zod.number().min(deleteFindingResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
-  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.')
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
+})),
+  "action_items_for_gc": zod.array(zod.string()),
+  "created_at": zod.string(),
+  "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
+})
+
+
+/**
+ * The strip a project manager picks from when a finding's screenshot shows the wrong moment. Both ids are matched together, so one report's URL cannot reach another report's finding.
+A SEPARATE CALL rather than more fields on Finding, deliberately. A twelve finding report would otherwise carry over a hundred entries in every report GET for a strip nobody has opened, over a jobsite connection. The `frames` block already on each finding is what makes that affordable: a client only calls this for a finding whose block says available.
+Rows that have expired or been reclaimed are not listed, so the answer is what can actually be served rather than what was once captured.
+
+ * @summary The alternate frames captured around one finding's moment
+ */
+export const ListFindingFramesParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number()
+})
+
+export const ListFindingFramesResponse = zod.object({
+  "frames": zod.array(zod.object({
+  "frame_index": zod.number().describe('The candidate\'s own index, and what a caller sends back to choose it. NOT a position in this array: extraction can drop a frame when only one of its two sizes arrives, so the indices have gaps and a client must never assume 1..n.'),
+  "offset_ms": zod.number().describe('Where this frame sits in the walkthrough video, in milliseconds from its start. Carried for the record rather than for display.'),
+  "relative_ms": zod.number().describe('Signed milliseconds from the moment the finding describes, so a negative value is before it. THIS is what a surface renders.\nComputed here rather than by the client for two reasons. The finding\'s own timestamp is a text column, so a client would have to parse \"HH:MM:SS\" to subtract it, and this repository keeps that kind of parsing off the client on purpose. And an absolute offset rendered as a time puts a third MM:SS value beside the finding\'s timestamp and its date, which is a collision this product has already had to fix once.'),
+  "thumb_url": zod.string().describe('The 720p copy, for the strip. Built by the server, like every other url in this document: nothing in the client hand-assembles an API path, and a client that started would own the encoding rules.'),
+  "full_url": zod.string().describe('The frame itself, for the preview a person judges from.')
+}))
+}).describe('The alternate frames a project manager can choose between for one finding, in capture order.')
+
+
+/**
+ * The 720p copy the strip renders. Roughly 80KB whatever the source resolution, which is the property that keeps opening a picker affordable on a jobsite connection regardless of what the project manager filmed with.
+TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve eleven full frames, which is about 2.5MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
+
+ * @summary One alternate frame at strip size, as JPEG
+ */
+export const GetFindingFrameThumbnailParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number(),
+  "frameIndex": zod.coerce.number().describe('The 1-based frame_index from the strip, never a position.')
+})
+
+
+/**
+ * The frame itself, for the preview a person judges from before they commit. A thumbnail is enough to navigate the strip and is not enough to answer the question the picker exists for, which is whether the thing the finding describes is actually visible.
+The client sends an INTEGER and never a filename, so this route adds no shape to the alternation that guards the screenshot route, and the path it streams is one this server wrote rather than one a caller supplied.
+Authorization is the report scope in the lookup, not the containment check that follows it: a candidate is reachable only through a statement that names its report and its finding together.
+The same liveness filter as the list applies here. A row whose files were withdrawn is not served, even in the window before its unlink lands, because the URL is deterministic and would otherwise stay fetchable.
+
+ * @summary One alternate frame at full size, as JPEG
+ */
+export const GetFindingFrameImageParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number(),
+  "frameIndex": zod.coerce.number().describe('The 1-based frame_index from the strip, never a position.')
+})
+
+
+/**
+ * Send `frame_index` to adopt one of the strip's frames, or `restore_original` to go back to the frame the pipeline picked.
+ADOPTING IS PERMANENT FOR THE ALTERNATES. The other candidates are deleted at that moment, by the product owner's instruction, and the walkthrough video was already deleted within an hour of generation, so no strip can ever be offered for this finding again.
+THE INCUMBENT SURVIVES, and that is why `restore_original` exists. The frame that was already there is not one of the alternates: it came from a different extraction pass and is not reproducible from a strip sampled once a second. Adopting moves a pointer rather than rewriting bytes, so going back costs nothing and a mis-tap is not a dead end.
+Both forms bump the report's revision, which is what rebuilds the PDF on the next download and re-delivers the report to the client's Dropbox. The caller therefore sends `expected_revision`, exactly as every other write in this document does.
+Re-sending the index that is ALREADY chosen answers 200 rather than 409. On a jobsite the request usually arrives and the response is what gets lost, so a retry must not report a failure for an operation that worked. A DIFFERENT index is a genuine conflict.
+
+ * @summary Replace a finding's screenshot, or put the original back
+ */
+export const ChooseFindingFrameParams = zod.object({
+  "reportId": zod.coerce.number(),
+  "findingId": zod.coerce.number()
+})
+
+
+
+
+
+export const ChooseFindingFrameBody = zod.object({
+  "frame_index": zod.number().min(1).optional().describe('The candidate to adopt. 1-based, taken from a FrameStripEntry, never computed from a position.'),
+  "restore_original": zod.boolean().optional().describe('Put back the frame the pipeline picked. Only meaningful on a finding whose screenshot was replaced.'),
+  "expected_revision": zod.number().min(1).describe('The report revision the caller was looking at. The write is refused if the report has moved since, exactly as patchReport and patchFinding do, because this changes the delivered document.')
+}).describe('Exactly one of `frame_index` and `restore_original` is meaningful. Sending both, or neither, is a 400 rather than a guess: this operation changes what a general contractor receives, and inferring intent from an ambiguous body is not a thing to do on that path.')
+
+export const chooseFindingFrameResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const chooseFindingFrameResponseFindingsItemFramesThreeCountMin = 0;
+
+
+
+export const ChooseFindingFrameResponse = zod.object({
+  "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'excluded', 'synced', 'pending', 'retrying', 'stuck']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`excluded` means delivery is running but this report is older than its cutoff, so the sweeper will never pick it up. It is a real state for the same reason `off` is: without it such a report reads as queued for a delivery that will never happen. Editing the report brings it back into scope.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
+  "walkthrough_date": zod.string().nullish(),
+  "summary": zod.string(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "findings": zod.array(zod.object({
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it, and so does editing a finding\'s status.\nThe findings array is returned in this order, and that order is grouped by readiness since 0.7.0: every NOT READY finding, then every PARTIALLY READY one, then every COMPLETE one, with the walkthrough sequence preserved inside each group. A client must render the array as given rather than sorting it, or the app and the downloaded PDF describe the same report in two different orders.\nA status a client does not recognise sorts FIRST, above NOT READY, deliberately: an unrecognised grade is a data problem, and burying it under the completed work is how it stays unnoticed.'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
+  "title": zod.string(),
+  "location": zod.string(),
+  "description": zod.string(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().nullish(),
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "added_on": zod.string().regex(chooseFindingFrameResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(chooseFindingFrameResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
 })).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
 })),
   "action_items_for_gc": zod.array(zod.string()),

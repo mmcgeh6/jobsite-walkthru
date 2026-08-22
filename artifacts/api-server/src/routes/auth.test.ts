@@ -151,6 +151,34 @@ describe("auth gate", () => {
   // router. It did not: /projects shipped behind requireAuth but unasserted, and
   // deleting the middleware from routes/index.ts left the whole suite green.
   // The jobsite list names client sites that have not been announced publicly.
+  // The picker's three routes, asserted here for the reason the comment above
+  // gives and one of its own: two of them STREAM BYTES off the mounted disk, and
+  // the third permanently replaces a picture in a document that is delivered to
+  // the client's general contractor. Their own test file mounts this router
+  // directly, so an auth assertion written there would pass with the gate
+  // deleted.
+  it("blocks unauthenticated access to the frame picker", async () => {
+    const list = await request(app).get("/api/reports/1/findings/2/frames");
+    expect(list.status).toBe(401);
+    expect(list.body).toEqual({ error: "Authentication required" });
+
+    const thumb = await request(app).get(
+      "/api/reports/1/findings/2/frames/3/thumbnail",
+    );
+    expect(thumb.status).toBe(401);
+
+    const full = await request(app).get(
+      "/api/reports/1/findings/2/frames/3/image",
+    );
+    expect(full.status).toBe(401);
+
+    const choose = await request(app)
+      .post("/api/reports/1/findings/2/frame")
+      .send({ frame_index: 1, expected_revision: 1 });
+    expect(choose.status).toBe(401);
+    expect(choose.body).toEqual({ error: "Authentication required" });
+  });
+
   it("blocks unauthenticated access to the project list", async () => {
     const res = await request(app).get("/api/projects");
     expect(res.status).toBe(401);

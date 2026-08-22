@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.16.0
+ * OpenAPI spec version: 0.17.0
  */
 import {
   useMutation,
@@ -29,6 +29,9 @@ import type {
   FindingCreateInput,
   FindingDeleteInput,
   FindingUpdateInput,
+  FrameChoiceInput,
+  FrameNotFoundResponse,
+  FrameStrip,
   HealthStatus,
   ListReportsParams,
   LoginInput,
@@ -1624,6 +1627,354 @@ export const useDeleteFinding = <TError = ErrorType<ErrorResponse | Unauthorized
         TContext
       > => {
       return useMutation(getDeleteFindingMutationOptions(options));
+    }
+
+export const getListFindingFramesUrl = (reportId: number,
+    findingId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}/frames`
+}
+
+/**
+ * The strip a project manager picks from when a finding's screenshot shows the wrong moment. Both ids are matched together, so one report's URL cannot reach another report's finding.
+A SEPARATE CALL rather than more fields on Finding, deliberately. A twelve finding report would otherwise carry over a hundred entries in every report GET for a strip nobody has opened, over a jobsite connection. The `frames` block already on each finding is what makes that affordable: a client only calls this for a finding whose block says available.
+Rows that have expired or been reclaimed are not listed, so the answer is what can actually be served rather than what was once captured.
+
+ * @summary The alternate frames captured around one finding's moment
+ */
+export const listFindingFrames = async (reportId: number,
+    findingId: number, options?: RequestInit): Promise<FrameStrip> => {
+
+  return customFetch<FrameStrip>(getListFindingFramesUrl(reportId,findingId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListFindingFramesQueryKey = (reportId: number,
+    findingId: number,) => {
+    return [
+    `/api/reports/${reportId}/findings/${findingId}/frames`
+    ] as const;
+    }
+
+
+export const getListFindingFramesQueryOptions = <TData = Awaited<ReturnType<typeof listFindingFrames>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(reportId: number,
+    findingId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listFindingFrames>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListFindingFramesQueryKey(reportId,findingId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listFindingFrames>>> = ({ signal }) => listFindingFrames(reportId,findingId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: !!(reportId && findingId), ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listFindingFrames>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type ListFindingFramesQueryResult = NonNullable<Awaited<ReturnType<typeof listFindingFrames>>>
+export type ListFindingFramesQueryError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+
+/**
+ * @summary The alternate frames captured around one finding's moment
+ */
+
+export function useListFindingFrames<TData = Awaited<ReturnType<typeof listFindingFrames>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse>>(
+ reportId: number,
+    findingId: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listFindingFrames>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getListFindingFramesQueryOptions(reportId,findingId,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getGetFindingFrameThumbnailUrl = (reportId: number,
+    findingId: number,
+    frameIndex: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}/frames/${frameIndex}/thumbnail`
+}
+
+/**
+ * The 720p copy the strip renders. Roughly 80KB whatever the source resolution, which is the property that keeps opening a picker affordable on a jobsite connection regardless of what the project manager filmed with.
+TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is worth keeping. A repeated query parameter arrives as an array, so a `size === "thumb"` test would be false for `?size=thumb&size=thumb` and the route would quietly serve eleven full frames, which is about 2.5MB, to the connection this whole design exists to protect. Two paths cannot express that bug. They are also separately cacheable, which one parameterised path is not.
+
+ * @summary One alternate frame at strip size, as JPEG
+ */
+export const getFindingFrameThumbnail = async (reportId: number,
+    findingId: number,
+    frameIndex: number, options?: RequestInit): Promise<Blob> => {
+
+  return customFetch<Blob>(getGetFindingFrameThumbnailUrl(reportId,findingId,frameIndex),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetFindingFrameThumbnailQueryKey = (reportId: number,
+    findingId: number,
+    frameIndex: number,) => {
+    return [
+    `/api/reports/${reportId}/findings/${findingId}/frames/${frameIndex}/thumbnail`
+    ] as const;
+    }
+
+
+export const getGetFindingFrameThumbnailQueryOptions = <TData = Awaited<ReturnType<typeof getFindingFrameThumbnail>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>>(reportId: number,
+    findingId: number,
+    frameIndex: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameThumbnail>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetFindingFrameThumbnailQueryKey(reportId,findingId,frameIndex);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getFindingFrameThumbnail>>> = ({ signal }) => getFindingFrameThumbnail(reportId,findingId,frameIndex, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: !!(reportId && findingId && frameIndex), ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameThumbnail>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetFindingFrameThumbnailQueryResult = NonNullable<Awaited<ReturnType<typeof getFindingFrameThumbnail>>>
+export type GetFindingFrameThumbnailQueryError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>
+
+
+/**
+ * @summary One alternate frame at strip size, as JPEG
+ */
+
+export function useGetFindingFrameThumbnail<TData = Awaited<ReturnType<typeof getFindingFrameThumbnail>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>>(
+ reportId: number,
+    findingId: number,
+    frameIndex: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameThumbnail>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetFindingFrameThumbnailQueryOptions(reportId,findingId,frameIndex,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getGetFindingFrameImageUrl = (reportId: number,
+    findingId: number,
+    frameIndex: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}/frames/${frameIndex}/image`
+}
+
+/**
+ * The frame itself, for the preview a person judges from before they commit. A thumbnail is enough to navigate the strip and is not enough to answer the question the picker exists for, which is whether the thing the finding describes is actually visible.
+The client sends an INTEGER and never a filename, so this route adds no shape to the alternation that guards the screenshot route, and the path it streams is one this server wrote rather than one a caller supplied.
+Authorization is the report scope in the lookup, not the containment check that follows it: a candidate is reachable only through a statement that names its report and its finding together.
+The same liveness filter as the list applies here. A row whose files were withdrawn is not served, even in the window before its unlink lands, because the URL is deterministic and would otherwise stay fetchable.
+
+ * @summary One alternate frame at full size, as JPEG
+ */
+export const getFindingFrameImage = async (reportId: number,
+    findingId: number,
+    frameIndex: number, options?: RequestInit): Promise<Blob> => {
+
+  return customFetch<Blob>(getGetFindingFrameImageUrl(reportId,findingId,frameIndex),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetFindingFrameImageQueryKey = (reportId: number,
+    findingId: number,
+    frameIndex: number,) => {
+    return [
+    `/api/reports/${reportId}/findings/${findingId}/frames/${frameIndex}/image`
+    ] as const;
+    }
+
+
+export const getGetFindingFrameImageQueryOptions = <TData = Awaited<ReturnType<typeof getFindingFrameImage>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>>(reportId: number,
+    findingId: number,
+    frameIndex: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameImage>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetFindingFrameImageQueryKey(reportId,findingId,frameIndex);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getFindingFrameImage>>> = ({ signal }) => getFindingFrameImage(reportId,findingId,frameIndex, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: !!(reportId && findingId && frameIndex), ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameImage>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetFindingFrameImageQueryResult = NonNullable<Awaited<ReturnType<typeof getFindingFrameImage>>>
+export type GetFindingFrameImageQueryError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>
+
+
+/**
+ * @summary One alternate frame at full size, as JPEG
+ */
+
+export function useGetFindingFrameImage<TData = Awaited<ReturnType<typeof getFindingFrameImage>>, TError = ErrorType<ErrorResponse | UnauthorizedResponse | FrameNotFoundResponse>>(
+ reportId: number,
+    findingId: number,
+    frameIndex: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getFindingFrameImage>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetFindingFrameImageQueryOptions(reportId,findingId,frameIndex,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+
+
+
+
+
+
+export const getChooseFindingFrameUrl = (reportId: number,
+    findingId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}/frame`
+}
+
+/**
+ * Send `frame_index` to adopt one of the strip's frames, or `restore_original` to go back to the frame the pipeline picked.
+ADOPTING IS PERMANENT FOR THE ALTERNATES. The other candidates are deleted at that moment, by the product owner's instruction, and the walkthrough video was already deleted within an hour of generation, so no strip can ever be offered for this finding again.
+THE INCUMBENT SURVIVES, and that is why `restore_original` exists. The frame that was already there is not one of the alternates: it came from a different extraction pass and is not reproducible from a strip sampled once a second. Adopting moves a pointer rather than rewriting bytes, so going back costs nothing and a mis-tap is not a dead end.
+Both forms bump the report's revision, which is what rebuilds the PDF on the next download and re-delivers the report to the client's Dropbox. The caller therefore sends `expected_revision`, exactly as every other write in this document does.
+Re-sending the index that is ALREADY chosen answers 200 rather than 409. On a jobsite the request usually arrives and the response is what gets lost, so a retry must not report a failure for an operation that worked. A DIFFERENT index is a genuine conflict.
+
+ * @summary Replace a finding's screenshot, or put the original back
+ */
+export const chooseFindingFrame = async (reportId: number,
+    findingId: number,
+    frameChoiceInput: FrameChoiceInput, options?: RequestInit): Promise<Report | void> => {
+
+  return customFetch<Report | void>(getChooseFindingFrameUrl(reportId,findingId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      frameChoiceInput,)
+  }
+);}
+
+
+
+
+export const getChooseFindingFrameMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof chooseFindingFrame>>, TError,{reportId: number;findingId: number;data: BodyType<FrameChoiceInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof chooseFindingFrame>>, TError,{reportId: number;findingId: number;data: BodyType<FrameChoiceInput>}, TContext> => {
+
+const mutationKey = ['chooseFindingFrame'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof chooseFindingFrame>>, {reportId: number;findingId: number;data: BodyType<FrameChoiceInput>}> = (props) => {
+          const {reportId,findingId,data} = props ?? {};
+
+          return  chooseFindingFrame(reportId,findingId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ChooseFindingFrameMutationResult = NonNullable<Awaited<ReturnType<typeof chooseFindingFrame>>>
+    export type ChooseFindingFrameMutationBody = BodyType<FrameChoiceInput>
+    export type ChooseFindingFrameMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Replace a finding's screenshot, or put the original back
+ */
+export const useChooseFindingFrame = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof chooseFindingFrame>>, TError,{reportId: number;findingId: number;data: BodyType<FrameChoiceInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof chooseFindingFrame>>,
+        TError,
+        {reportId: number;findingId: number;data: BodyType<FrameChoiceInput>},
+        TContext
+      > => {
+      return useMutation(getChooseFindingFrameMutationOptions(options));
     }
 
 export const getProofreadTextUrl = (reportId: number,) => {

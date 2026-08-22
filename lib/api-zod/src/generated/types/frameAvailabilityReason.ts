@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.16.0
+ * OpenAPI spec version: 0.17.0
  */
 
 /**
@@ -11,7 +11,8 @@
 `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
 `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
 `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
-`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.
+`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
+`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.
  */
 export type FrameAvailabilityReason = typeof FrameAvailabilityReason[keyof typeof FrameAvailabilityReason];
 
@@ -21,4 +22,5 @@ export const FrameAvailabilityReason = {
   manual_photo: 'manual_photo',
   extraction_failed: 'extraction_failed',
   expired: 'expired',
+  chosen: 'chosen',
 } as const;
