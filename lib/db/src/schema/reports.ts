@@ -227,6 +227,22 @@ export const findingsTable = pgTable(
     status: text("status").notNull(),
     trade: text("trade"),
     screenshotPath: text("screenshot_path"),
+    // Where the screenshot pointed before a PM replaced it, and null until they
+    // do. It is what makes replacing a frame recoverable.
+    //
+    // The product owner asked for the unchosen ALTERNATES to be purged after a
+    // selection, and they are. The frame that was already there is not one of
+    // them: it came from a different extraction pass entirely (a one second
+    // window at eight frames a second, sharpest of eight) and is not reproducible
+    // from a strip sampled once a second across ten. Destroying it was nobody's
+    // decision, it was a side effect of an earlier design that overwrote the
+    // file in place.
+    //
+    // Recording it costs one nullable column and leaves the file where it
+    // already is, because the choice moves this pointer rather than rewriting
+    // bytes. So a PM who picks a worse frame is one tap from where they started,
+    // while the alternates stay gone exactly as instructed.
+    originalScreenshotPath: text("original_screenshot_path"),
     // Whether Gemini wrote this finding or a PM typed it ("ai" | "manual").
     //
     // Deliberately NOT rendered anywhere: the acceptance criterion of 86bb0vk99
@@ -389,6 +405,30 @@ export const findingFrameCandidatesTable = pgTable(
     // The rows are small and die with their finding through the cascade, so
     // nothing else is needed to bound them.
     reclaimedAt: timestamp("reclaimed_at"),
+    // Set on the ONE row a PM picked, inside the same commit that moves the
+    // finding's pointer at it.
+    //
+    // It exists because `reclaimed_at` cannot answer the question the surface
+    // has to answer. Both a swept strip and a chosen one end with every row
+    // reclaimed, so without this column a finding whose PM deliberately picked a
+    // frame reports `expired`, which the four-reason comment above calls "the
+    // only one worth apologising for". Apologising to somebody for the
+    // consequence of their own tap, one second after they took it, is the exact
+    // failure that comment exists to prevent, and the comment already names the
+    // remedy: "that is a column, not a heuristic".
+    //
+    // It is also the only record of the choice that survives the purge. The row
+    // carries `offset_ms`, so `chosen_at` plus that offset is the drift between
+    // where the model said the finding was and where a person found it, which is
+    // the measurement that would tune the capture window without watching a
+    // single video.
+    //
+    // Distinct from `reclaimed_at` on purpose, and they are not redundant:
+    // `chosen_at` is what stops a SECOND choice, `reclaimed_at` is what stops
+    // the strip being LISTED. Overloading one column with both meanings is what
+    // an earlier draft did, and it made "withdrawn but not yet unlinked"
+    // indistinguishable from "the files are gone".
+    chosenAt: timestamp("chosen_at"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (table) => [
@@ -427,6 +467,19 @@ export const findingFrameCandidatesTable = pgTable(
  * documented as implemented and never written is the shape this repository
  * tracks as "credited a validation that does not exist". Migrations are
  * immutable once merged, so it comes with its writer or not at all.
+ *
+ * THE PICKER SHIPPED AND THE COLUMN IS STILL NOT HERE, which is the outcome the
+ * paragraph above was holding the door open for rather than an oversight. The
+ * question turned out to be answerable without storage: the finding's own
+ * `screenshot_path` IS which frame it currently shows, so the surface compares
+ * against that image directly and needs nothing on these rows to do it. What the
+ * picker could NOT answer without a column was a different question, "did a
+ * person already choose", and that one got `chosen_at` above.
+ *
+ * The trade this docblock describes is real and is now drawn rather than
+ * recorded: the picker shows the incumbent and the candidate at full size in the
+ * same rectangle, because a coarser sample may well be blurrier and a PM has to
+ * be able to see that before they commit.
  */
 export type FindingFrameCandidate =
   typeof findingFrameCandidatesTable.$inferSelect;

@@ -1,0 +1,423 @@
+import fs from "fs/promises";
+import path from "path";
+import { and, eq, asc, isNull, sql } from "drizzle-orm";
+import {
+  findingFrameCandidatesTable,
+  findingsTable,
+  reportsTable,
+} from "@workspace/db";
+
+/**
+ * The database half of the frame picker: listing a finding's candidates, and
+ * adopting one of them.
+ *
+ * EVERY FUNCTION HERE TAKES ITS DATABASE HANDLE AS AN ARGUMENT and this module
+ * imports no pool. That is what makes the transaction below reachable by the
+ * suite: `@workspace/db` opens a Postgres pool at module load, so a module that
+ * imports `db` directly is unreachable by `pnpm run test` and every guarantee in
+ * it rests on a manual gate nobody runs. Part A learned this the expensive way,
+ * and `dropbox-sync-sql.ts` exists for the same reason.
+ *
+ * The handle is typed structurally rather than as drizzle's `NodePgDatabase`, so
+ * a test can pass a recording fake without reproducing the whole generic. The
+ * cost is that a wrong column name is a runtime error here rather than a compile
+ * error, which is what the rendered-SQL assertions in the test file are for.
+ */
+
+/** The transaction-shaped subset of drizzle this module actually uses. */
+export interface CandidateDb {
+  select: (shape?: unknown) => any;
+  update: (table: unknown) => any;
+}
+
+/**
+ * Where a chosen frame is written, given the candidate row's own id.
+ *
+ * `frame_<n>.jpg` ALREADY, deliberately, so that `SERVABLE_SCREENSHOT_FILENAME`
+ * needs no third alternation and `resolveOwnedScreenshotPath` keeps working
+ * untouched. Part A's premise that the served-filename alternation must not be
+ * widened survives this card intact, which it would not have under a name like
+ * `alt_3_7.jpg`.
+ *
+ * The offset is what keeps it from colliding with a positional
+ * `frame_<display_order>.jpg` in the same directory. Candidate ids are a global
+ * serial, so the smallest name this can produce is `frame_1001.jpg`, and a
+ * collision would need a report carrying more than a thousand findings. The
+ * write itself still uses an exclusive create, so if that ever stopped being
+ * true it would be a loud failure rather than one report quietly overwriting
+ * another finding's screenshot.
+ */
+export const CHOSEN_NAME_OFFSET = 1000;
+
+export function chosenScreenshotName(candidateId: number): string {
+  return `frame_${CHOSEN_NAME_OFFSET + candidateId}.jpg`;
+}
+
+export interface CandidateRow {
+  id: number;
+  frameIndex: number;
+  path: string;
+  thumbPath: string;
+  offsetMs: number;
+  expiresAt: Date;
+  reclaimedAt: Date | null;
+  chosenAt: Date | null;
+  screenshotPath: string | null;
+  originalScreenshotPath: string | null;
+  findingTimestamp: string | null;
+}
+
+/**
+ * Every candidate row for one finding, scoped by its report.
+ *
+ * THE JOIN IS THE AUTHORIZATION, and this is the sentence to read before
+ * touching this function. Not the containment check the caller runs afterwards,
+ * which only answers "is this path inside the screenshots tree" and says yes to
+ * every report's directory. The only thing standing between report 5's URL and
+ * report 3's frame is `f.report_id = $reportId` below, in the same statement as
+ * the finding id.
+ *
+ * ONE STATEMENT, never "fetch the candidate, then check its finding belongs to
+ * the report". Two statements are a refactor away from being separated, and this
+ * repository has already shipped the defect where a helper did containment while
+ * its caller assumed it did ownership.
+ */
+export function candidateRowsQuery(
+  db: CandidateDb,
+  reportId: number,
+  findingId: number,
+) {
+  return db
+    .select({
+      id: findingFrameCandidatesTable.id,
+      frameIndex: findingFrameCandidatesTable.frameIndex,
+      path: findingFrameCandidatesTable.path,
+      thumbPath: findingFrameCandidatesTable.thumbPath,
+      offsetMs: findingFrameCandidatesTable.offsetMs,
+      expiresAt: findingFrameCandidatesTable.expiresAt,
+      reclaimedAt: findingFrameCandidatesTable.reclaimedAt,
+      chosenAt: findingFrameCandidatesTable.chosenAt,
+      screenshotPath: findingsTable.screenshotPath,
+      originalScreenshotPath: findingsTable.originalScreenshotPath,
+      // The moment the finding describes, which is what the strip was captured
+      // around and what every offset is rendered relative to.
+      findingTimestamp: findingsTable.timestamp,
+    })
+    .from(findingFrameCandidatesTable)
+    .innerJoin(
+      findingsTable,
+      eq(findingFrameCandidatesTable.findingId, findingsTable.id),
+    )
+    .where(
+      and(
+        eq(findingFrameCandidatesTable.findingId, findingId),
+        eq(findingsTable.reportId, reportId),
+      ),
+    )
+    .orderBy(asc(findingFrameCandidatesTable.frameIndex));
+}
+
+/**
+ * Is this row one a caller may still be served or may still adopt?
+ *
+ * Kept as one predicate applied in one place, rather than as a filter written
+ * into each query, because the list route and the image route MUST agree. If the
+ * image route's filter is even slightly looser, a frame withdrawn by a choice
+ * stays fetchable at a deterministic URL for as long as its unlink is pending,
+ * which is precisely the state the withdrawal exists to end.
+ */
+export function isLive(row: CandidateRow, now: Date): boolean {
+  // Truthiness on the two tombstones rather than `=== null`, because a row that
+  // arrives without the column at all must read as NOT set. Under `=== null` an
+  // absent column makes every row look reclaimed and the strip silently empties;
+  // under this, an absent column reads as live, which is the direction that
+  // fails loudly.
+  return (
+    !row.reclaimedAt && !row.chosenAt && row.expiresAt.getTime() > now.getTime()
+  );
+}
+
+export async function listCandidates(
+  db: CandidateDb,
+  reportId: number,
+  findingId: number,
+  now: Date,
+): Promise<CandidateRow[]> {
+  const rows: CandidateRow[] = await candidateRowsQuery(
+    db,
+    reportId,
+    findingId,
+  );
+  return rows.filter((r) => isLive(r, now));
+}
+
+export type ChooseOutcome =
+  | {
+      ok: true;
+      /** True when this exact index was already chosen: a retry, not a change. */
+      repeat: boolean;
+      newScreenshotPath: string;
+      previousScreenshotPath: string | null;
+      stripDir: string | null;
+    }
+  | { ok: false; kind: "not_found" }
+  | { ok: false; kind: "gone" }
+  | { ok: false; kind: "revision_conflict" }
+  | { ok: false; kind: "already_chosen" };
+
+export interface ChooseArgs {
+  reportId: number;
+  findingId: number;
+  frameIndex: number;
+  expectedRevision: number;
+  userId: number | null;
+  now: Date;
+  /**
+   * Copies the chosen frame to its new name. Injected so the suite can drive
+   * every branch below without a filesystem, and so a write failure is an
+   * ordinary rejected promise rather than a partially applied transaction.
+   */
+  copyFrame: (from: string, to: string) => Promise<void>;
+}
+
+/**
+ * Adopt one candidate as the finding's screenshot.
+ *
+ * THE ORDER IS THE DESIGN, and every line of it was moved here from somewhere
+ * worse. The rule it obeys: every refusal the database can issue must be issued
+ * BEFORE the first irreversible act, and the irreversible act is the last thing
+ * before the commit.
+ *
+ * The rejected order copied the chosen frame over the finding's existing
+ * screenshot first and validated afterwards. Three reviewers found the same
+ * consequence independently: two taps arrive, both copy, the filesystem decides
+ * which bytes survive, and only then do they race on the database. `chosen_at`
+ * then names one frame while the disk holds another, permanently, in a document
+ * the general contractor has already been sent. Worse, every ordinary refusal on
+ * that path returned its correct status code with the screenshot already
+ * replaced, and a test asserting status codes passes all of them.
+ *
+ * TWO THINGS MAKE THAT UNREACHABLE HERE.
+ *
+ * The `FOR UPDATE` on the claim is the mutual exclusion. A `WHERE chosen_at IS
+ * NULL` on a bare update serialises the STAMP but not the file write, and the
+ * file write is the one that matters.
+ *
+ * And the write is ADDITIVE. The chosen frame goes to a new name and the
+ * finding's pointer moves at it, so nothing is overwritten and the failure modes
+ * collapse: a crash before the commit leaves an orphan JPEG that dies with its
+ * report, and there is no state in which the database and the served bytes
+ * disagree. It also means the incumbent frame survives, which is what makes
+ * `restoreOriginal` possible at all.
+ */
+export async function chooseCandidate(
+  db: CandidateDb,
+  args: ChooseArgs,
+): Promise<ChooseOutcome> {
+  const { reportId, findingId, frameIndex, now } = args;
+
+  // 1. CLAIM. Locked, scoped, and unfiltered by liveness on purpose: the branch
+  //    below needs to tell "no such index" from "expired" from "already chosen",
+  //    and a query that filtered them out would collapse all three into zero
+  //    rows and answer 404 to a PM whose strip simply aged out.
+  const rows: CandidateRow[] = await candidateRowsQuery(
+    db,
+    reportId,
+    findingId,
+  ).for("update", { of: findingFrameCandidatesTable });
+
+  if (rows.length === 0) return { ok: false, kind: "not_found" };
+
+  const target = rows.find((r) => r.frameIndex === frameIndex);
+  if (!target) return { ok: false, kind: "not_found" };
+
+  // A retry, not a change. On a jobsite the request usually arrives and the
+  // RESPONSE is what gets lost, so answering 409 here would report a failure for
+  // an operation that worked, on the one path where the PM cannot check by
+  // trying again.
+  if (target.chosenAt) {
+    return {
+      ok: true,
+      repeat: true,
+      newScreenshotPath: target.screenshotPath ?? "",
+      previousScreenshotPath: target.originalScreenshotPath,
+      stripDir: path.dirname(target.path),
+    };
+  }
+
+  // A DIFFERENT frame was already adopted. Genuine conflict: the alternates are
+  // gone and this caller is looking at a strip that no longer exists.
+  if (rows.some((r) => r.chosenAt)) {
+    return { ok: false, kind: "already_chosen" };
+  }
+
+  if (target.reclaimedAt) return { ok: false, kind: "gone" };
+  if (target.expiresAt.getTime() <= now.getTime()) {
+    return { ok: false, kind: "gone" };
+  }
+
+  // 2. THE GUARDED BUMP, before anything is written. Same shape as the four
+  //    other guarded bumps in `routes/reports.ts`: the concurrency check lives
+  //    in the WHERE, never as a read-then-compare, and matching zero rows IS the
+  //    conflict.
+  //
+  //    `updated_at` is set EXPLICITLY and that is not decoration. The column
+  //    forbids `$onUpdate` (its own comment says so, because the Dropbox sweeper
+  //    writing to this row would otherwise reset the quiet period it is waiting
+  //    on), so it moves only where a route moves it. Delivery eligibility is
+  //    anchored on `updated_at`, so a bump without it rebuilds the PDF on the
+  //    next download and never re-delivers the corrected report to the client's
+  //    Dropbox. Every test in this file would still be green.
+  const bumped = await db
+    .update(reportsTable)
+    .set({
+      revision: sql`${reportsTable.revision} + 1`,
+      updatedAt: sql`now()`,
+      updatedBy: args.userId,
+    })
+    .where(
+      and(
+        eq(reportsTable.id, reportId),
+        eq(reportsTable.revision, args.expectedRevision),
+      ),
+    )
+    .returning({ id: reportsTable.id });
+
+  if (bumped.length === 0) return { ok: false, kind: "revision_conflict" };
+
+  // 3. Both stamps, in the same commit as the pointer move.
+  //
+  //    `chosen_at` is what stops a second choice; `reclaimed_at` is what stops
+  //    the strip being listed. They are stamped together because a commit that
+  //    carried only one of them would leave a finding that is chosen and still
+  //    offers a picker, or listed and no longer choosable.
+  await db
+    .update(findingFrameCandidatesTable)
+    .set({ chosenAt: now })
+    .where(eq(findingFrameCandidatesTable.id, target.id));
+
+  await db
+    .update(findingFrameCandidatesTable)
+    .set({ reclaimedAt: now })
+    .where(
+      and(
+        eq(findingFrameCandidatesTable.findingId, findingId),
+        isNull(findingFrameCandidatesTable.reclaimedAt),
+      ),
+    );
+
+  // 4. The only filesystem act, and it creates rather than replaces.
+  const dir = path.dirname(target.screenshotPath ?? target.path);
+  const newPath = path.join(dir, chosenScreenshotName(target.id));
+  await args.copyFrame(target.path, newPath);
+
+  // 5. The pointer. `original_screenshot_path` is written only when it is still
+  //    null, so a restore followed by anything else can never lose the frame the
+  //    pipeline originally picked.
+  await db
+    .update(findingsTable)
+    .set({
+      screenshotPath: newPath,
+      originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.screenshotPath})`,
+    })
+    .where(eq(findingsTable.id, findingId));
+
+  return {
+    ok: true,
+    repeat: false,
+    newScreenshotPath: newPath,
+    previousScreenshotPath: target.screenshotPath,
+    stripDir: path.dirname(target.path),
+  };
+}
+
+export type RestoreOutcome =
+  | { ok: true; restoredPath: string }
+  | { ok: false; kind: "not_found" }
+  | { ok: false; kind: "revision_conflict" };
+
+/**
+ * Put the frame the pipeline picked back.
+ *
+ * This exists because the product owner's instruction was to purge the
+ * ALTERNATES, and the incumbent is not one of them. It came from a different
+ * extraction pass, a one second window sampled eight times a second and reduced
+ * to its sharpest, and it is not reproducible from a strip sampled once a second
+ * across ten. Nobody decided to destroy it; an earlier design destroyed it as a
+ * side effect of overwriting a file in place.
+ *
+ * So this reopens nothing he closed. The alternates stay gone. What comes back
+ * is the one frame that was never his to purge, and it costs a pointer move
+ * because the adopt path never touched it.
+ */
+export async function restoreOriginal(
+  db: CandidateDb,
+  args: {
+    reportId: number;
+    findingId: number;
+    expectedRevision: number;
+    userId: number | null;
+  },
+): Promise<RestoreOutcome> {
+  const found = await db
+    .select({
+      id: findingsTable.id,
+      originalScreenshotPath: findingsTable.originalScreenshotPath,
+    })
+    .from(findingsTable)
+    .where(
+      and(
+        eq(findingsTable.id, args.findingId),
+        eq(findingsTable.reportId, args.reportId),
+      ),
+    )
+    .for("update");
+
+  const finding = found[0];
+  if (!finding || finding.originalScreenshotPath === null) {
+    return { ok: false, kind: "not_found" };
+  }
+
+  const bumped = await db
+    .update(reportsTable)
+    .set({
+      revision: sql`${reportsTable.revision} + 1`,
+      updatedAt: sql`now()`,
+      updatedBy: args.userId,
+    })
+    .where(
+      and(
+        eq(reportsTable.id, args.reportId),
+        eq(reportsTable.revision, args.expectedRevision),
+      ),
+    )
+    .returning({ id: reportsTable.id });
+
+  if (bumped.length === 0) return { ok: false, kind: "revision_conflict" };
+
+  await db
+    .update(findingsTable)
+    .set({
+      screenshotPath: finding.originalScreenshotPath,
+      originalScreenshotPath: null,
+    })
+    .where(eq(findingsTable.id, args.findingId));
+
+  return { ok: true, restoredPath: finding.originalScreenshotPath };
+}
+
+/**
+ * Write the chosen frame under its new name, refusing to replace anything.
+ *
+ * `wx` is the whole point. The name is derived from a globally unique row id so
+ * a collision should be impossible, and "should be impossible" is exactly the
+ * class of assumption that ends with one finding's screenshot silently
+ * overwriting another's. An exclusive create turns that into a failed request.
+ */
+export async function copyFrameExclusive(
+  from: string,
+  to: string,
+): Promise<void> {
+  const bytes = await fs.readFile(from);
+  await fs.writeFile(to, bytes, { flag: "wx" });
+}

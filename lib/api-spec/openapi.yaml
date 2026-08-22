@@ -2,6 +2,25 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.17.0 adds the picker: three operations under a finding, and a fifth
+  # `chosen` reason on FrameAvailability. Additive for a reader that ignores
+  # unknown enum members and a break for one that validates, which is the same
+  # trade 0.16.0 made and is safe for the same reason: the only consumer of this
+  # document is generated from it in the same commit.
+  #
+  # One deploy-window note, because the API ships before the static site. For a
+  # few minutes an OLD bundle runs against a NEW API that can emit
+  # `reason: "chosen"`. It is harmless here only because nothing can produce that
+  # value until a PM uses a control the old bundle does not draw. Widening an
+  # enum on a route that CAN emit the new value during that window would not be.
+  #
+  # chooseFindingFrame responds with the whole Report rather than the Finding it
+  # changed. That is not a convenience: choosing bumps the report revision, every
+  # editor on the screen holds a frozen copy of that revision as its optimistic
+  # lock, and Finding does not carry one. Answering with a Finding would leave
+  # the caller unable to re-baseline, and their next save would be refused with a
+  # message about somebody else's edit that nobody made.
+  #
   # 0.16.0 adds ONE field, `frames`, to Finding, and the FrameAvailability schema
   # it points at. The field is REQUIRED, which is a breaking change for a reader
   # that validates and a no-op for one that does not: the single builder of a
@@ -353,7 +372,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.16.0
+  version: 0.17.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1464,6 +1483,262 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /reports/{reportId}/findings/{findingId}/frames:
+    get:
+      operationId: listFindingFrames
+      tags: [reports]
+      summary: The alternate frames captured around one finding's moment
+      description: >
+        The strip a project manager picks from when a finding's screenshot shows
+        the wrong moment. Both ids are matched together, so one report's URL
+        cannot reach another report's finding.
+
+        A SEPARATE CALL rather than more fields on Finding, deliberately. A
+        twelve finding report would otherwise carry over a hundred entries in
+        every report GET for a strip nobody has opened, over a jobsite
+        connection. The `frames` block already on each finding is what makes
+        that affordable: a client only calls this for a finding whose block says
+        available.
+
+        Rows that have expired or been reclaimed are not listed, so the answer
+        is what can actually be served rather than what was once captured.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The live candidates, in capture order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrameStrip"
+        "400":
+          description: A malformed id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            No such report, or that finding does not belong to that report. One
+            answer for both, for the reason patchFinding gives.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/{reportId}/findings/{findingId}/frames/{frameIndex}/thumbnail:
+    get:
+      operationId: getFindingFrameThumbnail
+      tags: [reports]
+      summary: One alternate frame at strip size, as JPEG
+      description: >
+        The 720p copy the strip renders. Roughly 80KB whatever the source
+        resolution, which is the property that keeps opening a picker affordable
+        on a jobsite connection regardless of what the project manager filmed
+        with.
+
+        TWO ROUTES RATHER THAN ONE WITH A `size` PARAMETER, and the reason is
+        worth keeping. A repeated query parameter arrives as an array, so a
+        `size === "thumb"` test would be false for `?size=thumb&size=thumb` and
+        the route would quietly serve eleven full frames, which is about 2.5MB,
+        to the connection this whole design exists to protect. Two paths cannot
+        express that bug. They are also separately cacheable, which one
+        parameterised path is not.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: frameIndex
+          in: path
+          required: true
+          description: The 1-based frame_index from the strip, never a position.
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The thumbnail
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: A malformed id or index
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/FrameNotFound"
+
+  /reports/{reportId}/findings/{findingId}/frames/{frameIndex}/image:
+    get:
+      operationId: getFindingFrameImage
+      tags: [reports]
+      summary: One alternate frame at full size, as JPEG
+      description: >
+        The frame itself, for the preview a person judges from before they
+        commit. A thumbnail is enough to navigate the strip and is not enough to
+        answer the question the picker exists for, which is whether the thing the
+        finding describes is actually visible.
+
+        The client sends an INTEGER and never a filename, so this route adds no
+        shape to the alternation that guards the screenshot route, and the path
+        it streams is one this server wrote rather than one a caller supplied.
+
+        Authorization is the report scope in the lookup, not the containment
+        check that follows it: a candidate is reachable only through a statement
+        that names its report and its finding together.
+
+        The same liveness filter as the list applies here. A row whose files were
+        withdrawn is not served, even in the window before its unlink lands,
+        because the URL is deterministic and would otherwise stay fetchable.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: frameIndex
+          in: path
+          required: true
+          description: The 1-based frame_index from the strip, never a position.
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The frame
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: A malformed id or index
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/FrameNotFound"
+
+  /reports/{reportId}/findings/{findingId}/frame:
+    post:
+      operationId: chooseFindingFrame
+      tags: [reports]
+      summary: Replace a finding's screenshot, or put the original back
+      description: >
+        Send `frame_index` to adopt one of the strip's frames, or
+        `restore_original` to go back to the frame the pipeline picked.
+
+        ADOPTING IS PERMANENT FOR THE ALTERNATES. The other candidates are
+        deleted at that moment, by the product owner's instruction, and the
+        walkthrough video was already deleted within an hour of generation, so
+        no strip can ever be offered for this finding again.
+
+        THE INCUMBENT SURVIVES, and that is why `restore_original` exists. The
+        frame that was already there is not one of the alternates: it came from a
+        different extraction pass and is not reproducible from a strip sampled
+        once a second. Adopting moves a pointer rather than rewriting bytes, so
+        going back costs nothing and a mis-tap is not a dead end.
+
+        Both forms bump the report's revision, which is what rebuilds the PDF on
+        the next download and re-delivers the report to the client's Dropbox.
+        The caller therefore sends `expected_revision`, exactly as every other
+        write in this document does.
+
+        Re-sending the index that is ALREADY chosen answers 200 rather than 409.
+        On a jobsite the request usually arrives and the response is what gets
+        lost, so a retry must not report a failure for an operation that worked.
+        A DIFFERENT index is a genuine conflict.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrameChoiceInput"
+      responses:
+        "200":
+          description: The parent report as it now stands, findings included
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: Neither field was supplied, both were, or one failed validation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            No such report, that finding does not belong to that report, no
+            candidate at that index, or a restore was asked for on a finding that
+            has no recorded original.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            Either the report moved after the caller loaded it, so
+            expected_revision no longer matches, or a different frame was already
+            chosen for this finding. Nothing was written in either case.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: >
+            The candidate existed and its files are gone, through expiry or the
+            reclamation sweep. Distinct from 404 because the caller was not
+            wrong: the strip they were looking at was real and is no longer
+            offerable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/{reportId}/proofread:
     post:
       operationId: proofreadText
@@ -1823,6 +2098,16 @@ components:
       in: cookie
       name: sid
   responses:
+    FrameNotFound:
+      description: >-
+        No such report or finding, no live candidate at that index, or its file
+        is gone. All one answer: a caller learns nothing from the difference, and
+        a file disappearing under a routine reclamation sweep is not an error.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
     Unauthorized:
       description: Authentication required
       content:
@@ -2623,6 +2908,92 @@ components:
         - added_on
         - frames
 
+    FrameStrip:
+      type: object
+      description: >-
+        The alternate frames a project manager can choose between for one
+        finding, in capture order.
+      properties:
+        frames:
+          type: array
+          items:
+            $ref: "#/components/schemas/FrameStripEntry"
+      required:
+        - frames
+
+    FrameStripEntry:
+      type: object
+      properties:
+        frame_index:
+          type: integer
+          description: >-
+            The candidate's own index, and what a caller sends back to choose it.
+            NOT a position in this array: extraction can drop a frame when only
+            one of its two sizes arrives, so the indices have gaps and a client
+            must never assume 1..n.
+        offset_ms:
+          type: integer
+          description: >-
+            Where this frame sits in the walkthrough video, in milliseconds from
+            its start. Carried for the record rather than for display.
+        relative_ms:
+          type: integer
+          description: >-
+            Signed milliseconds from the moment the finding describes, so a
+            negative value is before it. THIS is what a surface renders.
+
+            Computed here rather than by the client for two reasons. The
+            finding's own timestamp is a text column, so a client would have to
+            parse "HH:MM:SS" to subtract it, and this repository keeps that kind
+            of parsing off the client on purpose. And an absolute offset rendered
+            as a time puts a third MM:SS value beside the finding's timestamp and
+            its date, which is a collision this product has already had to fix
+            once.
+        thumb_url:
+          type: string
+          description: >-
+            The 720p copy, for the strip. Built by the server, like every other
+            url in this document: nothing in the client hand-assembles an API
+            path, and a client that started would own the encoding rules.
+        full_url:
+          type: string
+          description: The frame itself, for the preview a person judges from.
+      required:
+        - frame_index
+        - offset_ms
+        - relative_ms
+        - thumb_url
+        - full_url
+
+    FrameChoiceInput:
+      type: object
+      description: >-
+        Exactly one of `frame_index` and `restore_original` is meaningful.
+        Sending both, or neither, is a 400 rather than a guess: this operation
+        changes what a general contractor receives, and inferring intent from an
+        ambiguous body is not a thing to do on that path.
+      properties:
+        frame_index:
+          type: integer
+          minimum: 1
+          description: >-
+            The candidate to adopt. 1-based, taken from a FrameStripEntry, never
+            computed from a position.
+        restore_original:
+          type: boolean
+          description: >-
+            Put back the frame the pipeline picked. Only meaningful on a finding
+            whose screenshot was replaced.
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The report revision the caller was looking at. The write is refused
+            if the report has moved since, exactly as patchReport and patchFinding
+            do, because this changes the delivered document.
+      required:
+        - expected_revision
+
     FrameAvailability:
       type: object
       description: >-
@@ -2653,6 +3024,7 @@ components:
             - manual_photo
             - extraction_failed
             - expired
+            - chosen
           description: >-
             Present exactly when `available` is false.
 
@@ -2669,7 +3041,15 @@ components:
             missing picture is the visible problem; this is a consequence.
 
             `expired`: frames were captured and have since been reclaimed. The
-            only one of the four where a PM might have expected something.
+            only one where a PM might have expected something.
+
+            `chosen`: a PM already picked a frame for this finding, and the
+            alternates were purged at that moment. Permanent by instruction: the
+            walkthrough video is deleted within an hour of generation, so nothing
+            can be captured again. Distinct from `expired` deliberately, because
+            a choice reclaims the same rows a sweep does and reporting `expired`
+            here would apologise to somebody for the consequence of their own
+            action.
       # `reason` is present EXACTLY when `available` is false, and the schema
       # says so rather than leaving it to prose. Without the branches a generated
       # client types `reason` as optional on both arms, so a surface reading it

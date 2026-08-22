@@ -1331,6 +1331,186 @@ section("10. deleting a report takes everything that hangs off it");
   await q(`DELETE FROM report_dropbox_syncs WHERE report_id IN (501, 502)`);
 }
 
+// ------------------------------------------- 11. the frame picker's statements
+section("11. adopting a frame: the claim, the lock and the two stamps");
+// Card 86bbewbyw. Here for the same reason section 10 is: this file is the only
+// thing in the repository that runs SQL against the real schema, and the choose
+// path is a JOINED, multi-table statement with a row lock and a conditional
+// update. That is precisely the shape this repository has already been bitten by
+// three times through a green suite, and `frame-candidates.test.ts` says so
+// itself: a recording fake proves which statement was ASKED for and can prove
+// nothing about what Postgres does with it.
+//
+// Four things only a real backend can answer:
+//
+//   - `FOR UPDATE OF c` on a two-table join is accepted at all, and locks the
+//     candidate rather than the finding
+//   - the report scope in the WHERE actually excludes another report's finding,
+//     rather than merely being present in the rendered text
+//   - the conditional stamp matches zero rows on a second attempt, which is the
+//     whole concurrency guard
+//   - `expires_at > now()` compares a NAIVE column against the transaction
+//     clock the way the code assumes
+{
+  const reportA = 601;
+  const reportB = 602;
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES ($1, 1, 's', 'NOT READY', '[]'::jsonb), ($2, 1, 's', 'NOT READY', '[]'::jsonb)`,
+    [reportA, reportB],
+  );
+  const findingA = (
+    await q(
+      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path, timestamp)
+       VALUES ($1, 1, 't', 'l', 'd', 'NOT READY', '/data/uploads/screenshots/report_a/frame_1.jpg', '00:35')
+       RETURNING id`,
+      [reportA],
+    )
+  ).rows[0].id;
+  const findingB = (
+    await q(
+      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path, timestamp)
+       VALUES ($1, 1, 't', 'l', 'd', 'NOT READY', '/data/uploads/screenshots/report_b/frame_1.jpg', '00:35')
+       RETURNING id`,
+      [reportB],
+    )
+  ).rows[0].id;
+
+  for (const [finding, dir] of [
+    [findingA, "report_a"],
+    [findingB, "report_b"],
+  ]) {
+    for (let i = 1; i <= 3; i += 1) {
+      await q(
+        `INSERT INTO finding_frame_candidates
+           (finding_id, frame_index, path, thumb_path, offset_ms, expires_at)
+         VALUES ($1, $2, $3, $4, $5, (now() AT TIME ZONE 'UTC') + interval '7 days')`,
+        [
+          finding,
+          i,
+          `/data/uploads/screenshots/${dir}/strip_1/strip_00${i}.jpg`,
+          `/data/uploads/screenshots/${dir}/strip_1/thumb_00${i}.jpg`,
+          30000 + i * 1000,
+        ],
+      );
+    }
+  }
+
+  /** The claim exactly as `candidateRowsQuery` renders it, plus the lock. */
+  const claim = async (reportId, findingId) =>
+    (
+      await q(
+        `SELECT c.id, c.frame_index, c.path, f.screenshot_path
+           FROM finding_frame_candidates c
+           INNER JOIN findings f ON c.finding_id = f.id
+          WHERE c.finding_id = $1 AND f.report_id = $2
+          ORDER BY c.frame_index
+            FOR UPDATE OF c`,
+        [findingId, reportId],
+      )
+    ).rows;
+
+  check(
+    "FOR UPDATE OF the candidate is accepted on a two-table join",
+    (await claim(reportA, findingA)).length === 3,
+  );
+
+  // THE AUTHORIZATION, executed rather than rendered. A rendered-SQL assertion
+  // proves the clause is in the text; only this proves it excludes anything.
+  check(
+    "report B's id cannot reach report A's finding",
+    (await claim(reportB, findingA)).length === 0,
+  );
+  check(
+    "and the control: report B reaches its OWN finding",
+    (await claim(reportB, findingB)).length === 3,
+  );
+
+  // The conditional stamp. Zero rows on the second attempt IS the guard, and it
+  // is what makes two simultaneous taps resolve to one winner.
+  const stamp = async (findingId, frameIndex) =>
+    (
+      await q(
+        `UPDATE finding_frame_candidates
+            SET chosen_at = (now() AT TIME ZONE 'UTC')
+          WHERE finding_id = $1 AND frame_index = $2
+            AND chosen_at IS NULL AND reclaimed_at IS NULL
+        RETURNING id`,
+        [findingId, frameIndex],
+      )
+    ).rowCount;
+
+  check(
+    "the first claim of a frame stamps exactly one row",
+    (await stamp(findingA, 2)) === 1,
+  );
+  check(
+    "the second claim of the same frame stamps NOTHING, which is the refusal",
+    (await stamp(findingA, 2)) === 0,
+  );
+
+  await q(
+    `UPDATE finding_frame_candidates SET reclaimed_at = (now() AT TIME ZONE 'UTC')
+      WHERE finding_id = $1 AND reclaimed_at IS NULL`,
+    [findingA],
+  );
+  check(
+    "a different frame of a finding already chosen is refused too",
+    (await stamp(findingA, 3)) === 0,
+  );
+
+  // THE LIVENESS PREDICATE, and the boundary INSIDE ONE TRANSACTION. `now()` is
+  // the transaction timestamp, so a fixture seeded in one call and compared in
+  // the next is already past the boundary by the time it is read, and `>` and
+  // `>=` then measure identical. That mutation survived in part A until the seed
+  // and the comparison were put in the same BEGIN.
+  await q("BEGIN");
+  const boundaryId = (
+    await q(
+      `INSERT INTO finding_frame_candidates
+         (finding_id, frame_index, path, thumb_path, offset_ms, expires_at)
+       VALUES ($1, 99, '/x/s.jpg', '/x/t.jpg', 1000, (now() AT TIME ZONE 'UTC'))
+       RETURNING id`,
+      [findingB],
+    )
+  ).rows[0].id;
+  const live = await q(
+    `SELECT id FROM finding_frame_candidates
+      WHERE id = $1 AND reclaimed_at IS NULL AND chosen_at IS NULL
+        AND expires_at > (now() AT TIME ZONE 'UTC')`,
+    [boundaryId],
+  );
+  check(
+    "a row expiring exactly at the transaction clock is NOT live",
+    live.rowCount === 0,
+  );
+  const liveNext = await q(
+    `SELECT id FROM finding_frame_candidates
+      WHERE id = $1 AND expires_at >= (now() AT TIME ZONE 'UTC')`,
+    [boundaryId],
+  );
+  check(
+    "and the control: the same row IS matched by >=, so the operator is what decided",
+    liveNext.rowCount === 1,
+  );
+  await q("ROLLBACK");
+
+  // The cascade, which is what bounds these rows. A finding's candidates have no
+  // meaning without it and the sweep reclaims the files by path, so a row
+  // outliving its finding would point at bytes nothing can reach.
+  await q(`DELETE FROM findings WHERE id = $1`, [findingB]);
+  check(
+    "deleting a finding takes its candidates with it",
+    (
+      await q(`SELECT id FROM finding_frame_candidates WHERE finding_id = $1`, [
+        findingB,
+      ])
+    ).rowCount === 0,
+  );
+
+  await q(`DELETE FROM reports WHERE id IN ($1, $2)`, [reportA, reportB]);
+}
+
 console.log(
   `\n${failures === 0 ? "PASS: the sweeper's SQL does what the runner assumes." : `FAIL: ${failures} check(s)`}`,
 );

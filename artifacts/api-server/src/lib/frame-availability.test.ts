@@ -107,13 +107,16 @@ describe("describing what a PM can switch to", () => {
 
   // THE INVARIANT, and it is what a client is allowed to rely on: a zero count
   // always carries a reason, so no surface ever has to render "unavailable"
-  // with nothing to say. Exhaustive over the four inputs that produce zero.
+  // with nothing to say. Exhaustive over the five inputs that produce zero, and
+  // the count below is what keeps it exhaustive: adding a sixth reason without
+  // a case here fails this test rather than passing quietly.
   it("never returns a zero count without a reason", () => {
     const cases = [
       describeFrameAvailability(0, AI),
       describeFrameAvailability(0, AI, true),
       describeFrameAvailability(0, PHOTO),
       describeFrameAvailability(0, null),
+      describeFrameAvailability(1, AI, true, "ai", true),
     ];
     for (const c of cases) {
       expect(c.available).toBe(false);
@@ -124,7 +127,7 @@ describe("describing what a PM can switch to", () => {
     // answer.
     expect(
       new Set(cases.map((c) => (c as { reason: string }).reason)).size,
-    ).toBe(4);
+    ).toBe(5);
   });
 
   // The manual shape is matched on the BASENAME. A directory that happens to
@@ -144,6 +147,52 @@ describe("describing what a PM can switch to", () => {
     ).toMatchObject({ reason: "never_captured" });
     expect(describeFrameAvailability(0, "/x/photo_0123.jpg")).toMatchObject({
       reason: "never_captured",
+    });
+  });
+
+  describe("the fifth reason: a PM already chose", () => {
+    // The whole point of the column. A choice stamps `chosen_at` and
+    // `reclaimed_at` in one commit, so WITHOUT this reason the finding falls
+    // through to `expired`, whose own documentation calls it "the only one worth
+    // apologising for". Apologising to somebody for their own tap, one second
+    // after they took it, is the failure the fifth reason exists to prevent.
+    it("reports chosen rather than expired", () => {
+      expect(describeFrameAvailability(0, AI, true, "ai", true)).toEqual({
+        available: false,
+        count: 0,
+        reason: "chosen",
+      });
+    });
+
+    // THE ORDERING CASE. A chosen finding is ALSO reclaimed and ALSO once had
+    // frames, so both branches match and only their order decides the answer.
+    // Moving the chosen check below the `hasEverHadFrames` one makes this go
+    // red; nothing else in this file does.
+    it("beats expired when both are true, which is always", () => {
+      const chosen = describeFrameAvailability(0, AI, true, "ai", true);
+      const swept = describeFrameAvailability(0, AI, true, "ai", false);
+      expect(chosen).toMatchObject({ reason: "chosen" });
+      expect(swept).toMatchObject({ reason: "expired" });
+    });
+
+    // Live rows and a choice cannot coexist today, because the same commit
+    // writes both stamps. The branch is still ordered above the count on
+    // purpose: a future writer that withdrew a strip without reclaiming it would
+    // otherwise be reported as available and then refuse when tapped, and
+    // offering a control that cannot work is worse than not offering it.
+    it("beats a live count, so a resolved finding never offers a picker", () => {
+      expect(describeFrameAvailability(11, AI, true, "ai", true)).toEqual({
+        available: false,
+        count: 0,
+        reason: "chosen",
+      });
+    });
+
+    it("defaults to not chosen, so existing callers are unaffected", () => {
+      expect(describeFrameAvailability(3, AI)).toEqual({
+        available: true,
+        count: 3,
+      });
     });
   });
 });

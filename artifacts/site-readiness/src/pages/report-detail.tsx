@@ -29,6 +29,7 @@ import {
   History,
 } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
+import { FramePicker, RestoreOriginalFrame } from "@/components/frame-picker";
 import { DropboxDelivery } from "@/components/dropbox-delivery";
 import { DeleteReportSection } from "@/components/delete-report";
 import { RenameProjectSection } from "@/components/rename-project";
@@ -854,6 +855,18 @@ export function ReportDetail() {
                           <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
                             {finding.description}
                           </p>
+
+                          {/* On the READ-ONLY card, not inside the editor.
+                              Choosing a frame bumps the report revision, and
+                              every open editor froze its own copy of that
+                              revision when it opened, so a trigger inside the
+                              editor would refuse the PM's next save and blame a
+                              change they made themselves. */}
+                          <FramePicker report={report} finding={finding} />
+                          <RestoreOriginalFrame
+                            report={report}
+                            finding={finding}
+                          />
                         </div>
                       </div>
                     </div>

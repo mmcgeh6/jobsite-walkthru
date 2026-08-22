@@ -1,4 +1,5 @@
 import path from "path";
+import fs from "fs/promises";
 import { STRIP_DIR_NAME } from "./frame-strip";
 import { containedIn } from "./report-artifacts";
 
@@ -242,4 +243,64 @@ export async function sweepStripDirectories(
   }
 
   return result;
+}
+
+/**
+ * Remove ONE strip directory, with the same checks the hourly sweep applies.
+ *
+ * Extracted so the picker's purge reuses it instead of writing a second
+ * recursive remover. That is not tidiness: a bare
+ * `fs.rm(path.dirname(row.path), { recursive: true })` in a route would take its
+ * target from a database column, and a malformed in-tree row could then nominate
+ * an entire report directory. The sweep already refuses that shape three
+ * separate ways and there is no reason for a second opinion about it to exist.
+ *
+ * Three checks, in this order, each answering a different question:
+ *
+ *   - the NAME is `strip_<n>`, so nothing else in a report directory is
+ *     reachable through this function at all
+ *   - `lstat`, not `stat`, so a symlink named `strip_3` is refused rather than
+ *     followed. `fs.rm` does not follow links either, which makes this belt and
+ *     braces rather than the only guard, and that is the right amount for a
+ *     removal
+ *   - containment, which is where a stored path pointing outside the tree stops
+ *
+ * Returns what happened rather than throwing, because the caller is a route
+ * whose real work has already committed: a purge that cannot complete is a disk
+ * leak the next sweep collects, never a failed request.
+ */
+export type StripRemoval =
+  | { removed: true }
+  | { removed: false; reason: SweepRefusal | "absent" | "error" };
+
+export async function removeStripDirectory(
+  root: string,
+  dir: string,
+): Promise<StripRemoval> {
+  if (!STRIP_DIR_NAME.test(path.basename(dir))) {
+    return { removed: false, reason: "not-a-directory" };
+  }
+
+  let stat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    stat = await fs.lstat(dir);
+  } catch {
+    return { removed: false, reason: "absent" };
+  }
+  if (!stat.isDirectory()) {
+    return { removed: false, reason: "not-a-directory" };
+  }
+
+  const contained = await containedIn(root, dir);
+  if (contained.kind === "outside" || contained.kind === "relocated") {
+    return { removed: false, reason: contained.kind };
+  }
+  if (contained.kind === "absent") return { removed: false, reason: "absent" };
+
+  try {
+    await fs.rm(contained.path, { recursive: true, force: true });
+    return { removed: true };
+  } catch {
+    return { removed: false, reason: "error" };
+  }
 }

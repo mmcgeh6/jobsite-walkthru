@@ -28,6 +28,16 @@ import path from "path";
  *   - `expired` is a strip that existed and was reclaimed. It is the only one
  *     of the four where the PM might reasonably have expected something, so it
  *     is the only one worth apologising for.
+ *   - `chosen` is a strip a PM deliberately picked from. The alternates were
+ *     purged at that moment by instruction, so the state is permanent and the
+ *     finding shows the frame they picked.
+ *
+ * THE FIFTH REASON EXISTS BECAUSE THE FOURTH WOULD OTHERWISE LIE. A choice
+ * reclaims every one of the finding's rows, so without `chosen` a PM who has
+ * just picked a frame is told their frames expired: an apology, for the direct
+ * consequence of their own tap, one second after they took it. The four-reason
+ * comment above already named the remedy for exactly this shape ("that is a
+ * column, not a heuristic"), and `finding_frame_candidates.chosen_at` is it.
  *
  * `available` carries the count. A caller must never infer availability from
  * the reason being absent: a count of zero with no reason would be a bug in
@@ -42,7 +52,8 @@ export type FrameAvailability =
         | "never_captured"
         | "manual_photo"
         | "extraction_failed"
-        | "expired";
+        | "expired"
+        | "chosen";
     };
 
 /**
@@ -61,13 +72,28 @@ const MANUAL_PHOTO = /^photo_[0-9a-f]{32}\.jpg$/;
  * @param screenshotPath the finding's stored screenshot, or null
  * @param hasEverHadFrames whether any row exists for it, expired or not
  * @param source the finding's own `source` column, "manual" for one a PM typed
+ * @param hasChosen whether any of its rows carries `chosen_at`
  */
 export function describeFrameAvailability(
   liveCount: number,
   screenshotPath: string | null,
   hasEverHadFrames = false,
   source: string | null = null,
+  hasChosen = false,
 ): FrameAvailability {
+  // BEFORE the live count, not after it, and that ordering is load-bearing in a
+  // way no fixture makes obvious. A choice stamps `chosen_at` and `reclaimed_at`
+  // inside one commit, so `liveCount` is already zero by the time anything reads
+  // this and the branch looks unreachable from above. It is not: the unlink that
+  // follows the commit is best effort, and any future writer that withdraws a
+  // strip without reclaiming it in the same statement would land here with rows
+  // still live. Answering "available" for a finding a PM has already resolved
+  // would offer a picker that then refuses, which is the worse failure of the
+  // two.
+  if (hasChosen) {
+    return { available: false, count: 0, reason: "chosen" };
+  }
+
   if (liveCount > 0) return { available: true, count: liveCount };
 
   // SOURCE BEFORE SCREENSHOT, because a PM may add a finding by hand with no
