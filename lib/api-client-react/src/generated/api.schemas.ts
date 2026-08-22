@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.15.0
+ * OpenAPI spec version: 0.16.0
  */
 export interface HealthStatus {
   status: string;
@@ -431,6 +431,60 @@ export const FindingStatus = {
   COMPLETE: 'COMPLETE',
 } as const;
 
+/**
+ * Present exactly when `available` is false.
+`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
+`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
+`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
+`expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something.
+ */
+export type FrameAvailabilityReason = typeof FrameAvailabilityReason[keyof typeof FrameAvailabilityReason];
+
+
+export const FrameAvailabilityReason = {
+  never_captured: 'never_captured',
+  manual_photo: 'manual_photo',
+  extraction_failed: 'extraction_failed',
+  expired: 'expired',
+} as const;
+
+/**
+ * Whether this finding's screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.
+Carried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers "none".
+A REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say "no frames available", which reads as a broken product on the reports where it is simply describing history.
+ */
+export type FrameAvailability = ({
+  available: true;
+} & {
+  available?: boolean;
+  /**
+     * How many alternate frames a PM can currently choose from.
+     * @minimum 0
+     */
+  count?: number;
+  /** Present exactly when `available` is false.
+  `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
+  `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
+  `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
+  `expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something. */
+  reason?: FrameAvailabilityReason;
+}) | ({
+  available: false;
+} & {
+  available?: boolean;
+  /**
+     * How many alternate frames a PM can currently choose from.
+     * @minimum 0
+     */
+  count?: number;
+  /** Present exactly when `available` is false.
+  `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
+  `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
+  `extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.
+  `expired`: frames were captured and have since been reclaimed. The only one of the four where a PM might have expected something. */
+  reason?: FrameAvailabilityReason;
+});
+
 export interface Finding {
   /** The finding's own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for. */
   id: number;
@@ -462,6 +516,7 @@ export interface Finding {
      * @pattern ^\d{4}-\d{2}-\d{2}$
      */
   added_on: string;
+  frames: FrameAvailability;
 }
 
 /**

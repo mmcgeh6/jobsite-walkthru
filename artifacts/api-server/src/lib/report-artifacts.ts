@@ -157,7 +157,7 @@ export interface SweepDeps {
  * also be longer than it. It stays because it is how `isInsidePdfsDir` is
  * written, and reading the two side by side is worth more than the line costs.
  */
-type Containment =
+export type Containment =
   | { kind: "inside"; path: string }
   | { kind: "outside" }
   /** Lexically inside the root, but a link moves it somewhere else. */
@@ -165,7 +165,13 @@ type Containment =
   /** Nothing is there to remove. Not a refusal; see removeFile on ENOENT. */
   | { kind: "absent" };
 
-async function containedIn(
+/**
+ * Exported for `frame-strip-retention.ts`, which removes directories under the
+ * same root and must not reinvent this. Every line below was written after a
+ * symlink escape shipped here WITH a test asserting it was correct; a second
+ * remover with its own idea of containment is that defect waiting to recur.
+ */
+export async function containedIn(
   root: string,
   candidate: string,
 ): Promise<Containment> {

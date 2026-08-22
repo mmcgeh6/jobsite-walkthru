@@ -50,7 +50,7 @@ const execFileAsync = promisify(execFile);
  * production still bounds production, and re-labelling it 8 without re-running
  * it would be inventing a number.
  */
-const FFMPEG_TIMEOUT_MS = 30_000;
+export const FFMPEG_TIMEOUT_MS = 30_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
 
 /**
@@ -179,7 +179,7 @@ const CANDIDATE_FILENAME = /^cand_(\d+)\.jpg$/;
  * FFPROBE_MAX_BUFFER). Without it a well-formed but absurd timestamp reaches
  * ffmpeg's -ss.
  */
-const MAX_PLAUSIBLE_VIDEO_SECONDS = 24 * 60 * 60;
+export const MAX_PLAUSIBLE_VIDEO_SECONDS = 24 * 60 * 60;
 
 /**
  * How much ffprobe output we are willing to hold in memory, per call.
@@ -232,7 +232,7 @@ const FFPROBE_MAX_BUFFER = 64 * 1024;
  * Overflow raises ERR_CHILD_PROCESS_STDIO_MAXBUFFER, which the catch below
  * already degrades into one missing screenshot rather than a failed report.
  */
-const FFMPEG_MAX_BUFFER = 64 * 1024;
+export const FFMPEG_MAX_BUFFER = 64 * 1024;
 
 function isRunnable(bin: string): boolean {
   try {
@@ -266,7 +266,7 @@ function resolveFfmpegBin(): string {
   return "ffmpeg";
 }
 
-const FFMPEG_BIN = resolveFfmpegBin();
+export const FFMPEG_BIN = resolveFfmpegBin();
 
 // ffprobe is never bundled by ffmpeg-static; it is only ever the system binary
 // on PATH. Its sole role here is the beyond-duration guard below.
@@ -338,7 +338,7 @@ function probeErrorCode(err: unknown): string {
  * version of this pattern puts the fraction inside the third group and silently
  * rejects the two-part form.
  */
-const WELL_FORMED_TIMESTAMP = /^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d+)?$/;
+export const WELL_FORMED_TIMESTAMP = /^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d+)?$/;
 
 export function timestampToSeconds(ts: string): number {
   const parts = ts.split(":").map(Number);

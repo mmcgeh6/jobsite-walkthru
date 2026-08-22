@@ -3,9 +3,10 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.15.0
+ * OpenAPI spec version: 0.16.0
  */
 import type { FindingStatus } from './findingStatus';
+import type { FrameAvailability } from './frameAvailability';
 
 export interface Finding {
   /** The finding's own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for. */
@@ -38,4 +39,5 @@ export interface Finding {
      * @pattern ^\d{4}-\d{2}-\d{2}$
      */
   added_on: string;
+  frames: FrameAvailability;
 }

@@ -8,6 +8,7 @@ import {
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { usersTable } from "./users";
@@ -320,3 +321,112 @@ export type InsertReport = z.infer<typeof insertReportSchema>;
 export type Report = typeof reportsTable.$inferSelect;
 export type InsertFinding = z.infer<typeof insertFindingSchema>;
 export type Finding = typeof findingsTable.$inferSelect;
+
+/**
+ * The alternate frames a project manager can choose between for one finding.
+ *
+ * WHY A TABLE AND NOT A DIRECTORY LISTING, because a listing was the first
+ * design and review killed it for two independent reasons.
+ *
+ * The first is that a filename cannot carry an offset. `seconds` is where in
+ * the walkthrough this frame was taken, and it is the only thing that tells a
+ * PM whether they are looking three seconds before the narration or three
+ * after. The walkthrough video is deleted within an hour of generation
+ * (`sweepOrphanedVideos`), so an offset not written down here is gone for ever.
+ *
+ * The second is authorization. Deriving a filesystem path from a finding's
+ * stored `screenshot_path` makes a database string an input at the filesystem
+ * boundary, which is exactly the hazard `report-artifacts.ts` already carries
+ * seventy lines of realpath containment for. A row keyed by (finding, index) is
+ * looked up, not computed, so the path served is one this server wrote.
+ */
+export const findingFrameCandidatesTable = pgTable(
+  "finding_frame_candidates",
+  {
+    id: serial("id").primaryKey(),
+    findingId: integer("finding_id")
+      .notNull()
+      // CASCADE, matching findings -> reports. A finding's alternate frames
+      // have no meaning without it, and the files are reclaimed by the sweep
+      // rather than by this constraint, so a row outliving its finding would be
+      // a pointer to bytes nothing can reach.
+      .references(() => findingsTable.id, { onDelete: "cascade" }),
+    // 1-based, and it is what a client addresses. Never a filename: the client
+    // sends this integer and the server reads the row.
+    frameIndex: integer("frame_index").notNull(),
+    // Full resolution, for the swap. The PDF embeds this one.
+    path: text("path").notNull(),
+    // 720p, for the strip. Roughly 80KB whatever the source resolution, which
+    // is the property that keeps storage independent of whether the PM filmed
+    // at 1080p or 4K, and keeps eleven thumbnails inside a jobsite connection.
+    thumbPath: text("thumb_path").notNull(),
+    // Offset into the walkthrough video, in MILLISECONDS.
+    //
+    // An integer, deliberately. Seconds would be a float or a numeric, and a
+    // float invites a comparison this table does not need while a numeric comes
+    // back from drizzle as a string, which is the shape `dropbox-sync-row.ts`
+    // exists to defend against. Milliseconds are exact, and the surface divides
+    // once to render.
+    //
+    // Read from the frame's own filename position, never computed as index
+    // times rate: a gap in ffmpeg's output makes that arithmetic silently wrong,
+    // which is the defect card 86bbdygbk fixed in the sharpness pass.
+    offsetMs: integer("offset_ms").notNull(),
+    // When the files may be reclaimed. A column rather than the file's mtime,
+    // because the surface has to be able to say WHY a strip is gone, and a
+    // sweep that has not run yet must not make an expired frame look available.
+    expiresAt: timestamp("expires_at").notNull(),
+    // Set by the sweep when the files were removed. The row SURVIVES.
+    //
+    // A TOMBSTONE RATHER THAN A DELETE, because the four-reason enum the surface
+    // renders does not survive its own reclamation otherwise. With the rows
+    // deleted, "there were frames and they are gone" becomes indistinguishable
+    // from "this report predates the feature", and the second sentence is
+    // exactly the wrong thing to tell a PM about a report whose frames were
+    // captured and reclaimed. Reachable for one hour out of seven days is not a
+    // reason worth having.
+    //
+    // The rows are small and die with their finding through the cascade, so
+    // nothing else is needed to bound them.
+    reclaimedAt: timestamp("reclaimed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("finding_frame_candidates_finding_id_idx").on(table.findingId),
+    // PARTIAL, on the predicate the hourly reclamation actually uses. A plain
+    // index on `expires_at` would also carry every tombstone, and tombstones
+    // only accumulate: the row survives its files so the surface can tell
+    // "reclaimed" from "never captured", so the scanned range grows for ever
+    // with rows the query must then discard. Cheap now, and a migration on main
+    // cannot be edited to add it later.
+    index("finding_frame_candidates_live_expiry_idx")
+      .on(table.expiresAt)
+      .where(sql`${table.reclaimedAt} is null`),
+    // One row per (finding, index). The writer is a single insert inside the
+    // generation transaction, so a violation here means two writers appeared,
+    // which is worth an error rather than a duplicated strip entry.
+    uniqueIndex("finding_frame_candidates_finding_id_frame_index_idx").on(
+      table.findingId,
+      table.frameIndex,
+    ),
+  ],
+);
+
+/**
+ * NOT RECORDED HERE: which frame the finding currently shows.
+ *
+ * The automatic pick comes from a DIFFERENT window (one second wide, eight
+ * frames a second) than this strip, so it is generally not one of these offsets,
+ * and a PM comparing a strip frame against it is making a real trade: a strip
+ * frame is drawn from a coarser sample and may well be blurrier than the
+ * incumbent, which was chosen for sharpness out of eight.
+ *
+ * That matters, and it belongs to the card that lets a PM CHOOSE, because
+ * choosing is what makes the comparison necessary. An `is_current` column was
+ * written here first, with a comment describing a row nothing inserted; a column
+ * documented as implemented and never written is the shape this repository
+ * tracks as "credited a validation that does not exist". Migrations are
+ * immutable once merged, so it comes with its writer or not at all.
+ */
+export type FindingFrameCandidate =
+  typeof findingFrameCandidatesTable.$inferSelect;

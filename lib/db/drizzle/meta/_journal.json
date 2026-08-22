@@ -99,6 +99,13 @@
       "when": 1786758198130,
       "tag": "0013_report_pdf_project_name",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1787362380393,
+      "tag": "0014_finding_frame_candidates",
+      "breakpoints": true
     }
   ]
 }

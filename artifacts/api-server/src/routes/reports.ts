@@ -7,6 +7,7 @@ import { db } from "@workspace/db";
 import {
   reportsTable,
   findingsTable,
+  findingFrameCandidatesTable,
   usersTable,
   projectsTable,
   reportJobsTable,
@@ -60,6 +61,7 @@ import {
 } from "../lib/request-deadline";
 
 import { resolveOwnedScreenshotPath } from "../lib/screenshots";
+import { describeFrameAvailability } from "../lib/frame-availability";
 import { ensureFreshPdf } from "../lib/ensure-fresh-pdf";
 import { sweepReportArtifacts } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
@@ -610,13 +612,69 @@ async function buildReportResponse(reportId: number) {
         // one there.
         .orderBy(asc(findingsTable.findingOrder));
 
-      return { ...found, findings };
+      // ONE STATEMENT for every finding's alternate frames, inside the same
+      // snapshot. Counting them per finding on the client is eleven requests
+      // per report over a jobsite connection, and for every report generated
+      // before this feature existed all eleven answer "none". A count that
+      // rides in the payload the client already fetches means the surface never
+      // asks for something that is not there.
+      const frameRows =
+        findings.length === 0
+          ? []
+          : await tx
+              .select({
+                findingId: findingFrameCandidatesTable.findingId,
+                expiresAt: findingFrameCandidatesTable.expiresAt,
+                // The tombstone. A reclaimed row is what tells the surface the
+                // frames EXISTED and are gone, which is a different sentence to
+                // a PM than "this report predates the feature".
+                reclaimedAt: findingFrameCandidatesTable.reclaimedAt,
+              })
+              .from(findingFrameCandidatesTable)
+              .where(
+                inArray(
+                  findingFrameCandidatesTable.findingId,
+                  findings.map((f) => f.id),
+                ),
+              );
+
+      return { ...found, findings, frameRows };
     },
     { isolationLevel: "repeatable read" },
   );
 
   if (!row) return null;
-  const { report, ownerName, editorName, projectName, findings, sync } = row;
+  const {
+    report,
+    ownerName,
+    editorName,
+    projectName,
+    findings,
+    sync,
+    frameRows,
+  } = row;
+
+  // Counted AND expiry-filtered here rather than in SQL, because the surface
+  // has to tell an expired strip apart from one that never existed, and the
+  // sweep that removes expired rows runs on its own hour. Between expiry and
+  // the next pass the rows are still there, so a bare count would promise
+  // frames the picker would then 404 on.
+  const now = Date.now();
+  const framesByFinding = new Map<number, number>();
+  const everHadFrames = new Set<number>();
+  for (const r of frameRows) {
+    // Counted BEFORE the two filters, deliberately: this is the "there were
+    // frames at some point" fact, and moving it below either `continue` makes
+    // `expired` unreachable and silently reports every reclaimed strip as one
+    // that never existed.
+    everHadFrames.add(r.findingId);
+    if (r.reclaimedAt !== null) continue;
+    if (r.expiresAt.getTime() <= now) continue;
+    framesByFinding.set(
+      r.findingId,
+      (framesByFinding.get(r.findingId) ?? 0) + 1,
+    );
+  }
   // Joined rather than read separately, so the delivery status and the revision
   // it is compared against necessarily come from one statement. Two statements
   // inside one snapshot would have been equivalent; two statements outside one
@@ -666,6 +724,22 @@ async function buildReportResponse(reportId: number) {
         // conventional shape and is what makes the app and the PDF able to
         // name different days for the same finding. See report-dates.ts.
         added_on: calendarDayAt(f.createdAt),
+        // The alternate frames a PM could switch this screenshot to, and WHY
+        // there are none when there are none.
+        //
+        // A reason rather than a bare zero. Every report that existed before
+        // this feature shipped answers zero for ever, because its walkthrough
+        // video was deleted within an hour of generation and the frames can
+        // never be captured retroactively. A surface that renders "no frames
+        // available" over all of them reads as a broken feature rather than as
+        // a report that predates one, and that is most of what a PM will see
+        // for the first weeks.
+        frames: describeFrameAvailability(
+          framesByFinding.get(f.id) ?? 0,
+          f.screenshotPath,
+          everHadFrames.has(f.id),
+          f.source,
+        ),
       }),
     ),
     action_items_for_gc: report.actionItemsForGc as string[],

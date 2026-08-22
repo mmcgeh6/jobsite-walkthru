@@ -12,6 +12,7 @@ import {
 } from "./lib/job-runner";
 import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 import { startDropboxSync } from "./lib/dropbox-sync-boot";
+import { startStripSweep } from "./lib/frame-strip-boot";
 import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
 
 const rawPort = process.env["PORT"];
@@ -99,6 +100,13 @@ app.listen(port, (err) => {
     start: startDropboxSyncPoller,
     log: logger,
   });
+
+  // Its OWN start, not a link in the chain below. That chain begins with a
+  // database call, and a blip there rejects the whole thing: everything after
+  // it is silently skipped. Reclamation that only runs when the database was
+  // healthy at boot is reclamation that stops exactly when something is already
+  // wrong. Same shape as startDropboxSync above, and for the same reason.
+  startStripSweep();
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without

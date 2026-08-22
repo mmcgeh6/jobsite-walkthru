@@ -6,6 +6,7 @@ import {
   db,
   reportsTable,
   findingsTable,
+  findingFrameCandidatesTable,
   projectsTable,
   reportJobsTable,
   type ReportJobStage,
@@ -16,6 +17,8 @@ import {
   getVideoCreationDate,
   extractFrame,
 } from "./frame-extractor";
+import { extractStrip, stripDirName, type StripFrame } from "./frame-strip";
+import { STRIP_TTL_MS, EXTRACTION_BUDGET_MS } from "./frame-strip-retention";
 import { resolveWalkthroughDate } from "./report-dates";
 import { ensureFreshPdf } from "./ensure-fresh-pdf";
 import { SCREENSHOTS_DIR } from "./storage-paths";
@@ -114,8 +117,13 @@ export async function runReportPipeline(
     // frames so health checks and other requests are served, not parallelism. A
     // for-of with await is the whole mechanism.
     const findingsWithScreenshots: Array<
-      (typeof geminiResult.findings)[number] & { screenshotPath: string | null }
+      (typeof geminiResult.findings)[number] & {
+        screenshotPath: string | null;
+        strip: StripFrame[];
+      }
     > = [];
+    const extractionStartedAt = Date.now();
+    let stripsSkippedForBudget = 0;
     for (const [idx, finding] of geminiResult.findings.entries()) {
       // Use the array index, not the model-supplied finding.id: the model can
       // repeat an id and silently overwrite another finding's frame. idx + 1
@@ -142,10 +150,63 @@ export async function runReportPipeline(
         screenshotPath,
         videoDuration,
       );
+
+      // THE ALTERNATE FRAMES, and three things about this block are deliberate.
+      //
+      // It runs only when the automatic pick SUCCEEDED. A finding with no
+      // screenshot has no `frame_<n>.jpg` for a chosen frame to replace, so a
+      // strip captured for it would sit on disk reachable by nothing until the
+      // sweep. That is the leak this card exists partly to close.
+      //
+      // It is wrapped so that no failure here can fail a report. `extractStrip`
+      // already promises never to reject, and this belt as well as braces is
+      // cheap: the alternative is a whole report lost to a feature that is, by
+      // design, optional per finding.
+      //
+      // And it is skipped once the extraction budget is spent. Without a bound
+      // a wedged ffmpeg costs FFMPEG_TIMEOUT_MS per finding sequentially, and
+      // adding a second pass doubles a worst case that was already 15 minutes
+      // for a 30-finding report, on a runner whose concurrency is one. Findings
+      // already extracted keep their strips; the rest simply have none, which
+      // is a state the surface has to draw anyway.
+      let strip: StripFrame[] = [];
+      if (result.success) {
+        if (Date.now() - extractionStartedAt < EXTRACTION_BUDGET_MS) {
+          try {
+            const captured = await extractStrip(
+              input.videoPath,
+              finding.timestamp,
+              path.join(reportScreenshotsDir, stripDirName(idx + 1)),
+              videoDuration,
+            );
+            strip = captured.frames;
+          } catch (stripErr) {
+            logger.debug(
+              { stripErr, timestamp: finding.timestamp },
+              "alternate frame capture threw; continuing without a strip",
+            );
+          }
+        } else {
+          stripsSkippedForBudget += 1;
+        }
+      }
+
       findingsWithScreenshots.push({
         ...finding,
         screenshotPath: result.success ? screenshotPath : null,
+        strip,
       });
+    }
+
+    if (stripsSkippedForBudget > 0) {
+      logger.warn(
+        {
+          stripsSkippedForBudget,
+          totalFindings: geminiResult.findings.length,
+          budgetMs: EXTRACTION_BUDGET_MS,
+        },
+        "extraction budget spent; some findings have no alternate frames",
+      );
     }
 
     // One aggregate line per report, not one per finding: a 30-finding report
@@ -239,28 +300,77 @@ export async function runReportPipeline(
         // zero findings is a legitimate outcome (a fully-ready site). Guard it so
         // a clean report does not turn into a failure.
         if (findingsWithScreenshots.length > 0) {
-          await tx.insert(findingsTable).values(
-            findingsWithScreenshots.map((f, idx) => ({
-              reportId: report.id,
-              findingOrder: idx + 1,
-              timestamp: f.timestamp,
-              title: f.title,
-              location: f.location,
-              description: f.description,
-              status: f.status,
-              trade: f.trade ?? null,
-              screenshotPath: f.screenshotPath ?? null,
-              // Written here, not defaulted in the schema, and this is the half
-              // of card 86bb0vk99 that is easy to forget: without it every
-              // finding this pipeline writes from now on is ALSO null, and the
-              // column stops distinguishing "written by Gemini" from "written
-              // before anyone was tracking". It would still look correct in the
-              // only place anyone would check, which is a manual finding
-              // correctly reading 'manual'. Caught by cross-model review of the
-              // design.
-              source: "ai" as const,
-            })),
+          const insertedFindings = await tx
+            .insert(findingsTable)
+            .values(
+              findingsWithScreenshots.map((f, idx) => ({
+                reportId: report.id,
+                findingOrder: idx + 1,
+                timestamp: f.timestamp,
+                title: f.title,
+                location: f.location,
+                description: f.description,
+                status: f.status,
+                trade: f.trade ?? null,
+                screenshotPath: f.screenshotPath ?? null,
+                // Written here, not defaulted in the schema, and this is the half
+                // of card 86bb0vk99 that is easy to forget: without it every
+                // finding this pipeline writes from now on is ALSO null, and the
+                // column stops distinguishing "written by Gemini" from "written
+                // before anyone was tracking". It would still look correct in the
+                // only place anyone would check, which is a manual finding
+                // correctly reading 'manual'. Caught by cross-model review of the
+                // design.
+                source: "ai" as const,
+              })),
+            )
+            // The ids, which the alternate frames below key on. Returned rather
+            // than re-selected: a select would be a second round trip inside
+            // the transaction whose shortness is the entire orphan argument
+            // above.
+            .returning({
+              id: findingsTable.id,
+              findingOrder: findingsTable.findingOrder,
+            });
+
+          // MAPPED BY finding_order, never by array position. Postgres does not
+          // promise RETURNING comes back in the order the rows were supplied,
+          // and the failure if it does not is silent and total: every strip
+          // attached to the wrong finding, every offset describing a moment
+          // that finding was not narrated at, and nothing that would ever
+          // notice. The column is unique per report, which is what makes it a
+          // key rather than a hint.
+          const idByOrder = new Map(
+            insertedFindings.map((f) => [f.findingOrder, f.id]),
           );
+
+          // ONE expiry for the whole report, read once. Inside the map the
+          // clock is read per row, so a report's frames get a spread of
+          // expiries and a strip half-vanishes on the pass that crosses it.
+          // Today they land in the same millisecond and the difference is
+          // invisible; that is luck, not a property.
+          const stripExpiresAt = new Date(Date.now() + STRIP_TTL_MS);
+
+          const candidateRows = findingsWithScreenshots.flatMap((f, idx) => {
+            const findingId = idByOrder.get(idx + 1);
+            if (findingId === undefined) return [];
+            return f.strip.map((frame) => ({
+              findingId,
+              frameIndex: frame.frameIndex,
+              path: frame.path,
+              thumbPath: frame.thumbPath,
+              offsetMs: frame.offsetMs,
+              expiresAt: stripExpiresAt,
+            }));
+          });
+
+          // Same transaction as the findings they belong to. A row pointing at a
+          // finding that was rolled back is a pointer to nothing; a strip on
+          // disk with no row is reclaimed by the sweep, which is the direction
+          // that fails safely.
+          if (candidateRows.length > 0) {
+            await tx.insert(findingFrameCandidatesTable).values(candidateRows);
+          }
         }
 
         // Same transaction as the report itself, deliberately. Either the report

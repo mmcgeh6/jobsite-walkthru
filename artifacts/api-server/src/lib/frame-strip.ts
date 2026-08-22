@@ -1,0 +1,402 @@
+import { execFile } from "child_process";
+import { promisify } from "util";
+import path from "path";
+import fs from "fs";
+import {
+  FFMPEG_BIN,
+  FFMPEG_MAX_BUFFER,
+  FFMPEG_TIMEOUT_MS,
+  MAX_PLAUSIBLE_VIDEO_SECONDS,
+  WELL_FORMED_TIMESTAMP,
+  timestampToSeconds,
+} from "./frame-extractor";
+import { logger } from "./logger";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * The frames a project manager can choose between, and why this is a SECOND
+ * extraction rather than the leftovers of the first one.
+ *
+ * `frame-extractor.ts` already pulls a window around each finding and keeps the
+ * sharpest frame in it. The obvious way to build a picker is to stop deleting
+ * the losers. That does not work, and the reason is a number: that window is
+ * `LEAD_SECONDS + TRAIL_SECONDS` = ONE SECOND wide. Retaining it offers a PM
+ * eight near-identical pictures of the same moment.
+ *
+ * The defect this exists to fix is the WRONG MOMENT, not blur. Measured over
+ * ten findings of a real walkthrough, four screenshots did not show the thing
+ * the finding described, on the old path and the new one alike: the walk-in pit
+ * finding showed a wall and a ladder, the hood-trim finding showed neither. A
+ * one second window cannot reach the right moment, and no sharpness measure can
+ * either, because two frames can both be perfectly sharp and only one of them
+ * show the right wall.
+ *
+ * AND THE NARROW WINDOW IS CORRECT WHERE IT IS. It was cut from a 1.5s lead to
+ * 0.5s because a wider window made the automatic pick WORSE: the sharpest frame
+ * in a wide window is often a sharp picture of somewhere else. That is the
+ * right trade for an algorithm and exactly the wrong one for a person, who can
+ * simply look. So the two windows answer two different questions and are
+ * deliberately not shared.
+ */
+export const STRIP_LEAD_SECONDS = 5;
+export const STRIP_TRAIL_SECONDS = 5;
+
+/**
+ * One frame a second, which is the density a person can actually scan.
+ *
+ * The sharpness pass runs at 8. Matching it here would produce 88 frames per
+ * finding, which is neither reviewable on a phone nor affordable on disk, and
+ * would mostly be near-duplicates of its neighbour.
+ */
+export const STRIP_FPS = 1;
+
+/**
+ * The height of the thumbnail served into the strip.
+ *
+ * A `-q:v 2` JPEG at 720p is roughly 80KB WHATEVER THE SOURCE RESOLUTION, and
+ * that independence is the whole point. Serving the full frames instead ties
+ * the cost of opening a picker to what the PM happened to film with: measured
+ * on production screenshots of 1080p footage a frame is 170 to 314KB, so eleven
+ * of them is 2.5MB, and the same walkthrough shot at 4K would be four times
+ * that. This repo's own estimate of a jobsite connection is roughly 1Mbps down,
+ * which makes the difference between a strip that appears and a strip that
+ * takes twenty seconds.
+ *
+ * Never an upscale: a walkthrough filmed below this height keeps its own.
+ */
+export const STRIP_THUMB_HEIGHT = 720;
+
+/**
+ * What the two files are called, and the capture group that says WHICH one.
+ *
+ * The number is read from the name rather than from the file's position in the
+ * directory listing. Position depends on readdir order, which ext4's htree does
+ * not sort, and on the sequence having no gaps, which nothing guarantees:
+ * ffmpeg can leave a truncated file if it is killed mid-write. Card 86bbdygbk
+ * fixed exactly this defect in the sharpness pass, where a gap shifted every
+ * later candidate's reported time.
+ */
+export const STRIP_FILENAME = /^strip_(\d+)\.jpg$/;
+export const STRIP_THUMB_FILENAME = /^thumb_(\d+)\.jpg$/;
+
+/**
+ * The directory a finding's strip lives in, as a bare NAME rather than a path.
+ *
+ * `strip_<n>`, matching the `frame_<n>.jpg` the winner already carries, so the
+ * two are visibly one family. Deliberately NOT `cand_<n>`: `frame-extractor.ts`
+ * already uses a `cand_` prefix for the transient losers inside its
+ * `.cand-XXXXXX` working directory, and putting two unrelated meanings on one
+ * prefix inside one directory tree is how a sweep written for one silently
+ * starts matching the other.
+ */
+export function stripDirName(findingIndex: number): string {
+  return `strip_${findingIndex}`;
+}
+
+/** Every strip directory, for the sweep. Narrower than the `.cand-` pattern. */
+export const STRIP_DIR_NAME = /^strip_(\d+)$/;
+
+/**
+ * The window this pulls, clamped to the video.
+ *
+ * Separate from `frameWindow` in `frame-extractor.ts` rather than a
+ * parameterised version of it. They look alike and they are not the same
+ * decision: that one is tuned so an ALGORITHM does not wander off the subject,
+ * this one is tuned so a PERSON can find it. Sharing the function would invite
+ * a future change to one to be applied to both, which is the change that would
+ * silently undo card 86bbakcp0.
+ */
+export function stripWindow(
+  seconds: number,
+  videoDuration: number,
+): { start: number; duration: number } {
+  const start = Math.max(0, seconds - STRIP_LEAD_SECONDS);
+  const end =
+    videoDuration > 0
+      ? Math.min(videoDuration, seconds + STRIP_TRAIL_SECONDS)
+      : seconds + STRIP_TRAIL_SECONDS;
+  return {
+    start,
+    // Never ask for a window so short it yields no frames, which is reachable
+    // for a timestamp sitting on the last moment of the video.
+    duration: Math.max(1 / STRIP_FPS, end - start),
+  };
+}
+
+/**
+ * Where in the walkthrough one strip frame was taken, in milliseconds.
+ *
+ * Milliseconds because that is what the column holds, and an integer because
+ * the alternative is a float whose last digit differs between two machines that
+ * both computed it correctly.
+ *
+ * `frameIndex` is 1-based, matching ffmpeg's `%03d`, so the first frame sits
+ * exactly on the seek point rather than one interval past it. Do not restate
+ * that arithmetic in this comment: a mutation aimed at the line below landed on
+ * the prose instead and reported a false survivor.
+ */
+export function offsetMsFor(
+  windowStart: number,
+  frameIndex: number,
+  fps: number = STRIP_FPS,
+): number {
+  return Math.round((windowStart + (frameIndex - 1) / fps) * 1000);
+}
+
+/** One frame of the strip, as it will be stored. */
+export interface StripFrame {
+  /** 1-based, read from the filename. What a client addresses. */
+  frameIndex: number;
+  /** Full resolution, for the swap. Absolute. */
+  path: string;
+  /** 720p, for the strip. Absolute. */
+  thumbPath: string;
+  /** Offset into the walkthrough video, milliseconds. */
+  offsetMs: number;
+}
+
+export interface StripExtraction {
+  success: boolean;
+  note?: string;
+  frames: StripFrame[];
+}
+
+export interface StripProducerArgs {
+  videoPath: string;
+  dir: string;
+  start: number;
+  duration: number;
+}
+
+export type StripProducer = (args: StripProducerArgs) => Promise<void>;
+
+/**
+ * ONE ffmpeg invocation writing BOTH sizes.
+ *
+ * The filter graph decodes the window once, splits it, and scales one branch.
+ * Running two invocations instead would seek and decode the same window twice
+ * for no gain, and this file's neighbour records that the cost here is
+ * dominated by startup and seek rather than by decode.
+ *
+ * `min(720,ih)` rather than a bare 720: a walkthrough filmed at 480p would
+ * otherwise be UPSCALED, producing a thumbnail larger than the frame it is a
+ * thumbnail of.
+ *
+ * `-2` on the width keeps the aspect ratio and rounds to an even number, which
+ * costs nothing here and is what every other consumer of a scaled stream
+ * expects.
+ */
+export const ffmpegStripProducer: StripProducer = async ({
+  videoPath,
+  dir,
+  start,
+  duration,
+}) => {
+  await execFileAsync(
+    FFMPEG_BIN,
+    [
+      "-loglevel",
+      "error",
+      "-ss",
+      // toFixed, never String(), for the reason frame-extractor.ts sets out at
+      // length: String() emits exponential notation for a small enough number
+      // and ffmpeg would either reject it or read the mantissa and seek
+      // somewhere else entirely.
+      start.toFixed(3),
+      // `-t` BEFORE `-i`, which makes it an INPUT option bounding the demuxer.
+      //
+      // After `-i` it is an OUTPUT option and applies only to the output that
+      // follows it, so the thumbnail branch would run to end of video. Measured
+      // with this repo's own ffmpeg-static against a 2 minute clip and a 10
+      // second window: 10 strip frames and NINETY thumbnails, 2.9MB instead of
+      // 588KB, and 1.54s instead of 0.23s. On a 20 minute walkthrough that is
+      // roughly 1190 files for one finding. The strip frames are byte identical
+      // either way, so this placement is a pure win and the wrong one is
+      // invisible in the output a reader checks.
+      //
+      // Two independent reviewers found this and each measured it before I did.
+      // The test that was supposed to cover it asserted the flag's VALUE and
+      // never its scope, which is the hollow shape this repo keeps hitting.
+      "-t",
+      duration.toFixed(3),
+      "-i",
+      videoPath,
+      "-filter_complex",
+      `[0:v]fps=${STRIP_FPS},split=2[full][small];` +
+        `[small]scale=-2:'min(${STRIP_THUMB_HEIGHT},ih)'[thumb]`,
+      "-map",
+      "[full]",
+      "-q:v",
+      "2",
+      path.join(dir, "strip_%03d.jpg"),
+      "-map",
+      "[thumb]",
+      "-q:v",
+      "2",
+      path.join(dir, "thumb_%03d.jpg"),
+      "-y",
+    ],
+    { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: FFMPEG_MAX_BUFFER },
+  );
+};
+
+/**
+ * Turn a directory listing into ordered, complete frames.
+ *
+ * EXTRACTED so it can be handed an order the filesystem would never produce on
+ * the machine running the tests. `readdirSync` happens to return sorted names
+ * on tmpfs and on ext4 for a small directory, so a test that writes files out
+ * of order and asserts they come back ordered passes with the ordering deleted.
+ * Measured: that exact mutation survived until this function existed. ext4's
+ * htree returns hash order for a large directory and nothing in POSIX promises
+ * anything at all, so the ordering is real work rather than a formality.
+ *
+ * A frame counts only when BOTH sizes arrived. ffmpeg writes the two outputs
+ * independently, so a kill between them leaves a full frame with no thumbnail,
+ * and a row written for that pair would point the strip at a file that is not
+ * there. Pairing here is what makes the row a promise.
+ */
+export function pairFrames(
+  entries: readonly string[],
+  dir: string,
+  windowStart: number,
+): StripFrame[] {
+  const thumbs = new Map<number, string>();
+  for (const entry of entries) {
+    const m = STRIP_THUMB_FILENAME.exec(entry);
+    if (m) thumbs.set(Number(m[1]), path.join(dir, entry));
+  }
+
+  const frames: StripFrame[] = [];
+  for (const entry of entries) {
+    const m = STRIP_FILENAME.exec(entry);
+    if (!m) continue;
+    const frameIndex = Number(m[1]);
+    const thumbPath = thumbs.get(frameIndex);
+    if (!thumbPath) continue;
+    frames.push({
+      frameIndex,
+      path: path.join(dir, entry),
+      thumbPath,
+      offsetMs: offsetMsFor(windowStart, frameIndex),
+    });
+  }
+
+  // Window order, which the type documents as a guarantee. Sorting by the index
+  // each frame actually carries IS the guarantee; sorting the filenames is only
+  // a proxy for it that relies on zero padding this module does not control
+  // once the producer is injectable.
+  frames.sort((a, b) => a.frameIndex - b.frameIndex);
+  return frames;
+}
+
+/**
+ * Capture the frames a PM will choose between for one finding.
+ *
+ * NEVER REJECTS. Every caller treats a rejection and a `success: false` very
+ * differently, and this runs inside report generation: a strip that cannot be
+ * captured must cost one finding its picker, never the report. That is the same
+ * contract `extractFrame` carries and for the same reason.
+ *
+ * `dir` is created here and REMOVED AGAIN on any failure. A half-written strip
+ * directory would otherwise sit on disk with no row pointing at it, reachable
+ * by nothing and reclaimed only by the sweep's expiry, which is the leak this
+ * card exists partly to close rather than to widen.
+ */
+export async function extractStrip(
+  videoPath: string,
+  timestamp: string,
+  dir: string,
+  videoDuration: number,
+  produce: StripProducer = ffmpegStripProducer,
+): Promise<StripExtraction> {
+  let created = false;
+  try {
+    // INSIDE the try, including the timestamp parsing. `timestampToSeconds`
+    // splits the string and the pattern test trims it, so a non-string here
+    // throws a TypeError out of a function whose docblock promises it never
+    // rejects. Unreachable today because the Gemini response is zod-validated
+    // as a string first, but the caller wraps this in its own catch precisely
+    // because it does not want to depend on that, and a comment must not claim
+    // a guarantee the code does not enforce.
+    const seconds = timestampToSeconds(timestamp);
+
+    // The same three-clause refusal `extractFrame` makes, and it has to be made
+    // here too rather than assumed from there: this runs on the same untrusted
+    // model-supplied timestamp, and a caller could reach this without the other.
+    // The pattern is the load-bearing clause; the other two defend against a
+    // future loosening of it. See frame-extractor.ts for the full argument.
+    if (
+      !WELL_FORMED_TIMESTAMP.test(timestamp.trim()) ||
+      !Number.isFinite(seconds) ||
+      seconds < 0 ||
+      seconds > MAX_PLAUSIBLE_VIDEO_SECONDS
+    ) {
+      return {
+        success: false,
+        note: `Timestamp ${timestamp} is not a valid time — no alternate frames`,
+        frames: [],
+      };
+    }
+
+    if (videoDuration > 0 && seconds > videoDuration) {
+      return {
+        success: false,
+        note: `Timestamp ${timestamp} is beyond the video — no alternate frames`,
+        frames: [],
+      };
+    }
+
+    const { start, duration } = stripWindow(seconds, videoDuration);
+
+    fs.mkdirSync(dir, { recursive: true });
+    created = true;
+
+    await produce({ videoPath, dir, start, duration });
+
+    const entries = fs.readdirSync(dir);
+    const frames = pairFrames(entries, dir, start);
+
+    if (frames.length === 0) {
+      // ffmpeg ran and produced nothing usable, which is the failure most
+      // likely to be a real decoding problem rather than a bad timestamp.
+      logger.debug(
+        { timestamp, start, duration, entries: entries.length },
+        "strip extraction produced no usable frames",
+      );
+      removeDir(dir);
+      return {
+        success: false,
+        note: `No alternate frames could be captured for timestamp ${timestamp}`,
+        frames: [],
+      };
+    }
+
+    return { success: true, frames };
+  } catch (err) {
+    // The CODE only, never the error object. A non-zero-exit child arrives with
+    // its captured stderr attached and this repo's pino puts the whole thing on
+    // one line, which would publish bytes derived from a PM's uploaded file into
+    // the logs. frame-extractor.ts makes the same choice for the same reason.
+    logger.debug(
+      { code: (err as NodeJS.ErrnoException)?.code, timestamp },
+      "strip extraction failed",
+    );
+    if (created) removeDir(dir);
+    return {
+      success: false,
+      note: `Alternate frame capture failed for timestamp ${timestamp}`,
+      frames: [],
+    };
+  }
+}
+
+/** Cleanup that can never turn a returned failure into a thrown one. */
+function removeDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (cleanupErr) {
+    logger.debug({ cleanupErr, dir }, "could not remove a strip directory");
+  }
+}
