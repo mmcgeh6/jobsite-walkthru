@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -9,6 +9,9 @@ import {
   GeminiReportResultSchema,
   GeminiFindingSchema,
   RESPONSE_SCHEMA,
+  POLL_TIMEOUT_MS,
+  POLL_INTERVAL_MS,
+  CLEANUP_TIMEOUT_MS,
 } from "./gemini";
 
 // The Gemini SDK, stubbed for the whole file.
@@ -30,6 +33,19 @@ vi.mock("@google/genai", () => ({
     models: { generateContent: genai.generateContent },
   })),
 }));
+
+// The logger is stubbed for ONE reason: the cleanup wraps its own warn call in
+// a second try/catch, and that guard is unreachable from a suite that cannot
+// make logging fail. Measured before this stub existed: deleting the inner
+// try/catch left all tests green, so the comment calling it load-bearing was
+// the only thing asserting it.
+const log = vi.hoisted(() => ({
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+
+vi.mock("./logger", () => ({ logger: log }));
 
 // A recording pass-through over the four fs entry points that can pull a whole
 // file into memory. Everything else in fs is the real thing.
@@ -115,9 +131,11 @@ vi.mock("node:fs", fsReads.factory);
 vi.mock("fs/promises", fsReads.promisesFactory);
 vi.mock("node:fs/promises", fsReads.promisesFactory);
 
-// resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts. The
-// rest of the module (analyzeVideo) uploads to the Gemini Files API and polls
-// for minutes, so it is deliberately not exercised here — see plans/004.
+// resolveVideoMimeType and toDisplayName are the pure seams in gemini.ts.
+// analyzeVideo IS exercised, in the two blocks near the end of this file: the
+// SDK is stubbed at file scope, and the ten minute poll is reached with fake
+// timers rather than waited out. An earlier version of this comment said the
+// opposite, and pointed at a planning directory this repository does not track.
 describe("resolveVideoMimeType", () => {
   it("passes video/mp4 through unchanged (the common case)", () => {
     expect(resolveVideoMimeType("video/mp4")).toBe("video/mp4");
@@ -540,5 +558,319 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+/**
+ * THE UPLOADED FILE IS DELETED ON EVERY EXIT, not just the happy one.
+ *
+ * `analyzeVideo` uploads a walkthrough to Gemini and then has four ways to
+ * leave before the old cleanup line was reached: the file reports FAILED, the
+ * poll passes its budget, a poll request errors, or `generateContent` itself
+ * throws. None of them deleted anything, so the video stayed on the client's
+ * Google account with nothing pointing at it. The comment above the old delete
+ * claimed it ran "before any throw below", which was true only of the throws
+ * that parse the response.
+ *
+ * Every test here asserts the CALL COUNT, never merely that delete happened.
+ * Cleanup that runs twice is its own defect: the second call 404s against an
+ * already-deleted name, and a warn-and-continue handler makes that invisible.
+ *
+ * The failure-path tests also assert the ORIGINAL error survives. A `finally`
+ * that throws replaces the error the caller was given, and `job-runner.ts`
+ * maps a throw to one fixed message, so a swallowed cause would be untraceable
+ * from production.
+ *
+ * THREE OF THESE DO NOT FALSIFY THIS FIX AND ARE STILL WORTH KEEPING. Measured
+ * by restoring the pre-fix shape, an empty `finally` with one delete after it:
+ * six tests go red, and three of the ones that stay green are failure tests.
+ * The empty response and the unparseable response both happen after the old
+ * cleanup line, and the delete-failure test never depended on which exit was
+ * taken. They are here as regression guards, so a later rearrangement cannot
+ * quietly move them to the wrong side of the delete, and they are labelled
+ * rather than counted as new coverage.
+ *
+ * Re-measure this number when adding a test here. It has already been wrong
+ * once, for the ordinary reason that tests were added after it was counted.
+ *
+ * The title says cleaning up, not "the file never outlives the call", because
+ * the code cannot promise the second thing: a delete the API rejects is logged
+ * and abandoned. What is guaranteed is that the call is always made.
+ */
+describe("analyzeVideo: cleaning up the uploaded file", () => {
+  const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
+  const input = {
+    videoPath: VIDEO_PATH,
+    mimeType: "video/mp4",
+    displayName: "walkthrough.mp4",
+  };
+
+  // A test TIMEOUT skips the failing test's own `finally`, and a timeout is the
+  // fake-timer test's natural failure mode, so restoring real timers there is
+  // not enough on its own: the rest of the file would run on a frozen clock.
+  afterEach(() => {
+    vi.useRealTimers();
+    // `vi.clearAllMocks()` clears call history and LEAVES IMPLEMENTATIONS in
+    // place, and this package configures no automatic reset. Measured before
+    // this line existed: the throwing logger installed by the last test in this
+    // block was still throwing in the tests after it, which turned one of them
+    // into a copy of its neighbour and made a mutation look like it broke two
+    // guards when it broke one.
+    log.warn.mockReset();
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fsReads.calls.length = 0;
+    genai.upload.mockResolvedValue({ name: "files/abc123" });
+    genai.get.mockResolvedValue({
+      state: "ACTIVE",
+      uri: "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+    });
+    genai.generateContent.mockResolvedValue({
+      text: JSON.stringify(validResponse),
+    });
+    genai.delete.mockResolvedValue(undefined);
+  });
+
+  // The control. Without it, every assertion below is satisfied by a function
+  // that deletes unconditionally at the top and never analyses anything.
+  it("deletes it exactly once when everything works, and only after the analysis", async () => {
+    await analyzeVideo(input);
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+    expect(genai.delete).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "files/abc123" }),
+    );
+
+    // THE DEADLINE IS NOT DECORATION. The SDK installs an AbortController only
+    // when a signal or a timeout is supplied, and this client is built with
+    // neither, so without this argument the cleanup is an unbounded fetch that
+    // can suspend the `finally` and stop the caller's error being delivered at
+    // all. Nothing else here would notice its removal.
+    const [deleteArgs] = genai.delete.mock.calls[0] as [
+      { config?: { abortSignal?: AbortSignal } },
+    ];
+    expect(deleteArgs.config?.abortSignal).toBeInstanceOf(AbortSignal);
+
+    // AND ITS VALUE, because the line above pins only that a signal exists.
+    // `AbortSignal.timeout` builds on a Node timer that this suite's fake
+    // timers do not patch, so the deadline cannot be advanced and observed
+    // here; asserting the number is what is left. Probed with only the
+    // instanceof check present: raising the deadline to ten MINUTES passed the
+    // whole file, which restores the hazard the constant exists to remove,
+    // since job concurrency is 1 and one stalled cleanup holds the queue.
+    expect(CLEANUP_TIMEOUT_MS).toBe(10_000);
+
+    // ORDER, not just occurrence. Every other assertion in this block is
+    // satisfied by an implementation that deletes the moment the upload
+    // returns and then analyses a file it has already thrown away, because
+    // these mocks answer happily either way and only the real Gemini would
+    // refuse. Without this the whole block is a count of calls, not a
+    // description of a working function.
+    const [deletedAt] = genai.delete.mock.invocationCallOrder;
+    const [analysedAt] = genai.generateContent.mock.invocationCallOrder;
+    const [polledAt] = genai.get.mock.invocationCallOrder;
+    expect(polledAt).toBeLessThan(analysedAt);
+    expect(analysedAt).toBeLessThan(deletedAt);
+  });
+
+  it("deletes it when Gemini reports the file FAILED", async () => {
+    genai.get.mockResolvedValue({ state: "FAILED" });
+
+    await expect(analyzeVideo(input)).rejects.toThrow(
+      /Gemini file processing failed/,
+    );
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+    expect(genai.delete).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "files/abc123" }),
+    );
+  });
+
+  // The branch that needed fake timers to reach at all. The budget is ten
+  // minutes of wall clock, so this is the one exit no real-time test can visit,
+  // and it is what a large walkthrough stuck in PROCESSING does.
+  it("deletes it when the poll passes its budget", async () => {
+    genai.get.mockResolvedValue({ state: "PROCESSING" });
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toThrow(/Timed out/);
+      // DERIVED from the budget, never restated. Probed with the number written
+      // out here instead: lowering the cap in the module passes this test, and
+      // a one minute cap throws away every walkthrough that needs longer than a
+      // minute to process. Two more intervals so the loop reaches its own check.
+      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS + POLL_INTERVAL_MS * 2);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+    expect(genai.generateContent).not.toHaveBeenCalled();
+  });
+
+  // A poll REQUEST that errors, as opposed to a poll that reports failure.
+  // Distinct code path: this one throws out of the SDK call itself.
+  // THE BUDGET'S VALUE, which the test above cannot reach. Deriving the advance
+  // from POLL_TIMEOUT_MS is what makes that test about the MECHANISM, and the
+  // same derivation is exactly why it cannot see the number: it advances past
+  // whatever the budget happens to be, so every value passes. Both directions
+  // were probed against the derived test and both stayed green.
+  //
+  // The number is a product decision rather than an implementation detail. Too
+  // low throws away the large walkthroughs the budget exists for, and Gemini
+  // needing several minutes on a long video is the ordinary case, not the edge.
+  // Too high holds a concurrency-1 queue behind one stuck file. Change it on
+  // purpose, with this line, and update ADR 0001 to match.
+  it("waits ten minutes for a video to finish processing, and asks every three seconds", () => {
+    expect(POLL_TIMEOUT_MS).toBe(10 * 60 * 1000);
+    expect(POLL_INTERVAL_MS).toBe(3000);
+  });
+
+  it("deletes it when a poll request errors", async () => {
+    genai.get.mockRejectedValue(new Error("network reset"));
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/network reset/);
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // The exit the original fix missed: `generateContent` itself throwing, after
+  // the file has already been through processing.
+  it("deletes it when the analysis call itself throws", async () => {
+    genai.generateContent.mockRejectedValue(new Error("model overloaded"));
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/model overloaded/);
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // Pre-existing coverage, not a path this fix opened: the old cleanup line
+  // already ran before this throw. Kept so a rearrangement cannot move it.
+  it("deletes it when the model returns an empty response", async () => {
+    genai.generateContent.mockResolvedValue({ text: "" });
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/Empty response/);
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // Pre-existing coverage, for the same reason as the test above it.
+  it("deletes it when the model returns something that is not JSON", async () => {
+    genai.generateContent.mockResolvedValue({ text: "I'm sorry Dave" });
+
+    // Named, not a bare toThrow(): a failure that never reaches the parse
+    // branch would satisfy the assertion this test exists to distinguish
+    // itself from.
+    await expect(analyzeVideo(input)).rejects.toThrow(
+      /Gemini returned a malformed response/,
+    );
+
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // Cleanup is best-effort by design: a report that was successfully analysed
+  // must not be thrown away because a delete call failed afterwards.
+  it("still returns the report when the delete fails", async () => {
+    genai.delete.mockRejectedValue(new Error("500 from the files API"));
+
+    await expect(analyzeVideo(input)).resolves.toMatchObject({
+      findings: expect.any(Array),
+    });
+    // Not retried. There is no retry budget on this path, and a silent retry
+    // loop inside a `finally` would delay every failing report.
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // THE ORDERING PROPERTY. A `finally` whose own failure escapes replaces the
+  // caller's error with a cleanup error, and the real cause is gone.
+  // THE CLEANUP IS AWAITED, not fired and forgotten. Measured: replacing the
+  // `await` in the finally with `void ai.files.delete(...).catch(() => {})`
+  // left every other test in this block green, because a call count and an
+  // invocation order both record the synchronous call and say nothing about
+  // whether it completed. Under the job runner that implementation lets the
+  // process move on before the request has been sent, which is how a call that
+  // is "always made" still never reaches Google.
+  it("does not settle until the delete has finished", async () => {
+    let releaseDelete!: () => void;
+    let announceDeleteReached!: () => void;
+    const deleteReached = new Promise<void>(
+      (resolve) => (announceDeleteReached = resolve),
+    );
+    genai.delete.mockImplementation(() => {
+      announceDeleteReached();
+      return new Promise<void>((resolve) => (releaseDelete = resolve));
+    });
+
+    let settled = false;
+    const call = analyzeVideo(input).then((r) => {
+      settled = true;
+      return r;
+    });
+
+    // Wait until execution is actually inside the finally. Draining a fixed
+    // number of microtasks is not enough: the upload, the poll and the
+    // analysis are all awaited before the cleanup is reached.
+    await deleteReached;
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+
+    // NOW drain. A fire-and-forget cleanup runs the rest of the function and
+    // settles the promise here, with the delete still in flight.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    releaseDelete();
+    await expect(call).resolves.toMatchObject({ findings: expect.any(Array) });
+  });
+
+  // THE UPLOAD ITSELF FAILING IS NOT A LEAK. Nothing was created, so nothing is
+  // deleted, and the reason the caller is given is the upload's own.
+  //
+  // Read with the source comment about where the try begins. This test does NOT
+  // detect the upload being moved inside the try: probed, that mutant keeps
+  // every assertion here green, because the undefined dereference lands in the
+  // delete's own catch and the original error still propagates. It is caught by
+  // reading, not by this file, and the comment there says so rather than
+  // claiming a guard that does not exist.
+  it("deletes nothing when the upload itself fails, and still reports why", async () => {
+    genai.upload.mockRejectedValue(new Error("upload refused"));
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/upload refused/);
+
+    expect(genai.delete).not.toHaveBeenCalled();
+    expect(genai.get).not.toHaveBeenCalled();
+  });
+
+  // The guard inside the guard. The cleanup catches a failed delete and logs
+  // it, and that LOG is itself wrapped, because a logger whose destination has
+  // gone throws from inside the catch and the escaping error would replace the
+  // caller's. Measured: with the inner wrap removed this is the only red test.
+  it("reports the original failure even when the cleanup logger throws", async () => {
+    genai.generateContent.mockRejectedValue(new Error("model overloaded"));
+    genai.delete.mockRejectedValue(new Error("500 from the files API"));
+    // Once, not permanently: see the afterEach above for what a sticky
+    // implementation did to the rest of this block.
+    log.warn.mockImplementationOnce(() => {
+      throw new Error("log destination closed");
+    });
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/model overloaded/);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the original failure, not the cleanup failure", async () => {
+    genai.generateContent.mockRejectedValue(new Error("model overloaded"));
+    genai.delete.mockRejectedValue(new Error("500 from the files API"));
+
+    await expect(analyzeVideo(input)).rejects.toThrow(/model overloaded/);
+    // Without this the test passes against the code this card fixes: there,
+    // the analysis throws before the cleanup line is reached, so no cleanup
+    // error exists to mask the original one and the assertion above is
+    // satisfied by never having tried.
+    expect(genai.delete).toHaveBeenCalledTimes(1);
   });
 });
