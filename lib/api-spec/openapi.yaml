@@ -1543,13 +1543,15 @@ paths:
       tags: [reports]
       summary: One alternate frame at strip size, as JPEG
       description: >
-        The rail-sized copy the strip renders. Its height is capped rather than
-        fixed, since a source shorter than the cap keeps its own, so it costs
-        roughly the same whatever the source resolution, which is the property
-        that keeps opening a picker affordable on a jobsite connection
-        regardless of what the project manager filmed with. Measured against
-        real 1080x1920 walkthrough frames, a ten frame strip is about 281KB of
-        these. That figure describes strips extracted since the cap was last
+        The rail-sized copy the strip renders. Its HEIGHT is capped, rather
+        than fixed, since a source shorter than the cap keeps its own. Capping
+        the height is what keeps opening a picker affordable on a jobsite
+        connection whatever the project manager filmed at: a 4K walkthrough and
+        a 1080p one cost the same here. It does NOT make every walkthrough cost
+        the same, because a landscape frame scaled to a given height is wider
+        than a portrait one, so a landscape strip runs several times larger.
+        Measured against real 1080x1920 portrait walkthrough frames, a ten frame
+        strip is about 281KB of these. That figure describes strips extracted since the cap was last
         lowered; strips taken before it keep their larger thumbnails until they
         age out, so a client may see either.
 

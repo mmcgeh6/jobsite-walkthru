@@ -372,10 +372,11 @@ export const findingFrameCandidatesTable = pgTable(
     frameIndex: integer("frame_index").notNull(),
     // Full resolution, for the swap. The PDF embeds this one.
     path: text("path").notNull(),
-    // Rail-sized, for the strip. Capped by `STRIP_THUMB_HEIGHT`, so it costs
-    // roughly the same whatever the source resolution: that independence is what
-    // keeps storage the same whether the PM filmed at 1080p or 4K, and keeps a
-    // whole strip of them inside a jobsite connection.
+    // Rail-sized, for the strip. HEIGHT is capped by `STRIP_THUMB_HEIGHT`, so
+    // storage is the same whether the PM filmed at 1080p or 4K, which is what
+    // keeps a whole strip inside a jobsite connection. Independent of
+    // resolution, not of orientation: a landscape frame scaled to that height
+    // is wider than a portrait one and costs several times more.
     thumbPath: text("thumb_path").notNull(),
     // Offset into the walkthrough video, in MILLISECONDS.
     //
