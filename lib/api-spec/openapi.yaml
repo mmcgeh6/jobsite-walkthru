@@ -3089,21 +3089,30 @@ components:
             screenshot at all, where there is genuinely nothing to go back to.
             Without this field the surface offered a control that always failed
             for exactly those findings.
-      # `reason` is present EXACTLY when `available` is false, and the schema
-      # says so rather than leaving it to prose. Without the branches a generated
-      # client types `reason` as optional on both arms, so a surface reading it
-      # on an unavailable finding has to handle an undefined that cannot occur,
-      # and one forgetting to read it on the available arm compiles fine. The
-      # TypeScript union in `frame-availability.ts` already carries this; the
-      # contract is the half other people read.
+      # `reason` AND `can_restore` are present EXACTLY when `available` is false,
+      # and the schema says so rather than leaving it to prose. `can_restore` was
+      # added to both branches with the picker: a field added to the properties
+      # and not to the branches is optional on both arms, which is precisely what
+      # the branches exist to prevent.
+      #
+      # WHAT THIS DOES AND DOES NOT BUY, corrected after reading the output
+      # rather than assuming it. It makes the document self-consistent, so a
+      # VALIDATING reader enforces the pairing. It does NOT tighten the
+      # generated TypeScript: orval emits both fields as optional on both arms
+      # regardless, which is measurable in `api.schemas.ts` today. An earlier
+      # version of this comment credited the branches with a generated-client
+      # guarantee they do not deliver. The union in `frame-availability.ts` is
+      # what carries that guarantee on our side of the wire.
       oneOf:
         - required: [available, count]
           properties:
             available:
               const: true
           not:
-            required: [reason]
-        - required: [available, count, reason]
+            anyOf:
+              - required: [reason]
+              - required: [can_restore]
+        - required: [available, count, reason, can_restore]
           properties:
             available:
               const: false

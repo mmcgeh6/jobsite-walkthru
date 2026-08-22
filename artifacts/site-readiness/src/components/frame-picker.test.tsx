@@ -653,6 +653,65 @@ describe("putting the original back", () => {
     expect(busy).toHaveAttribute("aria-disabled", "true");
   });
 
+  // THE SAME FAILURE THE PICKER SOLVES, on the control that undoes it. A
+  // successful restore clears the recorded original, so `can_restore` goes
+  // false and this component returns null: the button holding focus unmounts
+  // and focus lands on `body` with nothing announced. The outcome line is
+  // rendered by the branch that replaces it.
+  it("announces the outcome and takes focus once the control is gone", async () => {
+    const fetchStub = stubFetch(() => jsonResponse(REPORT));
+
+    function Harness() {
+      const [done, setDone] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setDone(true)}>
+            server answered
+          </button>
+          <RestoreOriginalFrame
+            report={done ? { ...REPORT, revision: 6 } : REPORT}
+            finding={
+              done
+                ? finding({
+                    frames: {
+                      available: false,
+                      count: 0,
+                      reason: "chosen",
+                      can_restore: false,
+                    },
+                  } as never)
+                : chosenFinding()
+            }
+          />
+        </>
+      );
+    }
+    renderSignedIn(<Harness />);
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+    await waitFor(() => expect(fetchStub.callsTo(CHOOSE_URL)).toHaveLength(1));
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /server answered/i }),
+    );
+
+    const outcome = await screen.findByRole("status");
+    expect(outcome).toHaveTextContent(/original picture is back/i);
+    await waitFor(() => expect(outcome).toHaveFocus());
+    // The control it replaced is genuinely gone, so this cannot pass by
+    // accident on the old behaviour.
+    expect(
+      screen.queryByRole("button", { name: /put the original picture back/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it("renders nothing on a finding that was never changed", () => {
     stubFetch(() => jsonResponse({}));
     const { container } = renderSignedIn(

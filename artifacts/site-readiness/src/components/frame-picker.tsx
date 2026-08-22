@@ -719,6 +719,11 @@ export function RestoreOriginalFrame({
   // gives: the report can refetch between the two taps.
   const [confirming, setConfirming] = useState<number | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  // The revision the outcome describes, keyed for the same reason the picker's
+  // is: a boolean is never false again, so the line would outlive its own
+  // change.
+  const [restoredAt, setRestoredAt] = useState<number | null>(null);
+  const outcomeRef = useRef<HTMLParagraphElement>(null);
   const queryClient = useQueryClient();
   const restore = useChooseFindingFrame({
     mutation: {
@@ -730,6 +735,25 @@ export function RestoreOriginalFrame({
     },
   });
 
+  // Fired after the render that removed the control, which is why it is an
+  // effect: at the moment the mutation resolves the line below does not exist.
+  useEffect(() => {
+    if (restoredAt !== null) outcomeRef.current?.focus();
+  }, [restoredAt, finding.frames]);
+
+  // Rendered even once the control is gone, which is the point: it is the only
+  // thing left to announce the outcome and the only thing left to hold focus.
+  const outcome = restoredAt !== null && (
+    <p
+      ref={outcomeRef}
+      tabIndex={-1}
+      role="status"
+      className="mt-2 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      The original picture is back for “{finding.title}”.
+    </p>
+  );
+
   if (
     finding.frames?.available !== false ||
     // GATED ON `can_restore`, not on the reason. The reason stays `chosen`
@@ -740,7 +764,7 @@ export function RestoreOriginalFrame({
     // every tap would 404.
     !finding.frames.can_restore
   ) {
-    return null;
+    return outcome || null;
   }
 
   return (
@@ -784,7 +808,16 @@ export function RestoreOriginalFrame({
                 setConfirming(null);
                 setFailed(failureMessage(err));
               },
-              onSuccess: () => setConfirming(null),
+              onSuccess: () => {
+                setConfirming(null);
+                // NOT a focus() call here. A successful restore clears
+                // `original_screenshot_path`, so `can_restore` goes false and
+                // this component returns null on the very next render: the
+                // button holding focus unmounts and focus lands on `body`, with
+                // nothing announced. The effect below focuses the line that
+                // REPLACES it, once that line exists.
+                setRestoredAt(report.revision);
+              },
             },
           );
         }}
