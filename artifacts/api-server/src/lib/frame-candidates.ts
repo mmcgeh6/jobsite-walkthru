@@ -201,6 +201,12 @@ export interface ChooseArgs {
    */
   copyFrame: (from: string, to: string) => Promise<void>;
   /**
+   * Answers whether a path this module is about to write is inside the
+   * screenshots tree. Injected, like `copyFrame`, so this module keeps taking
+   * no dependency on where that tree is.
+   */
+  withinRoot: (candidate: string) => Promise<boolean>;
+  /**
    * Removes a frame this call wrote, when the write that follows it fails.
    * Optional so a test can leave it out and see the copy stand.
    */
@@ -372,8 +378,28 @@ export async function chooseCandidate(
   //    ever, and the database would say no choice happened while the filesystem
   //    made that choice impossible. Removing it here covers the rollback; the
   //    reader below covers a process that died before it could.
-  const dir = path.dirname(target.screenshotPath ?? target.path);
-  const newPath = path.join(dir, chosenScreenshotName(target.id));
+  //    THE REPORT DIRECTORY, derived from the STRIP's parent and never from the
+  //    finding's own screenshot.
+  //
+  //    `screenshotPath` is null on a finding whose extraction failed, which is
+  //    a real state with its own reason in the availability enum. Falling back
+  //    to the candidate's own directory put the adopted frame INSIDE
+  //    `strip_<n>/`, which the route removes seconds later: the finding would
+  //    then point at a file that had just been deleted, with every row
+  //    reclaimed so no strip could be offered again and no original recorded to
+  //    restore. The strip's parent is the report directory in every case,
+  //    including that one.
+  const stripDir = path.dirname(target.path);
+  const reportDir = path.dirname(stripDir);
+  const newPath = path.join(reportDir, chosenScreenshotName(target.id));
+
+  //    Containment, before the write rather than after it. Every other path in
+  //    this feature is checked and this one was not, which made it the way
+  //    round the guard: a stored candidate path that had left the tree would
+  //    have written a screenshot outside it and then pointed a finding at it.
+  const allowed = await args.withinRoot(newPath);
+  if (!allowed) return { ok: false, kind: "not_found" };
+
   await args.copyFrame(target.path, newPath);
 
   try {
@@ -397,7 +423,7 @@ export async function chooseCandidate(
     repeat: false,
     newScreenshotPath: newPath,
     previousScreenshotPath: target.screenshotPath,
-    stripDir: path.dirname(target.path),
+    stripDir,
   };
 }
 

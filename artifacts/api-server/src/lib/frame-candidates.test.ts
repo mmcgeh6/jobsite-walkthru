@@ -131,7 +131,11 @@ const copyFrame = async (from: string, to: string) => {
 
 beforeEach(() => {
   copied.length = 0;
+  rootAllows = true;
 });
+
+/** True unless a test says otherwise, so containment is exercised explicitly. */
+let rootAllows = true;
 
 const ARGS = {
   reportId: 7,
@@ -141,6 +145,7 @@ const ARGS = {
   userId: 99,
   now: NOW,
   copyFrame,
+  withinRoot: async () => rootAllows,
 };
 
 describe("naming the adopted frame", () => {
@@ -349,6 +354,41 @@ describe("adopting a candidate", () => {
     ]);
   });
 
+  // THE DESTINATION IS THE REPORT DIRECTORY, never the strip. Writing it beside
+  // the candidate put the adopted frame inside `strip_<n>/`, which the route
+  // removes seconds later, and the finding then pointed at a file that had just
+  // been deleted. Reachable on any finding whose extraction failed, because
+  // those carry a null screenshot and the old code fell back to the candidate's
+  // own directory.
+  it("writes to the report directory even when the finding has no screenshot", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotPath: null })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    expect(out).toMatchObject({ ok: true });
+    const [, destination] = copied[0];
+    expect(destination).toBe(
+      path.join("/data/screenshots/report_a", chosenScreenshotName(42)),
+    );
+    // And specifically NOT inside the directory the caller is about to purge.
+    if (out.ok)
+      expect(destination.startsWith(out.stripDir + path.sep)).toBe(false);
+  });
+
+  it("refuses a destination outside the screenshots tree, before writing it", async () => {
+    const r = recorder();
+    r.selectRows = [row()];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+    rootAllows = false;
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    expect(out).toEqual({ ok: false, kind: "not_found" });
+    expect(copied).toEqual([]);
+  });
+
   describe("refusals, and none of them writes anything", () => {
     async function refusal(
       rows: CandidateRow[],
@@ -369,11 +409,25 @@ describe("adopting a candidate", () => {
       expect(copied).toEqual([]);
     });
 
+    // The recorder answers every select from one list, so an empty list is
+    // consumed by the REPORT LOCK and this case would prove nothing about the
+    // candidate query. A row shaped like neither is what separates them: the
+    // lock accepts it, and the claim then finds no frame at the index.
     it("refuses a finding with no candidates at all", async () => {
-      const { out, r } = await refusal([]);
+      const r = recorder();
+      r.selectRows = [{ id: 7 }] as unknown as CandidateRow[];
+      const out = await chooseCandidate(r.db, ARGS);
       expect(out).toEqual({ ok: false, kind: "not_found" });
       expect(r.sets).toEqual([]);
       expect(copied).toEqual([]);
+    });
+
+    it("refuses when the report itself is gone", async () => {
+      const r = recorder();
+      r.selectRows = [];
+      const out = await chooseCandidate(r.db, ARGS);
+      expect(out).toEqual({ ok: false, kind: "not_found" });
+      expect(r.sets).toEqual([]);
     });
 
     it("refuses a reclaimed row as gone, not as missing", async () => {

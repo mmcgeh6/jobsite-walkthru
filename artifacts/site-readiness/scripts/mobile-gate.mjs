@@ -4534,23 +4534,39 @@ console.log("\n-- the frame picker --");
     `(${tiles.length})`,
   );
 
-  const boxes = await Promise.all(tiles.map((t) => t.boundingBox()));
-  const smallest = Math.min(...boxes.map((b) => Math.min(b.width, b.height)));
+  // GUARDED, because `boundingBox()` answers null for a node that is not
+  // rendered, and a null here would throw a TypeError out of the gate: the run
+  // would die rather than report, which reads as a broken script rather than as
+  // a missing control.
+  const boxes = (await Promise.all(tiles.map((t) => t.boundingBox()))).filter(
+    (b) => b !== null,
+  );
+  const measured = boxes.length === tiles.length && boxes.length >= 2;
+  check(
+    "every frame in the rail was actually laid out",
+    measured,
+    `(${boxes.length} of ${tiles.length} measurable)`,
+  );
+  const smallest = measured
+    ? Math.min(...boxes.map((b) => Math.min(b.width, b.height)))
+    : null;
   check(
     "every frame in the rail is a full target",
-    smallest >= MIN_TOUCH_TARGET_PX,
-    `(smallest side ${Math.round(smallest)}px)`,
+    smallest !== null && smallest >= MIN_TOUCH_TARGET_PX,
+    smallest === null
+      ? "(not measured)"
+      : `(smallest side ${Math.round(smallest)}px)`,
   );
 
   // PITCH ON THE HORIZONTAL AXIS. The repo's documented separation rule was
   // written for dropdown ROWS and works by targeting a row that follows a row,
   // on the vertical axis. Nothing said it transferred, so it is measured rather
   // than assumed.
-  const gap = boxes[1].x - (boxes[0].x + boxes[0].width);
+  const gap = measured ? boxes[1].x - (boxes[0].x + boxes[0].width) : null;
   check(
     "adjacent frames are separated, so a thumb cannot hit both",
-    gap >= 8,
-    `(${Math.round(gap)}px between them)`,
+    gap !== null && gap >= 8,
+    gap === null ? "(not measured)" : `(${Math.round(gap)}px between them)`,
   );
 
   // The preview is the instrument the decision is made from. A rail-sized

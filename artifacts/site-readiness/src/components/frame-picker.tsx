@@ -320,21 +320,33 @@ export function FramePicker({
                   mean picking a frame whose subject the delivered document then
                   cuts off. */}
               <div className="relative bg-black min-h-[220px] flex items-center justify-center">
-                <img
-                  src={
-                    showingCurrent || !current
-                      ? (finding.screenshot_url ?? "")
-                      : current.full_url
-                  }
-                  alt={
-                    showingCurrent || !current
-                      ? "The picture this finding shows now"
-                      : `Frame at ${offsetLabel(current.relative_ms)}`
-                  }
-                  width={1280}
-                  height={720}
-                  className="max-h-[45vh] w-full object-contain"
-                />
+                {/* NEVER `src=""`. A browser resolves an empty src to the
+                    current document, fetches the HTML a second time, fails to
+                    decode it and paints a broken image, while the alt text goes
+                    on claiming a picture is there. A finding whose extraction
+                    failed has no screenshot at all, and that is a real state
+                    with its own reason in the availability enum. */}
+                {showingCurrent && !finding.screenshot_url ? (
+                  <p className="text-xs text-white p-6 text-center">
+                    This finding has no picture yet.
+                  </p>
+                ) : (
+                  <img
+                    src={
+                      showingCurrent || !current
+                        ? (finding.screenshot_url as string)
+                        : current.full_url
+                    }
+                    alt={
+                      showingCurrent || !current
+                        ? "The picture this finding shows now"
+                        : `Frame at ${offsetLabel(current.relative_ms)}`
+                    }
+                    width={1280}
+                    height={720}
+                    className="max-h-[45vh] w-full object-contain"
+                  />
+                )}
                 <span className="absolute top-2 left-2 bg-black/80 text-white font-mono text-[10px] uppercase px-2 py-1">
                   {showingCurrent || !current ? "Now" : "Selected"}
                 </span>
@@ -348,14 +360,30 @@ export function FramePicker({
                   There is no crossfade, under any motion preference: a fade
                   makes two frames look more alike than they are, which is the
                   opposite of what a comparison needs. */}
+              {selected === null && (
+                <p className="text-xs">
+                  Pick a frame below to see it at full size and compare it with
+                  the picture this finding shows now.
+                </p>
+              )}
+
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-h-11 w-full"
+                className={`min-h-11 w-full ${
+                  !current ? "pointer-events-none opacity-50" : ""
+                }`}
                 aria-pressed={showingCurrent}
-                disabled={!current}
-                onClick={() => setShowingCurrent((s) => !s)}
+                aria-disabled={!current}
+                onClick={() => {
+                  // The refusal in the handler, matching this app's convention:
+                  // `pointer-events-none` stops a tap and this stops the
+                  // keyboard, because `aria-disabled` is advice to assistive
+                  // technology and blocks nothing on its own.
+                  if (!current) return;
+                  setShowingCurrent((s) => !s);
+                }}
               >
                 {/* A STABLE LABEL. A toggle whose text changes with its own
                     state is announced as a different control each time it is
@@ -433,7 +461,7 @@ export function FramePicker({
                         setShowingCurrent(false);
                         setConfirming(null);
                       }}
-                      className={`flex-shrink-0 min-h-11 min-w-11 w-[104px] border-2 p-0 ${
+                      className={`flex-shrink-0 min-h-11 min-w-11 w-[104px] touch-manipulation border-2 p-0 ${
                         isSelected ? "border-primary" : "border-transparent"
                       }`}
                       aria-label={`Frame ${f.frame_index}, ${offsetLabel(

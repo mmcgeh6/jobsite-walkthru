@@ -487,6 +487,19 @@ describe("choosing a frame", () => {
     returningResults = [[{ id: 7 }], [{ id: 42 }]];
   }
 
+  it.each([0, -5, 2.5])(
+    "refuses frame_index %s the same way the URL does",
+    async (bad) => {
+      const res = await request(app)
+        .post("/api/reports/7/findings/11/frame")
+        .send({ frame_index: bad, expected_revision: 4 });
+      // 400, not 404. A 1-based index has no zero, so sending one is malformed
+      // rather than missing, and /frames/0/image already answers 400.
+      expect(res.status).toBe(400);
+      expect(setValues).toEqual([]);
+    },
+  );
+
   it("refuses a body that asks for both, and one that asks for neither", async () => {
     for (const body of [
       { expected_revision: 4 },

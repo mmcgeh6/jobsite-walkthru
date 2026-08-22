@@ -2184,7 +2184,13 @@ router.post(
         return;
       }
 
-      if (adopting && !Number.isInteger(body.frame_index)) {
+      // THE SAME PARSER THE URL FORM USES. `Number.isInteger` alone accepts 0
+      // and negatives, which then reach the store and come back as 404: a
+      // caller is sent looking for a frame that cannot exist under a 1-based
+      // index, and the two spellings of the same value disagree about which
+      // status they answer. One parser, one contract.
+      const bodyIndex = adopting ? parseFrameIndex(body.frame_index) : null;
+      if (adopting && bodyIndex === null) {
         res.status(400).json({ error: "Invalid frame_index" });
         return;
       }
@@ -2210,9 +2216,17 @@ router.post(
           res.status(404).json({ error: "Nothing to restore" });
           return;
         }
-        const report = await buildReportResponse(reportId);
+        // Committed, so a failed read-back is not a failed restore. See the
+        // note on the adopt path below.
+        const report = await buildReportResponse(reportId).catch((err) => {
+          req.log.error(
+            { err },
+            "Restored the original but could not read the report back",
+          );
+          return null;
+        });
         if (!report) {
-          res.status(404).json({ error: "Report not found" });
+          res.status(200).json({ ok: true });
           return;
         }
         res.json(report);
@@ -2223,12 +2237,14 @@ router.post(
         chooseCandidate(tx, {
           reportId,
           findingId,
-          frameIndex: body.frame_index as number,
+          frameIndex: bodyIndex as number,
           expectedRevision: body.expected_revision,
           userId,
           now: new Date(),
           copyFrame: copyFrameExclusive,
           discardFrame,
+          withinRoot: async (candidate) =>
+            (await containedIn(SCREENSHOTS_DIR, candidate)).kind === "inside",
         }),
       );
 
@@ -2274,9 +2290,21 @@ router.post(
         }
       }
 
-      const report = await buildReportResponse(reportId);
+      // THE WRITE HAS COMMITTED BY HERE, so a failure reading the report back
+      // is not a failed choice. Answering 500 would tell a PM their change did
+      // not land when it did, and on a permanent action that is the worst
+      // available lie: the sensible response to it is to try again, and the
+      // retry is only harmless because the repeat branch exists. Same treatment
+      // the finding delete already gives its own read-back.
+      const report = await buildReportResponse(reportId).catch((err) => {
+        req.log.error(
+          { err },
+          "Chose a frame but could not read the report back",
+        );
+        return null;
+      });
       if (!report) {
-        res.status(404).json({ error: "Report not found" });
+        res.status(200).json({ ok: true });
         return;
       }
       res.json(report);

@@ -2967,6 +2967,14 @@ components:
 
     FrameChoiceInput:
       type: object
+      # Both guards, matching every other input schema in this document. The
+      # description below says a body with neither field is refused; without
+      # `additionalProperties` a typo such as `frame_indx` arrives as an EMPTY
+      # choice and is refused as ambiguous rather than as a misspelled key, and
+      # the caller is told the wrong thing about their own request. The runtime
+      # checks stay where they are: this is the declaration half.
+      additionalProperties: false
+      minProperties: 2
       description: >-
         Exactly one of `frame_index` and `restore_original` is meaningful.
         Sending both, or neither, is a 400 rather than a guess: this operation
