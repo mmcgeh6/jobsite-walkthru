@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
+import fsp from "fs/promises";
 import os from "os";
 import path from "path";
 import {
@@ -8,6 +9,7 @@ import {
   STRIP_SWEEP_INTERVAL_MS,
   WORKDIR_GRACE_MS,
   WORKDIR_NAME,
+  removeStripDirectory,
   sweepStripDirectories,
   type StripSweepDeps,
 } from "./frame-strip-retention";
@@ -407,5 +409,108 @@ describe("resilience", () => {
       removedWorkdirs: [],
       refused: [],
     });
+  });
+});
+
+describe("removing one strip directory", () => {
+  /**
+   * THE RECURSIVE REMOVER, which had no direct test at all.
+   *
+   * Its target is `path.dirname(row.path)` taken from a database column, and
+   * its own docblock says a malformed in-tree row could otherwise nominate an
+   * entire report directory. Only the success path was exercised, indirectly,
+   * by a route test; all three refusals could be deleted with the whole suite
+   * still green.
+   */
+  let root: string;
+
+  beforeEach(async () => {
+    root = await fsp.mkdtemp(path.join(os.tmpdir(), "strip-rm-"));
+  });
+
+  afterEach(async () => {
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  async function stripDir(name = "strip_3") {
+    const dir = path.join(root, "report_a", name);
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, "strip_001.jpg"), "bytes");
+    await fsp.writeFile(path.join(dir, "thumb_001.jpg"), "bytes");
+    return dir;
+  }
+
+  // The control. Without it every refusal below passes on a function that
+  // refuses everything, which is the shape this repository has shipped twice.
+  it("removes a real strip directory and its contents", async () => {
+    const dir = await stripDir();
+    expect(await removeStripDirectory(root, dir)).toEqual({ removed: true });
+    expect(fs.existsSync(dir)).toBe(false);
+    // And nothing above it went with it.
+    expect(fs.existsSync(path.join(root, "report_a"))).toBe(true);
+  });
+
+  // THE ONE THE DOCBLOCK IS ABOUT. A row one level shallower than the
+  // pipeline's layout would nominate the whole report directory.
+  it("refuses a directory whose name is not a strip", async () => {
+    const dir = path.join(root, "report_a");
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, "frame_1.jpg"), "the screenshot");
+
+    expect(await removeStripDirectory(root, dir)).toEqual({
+      removed: false,
+      reason: "not-a-strip-name",
+    });
+    expect(fs.existsSync(path.join(dir, "frame_1.jpg"))).toBe(true);
+  });
+
+  it("refuses a strip name that is a file rather than a directory", async () => {
+    await fsp.mkdir(path.join(root, "report_a"), { recursive: true });
+    const notADir = path.join(root, "report_a", "strip_3");
+    await fsp.writeFile(notADir, "not a directory");
+
+    expect(await removeStripDirectory(root, notADir)).toEqual({
+      removed: false,
+      reason: "not-a-directory",
+    });
+    expect(fs.existsSync(notADir)).toBe(true);
+  });
+
+  // `lstat`, not `stat`, and the assertion is on the TARGET surviving. `fs.rm`
+  // does not follow links either, so this is belt and braces, which is the
+  // right amount for a recursive remover.
+  it("refuses a symlink wearing a strip name, and leaves its target alone", async () => {
+    const victim = path.join(root, "report_victim");
+    await fsp.mkdir(victim, { recursive: true });
+    await fsp.writeFile(path.join(victim, "frame_1.jpg"), "somebody else's");
+    await fsp.mkdir(path.join(root, "report_a"), { recursive: true });
+    const link = path.join(root, "report_a", "strip_3");
+    await fsp.symlink(victim, link);
+
+    const out = await removeStripDirectory(root, link);
+    expect(out.removed).toBe(false);
+    expect(fs.existsSync(path.join(victim, "frame_1.jpg"))).toBe(true);
+  });
+
+  it("refuses a strip directory outside the root", async () => {
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "elsewhere-"));
+    const dir = path.join(outside, "strip_3");
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, "strip_001.jpg"), "bytes");
+
+    expect(await removeStripDirectory(root, dir)).toEqual({
+      removed: false,
+      reason: "outside",
+    });
+    expect(fs.existsSync(dir)).toBe(true);
+    await fsp.rm(outside, { recursive: true, force: true });
+  });
+
+  // A purge that arrives after the sweep already collected the directory is
+  // routine, not an error: the route logs everything except this.
+  it("reports an absent directory rather than failing", async () => {
+    expect(
+      await removeStripDirectory(root, path.join(root, "report_a", "strip_9")),
+    ).toEqual({ removed: false, reason: "absent" });
   });
 });

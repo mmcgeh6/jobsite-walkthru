@@ -617,8 +617,7 @@ describe("choosing a frame", () => {
 describe("restoring the original", () => {
   it("moves the pointer back and clears the column", async () => {
     // The finding read, one write, then the report response.
-    // lock, finding read, the pointer write, the chosen_at clear, then the
-    // report response.
+    // lock, finding read, the pointer write, then the report response.
     queryResults = chooseQueue(
       [
         {
@@ -627,7 +626,7 @@ describe("restoring the original", () => {
             "/data/uploads/screenshots/report_a/frame_2.jpg",
         },
       ],
-      2,
+      1,
     );
     returningResults = [[{ id: 7 }], [{ id: 42 }]];
 

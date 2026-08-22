@@ -467,6 +467,34 @@ describe("adopting a candidate", () => {
     });
   });
 
+  // THE CONDITIONAL STAMP'S REFUSAL, which no fixture reached. Every other case
+  // supplies a claim that wins or a bump that loses, so deleting the check
+  // entirely, and letting a losing racer fall through to the file copy and the
+  // pointer move, left the whole suite green. It is the guard the module calls
+  // the mutual exclusion.
+  //
+  // It must also ROLL BACK rather than return, because the revision bump has
+  // already written by then: returning would commit a revision increment for a
+  // choice that did not happen, rebuilding the PDF and re-delivering the report
+  // to the contractor with nothing changed.
+  it("refuses, and rolls back, when the claim loses the race", async () => {
+    const r = recorder();
+    r.selectRows = [row()];
+    // The bump wins, the stamp matches nothing.
+    r.returning = [[{ id: 7 }], []];
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    expect(out).toEqual({ ok: false, kind: "already_chosen" });
+    expect(copied).toEqual([]);
+    // The bump was attempted and the stamp was attempted; nothing after them
+    // ran, and the throw is what undoes the bump.
+    expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
+      "revision,updatedAt,updatedBy",
+      "chosenAt",
+    ]);
+  });
+
   // A RETRY, NOT A CHANGE. On a jobsite the request usually arrives and the
   // response is what gets lost. Answering 409 here would report a failure for an
   // operation that worked, on the one path where the PM cannot check by trying
@@ -572,12 +600,17 @@ describe("putting the original back", () => {
     expect(r.sets).toEqual([]);
   });
 
-  // WITHOUT THIS THE FINDING STAYS "chosen" FOR EVER. The rows keep their
-  // `chosen_at`, so the payload keeps reporting a replacement that has been
-  // undone, the surface keeps offering a restore that then 404s, and
-  // `chooseCandidate` reads the stale stamp as a live choice and answers 200 to
-  // a request that changes nothing.
-  it("clears the choice as well as the pointer", async () => {
+  // THE CHOICE RECORD IS DELIBERATELY LEFT ALONE, and an earlier version
+  // cleared it. Clearing read as "undo the choice" and undid three other things
+  // by accident: the finding fell back to `expired`, so the surface apologised
+  // for frames released after seven days one tap after the PM released them
+  // themselves; the only record that a choice was ever made was destroyed,
+  // which the column's own comment names as the drift measurement; and a lost
+  // response became unrecoverable, because the retry found nothing to restore.
+  //
+  // What says there is nothing left to put back is `original_screenshot_path`
+  // going null, which the payload carries as `can_restore`.
+  it("moves the pointer back without erasing the record of the choice", async () => {
     const r = recorder();
     r.selectRows = [
       {
@@ -597,9 +630,8 @@ describe("putting the original back", () => {
     expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
       "revision,updatedAt,updatedBy",
       "originalScreenshotPath,screenshotPath",
-      "chosenAt",
     ]);
-    expect(r.sets[2]).toEqual({ chosenAt: null });
+    expect(r.sets.some((x) => "chosenAt" in x)).toBe(false);
   });
 
   // The rows stay RECLAIMED, because the alternates really are gone. Clearing
@@ -617,6 +649,26 @@ describe("putting the original back", () => {
     });
 
     expect(r.sets.some((x) => "reclaimedAt" in x)).toBe(false);
+  });
+
+  // The report lock's own guard, which no fixture reached: every case seeded a
+  // finding row, so `lockReport` always found something. Deleting it lets a
+  // restore against a nonexistent report skip the lock and go straight to the
+  // finding read, breaking the one-order rule that keeps this from deadlocking
+  // against an ordinary edit.
+  it("refuses when the report itself is gone", async () => {
+    const r = recorder();
+    r.selectRows = [];
+
+    const out = await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+    });
+
+    expect(out).toEqual({ ok: false, kind: "not_found" });
+    expect(r.sets).toEqual([]);
   });
 
   it("refuses a stale revision and writes nothing to the finding", async () => {

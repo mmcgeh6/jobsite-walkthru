@@ -21,6 +21,7 @@ import {
   count,
   inArray,
   and,
+  or,
   ilike,
   isNull,
   sql,
@@ -773,6 +774,11 @@ async function buildReportResponse(reportId: number) {
           everHadFrames.has(f.id),
           f.source,
           chosenFindings.has(f.id),
+          // TRUTHY, not `!== null`, for the third time in this feature and
+          // for the same reason: a row whose column is absent answers true to
+          // `!== null`, and here that offers a PM a restore control that 404s
+          // on every tap.
+          Boolean(f.originalScreenshotPath),
         ),
       }),
     ),
@@ -1206,8 +1212,16 @@ router.delete(
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
                 .where(
+                  // `original_screenshot_path` is here for the same reason
+                  // `screenshot_path` is. After a PM replaces a picture it is
+                  // the ONLY column naming the frame the pipeline chose, and a
+                  // guard written to distrust the one-report-one-directory
+                  // convention cannot then trust it for a second path column
+                  // added later.
                   sql`(starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})
-                       OR ${findingsTable.screenshotPath} = ${directory})`,
+                       OR ${findingsTable.screenshotPath} = ${directory}
+                       OR starts_with(${findingsTable.originalScreenshotPath}, ${directory + path.sep})
+                       OR ${findingsTable.originalScreenshotPath} = ${directory})`,
                 )
                 .limit(1);
               return row !== undefined;
@@ -1221,7 +1235,12 @@ router.delete(
               const [finding] = await db
                 .select({ id: findingsTable.id })
                 .from(findingsTable)
-                .where(eq(findingsTable.screenshotPath, file))
+                .where(
+                  or(
+                    eq(findingsTable.screenshotPath, file),
+                    eq(findingsTable.originalScreenshotPath, file),
+                  ),
+                )
                 .limit(1);
               if (finding !== undefined) return true;
               const [report] = await db
@@ -1715,6 +1734,11 @@ router.delete(
               title: findingsTable.title,
               status: findingsTable.status,
               screenshotPath: findingsTable.screenshotPath,
+              // BOTH paths, because a finding can now own two files. Deleting
+              // one whose picture a PM replaced orphans the adopted frame AND
+              // the one the pipeline chose, and a record that names one of them
+              // is not the complete record the line below claims to be.
+              originalScreenshotPath: findingsTable.originalScreenshotPath,
             });
 
           // Rolls the parent bump back with it, exactly as the PATCH does. It
@@ -1758,6 +1782,7 @@ router.delete(
           deletedTitle: outcome.title,
           deletedStatus: outcome.status,
           orphanedScreenshot: outcome.screenshotPath,
+          orphanedOriginalScreenshot: outcome.originalScreenshotPath,
         },
         "deleted a finding",
       );
@@ -1986,6 +2011,13 @@ function streamHandle(
     }
     res.status(500).json({ error: "Failed to serve frame" });
   });
+  // DESTROYED WHEN THE RESPONSE CLOSES, and `pipe` does not do this for you.
+  // It unpipes on close and leaves the source paused, so a descriptor this
+  // route opened deliberately stays open until garbage collection. Eleven lazy
+  // thumbnails cancelling as a strip scrolls, on a connection that drops, is
+  // the ordinary case rather than the adversarial one, and the ceiling is
+  // EMFILE for the whole process.
+  res.on("close", () => stream.destroy());
   stream.pipe(res);
 }
 
@@ -2226,7 +2258,10 @@ router.post(
           return null;
         });
         if (!report) {
-          res.status(200).json({ ok: true });
+          // 204, the same answer `deleteFinding` gives for the same situation.
+          // A 200 with an invented body would violate the declared `Report`
+          // response and hand a typed client an object with no `revision`.
+          res.status(204).end();
           return;
         }
         res.json(report);
@@ -2304,7 +2339,7 @@ router.post(
         return null;
       });
       if (!report) {
-        res.status(200).json({ ok: true });
+        res.status(204).end();
         return;
       }
       res.json(report);

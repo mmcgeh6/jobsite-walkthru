@@ -83,6 +83,18 @@ const STRIP = {
   ],
 };
 
+/** A finding a PM has already resolved, with an original still on disk. */
+function chosenFinding(): Finding {
+  return finding({
+    frames: {
+      available: false,
+      count: 0,
+      reason: "chosen",
+      can_restore: true,
+    },
+  } as never);
+}
+
 const FRAMES_URL = "/api/reports/7/findings/11/frames";
 const CHOOSE_URL = "/api/reports/7/findings/11/frame";
 
@@ -98,26 +110,25 @@ describe("the control on a finding with nothing to offer", () => {
     ["never_captured", /no other frames were captured/i],
     ["manual_photo", /this is a photo/i],
     ["extraction_failed", /no screenshot could be taken/i],
-    ["expired", /released after seven days/i],
-    ["chosen", /already replaced this picture/i],
-  ])(
-    "renders %s as a visible reason on a disabled control",
-    async (reason, copy) => {
-      stubFetch(() => jsonResponse({}));
-      renderSignedIn(
-        <FramePicker
-          report={REPORT}
-          finding={finding({
-            frames: { available: false, count: 0, reason } as never,
-          })}
-        />,
-      );
+    ["expired", /frames have been released/i],
+    ["chosen", /this picture was already replaced/i],
+  ])("renders %s as visible, reachable text", async (reason, copy) => {
+    stubFetch(() => jsonResponse({}));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          frames: { available: false, count: 0, reason } as never,
+        })}
+      />,
+    );
 
-      const control = screen.getByRole("button");
-      expect(control).toBeDisabled();
-      expect(control).toHaveTextContent(copy);
-    },
-  );
+    // TEXT, not a disabled button. `disabled` takes an element out of the tab
+    // order, so the one thing here whose whole purpose is to explain WHY would
+    // have been the one thing a keyboard or screen reader user cannot reach.
+    expect(screen.getByText(copy)).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
 
   it("asks the server for nothing", async () => {
     const fetchStub = stubFetch(() => jsonResponse({}));
@@ -353,6 +364,27 @@ describe("committing a choice", () => {
     await waitFor(() => expect(fetchStub.callsTo(CHOOSE_URL)).toHaveLength(1));
   });
 
+  // THE WAY OUT. A single full-width button that renames itself in place
+  // commits on a double tap or a slip, and what it commits deletes the
+  // alternates for ever. Cancel also moves the confirm off the pixel that
+  // armed it.
+  it("offers a cancel once armed, and cancelling sends nothing", async () => {
+    const fetchStub = await openAndSelect();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /use this frame/i }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+
+    expect(fetchStub.callsTo(CHOOSE_URL)).toEqual([]);
+    expect(
+      screen.getByRole("button", { name: /use this frame/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /tap again to replace/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it("names both consequences before it commits", async () => {
     await openAndSelect();
     // Not just "the other frames go". The PM's model of this button is "fix my
@@ -456,11 +488,21 @@ describe("after the choice lands", () => {
             server answered
           </button>
           <FramePicker
-            report={REPORT}
+            // The revision advances too, exactly as the seeded cache advances
+            // it. The outcome line is keyed to the revision it describes, so
+            // that it cannot outlive its own change: a PM who replaces a
+            // picture and then puts the original back was left reading "was
+            // replaced" above a control that had just undone it.
+            report={chosen ? { ...REPORT, revision: 6 } : REPORT}
             finding={
               chosen
                 ? finding({
-                    frames: { available: false, count: 0, reason: "chosen" },
+                    frames: {
+                      available: false,
+                      count: 0,
+                      reason: "chosen",
+                      can_restore: true,
+                    },
                   } as never)
                 : finding()
             }
@@ -499,6 +541,118 @@ describe("after the choice lands", () => {
 });
 
 describe("putting the original back", () => {
+  // THE CONTROL FOLLOWS `can_restore`, not the reason. Without this case the
+  // guard's other half is unfalsifiable: gating on the reason alone passes both
+  // the positive test and the never-changed one, and then offers "Put the
+  // original picture back" on every expired, never-captured, manual-photo and
+  // extraction-failed finding, where every tap 404s.
+  it.each(["expired", "never_captured", "manual_photo", "extraction_failed"])(
+    "renders nothing for %s, which has nothing to put back",
+    (reason) => {
+      stubFetch(() => jsonResponse({}));
+      const { container } = renderSignedIn(
+        <RestoreOriginalFrame
+          report={REPORT}
+          finding={finding({
+            frames: { available: false, count: 0, reason, can_restore: false },
+          } as never)}
+        />,
+      );
+      expect(container).toBeEmptyDOMElement();
+    },
+  );
+
+  // And the case the whole column exists for: chosen, but the original is gone
+  // because the finding never had a screenshot to begin with.
+  it("renders nothing on a chosen finding with no original recorded", () => {
+    stubFetch(() => jsonResponse({}));
+    const { container } = renderSignedIn(
+      <RestoreOriginalFrame
+        report={REPORT}
+        finding={finding({
+          frames: {
+            available: false,
+            count: 0,
+            reason: "chosen",
+            can_restore: false,
+          },
+        } as never)}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  // THE NEGATIVE PATHS, ported from the picker. The identical guards live on
+  // this control and deleting either left this block green. The offline one
+  // matters most: without the guard React Query holds the mutation and fires it
+  // on reconnect, putting a PM's original picture back minutes after they
+  // walked away, on a report already delivered.
+  it("does not send while offline, and says why", async () => {
+    const fetchStub = stubFetch(() => jsonResponse(REPORT));
+    onlineManager.setOnline(false);
+    renderSignedIn(
+      <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/offline/i);
+    expect(fetchStub.callsTo(CHOOSE_URL)).toEqual([]);
+  });
+
+  it("explains a conflict rather than telling the PM to try again", async () => {
+    stubFetch(() => errorResponse(409));
+    renderSignedIn(
+      <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+
+    // A 409 fails identically on every retry, so "try again" would send the PM
+    // into a loop against a report that has moved.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /changed while you had it open/i,
+    );
+    expect(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("switches the control off while the write is in flight", async () => {
+    stubFetch(() => pendingForever());
+    renderSignedIn(
+      <RestoreOriginalFrame report={REPORT} finding={chosenFinding()} />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /put the original picture back/i }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /tap again to put the original back/i,
+      }),
+    );
+
+    const busy = await screen.findByRole("button", {
+      name: /putting it back/i,
+    });
+    expect(busy).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("renders nothing on a finding that was never changed", () => {
     stubFetch(() => jsonResponse({}));
     const { container } = renderSignedIn(
@@ -513,7 +667,12 @@ describe("putting the original back", () => {
       <RestoreOriginalFrame
         report={REPORT}
         finding={finding({
-          frames: { available: false, count: 0, reason: "chosen" },
+          frames: {
+            available: false,
+            count: 0,
+            reason: "chosen",
+            can_restore: true,
+          },
         } as never)}
       />,
     );

@@ -21,6 +21,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "never_captured",
+      canRestore: false,
     });
   });
 
@@ -32,6 +33,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "expired",
+      canRestore: false,
     });
   });
 
@@ -42,6 +44,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "manual_photo",
+      canRestore: false,
     });
   });
 
@@ -63,6 +66,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "manual_photo",
+      canRestore: false,
     });
   });
 
@@ -82,6 +86,7 @@ describe("describing what a PM can switch to", () => {
       available: false,
       count: 0,
       reason: "extraction_failed",
+      canRestore: false,
     });
   });
 
@@ -161,6 +166,7 @@ describe("describing what a PM can switch to", () => {
         available: false,
         count: 0,
         reason: "chosen",
+        canRestore: false,
       });
     });
 
@@ -185,6 +191,7 @@ describe("describing what a PM can switch to", () => {
         available: false,
         count: 0,
         reason: "chosen",
+        canRestore: false,
       });
     });
 

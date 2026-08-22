@@ -28,6 +28,10 @@ export type FrameAvailability = ({
   `expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
   `chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action. */
   reason?: FrameAvailabilityReason;
+  /** Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.
+  A SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.
+  It is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings. */
+  can_restore?: boolean;
 }) | ({
   available: false;
 } & {
@@ -44,4 +48,8 @@ export type FrameAvailability = ({
   `expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.
   `chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action. */
   reason?: FrameAvailabilityReason;
+  /** Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.
+  A SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.
+  It is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings. */
+  can_restore?: boolean;
 });

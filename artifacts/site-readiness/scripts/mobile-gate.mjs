@@ -375,13 +375,16 @@ console.log("target:", base);
 /**
  * A 16x9 grey JPEG, so the strip's tiles decode and occupy their real box.
  *
+ * Named for what it is. It was `ONE_PIXEL_JPEG`, which contradicted both this
+ * line and its own SOF0 header, and the name is what every later reader sees.
+ *
  * Base64 rather than a committed file: this repository is a deliverable and a
  * binary fixture would have to travel with it, and the geometry this gate
  * measures comes from the CSS box rather than from the picture. What matters is
  * that the decode SUCCEEDS, because a broken image collapses to its alt text
  * and the pitch would then be measured on something no project manager sees.
  */
-const ONE_PIXEL_JPEG = Buffer.from(
+const TINY_GREY_JPEG = Buffer.from(
   "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a" +
     "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAJABABAREA/8QAHwAAAQUBAQEB" +
     "AQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1Fh" +
@@ -474,6 +477,28 @@ let REPORT_DETAIL = {
       // "only fires if the contract broke". Nothing could see that, because
       // nothing compares this fixture to the schema.
       added_on: "2026-07-14",
+    },
+    {
+      // A finding a PM has already resolved, so the restore control is measured
+      // in a real browser at all. Its armed label is the longest string on any
+      // control in this feature and the one most likely to wrap through the
+      // 44px floor, which jsdom cannot see.
+      id: 93,
+      display_order: 2,
+      timestamp: "01:15",
+      title: "Hood trim gap",
+      location: "North bay",
+      description: "The hood trim is short by an inch at the north end.",
+      status: "NOT READY",
+      trade: null,
+      screenshot_url: "/api/reports/12/screenshots/frame_1042.jpg",
+      added_on: "2026-07-14",
+      frames: {
+        available: false,
+        count: 0,
+        reason: "chosen",
+        can_restore: true,
+      },
     },
   ],
   action_items_for_gc: ["Cure the slab before Friday"],
@@ -1179,6 +1204,7 @@ await page.route("**/api/**", (route) => {
             available: false,
             count: 0,
             reason: "manual_photo",
+            can_restore: false,
           },
         },
       ],
@@ -1266,7 +1292,16 @@ await page.route("**/api/**", (route) => {
       }
       REPORT_DETAIL = {
         ...REPORT_DETAIL,
-        findings: [{ ...REPORT_DETAIL.findings[0], ...body }],
+        // PATCHED IN PLACE, not collapsed to the first finding. This used to
+        // rebuild the array as `[{...findings[0], ...body}]`, which silently
+        // DELETED every other finding the moment any patch landed: the report
+        // this gate walks lost the hand-added finding and any fixture added
+        // after it, and every later section measured a page with one card on
+        // it while believing it had three. Found when a control that renders
+        // only on a particular finding reported zero.
+        findings: REPORT_DETAIL.findings.map((f, i) =>
+          i === 0 ? { ...f, ...body } : f,
+        ),
         revision: REPORT_DETAIL.revision + 1,
         updated_at: "2026-07-20T10:00:00Z",
         updated_by: 3,
@@ -1345,7 +1380,7 @@ await page.route("**/api/**", (route) => {
     return route.fulfill({
       status: 200,
       contentType: "image/jpeg",
-      body: ONE_PIXEL_JPEG,
+      body: TINY_GREY_JPEG,
     });
   }
 
@@ -4571,73 +4606,134 @@ console.log("\n-- the frame picker --");
 
   // The preview is the instrument the decision is made from. A rail-sized
   // picture cannot answer "is the crack visible", which is the whole question.
-  await tiles[2].click();
-  const preview = page.getByAltText(/frame at/i);
-  const previewBox = await preview.boundingBox();
-  check(
-    "the selected frame is previewed far larger than its tile",
-    previewBox !== null && previewBox.height >= 3 * MIN_TOUCH_TARGET_PX,
-    previewBox ? `(${Math.round(previewBox.height)}px tall)` : "(no preview)",
-  );
+  //
+  // GUARDED, for the reason the tile measurement above already gives: indexing
+  // into a rail that did not render throws a TypeError out of the gate, and a
+  // run that dies reads as a broken script rather than as a missing control.
+  // This section wrote that rule and then broke it fifteen lines later.
+  if (!measured) {
+    check("the rail rendered enough tiles to measure the preview", false);
+  } else {
+    await tiles[2].click();
+    const preview = page.getByAltText(/frame at/i);
+    const previewBox = await preview.boundingBox();
+    check(
+      "the selected frame is previewed far larger than its tile",
+      previewBox !== null && previewBox.height >= 3 * MIN_TOUCH_TARGET_PX,
+      previewBox ? `(${Math.round(previewBox.height)}px tall)` : "(no preview)",
+    );
 
-  const compare = page.getByRole("button", {
-    name: /compare with the picture/i,
-  });
-  const compareBox = await compare.boundingBox();
-  check(
-    "the comparison toggle is a full target",
-    compareBox !== null && compareBox.height >= MIN_TOUCH_TARGET_PX,
-    compareBox ? `(${Math.round(compareBox.height)}px)` : "(not found)",
-  );
+    const compare = page.getByRole("button", {
+      name: /compare with the picture/i,
+    });
+    const compareBox = await compare.boundingBox();
+    check(
+      "the comparison toggle is a full target",
+      compareBox !== null && compareBox.height >= MIN_TOUCH_TARGET_PX,
+      compareBox ? `(${Math.round(compareBox.height)}px)` : "(not found)",
+    );
 
-  // A/B IN THE SAME RECTANGLE, measured. Side by side at 390px would give each
-  // image under 190px and defeat the comparison; the assertion is that the
-  // second image occupies the box the first one did.
-  await compare.click();
-  const currentBox = await page
-    .getByAltText(/picture this finding shows now/i)
-    .boundingBox();
-  check(
-    "comparing swaps the image in place rather than shrinking it",
-    currentBox !== null &&
-      Math.abs(currentBox.width - previewBox.width) <= 2 &&
-      Math.abs(currentBox.y - previewBox.y) <= 2,
-    currentBox
-      ? `(${Math.round(currentBox.width)}x${Math.round(currentBox.height)} at y=${Math.round(currentBox.y)})`
-      : "(nothing to compare)",
-  );
-  await compare.click();
+    // A/B IN THE SAME RECTANGLE, measured. Side by side at 390px would give each
+    // image under 190px and defeat the comparison; the assertion is that the
+    // second image occupies the box the first one did.
+    await compare.click();
+    const currentBox = await page
+      .getByAltText(/picture this finding shows now/i)
+      .boundingBox();
+    check(
+      "comparing swaps the image in place rather than shrinking it",
+      currentBox !== null &&
+        previewBox !== null &&
+        Math.abs(currentBox.width - previewBox.width) <= 2 &&
+        Math.abs(currentBox.y - previewBox.y) <= 2,
+      currentBox
+        ? `(${Math.round(currentBox.width)}x${Math.round(currentBox.height)} at y=${Math.round(currentBox.y)})`
+        : "(nothing to compare)",
+    );
+    await compare.click();
 
-  const commit = page.getByRole("button", { name: /use this frame/i });
-  const commitBox = await commit.boundingBox();
-  check(
-    "the control that commits the change is a full target",
-    commitBox !== null && commitBox.height >= MIN_TOUCH_TARGET_PX,
-    commitBox ? `(${Math.round(commitBox.height)}px)` : "(not found)",
-  );
+    const commit = page.getByRole("button", { name: /use this frame/i });
+    const commitBox = await commit.boundingBox();
+    check(
+      "the control that commits the change is a full target",
+      commitBox !== null && commitBox.height >= MIN_TOUCH_TARGET_PX,
+      commitBox ? `(${Math.round(commitBox.height)}px)` : "(not found)",
+    );
 
-  // TWO TAPS, and the second one is a DIFFERENT control by label. A single tap
-  // that replaced a delivered picture would be the defect; this asserts the
-  // first tap only arms it.
-  await commit.click();
-  check(
-    "one tap arms the change rather than making it",
-    await page
-      .getByRole("button", { name: /tap again to replace/i })
-      .isVisible(),
-  );
+    // TWO TAPS, and the second one is a DIFFERENT control by label. A single tap
+    // that replaced a delivered picture would be the defect; this asserts the
+    // first tap only arms it.
+    await commit.click();
+    check(
+      "one tap arms the change rather than making it",
+      await page
+        .getByRole("button", { name: /tap again to replace/i })
+        .isVisible(),
+    );
 
-  check(
-    "the consequence is stated before it can be committed",
-    await page.getByText(/PDF the contractor receives/i).isVisible(),
-  );
+    check(
+      "the consequence is stated before it can be committed",
+      await page.getByText(/PDF the contractor receives/i).isVisible(),
+    );
 
-  check(
-    "no horizontal overflow with the strip open",
-    !(await page.evaluate(
-      () => document.documentElement.scrollWidth > window.innerWidth,
-    )),
-  );
+    // THE RESTORE CONTROL, which only a `chosen` finding renders. Its armed label
+    // is the longest string on any control here, so it is the one most likely to
+    // wrap through the floor.
+    {
+      const restore = page.getByRole("button", {
+        name: /put the original picture back/i,
+      });
+      // COUNTED BEFORE IT IS MEASURED. `boundingBox()` on a locator that
+      // matches nothing WAITS and then throws, so asking for the box first
+      // turns a missing control into a dead gate rather than a red check. Same
+      // rule as the tile measurement above, and this section broke it twice.
+      // Diagnostic first: if the finding itself is not on the page, the missing
+      // control is a fixture problem rather than a product one, and the two
+      // read identically from a count of zero.
+      const chosenFindingOnPage = await page.getByText("Hood trim gap").count();
+      check(
+        "the already-replaced finding is rendered at all",
+        chosenFindingOnPage === 1,
+        `(${chosenFindingOnPage} found)`,
+      );
+      const restoreCount = await restore.count();
+      check(
+        "the restore control is on a finding that was already replaced",
+        restoreCount === 1,
+        `(${restoreCount} found)`,
+      );
+
+      if (restoreCount === 1) {
+        const restoreBox = await restore.boundingBox();
+        check(
+          "the restore control is a full target",
+          restoreBox !== null && restoreBox.height >= MIN_TOUCH_TARGET_PX,
+          restoreBox
+            ? `(${Math.round(restoreBox.height)}px)`
+            : "(not measured)",
+        );
+
+        await restore.click();
+        const armed = page.getByRole("button", {
+          name: /tap again to put the original back/i,
+        });
+        const armedBox =
+          (await armed.count()) === 1 ? await armed.boundingBox() : null;
+        check(
+          "and it stays a full target once armed, with its longest label",
+          armedBox !== null && armedBox.height >= MIN_TOUCH_TARGET_PX,
+          armedBox ? `(${Math.round(armedBox.height)}px)` : "(not measured)",
+        );
+      }
+    }
+
+    check(
+      "no horizontal overflow with the strip open",
+      !(await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      )),
+    );
+  }
 }
 
 // WAIT FOR THE WEBFONTS BEFORE ANY PIXEL IS READ.

@@ -9,6 +9,7 @@ import {
   type FrameStripEntry,
   type Report,
 } from "@workspace/api-client-react";
+import { statusOf } from "@/lib/api-errors";
 import { Button } from "@/components/ui/button";
 import { Images, Loader2, WifiOff } from "lucide-react";
 
@@ -40,25 +41,61 @@ import { Images, Loader2, WifiOff } from "lucide-react";
  * something broken.
  */
 
-/** What each absence says, in the PM's terms rather than the system's. */
-const REASON_COPY: Record<string, string> = {
+/**
+ * What each absence says, in the PM's terms rather than the system's.
+ *
+ * KEYED ON THE GENERATED UNION, not on `string`. A sixth reason added to the
+ * contract is then a compile error here rather than a silent fall-through to a
+ * generic sentence, which is the outcome the availability enum argues hardest
+ * against: every absence has to say WHICH one it is.
+ *
+ * "This picture was already replaced" names no actor, deliberately. Nothing
+ * records WHO chose, so "you" is wrong for any second person on the account,
+ * and this product has already paid once for a message that blamed a colleague
+ * for somebody's own edit.
+ */
+type AbsenceReason = NonNullable<
+  Extract<Finding["frames"], { available: false }>["reason"]
+>;
+
+const REASON_COPY: Record<AbsenceReason, string> = {
   never_captured: "No other frames were captured for this finding",
   manual_photo: "This is a photo, so there is no video moment to change",
   extraction_failed: "No screenshot could be taken for this finding",
-  expired: "The other frames were released after seven days",
-  chosen: "You already replaced this picture",
+  expired: "The other frames have been released",
+  chosen: "This picture was already replaced",
 };
 
-/** `-4s`, `+2s`, or the moment itself. */
-function offsetLabel(relativeMs: number): string {
-  const seconds = Math.round(relativeMs / 1000);
-  if (seconds === 0) return "the moment described";
-  return seconds < 0 ? `${seconds}s` : `+${seconds}s`;
+/**
+ * What to tell a PM when a choice or a restore does not go through.
+ *
+ * FOUR ANSWERS, because three of them make "try again" wrong advice. A 409
+ * means the report moved or a frame was already picked, a 410 means the strip
+ * is gone, and a 404 means the frame is not there any more: retrying any of
+ * those fails identically for ever, and a single sentence sends somebody into a
+ * loop on a jobsite. Only a transport failure or a 5xx is worth another tap.
+ *
+ * Every one of them says the same first thing, which is the part that matters
+ * most on a destructive action: nothing was changed.
+ */
+function failureMessage(err: unknown): string {
+  const status = statusOf(err);
+  if (status === 409) {
+    return "This report changed while you had it open, so nothing was changed. Reload the report to see it.";
+  }
+  if (status === 410 || status === 404) {
+    return "Those frames are no longer available, so nothing was changed. Reload the report.";
+  }
+  return "That did not go through, so nothing was changed. Try again.";
 }
 
-function shortOffsetLabel(relativeMs: number): string {
+/** `-4s`, `+2s`, or whatever the caller wants to call the moment itself. */
+function offsetLabel(
+  relativeMs: number,
+  zero = "the moment described",
+): string {
   const seconds = Math.round(relativeMs / 1000);
-  if (seconds === 0) return "0s";
+  if (seconds === 0) return zero;
   return seconds < 0 ? `${seconds}s` : `+${seconds}s`;
 }
 
@@ -83,9 +120,16 @@ export function FramePicker({
   // written down twice already about the finding editors.
   const [confirming, setConfirming] = useState<number | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [previewState, setPreviewState] = useState<
+    "loading" | "ready" | "failed"
+  >("loading");
   const outcomeRef = useRef<HTMLParagraphElement>(null);
-  const [justChose, setJustChose] = useState(false);
+  // The revision the outcome message describes, or null for no message.
+  //
+  // KEYED RATHER THAN A BOOLEAN, because a boolean is never false again once
+  // set: a PM who replaces a picture and then puts the original back was left
+  // reading "The picture was replaced" above a control that had just undone it.
+  const [choseAt, setChoseAt] = useState<number | null>(null);
   const railId = useId();
   const queryClient = useQueryClient();
 
@@ -118,12 +162,32 @@ export function FramePicker({
 
   const choose = useChooseFindingFrame({
     mutation: {
-      onSuccess: () => {
+      onSuccess: (updated) => {
+        // SEED, do not merely invalidate. The response IS the new report, which
+        // is the whole reason this operation answers with one, and waiting for
+        // a second GET on a jobsite connection leaves the PM looking at the old
+        // picture with no confirmation after an irreversible tap. A 204 means
+        // the write landed and could not be read back, so there is nothing to
+        // seed and the refetch below is the recovery.
+        if (updated && typeof updated === "object" && "revision" in updated) {
+          queryClient.setQueryData(getGetReportQueryKey(report.id), updated);
+        } else {
+          queryClient.invalidateQueries({
+            queryKey: getGetReportQueryKey(report.id),
+          });
+        }
+        // REMOVED, not invalidated. Those rows were reclaimed in the same
+        // commit, so a refetch can only 404, and an invalidate fires it while
+        // the query is still mounted.
+        queryClient.removeQueries({
+          queryKey: getListFindingFramesQueryKey(report.id, finding.id),
+        });
+      },
+      onError: () => {
+        // A 409 means the report moved. Without this the stale revision is sent
+        // again on every retry and the PM cannot ever succeed.
         queryClient.invalidateQueries({
           queryKey: getGetReportQueryKey(report.id),
-        });
-        queryClient.invalidateQueries({
-          queryKey: getListFindingFramesQueryKey(report.id, finding.id),
         });
       },
     },
@@ -155,11 +219,13 @@ export function FramePicker({
         },
       },
       {
-        onError: () => {
+        onError: (err) => {
           setConfirming(null);
-          setFailed(
-            "That did not go through, so nothing was changed. Try again.",
-          );
+          // BRANCHED ON THE STATUS, because "try again" is wrong advice for
+          // three of the four ways this fails. A 409 or a 410 fails identically
+          // on every retry, so a single message sends the PM into a loop
+          // against a report that has moved or a strip that is gone.
+          setFailed(failureMessage(err));
         },
         onSuccess: () => {
           setConfirming(null);
@@ -172,7 +238,7 @@ export function FramePicker({
           // announcing nothing. Focus goes to the outcome line instead, which
           // is rendered by the branch that REPLACES this one and is therefore
           // still there when the render settles.
-          setJustChose(true);
+          setChoseAt(report.revision);
         },
       },
     );
@@ -194,13 +260,13 @@ export function FramePicker({
   // effect rather than a call inside `onSuccess`: at the moment the mutation
   // resolves, the element below does not exist yet.
   useEffect(() => {
-    if (justChose) outcomeRef.current?.focus();
-  }, [justChose, available]);
+    if (choseAt !== null) outcomeRef.current?.focus();
+  }, [choseAt, available]);
 
   if (!available) {
     return (
       <div className="mt-3">
-        {justChose && (
+        {choseAt !== null && choseAt === report.revision - 1 && (
           <p
             ref={outcomeRef}
             tabIndex={-1}
@@ -210,21 +276,18 @@ export function FramePicker({
             The picture for “{finding.title}” was replaced.
           </p>
         )}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled
-          // A disabled control ALWAYS says why. The reason is visible text
-          // rather than a title attribute, because a title never appears on a
-          // touch screen, which is the only device this product runs on.
-          className="min-h-11 w-full justify-start text-left whitespace-normal"
-        >
-          <Images className="w-4 h-4 mr-2 flex-shrink-0" aria-hidden="true" />
-          <span className="text-xs">
-            {REASON_COPY[reason ?? ""] ?? "No other frames are available"}
+        {/* TEXT, not a disabled button. The reason is visible rather than in
+            a title attribute, because a title never appears on a touch screen,
+            and it is a paragraph rather than a dead control because the native
+            `disabled` attribute takes an element out of the tab order: the one
+            thing here whose whole purpose is to explain WHY would have been the
+            one thing a keyboard or screen reader user could not reach. */}
+        <p className="flex min-h-11 items-center gap-2 border border-border px-3 py-2 text-xs text-muted-foreground">
+          <Images className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
+          <span>
+            {reason ? REASON_COPY[reason] : "No other frames are available"}
           </span>
-        </Button>
+        </p>
       </div>
     );
   }
@@ -232,7 +295,6 @@ export function FramePicker({
   return (
     <div className="mt-3">
       <Button
-        ref={triggerRef}
         type="button"
         variant="outline"
         size="sm"
@@ -249,12 +311,23 @@ export function FramePicker({
         <span className="text-xs">
           {open
             ? "Close the other frames"
-            : `Show ${finding.frames.count} other frames`}
+            : `Show ${finding.frames.count} other ${
+                finding.frames.count === 1 ? "frame" : "frames"
+              }`}
         </span>
       </Button>
 
       {open && (
-        <div id={railId} className="mt-3 space-y-3 border-2 border-border p-3">
+        // `mb-6`, and it is not decoration. The card's Edit and Delete row
+        // renders immediately below this, and its own comment says a
+        // destructive control adjacent to the one a PM taps constantly is the
+        // mis-tap the card's acceptance criteria rule out. With the confirm
+        // armed there are then two red full-width controls stacked in the thumb
+        // zone, so this panel owns the separation it creates.
+        <div
+          id={railId}
+          className="mt-3 mb-6 space-y-3 border-2 border-border p-3"
+        >
           {/* `fetchStatus`, not `isPending` alone. A query PAUSED because the
               browser is offline is also pending, so the two states would draw
               at once and the offline sentence would sit under a spinner
@@ -319,7 +392,31 @@ export function FramePicker({
                   screenshot and the PDF does not, so judging a crop here would
                   mean picking a frame whose subject the delivered document then
                   cuts off. */}
+              {/* The preview is the instrument the decision is made from, and
+                  it is a full-size JPEG over a jobsite connection. Without
+                  these two states the PM watches an unexplained black box. */}
               <div className="relative bg-black min-h-[220px] flex items-center justify-center">
+                {previewState === "loading" && current && !showingCurrent && (
+                  <p
+                    role="status"
+                    className="absolute inset-0 flex items-center justify-center gap-2 text-xs text-white"
+                  >
+                    <Loader2
+                      className="w-4 h-4 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                    Loading this frame…
+                  </p>
+                )}
+                {previewState === "failed" && current && !showingCurrent && (
+                  <p
+                    role="alert"
+                    className="text-xs text-white p-6 text-center"
+                  >
+                    This frame could not be loaded. Pick another, or reload the
+                    report.
+                  </p>
+                )}
                 {/* NEVER `src=""`. A browser resolves an empty src to the
                     current document, fetches the HTML a second time, fails to
                     decode it and paints a broken image, while the alt text goes
@@ -342,8 +439,12 @@ export function FramePicker({
                         ? "The picture this finding shows now"
                         : `Frame at ${offsetLabel(current.relative_ms)}`
                     }
-                    width={1280}
-                    height={720}
+                    onLoad={() => setPreviewState("ready")}
+                    onError={() => setPreviewState("failed")}
+                    // NO hardcoded 1280x720. Declaring a landscape box makes
+                    // the panel jump from wide to tall under the thumb when a
+                    // portrait frame lands. The container reserves the height
+                    // instead, so either orientation settles into one box.
                     className="max-h-[45vh] w-full object-contain"
                   />
                 )}
@@ -435,6 +536,7 @@ export function FramePicker({
                   setSelected(target.frame_index);
                   setShowingCurrent(false);
                   setConfirming(null);
+                  setPreviewState("loading");
                   // Focus MOVES WITH the selection. Without this the tile that
                   // had focus keeps it while its `tabIndex` flips to -1, so the
                   // next Tab leaves the rail from a node that is no longer part
@@ -460,9 +562,18 @@ export function FramePicker({
                         setSelected(f.frame_index);
                         setShowingCurrent(false);
                         setConfirming(null);
+                        setPreviewState("loading");
                       }}
-                      className={`flex-shrink-0 min-h-11 min-w-11 w-[104px] touch-manipulation border-2 p-0 ${
-                        isSelected ? "border-primary" : "border-transparent"
+                      // The selection cue is drawn OUTSIDE the picture and is
+                      // not carried by colour alone. A 2px border on a
+                      // photograph is a dark line on unpredictable dark content
+                      // in sunlight, and this theme's primary is near-black in
+                      // the light theme. `box-content` keeps the image from
+                      // painting over the border it sits inside.
+                      className={`flex-shrink-0 min-h-11 min-w-11 box-content touch-manipulation rounded-none border-2 p-0 ${
+                        isSelected
+                          ? "border-foreground ring-2 ring-foreground ring-offset-1"
+                          : "border-transparent"
                       }`}
                       aria-label={`Frame ${f.frame_index}, ${offsetLabel(
                         f.relative_ms,
@@ -473,17 +584,29 @@ export function FramePicker({
                         alt=""
                         loading="lazy"
                         decoding="async"
-                        width={104}
-                        height={59}
-                        className="w-[104px] h-[59px] object-cover bg-black"
+                        width={100}
+                        height={100}
+                        // CONTAIN, not cover. A walkthrough filmed one-handed
+                        // on a phone is PORTRAIT, and the capture pass scales
+                        // to a height cap, so cropping to a wide band throws
+                        // away the top and bottom of every vertical frame. A
+                        // square box holds either orientation uncropped.
+                        className="w-[100px] h-[100px] object-contain bg-black"
                       />
                       {/* SOLID BACKGROUND, and outside the image is not an
                           option here so it is opaque instead. There is no
                           contrast floor achievable against a jobsite
                           photograph, which could be bare concrete or a
                           floodlit wall. */}
-                      <span className="block bg-black text-white font-mono text-[10px] py-0.5">
-                        {shortOffsetLabel(f.relative_ms)}
+                      <span
+                        className={`block font-mono text-xs py-0.5 ${
+                          isSelected
+                            ? "bg-foreground text-background font-bold"
+                            : "bg-black text-white"
+                        }`}
+                      >
+                        {isSelected ? "\u2713 " : ""}
+                        {offsetLabel(f.relative_ms, "0s")}
                       </span>
                     </button>
                   );
@@ -517,39 +640,58 @@ export function FramePicker({
                   `aria-disabled` actually refuse are all required and all
                   checked: the class stops a tap, the guard below stops the
                   keyboard, and the attribute tells assistive technology. */}
-              <Button
-                type="button"
-                variant={confirming !== null ? "destructive" : "default"}
-                size="sm"
-                className={`min-h-11 w-full ${
-                  selected === null || choose.isPending
-                    ? "pointer-events-none opacity-50"
-                    : ""
-                }`}
-                aria-disabled={selected === null || choose.isPending}
-                onClick={() => {
-                  if (selected === null || choose.isPending) return;
-                  if (confirming === null) {
-                    setConfirming(report.revision);
-                    return;
-                  }
-                  beginChoose();
-                }}
-              >
-                {choose.isPending ? (
-                  <>
-                    <Loader2
-                      className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
-                      aria-hidden="true"
-                    />
-                    Replacing…
-                  </>
-                ) : confirming !== null ? (
-                  "Tap again to replace the picture"
-                ) : (
-                  "Use this frame"
+              {/* ARMED, THE CONFIRM IS NOT ON THE PIXEL THAT ARMED IT. A
+                  single full-width button that changes label in place commits
+                  on a double tap, a glove bounce or a slip with a dirty hand,
+                  and what it commits deletes the alternates for ever. Cancel
+                  takes the left half, so the confirm moves, and there is a way
+                  out that is not the destructive control itself. */}
+              <div className="flex gap-2">
+                {confirming !== null && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="min-h-11 flex-1"
+                    onClick={() => setConfirming(null)}
+                  >
+                    Cancel
+                  </Button>
                 )}
-              </Button>
+                <Button
+                  type="button"
+                  variant={confirming !== null ? "destructive" : "default"}
+                  size="sm"
+                  className={`min-h-11 flex-1 ${
+                    selected === null || choose.isPending
+                      ? "pointer-events-none opacity-50"
+                      : ""
+                  }`}
+                  aria-disabled={selected === null || choose.isPending}
+                  onClick={() => {
+                    if (selected === null || choose.isPending) return;
+                    if (confirming === null) {
+                      setConfirming(report.revision);
+                      return;
+                    }
+                    beginChoose();
+                  }}
+                >
+                  {choose.isPending ? (
+                    <>
+                      <Loader2
+                        className="w-4 h-4 mr-2 animate-spin motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                      Replacing…
+                    </>
+                  ) : confirming !== null ? (
+                    "Tap again to replace the picture"
+                  ) : (
+                    "Use this frame"
+                  )}
+                </Button>
+              </div>
             </>
           )}
         </div>
@@ -590,7 +732,13 @@ export function RestoreOriginalFrame({
 
   if (
     finding.frames?.available !== false ||
-    finding.frames.reason !== "chosen"
+    // GATED ON `can_restore`, not on the reason. The reason stays `chosen`
+    // after a restore, because the choice really happened and the alternates
+    // really are gone, so gating on it left the control on screen after the one
+    // thing it does had already been done. It is also false on a finding that
+    // never had a screenshot, where a restore has nothing to go back to and
+    // every tap would 404.
+    !finding.frames.can_restore
   ) {
     return null;
   }
@@ -632,9 +780,9 @@ export function RestoreOriginalFrame({
               },
             },
             {
-              onError: () => {
+              onError: (err) => {
                 setConfirming(null);
-                setFailed("That did not go through, so nothing was changed.");
+                setFailed(failureMessage(err));
               },
               onSuccess: () => setConfirming(null),
             },

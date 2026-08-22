@@ -673,7 +673,7 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   recording fake can only ever say which statement was asked for. Its drift
   fragments are searched in `frame-candidates.ts` ALONE rather than in the
   shared haystack the Dropbox fragments use, and that is not tidiness: the
-  report-scope expression it checks also appears three times in `reports.ts`,
+  report-scope expression it checks also appears six times in `reports.ts`,
   so against the shared pile, deleting the scope clause that carries the
   picker's whole authorization left the section green. Deleting a
   report removes its findings, its job row and its Dropbox tracking row entirely

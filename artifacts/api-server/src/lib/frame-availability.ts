@@ -3,7 +3,7 @@ import path from "path";
 /**
  * Why a finding has no alternate frames, when it has none.
  *
- * FOUR REASONS THAT LOOK IDENTICAL ON A SCREEN and are completely different
+ * FIVE REASONS THAT LOOK IDENTICAL ON A SCREEN and are completely different
  * facts, which is the whole argument for this existing at all. A surface handed
  * a bare zero can only ever say "no frames available", and:
  *
@@ -26,8 +26,8 @@ import path from "path";
  *     malformed timestamp or a missing ffmpeg. The screenshot is the visible
  *     gap; the missing strip is a consequence of it.
  *   - `expired` is a strip that existed and was reclaimed. It is the only one
- *     of the four where the PM might reasonably have expected something, so it
- *     is the only one worth apologising for.
+ *     of the absences where the PM might reasonably have expected something,
+ *     so it is the only one worth apologising for.
  *   - `chosen` is a strip a PM deliberately picked from. The alternates were
  *     purged at that moment by instruction, so the state is permanent and the
  *     finding shows the frame they picked.
@@ -36,8 +36,9 @@ import path from "path";
  * reclaims every one of the finding's rows, so without `chosen` a PM who has
  * just picked a frame is told their frames expired: an apology, for the direct
  * consequence of their own tap, one second after they took it. The four-reason
- * comment above already named the remedy for exactly this shape ("that is a
- * column, not a heuristic"), and `finding_frame_candidates.chosen_at` is it.
+ * `expired` bullet above already named the remedy for exactly this shape
+ * ("that is a column, not a heuristic"), and
+ * `finding_frame_candidates.chosen_at` is it.
  *
  * `available` carries the count. A caller must never infer availability from
  * the reason being absent: a count of zero with no reason would be a bug in
@@ -54,6 +55,17 @@ export type FrameAvailability =
         | "extraction_failed"
         | "expired"
         | "chosen";
+      /**
+       * Whether the frame the pipeline picked can still be put back.
+       *
+       * Carried rather than inferred from the reason, because `chosen` outlives
+       * a restore: the choice really did happen and the alternates really are
+       * gone, so the reason stays true while restorability stops being. It is
+       * also false on a finding that had no screenshot to begin with, where a
+       * restore has nothing to restore to and the control would fail every
+       * time it was tapped.
+       */
+      canRestore: boolean;
     };
 
 /**
@@ -73,6 +85,7 @@ const MANUAL_PHOTO = /^photo_[0-9a-f]{32}\.jpg$/;
  * @param hasEverHadFrames whether any row exists for it, expired or not
  * @param source the finding's own `source` column, "manual" for one a PM typed
  * @param hasChosen whether any of its rows carries `chosen_at`
+ * @param canRestore whether the finding still records where its original was
  */
 export function describeFrameAvailability(
   liveCount: number,
@@ -80,6 +93,7 @@ export function describeFrameAvailability(
   hasEverHadFrames = false,
   source: string | null = null,
   hasChosen = false,
+  canRestore = false,
 ): FrameAvailability {
   // BEFORE the live count, not after it, and that ordering is load-bearing in a
   // way no fixture makes obvious. A choice stamps `chosen_at` and `reclaimed_at`
@@ -91,7 +105,7 @@ export function describeFrameAvailability(
   // would offer a picker that then refuses, which is the worse failure of the
   // two.
   if (hasChosen) {
-    return { available: false, count: 0, reason: "chosen" };
+    return { available: false, count: 0, reason: "chosen", canRestore };
   }
 
   if (liveCount > 0) return { available: true, count: liveCount };
@@ -102,20 +116,40 @@ export function describeFrameAvailability(
   // an extraction failed when none was ever attempted, which is a bug report
   // waiting to happen about a feature working correctly.
   if (source === "manual") {
-    return { available: false, count: 0, reason: "manual_photo" };
+    return {
+      available: false,
+      count: 0,
+      reason: "manual_photo",
+      canRestore: false,
+    };
   }
 
   // Ordered most specific first. A finding with no screenshot cannot have a
   // manual photo either, and asking about the photo shape first would throw on
   // the null.
   if (screenshotPath === null) {
-    return { available: false, count: 0, reason: "extraction_failed" };
+    return {
+      available: false,
+      count: 0,
+      reason: "extraction_failed",
+      canRestore: false,
+    };
   }
   if (MANUAL_PHOTO.test(path.basename(screenshotPath))) {
-    return { available: false, count: 0, reason: "manual_photo" };
+    return {
+      available: false,
+      count: 0,
+      reason: "manual_photo",
+      canRestore: false,
+    };
   }
   if (hasEverHadFrames) {
-    return { available: false, count: 0, reason: "expired" };
+    return { available: false, count: 0, reason: "expired", canRestore: false };
   }
-  return { available: false, count: 0, reason: "never_captured" };
+  return {
+    available: false,
+    count: 0,
+    reason: "never_captured",
+    canRestore: false,
+  };
 }

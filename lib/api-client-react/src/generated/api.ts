@@ -1917,9 +1917,9 @@ Re-sending the index that is ALREADY chosen answers 200 rather than 409. On a jo
  */
 export const chooseFindingFrame = async (reportId: number,
     findingId: number,
-    frameChoiceInput: FrameChoiceInput, options?: RequestInit): Promise<Report> => {
+    frameChoiceInput: FrameChoiceInput, options?: RequestInit): Promise<Report | void> => {
 
-  return customFetch<Report>(getChooseFindingFrameUrl(reportId,findingId),
+  return customFetch<Report | void>(getChooseFindingFrameUrl(reportId,findingId),
   {
     ...options,
     method: 'POST',

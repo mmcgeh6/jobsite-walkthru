@@ -417,11 +417,17 @@ export const findingFrameCandidatesTable = pgTable(
     // failure that comment exists to prevent, and the comment already names the
     // remedy: "that is a column, not a heuristic".
     //
-    // It is also the only record of the choice that survives the purge. The row
-    // carries `offset_ms`, so `chosen_at` plus that offset is the drift between
-    // where the model said the finding was and where a person found it, which is
-    // the measurement that would tune the capture window without watching a
-    // single video.
+    // It is also the only record of the choice that survives the purge, and it
+    // survives a RESTORE too. The row carries `offset_ms`, so `chosen_at` plus
+    // that offset is the drift between where the model said the finding was and
+    // where a person found it, which is the measurement that would tune the
+    // capture window without watching a single video.
+    //
+    // A restore deliberately does NOT clear this. An earlier version did, and
+    // it destroyed the measurement for exactly the findings where the automatic
+    // pick was contested, which is the population the tuning argument is about.
+    // What says there is nothing left to put back is
+    // `findings.original_screenshot_path` going null.
     //
     // Distinct from `reclaimed_at` on purpose, and they are not redundant:
     // `chosen_at` is what stops a SECOND choice, `reclaimed_at` is what stops

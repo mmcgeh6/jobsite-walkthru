@@ -51,10 +51,11 @@ export async function openRegularFile(filePath: string): Promise<OpenedFile> {
     );
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    // ELOOP is the symlink refusal and ENOENT is an ordinary missing file. Both
-    // answer the caller the same way on purpose: a caller learns nothing from
-    // the difference, and a stored path that turned out to be a link is not a
-    // thing to describe over the wire.
+    // THREE CODES, folded into one answer on purpose. ELOOP is the symlink
+    // refusal, ENOENT is an ordinary missing file, and ENOTDIR is a path whose
+    // parent turned out not to be a directory. A caller learns nothing from the
+    // difference, and a stored path that turned out to be a link is not a thing
+    // to describe over the wire.
     if (code === "ELOOP" || code === "ENOENT" || code === "ENOTDIR") {
       return { ok: false, reason: "missing" };
     }

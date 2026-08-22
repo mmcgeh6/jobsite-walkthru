@@ -227,7 +227,7 @@ section("0. the statements here still match the ones the server runs");
   //
   // Measured, after writing them the other way first: deleting the report scope
   // from `frame-candidates.ts` left this section GREEN, because the same
-  // expression appears three times in `reports.ts` for unrelated reads and the
+  // expression appears several times in `reports.ts` for unrelated reads and the
   // shared haystack could not tell which file it had found it in. A drift check
   // that answers about the wrong file is worse than none, because it is quoted
   // as coverage. Same shape as the source scan this repository has already
@@ -419,11 +419,22 @@ section("0. the statements here still match the ones the server runs");
     ],
     [
       "delete route: and by a path that IS the directory",
-      "OR ${findingsTable.screenshotPath} = ${directory})",
+      "OR ${findingsTable.screenshotPath} = ${directory}",
     ],
     [
       "delete route: an exact file is held by a surviving finding",
-      "where(eq(findingsTable.screenshotPath, file))",
+      "eq(findingsTable.screenshotPath, file),",
+    ],
+    [
+      // Added with the picker. After a choice this is the ONLY column naming
+      // the frame the pipeline picked, so a guard that reads one path column
+      // and not the other stops being the guard it was written to be.
+      "delete route: and by the original a picker choice replaced",
+      "eq(findingsTable.originalScreenshotPath, file),",
+    ],
+    [
+      "delete route: the directory check reads the original path too",
+      "OR ${findingsTable.originalScreenshotPath} = ${directory})",
     ],
     [
       "delete route: and by a surviving report's stored PDF",
@@ -456,6 +467,10 @@ section("0. the statements here still match the ones the server runs");
       'for("update", { of: findingFrameCandidatesTable })',
     ],
     [
+      "picker: the stamp is keyed on the candidate row's own id",
+      "eq(findingFrameCandidatesTable.id, target.id)",
+    ],
+    [
       "picker: the stamp refuses a row already chosen",
       "isNull(findingFrameCandidatesTable.chosenAt)",
     ],
@@ -476,8 +491,12 @@ section("0. the statements here still match the ones the server runs");
       "updatedAt: sql`now()`",
     ],
     [
-      "picker: a restore clears the choice as well as the pointer",
-      "set({ chosenAt: null })",
+      // The pointer moves back and the CHOICE RECORD STAYS. Clearing it made
+      // the finding report `expired`, apologising for frames released after
+      // seven days one tap after the PM released them, and destroyed the only
+      // record that a choice was ever made.
+      "picker: a restore moves the pointer back and clears only the original",
+      "screenshotPath: finding.originalScreenshotPath, originalScreenshotPath: null,",
     ],
   ];
   for (const [name, fragment] of pickerFragments) {
@@ -1398,8 +1417,10 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
 //
 // Four things only a real backend can answer:
 //
-//   - `FOR UPDATE OF c` on a two-table join is accepted at all, and locks the
-//     candidate rather than the finding
+//   - `FOR UPDATE OF c` on a two-table join is accepted at all. NOT which row
+//     it locks: PGlite is a single embedded backend, so the interleaving that
+//     would demonstrate a lock target is out of reach here for the same reason
+//     section 3 gives about the ON CONFLICT race
 //   - the report scope in the WHERE actually excludes another report's finding,
 //     rather than merely being present in the rendered text
 //   - the conditional stamp matches zero rows on a second attempt, which is the
@@ -1486,9 +1507,14 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   const stamp = async (findingId, frameIndex) =>
     (
       await q(
+        // KEYED ON THE CANDIDATE ID, which is what the product does. An
+        // earlier version keyed on (finding_id, frame_index), so the gate
+        // measured a statement the server never issues, which is the exact
+        // stand-in problem section 3 already records.
         `UPDATE finding_frame_candidates
             SET chosen_at = (now() AT TIME ZONE 'UTC')
-          WHERE finding_id = $1 AND frame_index = $2
+          WHERE id = (SELECT id FROM finding_frame_candidates
+                       WHERE finding_id = $1 AND frame_index = $2)
             AND chosen_at IS NULL AND reclaimed_at IS NULL
         RETURNING id`,
         [findingId, frameIndex],
@@ -1504,14 +1530,23 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
     (await stamp(findingA, 2)) === 0,
   );
 
+  // A DIFFERENT frame, while the rows are still LIVE. Run before the bulk
+  // reclaim on purpose: afterwards the refusal comes from `reclaimed_at IS NULL`
+  // and this check would measure that clause instead of the one it names, which
+  // is what an earlier version did.
+  check(
+    "a different frame is still claimable while nothing has reclaimed it",
+    (await stamp(findingA, 3)) === 1,
+  );
+
   await q(
     `UPDATE finding_frame_candidates SET reclaimed_at = (now() AT TIME ZONE 'UTC')
       WHERE finding_id = $1 AND reclaimed_at IS NULL`,
     [findingA],
   );
   check(
-    "a different frame of a finding already chosen is refused too",
-    (await stamp(findingA, 3)) === 0,
+    "once reclaimed, no frame of that finding can be claimed",
+    (await stamp(findingA, 1)) === 0,
   );
 
   // THE LIVENESS PREDICATE, and the boundary INSIDE ONE TRANSACTION. `now()` is

@@ -271,14 +271,25 @@ export async function sweepStripDirectories(
  */
 export type StripRemoval =
   | { removed: true }
-  | { removed: false; reason: SweepRefusal | "absent" | "error" };
+  | {
+      removed: false;
+      reason: SweepRefusal | "not-a-strip-name" | "absent" | "error";
+    };
 
+/**
+ * (See the block above for why this exists and what each check answers.)
+ *
+ * `not-a-strip-name` is its own reason rather than reusing `not-a-directory`,
+ * which is what it answered first. The route logs the reason verbatim, so an
+ * operator reading "not a directory" about a path whose NAME was wrong is told
+ * something false about their own disk.
+ */
 export async function removeStripDirectory(
   root: string,
   dir: string,
 ): Promise<StripRemoval> {
   if (!STRIP_DIR_NAME.test(path.basename(dir))) {
-    return { removed: false, reason: "not-a-directory" };
+    return { removed: false, reason: "not-a-strip-name" };
   }
 
   let stat: Awaited<ReturnType<typeof fs.lstat>>;

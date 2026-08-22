@@ -1,6 +1,7 @@
 import fs from "fs/promises";
 import path from "path";
 import { openRegularFile } from "./open-regular-file";
+import { STRIP_DIR_NAME } from "./frame-strip";
 import { and, eq, asc, isNull, sql } from "drizzle-orm";
 import {
   findingFrameCandidatesTable,
@@ -173,6 +174,35 @@ async function lockReport(
     .for("update");
 }
 
+/**
+ * A refusal raised AFTER the transaction has written something.
+ *
+ * `db.transaction(cb)` COMMITS when `cb` returns and rolls back only when it
+ * THROWS. So a plain `return { ok: false }` past the first write is not a
+ * refusal at all: it commits everything done so far and then reports failure.
+ * Three independent reviewers found the same instance of that here, and it was
+ * the worst defect in this feature. The revision bump, the `chosen_at` stamp
+ * and the blanket reclaim would all commit, the finding would report `chosen`
+ * for ever with its alternates purged, its screenshot unchanged and no original
+ * recorded to restore, the contractor would receive a re-delivered PDF, and the
+ * PM would be told "Frame not found".
+ *
+ * `routes/reports.ts` already carries `RollbackWith` for exactly this and uses
+ * it four times. This is the same pattern, local to this module so it can be
+ * thrown from inside the transaction callback and caught at its edge.
+ */
+class RollbackWith extends Error {
+  constructor(readonly kind: ChooseRefusalKind) {
+    super(kind);
+  }
+}
+
+export type ChooseRefusalKind =
+  | "not_found"
+  | "gone"
+  | "revision_conflict"
+  | "already_chosen";
+
 export type ChooseOutcome =
   | {
       ok: true;
@@ -247,6 +277,21 @@ export async function chooseCandidate(
   db: CandidateDb,
   args: ChooseArgs,
 ): Promise<ChooseOutcome> {
+  try {
+    return await runChoose(db, args);
+  } catch (err) {
+    // The sentinel has already rolled the transaction back by escaping the
+    // callback. Turning it into an outcome here keeps one shape for the route
+    // and keeps the rollback mechanism out of the route's vocabulary.
+    if (err instanceof RollbackWith) return { ok: false, kind: err.kind };
+    throw err;
+  }
+}
+
+async function runChoose(
+  db: CandidateDb,
+  args: ChooseArgs,
+): Promise<ChooseOutcome> {
   const { reportId, findingId, frameIndex, now } = args;
 
   // 0. THE REPORT FIRST. Not because anything is read from it here, but because
@@ -300,6 +345,31 @@ export async function chooseCandidate(
   if (target.reclaimedAt) return { ok: false, kind: "gone" };
   if (target.expiresAt.getTime() <= now.getTime()) {
     return { ok: false, kind: "gone" };
+  }
+
+  // THE DESTINATION IS RESOLVED AND CHECKED HERE, before the first write, and
+  // its position in this function is the whole point.
+  //
+  // It sat below the revision bump and the two stamps in an earlier version, so
+  // a report directory that had gone missing or been relocated produced a 404
+  // that COMMITTED the bump, the claim and the blanket reclaim: the strip was
+  // destroyed permanently, the screenshot never moved, no original was recorded,
+  // and the contractor received a re-delivered document. Everything a refusal
+  // can decide has to be decided before anything is written.
+  const stripDir = path.dirname(target.path);
+
+  // The purge's own name check, applied to the WRITE. Without it the two
+  // disagree about how far to trust the same stored path: a row one level
+  // shallower than `report_<id>/strip_<n>/strip_NNN.jpg` would have its purge
+  // safely refused while its adopted screenshot was written a level up, into
+  // the screenshots root or another report's directory.
+  if (!STRIP_DIR_NAME.test(path.basename(stripDir))) {
+    return { ok: false, kind: "not_found" };
+  }
+  const reportDir = path.dirname(stripDir);
+  const newPath = path.join(reportDir, chosenScreenshotName(target.id));
+  if (!(await args.withinRoot(newPath))) {
+    return { ok: false, kind: "not_found" };
   }
 
   // 2. THE GUARDED BUMP, before anything is written. Same shape as the four
@@ -358,7 +428,12 @@ export async function chooseCandidate(
     )
     .returning({ id: findingFrameCandidatesTable.id });
 
-  if (claimed.length === 0) return { ok: false, kind: "already_chosen" };
+  // THROWN, not returned. The bump above has already written, so returning here
+  // would commit a revision increment for a choice that did not happen: the PDF
+  // would rebuild and the report would re-deliver to the contractor with nothing
+  // changed. Under the row lock this branch should be unreachable, which is
+  // exactly why it must fail safely rather than plausibly.
+  if (claimed.length === 0) throw new RollbackWith("already_chosen");
 
   await db
     .update(findingFrameCandidatesTable)
@@ -378,29 +453,23 @@ export async function chooseCandidate(
   //    ever, and the database would say no choice happened while the filesystem
   //    made that choice impossible. Removing it here covers the rollback; the
   //    reader below covers a process that died before it could.
-  //    THE REPORT DIRECTORY, derived from the STRIP's parent and never from the
-  //    finding's own screenshot.
-  //
-  //    `screenshotPath` is null on a finding whose extraction failed, which is
-  //    a real state with its own reason in the availability enum. Falling back
-  //    to the candidate's own directory put the adopted frame INSIDE
-  //    `strip_<n>/`, which the route removes seconds later: the finding would
-  //    then point at a file that had just been deleted, with every row
-  //    reclaimed so no strip could be offered again and no original recorded to
-  //    restore. The strip's parent is the report directory in every case,
-  //    including that one.
-  const stripDir = path.dirname(target.path);
-  const reportDir = path.dirname(stripDir);
-  const newPath = path.join(reportDir, chosenScreenshotName(target.id));
-
-  //    Containment, before the write rather than after it. Every other path in
-  //    this feature is checked and this one was not, which made it the way
-  //    round the guard: a stored candidate path that had left the tree would
-  //    have written a screenshot outside it and then pointed a finding at it.
-  const allowed = await args.withinRoot(newPath);
-  if (!allowed) return { ok: false, kind: "not_found" };
-
-  await args.copyFrame(target.path, newPath);
+  //    The destination was resolved and checked above, before the first write.
+  //    It is the REPORT directory, the strip's parent, never the finding's own
+  //    screenshot directory: `screenshotPath` is null on a finding whose
+  //    extraction failed, and falling back to the candidate's own directory put
+  //    the adopted frame inside `strip_<n>/`, which the route removes seconds
+  //    later.
+  try {
+    await args.copyFrame(target.path, newPath);
+  } catch (err) {
+    // A SHORT WRITE POISONS THE NAME FOR EVER otherwise. `ENOSPC` on a 10GB
+    // disk can leave a truncated file and throw: the transaction rolls back
+    // correctly, but the leftover then fails the byte-equality branch on every
+    // later attempt and that index becomes permanently unusable. Discarding
+    // here is what keeps the retry clean.
+    await args.discardFrame?.(newPath);
+    throw err;
+  }
 
   try {
     // 5. The pointer. `original_screenshot_path` is written only when it is
@@ -503,17 +572,22 @@ export async function restoreOriginal(
     })
     .where(eq(findingsTable.id, args.findingId));
 
-  // THE CHOICE IS UNDONE TOO, and forgetting this leaves the finding reporting
-  // `chosen` for ever: the surface keeps saying the picture was replaced when it
-  // is back to the original, keeps offering a restore that then 404s, and the
-  // retry branch of `chooseCandidate` reads the stale stamp as a live choice and
-  // answers 200 to a request that changes nothing. The rows stay RECLAIMED,
-  // because the alternates really are gone.
-  await db
-    .update(findingFrameCandidatesTable)
-    .set({ chosenAt: null })
-    .where(eq(findingFrameCandidatesTable.findingId, args.findingId));
-
+  // `chosen_at` IS DELIBERATELY LEFT ALONE, and an earlier version cleared it.
+  //
+  // Clearing it read as "undo the choice", and it undid three other things by
+  // accident. The finding fell back to `expired`, so the surface apologised for
+  // frames "released after seven days" one tap after the PM released them
+  // themselves, which is the exact apology the fifth reason was added to
+  // prevent, arriving one state later. It destroyed the only record that a
+  // choice was ever made, which the column's own comment names as the drift
+  // measurement that would tune the capture window, and it destroyed it
+  // precisely for the findings where the automatic pick was contested. And it
+  // made a lost response unrecoverable: a retry found nothing to restore and
+  // answered 404 for an operation that had worked.
+  //
+  // What actually changed is the pointer, and `original_screenshot_path` going
+  // null is what says there is nothing left to put back. The surface reads that
+  // rather than inferring it from a reason.
   return { ok: true, restoredPath: finding.originalScreenshotPath };
 }
 
