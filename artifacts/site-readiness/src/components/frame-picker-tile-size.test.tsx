@@ -8,11 +8,25 @@ import { fileURLToPath } from "node:url";
  * PACKAGES, and nothing else connects them.
  *
  * The picker's rail paints each candidate into a fixed square, fitted rather
- * than cropped. The server caps the thumbnail it extracts by HEIGHT, and that
- * cap was chosen from this square: this client films 1080x1920, so a frame fits
- * the square by its height, and in device pixels the square is its CSS size
- * times the screen's density. The cap has to clear that number or every tile in
- * the rail is an upscale.
+ * than cropped. The server caps the LONGER EDGE of the thumbnail it extracts,
+ * and that cap was chosen from this square: fitting into a square binds on the
+ * frame's longer edge, and in device pixels the square is its CSS size times
+ * the screen's density. The cap has to clear that number or every tile in the
+ * rail is an upscale.
+ *
+ * THE RELATION BELOW IS ORIENTATION-FREE NOW, and it was not while the server
+ * capped a named axis. Note carefully what was wrong with that, because it is
+ * not what it looks like: the assertion did not FAIL on landscape footage, it
+ * quietly stopped being about the tile. It compares the cap against the tile,
+ * and the tile binds on the frame's longer edge; while the cap was a height,
+ * the two were the same number only for portrait. On the landscape walkthrough
+ * a height cap of 400 produced a 712 pixel long edge, so the assertion passed
+ * on a thumbnail carrying 1.78x more of both edges than anything renders.
+ *
+ * That is the more dangerous failure of the two. A test that goes red is read;
+ * a test that keeps passing while its subject moves out from under it is not.
+ * Now that both sides talk about the longer edge, the arithmetic below is true
+ * of any frame.
  *
  * Neither side can see the other. Growing the square is a one-line change in a
  * `.tsx` file that no api-server test runs, and lowering the cap is a one-token
@@ -75,7 +89,7 @@ const FRAME_STRIP = path.join(
  * than 4x.
  *
  * The byte cost of that choice is measured, and it is recorded once, in the
- * `STRIP_THUMB_HEIGHT` docblock in the api-server package. It is deliberately
+ * `STRIP_THUMB_MAX_EDGE` docblock in the api-server package. It is deliberately
  * not restated here: an earlier version of this file carried its own copy of
  * those figures and one of them was already wrong.
  */
@@ -142,26 +156,106 @@ function railTileCssPx(): number {
 }
 
 /**
- * The height the server caps an extracted thumbnail at.
+ * The longest edge the server caps an extracted thumbnail at.
  *
  * ANCHORED TO THE DECLARATION and required to be the only one. `^export const`
  * under the multiline flag cannot match a docblock line, which is exactly what
- * the unanchored version was matching.
+ * the unanchored version was matching, and that docblock quotes several
+ * numbers.
  */
 function serverThumbCap(): number {
   const source = read(FRAME_STRIP);
   const declarations = [
-    ...source.matchAll(/^export const STRIP_THUMB_HEIGHT\s*=\s*(\d+)\s*;/gm),
+    ...source.matchAll(/^export const STRIP_THUMB_MAX_EDGE\s*=\s*(\d+)\s*;/gm),
   ];
   expect(
     declarations,
-    "expected exactly one exported STRIP_THUMB_HEIGHT declaration",
+    "expected exactly one exported STRIP_THUMB_MAX_EDGE declaration",
   ).toHaveLength(1);
   return Number(declarations[0][1]);
 }
 
+/**
+ * Source text with comments removed.
+ *
+ * THE FIRST VERSION OF THE TEST BELOW MATCHED THE WHOLE FILE, and a code
+ * comment satisfied it. Measured, with a control: revert the api-server
+ * producer to the single-axis height cap and add three comment lines above it
+ * quoting the old graph, and all five assertions in this file passed; the same
+ * revert WITHOUT the comment failed. `match` takes the first occurrence, and
+ * prose comes first.
+ *
+ * That is the identical defect `frame-strip-ffmpeg-gate.mjs` documents having
+ * hit three times, and it was reintroduced here in the same change that closed
+ * it there. Hence: read code, never prose. `serverThumbCap` below anchors on
+ * `^export const` for exactly this reason, which is the precedent this missed.
+ */
+function stripComments(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === "`") {
+      const quote = c;
+      out += c;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          out += source.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += source[i];
+        if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/"))
+        i += 1;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * The producer's filter graph argument, as source text, scoped to the argv.
+ *
+ * Comments are stripped first, then the slice is taken between the
+ * `-filter_complex` argv entry and the `-map` that follows it, so the only
+ * thing this can read is the argument ffmpeg is actually handed.
+ */
+function producerFilterGraph(): string {
+  const code = stripComments(read(FRAME_STRIP));
+  const at = code.indexOf('"-filter_complex",');
+  expect(
+    at,
+    "no -filter_complex argument in the api-server producer",
+  ).toBeGreaterThan(-1);
+  const end = code.indexOf('"-map"', at);
+  expect(end, "no -map after -filter_complex").toBeGreaterThan(at);
+  const graph = code.slice(at, end);
+  // Fails closed: an extraction that silently matched nothing would make every
+  // assertion below pass against an empty string.
+  expect(graph).toContain("scale=");
+  return graph;
+}
+
 describe("the rail tile and the server's thumbnail cap", () => {
-  it("caps thumbnails high enough for the tile on the densest screen", () => {
+  it("caps thumbnails large enough for the tile on the densest screen", () => {
     const tile = railTileCssPx();
     const cap = serverThumbCap();
 
@@ -194,6 +288,25 @@ describe("the rail tile and the server's thumbnail cap", () => {
   // identically and silently discards the entire saving the cap exists to
   // produce, pulling megabytes of full frames over a jobsite connection in
   // place of one rail's worth of thumbnails.
+  // THE DOCBLOCK AT THE TOP OF THIS FILE IS ENTIRELY ABOUT ORIENTATION, AND
+  // UNTIL THIS TEST NOTHING IN THE FILE COULD SEE IT. `serverThumbCap` reads
+  // the constant's VALUE; reverting the server to a single named axis while
+  // leaving the constant's name alone left all four assertions green, measured.
+  // The rename was the only linkage, and a rename is not a behaviour.
+  //
+  // The api-server's own argv test does kill that revert, so this was a gap
+  // between what this file CLAIMS and what it CHECKS rather than an uncovered
+  // regression. It is closed here because this file already reads that source,
+  // and a stated premise that nothing verifies is how the premise goes stale.
+  it("caps an edge rather than a named axis, which is what makes the relation hold", () => {
+    const graph = producerFilterGraph();
+    // Both axes bounded, and fitted INTO the box rather than forced onto it.
+    // Either half alone permits a cap on one named axis.
+    expect(graph).toContain("force_original_aspect_ratio=decrease");
+    expect(graph).toMatch(/'min\(\$\{STRIP_THUMB_MAX_EDGE\},iw\)'/);
+    expect(graph).toMatch(/'min\(\$\{STRIP_THUMB_MAX_EDGE\},ih\)'/);
+  });
+
   it("asks for the thumbnail url, not the full-size one", () => {
     const tag = railTileImg();
     expect(tag).toMatch(/src=\{[^}]*\bthumb_url\b[^}]*\}/);

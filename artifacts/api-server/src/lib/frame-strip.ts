@@ -99,35 +99,75 @@ export const STRIP_TRAIL_SECONDS = 5;
 export const STRIP_FPS = 1;
 
 /**
- * The height of the thumbnail served into the strip.
+ * The LONGEST EDGE of the thumbnail served into the strip.
  *
- * A `-q:v 2` JPEG at a CAPPED HEIGHT costs roughly the same whatever the source
+ * A `-q:v 2` JPEG at a capped edge costs roughly the same whatever the source
  * resolution, and that independence is the whole point. Capped rather than
- * fixed: a walkthrough filmed shorter than the cap keeps its own height, so
- * this is a ceiling on the cost and not a promised dimension. Serving the full frames
- * instead ties the cost of opening a picker to what the PM happened to film
- * with: measured on production screenshots of 1080p footage a frame is 170 to
- * 314KB, so the ten of them a window yields is 2.4MB, and the same walkthrough
- * shot at 4K would be four times that. This repo's own estimate of a jobsite connection is
- * roughly 1Mbps down, which makes the difference between a strip that appears
- * and a strip that takes twenty seconds.
+ * fixed: a walkthrough filmed smaller than the cap keeps its own size, so this
+ * is a ceiling on the cost and not a promised dimension. Serving the full
+ * frames instead ties the cost of opening a picker to what the PM happened to
+ * film with: measured on production screenshots of 1080p footage a frame is 170
+ * to 314KB, so the ten of them a window yields is 2.4MB. A 4K walkthrough
+ * carries four times the pixels; that is arithmetic rather than a measurement,
+ * and the correction further down this block is exactly why it is labelled so. This repo's own estimate of
+ * a jobsite connection is roughly 1Mbps down, which makes the difference
+ * between a strip that appears and a strip that takes twenty seconds.
  *
  * THE NUMBER COMES FROM THE TILE, not from a video preset, and that is the part
  * worth not undoing. The rail renders each thumbnail into a fixed 100x100 box,
- * fitted rather than cropped, so a PORTRAIT frame fits that box by its HEIGHT:
- * 56x100 CSS pixels, which is 100 device pixels per unit of screen density. At
- * 4x that is 400. Portrait is what most of this client's footage is, but not
- * all of it, and the landscape case is the over-provisioning discussed below.
+ * FITTED rather than cropped. Fitting into a square binds on the frame's LONGER
+ * edge, whichever one that is, so the longer edge is the thing that has to
+ * reach 100 CSS pixels: 100 device pixels per unit of screen density. At 4x
+ * that is 400.
  *
  * 4x rather than the 3x every iPhone reports, because Android flagships go
  * above 3 and nothing here can see which handsets these PMs carry.
  *
- * Measured with this repo's own ffmpeg against three real production frames at
- * 1080x1920, over a ten frame strip, all at `-q:v 2`: 667KB of thumbnails at a
- * cap of 720, 281KB at 400, 235KB at 360, 176KB at 300. So this cap saves
- * 386KB against the old one, and covering 4x rather than 3x costs 105KB of
- * that. Paying 105 to stop guessing at handsets is the trade, and it is a good
- * one only because the 386 is already banked.
+ * THE EDGE, NOT THE HEIGHT, and this used to be the height. That was correct
+ * for portrait and wrong for everything else, because a fitted square does not
+ * care which edge is the height. Capping a landscape frame by its height gave
+ * it 712x400 where the tile can only show 400x226, so it paid for 1.78x AS
+ * MUCH of both edges as anything renders. (226 rather than the exact 225 that
+ * 16:9 asks for, because `force_divisible_by=2` rounds each edge to an even
+ * number. Both figures appear below and they are the same output.)
+ *
+ * Measured with this repo's own ffmpeg on the client's own walkthroughs, ten
+ * frame strips at `-q:v 2`, height cap against edge cap:
+ *
+ *   portrait 1080x1920   226x400   239KB -> 226x400  239KB   byte identical
+ *   landscape 1920x1080  712x400   606KB -> 400x226  267KB   56% less
+ *   landscape, 2nd window          820KB ->          324KB   60% less
+ *   200x352 walkthrough  200x352   165KB -> 200x352  165KB   under the cap
+ *
+ * The portrait column is unchanged to the byte, which is the point: this fixes
+ * an orientation the old rule never handled and moves nothing that worked.
+ *
+ * WHERE IT DOES NOT PAY, measured rather than assumed: a source whose long edge
+ * is only just over the cap while its short edge is well under it. A 426x240
+ * frame went through the old rule untouched and now fits to 400x226, which is
+ * 12% fewer pixels and 0.1% MORE bytes, plus a scale pass that did not run
+ * before. By 640x360 it is a saving again. No walkthrough this client has sent
+ * is in that band, and the correctness argument does not depend on the saving:
+ * an over-provisioned thumbnail is wrong for the rail whether or not it is
+ * cheaper.
+ *
+ * WHY THAT MATTERED RATHER THAN BEING TIDY. The cap was lowered from 720 to
+ * escape a strip that cost 667KB. The second landscape window above measures
+ * 820KB at the lowered cap, so on landscape footage the saving was not merely
+ * reduced, it was gone.
+ *
+ * READ THAT COMPARISON CAREFULLY, because the two figures are not the same
+ * footage: 667KB was three production frames of portrait 1080p and 820KB is a
+ * landscape walkthrough. What is being compared is what a strip COSTS, which is
+ * the question the cap exists to answer, and the two are close enough in
+ * magnitude to compare: the portrait walkthrough here measures 595KB at a cap
+ * of 720 against that recorded 667KB. The claim is not that one video is
+ * bigger than another, it is that changing the cap bought nothing on
+ * landscape.
+ *
+ * An earlier version of this block guessed "roughly three times the pixels"
+ * from arithmetic and said so; the real figure is 2.5x on bytes, because JPEG
+ * does not scale with pixel count.
  *
  * The full frames are deliberately untouched at 2.4MB, because the preview is
  * the instrument the choice is actually made from and the rail only has to
@@ -136,36 +176,22 @@ export const STRIP_FPS = 1;
  * The rail's tile size is asserted on the frontend, in
  * `frame-picker-tile-size.test.ts`, because nothing else connects these two
  * numbers: growing the tile without raising this cap makes every thumbnail
- * blurry and no test in this package can see it.
+ * blurry and no test in this package can see it. That assertion is
+ * orientation-free now, which it could not be while this was a height.
  *
- * A landscape source is over-provisioned by this, since scaling by height gives
- * a 16:9 frame more width than the tile can show. This used to be waved off
- * with "this client films portrait", and THE PREMISE IS FALSE: one of the five
- * walkthroughs in the field test above is landscape 1920x1080.
+ * The 200x352 walkthrough from the field test is the other end of it, and note
+ * that it is PORTRAIT: it is coded 352x200 and carries a -90 degree display
+ * matrix, so everything downstream of autorotation sees 200x352. An earlier
+ * version of this block called it landscape and reasoned from that. Either way
+ * its longer edge is under this cap, so it is never upscaled and is
+ * under-provisioned rather than over.
  *
- * The saving computed above does not survive that, and nothing here has been
- * re-derived to replace it. A landscape frame at this cap is roughly three
- * times the pixels of a portrait one, so a landscape strip plausibly lands
- * ABOVE the 720 cap this change was made to escape. That is arithmetic from
- * the numbers above rather than a measurement, and it is exactly the sort of
- * claim the rest of this block does not make without one.
- *
- * The 352x200 walkthrough in the same field test is the other end of it. Being
- * landscape it fits the tile by WIDTH, and it is smaller than the 4x target
- * this constant was sized for, so it is under-provisioned rather than over.
- *
- * LEFT AS IT IS ON PURPOSE, and not because it is right. Changing the axis
- * resizes every thumbnail this produces, so it needs its own measurement taken
- * the same way the portrait numbers above were: card `86bbjvbeb`. The field
- * test is the reason to open that, not the evidence to close it. What is fixed
- * here is only the false premise.
- *
- * Never an upscale: a walkthrough filmed below this height keeps its own.
+ * Never an upscale: a walkthrough filmed below this cap keeps its own size.
  */
 // Read as SOURCE TEXT by frame-picker-tile-size in the site-readiness package,
 // which asserts this clears the rail tile it is sized for. A rename here
 // surfaces there as a failed read.
-export const STRIP_THUMB_HEIGHT = 400;
+export const STRIP_THUMB_MAX_EDGE = 400;
 
 /**
  * What the two files are called, and the capture group that says WHICH one.
@@ -250,7 +276,7 @@ export interface StripFrame {
   frameIndex: number;
   /** Full resolution, for the swap. Absolute. */
   path: string;
-  /** Capped at `STRIP_THUMB_HEIGHT`, for the strip. Absolute. */
+  /** Longest edge capped at `STRIP_THUMB_MAX_EDGE`. Absolute. */
   thumbPath: string;
   /** Offset into the walkthrough video, milliseconds. */
   offsetMs: number;
@@ -279,13 +305,22 @@ export type StripProducer = (args: StripProducerArgs) => Promise<void>;
  * for no gain, and this file's neighbour records that the cost here is
  * dominated by startup and seek rather than by decode.
  *
- * `min(cap,ih)` rather than a bare cap: a walkthrough filmed shorter than
- * `STRIP_THUMB_HEIGHT` would otherwise be UPSCALED, producing a thumbnail
- * larger than the frame it is a thumbnail of.
+ * THE SCALE FITS INTO A SQUARE, which is what caps the LONGER EDGE without
+ * asking which edge that is. `force_original_aspect_ratio=decrease` fits the
+ * frame inside the box given, so a portrait frame binds on its height and a
+ * landscape frame on its width, from one expression. Writing it as a cap on
+ * one named axis is what this replaced, and it over-provisioned every frame
+ * whose long edge was the other one.
  *
- * `-2` on the width keeps the aspect ratio and rounds to an even number, which
- * costs nothing here and is what every other consumer of a scaled stream
- * expects.
+ * `min(cap,iw)` and `min(cap,ih)` rather than a bare `cap:cap`: `decrease`
+ * fits INTO the box but will still enlarge to reach it, so a walkthrough
+ * filmed smaller than the cap would be UPSCALED, producing a thumbnail larger
+ * than the frame it is a thumbnail of. Shrinking the box to the source is what
+ * stops that, and it is two tokens that are trivially lost in an edit.
+ *
+ * `force_divisible_by=2` keeps both edges even, which costs nothing here and
+ * is what every other consumer of a scaled stream expects. It replaced `-2`,
+ * which can only round the axis it is written on.
  */
 export const ffmpegStripProducer: StripProducer = async ({
   videoPath,
@@ -329,7 +364,8 @@ export const ffmpegStripProducer: StripProducer = async ({
       videoPath,
       "-filter_complex",
       `[0:v]fps=${STRIP_FPS},split=2[full][small];` +
-        `[small]scale=-2:'min(${STRIP_THUMB_HEIGHT},ih)'[thumb]`,
+        `[small]scale='min(${STRIP_THUMB_MAX_EDGE},iw)':'min(${STRIP_THUMB_MAX_EDGE},ih)'` +
+        `:force_original_aspect_ratio=decrease:force_divisible_by=2[thumb]`,
       "-map",
       "[full]",
       "-q:v",

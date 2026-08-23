@@ -18,8 +18,10 @@ import path from "path";
  *
  *  - The filter graph emits BOTH sizes from ONE decode. Dropping the split
  *    halves the output and the pairing logic silently yields zero frames.
- *  - The thumbnail height is bounded by the source height, so a low-resolution
- *    walkthrough is not upscaled into a thumbnail bigger than its own frame.
+ *  - BOTH EDGES are bounded by the source, so a low-resolution walkthrough is
+ *    not upscaled into a thumbnail bigger than its own frame. It used to be the
+ *    height alone, which bounded only one axis and capped the longer edge only
+ *    for portrait footage.
  *  - `-ss` is formatted with toFixed, never String(). String() emits
  *    exponential notation for a small enough number and ffmpeg then seeks
  *    somewhere else entirely, which is a confident picture of the wrong moment.
@@ -51,7 +53,7 @@ vi.mock("./logger", () => ({
 const {
   ffmpegStripProducer,
   STRIP_FPS,
-  STRIP_THUMB_HEIGHT,
+  STRIP_THUMB_MAX_EDGE,
   extractStrip,
   STRIP_LEAD_SECONDS,
 } = await import("./frame-strip");
@@ -118,10 +120,13 @@ describe("the strip's ffmpeg invocation", () => {
     expect(graph).toContain(`fps=${STRIP_FPS}`);
   });
 
-  // A bare cap would UPSCALE a walkthrough filmed shorter than it, producing a
-  // thumbnail larger than the frame it is a thumbnail of. `min(h,ih)` is what
-  // stops that, and it is one token that is trivially lost in an edit.
-  it("caps the thumbnail at the source height rather than forcing one", async () => {
+  // WHICH BRANCH GETS SCALED, which is not the same claim as "there are two
+  // branches". Transposing the split's outputs to `split=2[thumb][small]`
+  // leaves both labels present, leaves every count assertion above green, and
+  // writes FULL RESOLUTION frames into thumb_%03d.jpg: the exact per-strip cost
+  // this cap exists to avoid, inverted. Measured green against every other
+  // assertion in this file before this test existed.
+  it("scales the [small] branch into [thumb], leaving [full] untouched", async () => {
     await ffmpegStripProducer({
       videoPath: "/v.mp4",
       dir: tmp,
@@ -129,23 +134,109 @@ describe("the strip's ffmpeg invocation", () => {
       duration: 10,
     });
     const graph = after("-filter_complex");
-    expect(graph).toContain(`min(${STRIP_THUMB_HEIGHT},ih)`);
-    // Anchored with a lookahead rather than a consumed character class: the
-    // earlier `[^0-9]` form cannot match a bare `scale=-2:720` at the END of the
-    // graph string, which is exactly where it would sit.
-    expect(graph).not.toMatch(
-      new RegExp(`scale=-2:${STRIP_THUMB_HEIGHT}(?!['0-9])`),
-    );
+    expect(graph).toContain("split=2[full][small]");
+    // The scale chain must START at [small] and END at [thumb].
+    expect(graph).toMatch(/\[small\]scale=[^;]*\[thumb\]/);
+    expect(graph).not.toMatch(/\[full\]scale=/);
   });
 
-  it("keeps the aspect ratio on an even width", async () => {
+  // THE SCALE EXPRESSION IS ASSERTED AS ONE ORDERED STRING, and the reason is
+  // measured rather than stylistic. An earlier version of this file asserted
+  // the same tokens as a BAG OF SUBSTRINGS, `toContain(min(cap,iw))` next to
+  // `toContain(min(cap,ih))`, and two separate reviewers found the same two
+  // mutations surviving it:
+  //
+  //   - TRANSPOSING THE BOX to `scale='min(cap,ih)':'min(cap,iw)'` left every
+  //     assertion here green AND the manual ffmpeg gate at 15/15 exit 0. It is
+  //     not cosmetic: `decrease` fits the frame into the box AS GIVEN, so a
+  //     256x144 source came out 144x82, destroying the never-upscale property
+  //     the whole storage argument rests on.
+  //   - DELETING THE SINGLE QUOTES around each `min()` also left everything
+  //     green, and real ffmpeg then refuses the graph outright, because the
+  //     comma inside `min(400,iw)` is a filterchain separator once unquoted.
+  //     Zero frames written, every automated check calling it a pass.
+  //
+  // Neither is reachable from an unordered set of tokens, and both are one
+  // ordered comparison away. So this asserts the fragment the producer builds,
+  // character for character, and the looser checks that follow exist only to
+  // name WHICH property each spelling would break.
+  it("builds the scale expression exactly, in order and quoted", async () => {
     await ffmpegStripProducer({
       videoPath: "/v.mp4",
       dir: tmp,
       start: 10,
       duration: 10,
     });
-    expect(after("-filter_complex")).toContain("scale=-2:");
+    expect(after("-filter_complex")).toContain(
+      `scale='min(${STRIP_THUMB_MAX_EDGE},iw)':'min(${STRIP_THUMB_MAX_EDGE},ih)'` +
+        `:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+    );
+  });
+
+  // A bare cap would UPSCALE a walkthrough filmed shorter than it, producing a
+  // thumbnail larger than the frame it is a thumbnail of. `decrease` alone does
+  // NOT stop that: it fits the frame into the box given and will enlarge to
+  // reach it. Shrinking the box to the source on BOTH axes is what stops it,
+  // and it is two tokens that are trivially lost in an edit.
+  it("caps the thumbnail at the source size rather than forcing one", async () => {
+    await ffmpegStripProducer({
+      videoPath: "/v.mp4",
+      dir: tmp,
+      start: 10,
+      duration: 10,
+    });
+    const graph = after("-filter_complex");
+    expect(graph).toContain(`'min(${STRIP_THUMB_MAX_EDGE},iw)'`);
+    expect(graph).toContain(`'min(${STRIP_THUMB_MAX_EDGE},ih)'`);
+    // Anchored with a lookahead rather than a consumed character class: the
+    // earlier `[^0-9]` form cannot match a bare cap at the END of the graph
+    // string, which is exactly where it would sit.
+    expect(graph).not.toMatch(
+      new RegExp(
+        `scale=${STRIP_THUMB_MAX_EDGE}:${STRIP_THUMB_MAX_EDGE}(?!['0-9])`,
+      ),
+    );
+  });
+
+  // THE ORIENTATION BUG THIS REPLACED. Capping one named axis is a cap on the
+  // LONGER edge only while the footage is the orientation somebody had in mind.
+  // `frame-strip.ts` records the measurement: on the client's landscape
+  // walkthrough, capping the height cost 820KB per strip against 324KB for the
+  // same frames capped by edge, and 820 is above the number the cap was lowered
+  // to escape in the first place.
+  //
+  // The ordered assertion above already kills the revert. This one names the
+  // property, so a reader who breaks it is told WHAT they broke rather than
+  // being shown two strings that differ. An earlier comment here claimed to be
+  // "the only assertion that kills it", which was false when written.
+  it("caps the longer edge, whichever edge that is", async () => {
+    await ffmpegStripProducer({
+      videoPath: "/v.mp4",
+      dir: tmp,
+      start: 10,
+      duration: 10,
+    });
+    const graph = after("-filter_complex");
+    // Fitting INTO a box is what makes the bound apply to both edges. Without
+    // it the two `min()` calls are a forced resize that ignores aspect ratio.
+    expect(graph).toContain("force_original_aspect_ratio=decrease");
+    // `-2` derives one axis from the other, which is the shape being refused.
+    // Written against the VALUE rather than one unquoted spelling: the earlier
+    // `not.toContain(":-2")` form was measured green against `:'-2'`, which is
+    // the quoting convention every other term in this graph already uses.
+    const scale = graph.match(/scale=[^;]*/)?.[0] ?? "";
+    expect(scale, "no scale filter in the graph").not.toBe("");
+    expect(scale).not.toMatch(/(^scale=|:)'?-2'?(:|\[|$)/);
+  });
+
+  it("keeps both edges even", async () => {
+    await ffmpegStripProducer({
+      videoPath: "/v.mp4",
+      dir: tmp,
+      start: 10,
+      duration: 10,
+    });
+    expect(after("-filter_complex")).toContain("force_divisible_by=2");
   });
 
   // -ss BEFORE -i is a seek; after -i it decodes from zero, which on a long

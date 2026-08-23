@@ -2092,9 +2092,12 @@ async function serveCandidateImage(
     // (report, finding, index) are written once by the extraction and never
     // rewritten. A choice does not change them, it withdraws them. Without this
     // the strip re-downloads its thumbnails every time it opens: measured on
-    // real 1080x1920 footage, about 281KB for a ten frame strip. Strips
-    // extracted before the cap was last lowered keep their larger thumbnails
-    // until the retention sweep takes them, so the served population is mixed.
+    // real 1080x1920 footage, about 239KB for a ten frame strip. That figure is
+    // recorded once, beside `STRIP_THUMB_MAX_EDGE` in `frame-strip.ts`, and is
+    // repeated here only because this is the line that decides whether it is
+    // paid twice; if the two ever disagree, that file is the one that measured
+    // it. Thumbnails written under an earlier cap keep their own size until the
+    // retention sweep takes them, so the served population is mixed.
     res.setHeader("Cache-Control", "private, max-age=604800, immutable");
     streamHandle(req, res, opened.handle, contained.path);
   } catch (err) {

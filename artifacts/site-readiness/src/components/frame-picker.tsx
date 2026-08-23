@@ -571,7 +571,19 @@ export function FramePicker({
                       // in sunlight, and this theme's primary is near-black in
                       // the light theme. `box-content` keeps the image from
                       // painting over the border it sits inside.
-                      className={`flex-shrink-0 min-h-11 min-w-11 box-content touch-manipulation rounded-none border-2 p-0 ${
+                      //
+                      // FOCUS IS DRAWN ON THE OUTLINE, and the selection on the
+                      // ring, so the two compose instead of replacing each
+                      // other. Every other focusable node in this file uses the
+                      // ring for focus; a tile cannot, because the ring is
+                      // already carrying "this is the chosen frame" and a
+                      // focused-and-selected tile would have lost one of the
+                      // two cues. It matters most in the state that is easy to
+                      // miss: before anything is chosen the FIRST tile is the
+                      // tab stop and is NOT selected, so without this, tabbing
+                      // into the rail landed on a tile wearing no app cue at
+                      // all.
+                      className={`flex-shrink-0 min-h-11 min-w-11 box-content touch-manipulation rounded-none border-2 p-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
                         isSelected
                           ? "border-foreground ring-2 ring-foreground ring-offset-1"
                           : "border-transparent"
@@ -587,11 +599,13 @@ export function FramePicker({
                         decoding="async"
                         width={100}
                         height={100}
-                        // CONTAIN, not cover. A walkthrough filmed one-handed
-                        // on a phone is PORTRAIT, and the capture pass scales
-                        // to a height cap, so cropping to a wide band throws
-                        // away the top and bottom of every vertical frame. A
-                        // square box holds either orientation uncropped.
+                        // CONTAIN, not cover. The capture pass caps the
+                        // frame's LONGER EDGE, so a portrait and a landscape
+                        // frame both arrive fitted to the same square, and
+                        // cropping to a wide band would throw away the top and
+                        // bottom of every vertical one. This box holds either
+                        // orientation uncropped, which is the whole reason the
+                        // server caps an edge rather than a named axis.
                         className="w-[100px] h-[100px] object-contain bg-black"
                       />
                       {/* SOLID BACKGROUND, and outside the image is not an
