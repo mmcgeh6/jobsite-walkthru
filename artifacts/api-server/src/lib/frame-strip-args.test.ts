@@ -51,7 +51,7 @@ vi.mock("./logger", () => ({
 const {
   ffmpegStripProducer,
   STRIP_FPS,
-  STRIP_THUMB_HEIGHT,
+  STRIP_THUMB_MAX_EDGE,
   extractStrip,
   STRIP_LEAD_SECONDS,
 } = await import("./frame-strip");
@@ -119,9 +119,11 @@ describe("the strip's ffmpeg invocation", () => {
   });
 
   // A bare cap would UPSCALE a walkthrough filmed shorter than it, producing a
-  // thumbnail larger than the frame it is a thumbnail of. `min(h,ih)` is what
-  // stops that, and it is one token that is trivially lost in an edit.
-  it("caps the thumbnail at the source height rather than forcing one", async () => {
+  // thumbnail larger than the frame it is a thumbnail of. `decrease` alone does
+  // NOT stop that: it fits the frame into the box given and will enlarge to
+  // reach it. Shrinking the box to the source on BOTH axes is what stops it,
+  // and it is two tokens that are trivially lost in an edit.
+  it("caps the thumbnail at the source size rather than forcing one", async () => {
     await ffmpegStripProducer({
       videoPath: "/v.mp4",
       dir: tmp,
@@ -129,23 +131,53 @@ describe("the strip's ffmpeg invocation", () => {
       duration: 10,
     });
     const graph = after("-filter_complex");
-    expect(graph).toContain(`min(${STRIP_THUMB_HEIGHT},ih)`);
+    expect(graph).toContain(`min(${STRIP_THUMB_MAX_EDGE},iw)`);
+    expect(graph).toContain(`min(${STRIP_THUMB_MAX_EDGE},ih)`);
     // Anchored with a lookahead rather than a consumed character class: the
-    // earlier `[^0-9]` form cannot match a bare `scale=-2:720` at the END of the
-    // graph string, which is exactly where it would sit.
+    // earlier `[^0-9]` form cannot match a bare cap at the END of the graph
+    // string, which is exactly where it would sit.
     expect(graph).not.toMatch(
-      new RegExp(`scale=-2:${STRIP_THUMB_HEIGHT}(?!['0-9])`),
+      new RegExp(
+        `scale=${STRIP_THUMB_MAX_EDGE}:${STRIP_THUMB_MAX_EDGE}(?!['0-9])`,
+      ),
     );
   });
 
-  it("keeps the aspect ratio on an even width", async () => {
+  // THE ORIENTATION BUG THIS REPLACED, and the only assertion that kills it.
+  // Capping one named axis is a cap on the LONGER edge only while the footage
+  // is the orientation somebody had in mind. `frame-strip.ts` records the
+  // measurement: on the client's landscape walkthrough, capping the height cost
+  // 820KB per strip against 324KB for the same frames capped by edge, and 820
+  // is above the number the cap was lowered to escape in the first place.
+  //
+  // Reverting to the single-axis form leaves `min(cap,ih)` present and every
+  // other assertion here green, so this is written as a refusal of the old
+  // spelling rather than as a restatement of the new one.
+  it("caps the longer edge, whichever edge that is", async () => {
     await ffmpegStripProducer({
       videoPath: "/v.mp4",
       dir: tmp,
       start: 10,
       duration: 10,
     });
-    expect(after("-filter_complex")).toContain("scale=-2:");
+    const graph = after("-filter_complex");
+    // Fitting INTO a box is what makes the bound apply to both edges. Without
+    // it the two `min()` calls are a forced resize that ignores aspect ratio.
+    expect(graph).toContain("force_original_aspect_ratio=decrease");
+    // `-2` can only round the axis it is written on, so its presence means one
+    // axis is being derived from the other, which is the shape being refused.
+    expect(graph).not.toContain("scale=-2:");
+    expect(graph).not.toContain(":-2");
+  });
+
+  it("keeps both edges even", async () => {
+    await ffmpegStripProducer({
+      videoPath: "/v.mp4",
+      dir: tmp,
+      start: 10,
+      duration: 10,
+    });
+    expect(after("-filter_complex")).toContain("force_divisible_by=2");
   });
 
   // -ss BEFORE -i is a seek; after -i it decodes from zero, which on a long

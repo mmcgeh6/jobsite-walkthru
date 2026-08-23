@@ -48,7 +48,7 @@ const PKG = path.join(HERE, "..");
 
 /** Where the shipped constants and the producer's argv come from. */
 const STRIP_FPS = 1;
-const STRIP_THUMB_HEIGHT = 400;
+const STRIP_THUMB_MAX_EDGE = 400;
 const CLIP_SECONDS = 120;
 
 let checks = 0;
@@ -149,7 +149,8 @@ function stripArgv(video, dir, start, duration) {
     video,
     "-filter_complex",
     `[0:v]fps=${STRIP_FPS},split=2[full][small];` +
-      `[small]scale=-2:'min(${STRIP_THUMB_HEIGHT},ih)'[thumb]`,
+      `[small]scale='min(${STRIP_THUMB_MAX_EDGE},iw)':'min(${STRIP_THUMB_MAX_EDGE},ih)'` +
+      `:force_original_aspect_ratio=decrease:force_divisible_by=2[thumb]`,
     "-map",
     "[full]",
     "-q:v",
@@ -187,12 +188,34 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
     path.join(PKG, "src", "lib", "frame-strip.ts"),
     "utf8",
   );
+  // SCOPED TO THE ARGV, NOT SEARCHED OVER THE WHOLE FILE, and that is not
+  // tidiness. An earlier version of this list searched `src` for
+  // "force_original_aspect_ratio=decrease" and the module's own docblock
+  // explains that option in prose, so deleting the option from the ffmpeg
+  // arguments left this check green while the gate went on measuring a filter
+  // the product no longer wrote. Measured, by deleting it: 15/15 and exit 0.
+  //
+  // The fix is the one this repository keeps arriving at: find the ELEMENT
+  // rather than a pattern. Everything below is matched inside the filter graph
+  // argument itself, which prose cannot reach.
+  const graph = (() => {
+    const at = src.indexOf('"-filter_complex",');
+    if (at === -1) return "";
+    // To the next argv entry, which is the `-map` that follows the graph.
+    const end = src.indexOf('"-map"', at);
+    return end === -1 ? "" : src.slice(at, end);
+  })();
   const ordered =
     src.indexOf('"-t",') > -1 &&
     src.indexOf('"-t",') < src.indexOf('"-i",') &&
-    src.includes("split=2[full][small]") &&
-    src.includes(`min(\${STRIP_THUMB_HEIGHT},ih)`) &&
-    src.includes(`fps=\${STRIP_FPS}`);
+    graph.includes("split=2[full][small]") &&
+    graph.includes(`min(\${STRIP_THUMB_MAX_EDGE},iw)`) &&
+    graph.includes(`min(\${STRIP_THUMB_MAX_EDGE},ih)`) &&
+    graph.includes("force_original_aspect_ratio=decrease") &&
+    // Load-bearing rather than cosmetic: an odd edge is rejected by encoders
+    // downstream of this, and `-2` only ever rounded the axis it was written on.
+    graph.includes("force_divisible_by=2") &&
+    graph.includes(`fps=\${STRIP_FPS}`);
   check(
     "the module still builds the argv this gate measures",
     ordered,
@@ -207,7 +230,7 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
   }
 
   // THE SHAPE CHECK ABOVE IS NOT ENOUGH, and this gate shipped believing it
-  // was. It asserts the module still writes `min(${STRIP_THUMB_HEIGHT},ih)`,
+  // was. It asserts the module still writes `min(${STRIP_THUMB_MAX_EDGE},ih)`,
   // which is a claim about the TEMPLATE and says nothing about the VALUE. The
   // copies at the top of this file are hand-synced, so the product's cap could
   // move while this gate went on measuring the old one and reporting green,
@@ -219,7 +242,7 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
   // Anchored to the declaration on purpose. An unanchored search matches the
   // constant's name inside its own docblock, and that docblock quotes several
   // numbers.
-  const pinned = { STRIP_THUMB_HEIGHT, STRIP_FPS };
+  const pinned = { STRIP_THUMB_MAX_EDGE, STRIP_FPS };
   for (const [name, mine] of Object.entries(pinned)) {
     const found = [
       ...src.matchAll(
@@ -246,15 +269,23 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
 
 const clip = makeClip("walkthrough.mp4", "640x360", CLIP_SECONDS);
 const tall = makeClip("tall.mp4", "1920x1080", 3);
-// STRICTLY BELOW THE CAP, WITH MARGIN, and it has to be its own clip rather
-// than `clip`. `clip` is 360 tall against a cap of 400, so it is still under
-// the cap and would still measure the property, but only by 40px: the version
-// of this change that capped at 360 put it exactly ON the cap, where
-// `min(360,360)` neither upscales nor downscales and the check below would have
-// passed while measuring nothing. A dedicated clip at 240 means the next person
-// to move the cap has to move it a long way before this check quietly stops
-// testing anything.
-const short = makeClip("short.mp4", "426x240", 3);
+// ITS LONGER EDGE STRICTLY BELOW THE CAP, WITH MARGIN, and it has to be its own
+// clip rather than `clip`. `clip` is 640x360 against a cap of 400, so its long
+// edge is OVER the cap and it cannot measure this property at all: the version
+// of this change that capped at 360 put it exactly ON the cap, where the scale
+// neither upscales nor downscales and the check below would have passed while
+// measuring nothing. A dedicated clip at 256 means the next person to move the
+// cap has to move it a long way before this check quietly stops testing
+// anything.
+//
+// IT WAS 426x240, AND THAT FIXTURE DIED SILENTLY when the cap moved from the
+// height to the longer edge. 240 was comfortably under a height cap of 400,
+// which is why it was chosen; 426 is over an edge cap of 400, so the clip that
+// existed to prove "never upscaled" became a clip that gets downscaled. The
+// gate said so, loudly, which is the entire reason it exists. The lesson is
+// worth more than the fixture: a fixture picked against one axis stops testing
+// its property the moment the axis changes, and nothing about it looks wrong.
+const short = makeClip("short.mp4", "256x144", 3);
 
 // THE ASSERTION THE FEATURE NEEDED. Both counts, and they must be EQUAL: an
 // unbounded branch shows up here as 90 against 10, and the pairing then silently
@@ -299,19 +330,120 @@ const short = makeClip("short.mp4", "426x240", 3);
   );
 }
 
-// THE OTHER SIDE OF `min(cap,ih)`, which a bare `scale=-2:<cap>` breaks: a
-// walkthrough filmed below the cap, upscaled, produces a "thumbnail" LARGER
-// than the frame it is a thumbnail of, which is the opposite of the property
-// the storage argument rests on.
+/**
+ * A JPEG's pixel dimensions, from the file, with no image library.
+ *
+ * Walks the marker segments to the frame header and reads the two 16 bit
+ * fields. Every SOF marker is accepted except the four that are not frame
+ * headers, because a progressive or arithmetic-coded JPEG carries its size in
+ * exactly the same place and refusing those would make this silently unable to
+ * measure a file ffmpeg is perfectly capable of writing.
+ *
+ * The alternative was another dependency for two numbers. The mobile gate in
+ * the other package already decodes a PNG with `zlib` for the same reason.
+ */
+function jpegSize(file) {
+  const b = fs.readFileSync(file);
+  if (b[0] !== 0xff || b[1] !== 0xd8) throw new Error(`not a JPEG: ${file}`);
+  let i = 2;
+  while (i < b.length) {
+    if (b[i] !== 0xff) throw new Error(`lost marker alignment in ${file}`);
+    let marker = b[i + 1];
+    // Fill bytes are legal padding before a marker and are not a segment.
+    while (marker === 0xff) {
+      i += 1;
+      marker = b[i + 1];
+    }
+    const isFrameHeader =
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 && // DHT, a Huffman table
+      marker !== 0xc8 && // JPG, reserved
+      marker !== 0xcc; // DAC, an arithmetic conditioning table
+    const length = b.readUInt16BE(i + 2);
+    if (isFrameHeader) {
+      return { height: b.readUInt16BE(i + 5), width: b.readUInt16BE(i + 7) };
+    }
+    i += 2 + length;
+  }
+  throw new Error(`no frame header in ${file}`);
+}
+
+// THE CAP BINDS THE LONGER EDGE, WHICHEVER EDGE THAT IS, and this is the only
+// thing in the repository that measures it against a real ffmpeg.
+//
+// The rail fits each frame into a SQUARE, so the frame's longer edge is what
+// has to reach the tile. Capping one named axis is a cap on the longer edge
+// only for the orientation whoever wrote it had in mind, and this product
+// receives both: of the client's own walkthroughs one is landscape and four are
+// portrait. `frame-strip.ts` records what the single-axis version cost on the
+// landscape one, which was more per strip than the number the cap was lowered
+// to escape.
+//
+// Asserted in BOTH directions on purpose. "Neither edge exceeds the cap" alone
+// passes for any absurdly small thumbnail, including a scale filter that failed
+// to apply the way its author meant; requiring the longer edge to LAND on the
+// cap is what says the frame was fitted rather than merely shrunk.
+{
+  const cases = [
+    ["landscape", makeClip("wide.mp4", "1920x1080", 3)],
+    ["portrait", makeClip("narrow.mp4", "1080x1920", 3)],
+    ["square", makeClip("square.mp4", "1200x1200", 3)],
+  ];
+  for (const [name, src] of cases) {
+    const dir = path.join(tmp, `edge-${name}`);
+    run(src, dir, 0, 2);
+    const { width, height } = jpegSize(path.join(dir, "thumb_001.jpg"));
+    const longEdge = Math.max(width, height);
+    check(
+      `a ${name} source is capped on its longer edge`,
+      // Off by one is allowed and is not slack: the even-width rounding can
+      // land a pixel either side, and on a source whose ratio does not divide
+      // cleanly the rounding applies to the derived edge.
+      Math.abs(longEdge - STRIP_THUMB_MAX_EDGE) <= 1 &&
+        Math.max(width, height) <= STRIP_THUMB_MAX_EDGE + 1,
+      `(${width}x${height} from a ${name} source, cap ${STRIP_THUMB_MAX_EDGE})`,
+    );
+    check(
+      `a ${name} source keeps its aspect ratio`,
+      Math.abs(
+        width / height -
+          (name === "landscape" ? 16 / 9 : name === "portrait" ? 9 / 16 : 1),
+      ) < 0.02,
+      `(${width}x${height})`,
+    );
+  }
+}
+
+// THE OTHER SIDE OF THE TWO `min(cap,i*)` CALLS, which a bare `cap:cap` breaks:
+// `force_original_aspect_ratio=decrease` fits the frame into the box it is
+// given and will ENLARGE it to reach that box, so a walkthrough filmed below
+// the cap would come back as a "thumbnail" LARGER than the frame it is a
+// thumbnail of, which is the opposite of the property the storage argument
+// rests on.
+//
+// ASSERTED ON DIMENSIONS, NOT BYTES, and the difference is not pedantry. The
+// byte form measured 12229 against 12076 on the old fixture, a 1% margin, so it
+// was one re-encode away from flipping for reasons that have nothing to do with
+// scaling: a JPEG of a scaled image can be larger than a JPEG of the original
+// at the same quality. Pixels are what "never upscaled" is actually about.
 {
   const dir = path.join(tmp, "d");
   run(short, dir, 0, 2);
-  const fullSize = fs.statSync(path.join(dir, "strip_001.jpg")).size;
-  const thumbSize = fs.statSync(path.join(dir, "thumb_001.jpg")).size;
+  const full = jpegSize(path.join(dir, "strip_001.jpg"));
+  const thumb = jpegSize(path.join(dir, "thumb_001.jpg"));
   check(
-    "a source shorter than the cap is never upscaled",
-    thumbSize <= fullSize,
-    `(${thumbSize} vs ${fullSize} bytes)`,
+    "a source under the cap is never upscaled",
+    thumb.width <= full.width && thumb.height <= full.height,
+    `(thumb ${thumb.width}x${thumb.height} from a ${full.width}x${full.height} source)`,
+  );
+  // The control. "Not larger" passes for a thumbnail scaled to nothing, so this
+  // is the other side: a source already under the cap is passed through at its
+  // own size rather than resized at all.
+  check(
+    "a source under the cap keeps its own size",
+    thumb.width === full.width && thumb.height === full.height,
+    `(thumb ${thumb.width}x${thumb.height}, source ${full.width}x${full.height})`,
   );
 }
 

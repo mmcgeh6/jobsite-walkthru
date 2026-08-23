@@ -8,11 +8,25 @@ import { fileURLToPath } from "node:url";
  * PACKAGES, and nothing else connects them.
  *
  * The picker's rail paints each candidate into a fixed square, fitted rather
- * than cropped. The server caps the thumbnail it extracts by HEIGHT, and that
- * cap was chosen from this square: this client films 1080x1920, so a frame fits
- * the square by its height, and in device pixels the square is its CSS size
- * times the screen's density. The cap has to clear that number or every tile in
- * the rail is an upscale.
+ * than cropped. The server caps the LONGER EDGE of the thumbnail it extracts,
+ * and that cap was chosen from this square: fitting into a square binds on the
+ * frame's longer edge, and in device pixels the square is its CSS size times
+ * the screen's density. The cap has to clear that number or every tile in the
+ * rail is an upscale.
+ *
+ * THE RELATION BELOW IS ORIENTATION-FREE NOW, and it was not while the server
+ * capped a named axis. Note carefully what was wrong with that, because it is
+ * not what it looks like: the assertion did not FAIL on landscape footage, it
+ * quietly stopped being about the tile. It compares the cap against the tile,
+ * and the tile binds on the frame's longer edge; while the cap was a height,
+ * the two were the same number only for portrait. On the landscape walkthrough
+ * a height cap of 400 produced a 712 pixel long edge, so the assertion passed
+ * on a thumbnail carrying 1.78x more of both edges than anything renders.
+ *
+ * That is the more dangerous failure of the two. A test that goes red is read;
+ * a test that keeps passing while its subject moves out from under it is not.
+ * Now that both sides talk about the longer edge, the arithmetic below is true
+ * of any frame.
  *
  * Neither side can see the other. Growing the square is a one-line change in a
  * `.tsx` file that no api-server test runs, and lowering the cap is a one-token
@@ -75,7 +89,7 @@ const FRAME_STRIP = path.join(
  * than 4x.
  *
  * The byte cost of that choice is measured, and it is recorded once, in the
- * `STRIP_THUMB_HEIGHT` docblock in the api-server package. It is deliberately
+ * `STRIP_THUMB_MAX_EDGE` docblock in the api-server package. It is deliberately
  * not restated here: an earlier version of this file carried its own copy of
  * those figures and one of them was already wrong.
  */
@@ -142,26 +156,27 @@ function railTileCssPx(): number {
 }
 
 /**
- * The height the server caps an extracted thumbnail at.
+ * The longest edge the server caps an extracted thumbnail at.
  *
  * ANCHORED TO THE DECLARATION and required to be the only one. `^export const`
  * under the multiline flag cannot match a docblock line, which is exactly what
- * the unanchored version was matching.
+ * the unanchored version was matching, and that docblock quotes several
+ * numbers.
  */
 function serverThumbCap(): number {
   const source = read(FRAME_STRIP);
   const declarations = [
-    ...source.matchAll(/^export const STRIP_THUMB_HEIGHT\s*=\s*(\d+)\s*;/gm),
+    ...source.matchAll(/^export const STRIP_THUMB_MAX_EDGE\s*=\s*(\d+)\s*;/gm),
   ];
   expect(
     declarations,
-    "expected exactly one exported STRIP_THUMB_HEIGHT declaration",
+    "expected exactly one exported STRIP_THUMB_MAX_EDGE declaration",
   ).toHaveLength(1);
   return Number(declarations[0][1]);
 }
 
 describe("the rail tile and the server's thumbnail cap", () => {
-  it("caps thumbnails high enough for the tile on the densest screen", () => {
+  it("caps thumbnails large enough for the tile on the densest screen", () => {
     const tile = railTileCssPx();
     const cap = serverThumbCap();
 
