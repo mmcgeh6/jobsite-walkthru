@@ -3113,3 +3113,140 @@ describe("whose draft it is", () => {
     expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
   });
 });
+
+/**
+ * WHO OWNS THE MEANING OF A 404.
+ *
+ * `EditorActions` is shared by all four editors and carries a `missing` flag
+ * that removes the reload, switches Save off, and says the row is no longer in
+ * the report. Only a FINDING editor may set it: a finding is one row and can
+ * genuinely disappear on its own, while these three sections cannot. Their
+ * endpoint answers 404 when the whole REPORT is unavailable, so the same notice
+ * here would replace a vague message with a false one, and it would switch off
+ * a Save that has nothing wrong with it.
+ *
+ * Nothing in the type system says that. `missing` is optional and equally
+ * available to every caller, and the copy is built from `label`, so moving one
+ * call to `isNotFound` from the finding editor into the shared component
+ * composes a wrong sentence for these three with no failing test. Measured
+ * before this block existed: that exact refactor left all 121 tests in this
+ * file and its neighbour green, and `errorResponse` appeared exactly once in
+ * 3115 lines, for a 500.
+ */
+describe("a 404 on a section editor is about the report, not the section", () => {
+  const cases = [
+    {
+      name: "summary",
+      open: /edit the executive summary/i,
+      save: /save summary/i,
+      render: (report: Report) => <SummaryEditor report={report} />,
+    },
+    {
+      name: "action items",
+      open: /edit the action items/i,
+      save: /save action items/i,
+      render: (report: Report) => <ActionItemsEditor report={report} />,
+    },
+    {
+      name: "report details",
+      open: /edit the overall status and date/i,
+      save: /save details/i,
+      render: (report: Report) => <ReportDetailsEditor report={report} />,
+    },
+  ];
+
+  for (const c of cases) {
+    it(`keeps the ordinary failure message for the ${c.name} editor`, async () => {
+      const user = userEvent.setup();
+      stubFetch((_url, init) => {
+        if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+          return errorResponse(404, "no such report");
+        }
+        return jsonResponse(baseReport);
+      });
+
+      renderSignedIn(<Harness initial={baseReport} render={c.render} />);
+
+      await user.click(screen.getByRole("button", { name: c.open }));
+      const field = screen.getAllByRole("textbox")[0];
+      await user.clear(field);
+      await user.type(field, "Something the PM just typed.");
+      await user.click(screen.getByRole("button", { name: c.save }));
+
+      // The vague message, which is the honest one here: this section did not
+      // vanish, and the PM cannot act on anything more specific.
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        /did not save/i,
+      );
+      // NOT the terminal notice, and NOT a Save switched off for ever.
+      expect(
+        screen.queryByText(/no longer in the report/i),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: c.save })).toHaveAttribute(
+        "aria-disabled",
+        "false",
+      );
+    });
+  }
+});
+
+/**
+ * THE RULE THIS PINS: only a FINDING editor may read a 404 as "this row is
+ * gone". `EditorActions` is shared by all four editors, and a 404 from the
+ * three section endpoints means the whole REPORT is unavailable, not that a
+ * summary went missing.
+ *
+ * It exists because the rule had nothing enforcing it. Measured: moving the
+ * `isNotFound` check out of the finding editor's call site and into
+ * `EditorActions` itself left every test in this file and the page-level file
+ * green, while telling a PM "This summary is no longer in the report" and
+ * switching Save off for good. There was no 404 test on these three editors at
+ * all; the single error case in this file is a 500.
+ */
+describe("a 404 reaching a section editor", () => {
+  const sections = [
+    {
+      name: "summary",
+      open: /edit the executive summary/i,
+      save: /save summary/i,
+      render: (report: Report) => <SummaryEditor report={report} />,
+    },
+    {
+      name: "action items",
+      open: /edit the action items/i,
+      save: /save action items/i,
+      render: (report: Report) => <ActionItemsEditor report={report} />,
+    },
+    {
+      name: "report details",
+      open: /edit the overall status and date/i,
+      save: /save details/i,
+      render: (report: Report) => <ReportDetailsEditor report={report} />,
+    },
+  ];
+
+  for (const section of sections) {
+    it(`keeps the ordinary message and a live Save for ${section.name}`, async () => {
+      const user = userEvent.setup();
+      stubFetch(() => errorResponse(404, "report not found"));
+
+      renderSignedIn(<Harness initial={baseReport} render={section.render} />);
+
+      await user.click(screen.getByRole("button", { name: section.open }));
+      const field = screen.getAllByRole("textbox")[0];
+      await user.clear(field);
+      await user.type(field, "Something the PM typed on a phone.");
+      await user.click(screen.getByRole("button", { name: section.save }));
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(/so you can try again/i);
+      // The claim this editor is not entitled to make.
+      expect(alert).not.toHaveTextContent(/no longer in the report/i);
+      // And the control is still live, because a retry here CAN work: the
+      // report may be back on the next attempt.
+      expect(
+        screen.getByRole("button", { name: section.save }),
+      ).toHaveAttribute("aria-disabled", "false");
+    });
+  }
+});
