@@ -107,8 +107,9 @@ export const STRIP_FPS = 1;
  * is a ceiling on the cost and not a promised dimension. Serving the full
  * frames instead ties the cost of opening a picker to what the PM happened to
  * film with: measured on production screenshots of 1080p footage a frame is 170
- * to 314KB, so the ten of them a window yields is 2.4MB, and the same
- * walkthrough shot at 4K would be four times that. This repo's own estimate of
+ * to 314KB, so the ten of them a window yields is 2.4MB. A 4K walkthrough
+ * carries four times the pixels; that is arithmetic rather than a measurement,
+ * and the correction further down this block is exactly why it is labelled so. This repo's own estimate of
  * a jobsite connection is roughly 1Mbps down, which makes the difference
  * between a strip that appears and a strip that takes twenty seconds.
  *
@@ -125,8 +126,10 @@ export const STRIP_FPS = 1;
  * THE EDGE, NOT THE HEIGHT, and this used to be the height. That was correct
  * for portrait and wrong for everything else, because a fitted square does not
  * care which edge is the height. Capping a landscape frame by its height gave
- * it 712x400 where the tile can only show 400x225, so it paid for 1.78x more
- * of both edges than anything renders.
+ * it 712x400 where the tile can only show 400x226, so it paid for 1.78x AS
+ * MUCH of both edges as anything renders. (226 rather than the exact 225 that
+ * 16:9 asks for, because `force_divisible_by=2` rounds each edge to an even
+ * number. Both figures appear below and they are the same output.)
  *
  * Measured with this repo's own ffmpeg on the client's own walkthroughs, ten
  * frame strips at `-q:v 2`, height cap against edge cap:
@@ -138,6 +141,15 @@ export const STRIP_FPS = 1;
  *
  * The portrait column is unchanged to the byte, which is the point: this fixes
  * an orientation the old rule never handled and moves nothing that worked.
+ *
+ * WHERE IT DOES NOT PAY, measured rather than assumed: a source whose long edge
+ * is only just over the cap while its short edge is well under it. A 426x240
+ * frame went through the old rule untouched and now fits to 400x226, which is
+ * 12% fewer pixels and 0.1% MORE bytes, plus a scale pass that did not run
+ * before. By 640x360 it is a saving again. No walkthrough this client has sent
+ * is in that band, and the correctness argument does not depend on the saving:
+ * an over-provisioned thumbnail is wrong for the rail whether or not it is
+ * cheaper.
  *
  * WHY THAT MATTERED RATHER THAN BEING TIDY. The cap was lowered from 720 to
  * escape a strip that cost 667KB. The second landscape window above measures

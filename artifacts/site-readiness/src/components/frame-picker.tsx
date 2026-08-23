@@ -587,11 +587,13 @@ export function FramePicker({
                         decoding="async"
                         width={100}
                         height={100}
-                        // CONTAIN, not cover. A walkthrough filmed one-handed
-                        // on a phone is PORTRAIT, and the capture pass scales
-                        // to a height cap, so cropping to a wide band throws
-                        // away the top and bottom of every vertical frame. A
-                        // square box holds either orientation uncropped.
+                        // CONTAIN, not cover. The capture pass caps the
+                        // frame's LONGER EDGE, so a portrait and a landscape
+                        // frame both arrive fitted to the same square, and
+                        // cropping to a wide band would throw away the top and
+                        // bottom of every vertical one. This box holds either
+                        // orientation uncropped, which is the whole reason the
+                        // server caps an edge rather than a named axis.
                         className="w-[100px] h-[100px] object-contain bg-black"
                       />
                       {/* SOLID BACKGROUND, and outside the image is not an

@@ -165,6 +165,25 @@ function stripArgv(video, dir, start, duration) {
   ];
 }
 
+/**
+ * Runs one measurement block and turns a THROW into a recorded failure.
+ *
+ * Without this, an ffmpeg run that wrote nothing takes the whole gate down on
+ * an uncaught ENOENT from the first `statSync`: the `=== n/m passed ===` line
+ * never prints, and the `checks === 0` net that exists to keep "nothing was
+ * checked" out of the pass column is unreachable, because the drift checks
+ * already incremented `checks`. So "ffmpeg produced nothing" became
+ * indistinguishable from "an assertion failed", in the one file whose entire
+ * exit-code design is about telling those apart.
+ */
+function measure(name, fn) {
+  try {
+    fn();
+  } catch (err) {
+    check(name, false, `(threw: ${err && err.message})`);
+  }
+}
+
 function run(video, dir, start, duration) {
   fs.mkdirSync(dir, { recursive: true });
   execFileSync(FFMPEG, stripArgv(video, dir, start, duration), {
@@ -180,7 +199,88 @@ function run(video, dir, start, duration) {
 
 console.log(`\nffmpeg: ${FFMPEG}\n`);
 
-// THE GATE DOES NOT DRIFT FROM THE MODULE. A copy of the argv that quietly
+/**
+ * Source text with comments removed, so a source scan reads CODE and not prose.
+ *
+ * This exists because the same defect has now been found here three times, each
+ * time in a check written to close the previous one. A gate that greps a file
+ * for a token cannot tell the argv from the docblock explaining the argv, and
+ * this file comments every argv element it builds:
+ *
+ *   1. searching the whole module for `force_original_aspect_ratio=decrease`
+ *      passed while the option was deleted from the arguments, because the
+ *      module's docblock explains it. Measured: 15/15, exit 0.
+ *   2. scoping that search to the filter-graph argument fixed it and left the
+ *      `-t` before `-i` comparison reading the whole file.
+ *   3. scoping THAT to the argv slice still failed, because the twenty line
+ *      docblock about `-t` placement lives INSIDE the slice, above the token it
+ *      explains. Measured: move `-t` after `-i`, add a comment naming both
+ *      flags in argv spelling, and this gate printed PASS and exited 0 on the
+ *      exact ninety-thumbnails defect it exists to catch.
+ *
+ * So the answer is not a narrower slice, it is to stop reading prose at all.
+ * String and template literals are preserved, because the argv IS string
+ * literals; only `//` and block comments are removed.
+ */
+function stripComments(source) {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '"' || c === "'" || c === "`") {
+      // Copy the literal whole, escapes included, so a `//` inside a path or a
+      // template does not start a comment.
+      const quote = c;
+      out += c;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          out += source.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += source[i];
+        if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/"))
+        i += 1;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+// WHAT THIS GATE COMPARES TO THE MODULE, AND WHAT IT DOES NOT.
+//
+// It runs its OWN hand-copied argv, so the only link to the shipped code is the
+// comparison below, and that comparison covers exactly two things: the filter
+// graph, byte for byte, and the `-t` before `-i` ordering. Everything else in
+// the argv is UNCOMPARED, measured: swapping the module's two `-map` blocks so
+// the thumbnail branch writes strip_%03d.jpg leaves this gate at 21/21 exit 0.
+// `frame-strip-args.test.ts` is what catches that, and it goes red on it.
+//
+// The header here used to claim the gate did not drift from the module at all,
+// which is three times wider than what runs. A gate that overstates its own
+// coverage is the same defect as one that reports green about code that is not
+// running, one level up.
+//
+// THE GATE DOES NOT DRIFT FROM THE MODULE ON THOSE TWO THINGS. A copy of the argv that quietly
 // diverges is a gate measuring something the product does not do, which is worse
 // than no gate: it reports green about code that is not running.
 {
@@ -188,39 +288,87 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
     path.join(PKG, "src", "lib", "frame-strip.ts"),
     "utf8",
   );
-  // SCOPED TO THE ARGV, NOT SEARCHED OVER THE WHOLE FILE, and that is not
-  // tidiness. An earlier version of this list searched `src` for
-  // "force_original_aspect_ratio=decrease" and the module's own docblock
-  // explains that option in prose, so deleting the option from the ffmpeg
-  // arguments left this check green while the gate went on measuring a filter
-  // the product no longer wrote. Measured, by deleting it: 15/15 and exit 0.
+  // SCOPED TO THE ARGV, AND COMPARED WHOLE RATHER THAN SEARCHED. Both halves
+  // of that were learned the hard way, in the same change.
   //
-  // The fix is the one this repository keeps arriving at: find the ELEMENT
-  // rather than a pattern. Everything below is matched inside the filter graph
-  // argument itself, which prose cannot reach.
-  const graph = (() => {
-    const at = src.indexOf('"-filter_complex",');
+  // The first version searched the WHOLE FILE for the fragments. The module's
+  // own docblock explains `force_original_aspect_ratio=decrease` in prose, so
+  // deleting the option from the ffmpeg arguments left the check green while
+  // this gate went on measuring a filter the product no longer wrote. Measured,
+  // by deleting it: 15/15 and exit 0.
+  //
+  // Scoping the search to the filter-graph argument fixed that and left a
+  // bigger hole open, because a SET OF FRAGMENTS cannot see order or quoting.
+  // Two reviewers independently measured the same two survivors:
+  //
+  //   - transposing the box to `'min(cap,ih)':'min(cap,iw)'` passed, and a
+  //     256x144 source then comes out 144x82;
+  //   - deleting the single quotes passed, and real ffmpeg then rejects the
+  //     graph, because the comma inside `min(400,iw)` is a filterchain
+  //     separator once unquoted. Zero frames, gate green.
+  //
+  // So the comparison is now character-for-character against this file's own
+  // copy, with the two template placeholders substituted. Any drift in order,
+  // quoting, labels or options refuses the run, which is what this section's
+  // header always claimed.
+  // COMMENTS REMOVED FIRST. Everything below reads code, never prose; see
+  // `stripComments` for the three separate false passes that produced this.
+  const code = stripComments(src);
+  const argvSlice = (() => {
+    const at = code.indexOf("await execFileAsync(");
     if (at === -1) return "";
-    // To the next argv entry, which is the `-map` that follows the graph.
-    const end = src.indexOf('"-map"', at);
-    return end === -1 ? "" : src.slice(at, end);
+    const end = code.indexOf("FFMPEG_TIMEOUT_MS", at);
+    return end === -1 ? "" : code.slice(at, end);
   })();
-  const ordered =
-    src.indexOf('"-t",') > -1 &&
-    src.indexOf('"-t",') < src.indexOf('"-i",') &&
-    graph.includes("split=2[full][small]") &&
-    graph.includes(`min(\${STRIP_THUMB_MAX_EDGE},iw)`) &&
-    graph.includes(`min(\${STRIP_THUMB_MAX_EDGE},ih)`) &&
-    graph.includes("force_original_aspect_ratio=decrease") &&
-    // Load-bearing rather than cosmetic: an odd edge is rejected by encoders
-    // downstream of this, and `-2` only ever rounded the axis it was written on.
-    graph.includes("force_divisible_by=2") &&
-    graph.includes(`fps=\${STRIP_FPS}`);
+  // The module writes the graph as adjacent template literals joined by `+`.
+  // Rebuilding it means taking the backtick-quoted pieces between
+  // `"-filter_complex",` and the `-map` that follows, dropping the
+  // concatenation, and substituting the two constants.
+  const moduleGraph = (() => {
+    const at = argvSlice.indexOf('"-filter_complex",');
+    if (at === -1) return "";
+    const end = argvSlice.indexOf('"-map"', at);
+    if (end === -1) return "";
+    const pieces = argvSlice.slice(at, end).match(/`[^`]*`/g);
+    if (!pieces) return "";
+    return pieces
+      .map((piece) => piece.slice(1, -1))
+      .join("")
+      .replace(/\$\{STRIP_FPS\}/g, String(STRIP_FPS))
+      .replace(/\$\{STRIP_THUMB_MAX_EDGE\}/g, String(STRIP_THUMB_MAX_EDGE));
+  })();
+  const mine = (() => {
+    const a = stripArgv("V", "D", 0, 0);
+    return a[a.indexOf("-filter_complex") + 1];
+  })();
+  // `-t` before `-i` is read from the ARGV SLICE, not from `src`. Over the whole
+  // file it compares first occurrences, and the docblock directly above the argv
+  // is a long prose discussion of exactly that ordering: one edit quoting those
+  // tokens in argv spelling inverts the comparison. Same defect as the prose
+  // hole above, one layer out.
+  // TWO CHECKS, NOT ONE, because they fail for different reasons and a single
+  // message has to lie about at least one of them. Combined, moving `-t` after
+  // `-i` printed a failure quoting two IDENTICAL graphs, which sends the reader
+  // to the wrong half of the file.
+  const tAt = argvSlice.indexOf('"-t",');
+  const iAt = argvSlice.indexOf('"-i",');
+  const flagsOrdered = tAt > -1 && iAt > -1 && tAt < iAt;
   check(
-    "the module still builds the argv this gate measures",
-    ordered,
-    "(-t before -i, one split, capped thumbnail)",
+    "the module still bounds the demuxer, -t before -i",
+    flagsOrdered,
+    flagsOrdered
+      ? "(-t before -i in the argv)"
+      : `(-t at ${tAt}, -i at ${iAt} in the argv; after -i it bounds one output only)`,
   );
+  const graphMatches = moduleGraph !== "" && moduleGraph === mine;
+  check(
+    "the module's filter graph is byte-identical to this gate's copy",
+    graphMatches,
+    graphMatches
+      ? "(graph identical)"
+      : `(module ${JSON.stringify(moduleGraph)} vs gate ${JSON.stringify(mine)})`,
+  );
+  const ordered = flagsOrdered && graphMatches;
   if (!ordered) {
     console.error(
       "\nThe producer and this gate have diverged. Fix the copy above before\n" +
@@ -268,7 +416,10 @@ console.log(`\nffmpeg: ${FFMPEG}\n`);
 }
 
 const clip = makeClip("walkthrough.mp4", "640x360", CLIP_SECONDS);
-const tall = makeClip("tall.mp4", "1920x1080", 3);
+// Shared with the orientation block below. Its LONG edge is its width, so
+// "larger than the cap" rather than "taller": the old name was height
+// semantics left over from the cap this replaced.
+const landscape = makeClip("landscape.mp4", "1920x1080", 3);
 // ITS LONGER EDGE STRICTLY BELOW THE CAP, WITH MARGIN, and it has to be its own
 // clip rather than `clip`. `clip` is 640x360 against a cap of 400, so its long
 // edge is OVER the cap and it cannot measure this property at all: the version
@@ -291,7 +442,7 @@ const short = makeClip("short.mp4", "256x144", 3);
 // unbounded branch shows up here as 90 against 10, and the pairing then silently
 // drops the surplus while it sits on disk inside a live directory for the whole
 // retention window.
-{
+measure("the strip measurement block ran", () => {
   const { entries, full, thumbs } = run(clip, path.join(tmp, "a"), 30, 10);
   check(
     "one thumbnail per full frame, and no more",
@@ -303,55 +454,69 @@ const short = makeClip("short.mp4", "256x144", 3);
     entries.length === full.length + thumbs.length,
     `(${entries.length} entries)`,
   );
-}
+});
 
 // The window is a window: the counts track it rather than the clip.
-{
+measure("the window measurement block ran", () => {
   const { full, thumbs } = run(clip, path.join(tmp, "b"), 10, 3);
   check(
     "the counts follow the window, not the length of the clip",
     full.length === 3 && thumbs.length === 3,
     `(${full.length} and ${thumbs.length} from a ${CLIP_SECONDS}s clip)`,
   );
-}
+});
 
 // The thumbnail is a thumbnail, asserted on BYTES: a scale filter that silently
 // failed to apply leaves the graph looking right and the files looking like the
 // source.
-{
+measure("the thumbnail byte measurement block ran", () => {
   const dir = path.join(tmp, "c");
-  run(tall, dir, 0, 2);
+  run(landscape, dir, 0, 2);
   const fullSize = fs.statSync(path.join(dir, "strip_001.jpg")).size;
   const thumbSize = fs.statSync(path.join(dir, "thumb_001.jpg")).size;
   check(
-    "a source taller than the cap yields a much smaller thumbnail",
+    "a source larger than the cap yields a much smaller thumbnail",
     thumbSize < fullSize * 0.8,
     `(${thumbSize} vs ${fullSize} bytes)`,
   );
-}
+});
 
 /**
  * A JPEG's pixel dimensions, from the file, with no image library.
  *
  * Walks the marker segments to the frame header and reads the two 16 bit
- * fields. Every SOF marker is accepted except the four that are not frame
- * headers, because a progressive or arithmetic-coded JPEG carries its size in
- * exactly the same place and refusing those would make this silently unable to
- * measure a file ffmpeg is perfectly capable of writing.
+ * fields. Every SOF marker is accepted except the three in that range that
+ * are not frame headers, because a progressive or arithmetic-coded JPEG
+ * carries its size in exactly the same place and refusing those would make
+ * this silently unable to measure a file ffmpeg is perfectly capable of
+ * writing.
  *
  * The alternative was another dependency for two numbers. The mobile gate in
  * the other package already decodes a PNG with `zlib` for the same reason.
  */
 function jpegSize(file) {
   const b = fs.readFileSync(file);
+  // EVERY READ IS BOUNDED, and that is not defensive habit. Without these,
+  // a truncated file exits through a Node RangeError naming no file at all,
+  // which is the least useful thing a gate can say: measured on `FF D8 FF`,
+  // on an SOF with no length field, and on an SOF cut mid-field, all three
+  // threw ERR_OUT_OF_RANGE from readUInt16BE rather than either of the two
+  // messages below. ffmpeg writing a truncated JPEG is exactly the failure
+  // this gate exists to catch, so it has to survive reading one.
+  const need = (n, what) => {
+    if (n > b.length) throw new Error(`truncated JPEG (${what}): ${file}`);
+  };
+  need(2, "SOI");
   if (b[0] !== 0xff || b[1] !== 0xd8) throw new Error(`not a JPEG: ${file}`);
   let i = 2;
   while (i < b.length) {
     if (b[i] !== 0xff) throw new Error(`lost marker alignment in ${file}`);
+    need(i + 2, "marker");
     let marker = b[i + 1];
     // Fill bytes are legal padding before a marker and are not a segment.
     while (marker === 0xff) {
       i += 1;
+      need(i + 2, "fill bytes");
       marker = b[i + 1];
     }
     const isFrameHeader =
@@ -360,10 +525,17 @@ function jpegSize(file) {
       marker !== 0xc4 && // DHT, a Huffman table
       marker !== 0xc8 && // JPG, reserved
       marker !== 0xcc; // DAC, an arithmetic conditioning table
+    need(i + 4, "segment length");
     const length = b.readUInt16BE(i + 2);
     if (isFrameHeader) {
+      need(i + 9, "frame header");
       return { height: b.readUInt16BE(i + 5), width: b.readUInt16BE(i + 7) };
     }
+    // A segment length below 2 does not include its own length field, so it
+    // cannot advance past this marker. Refuse rather than spin: the loop would
+    // still terminate, because `i` moves by at least 2, but it would then
+    // report "lost marker alignment" about a file whose real problem is here.
+    if (length < 2) throw new Error(`bad segment length in ${file}`);
     i += 2 + length;
   }
   throw new Error(`no frame header in ${file}`);
@@ -380,40 +552,63 @@ function jpegSize(file) {
 // landscape one, which was more per strip than the number the cap was lowered
 // to escape.
 //
+// THE `mixed` CASE IS THE ONLY ONE THAT SEPARATES THE TWO AXES, and the first
+// version of this block did not have it. 1920x1080, 1080x1920 and 1200x1200 all
+// have BOTH edges above the cap, so `min(cap,iw)` and `min(cap,ih)` both
+// collapse to the cap and the box is square whichever order it is written in:
+// measured, the correct filter and a transposed one produce byte-identical
+// output on all three. On a source that STRADDLES the cap they diverge, 400x226
+// against 360x202. A fixture set that cannot tell a mutation from the original
+// is three encodes that measure nothing.
+//
 // Asserted in BOTH directions on purpose. "Neither edge exceeds the cap" alone
 // passes for any absurdly small thumbnail, including a scale filter that failed
 // to apply the way its author meant; requiring the longer edge to LAND on the
 // cap is what says the frame was fitted rather than merely shrunk.
-{
+measure("the orientation measurement block ran", () => {
   const cases = [
-    ["landscape", makeClip("wide.mp4", "1920x1080", 3)],
-    ["portrait", makeClip("narrow.mp4", "1080x1920", 3)],
-    ["square", makeClip("square.mp4", "1200x1200", 3)],
+    // `landscape` is the same 1920x1080 clip the byte-size check above uses,
+    // shared rather than re-encoded under a second name. An earlier version
+    // built it twice, once as `tall.mp4` and once as `wide.mp4`, which is two
+    // libx264 runs for one fixture and one name that calls a landscape clip
+    // tall.
+    ["landscape", landscape, 16 / 9],
+    ["portrait", makeClip("narrow.mp4", "1080x1920", 3), 9 / 16],
+    ["square", makeClip("square.mp4", "1200x1200", 3), 1],
+    ["mixed", makeClip("mixed.mp4", "640x360", 3), 16 / 9],
   ];
-  for (const [name, src] of cases) {
+  for (const [name, src, ratio] of cases) {
     const dir = path.join(tmp, `edge-${name}`);
     run(src, dir, 0, 2);
     const { width, height } = jpegSize(path.join(dir, "thumb_001.jpg"));
     const longEdge = Math.max(width, height);
+    const shortEdge = Math.min(width, height);
     check(
       `a ${name} source is capped on its longer edge`,
       // Off by one is allowed and is not slack: the even-width rounding can
       // land a pixel either side, and on a source whose ratio does not divide
       // cleanly the rounding applies to the derived edge.
-      Math.abs(longEdge - STRIP_THUMB_MAX_EDGE) <= 1 &&
-        Math.max(width, height) <= STRIP_THUMB_MAX_EDGE + 1,
+      Math.abs(longEdge - STRIP_THUMB_MAX_EDGE) <= 1,
       `(${width}x${height} from a ${name} source, cap ${STRIP_THUMB_MAX_EDGE})`,
+    );
+    // A SECOND CLAIM, not a restatement of the first. An earlier version wrote
+    // this as `Math.max(width, height) <= cap + 1`, which is the same quantity
+    // the line above already pins, so it could never fail on its own while the
+    // comment credited it with covering the other direction. The short edge is
+    // the direction: it must be inside the cap, and it must be non-zero, which
+    // is what a scale filter collapsing an axis would produce.
+    check(
+      `a ${name} source keeps its shorter edge inside the cap and non-zero`,
+      shortEdge > 0 && shortEdge <= STRIP_THUMB_MAX_EDGE,
+      `(short edge ${shortEdge}, cap ${STRIP_THUMB_MAX_EDGE})`,
     );
     check(
       `a ${name} source keeps its aspect ratio`,
-      Math.abs(
-        width / height -
-          (name === "landscape" ? 16 / 9 : name === "portrait" ? 9 / 16 : 1),
-      ) < 0.02,
-      `(${width}x${height})`,
+      Math.abs(width / height - ratio) < 0.02,
+      `(${width}x${height}, expected ratio ${ratio.toFixed(3)})`,
     );
   }
-}
+});
 
 // THE OTHER SIDE OF THE TWO `min(cap,i*)` CALLS, which a bare `cap:cap` breaks:
 // `force_original_aspect_ratio=decrease` fits the frame into the box it is
@@ -427,7 +622,7 @@ function jpegSize(file) {
 // was one re-encode away from flipping for reasons that have nothing to do with
 // scaling: a JPEG of a scaled image can be larger than a JPEG of the original
 // at the same quality. Pixels are what "never upscaled" is actually about.
-{
+measure("the upscale measurement block ran", () => {
   const dir = path.join(tmp, "d");
   run(short, dir, 0, 2);
   const full = jpegSize(path.join(dir, "strip_001.jpg"));
@@ -445,7 +640,7 @@ function jpegSize(file) {
     thumb.width === full.width && thumb.height === full.height,
     `(thumb ${thumb.width}x${thumb.height}, source ${full.width}x${full.height})`,
   );
-}
+});
 
 console.log(`\n=== ${checks - failures}/${checks} passed ===\n`);
 if (checks === 0) {
