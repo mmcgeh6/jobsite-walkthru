@@ -1,0 +1,1078 @@
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { onlineManager } from "@tanstack/react-query";
+import type { Finding, Report } from "@workspace/api-client-react";
+import {
+  renderSignedIn,
+  stubFetch,
+  jsonResponse,
+  errorResponse,
+  type FetchStub,
+} from "@/test/utils";
+import { ReportDetail } from "./report-detail";
+
+/**
+ * Card 86bbfrtxt. What this file protects: a finding whose editor is OPEN stays
+ * on screen while it is open, whatever the filter says and whatever happened to
+ * it in the report.
+ *
+ * The defect it exists for is a button that destroyed work. Every editor on a
+ * report shares one revision, so a single foreign edit refuses every open
+ * editor's save, and the PM is offered "Load the latest version". Tapping it
+ * fetched a report in which this finding had moved out of the active filter, or
+ * had gone entirely, so the page stopped drawing the card. The card owns
+ * `editing`, the draft and the conflict state, so the banner, the offer and the
+ * paragraph the PM typed all left with it, and nothing said why.
+ *
+ * Everything here drives the PAGE rather than the editor, and that is forced by
+ * the defect rather than chosen: the card cannot see the list that removes it,
+ * so a test that renders the card alone cannot reach any of this.
+ *
+ * Every assertion carries a control. A presence assertion on its own passes on
+ * a page that never filtered anything, and an absence assertion passes on a
+ * page that rendered nothing at all, which is a shape this repository has
+ * shipped more than once.
+ */
+
+const finding = (
+  id: number,
+  title: string,
+  status: Finding["status"],
+): Finding => ({
+  id,
+  display_order: id,
+  timestamp: "00:42",
+  title,
+  location: "East bay",
+  description: `Stored text for ${title}.`,
+  status,
+  trade: "Concrete",
+  screenshot_url: null,
+  added_on: "2026-08-07",
+  frames: {
+    available: false as const,
+    count: 0 as const,
+    reason: "never_captured" as const,
+  },
+});
+
+const SLAB = finding(12, "Slab undercut", "NOT READY");
+const FLASHING = finding(13, "Roof flashing", "NOT READY");
+/**
+ * THE CONTROL FINDING, and it is not decoration.
+ *
+ * It is excluded by the filter every test here applies, and nobody ever opens
+ * its editor. Without it, "the pinned card is on screen" passes just as well on
+ * a page that stopped filtering altogether, which is the single most likely way
+ * for this fix to be wrong. It also kills a second mutant on its own: pinning
+ * on MOUNT rather than on open puts every card on screen, and this one is the
+ * assertion that notices.
+ */
+const GUTTER = finding(14, "Gutter fall", "COMPLETE");
+
+const REPORT: Report = {
+  id: 5,
+  project_id: 4,
+  project_name: "Perry's - Katy",
+  walkthrough_date: "January 15, 2026",
+  summary: "The east bay slab is not cured.",
+  overall_status: "NOT READY",
+  findings: [SLAB, FLASHING, GUTTER],
+  action_items_for_gc: ["Cure the slab"],
+  created_at: "2026-01-01T00:00:00.000Z",
+  pdf_url: "/api/reports/5/pdf",
+  created_by: 3,
+  created_by_name: "Garrett Harman",
+  revision: 2,
+  updated_at: "2026-02-01T00:00:00.000Z",
+  updated_by: 3,
+  updated_by_name: "Garrett Harman",
+};
+
+/**
+ * The report the reload brings back MUST differ from the one already on screen.
+ *
+ * If every GET answers with the same body the comparison decides this section
+ * did not change, no card was ever in danger, and the test asserts the presence
+ * of something nothing threatened. The flag is flipped inside the PATCH arm so
+ * the swap happens at exactly the moment the conflict does.
+ */
+function stubConflictThen(after: Report) {
+  let conflicted = false;
+  return stubFetch((url, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "PATCH") {
+      conflicted = true;
+      return errorResponse(409, "revision moved");
+    }
+    if (url.startsWith("/api/reports/5"))
+      return jsonResponse(conflicted ? after : REPORT);
+    if (url.includes("/auth/"))
+      return jsonResponse({ user: null }, { status: 401 });
+    return jsonResponse({ total_reports: 1 });
+  });
+}
+
+beforeEach(() => {
+  /**
+   * The draft stash is sessionStorage, and jsdom keeps one per FILE, not per
+   * test. Without this, a draft left by an earlier test is restored when the
+   * next one opens the same finding, the restored draft is paired with no
+   * anchor, and the conflict panel takes the `anchorUnknown` branch instead of
+   * the one under test.
+   *
+   * Not defensive tidying. Measured: the reload-suppression test below passed
+   * with its own subject deleted from the component, because the panel it
+   * asserts the absence of was never the panel that rendered. Isolated with
+   * `-t` it failed correctly, which is the worst version of this: the file was
+   * green and the test was inert.
+   */
+  window.sessionStorage.clear();
+  // wouter reads the real location and ReportDetail parses the id out of it.
+  // Without this the route does not match, reportId is 0, the query never runs,
+  // and the failure arrives as a 20 second timeout rather than as anything a
+  // reader can act on.
+  window.history.pushState({}, "", "/reports/5");
+});
+
+/** Open the given finding's editor and type into its Deficiency box. */
+async function openAndType(
+  user: ReturnType<typeof userEvent.setup>,
+  order: number,
+  text: string,
+) {
+  await user.click(
+    screen.getByRole("button", {
+      name: new RegExp(`edit finding ${order}`, "i"),
+    }),
+  );
+  const box = within(editorFor(order)).getByLabelText("Deficiency");
+  await user.clear(box);
+  await user.type(box, text);
+}
+
+/**
+ * The open editor for one finding, found through the only text that names it.
+ *
+ * Queried by content rather than by a test id because the alternative is
+ * indexing into `getAllByRole`, and an index silently follows the rendered
+ * order this fix deliberately changes. A query that names the finding cannot
+ * quietly start pointing at its neighbour.
+ */
+function editorFor(order: number): HTMLElement {
+  const heading = screen.getByText(new RegExp(`Editing finding #${order}\\b`));
+  const panel = heading.closest("div.space-y-4");
+  if (!panel) throw new Error(`no open editor for finding ${order}`);
+  return panel as HTMLElement;
+}
+
+/** Tap a readiness filter. Confirms nothing; the caller asserts. */
+async function filterTo(
+  user: ReturnType<typeof userEvent.setup>,
+  label: string,
+) {
+  await user.click(screen.getByRole("button", { name: label }));
+}
+
+async function reload(
+  user: ReturnType<typeof userEvent.setup>,
+  stub: FetchStub,
+) {
+  const before = stub.callsTo("/api/reports/5").length;
+  await user.click(
+    screen.getByRole("button", { name: /load the latest version/i }),
+  );
+  // A reload that never left the building would otherwise read as a pass: the
+  // card is on screen either way, because nothing arrived to remove it.
+  await waitFor(() =>
+    expect(stub.callsTo("/api/reports/5").length).toBeGreaterThan(before),
+  );
+}
+
+describe("a finding whose status changes under an open editor", () => {
+  it("keeps the card, the conflict banner and the typed text on screen", async () => {
+    const user = userEvent.setup();
+    // The other person moves this finding out of the filter the PM is using.
+    const moved: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [{ ...SLAB, status: "COMPLETE" }, FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(moved);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+
+    await openAndType(user, 12, "The rebar is exposed along the whole edge.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+
+    await reload(user, stub);
+
+    // The three things the button used to destroy.
+    const panel = editorFor(12);
+    expect(panel).toBeInTheDocument();
+    expect(
+      screen.getByText(/this report changed while you had this open/i),
+    ).toBeInTheDocument();
+    expect(within(panel).getByLabelText("Deficiency")).toHaveValue(
+      "The rebar is exposed along the whole edge.",
+    );
+
+    // Said out loud, because a card the filter excludes appearing with no
+    // explanation reads as a broken filter rather than as a kindness.
+    expect(screen.getByText(/Editing · Complete/i)).toBeInTheDocument();
+    // And NOT the terminal label: this finding still exists.
+    expect(
+      screen.queryByText(/no longer in the report/i),
+    ).not.toBeInTheDocument();
+
+    // THE CONTROL. Same filter, nobody editing it, still gone. Without this the
+    // whole test passes on a page that stopped filtering.
+    expect(screen.queryByText("Gutter fall")).not.toBeInTheDocument();
+  });
+
+  it("counts the kept card as shown rather than hidden", async () => {
+    const user = userEvent.setup();
+    const moved: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [{ ...SLAB, status: "COMPLETE" }, FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(moved);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // TWO cards are on screen: the one that still matches, and the one kept
+    // because its editor is open. Counting only what MATCHES says "1 of 3, 2
+    // hidden" while the PM is looking at two, which makes the control they just
+    // used look broken. Only the untouched control finding is really hidden.
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Showing 2 of 3\. 1 hidden by this filter\./i),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Gutter fall")).not.toBeInTheDocument();
+  });
+
+  it("leaves a deleted finding out of the count entirely", async () => {
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // The other direction, and the one that goes NEGATIVE if the count is taken
+    // from what is drawn. A finding the report no longer holds is not part of
+    // the "of N" at all: two remain, one matches, one is hidden. Counting the
+    // rendered cards gives two shown out of two and the line vanishes.
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Showing 1 of 2\. 1 hidden by this filter\./i),
+      ).toBeInTheDocument(),
+    );
+    // THE ASSERTION THAT MAKES THIS A TEST OF THE FIX. Without it the whole
+    // test passes on the unfixed page byte for byte, because there the deleted
+    // finding is simply gone and the same two numbers fall out. Measured: with
+    // both source files reverted, 11 of 13 tests here fail and this was one of
+    // the two that did not.
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+  });
+});
+
+describe("a finding deleted under an open editor", () => {
+  it("says it is gone, keeps the text, and refuses to save it", async () => {
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+
+    // TWO editors open, in the SAME render, and that is what makes the control
+    // below mean anything. A control in a separate test cannot tell "Save was
+    // switched off" from "the editor never rendered at all".
+    await openAndType(user, 13, "The flashing lifted at the parapet.");
+    await openAndType(user, 12, "The rebar is exposed along the whole edge.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+
+    await reload(user, stub);
+
+    const gone = editorFor(12);
+    expect(
+      within(gone).getByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+    expect(within(gone).getByLabelText("Deficiency")).toHaveValue(
+      "The rebar is exposed along the whole edge.",
+    );
+
+    // Save is STILL RENDERED and switched off, not removed. At 390px the row is
+    // a column with Save above Cancel, so removing Save moves the discard
+    // control up into the coordinates Save just left, under a thumb already
+    // travelling toward it.
+    const deadSave = within(gone).getByRole("button", {
+      name: /save finding/i,
+    });
+    expect(deadSave).toHaveAttribute("aria-disabled", "true");
+    // The reason, not just the dimming. A screen reader otherwise gets
+    // "button, dimmed" and no way to find out why.
+    expect(within(gone).getByText("No longer in the report.")).toHaveAttribute(
+      "id",
+      deadSave.getAttribute("aria-describedby"),
+    );
+
+    // THE CONTROL, same render, same page: the other open editor is untouched.
+    const liveSave = within(editorFor(13)).getByRole("button", {
+      name: /save finding/i,
+    });
+    expect(liveSave).toHaveAttribute("aria-disabled", "false");
+
+    // AND IT MUST STOP LOOKING LIKE THE LIVE ONE. Switching a control off only
+    // in the accessibility tree leaves a full-contrast primary button that
+    // swallows every tap for ever, which is the shape this file's own comments
+    // record as the defect a previous card removed. `loadingTheirs` gets away
+    // with full contrast because a spinner explains it and it lasts seconds;
+    // this state never clears.
+    //
+    // The fill class is read off the LIVE button rather than written out here,
+    // so this cannot go stale against the button primitive, and so no class
+    // name is quoted into a file Tailwind scans as source.
+    const liveFill = liveSave.className
+      .split(" ")
+      .find((klass) => klass.startsWith("bg-"));
+    expect(liveFill).toBeTruthy();
+    expect(deadSave.className.split(" ")).not.toContain(liveFill);
+    // Exact class TOKENS, not a substring. The button primitive already ships
+    // a `disabled:` variant of this same utility, so a substring match is true
+    // of every button on the page and asserts nothing at all.
+    const dim = "opacity-50";
+    expect(deadSave.className.split(" ")).toContain(dim);
+    expect(liveSave.className.split(" ")).not.toContain(dim);
+  });
+
+  it("labels the dead card, and does not also claim it is merely filtered", async () => {
+    // A MEASURED SURVIVING MUTANT. Collapsing the card label's two branches so
+    // an orphan carries the editing tag as well left all 950 frontend tests
+    // green, and the card then says two contradictory things about itself at
+    // once. Every other deleted-finding test asserts the notice is PRESENT and
+    // none asserts the wrong label is absent.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    expect(screen.getByText(/^No longer in the report$/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Editing ·/i)).not.toBeInTheDocument();
+
+    // The CHROME carries it too, so the card is distinguishable while
+    // scrolling rather than only by stopping to read. Colour is never the only
+    // signal: the label above says it in words, and this is the reinforcement.
+    const card = (el: HTMLElement | null) => el?.closest("div.border-2");
+    const dead = card(screen.getByText(/^No longer in the report$/i));
+    const live = card(screen.getByText("Roof flashing"));
+    const mark = "border-destructive";
+    expect(dead?.className.split(" ")).toContain(mark);
+    // The control, in the same render: a card that still exists is unmarked, so
+    // this cannot pass on a page that marks every card.
+    expect(live?.className.split(" ")).not.toContain(mark);
+  });
+
+  it("shows only the terminal alert, not the conflict banner underneath it", async () => {
+    // Both are role="alert", both border-2 p-3, both open with a sentence about
+    // the changes still being here, and they differ only in hue. Worse, what
+    // the amber one says here is false by implication: nothing was saved is an
+    // invitation to retry, and this row can never accept one.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    // CONTROL: the amber banner really was on screen a moment ago, so its
+    // absence below is a suppression rather than a banner that never rendered.
+    expect(
+      await screen.findByText(/this report changed while you had this open/i),
+    ).toBeInTheDocument();
+
+    await reload(user, stub);
+
+    expect(
+      screen.queryByText(/this report changed while you had this open/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+  });
+
+  it("catches focus when the control the PM used is the one that disappears", async () => {
+    // MEASURED: replacing the focus catch with a no-op left all 121 tests in
+    // both files green. Nothing asserted where focus goes after a deletion.
+    // Two removals happen in that commit: the reload button itself, and the
+    // verdict watcher closing the panel and handing focus back to a button that
+    // is no longer rendered.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    const notice = screen
+      .getByText(/this finding is no longer in the report/i)
+      .closest('[role="alert"]');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(notice);
+  });
+
+  it("does not yank the caret out of a sentence the PM is still typing", async () => {
+    // The control for the test above, and the reason the catch is conditional
+    // rather than unconditional. Forcing the move would take the caret away
+    // mid-sentence, which is the failure this file spends most of its focus
+    // handling avoiding.
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+
+    await user.click(
+      screen.getByRole("button", { name: /load the latest version/i }),
+    );
+    // Back into the field WHILE the reload is in flight, which is exactly what
+    // a PM does on a connection that takes seconds to answer.
+    const field = within(editorFor(12)).getByLabelText("Deficiency");
+    field.focus();
+    await waitFor(() =>
+      expect(
+        screen.getByText(/this finding is no longer in the report/i),
+      ).toBeInTheDocument(),
+    );
+
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("keeps the LAST version of a finding, not the one from when the editor opened", async () => {
+    // MEASURED SURVIVING MUTANT: narrowing the snapshot write to fill once kept
+    // every test green, because no fixture changed a finding before deleting it.
+    //
+    // What is observable is narrower than it first looks, and the first version
+    // of this test asserted the wrong thing. A rename does NOT show up in the
+    // fields: those are bound to the PM's draft, which is deliberately frozen
+    // while the editor is open. The snapshot surfaces through the editor's own
+    // heading, which carries `display_order`, and the server renumbers on any
+    // status edit. So a stale snapshot mislabels the card the PM is typing in.
+    const user = userEvent.setup();
+    const moved = { ...SLAB, display_order: 3 };
+    // Counted on the REPORT reads rather than flagged by the PATCH arm. A flag
+    // the PATCH resets replays the same stage for every save, so the second
+    // reload would fetch the renumber again and never reach the delete.
+    let reads = 0;
+    const stub = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") return errorResponse(409, "revision moved");
+      if (url.startsWith("/api/reports/5")) {
+        reads += 1;
+        // 1: the initial load. 2: somebody else's edit renumbers this finding,
+        // which still exists. 3 onward: they delete it.
+        if (reads === 1) return jsonResponse(REPORT);
+        if (reads === 2)
+          return jsonResponse({
+            ...REPORT,
+            revision: 3,
+            findings: [moved, FLASHING, GUTTER],
+          });
+        return jsonResponse({ ...REPORT, revision: 4, findings: [FLASHING] });
+      }
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+
+    await reload(user, stub);
+    // The renumber has landed and the finding still exists.
+    expect(await screen.findByText(/Editing finding #3\b/)).toBeInTheDocument();
+
+    // A second save brings the reload control back: the first reload replaced
+    // it with the comparison panel, and starting a new save clears that.
+    await user.click(
+      within(editorFor(3)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByRole("button", { name: /load the latest version/i });
+    await reload(user, stub);
+
+    expect(
+      screen.getByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+    // The LAST state anybody saw, not the one from editor-open. Write-once
+    // leaves this reading #12, mislabelling the card the draft belongs to.
+    expect(screen.getByText(/Editing finding #3\b/)).toBeInTheDocument();
+    expect(screen.queryByText(/Editing finding #12\b/)).not.toBeInTheDocument();
+  });
+
+  it("says so when the deletion arrives with no tap at all", async () => {
+    // THE LIKELIEST PRODUCTION PATH, and it was the one path with no test. The
+    // report query runs on React Query defaults, so it refetches on window
+    // focus and on reconnect. A PM who takes a photo of the thing they are
+    // describing and comes back gets the other person's delete delivered with
+    // no press of anything.
+    const user = userEvent.setup();
+    let deleted = false;
+    stubFetch((url) => {
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(
+          deleted
+            ? { ...REPORT, revision: 3, findings: [FLASHING, GUTTER] }
+            : REPORT,
+        );
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+
+    deleted = true;
+    // A reconnect, not a synthesised window focus event. React Query's managers
+    // do not listen for one on `window`, so firing it drives nothing and the
+    // test would fail for a reason that has nothing to do with the feature.
+    // This is the technique the rest of the suite already uses.
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+
+    expect(
+      await screen.findByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    // No save was ever attempted, so there is no conflict to report either.
+    expect(
+      screen.queryByText(/this report changed while you had this open/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps both cards when two open findings are deleted at once", async () => {
+    // `orphaned` is built by walking the pinned Set, whose order is pin
+    // insertion, not report order. With one orphan nothing observes that.
+    const user = userEvent.setup();
+    const deleted: Report = { ...REPORT, revision: 3, findings: [GUTTER] };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 13, "Parapet flashing lifted.");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // Both drafts survive, each reachable by the finding it belongs to rather
+    // than by index, and each carries its own notice.
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    expect(within(editorFor(13)).getByLabelText("Deficiency")).toHaveValue(
+      "Parapet flashing lifted.",
+    );
+    expect(
+      screen.getAllByText(/this finding is no longer in the report/i),
+    ).toHaveLength(2);
+    // Pin insertion order, which is the order they were opened in.
+    const open = screen
+      .getAllByText(/Editing finding #\d+/)
+      .map((node) => node.textContent);
+    expect(open[0]).toMatch(/#13\b/);
+    expect(open[1]).toMatch(/#12\b/);
+  });
+
+  it("puts the deleted card first, where it can be explained", async () => {
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await openAndType(user, 13, "Parapet flashing lifted.");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // A finding the report no longer holds has no server position, so appending
+    // it to the end is the obvious implementation and it survives every other
+    // assertion in this file. Reading the order is what kills it.
+    const open = screen
+      .getAllByText(/Editing finding #\d+/)
+      .map((node) => node.textContent);
+    expect(open[0]).toMatch(/#12\b/);
+    expect(open[1]).toMatch(/#13\b/);
+  });
+
+  it("does not offer to load a version of something that is gone", async () => {
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    const gone = editorFor(12);
+    // Left alone, the reload resolves, compares the frozen key against the one
+    // an absent finding produces, decides the section changed, and renders the
+    // PM's own stale values under a heading reading "Their version" beside a
+    // sentence telling them to save again. Three lies in one panel.
+    expect(within(gone).queryByText("Their version")).not.toBeInTheDocument();
+    expect(
+      within(gone).queryByRole("button", { name: /load the latest version/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("refuses the save for real, not only in the accessibility tree", async () => {
+    const user = userEvent.setup();
+    const deleted: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(deleted);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // `aria-disabled` does not stop a click and does not stop Enter, and
+    // `pointer-events-none` stops only the finger. The handler guard is the
+    // actual refusal, and a mutant that leaves the attribute, the styling and
+    // the reason all in place while dropping the guard passes every other
+    // assertion in this file and still PATCHes a row that no longer exists.
+    const patchesBefore = stub.calls.filter((c) => c.method === "PATCH").length;
+    const deadSave = within(editorFor(12)).getByRole("button", {
+      name: /save finding/i,
+    });
+    deadSave.focus();
+    await user.keyboard("{Enter}");
+    await user.click(deadSave);
+
+    expect(stub.calls.filter((c) => c.method === "PATCH")).toHaveLength(
+      patchesBefore,
+    );
+  });
+
+  it("keeps the card when the deleted finding was the only one", async () => {
+    const user = userEvent.setup();
+    // THE FIXTURE THAT BREAKS THE OBVIOUS IMPLEMENTATION. Every other test here
+    // has three findings, so the page always reaches the branch that draws the
+    // list. With one finding, deleting it drops `report.findings.length` to
+    // zero, and a page that asks THAT rather than what it is about to render
+    // announces an empty report and unmounts the editor, destroying the draft
+    // this whole card exists to protect.
+    const only: Report = { ...REPORT, findings: [SLAB] };
+    let conflicted = false;
+    const stub = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") {
+        conflicted = true;
+        return errorResponse(409, "revision moved");
+      }
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(
+          conflicted ? { ...only, revision: 3, findings: [] } : only,
+        );
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    expect(
+      screen.getByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+    expect(within(editorFor(12)).getByLabelText("Deficiency")).toHaveValue(
+      "Rebar exposed.",
+    );
+    // The competing message, which is the failure this test is named for.
+    expect(
+      screen.queryByText("No specific findings documented."),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("a card nobody was editing", () => {
+  it("does not drag focus to the top when it leaves on its own", async () => {
+    // MEASURED SURVIVING MUTANT. Arming the focus recovery at the top of the
+    // page's open/close handler rather than where a pin is actually released
+    // arms it on EVERY editor unmount, because the cleanup fires for opened and
+    // never-opened editors alike. A background refetch that drops any card the
+    // PM never touched then jumps focus to the findings heading and scrolls a
+    // 390px screen for no reason at all.
+    //
+    // Nothing focused is the state this reaches on a phone: the PM has scrolled
+    // rather than tapped. It is also the state the recovery guard cannot
+    // distinguish from "the focused element was just destroyed", which is
+    // exactly why the arming has to be precise instead.
+    let dropped = false;
+    stubFetch((url) => {
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(
+          dropped
+            ? { ...REPORT, revision: 3, findings: [SLAB, GUTTER] }
+            : REPORT,
+        );
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Roof flashing")).toBeInTheDocument();
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    dropped = true;
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+
+    await waitFor(() =>
+      expect(screen.queryByText("Roof flashing")).not.toBeInTheDocument(),
+    );
+    // CONTROL that this is a real removal and not an empty page: the other two
+    // findings are still drawn.
+    expect(screen.getByText("Slab undercut")).toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("closing a kept editor", () => {
+  it("lets the filter take the card back, and does not strand focus", async () => {
+    const user = userEvent.setup();
+    const moved: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [{ ...SLAB, status: "COMPLETE" }, FLASHING, GUTTER],
+    };
+    const stub = stubConflictThen(moved);
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+    await screen.findByText(/this report changed while you had this open/i);
+    await reload(user, stub);
+
+    // TWO taps, and asserting the transition rather than the end state. The
+    // draft is dirty by construction here, so the first tap only primes the
+    // discard: a test that expected the card to be gone after one tap would
+    // fail, and the obvious repair, not typing at all, removes the very thing
+    // that made the finding stop matching the filter.
+    const cancel = within(editorFor(12)).getByRole("button", {
+      name: /cancel/i,
+    });
+    await user.click(cancel);
+    expect(screen.getByText("Slab undercut")).toBeInTheDocument();
+
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /discard changes/i }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument(),
+    );
+    // The card that held focus has just gone. Landing on <body> drops a
+    // keyboard or screen reader user at the top of the document with nothing
+    // said, which is the failure this page carries a heading ref to prevent.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toMatch(
+      /inspection log & findings/i,
+    );
+
+    // CONTROL: the finding nobody edited is still subject to the same filter,
+    // so the page did not simply stop filtering on the way through.
+    expect(screen.getByText("Roof flashing")).toBeInTheDocument();
+    expect(screen.queryByText("Gutter fall")).not.toBeInTheDocument();
+  });
+
+  it("does not strand focus when the PM's own save moves the card out of the filter", async () => {
+    // THE CASE A CALL-SITE DECISION CANNOT SEE, and the most ordinary one on
+    // this page. A status save is exactly what the filter selects on, so the
+    // single most common successful edit is the one that removes its own card.
+    // Everything the close handler knows about which findings match comes from
+    // the render BEFORE the save landed, where this finding still matched, so a
+    // handler that decides there is nothing to catch is wrong precisely when it
+    // matters.
+    const user = userEvent.setup();
+    const saved: Report = {
+      ...REPORT,
+      revision: 3,
+      findings: [{ ...SLAB, status: "COMPLETE" }, FLASHING, GUTTER],
+    };
+    let done = false;
+    stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") {
+        done = true;
+        return jsonResponse(saved);
+      }
+      if (url.startsWith("/api/reports/5"))
+        return jsonResponse(done ? saved : REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await filterTo(user, "Not Ready");
+    await user.click(screen.getByRole("button", { name: /edit finding 12/i }));
+
+    await user.click(within(editorFor(12)).getByRole("combobox"));
+    await user.click(screen.getByRole("option", { name: "COMPLETE" }));
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText("Slab undercut")).not.toBeInTheDocument(),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toMatch(
+      /inspection log & findings/i,
+    );
+  });
+});
+
+describe("a save that lands on a row the server has already dropped", () => {
+  it("does not tell the PM to try again forever", async () => {
+    const user = userEvent.setup();
+    // The race the conflict path cannot catch: the delete has landed on the
+    // server and this client's report has not caught up, so the revision check
+    // passes and the row lookup fails. A 404, not a 409.
+    const stub = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") return errorResponse(404, "no such finding");
+      if (url.startsWith("/api/reports/5")) return jsonResponse(REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+
+    const gone = editorFor(12);
+    expect(
+      await within(gone).findByText(/this finding is no longer in the report/i),
+    ).toBeInTheDocument();
+    // The advice that cannot work, no matter how many times it is taken.
+    expect(
+      within(gone).queryByText(/so you can try again/i),
+    ).not.toBeInTheDocument();
+
+    // THE HALF THAT WAS MISSING. Changing the message and leaving the control
+    // live is not a fix: the PM is told it is hopeless beside a Save that still
+    // works, and every further tap sends another request that cannot succeed.
+    // Asserting one PATCH after ONE tap proves nothing about that, because one
+    // tap is all that had happened.
+    const deadSave = within(gone).getByRole("button", {
+      name: /save finding/i,
+    });
+    expect(deadSave).toHaveAttribute("aria-disabled", "true");
+    await user.click(deadSave);
+    deadSave.focus();
+    await user.keyboard("{Enter}");
+    expect(stub.calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+
+    // The reload goes too: there is nothing left for it to find out, and left
+    // in it would render the PM's own stale text under "Their version".
+    expect(
+      within(gone).queryByRole("button", { name: /load the latest version/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("still says try again for a failure that a retry could fix", async () => {
+    const user = userEvent.setup();
+    stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "PATCH") return errorResponse(500, "boom");
+      if (url.startsWith("/api/reports/5")) return jsonResponse(REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    renderSignedIn(<ReportDetail />);
+    expect(await screen.findByText("Slab undercut")).toBeInTheDocument();
+    await openAndType(user, 12, "Rebar exposed.");
+    await user.click(
+      within(editorFor(12)).getByRole("button", { name: /save finding/i }),
+    );
+
+    expect(
+      await within(editorFor(12)).findByText(/so you can try again/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("the registration an editor leaves behind", () => {
+  it("is cleared when the editor unmounts without being cancelled", async () => {
+    // The mutation this kills: drop the unmount cleanup and keep only the three
+    // handlers. Every test above closes an editor through Cancel or leaves it
+    // open, so all of them stay green while a pin outlives its editor and draws
+    // a card the filter excludes with no editor in it.
+    //
+    // Pinned at COMPONENT level. The unmount that motivates the cleanup is the
+    // page replacing its whole findings list from the error branch while
+    // staying mounted itself, and this does not drive that; it drives the same
+    // lifecycle by hand. Said plainly rather than claimed, because a comment
+    // naming a path the test does not take is how a guard stops being checked.
+    const user = userEvent.setup();
+    const onEditingChange = vi.fn();
+    const { FindingEditor } = await import("@/components/report-editors");
+
+    stubFetch((url) => {
+      if (url.startsWith("/api/reports/5")) return jsonResponse(REPORT);
+      if (url.includes("/auth/"))
+        return jsonResponse({ user: null }, { status: 401 });
+      return jsonResponse({ total_reports: 1 });
+    });
+
+    const { unmount } = renderSignedIn(
+      <FindingEditor
+        report={REPORT}
+        finding={SLAB}
+        onEditingChange={onEditingChange}
+      >
+        <p>Slab undercut</p>
+      </FindingEditor>,
+    );
+
+    await user.click(screen.getByRole("button", { name: /edit finding 12/i }));
+    expect(onEditingChange).toHaveBeenLastCalledWith(true);
+
+    unmount();
+    expect(onEditingChange).toHaveBeenLastCalledWith(false);
+  });
+});

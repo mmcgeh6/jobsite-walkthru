@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRoute, Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { ErrorPanel } from "@/components/error-panel";
 import { RetryButton } from "@/components/retry-button";
 import { isSettledClientError } from "@/lib/query-retry";
+import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   useGetReport,
@@ -97,6 +98,13 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: FindingFilter; label: string }> = [
   { value: "COMPLETE", label: "Complete" },
 ];
 
+/**
+ * One frozen empty set, so a report with nothing pinned hands the same
+ * reference out every render rather than a fresh one that invalidates every
+ * dependency array reading it.
+ */
+const EMPTY_PINS: ReadonlySet<number> = new Set<number>();
+
 export function ReportDetail() {
   const [, params] = useRoute("/reports/:id");
   // Strict, matching parsePathId on the server. parseInt("5abc") is 5, so
@@ -123,6 +131,118 @@ export function ReportDetail() {
   // which is rendered from the rows by report-document.ts on the way out of the
   // download route. A filtered PDF would be a filtered client deliverable.
   const [statusFilter, setStatusFilter] = useState<FindingFilter>("ALL");
+
+  /**
+   * Which findings have an editor open, so the filter cannot take one off
+   * screen while somebody is typing in it.
+   *
+   * The editors hold `editing` and the draft locally, so a card removed from
+   * this list unmounts the conflict banner, the offer to load the latest
+   * version, and the paragraph the PM typed, all at once and with nothing said.
+   * A reload is the moment that happens: the other person's edit lands, the
+   * finding stops matching the active filter or stops existing, and the button
+   * the PM pressed to see more is what made their work disappear.
+   *
+   * The report id travels WITH the set rather than being repaired afterwards.
+   * This page is rendered inside one route with a parameter, so moving from one
+   * report to another re-renders the SAME component with a new id instead of
+   * remounting it. An effect that cleared the pins after the fact still let one
+   * commit through, and finding ids collide across reports freely, so that
+   * commit could splice in a card for a finding of the new report that nobody
+   * had deleted. Reading the ownership during render has no such window.
+   *
+   * Not reachable from the current UI, which routes through the dashboard. It
+   * is here because it costs a comparison and would otherwise be found the hard
+   * way by whoever adds a link from one report to the next.
+   */
+  const [pinState, setPinState] = useState<{
+    reportId: number;
+    ids: ReadonlySet<number>;
+  }>(() => ({ reportId, ids: EMPTY_PINS }));
+  const pinned: ReadonlySet<number> =
+    pinState.reportId === reportId ? pinState.ids : EMPTY_PINS;
+  /**
+   * The last state each pinned finding was in while it still existed.
+   *
+   * A deleted finding has to be rendered from SOMETHING, and it cannot be the
+   * report, which no longer contains it. Refreshed on every report that
+   * arrives, so what survives a deletion is the last version anybody saw rather
+   * than the version from whenever the editor happened to open: another
+   * person's title edit followed by their delete would otherwise show a
+   * two-edits-old title under a notice calling it the PM's own text.
+   *
+   * A ref, not state, because writing it must not cause a render: it is only
+   * ever read on the render where the finding has already gone. Keyed by report
+   * for the same reason the pins are.
+   */
+  const lastSeen = useRef<{ reportId: number; byId: Map<number, Finding> }>({
+    reportId,
+    byId: new Map(),
+  });
+  if (lastSeen.current.reportId !== reportId) {
+    lastSeen.current = { reportId, byId: new Map() };
+  }
+
+  useEffect(() => {
+    if (lastSeen.current.reportId !== reportId) return;
+    for (const finding of report?.findings ?? []) {
+      if (pinned.has(finding.id))
+        lastSeen.current.byId.set(finding.id, finding);
+    }
+  }, [report, pinned, reportId]);
+
+  /**
+   * Set true when an editor closes, read once the DOM has caught up.
+   *
+   * Closing can remove the card in the same commit, and the control that held
+   * focus goes with it. Deciding at the call site does not work: the most
+   * common close is a status save that MOVED the finding out of the active
+   * filter, and everything the handler can see about which findings match is
+   * from the render before the save landed, so it concludes the card is staying
+   * and focus falls to the top of the document.
+   *
+   * Asking afterwards whether focus was actually lost is closure-proof and
+   * cannot steal a caret: if the card survived, its own Edit button already has
+   * focus and this is a no-op.
+   */
+  const recoverFocus = useRef(false);
+  useEffect(() => {
+    if (!recoverFocus.current) return;
+    recoverFocus.current = false;
+    if (!document.activeElement || document.activeElement === document.body) {
+      findingsHeadingRef.current?.focus();
+    }
+  });
+
+  const setEditorOpen = useCallback(
+    (forReport: number, findingId: number, open: boolean) => {
+      // Functional and copied, never mutated in place. Mutating and returning
+      // the same Set gives React an unchanged identity, so the update paints
+      // only if something else happens to re-render this page, which on a page
+      // that refetches on focus and reconnect looks like it works. Two editors
+      // open at once is where it stops looking like it works.
+      setPinState((previous) => {
+        const base =
+          previous.reportId === forReport ? previous.ids : EMPTY_PINS;
+        if (base.has(findingId) === open && previous.reportId === forReport) {
+          return previous;
+        }
+        // Armed HERE, where a card that was genuinely open is known to be going
+        // away. Arming it at the top of this function armed it on EVERY editor
+        // unmount, opened or not, because the cleanup fires for all of them: a
+        // filter change, or a background refetch dropping a card the PM never
+        // touched, would then hand focus to the findings heading and scroll a
+        // 390px screen for no reason. Setting a ref to the same value twice is
+        // harmless if React re-invokes this updater.
+        if (!open) recoverFocus.current = true;
+        const ids = new Set(base);
+        if (open) ids.add(findingId);
+        else ids.delete(findingId);
+        return { reportId: forReport, ids };
+      });
+    },
+    [],
+  );
 
   /**
    * What was just deleted, for a screen reader.
@@ -267,11 +387,44 @@ export function ReportDetail() {
   // The ORDER is whatever the server sent, untouched. Since card 86bb8wwwz that
   // order is grouped by readiness, computed once on the server and shared by the
   // app and the PDF. Re-sorting here would be a second implementation of it.
-  const visibleFindings: Finding[] =
+  //
+  // `matching` is the filter applied to the report, and on its own it is NOT
+  // what any number the PM reads comes from. The counting rule is stated once,
+  // beside the value it governs.
+  const matching: Finding[] =
     statusFilter === "ALL"
       ? report.findings
       : report.findings.filter((finding) => finding.status === statusFilter);
-  const hiddenCount = report.findings.length - visibleFindings.length;
+  const matchingIds = new Set(matching.map((finding) => finding.id));
+  const presentIds = new Set(report.findings.map((finding) => finding.id));
+
+  // Findings the report still holds AND the page is about to draw. Both halves
+  // are load-bearing and they fail in opposite directions.
+  //
+  // Counting `matching` alone calls a card the PM is looking at hidden, which
+  // makes the filter they just used look broken. Counting everything RENDERED
+  // includes findings the report no longer has, which are not part of the "of
+  // N" at all and drive the difference below zero.
+  const shownFromReport = report.findings.filter(
+    (finding) => matchingIds.has(finding.id) || pinned.has(finding.id),
+  );
+  const hiddenCount = report.findings.length - shownFromReport.length;
+
+  // Findings whose editor is open and which the report no longer contains at
+  // all. They have no server position to be rendered at, so they go FIRST: the
+  // one position that is stable and can be explained. An index remembered at
+  // open would be meaningless by now, because the server groups findings by
+  // readiness and renumbers on any other finding's status edit.
+  const orphaned: Finding[] = [...pinned]
+    .filter((id) => !presentIds.has(id))
+    .map((id) => lastSeen.current.byId.get(id))
+    .filter((finding): finding is Finding => Boolean(finding));
+
+  // ONE array, ONE map, the same outer key per card. React matches keyed
+  // siblings across reordering, so moving a card to the front preserves its
+  // state and its draft; changing the key, or moving it under a different
+  // parent, does not. That distinction is the entire mechanism here.
+  const rendered: Finding[] = [...orphaned, ...shownFromReport];
 
   // Reset a filter that has outlived its control.
   //
@@ -692,19 +845,31 @@ export function ReportDetail() {
                 className="font-mono text-xs uppercase text-muted-foreground min-h-4"
               >
                 {hiddenCount > 0
-                  ? `Showing ${visibleFindings.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
+                  ? `Showing ${shownFromReport.length} of ${report.findings.length}. ${hiddenCount} hidden by this filter.`
                   : ""}
               </p>
             </div>
           )}
 
-          {report.findings.length === 0 ? (
+          {/* BOTH empty states ask `rendered`, not `report.findings`, and this
+              is where the whole feature was reachable only by accident before.
+              Two people on a report with ONE finding, the other person deletes
+              the one this PM has open: `report.findings.length` falls to zero,
+              the first branch wins, the list is never rendered, the editor
+              unmounts and the draft is destroyed, while the PM is told the
+              report has no findings. Every fixture with several findings passes
+              that case without going near it.
+              The SECOND condition still asks `report.findings.length`, because
+              it picks the WORDS rather than the branch: a report that genuinely
+              has no findings says so, and a report whose findings are all
+              filtered away says that instead. */}
+          {rendered.length === 0 && report.findings.length === 0 ? (
             <div className="text-center p-12 border border-dashed border-border bg-secondary/10">
               <p className="font-mono uppercase text-muted-foreground">
                 No specific findings documented.
               </p>
             </div>
-          ) : visibleFindings.length === 0 ? (
+          ) : rendered.length === 0 ? (
             // A different sentence from the one above, deliberately. This report
             // HAS findings; the filter is hiding all of them. Reusing "no
             // findings documented" here reads as data loss, and it is the state
@@ -734,17 +899,56 @@ export function ReportDetail() {
             </div>
           ) : (
             <div className="space-y-6">
-              {visibleFindings.map((finding) => (
+              {rendered.map((finding) => (
                 // key on finding.id, which is now the database row id rather
                 // than the position. Keying on a position meant every finding
                 // below an edited one got a new key whenever the list shifted.
                 <Card
                   key={finding.id}
-                  className="rounded-none border-2 shadow-none overflow-hidden group"
+                  // The chrome carries the state too, so a card with no work
+                  // left in it is distinguishable from a scroll rather than
+                  // only by reading. Colour is never the only signal: the
+                  // label above says it in words.
+                  className={cn(
+                    "rounded-none border-2 shadow-none overflow-hidden group",
+                    !presentIds.has(finding.id) && "border-destructive",
+                  )}
                 >
+                  {/* A LABEL at the top of the card, not an explanation.
+                      One line, two mutually exclusive branches, so a card can
+                      never carry both.
+
+                      It is at the top because that is the only place a state
+                      is legible while scrolling. The full explanation lives in
+                      the editor's own notice, which sits below four inputs, a
+                      dropdown and a textarea: roughly a screen and a half down
+                      on a 390px phone, which is no use at all for telling this
+                      card apart from live work.
+
+                      Short enough for 12px uppercase mono. That treatment
+                      carries a glanceable tag and loses a sentence: capitals
+                      remove word shape and mono widens every glyph, which is
+                      exactly wrong for prose read in daylight. */}
+                  {!presentIds.has(finding.id) ? (
+                    <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-destructive">
+                      No longer in the report
+                    </p>
+                  ) : (
+                    !matchingIds.has(finding.id) && (
+                      <p className="px-5 md:px-6 pt-4 font-mono text-xs uppercase tracking-wider text-muted-foreground">
+                        Editing ·{" "}
+                        {FILTER_OPTIONS.find((o) => o.value === finding.status)
+                          ?.label ?? finding.status}
+                      </p>
+                    )
+                  )}
                   <FindingEditor
                     report={report}
                     finding={finding}
+                    missingFromReport={!presentIds.has(finding.id)}
+                    onEditingChange={(open) =>
+                      setEditorOpen(report.id, finding.id, open)
+                    }
                     onDeleted={(removed) => {
                       // The counter is not decoration. display_order is
                       // renumbered after every delete and model-written titles

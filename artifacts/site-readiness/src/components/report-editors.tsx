@@ -487,6 +487,7 @@ function EditorActions({
   currentKey,
   theirVersion,
   label,
+  missing = false,
 }: {
   save: SaveState<unknown>;
   isPending: boolean;
@@ -522,6 +523,32 @@ function EditorActions({
    */
   theirVersion: ReactNode;
   label: string;
+  /**
+   * The row this editor writes is no longer in the report.
+   *
+   * Everything about this state is subtraction, and each subtraction is a
+   * separate hazard this file has already paid for once:
+   *
+   * The reload is removed, because there is nothing left for it to find out.
+   * Left in, it resolves with `findingKey` returning the string "null", which
+   * is not equal to the frozen key, so the verdict comes back `theirs` and the
+   * panel renders the PM's own stale values under a heading reading "Their
+   * version" beside a sentence telling them to save again. Three lies in one
+   * panel, and every one of them the comparison exists to prevent.
+   *
+   * Save is switched off but NOT removed, and that is the whole reason this is
+   * a flag rather than a branch that renders a different row. At 390px the
+   * control row is a column with Save above Cancel, so taking Save away moves
+   * Cancel up into the coordinates Save just left, under a thumb already
+   * travelling toward it, and Cancel is the control that discards. That is the
+   * defect the release before this one fixed on the Dropbox panel.
+   *
+   * The two-tap discard is kept, and softening it here would be backwards.
+   * Everywhere else it guards text the server also holds. Here the server holds
+   * nothing, the stash is per-tab, and no editor for this row will ever mount
+   * again, so this draft is the only copy in existence.
+   */
+  missing?: boolean;
 }) {
   const reasonId = useId();
   const blocked = save.kind === "blocked";
@@ -540,9 +567,16 @@ function EditorActions({
   const [outcome, setOutcome] = useState<
     null | "theirs" | "unchanged" | "unknown" | "offline" | "server"
   >(null);
+  // `missing` suppresses every outcome rather than clearing the state, and the
+  // difference matters on the way back out. A row cannot un-delete, so there is
+  // no back out today, but clearing would also throw away a verdict computed
+  // before the delete landed and leave a later render unable to explain itself.
+  // Suppressing keeps the union honest: the panels and the notice are mutually
+  // exclusive by construction, not by every branch remembering to check.
   const panelOpen =
-    outcome === "theirs" || outcome === "unchanged" || outcome === "unknown";
-  const failed = outcome === "offline" || outcome === "server";
+    !missing &&
+    (outcome === "theirs" || outcome === "unchanged" || outcome === "unknown");
+  const failed = !missing && (outcome === "offline" || outcome === "server");
   /**
    * Save is off while a reload is in flight, and it is not tidiness.
    *
@@ -555,7 +589,7 @@ function EditorActions({
    * Off with a stated reason rather than silently, because a dead control with
    * no explanation is what this file spent a card removing.
    */
-  const saveUnavailable = blocked || loadingTheirs;
+  const saveUnavailable = blocked || loadingTheirs || missing;
   const theirVersionId = useId();
   const savedVersionId = useId();
   const unchangedId = useId();
@@ -586,11 +620,52 @@ function EditorActions({
   useEffect(() => {
     if (panelOpen) {
       panelRef.current?.focus();
-    } else if (wasPanelOpen.current) {
+    } else if (wasPanelOpen.current && !missing) {
       reloadButtonRef.current?.focus();
     }
     wasPanelOpen.current = panelOpen;
-  }, [panelOpen]);
+  }, [panelOpen, missing]);
+
+  const missingNoticeRef = useRef<HTMLDivElement | null>(null);
+  const wasMissing = useRef(false);
+  /**
+   * Catch focus when the row disappears out from under it.
+   *
+   * Two independent ways this state strands a keyboard or screen reader user,
+   * and neither is hypothetical. The reload button is removed, and it is the
+   * control the PM most likely just used, since this state normally arrives
+   * from the reload they asked for. And the verdict watcher closes any open
+   * panel the instant `currentKey` changes, which a delete does, so the panel
+   * destroys its own focused element and hands focus to a reload button that is
+   * no longer rendered.
+   *
+   * Moved ONLY when focus was actually lost, which is what keeps it from
+   * yanking the caret out of a sentence the PM is still typing. Save and every
+   * field are still mounted in this state, and Save is `aria-disabled` rather
+   * than `disabled` precisely so it keeps focus, so an empty `activeElement`
+   * here means the element that had it is one this state removed. Opening an
+   * editor also focuses its first field, so "nobody ever focused anything" is
+   * not a state this component reaches.
+   *
+   * The notice keeps its alert role AND takes focus, which does announce it
+   * twice on the stranded path. Accepted, and the alternative was weighed:
+   * dropping the role whenever focus is about to move gives a live region
+   * whose role appears and disappears between renders, which assistive
+   * technology treats inconsistently, and the decision would have to be
+   * committed a render before the focus call. Announcing twice is a small
+   * cost paid only where the alternative is landing the reader on the document
+   * body, and the role is what carries the other path on its own: a delete
+   * arriving on a background refetch moves no focus at all, and without the
+   * role that path is silent.
+   */
+  useEffect(() => {
+    if (missing && !wasMissing.current) {
+      const stranded =
+        !document.activeElement || document.activeElement === document.body;
+      if (stranded) missingNoticeRef.current?.focus();
+    }
+    wasMissing.current = missing;
+  }, [missing]);
 
   /**
    * Throw the verdict away when the section moves under it.
@@ -646,7 +721,48 @@ function EditorActions({
 
   return (
     <div className="mt-4 space-y-2">
-      {isError && isConflict(error) && (
+      {missing && (
+        <div
+          ref={missingNoticeRef}
+          tabIndex={-1}
+          role="alert"
+          /* `focus:` rather than `focus-visible:`, and a 2px ring with an
+             offset. This element is focused by CODE, on a path whose last input
+             was a touch, so `:focus-visible` does not match and a
+             focus-visible-only indicator paints nothing at all. The offset
+             keeps it off the 2px border it sits inside. */
+          className="text-sm font-medium border-2 border-destructive bg-destructive/10 p-3 space-y-2 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+        >
+          {/* "is no longer in the report", not "was deleted by somebody else".
+              The client cannot establish who did it and is never told: this
+              PM's own second tab reaches this state, and the banner below
+              already refuses to name a person for exactly that reason. A
+              product that tells somebody a colleague deleted their work when
+              they did it themselves has no way to walk that back. */}
+          <p>
+            This {label} is no longer in the report. Your changes are still
+            here, but there is nothing left to save them to.
+          </p>
+          {/* Says where the text can go, because the alternative is a screen
+              whose only remaining control destroys it. Copying is a poor
+              recovery and it is deliberately the honest one: turning an
+              orphaned draft into a new finding is its own card, and promising
+              it here would be worse than admitting the gap. */}
+          <p className="text-xs">
+            Copy anything you want to keep before you close this. Your text is
+            held in this tab only.
+          </p>
+        </div>
+      )}
+      {/* `!missing` for the same reason its three siblings carry it. The normal
+          path into the missing state is a 409 followed by the reload, so both
+          alerts would otherwise stack: two role="alert" boxes, same geometry,
+          same weight, both opening with a sentence about the changes still
+          being here, differing only in hue. What survives here under `missing`
+          is worse than redundant, it is false by implication: "nothing was
+          saved" invites a retry the row can never accept. The notice above says
+          the only true thing left. */}
+      {isError && isConflict(error) && !missing && (
         <div
           role="alert"
           className="text-sm font-medium border-2 border-amber-600 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2"
@@ -922,7 +1038,16 @@ function EditorActions({
           )}
         </div>
       )}
-      {isError && !isConflict(error) && (
+      {/* Suppressed by `missing`, because "you can try again" is advice that
+          cannot work on a row that is gone, however many times it is taken. The
+          notice at the top of this component says the true thing instead.
+          Deliberately NOT a 404 branch of its own here: this component is
+          shared with the three section editors, whose endpoint answers 404 when
+          the REPORT is unavailable, and telling somebody their summary is no
+          longer in the report would be a new false claim in place of a vague
+          one. Whether a 404 means "this row is gone" is knowledge only the
+          caller has, so the caller folds it into `missing`. */}
+      {isError && !isConflict(error) && !missing && (
         <p
           role="alert"
           className="text-sm font-medium text-destructive border-2 border-destructive bg-destructive/10 p-3"
@@ -935,7 +1060,20 @@ function EditorActions({
           just "button, dimmed". */}
       {saveUnavailable && !isPending && (
         <p id={reasonId} className="text-xs text-muted-foreground font-mono">
-          {blocked ? save.reason : "Loading the latest version."}
+          {/* `missing` first, and the order is not arbitrary. A draft on a
+              vanished row is very often `blocked` as well, and "Title is
+              required" is a true sentence that describes the wrong problem: it
+              invites the PM to fix a field, which changes nothing here. */}
+          {/* Deliberately NOT the notice's sentence again. This is the string
+              `aria-describedby` reads out when focus lands on Save, so it has
+              to stand on its own ("Save finding, button, No longer in the
+              report") without repeating a paragraph the reader has already
+              heard from the alert above. */}
+          {missing
+            ? "No longer in the report."
+            : blocked
+              ? save.reason
+              : "Loading the latest version."}
         </p>
       )}
       {confirmingDiscard && (
@@ -946,6 +1084,11 @@ function EditorActions({
       <div className="flex flex-col sm:flex-row gap-2">
         <Button
           type="button"
+          // Stops wearing the primary shape once it can never work again. Dimming
+          // alone is recorded in this repo as invisible on a sunlit jobsite
+          // phone, so the shape carries it and the alpha reinforces it. Cancel
+          // is then the only solid control, which is the truth of this state.
+          variant={missing ? "outline" : "default"}
           onClick={() => {
             // The guard that replaces `disabled`. Each caller's onSave already
             // refuses a draft that is not ready, but none of them knows about a
@@ -1000,7 +1143,13 @@ function EditorActions({
             // connection holding the reload open for seconds, that is a live
             // button being pressed repeatedly with nothing happening.
             (saveUnavailable || isPending) && "pointer-events-none",
-            blocked && !isPending && "opacity-50",
+            // `missing` as well as `blocked`, because the argument the comment
+            // above makes about `loadingTheirs` inverts here. That state lasts
+            // seconds and keeps full contrast so the spinner can explain it.
+            // This one never clears, and a full-contrast primary button that
+            // swallows every tap for ever is the exact defect this file spent a
+            // card removing.
+            (blocked || missing) && !isPending && "opacity-50",
           )}
         >
           {isPending && (
@@ -2230,6 +2379,8 @@ export function FindingEditor({
   finding,
   children,
   onDeleted,
+  onEditingChange,
+  missingFromReport = false,
 }: {
   report: Report;
   finding: Finding;
@@ -2240,6 +2391,33 @@ export function FindingEditor({
    * component unmounts with the card, so it cannot announce for itself.
    */
   onDeleted?: (finding: Finding) => void;
+  /**
+   * Told whenever this editor opens or closes, so the page can keep the card on
+   * screen for as long as somebody is typing in it.
+   *
+   * The page owns the list and the filter; this component owns `editing` and
+   * the draft. Neither can see the other's half, and the bug this closes is
+   * precisely that: a reload that moved this finding out of the active filter,
+   * or removed it, unmounted the card and took the conflict banner and the
+   * PM's paragraph with it.
+   *
+   * Called from the three handlers that set `editing`, AND from an unmount
+   * cleanup. The cleanup is not belt and braces: the page's own error branch
+   * replaces the entire findings list while the page stays mounted, and a
+   * registration that outlives its editor renders a card with no editor in it
+   * for a finding the filter excludes.
+   */
+  onEditingChange?: (open: boolean) => void;
+  /**
+   * This finding is no longer in the report, and `finding` is the last copy
+   * anybody has of it.
+   *
+   * Derived by the PAGE, which is the only place that can see the report and
+   * the pinned set together, and passed down rather than recomputed here. Two
+   * derivations of one fact drift, and this one decides whether Save is allowed
+   * to fire.
+   */
+  missingFromReport?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<FindingDraft>(() =>
@@ -2295,9 +2473,30 @@ export function FindingEditor({
           // different hook, which is why the call is here rather than shared.
           stash.forget();
           setEditing(false);
+          onEditingChange?.(false);
         },
       },
     });
+
+  /**
+   * Register open, and deregister on the way out however that happens.
+   *
+   * The empty dependency list is deliberate and the ref beside it is why. A
+   * cleanup that re-runs whenever the callback identity changes would
+   * deregister and re-register on every parent render, and this parent
+   * re-renders on every background refetch, which is the exact traffic this
+   * feature has to survive.
+   *
+   * Written from an effect rather than during render. React can start a render
+   * and throw it away, and a ref mutated in that discarded render keeps the
+   * value it wrote, which this repository has already recorded once as a defect
+   * class rather than a theory.
+   */
+  const editingChangeRef = useRef(onEditingChange);
+  useEffect(() => {
+    editingChangeRef.current = onEditingChange;
+  });
+  useEffect(() => () => editingChangeRef.current?.(false), []);
 
   // Keeps the draft honest when the finding changes underneath a closed
   // editor, which happens on every successful save of any other section: the
@@ -2347,6 +2546,7 @@ export function FindingEditor({
               // never shows a note about a move that happened two saves ago.
               setMoveNote(null);
               setEditing(true);
+              onEditingChange?.(true);
             }}
             label={`finding ${finding.display_order}, ${finding.title}`}
           />
@@ -2462,8 +2662,32 @@ export function FindingEditor({
         onCancel={() => {
           stash.forget();
           setEditing(false);
+          onEditingChange?.(false);
         }}
         onReload={reload}
+        /**
+         * The 404 counts as gone, and folding it in HERE rather than inside
+         * EditorActions is the whole point.
+         *
+         * `missingFromReport` is the route that is demonstrably reachable: the
+         * report this client holds no longer contains the row.
+         *
+         * `isNotFound` is defence in depth, and the honest note is that the
+         * current server makes it hard to reach on purpose. Every delete bumps
+         * the report revision and the PATCH checks the revision BEFORE the row,
+         * so a client that has not seen the delete carries a stale revision and
+         * is refused with a conflict, not a 404. A 404 needs the revision to
+         * match while the row is gone, which today means a version skew between
+         * this bundle and the API rather than a race. It is kept because the
+         * cost is one call and the failure it prevents is a permanent loop.
+         *
+         * Without this the message changed and the control did not: Save stayed
+         * live, and every further tap sent another PATCH that could never
+         * succeed. Only a FINDING editor may draw this conclusion. The three
+         * section editors share EditorActions and their endpoint's 404 means
+         * the whole report is unavailable, which is a different sentence.
+         */
+        missing={missingFromReport || isNotFound(error)}
         currentKey={currentKey}
         /* All FIVE fields this editor can write, not the three it used to
            show. The omission mattered on its own (a PM comparing versions
