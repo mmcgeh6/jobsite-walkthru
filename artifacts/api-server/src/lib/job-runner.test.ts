@@ -45,6 +45,14 @@ const updates: RecordedUpdate[] = [];
 // What the next claim UPDATE ... RETURNING hands back. Empty models losing the
 // compare-and-swap to another claimer.
 let claimReturns: unknown[] = [];
+// Every orderBy the runner asked for, in call order.
+const orderBys: unknown[][] = [];
+// What successive UPDATE ... RETURNING calls hand back, in order. The claim and
+// the requeue both use RETURNING, so a single `claimReturns` cannot express
+// "the claim won and the requeue matched nothing", which is the case that
+// proves the requeue checks its own match count. An entry that is an Error
+// rejects instead, which is how a database blip mid-write is reproduced.
+let returningQueue: Array<unknown[] | Error> = [];
 // Fired as each SELECT resolves, so a test can make something happen while the
 // runner is mid-query. That is the only way to reproduce a lost wakeup.
 let onSelect: (() => void) | null = null;
@@ -60,9 +68,16 @@ vi.mock("@workspace/db", async () => {
     [k: string]: (...args: unknown[]) => unknown;
     then: (resolve: (v: unknown) => void) => void;
   };
-  for (const m of ["from", "orderBy", "limit"]) {
+  for (const m of ["from", "limit"]) {
     c[m] = () => c;
   }
+  // orderBy is RECORDED, not discarded. Which row the claim picks is part of
+  // the state machine: a job that has already had a run must go behind work
+  // that has not, or a requeued job re-claims itself ahead of everyone else.
+  c.orderBy = (...args: unknown[]) => {
+    orderBys.push(args);
+    return c;
+  };
   // Only an UPDATE's own WHERE is recorded. `select` clears the pending entry so
   // a later select's WHERE cannot attach itself to the previous update.
   let pending: RecordedUpdate | null = null;
@@ -86,7 +101,11 @@ vi.mock("@workspace/db", async () => {
     pending = null;
     return c;
   };
-  c.returning = () => Promise.resolve(claimReturns);
+  c.returning = () => {
+    if (returningQueue.length === 0) return Promise.resolve(claimReturns);
+    const next = returningQueue.shift()!;
+    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+  };
   c.then = (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => {
     onSelect?.();
     const failure = thenErrors[selectIndex];
@@ -107,6 +126,12 @@ vi.mock("@workspace/db", async () => {
 const runReportPipeline = vi.hoisted(() => vi.fn());
 vi.mock("./report-pipeline", () => ({ runReportPipeline }));
 
+// Sentry, stubbed so a requeue can assert it reported NOTHING. A retry that
+// works is not an error, and an error event per successful retry is how a real
+// signal gets tuned out.
+const captureJobError = vi.hoisted(() => vi.fn());
+vi.mock("./observability", () => ({ captureJobError }));
+
 let tempDir: string;
 const priorDataDir = process.env.DATA_DIR;
 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "job-runner-test-"));
@@ -115,6 +140,8 @@ process.env.DATA_DIR = tempDir;
 const { kickJobRunner, reconcileInterruptedJobs, sweepOrphanedVideos } =
   await import("./job-runner");
 const { MAX_REPORT_JOB_ATTEMPTS } = await import("@workspace/db");
+// The REAL class, not a stand-in. See the note in the deadline block below.
+const { GeminiPollTimeoutError } = await import("./gemini");
 
 afterAll(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -152,15 +179,281 @@ function job(overrides: Record<string, unknown> = {}) {
 /** Lets the fire-and-forget drain finish before assertions run. */
 const settle = () => new Promise((r) => setTimeout(r, 20));
 
+/**
+ * The same, for a test that drives the db-write retry loop.
+ *
+ * That loop backs off 250ms then 500ms, so a 20ms settle returns while the
+ * drain is still running and its writes land during the NEXT test. Measured:
+ * eight unrelated tests failed that way before this existed.
+ */
+const settleRetries = () => new Promise((r) => setTimeout(r, 1200));
+
 beforeEach(() => {
   selectResults = [];
   selectIndex = 0;
   updates.length = 0;
   claimReturns = [];
+  returningQueue = [];
+  orderBys.length = 0;
   onSelect = null;
   thenErrors = [];
   runReportPipeline.mockReset();
+  captureJobError.mockReset();
   runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "Perry's" });
+});
+
+describe("the runner, when Gemini's poll passes its deadline", () => {
+  // THE CLASS ITSELF, imported, never a hand-built stand-in with the same
+  // name or message. The two halves of this feature live in different files
+  // and are tested behind different mocks: `gemini.test.ts` proves the error
+  // is thrown, this file proves the runner acts on it. Nothing else asserts
+  // they are the same type, so a stand-in here would let a `gemini.ts` that
+  // throws a plain Error pass both suites with the feature off in production.
+  it("puts the job back in the queue and KEEPS the video, under the cap", async () => {
+    const queued = job();
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settle();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    // `stage` nulled: a queued row still carrying "analyzing" is a state the
+    // PM's panel does not model.
+    expect(requeue!.values.stage).toBeNull();
+    // No error written. This is not a failure the PM should be told about; the
+    // job is going round again.
+    expect(requeue!.values).not.toHaveProperty("error");
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+
+    // THE POINT OF THE WHOLE CARD. Without this the deadline TAKES the PM's
+    // upload: `failed` is terminal, there is no retry control anywhere, and a
+    // jobsite re-upload of 500MB over cellular is the expensive part of this
+    // product. A version that requeues the row and still discards the video
+    // passes every other assertion in this block.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+  });
+
+  it("fails it for good at the cap, and frees the video then", async () => {
+    const queued = job({ id: 2, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    // The PM-facing sentence, and never the interrupted-by-restart one: this
+    // job was not interrupted by a restart.
+    expect(terminal!.values.error).toMatch(/upload it again/);
+    expect(terminal!.values.error).not.toMatch(/server restart/);
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  // THE COMPARE-AND-SWAP, not just the values. Two mutants survived the first
+  // version of this block: dropping the status guard so the requeue stomps a
+  // row in any state, and dropping the attempts guard so the outgoing process
+  // of a deploy can move a row the incoming process already claimed.
+  it("moves back only the run it claimed", async () => {
+    const queued = job({ id: 6 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settle();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    // COLUMN NAMES, which is all this helper can see: the bound values are
+    // parameters and render empty. That is enough to kill both mutants, since
+    // each removes a whole comparison rather than changing a value.
+    const cond = describeSql(requeue!.where);
+    expect(cond).toContain("id");
+    expect(cond).toContain("status");
+    expect(cond).toContain("attempts");
+  });
+
+  // Its twin `writeTerminalState` has a test for exactly this failure; the
+  // requeue had none, so a version that gave up after one try, or that
+  // swallowed the failure, was invisible. Swallowing is the bad one: the row
+  // stays `running` and the PM watches a job nothing is working on.
+  it("keeps the video when the requeue write will not land", async () => {
+    const queued = job({ id: 7 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    // The claim wins, then every requeue write rejects so the retry loop is
+    // exhausted. Through `returningQueue`, NOT `thenErrors`: the requeue reads
+    // its result with `.returning()`, which never goes through `c.then`, so
+    // `thenErrors` could not reach it. Measured before this was corrected, by
+    // deleting the injection outright and watching the test still pass: it was
+    // asserting the SUCCESS path under a failure-path name.
+    returningQueue = [
+      [claimed],
+      new Error("db down"),
+      new Error("db down"),
+      new Error("db down"),
+    ];
+
+    kickJobRunner();
+    await settleRetries();
+
+    // Nothing terminal was written, and the video is still there for the boot
+    // reconcile to act on.
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    // And the failure REACHED the finalize catch rather than being swallowed,
+    // which is what separates this from the success path it used to assert.
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.anything(),
+      "job_finalize",
+      claimed.id,
+    );
+  });
+
+  // The compare-and-swap must be able to report its OWN miss. A WHERE that
+  // matches nothing succeeds, so without reading the result the runner would
+  // treat a requeue that never happened as done, skip `discardVideo`, and
+  // leave a 500MB file with no row pointing at it.
+  it("treats a requeue that matched nothing as a failure", async () => {
+    const queued = job({ id: 8 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    // The claim wins; every requeue attempt matches no row.
+    returningQueue = [[claimed], [], [], []];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settleRetries();
+
+    // The row is left `running` for the boot reconcile, and the video with it.
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.anything(),
+      "job_finalize",
+      claimed.id,
+    );
+  });
+
+  // A brief database blip must not cost the retry. Written so a version that
+  // gives up after ONE attempt fails: the first write rejects, the second
+  // lands. Asserting only the all-attempts-fail case passes at any attempt
+  // count, because one failure and three failures end identically.
+  it("rides out a database blip on the requeue write", async () => {
+    const queued = job({ id: 9 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    returningQueue = [[claimed], new Error("db blip"), [claimed]];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settleRetries();
+
+    // THE OUTCOME, not the attempt. The fake records an UPDATE's values when
+    // `.set()` is called, so "a queued write exists" is satisfied by a write
+    // that then REJECTED, and a version giving up after one attempt passes it.
+    // A requeue that actually landed reports nothing to Sentry; one that ran
+    // out of attempts lands in the finalize catch.
+    expect(captureJobError).not.toHaveBeenCalled();
+    expect(updates.some((u) => u.values.status === "queued")).toBe(true);
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+  });
+
+  // NOT the off-by-one guard, despite where it sits: the `<` boundary is what
+  // the at-the-cap test above pins, because with `<=` that job requeues instead
+  // of failing. What this one covers is a row that is somehow ALREADY past the
+  // cap, which a hand-edit or an interrupted reconcile can leave behind, and
+  // which must not become a job that retries for ever on a queue that runs one
+  // at a time.
+  it("refuses a row that is already past the cap", async () => {
+    const queued = job({ id: 3, attempts: MAX_REPORT_JOB_ATTEMPTS });
+    selectResults = [[queued], []];
+    claimReturns = [
+      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS + 1 },
+    ];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+    expect(updates.some((u) => u.values.status === "failed")).toBe(true);
+  });
+
+  // Only THIS error retries. Everything else here is terminal, and a
+  // classifier that widened to any error would turn every genuine failure into
+  // two runs of a one-at-a-time queue and leave a video on the disk for ever.
+  it("does not retry any other failure", async () => {
+    const queued = job({ id: 4 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(
+      new Error("Gemini file processing failed"),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  // The requeued job is BY CONSTRUCTION the oldest queued row, so an ordering
+  // that starts at createdAt re-claims it on the very next pass of the drain
+  // loop, ahead of every upload that arrived while it was failing. With
+  // concurrency of one, a PM who uploaded a minute into a ten minute deadline
+  // would then wait out both of its attempts before their own report started.
+  it("claims work that has not had a run before work that has", async () => {
+    selectResults = [[], []];
+
+    kickJobRunner();
+    await settle();
+
+    expect(orderBys.length).toBeGreaterThan(0);
+    const columns = orderBys[0].map((o) => describeSql(o));
+    // THE WHOLE LIST, exactly: position, DIRECTION and the tiebreaker.
+    // Measured, because the first version of this assertion was
+    // `toContain("attempts")` and a mutation to `desc(attempts)` passed all 18
+    // tests in this file. That mutant claims the MOST-attempted job first,
+    // which is the starvation this ordering exists to prevent, made worse than
+    // it was before. The id tiebreaker is in the same call and had never been
+    // asserted at all, because the fake used to discard orderBy entirely.
+    expect(columns).toEqual(["attempts asc", "created_at asc", "id asc"]);
+  });
+
+  // A requeue is the mechanism WORKING. Reporting it to Sentry would mean an
+  // error event every time this feature does its job, which is how a real
+  // signal gets tuned out.
+  it("reports nothing to Sentry when it requeues", async () => {
+    const queued = job({ id: 5 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+
+    kickJobRunner();
+    await settle();
+
+    expect(captureJobError).not.toHaveBeenCalled();
+  });
 });
 
 describe("the runner, finishing a job", () => {
@@ -377,8 +670,13 @@ describe("the boot reconcile", () => {
     expect(result.failed).toBe(1);
     expect(result.requeued).toBe(0);
     const failure = updates.find((u) => u.values.status === "failed");
-    // The PM has to be told why, or the upload just vanishes.
-    expect(String(failure?.values.error)).toMatch(/restart/i);
+    // The PM has to be told something, or the upload just vanishes. NOT the
+    // word "restart" any more: since a Gemini deadline spends the same
+    // attempts budget, this sentence is reachable for a job a restart
+    // interrupted exactly once, and naming a cause that did not happen is
+    // worse than naming none.
+    expect(String(failure?.values.error)).toMatch(/too many attempts/i);
+    expect(String(failure?.values.error)).not.toMatch(/restart/i);
 
     // Without the cap, a video that kills the process is restarted on every
     // boot for ever: one bad upload becomes a production crash loop.
