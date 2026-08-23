@@ -142,6 +142,23 @@ export const STRIP_FPS = 1;
  * The portrait column is unchanged to the byte, which is the point: this fixes
  * an orientation the old rule never handled and moves nothing that worked.
  *
+ * THE SHORT EDGE DEPENDS ON WHICH FFMPEG RUNS, by a pixel or two, and the
+ * figures above are the BUNDLED one. Production does not use it: `ffmpeg-static`
+ * is not in `onlyBuiltDependencies`, so its postinstall never downloads the
+ * binary and `resolveFfmpegBin` falls back to whatever the Render image
+ * installs. Measured against production on the same clip the bundled build
+ * turns into 400x226, the deployed one writes 400x224, because
+ * `force_divisible_by=2` rounds the derived edge and the two builds round it
+ * differently.
+ *
+ * Nothing here rests on that pixel. The LONG edge is exactly the cap under
+ * both, the ratio is inside half a percent of the source under both, and
+ * neither upscales, which is why the browser test and the ffmpeg gate put
+ * their tolerance on the long edge and on the ratio rather than on an exact
+ * pair. Do not tighten either to an exact size: it would pass on this machine
+ * and fail on the thing the client actually uses. Card 86bbjn7w1 is where the
+ * two binaries get reconciled.
+ *
  * WHERE IT DOES NOT PAY, measured rather than assumed: a source whose long edge
  * is only just over the cap while its short edge is well under it. A 426x240
  * frame went through the old rule untouched and now fits to 400x226, which is
