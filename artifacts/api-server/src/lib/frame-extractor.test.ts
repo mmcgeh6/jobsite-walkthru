@@ -96,8 +96,14 @@ describe("frameWindow", () => {
   // at half a second. Do NOT read 0.5 as a measured threshold. The field test
   // showed that a 1.5s lead does harm; it did not establish the distance at
   // which harm begins, and the LEAD_SECONDS comment in frame-extractor.ts
-  // says so in as many words. 0.5 is the chosen replacement pending footage
-  // from other PMs, and that comment is the authority on it.
+  // says so in as many words. That comment is the authority on it.
+  //
+  // More footage has since arrived and been run, and it did NOT settle the
+  // number. It found no blurred frames at all, which is evidence about this
+  // pass's output rather than about how wide its window should be, and who
+  // filmed those walkthroughs is not recorded, so it does not even close the
+  // "other PMs" clause it was meant to. 0.5 remains a chosen value rather than
+  // a measured one, and this test still guards the shape, not the threshold.
   //
   // Both ends are asserted rather than their difference, since asserting only
   // that the two are EQUAL would pass on a window ten seconds wide in each

@@ -32,6 +32,53 @@ const execFileAsync = promisify(execFile);
  * either, because two frames can both be perfectly sharp and only one of them
  * show the right wall.
  *
+ * THE 2026-08-23 FIELD TEST IS TALLIED HERE. `frame-extractor.ts` discusses it
+ * but keeps no counts of its own, so this block is the one place to correct if
+ * any of it turns out wrong. Two copies of one count is how they end up
+ * disagreeing, and the first draft of this pair proved that by carrying two
+ * incompatible drift ranges at once.
+ *
+ * Five further walkthroughs through the live pipeline, from a different SOURCE
+ * than the ten-finding run above. Who held the phone is not recorded anywhere,
+ * so read this as five more walkthroughs and not as a second camera operator:
+ * the question of whether these numbers generalise across people is exactly
+ * what that leaves open. Each DELIVERED screenshot was judged against its
+ * finding's text at full resolution, under a rubric frozen before any image was
+ * looked at. The strip was then used to locate the right moment for the wrong
+ * ones.
+ *
+ *   66 findings
+ *     12  could not be judged either way, recorded rather than forced
+ *     54  judged
+ *         43  showed what the finding described
+ *          0  too blurred to use
+ *         11  showed the WRONG MOMENT
+ *              7  a right frame IS in this window: a PM taps the picker
+ *              4  no frame in this window showed it. Read that literally: it
+ *                 does NOT establish that a right frame exists further out,
+ *                 only that this window did not contain one. The subject may
+ *                 never have been filmed, or the finding may be wrong.
+ *
+ * DELIBERATELY NO PERCENTAGES. A rate needs a base, and the correct-rate over
+ * the 54 judged and over the 66 delivered are far apart. Counts do not rot; a
+ * rate quoted without its base does. Derive one if you need it, and say which
+ * base it is over.
+ *
+ * DO NOT COMPARE IT TO THE FOUR-OF-TEN ABOVE AS A TREND. Different footage and
+ * a different judge are both in play, so they are two samples. Note also that
+ * "four" now means several unrelated things on this page: four of ten wrong on
+ * the earlier footage, four of eleven not shown by this window, and the 4x
+ * pixel density further down.
+ *
+ * WHAT IT SAYS ABOUT THIS WIDTH, and it is less than it looks. Seven of the
+ * eleven misses are already recoverable by a person opening the strip. The
+ * other four are NOT an argument for widening, because this run cannot tell a
+ * right frame that sits outside the window from one that does not exist: this
+ * window is also the instrument, so it sees nothing beyond itself. Sizing a
+ * wider window on these four would be sizing a benefit nothing here measured.
+ * Whether a better timestamp would be cheaper is the obvious comparison and is
+ * equally unsettled; nothing established that one is available, or its cost.
+ *
  * AND THE NARROW WINDOW IS CORRECT WHERE IT IS. It was cut from a 1.5s lead to
  * 0.5s because a wider window made the automatic pick WORSE: the sharpest frame
  * in a wide window is often a sharp picture of somewhere else. That is the
@@ -67,9 +114,10 @@ export const STRIP_FPS = 1;
  *
  * THE NUMBER COMES FROM THE TILE, not from a video preset, and that is the part
  * worth not undoing. The rail renders each thumbnail into a fixed 100x100 box,
- * fitted rather than cropped, and this client's footage is 1080x1920, so a
- * frame fits that box by its HEIGHT: 56x100 CSS pixels, which is 100 device
- * pixels per unit of screen density. At 4x that is 400.
+ * fitted rather than cropped, so a PORTRAIT frame fits that box by its HEIGHT:
+ * 56x100 CSS pixels, which is 100 device pixels per unit of screen density. At
+ * 4x that is 400. Portrait is what most of this client's footage is, but not
+ * all of it, and the landscape case is the over-provisioning discussed below.
  *
  * 4x rather than the 3x every iPhone reports, because Android flagships go
  * above 3 and nothing here can see which handsets these PMs carry.
@@ -91,8 +139,26 @@ export const STRIP_FPS = 1;
  * blurry and no test in this package can see it.
  *
  * A landscape source is over-provisioned by this, since scaling by height gives
- * a 16:9 frame more width than the tile can show. Left alone deliberately: the
- * axis is the existing design, and this client films portrait.
+ * a 16:9 frame more width than the tile can show. This used to be waved off
+ * with "this client films portrait", and THE PREMISE IS FALSE: one of the five
+ * walkthroughs in the field test above is landscape 1920x1080.
+ *
+ * The saving computed above does not survive that, and nothing here has been
+ * re-derived to replace it. A landscape frame at this cap is roughly three
+ * times the pixels of a portrait one, so a landscape strip plausibly lands
+ * ABOVE the 720 cap this change was made to escape. That is arithmetic from
+ * the numbers above rather than a measurement, and it is exactly the sort of
+ * claim the rest of this block does not make without one.
+ *
+ * The 352x200 walkthrough in the same field test is the other end of it. Being
+ * landscape it fits the tile by WIDTH, and it is smaller than the 4x target
+ * this constant was sized for, so it is under-provisioned rather than over.
+ *
+ * LEFT AS IT IS ON PURPOSE, and not because it is right. Changing the axis
+ * resizes every thumbnail this produces, so it needs its own measurement taken
+ * the same way the portrait numbers above were: card `86bbjvbeb`. The field
+ * test is the reason to open that, not the evidence to close it. What is fixed
+ * here is only the false premise.
  *
  * Never an upscale: a walkthrough filmed below this height keeps its own.
  */

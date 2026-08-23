@@ -112,11 +112,42 @@ const FFPROBE_TIMEOUT_MS = 15_000;
  * one is arithmetic rather than a result: with both constants at 0.5 no
  * candidate CAN be further out, so it could not have come back otherwise.
  *
- * WHAT THIS EVIDENCE DOES NOT COVER. One 80-second walkthrough from one PM, ten
- * findings. That is enough to show a 1.5s lead does harm and not enough to call
- * 0.5 the permanent answer. More footage from other PMs, walking speeds and
- * lighting is the thing that would settle it, and is the reason these are still
- * named constants rather than inlined numbers.
+ * WHAT THAT EVIDENCE DID NOT COVER, and what has since been measured. The
+ * paragraph above rested on one 80-second walkthrough from one PM and ten
+ * findings, and said so: enough to show a 1.5s lead does harm, not enough to
+ * call 0.5 the permanent answer, with more footage from other PMs named as the
+ * thing that would settle it.
+ *
+ * That footage has since arrived and been run. `frame-strip.ts` holds the whole
+ * record of it, including the corpus, and this comment keeps no counts: two
+ * copies of one count is how they end up disagreeing.
+ *
+ * The single result bearing on the constants below is that among the findings
+ * whose delivered screenshot could be judged at all, NONE was too blurred to
+ * use.
+ *
+ * BE PRECISE ABOUT WHAT THAT CLEARS: blur, on the findings that could be
+ * judged, and nothing else. The ones that could not be judged carry no blur
+ * verdict in either direction, so it puts no bound over everything delivered.
+ *
+ * IT DOES NOT SETTLE THE WIDTH, and the run cannot: `frame-strip.ts` records
+ * why its own numbers cannot size a window either. What still argues against
+ * widening is the measurement already in this comment, at a 1.5s lead, two
+ * findings of ten returning a sharper picture of somewhere else. That is
+ * evidence of harm rather than an open question, and the new run neither
+ * strengthens nor weakens it.
+ *
+ * IT DOES NOT GRADE THIS METRIC EITHER, and nothing that looks only at a
+ * finished report ever can. The winner is kept as the screenshot and the other
+ * candidates go with the working directory, so the comparison this made is not
+ * in the output. A later run reporting no bad choices would have had nothing to
+ * compare against.
+ *
+ * Grading it is still POSSIBLE while the walkthrough survives, which is about
+ * an hour: re-run this same argv against the retained video, keep every
+ * candidate, and score them by hand against the delivered frame. Nothing has
+ * done that. Recorded because "cannot be graded" would be false and would stop
+ * someone trying.
  *
  * THIS FIXES NOTHING ALREADY ON DISK, and that is deliberate rather than
  * overlooked. `extractFrame` has one non-test call site, in `report-pipeline.ts`,
