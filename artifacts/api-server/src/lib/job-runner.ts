@@ -4,11 +4,12 @@ import { and, asc, eq, inArray, isNull, isNotNull } from "drizzle-orm";
 import {
   db,
   reportJobsTable,
-  MAX_REPORT_JOB_ATTEMPTS,
+  canRetryJob,
   type ReportJob,
   type ReportJobStage,
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
+import { GeminiPollTimeoutError } from "./gemini-errors";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -66,8 +67,12 @@ const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
 const GENERIC_FAILURE =
   "Something went wrong while building this report. Your video is still on your phone, so you can upload it again.";
 
+// Deliberately does NOT name a restart any more. Since a Gemini deadline spends
+// the same `attempts` budget, this sentence is reachable for a job that a
+// restart interrupted exactly once, and telling a PM their upload failed for a
+// reason that did not happen is worse than telling them less.
 const INTERRUPTED_FAILURE =
-  "Processing was interrupted by a server restart more than once, so it was stopped. Please upload the video again.";
+  "Processing was stopped after too many attempts. Please upload the video again.";
 
 // One Sentry event per drain-loop OUTAGE, not per 30s retry; cleared by the
 // next clean drain. See the capture in kickJobRunner.
@@ -138,7 +143,7 @@ type ClaimResult =
   | { kind: "raced" };
 
 /**
- * Take the oldest queued job.
+ * Take the queued job with the fewest starts, oldest first.
  *
  * The UPDATE is a compare-and-swap on `status = 'queued'`, not a blind write.
  * With one instance and a concurrency of one nothing should be able to race
@@ -150,10 +155,31 @@ async function claimNextJob(): Promise<ClaimResult> {
     .select()
     .from(reportJobsTable)
     .where(eq(reportJobsTable.status, "queued"))
-    // id as a tiebreaker: two jobs enqueued in the same millisecond would
+    // `attempts` FIRST, so a job that has already had a run goes behind work
+    // that has not. Without it a requeued job is by construction the oldest
+    // queued row, so the drain loop re-claims it on the very next pass, ahead
+    // of every upload that arrived while it was failing: a second PM who
+    // uploaded one minute into a ten minute deadline would wait out both
+    // attempts before their own report started. `createdAt` is untouched, so
+    // it stays the PM-facing enqueue time rather than a scheduling knob.
+    //
+    // The cost, stated because this is strict priority and not a tiebreak: a
+    // job that has had a run waits for every fresh upload, so under sustained
+    // load its wait is bounded only by the queue draining, and its video is
+    // held that whole time because the orphan sweep protects a queued row. At
+    // this product's volume the queue is empty most of the time and the wait
+    // is minutes, which is why this ships as is. A `not_before` column would
+    // bound the wait AND give the retry a backoff it currently does not have,
+    // and that is one change rather than two.
+    //
+    // Then id as a tiebreaker: two jobs enqueued in the same millisecond would
     // otherwise come back in an arbitrary order, so a PM could watch the second
     // upload finish before the first with no explanation.
-    .orderBy(asc(reportJobsTable.createdAt), asc(reportJobsTable.id))
+    .orderBy(
+      asc(reportJobsTable.attempts),
+      asc(reportJobsTable.createdAt),
+      asc(reportJobsTable.id),
+    )
     .limit(1);
 
   if (!candidate) return { kind: "empty" };
@@ -190,7 +216,7 @@ async function runJob(job: ReportJob): Promise<void> {
     "Starting report generation",
   );
 
-  let outcome: { reportId: number } | { error: string };
+  let outcome: { reportId: number } | { error: string } | { requeue: true };
   try {
     const { reportId } = await runReportPipeline({
       videoPath: job.videoPath,
@@ -206,16 +232,48 @@ async function runJob(job: ReportJob): Promise<void> {
     });
     outcome = { reportId };
   } catch (err) {
-    // The real error goes to the server log; the PM gets a fixed sentence.
-    // Sentry gets the real error too — pino never forwards it, and this is
-    // the failure the PM actually feels in the field. (ClickUp 86bba0335)
-    logger.error({ err, jobId: job.id }, "Report generation failed");
-    captureJobError(err, "report_generation", job.id);
-    outcome = { error: GENERIC_FAILURE };
+    // CLASSIFY BEFORE REPORTING, and this branch is the whole reason the
+    // Gemini deadline can exist at all.
+    //
+    // Every other failure here is terminal, and terminal means the video is
+    // deleted a few lines below and never comes back: `failed` is final
+    // (`report-jobs.ts`), `reconcileInterruptedJobs` only ever looks at
+    // `running` rows, and there is no retry endpoint and no retry control on a
+    // failed row. So a bare deadline would have TAKEN the PM's upload: today a
+    // hung poll leaves the row `running` with the video on the mounted disk,
+    // and the next boot requeues it at no cost to them. Trading that for "send
+    // us the 500MB again, from a jobsite" is not a bug fix.
+    //
+    // The cap is checked HERE rather than left to the claim query, which
+    // filters on status alone: a bare requeue is re-claimed on the very next
+    // pass of the drain loop, for ever, holding the queue the entire time.
+    // `attempts` is incremented at claim, so the value on this row already
+    // counts the run that just failed.
+    //
+    // NOTE this spends the same `attempts` budget as the boot reconcile, so a
+    // job interrupted by a deploy gets one deadline retry rather than two. The
+    // argument for sharing one column lives on that column.
+    if (err instanceof GeminiPollTimeoutError && canRetryJob(job.attempts)) {
+      // No Sentry event: this is an expected, handled retry, and the runner
+      // would otherwise report an error every time the mechanism WORKED.
+      logger.warn(
+        { jobId: job.id, attempt: job.attempts },
+        "Gemini poll passed its deadline; requeueing with the video kept",
+      );
+      outcome = { requeue: true };
+    } else {
+      // The real error goes to the server log; the PM gets a fixed sentence.
+      // Sentry gets the real error too — pino never forwards it, and this is
+      // the failure the PM actually feels in the field. (ClickUp 86bba0335)
+      logger.error({ err, jobId: job.id }, "Report generation failed");
+      captureJobError(err, "report_generation", job.id);
+      outcome = { error: GENERIC_FAILURE };
+    }
   }
 
   try {
-    await writeTerminalState(job.id, outcome);
+    if ("requeue" in outcome) await requeueForRetry(job);
+    else await writeTerminalState(job.id, outcome);
   } catch (err) {
     // The work is done but we could not record it. Leaving the row as `running`
     // is the safe failure: the boot reconcile promotes a running job that has a
@@ -234,7 +292,10 @@ async function runJob(job: ReportJob): Promise<void> {
     return;
   }
 
-  discardVideo(job);
+  // A BRANCH, not an unconditional call that happens to be unreachable on the
+  // requeue path. Keeping the video is the point of that path, so the decision
+  // is written where a reader looks for it.
+  if (!("requeue" in outcome)) discardVideo(job);
 }
 
 /**
@@ -264,20 +325,91 @@ async function writeTerminalState(
           updatedAt: new Date(),
         };
 
+  await withDbRetry(() =>
+    db.update(reportJobsTable).set(values).where(eq(reportJobsTable.id, jobId)),
+  );
+}
+
+/** How many times a job-state write is retried, and the base of its backoff. */
+const DB_WRITE_ATTEMPTS = 3;
+const DB_RETRY_BASE_MS = 250;
+
+/**
+ * Run a job-state write, retrying a brief database blip.
+ *
+ * One copy, because the terminal write and the requeue want the same
+ * resilience and differ only in the values they set. They were two identical
+ * loops with two copies of both numbers, twenty lines apart, which is how the
+ * next person tuning this edits one and leaves the other.
+ */
+async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= DB_WRITE_ATTEMPTS; attempt++) {
     try {
-      await db
-        .update(reportJobsTable)
-        .set(values)
-        .where(eq(reportJobsTable.id, jobId));
+      await op();
       return;
     } catch (err) {
       lastErr = err;
-      if (attempt < 3) await sleep(250 * attempt);
+      if (attempt < DB_WRITE_ATTEMPTS) await sleep(DB_RETRY_BASE_MS * attempt);
     }
   }
   throw lastErr;
+}
+
+/**
+ * Put a running job back in the queue, keeping its video.
+ *
+ * Separate from `writeTerminalState` because that function reasons about
+ * terminal outcomes ("the work is done but we could not record it", and a
+ * reconcile that promotes a running row which HAS a report). Neither is true
+ * here: there is no report, and the work is not done.
+ *
+ * A failure to write leaves the row `running`, which is the same safe landing
+ * as the terminal path: the boot reconcile requeues a running job with no
+ * report under the attempt cap, and the caller keeps the video for it. That is
+ * why this throws rather than swallowing.
+ *
+ * `stage` is nulled to match what is true: no pipeline stage is running. The
+ * PM's panel renders that as "Waiting to start", so a retry shows their
+ * progress going backwards once before it resumes. That is a real cost and it
+ * is chosen: the alternative is a queued row claiming to be analysing, which
+ * is a lie the panel would faithfully display for as long as the row waited.
+ *
+ * The attempt cap is the CALLER's to check, not this function's. A second
+ * caller that skipped it would get an uncapped requeue, and the runner's own
+ * comment says what that costs: re-claimed on the next pass of the drain loop,
+ * for ever, holding the queue the entire time.
+ */
+async function requeueForRetry(job: ReportJob): Promise<void> {
+  await withDbRetry(async () => {
+    const rows = await db
+      .update(reportJobsTable)
+      .set({ status: "queued", stage: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(reportJobsTable.id, job.id),
+          eq(reportJobsTable.status, "running"),
+          // THE RUN WE CLAIMED, not merely "some running incarnation". A
+          // deploy overlaps two processes: the new one boots, reconciles this
+          // row and claims it, while the old one is still working. Without
+          // this the old process's deadline would move a row the NEW process
+          // owns back to `queued`, and since the claim filters on status
+          // alone that row gets a third run with a fourth writer racing its
+          // video. Matching the attempt count means only the run that wrote
+          // it can move it.
+          eq(reportJobsTable.attempts, job.attempts),
+        ),
+      )
+      .returning({ id: reportJobsTable.id });
+
+    // A WHERE that matches nothing succeeds, so without reading the result
+    // this compare-and-swap could not report its own miss, and the caller
+    // would skip `discardVideo` for a row no longer pointing at that video.
+    // Throwing hands it to the catch that keeps the video and logs.
+    if (rows.length !== 1) {
+      throw new Error("requeue matched no running row for this attempt");
+    }
+  });
 }
 
 /**
@@ -364,7 +496,7 @@ export async function reconcileInterruptedJobs(): Promise<{
   let requeued = 0;
   let failed = 0;
   for (const job of interrupted) {
-    const exhausted = job.attempts >= MAX_REPORT_JOB_ATTEMPTS;
+    const exhausted = !canRetryJob(job.attempts);
     await db
       .update(reportJobsTable)
       .set(

@@ -145,6 +145,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export const POLL_TIMEOUT_MS = 10 * 60 * 1000;
 export const POLL_INTERVAL_MS = 3000;
 
+// Re-exported so existing importers of this module are unchanged. It LIVES in
+// gemini-errors.ts, which imports no SDK, because `job-runner.ts` reads it
+// under test factories that mock this module away. See that file.
+export { GeminiPollTimeoutError } from "./gemini-errors";
+import { GeminiPollTimeoutError } from "./gemini-errors";
+
 /**
  * The deadline on the best-effort cleanup DELETE, and it is a liveness bound
  * rather than a nicety. The SDK installs an AbortController only when a
@@ -290,6 +296,7 @@ export async function analyzeVideo(
   // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
   // omitted. Harmless only because that basename is multer's random hex. Do not
   // give VIDEOS_DIR human-readable filenames without revisiting this.
+  const uploadStartedAt = Date.now();
   const uploadedFile = await ai.files.upload({
     file: input.videoPath,
     config: {
@@ -337,29 +344,118 @@ export async function analyzeVideo(
   // model answers, before anything parses that answer.
   let text: string | undefined;
   try {
+    // INSIDE the try, like everything else that can throw while the upload
+    // exists. A logger whose destination has been torn down throws, and out
+    // here that would orphan a file on Gemini that nothing will ever delete.
     logger.info(
-      { fileName: uploadedFile.name },
+      { fileName: uploadedFile.name, uploadMs: Date.now() - uploadStartedAt },
       "Video uploaded, polling for ACTIVE state",
     );
 
-    const startTime = Date.now();
+    // THE BUDGET IS A TIMER, NOT AN ELAPSED CHECK, AND THE RACE IS WHAT
+    // ENFORCES IT.
+    //
+    // This used to compare `Date.now() - startTime` at the top of the loop,
+    // which is a statement about the LOOP rather than about the work. It is
+    // evaluated only when control comes back round, so one `files.get` that
+    // never settles suspends the await for ever: the comparison never runs,
+    // the ten minutes never apply, and because job concurrency is 1 and
+    // `job-runner.ts` has no per-job timeout, every queued report waits behind
+    // it with the PM watching the analysing stage and no error anywhere.
+    //
+    // Handing the SDK an `abortSignal` is necessary but NOT sufficient, and
+    // the gap is the whole reason this is a race. Read
+    // `includeExtraHttpOptionsToRequestInit` in @google/genai 2.6.0: it does
+    // `abortSignal.addEventListener('abort', ...)` and never reads
+    // `abortSignal.aborted`. A listener added to a signal that has ALREADY
+    // aborted never fires, so a signal handed over after the deadline passed
+    // wires an internal controller nobody will ever abort and the request goes
+    // out unbounded. The deadline would then fail to fire in exactly the case
+    // this exists for: it expires during the three second sleep, and the very
+    // next request is the poisoned one.
+    //
+    // So the signal still goes to the SDK, because that is what cancels a live
+    // request and frees its socket, and the race is what guarantees OUR
+    // liveness whatever the SDK does with it. The sleep is raced too, or the
+    // deadline overshoots by up to one interval.
+    //
+    // ONE listener of OURS, created once outside the loop rather than per
+    // iteration. Note this does not make the signal listener-free: the SDK adds
+    // its own listener per request and never removes it, so a full budget
+    // retains one per request until the phase ends, so POLL_TIMEOUT_MS divided
+    // by POLL_INTERVAL_MS of them. Measured rather
+    // than assumed to be a problem: Node emits no listener warning for an
+    // AbortSignal, and the controllers are released with the phase, so giving
+    // every request a child controller to unsubscribe would be complexity
+    // bought with nothing.
+    const pollStartedAt = Date.now();
+    const pollDeadline = new AbortController();
+    const pollTimer = setTimeout(() => pollDeadline.abort(), POLL_TIMEOUT_MS);
+    // A hung job must not hold a shutting-down process open. Same reason the
+    // drain retry in `job-runner.ts` is unref'd. Optional call because the
+    // handle is typed as the DOM's `number` in some configurations while Node
+    // returns a `Timeout`; measured present on both the real handle and the
+    // one vitest's fake timers hand back.
+    pollTimer.unref?.();
 
-    let fileInfo = await ai.files.get({ name: uploadedFile.name! });
+    let fileInfo;
+    try {
+      const pollExpired = new Promise<never>((_, reject) => {
+        pollDeadline.signal.addEventListener(
+          "abort",
+          () => reject(new GeminiPollTimeoutError()),
+          { once: true },
+        );
+      });
+      const pollOnce = () =>
+        Promise.race([
+          ai.files.get({
+            name: uploadedFile.name!,
+            config: { abortSignal: pollDeadline.signal },
+          }),
+          pollExpired,
+        ]);
 
-    while (fileInfo.state !== "ACTIVE") {
-      if (Date.now() - startTime > POLL_TIMEOUT_MS) {
-        throw new Error("Timed out waiting for Gemini file to become ACTIVE");
+      fileInfo = await pollOnce();
+
+      while (fileInfo.state !== "ACTIVE") {
+        if (fileInfo.state === "FAILED") {
+          throw new Error("Gemini file processing failed");
+        }
+        await Promise.race([sleep(POLL_INTERVAL_MS), pollExpired]);
+        fileInfo = await pollOnce();
+        logger.info({ state: fileInfo.state }, "File state");
       }
-      if (fileInfo.state === "FAILED") {
-        throw new Error("Gemini file processing failed");
-      }
-      await sleep(POLL_INTERVAL_MS);
-      fileInfo = await ai.files.get({ name: uploadedFile.name! });
-      logger.info({ state: fileInfo.state }, "File state");
+      // NO catch, and that is a result rather than an omission. An earlier
+      // version translated an SDK-raised abort into the typed error here, and
+      // a mutation battery showed the branch was unreachable: deleting it and
+      // widening it both left every test green. The race is why. Our abort
+      // listener is registered when `pollExpired` is constructed, before the
+      // first request exists, so on abort it rejects ahead of anything the
+      // SDK's own cancellation can produce, and the typed error is always what
+      // propagates. A branch no test can reach is worse than no branch, because
+      // it reads as a guarantee.
+    } finally {
+      // Cleared the moment the poll phase ends, NOT in the cleanup `finally`
+      // below: left armed it would still be counting during
+      // `generateContent`, which is unbounded and can legitimately run for
+      // minutes. `clearTimeout` cannot throw, so the contract on that block is
+      // untouched. Nothing else goes in here, and the duration is logged on
+      // the success path below rather than here, because a logger that cannot
+      // write would otherwise replace the typed error and the runner would
+      // read a retryable timeout as a terminal failure and delete the video.
+      clearTimeout(pollTimer);
     }
 
-    logger.info("File is ACTIVE, generating content");
+    // Phase durations, so the bounds still missing from `files.upload` and
+    // `generateContent` can be chosen from production data rather than
+    // guessed. Deferring those bounds is only defensible while this exists.
+    logger.info(
+      { pollMs: Date.now() - pollStartedAt },
+      "File is ACTIVE, generating content",
+    );
 
+    const generateStartedAt = Date.now();
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: [
@@ -383,7 +479,10 @@ export async function analyzeVideo(
     });
 
     text = response.text;
-    logger.info({ textLength: text?.length }, "Received response from Gemini");
+    logger.info(
+      { textLength: text?.length, generateMs: Date.now() - generateStartedAt },
+      "Received response from Gemini",
+    );
   } finally {
     // NOTHING IN HERE MAY THROW, including the logging. The delete's own catch
     // is not sufficient on its own: a logger whose destination has been torn

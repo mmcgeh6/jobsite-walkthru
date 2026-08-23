@@ -25,9 +25,12 @@ export const reportJobsTable = pgTable(
   {
     id: serial("id").primaryKey(),
 
-    // queued -> running -> succeeded | failed. Terminal states are final; a
-    // retry creates a new job rather than reopening this one, so the history of
-    // what was attempted stays readable.
+    // queued -> running -> queued | succeeded | failed. The return to `queued`
+    // is a RE-RUN of this job, written by the boot reconcile after a restart
+    // and by the runner when Gemini's poll passes its deadline, and it is
+    // bounded by `attempts` below. Terminal states are still final: nothing
+    // reopens a succeeded or failed row, so the history of what was attempted
+    // stays readable.
     status: text("status").notNull().default("queued"),
 
     // Which part of the pipeline is running, for the progress text the PM sees.
@@ -35,8 +38,17 @@ export const reportJobsTable = pgTable(
     // without touching the state machine.
     stage: text("stage"),
 
-    // How many times this job has been started. Incremented when the boot
-    // reconcile requeues a job that a restart interrupted.
+    // How many times this job has been started. Incremented at CLAIM time, so
+    // the value on a running row already counts the run in progress.
+    //
+    // TWO things spend it, and they share one cap. The boot reconcile requeues
+    // a job a restart interrupted, and the runner requeues one whose Gemini
+    // poll passed its deadline. So a job that loses a run to a deploy has one
+    // deadline retry left rather than two, and a job that spends both runs on
+    // deadlines has nothing left for a restart. That coupling is accepted
+    // rather than split into a second column, because the cap answers one
+    // question either way: how many times is this video allowed to occupy a
+    // queue that runs one job at a time.
     //
     // The cap this feeds is not a formality. There is one instance, so a video
     // that kills the process (exhausting memory on the 2GB plan is the obvious
@@ -87,8 +99,8 @@ export const reportJobsTable = pgTable(
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (table) => [
-    // The runner picks the oldest queued job, and the boot reconcile sweeps
-    // everything left running. Both filter on status.
+    // The runner picks the queued job with the fewest starts, oldest first, and
+    // the boot reconcile sweeps everything left running. Both filter on status.
     index("report_jobs_status_idx").on(table.status),
     // The home page asks for this PM's active and recently failed jobs.
     index("report_jobs_created_by_idx").on(table.createdBy),
@@ -118,7 +130,21 @@ export const REPORT_JOB_STAGES = [
 export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
 
 /**
- * A job interrupted by a restart is retried from the beginning this many times
- * before it is failed for good. See the note on `attempts`.
+ * How many times one video may be STARTED before it is failed for good, counting
+ * every reason a run can end early: a restart that interrupted it, and a Gemini
+ * poll that passed its deadline. Two starts means one re-run, not two. See the
+ * note on `attempts`.
  */
 export const MAX_REPORT_JOB_ATTEMPTS = 2;
+
+/**
+ * Whether a job that has just finished a run may have another.
+ *
+ * One predicate because the boundary is now read in two places that must stay
+ * exact complements: the runner, when a Gemini poll passes its deadline, and
+ * the boot reconcile, when a restart interrupted a run. Written as two
+ * opposing comparisons they drift, and the drift is silent in one direction
+ * (a job gets a run it should not) and permanent in the other.
+ */
+export const canRetryJob = (attempts: number): boolean =>
+  attempts < MAX_REPORT_JOB_ATTEMPTS;

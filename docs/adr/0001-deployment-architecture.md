@@ -97,8 +97,12 @@ reliability hardening are different amounts of work:
   a 500MB upload OOMs a 2GB instance under any concurrency.
 - **Migrations**: adopt versioned migrations (`drizzle-kit generate` + `migrate`) for
   prod — never `push` against a live prod DB (no history, no rollback).
-- **Gemini**: set `media_resolution: "low"` in `gemini.ts` (~3× fewer video tokens);
-  add retry/backoff around the Files API poll (currently a 10-min hard cap, no retry).
+- **Gemini**: set `media_resolution: "low"` in `gemini.ts` (~3× fewer video tokens).
+  The Files API poll's 10-min cap is now enforced against the request rather
+  than only between requests, and exceeding it requeues the job under the
+  attempt cap with the video kept, so "no retry" no longer holds. Still open:
+  bounds on `files.upload` and `generateContent`, which are unbounded, and any
+  backoff WITHIN the poll.
 
 ## Firm monthly cost (for Julie)
 
