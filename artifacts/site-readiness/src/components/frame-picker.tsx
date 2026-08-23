@@ -571,7 +571,19 @@ export function FramePicker({
                       // in sunlight, and this theme's primary is near-black in
                       // the light theme. `box-content` keeps the image from
                       // painting over the border it sits inside.
-                      className={`flex-shrink-0 min-h-11 min-w-11 box-content touch-manipulation rounded-none border-2 p-0 ${
+                      //
+                      // FOCUS IS DRAWN ON THE OUTLINE, and the selection on the
+                      // ring, so the two compose instead of replacing each
+                      // other. Every other focusable node in this file uses the
+                      // ring for focus; a tile cannot, because the ring is
+                      // already carrying "this is the chosen frame" and a
+                      // focused-and-selected tile would have lost one of the
+                      // two cues. It matters most in the state that is easy to
+                      // miss: before anything is chosen the FIRST tile is the
+                      // tab stop and is NOT selected, so without this, tabbing
+                      // into the rail landed on a tile wearing no app cue at
+                      // all.
+                      className={`flex-shrink-0 min-h-11 min-w-11 box-content touch-manipulation rounded-none border-2 p-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
                         isSelected
                           ? "border-foreground ring-2 ring-foreground ring-offset-1"
                           : "border-transparent"
