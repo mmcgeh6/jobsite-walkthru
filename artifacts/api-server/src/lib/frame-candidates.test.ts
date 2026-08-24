@@ -1129,6 +1129,75 @@ describe("carrying the PM's turn through the picker", () => {
     expect(discarded).toEqual([adopted]);
   });
 
+  // THE TURN IS INSIDE THE TRY, and this is what proves it. Moving `carryTurn`
+  // above the try would leak the copy on every failed turn, and every other
+  // assertion in this file would stay green because they all end at "it threw".
+  it("undoes the copy when the turn itself fails", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+    writeFails = true;
+
+    const discarded: string[] = [];
+    await expect(
+      chooseCandidate(r.db, {
+        ...ARGS,
+        discardFrame: async (at) => {
+          discarded.push(at);
+        },
+      }),
+    ).rejects.toThrow(/disk full/);
+
+    // Only the copy: the turned write threw, so it created nothing, and the
+    // exclusive writer removes its own partial file.
+    expect(discarded).toEqual([
+      path.join("/data/screenshots/report_a", chosenScreenshotName(42)),
+    ]);
+  });
+
+  // A FAILING UNDO MUST NOT REPLACE THE FAILURE THAT CAUSED IT. The original
+  // error is what the route logs and what a reader needs; a discard that threw
+  // over the top of it would report a missing file for a transaction problem.
+  it("keeps the original error when the undo itself fails", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    await expect(
+      chooseCandidate(failingOnSet(r, 4), {
+        ...ARGS,
+        discardFrame: async () => {
+          throw new Error("the disk is gone too");
+        },
+      }),
+    ).rejects.toThrow(/transaction went away/);
+  });
+
+  // AND IT STILL TRIES THE SECOND ONE. A loop that stopped at the first throw
+  // would leave the copy behind whenever the turned file's removal failed.
+  it("attempts every undo even when one of them fails", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    const attempted: string[] = [];
+    await expect(
+      chooseCandidate(failingOnSet(r, 4), {
+        ...ARGS,
+        discardFrame: async (at) => {
+          attempted.push(at);
+          if (attempted.length === 1) throw new Error("that one is locked");
+        },
+      }),
+    ).rejects.toThrow(/transaction went away/);
+
+    const adopted = path.join(
+      "/data/screenshots/report_a",
+      chosenScreenshotName(42),
+    );
+    expect(attempted).toEqual([adopted.replace(/\.jpg$/, "_r90.jpg"), adopted]);
+  });
+
   // RESTORE CARRIES IT TOO, or the complaint this card fixes just moves one path
   // over: a PM who turned their picture and then put the original back would get
   // the original on its side.

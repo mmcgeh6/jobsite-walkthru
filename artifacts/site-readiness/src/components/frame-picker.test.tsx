@@ -874,6 +874,43 @@ describe("showing alternates at the angle the PM already chose", () => {
     expect(now.style.transform).toBe("");
   });
 
+  // THE STATE THE PREVIOUS TEST CANNOT SEE, and the one a PM actually reaches.
+  // With nothing picked, the condition that separates the two images is never
+  // put to work: there is no candidate, so `!current` alone decides it. Pick a
+  // frame and press Compare and the toggle is what decides, which is the half
+  // that double-turns the PM's own picture if it is dropped.
+  it("still never turns it after a frame is picked and Compare is pressed", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    await userEvent.click(await screen.findByTestId("rail-thumb-1"));
+
+    // The candidate is showing, and IT is turned.
+    const candidate = await screen.findByAltText(/^Frame at /);
+    expect(candidate).toHaveStyle({ transform: "rotate(90deg)" });
+    // Both axes bounded, on the full preview rather than only the square rail:
+    // this is the box that is not square, so it is the one a quarter turn can
+    // push outside its container.
+    expect(candidate.style.maxWidth).not.toBe("");
+    expect(candidate.style.maxHeight).not.toBe("");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /compare with the picture/i }),
+    );
+
+    const now = await screen.findByAltText(
+      "The picture this finding shows now",
+    );
+    expect(now.style.transform).toBe("");
+    expect(now.style.maxWidth).toBe("");
+  });
+
   // A QUARTER TURN IS BOUNDED ON BOTH AXES, and a half turn is not.
   //
   // A transform runs after layout and does not exchange the element's width and
@@ -925,10 +962,12 @@ describe("showing alternates at the angle the PM already chose", () => {
     );
 
     await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    await userEvent.click(await screen.findByTestId("rail-thumb-1"));
 
-    const preview = (
-      await screen.findByAltText("The picture this finding shows now")
-    ).parentElement!;
+    // Around the CANDIDATE, which is the image that carries a turn, so the clip
+    // is asserted on the box that a turn can overflow rather than on the one it
+    // never touches.
+    const preview = (await screen.findByAltText(/^Frame at /)).parentElement!;
     expect(preview.className).toContain("overflow-hidden");
   });
 
