@@ -371,6 +371,27 @@ describe("the statement that carries the authorization", () => {
     expect(sql).toContain('order by "finding_frame_candidates"."frame_index"');
     expect(params).toEqual([11, 7]);
   });
+
+  // THE ONE ASSERTION THAT CAN SEE A DROPPED COLUMN. Everything else in this
+  // file drives a recording fake, which hands back whatever the fixture names,
+  // so deleting `screenshot_rotation` from the real select leaves all of them
+  // green while adopting silently stops carrying the PM's turn. Measured: it
+  // survived the whole suite before this existed.
+  it("selects the angle the adopt path has to carry", () => {
+    const dialect = new PgDialect();
+    const built = candidateRowsQuery(
+      makeRenderable(),
+      7,
+      11,
+    ) as unknown as Parameters<typeof dialect.sqlToQuery>[0];
+    const { sql } = dialect.sqlToQuery(
+      (built as unknown as { getSQL: () => never }).getSQL(),
+    );
+    expect(sql).toContain('"findings"."screenshot_rotation"');
+    // Its partner, for the same reason: the two describe one fact and the
+    // schema refuses a row carrying one without the other.
+    expect(sql).toContain('"findings"."unrotated_screenshot_path"');
+  });
 });
 
 /** A drizzle builder rooted at the real dialect, for rendering only. */
