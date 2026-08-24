@@ -828,3 +828,66 @@ describe("putting the original back", () => {
     });
   });
 });
+
+describe("showing alternates at the angle the PM already chose", () => {
+  // THE POINT OF THE CARD. The alternates are raw frames straight off the
+  // strip, so a finding a PM has turned shows every candidate on its side next
+  // to an upright current picture, and picking one used to undo the turn.
+  it("turns a rail thumbnail to the finding's angle", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    // BY ITS SOURCE, because the thumbnail carries an empty alt on purpose:
+    // the tile around it already names the frame and its offset, and a
+    // duplicate description would be announced twice.
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb).toHaveStyle({ transform: "rotate(90deg)" });
+  });
+
+  // THE SECOND ROTATION IS THE BUG. One image element is toggled between a
+  // candidate and the finding's own picture, and the finding's picture is
+  // already turned IN ITS BYTES on disk. A transform applied to both turns that
+  // one twice, and it would do so for exactly the findings this feature exists
+  // to serve. Two independent reviewers found this in the plan before it was
+  // written; this is what keeps it found.
+  it("never turns the picture the finding already shows", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    // Before anything is picked the preview is already showing "Now".
+    const now = await screen.findByAltText(
+      "The picture this finding shows now",
+    );
+    expect(now.style.transform).toBe("");
+  });
+
+  // A finding nobody has turned is untouched, so the attribute is absent rather
+  // than set to a zero turn: `rotate(0deg)` still creates a stacking context and
+  // a containing block, which is a rendering change for every finding in the
+  // product to no purpose.
+  it("leaves an unturned finding's frames alone", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    // BY ITS SOURCE, because the thumbnail carries an empty alt on purpose:
+    // the tile around it already names the frame and its offset, and a
+    // duplicate description would be announced twice.
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb.style.transform).toBe("");
+  });
+});

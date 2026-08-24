@@ -659,6 +659,11 @@ export function FramePicker({
                         // quarter turn has an identical footprint and no
                         // envelope is needed either.
                         style={candidateTurn(finding.screenshot_rotation).style}
+                        // The empty alt above is deliberate, so the suite has no
+                        // accessible name to find this by. A test id is the
+                        // honest way to reach a node that is correctly
+                        // invisible to assistive technology.
+                        data-testid={`rail-thumb-${f.frame_index}`}
                       />
                       {/* SOLID BACKGROUND, and outside the image is not an
                           option here so it is opaque instead. There is no

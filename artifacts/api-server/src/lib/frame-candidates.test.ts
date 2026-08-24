@@ -243,6 +243,34 @@ const ARGS = {
   ...FS_DEPS,
 };
 
+/**
+ * A database whose Nth `.set` throws, so a failure lands exactly where the files
+ * have already been written.
+ *
+ * Counting `.set` rather than statements because that is what tells the writes
+ * apart: adopting sets the bump, the claim, the reclaim and then the pointer, so
+ * the pointer is the fourth; restoring sets the bump and then the pointer, so it
+ * is the second.
+ */
+function failingOnSet(r: Recorder, nth: number): CandidateDb {
+  let sets = 0;
+  return {
+    ...r.db,
+    update: (...a: unknown[]) => {
+      const node = (
+        r.db as unknown as { update: (...x: unknown[]) => any }
+      ).update(...a);
+      const realSet = node.set;
+      node.set = (...b: unknown[]) => {
+        sets += 1;
+        if (sets === nth) throw new Error("the transaction went away");
+        return realSet(...b);
+      };
+      return node;
+    },
+  } as unknown as CandidateDb;
+}
+
 describe("naming the adopted frame", () => {
   // THE PROPERTY THE WHOLE FILENAME DECISION RESTS ON. If this stops matching,
   // the picker silently stops being able to SERVE what it just chose: the
@@ -769,7 +797,11 @@ describe("putting the original back", () => {
   it("does not un-reclaim the alternates", async () => {
     const r = recorder();
     r.selectRows = [
-      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+      {
+        id: 11,
+        originalScreenshotPath: "/x/frame_2.jpg",
+        screenshotRotation: 0,
+      },
     ];
     r.returning = [[{ id: 7 }]];
 
@@ -814,7 +846,11 @@ describe("putting the original back", () => {
   it("refuses when the recorded original is no longer readable", async () => {
     const r = recorder();
     r.selectRows = [
-      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+      {
+        id: 11,
+        originalScreenshotPath: "/x/frame_2.jpg",
+        screenshotRotation: 0,
+      },
     ];
     r.returning = [[{ id: 7 }]];
     originalReadable = false;
@@ -836,7 +872,11 @@ describe("putting the original back", () => {
   it("refuses a stale revision and writes nothing to the finding", async () => {
     const r = recorder();
     r.selectRows = [
-      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+      {
+        id: 11,
+        originalScreenshotPath: "/x/frame_2.jpg",
+        screenshotRotation: 0,
+      },
     ];
     r.returning = [[]];
 
@@ -851,5 +891,296 @@ describe("putting the original back", () => {
 
     expect(out).toEqual({ ok: false, kind: "revision_conflict" });
     expect(r.sets).toHaveLength(1);
+  });
+});
+
+describe("carrying the PM's turn through the picker", () => {
+  // THE CONTROL FOR THE INSTRUMENT BELOW, and it is not ceremony. Every
+  // direction assertion in this block is a claim about where a corner landed, so
+  // a reader that is itself inverted would agree with an implementation that is
+  // inverted and both would look green. This pins the untouched fixture.
+  it("reads the fixture's mark in the corner it was drawn in", async () => {
+    expect(await markedCorner(MARKED_JPEG)).toBe("top-left");
+    const meta = await sharp(MARKED_JPEG).metadata();
+    // Landscape on purpose: a square reports the same size at every angle, so a
+    // swap could not be seen at all.
+    expect([meta.width, meta.height]).toEqual([40, 20]);
+  });
+
+  // THE DIRECTION, and it is the only assertion in this repository that can
+  // catch a picture turned the wrong way round. Width and height cannot: 90 and
+  // 270 swap the axes identically, and 0 and 180 change neither. So the fixture
+  // carries a bright block in one corner and this reads where it landed.
+  //
+  // sharp turns CLOCKWISE, which is the direction the control describes, so a
+  // top-left mark goes to the top-right at 90.
+  it.each([
+    [90, "top-right"],
+    [180, "bottom-right"],
+    [270, "bottom-left"],
+  ])("turns an adopted frame %i degrees clockwise", async (angle, corner) => {
+    const r = recorder();
+    r.selectRows = [
+      row({ screenshotRotation: angle, unrotatedScreenshotPath: "/u.jpg" }),
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    expect(out).toMatchObject({ ok: true, repeat: false });
+    expect(await markedCorner(lastWritten!)).toBe(corner);
+  });
+
+  // THE POINT OF THE CARD. The angle survives, and the row still describes what
+  // its bytes carry: the turned file, the angle, and the file it was turned
+  // from, which is the frame that was just adopted rather than whatever the
+  // finding pointed at before.
+  it("stores the turned file, the angle, and the frame it was turned from", async () => {
+    const r = recorder();
+    r.selectRows = [
+      row({ screenshotRotation: 90, unrotatedScreenshotPath: "/u.jpg" }),
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    const adopted = path.join(
+      "/data/screenshots/report_a",
+      chosenScreenshotName(42),
+    );
+    const turned = adopted.replace(/\.jpg$/, "_r90.jpg");
+
+    const set = r.sets.at(-1)!;
+    expect(set.screenshotPath).toBe(turned);
+    expect(set.screenshotRotation).toBe(90);
+    expect(set.unrotatedScreenshotPath).toBe(adopted);
+    // Reported back as what the finding POINTS AT, not the copy it came from.
+    // The route hands this to the response, so a stale value here would tell a
+    // PM their picture is somewhere it is not.
+    expect(out).toMatchObject({ newScreenshotPath: turned });
+    // Beside its source, never at a bare basename. `rotatedScreenshotName`
+    // returns a filename only, so a missing join would write this next to the
+    // process working directory.
+    expect(written).toEqual([turned]);
+  });
+
+  // The SECOND write is what the row's pointer names, so a turn that produced
+  // nothing must not commit a row claiming it did.
+  it("refuses when the picture to turn cannot be read", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+    sourceReadable = false;
+
+    await expect(chooseCandidate(r.db, ARGS)).rejects.toThrow(
+      /could not read the picture to turn/,
+    );
+  });
+
+  // A COLUMN VALUE THAT IS NOT A QUARTER TURN STOPS HERE. The CHECK constraint
+  // in the schema says the column outlives the route; this is the same argument
+  // one layer up, and it is what makes dropping `screenshotRotation` from the
+  // select LOUD. Without it, undefined would be falsy, the turn would be skipped
+  // and adopting would silently go back to discarding the PM's angle with every
+  // other assertion in this file still green.
+  it("refuses an angle that is not a quarter turn", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 45 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    await expect(chooseCandidate(r.db, ARGS)).rejects.toThrow(
+      /not a quarter turn: 45/,
+    );
+  });
+
+  it("refuses a row whose angle was never selected", async () => {
+    const r = recorder();
+    const { screenshotRotation: _dropped, ...withoutAngle } = row();
+    r.selectRows = [withoutAngle as CandidateRow];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    await expect(chooseCandidate(r.db, ARGS)).rejects.toThrow(
+      /not a quarter turn: undefined/,
+    );
+  });
+
+  // THE REGRESSION BAR. A finding nobody has turned must reach the disk and the
+  // row exactly as it did before this feature existed. `rotateJpeg` hands back
+  // the same buffer at zero, so it is the EARLY RETURN that matters: continuing
+  // would derive a name ending `_r0.jpg`, which the screenshot route's
+  // alternation refuses, and the finding would stop being able to serve its own
+  // picture.
+  it("writes nothing extra, and stores no angle, at zero", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 0 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    const out = await chooseCandidate(r.db, ARGS);
+
+    const adopted = path.join(
+      "/data/screenshots/report_a",
+      chosenScreenshotName(42),
+    );
+    expect(written).toEqual([]);
+    expect(out).toMatchObject({ newScreenshotPath: adopted });
+    const set = r.sets.at(-1)!;
+    expect(set.screenshotPath).toBe(adopted);
+    expect(set.screenshotRotation).toBe(0);
+    expect(set.unrotatedScreenshotPath).toBeNull();
+  });
+
+  // BOTH FILES, and this is the mutation that a test asserting only the row, or
+  // only the copy's undo, sails straight past. Two files now exist when the
+  // pointer write fails, and cleanup that still tracks one boolean leaves the
+  // turned one behind for good: nothing sweeps this directory.
+  it("undoes both files when the pointer write fails", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    const discarded: string[] = [];
+    await expect(
+      chooseCandidate(failingOnSet(r, 4), {
+        ...ARGS,
+        discardFrame: async (at) => {
+          discarded.push(at);
+        },
+      }),
+    ).rejects.toThrow();
+
+    const adopted = path.join(
+      "/data/screenshots/report_a",
+      chosenScreenshotName(42),
+    );
+    // Reverse order, so a directory empties from the leaf.
+    expect(discarded).toEqual([adopted.replace(/\.jpg$/, "_r90.jpg"), adopted]);
+  });
+
+  // NEVER A FILE THIS CALL DID NOT CREATE. An exclusive write that tolerated an
+  // existing name did so because the bytes matched, which means an earlier visit
+  // to the same angle wrote it and something may still point at it. Deleting it
+  // here would be this feature reaching outside its own blast radius.
+  it("leaves a turned file it merely reused", async () => {
+    const r = recorder();
+    r.selectRows = [row({ screenshotRotation: 90 })];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+    writeCreates = false;
+
+    const discarded: string[] = [];
+    await expect(
+      chooseCandidate(failingOnSet(r, 4), {
+        ...ARGS,
+        discardFrame: async (at) => {
+          discarded.push(at);
+        },
+      }),
+    ).rejects.toThrow();
+
+    const adopted = path.join(
+      "/data/screenshots/report_a",
+      chosenScreenshotName(42),
+    );
+    expect(discarded).toEqual([adopted]);
+  });
+
+  // RESTORE CARRIES IT TOO, or the complaint this card fixes just moves one path
+  // over: a PM who turned their picture and then put the original back would get
+  // the original on its side.
+  it("puts the original back at the angle the PM is holding", async () => {
+    const r = recorder();
+    r.selectRows = [
+      {
+        id: 11,
+        originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+        screenshotRotation: 270,
+      },
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+
+    const out = await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+      originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
+    });
+
+    const turned = "/data/screenshots/report_a/frame_2_r270.jpg";
+    const set = r.sets.at(-1)!;
+    expect(set.screenshotPath).toBe(turned);
+    expect(set.screenshotRotation).toBe(270);
+    expect(set.unrotatedScreenshotPath).toBe(
+      "/data/screenshots/report_a/frame_2.jpg",
+    );
+    // The adoption is what is being undone, so the recorded original goes.
+    expect(set.originalScreenshotPath).toBeNull();
+    expect(out).toMatchObject({ ok: true, restoredPath: turned });
+    expect(await markedCorner(lastWritten!)).toBe("bottom-left");
+  });
+
+  // THE COLLISION IS THE ORDINARY CASE, not a corner. A turned file's name is a
+  // pure function of its source and its angle, so restoring at an angle the
+  // finding was directly turned to earlier derives the name that first turn
+  // already wrote. Turn, adopt, restore is a sequence a PM reaches in three taps.
+  // The write has to be the byte-comparing one; a bare exclusive create would
+  // fail every time.
+  it("accepts a turned file an earlier turn already wrote", async () => {
+    const r = recorder();
+    r.selectRows = [
+      {
+        id: 11,
+        originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+        screenshotRotation: 90,
+      },
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+    // The name was already there, so the write reports that it created nothing.
+    writeCreates = false;
+
+    const out = await restoreOriginal(r.db, {
+      reportId: 7,
+      findingId: 11,
+      expectedRevision: 4,
+      userId: 99,
+      originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
+    });
+
+    expect(out).toMatchObject({
+      ok: true,
+      restoredPath: "/data/screenshots/report_a/frame_2_r90.jpg",
+    });
+  });
+
+  // The restore path performed NO filesystem write before this card, so it had
+  // no undo at all. Bolting a write on without one leaks on its very first use.
+  it("undoes a turned file it created when the restore write fails", async () => {
+    const r = recorder();
+    r.selectRows = [
+      {
+        id: 11,
+        originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+        screenshotRotation: 90,
+      },
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }]];
+
+    const discarded: string[] = [];
+    await expect(
+      restoreOriginal(failingOnSet(r, 2), {
+        reportId: 7,
+        findingId: 11,
+        expectedRevision: 4,
+        userId: 99,
+        originalIsUsable: async () => originalReadable,
+        ...FS_DEPS,
+        discardFrame: async (at) => {
+          discarded.push(at);
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(discarded).toEqual(["/data/screenshots/report_a/frame_2_r90.jpg"]);
   });
 });

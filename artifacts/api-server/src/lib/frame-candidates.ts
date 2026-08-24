@@ -377,7 +377,9 @@ async function carryTurn(
     rotatedScreenshotName(unturnedPath, rotation),
   );
   if (!(await deps.withinRoot(turnedPath))) {
-    throw new Error(`turned screenshot resolved outside the tree: ${turnedPath}`);
+    throw new Error(
+      `turned screenshot resolved outside the tree: ${turnedPath}`,
+    );
   }
 
   // THROWN, not refused. Every routine refusal on both callers is decided before
