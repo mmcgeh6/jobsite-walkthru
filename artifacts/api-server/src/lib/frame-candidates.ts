@@ -66,6 +66,8 @@ export interface CandidateRow {
   chosenAt: Date | null;
   screenshotPath: string | null;
   originalScreenshotPath: string | null;
+  /** Null unless the PM has turned this finding's picture; then it is the source. */
+  unrotatedScreenshotPath: string | null;
   findingTimestamp: string | null;
 }
 
@@ -101,6 +103,9 @@ export function candidateRowsQuery(
       chosenAt: findingFrameCandidatesTable.chosenAt,
       screenshotPath: findingsTable.screenshotPath,
       originalScreenshotPath: findingsTable.originalScreenshotPath,
+      // Read so that adopting a frame records the UNTURNED picture as the
+      // original rather than a derived one. See the pointer write below.
+      unrotatedScreenshotPath: findingsTable.unrotatedScreenshotPath,
       // The moment the finding describes, which is what the strip was captured
       // around and what every offset is rendered relative to.
       findingTimestamp: findingsTable.timestamp,
@@ -484,7 +489,20 @@ export async function chooseCandidate(
       .update(findingsTable)
       .set({
         screenshotPath: newPath,
-        originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.screenshotPath})`,
+        // THE UNROTATED PICTURE IS WHAT GETS REMEMBERED, not whatever the
+        // pointer happened to name. A PM who turned this finding is pointing at
+        // a derived file, and recording that as "the original" would make a
+        // later restore hand back turned bytes labelled as untouched, so the
+        // next turn would turn them a second time.
+        originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.unrotatedScreenshotPath ?? target.screenshotPath})`,
+        // ADOPTING A FRAME CLEARS THE TURN, because the adopted file carries no
+        // turn in its bytes. Leaving the pair alone was the defect: the row went
+        // on claiming an angle the new picture did not have, and the next turn
+        // read `unrotated_screenshot_path` as its source and silently brought
+        // back the frame the PM had just replaced. Both CHECK constraints stay
+        // satisfied throughout, so nothing raises and nothing is logged.
+        screenshotRotation: 0,
+        unrotatedScreenshotPath: null,
       })
       .where(eq(findingsTable.id, findingId));
   } catch (err) {
@@ -587,6 +605,11 @@ export async function restoreOriginal(
     .set({
       screenshotPath: finding.originalScreenshotPath,
       originalScreenshotPath: null,
+      // The recorded original is always an unturned picture (see the adopt
+      // path), so putting it back means the finding is unturned again. Leaving
+      // a stale angle here would describe bytes that do not carry it.
+      screenshotRotation: 0,
+      unrotatedScreenshotPath: null,
     })
     .where(eq(findingsTable.id, args.findingId));
 

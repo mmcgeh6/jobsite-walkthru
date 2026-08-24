@@ -2,6 +2,23 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.18.0 adds one operation, `rotateFindingScreenshot`, and one REQUIRED field,
+  # `screenshot_rotation`, on Finding. Required for the same reason `frames` was
+  # in 0.16.0: the only builder of a Finding is this API and it always sets it,
+  # so optional would describe a state nothing can produce.
+  #
+  # The deploy-window note below applies and is BENIGN here, in the direction
+  # that matters. The API ships before the static site, so for a few minutes an
+  # old bundle reads responses carrying a field it does not know about and
+  # ignores it. Nothing can carry a non-zero angle during that window anyway,
+  # because the only thing that writes one is a control the old bundle does not
+  # draw. The reverse case, an old API and a new bundle, does not occur in this
+  # deploy order.
+  #
+  # Worth stating once, since it is the whole design: a rotation CHANGES
+  # `screenshot_url`, because the turned picture is a new file. A client that
+  # never reads `screenshot_rotation` still shows the right picture.
+  #
   # 0.17.0 adds the picker: three operations under a finding, and a fifth
   # `chosen` reason on FrameAvailability. Additive for a reader that ignores
   # unknown enum members and a break for one that validates, which is the same
@@ -372,7 +389,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.17.0
+  version: 0.18.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1659,6 +1676,109 @@ paths:
         "404":
           $ref: "#/components/responses/FrameNotFound"
 
+  /reports/{reportId}/findings/{findingId}/rotation:
+    post:
+      operationId: rotateFindingScreenshot
+      tags: [reports]
+      summary: Turn a finding's screenshot the right way up
+      description: >
+        A project manager who turned the phone sideways part way through a
+        walkthrough gets sideways screenshots, and the extraction is faithful
+        when that happens: the video really is sideways there, so nothing
+        upstream can correct it without guessing.
+
+        THE BYTES ARE TURNED, NOT A FLAG SET. The turned copy is written to a new
+        file and the finding points at it, so `screenshot_url` CHANGES. That is
+        the point rather than a side effect: an unchanged URL leaves the browser
+        showing the picture it already decoded, and the caller sees nothing
+        happen. Every other consumer, the PDF renderer included, keeps reading
+        one path and needs to know nothing about rotation.
+
+        THE SOURCE SURVIVES, which is what makes `rotation: 0` exact. It restores
+        the original file rather than turning the picture three more times, so a
+        screenshot nobody ever turned is byte-identical to the one the pipeline
+        wrote, and one that was turned and put back is too.
+
+        Re-sending the angle the finding ALREADY has answers 200 without writing
+        and without checking `expected_revision`, for the reason the frame
+        chooser gives: on a jobsite the request usually arrives and the response
+        is what gets lost, so a retry must not report a failure for an operation
+        that worked.
+
+        Bumps the report's revision, which rebuilds the PDF on the next download
+        and re-delivers the corrected report to the client's Dropbox, replacing
+        the file at that path. Copies already downloaded out of Dropbox are not
+        reached.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: findingId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScreenshotRotationInput"
+      responses:
+        "200":
+          description: >-
+            The parent report as it now stands, findings included.
+
+            Re-sending the angle already applied answers 200 without checking
+            `expected_revision`, because nothing is written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "204":
+          description: >-
+            The write committed and the report could not be read back
+            afterwards. The change HAPPENED; the caller should refetch. The same
+            answer `deleteFinding` and `chooseFindingFrame` give for the same
+            situation.
+        "400":
+          description: The body failed validation, or the angle is not a quarter turn
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            No such report, that finding does not belong to that report, or the
+            finding has no picture to turn. A finding whose extraction failed is
+            refused rather than silently bumping the report's revision and
+            re-delivering an identical document to the contractor.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >
+            The report moved after the caller loaded it, so `expected_revision`
+            no longer matches. Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: >
+            The file this finding names is no longer on disk, so there is
+            nothing to turn. Distinct from 404 because the caller was not wrong:
+            the picture they were looking at was real.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /reports/{reportId}/findings/{findingId}/frame:
     post:
       operationId: chooseFindingFrame
@@ -2887,6 +3007,25 @@ components:
         screenshot_url:
           type: ["string", "null"]
           description: URL to the extracted frame screenshot
+        screenshot_rotation:
+          type: integer
+          enum: [0, 90, 180, 270]
+          description: >-
+            How far this finding's picture has already been turned, clockwise,
+            in degrees.
+
+            It describes what was DONE, not what a reader should do. The bytes
+            behind `screenshot_url` are already the right way up, so a client
+            that ignores this field still shows and prints the correct picture.
+            What it is for is the control: knowing the current angle is what
+            lets one be labelled, and what lets "put it back" be offered only
+            when there is something to put back.
+
+            A rotation changes `screenshot_url`, because the turned copy is a
+            new file with its own name. That is deliberate and is the reason
+            this is not a flag: an unchanged URL leaves the browser showing the
+            picture it already cached, and a project manager sees nothing
+            happen.
         added_on:
           type: string
           # `pattern` and NOT `format: date`, which is the obvious choice and is
@@ -2931,6 +3070,7 @@ components:
         - status
         - added_on
         - frames
+        - screenshot_rotation
 
     FrameStrip:
       type: object
@@ -2988,6 +3128,36 @@ components:
         - relative_ms
         - thumb_url
         - full_url
+
+    ScreenshotRotationInput:
+      type: object
+      additionalProperties: false
+      properties:
+        rotation:
+          type: integer
+          enum: [0, 90, 180, 270]
+          description: >-
+            The angle the picture should END UP at, clockwise from how the
+            pipeline extracted it. ABSOLUTE, never a step.
+
+            The control is a "turn it clockwise" tap, so a step would be the
+            obvious encoding and is the wrong one on this product's network. A
+            request that arrives and whose response is lost is the ordinary case
+            on a jobsite, and a repeated step turns the picture twice; a
+            repeated absolute angle is the angle it already has. It is also what
+            lets the same value be answered 200 without writing.
+
+            `0` means put it back the way it came, and restores the original
+            bytes rather than turning it three more times.
+        expected_revision:
+          type: integer
+          minimum: 1
+          description: >-
+            The report revision the caller was looking at. Refused if the report
+            has moved since, exactly as every other write in this document is.
+      required:
+        - rotation
+        - expected_revision
 
     FrameChoiceInput:
       type: object

@@ -47,6 +47,7 @@ function row(over: Partial<CandidateRow> = {}): CandidateRow {
     thumbPath: "/data/screenshots/report_a/strip_2/thumb_003.jpg",
     offsetMs: 30_000,
     expiresAt: LATER,
+    unrotatedScreenshotPath: null,
     reclaimedAt: null,
     chosenAt: null,
     screenshotPath: "/data/screenshots/report_a/frame_2.jpg",
@@ -358,8 +359,16 @@ describe("adopting a candidate", () => {
       "revision,updatedAt,updatedBy",
       "chosenAt",
       "reclaimedAt",
-      "originalScreenshotPath,screenshotPath",
+      "originalScreenshotPath,screenshotPath,screenshotRotation,unrotatedScreenshotPath",
     ]);
+    // ADOPTING CLEARS THE TURN. The adopted file carries no turn in its bytes,
+    // so a row that went on claiming an angle would describe a picture that
+    // does not have it, and the next turn would read the stale source column
+    // and silently bring back the frame the PM had just replaced. Both CHECK
+    // constraints stay satisfied through all of that, so nothing raises.
+    const pointer = r.sets.at(-1)!;
+    expect(pointer.screenshotRotation).toBe(0);
+    expect(pointer.unrotatedScreenshotPath).toBeNull();
   });
 
   // THE DESTINATION IS THE REPORT DIRECTORY, never the strip. Writing it beside
@@ -599,6 +608,8 @@ describe("putting the original back", () => {
     expect(r.sets[1]).toEqual({
       screenshotPath: "/data/screenshots/report_a/frame_2.jpg",
       originalScreenshotPath: null,
+      screenshotRotation: 0,
+      unrotatedScreenshotPath: null,
     });
   });
 
@@ -648,8 +659,12 @@ describe("putting the original back", () => {
 
     expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
       "revision,updatedAt,updatedBy",
-      "originalScreenshotPath,screenshotPath",
+      "originalScreenshotPath,screenshotPath,screenshotRotation,unrotatedScreenshotPath",
     ]);
+    // The recorded original is always an unturned picture, so putting it back
+    // leaves the finding unturned.
+    expect(r.sets.at(-1)!.screenshotRotation).toBe(0);
+    expect(r.sets.at(-1)!.unrotatedScreenshotPath).toBeNull();
     expect(r.sets.some((x) => "chosenAt" in x)).toBe(false);
   });
 

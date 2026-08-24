@@ -3,8 +3,9 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.17.0
+ * OpenAPI spec version: 0.18.0
  */
+import type { FindingScreenshotRotation } from './findingScreenshotRotation';
 import type { FindingStatus } from './findingStatus';
 import type { FrameAvailability } from './frameAvailability';
 
@@ -31,6 +32,10 @@ export interface Finding {
      * @nullable
      */
   screenshot_url?: string | null;
+  /** How far this finding's picture has already been turned, clockwise, in degrees.
+  It describes what was DONE, not what a reader should do. The bytes behind `screenshot_url` are already the right way up, so a client that ignores this field still shows and prints the correct picture. What it is for is the control: knowing the current angle is what lets one be labelled, and what lets "put it back" be offered only when there is something to put back.
+  A rotation changes `screenshot_url`, because the turned copy is a new file with its own name. That is deliberate and is the reason this is not a flag: an unchanged URL leaves the browser showing the picture it already cached, and a project manager sees nothing happen. */
+  screenshot_rotation: FindingScreenshotRotation;
   /**
      * The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.
   A DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite's timezone (America/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.17.0
+ * OpenAPI spec version: 0.18.0
  */
 
 export type ReportSummaryOverallStatus = typeof ReportSummaryOverallStatus[keyof typeof ReportSummaryOverallStatus];

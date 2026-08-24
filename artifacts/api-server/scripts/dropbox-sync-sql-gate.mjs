@@ -434,7 +434,20 @@ section("0. the statements here still match the ones the server runs");
     ],
     [
       "delete route: the directory check reads the original path too",
-      "OR ${findingsTable.originalScreenshotPath} = ${directory})",
+      "OR ${findingsTable.originalScreenshotPath} = ${directory}",
+    ],
+    [
+      // The third path column, added when a PM could first turn a picture the
+      // right way up. `screenshot_path` then names the TURNED copy and this one
+      // names the picture it was derived from, so a reclamation that did not
+      // read it would delete the only file the rotation can be undone to, and
+      // the undo would answer "no longer available" on a report nobody touched.
+      "delete route: an exact file is held as the source of a rotation",
+      "eq(findingsTable.unrotatedScreenshotPath, file),",
+    ],
+    [
+      "delete route: the directory check reads the rotation source too",
+      "OR ${findingsTable.unrotatedScreenshotPath} = ${directory})",
     ],
     [
       "delete route: and by a surviving report's stored PDF",
@@ -497,6 +510,22 @@ section("0. the statements here still match the ones the server runs");
       // record that a choice was ever made.
       "picker: a restore moves the pointer back and clears only the original",
       "screenshotPath: finding.originalScreenshotPath, originalScreenshotPath: null,",
+    ],
+    [
+      // Both picker writes install a picture that carries no turn in its bytes,
+      // so both must clear the pair. Without it the row goes on claiming an
+      // angle the new file does not have, and the next turn reads the stale
+      // source column and brings back the frame the PM just replaced. Every
+      // CHECK constraint stays satisfied through that, so nothing raises.
+      "picker: adopting a frame clears any turn the finding was carrying",
+      "screenshotRotation: 0, unrotatedScreenshotPath: null,",
+    ],
+    [
+      // And the original it remembers is the UNTURNED picture, never a derived
+      // one, or a later restore hands back turned bytes labelled untouched and
+      // the next turn turns them a second time.
+      "picker: the remembered original is the unturned picture",
+      "${findingsTable.originalScreenshotPath}, ${target.unrotatedScreenshotPath ?? target.screenshotPath})",
     ],
   ];
   for (const [name, fragment] of pickerFragments) {
@@ -1599,6 +1628,94 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   );
 
   await q(`DELETE FROM reports WHERE id IN ($1, $2)`, [reportA, reportB]);
+}
+
+section("12. turning a screenshot: the two constraints the route relies on");
+// Card 86bbjvahj. The route validates the angle in zod before the statement
+// runs, and that is the refusal a project manager ever sees. These constraints
+// are the last line underneath it, for a writer that reaches the table some
+// other way, and until this section existed NOTHING executed them: the store
+// tests assert the arguments handed to a fake, and a fake refuses nothing.
+//
+// Checked BY CONSTRAINT NAME rather than by "the insert failed", for the reason
+// section 10 already gives about two RESTRICT keys: a row can violate both of
+// these at once, and an assertion that merely sees an error cannot tell which
+// rule did the work, so deleting one of them would leave this green.
+{
+  const reportR = 701;
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES ($1, 1, 's', 'NOT READY', '[]'::jsonb)`,
+    [reportR],
+  );
+
+  const refusedBy = async (label, sql, params) => {
+    try {
+      await q(sql, params);
+      return null;
+    } catch (err) {
+      return String(err?.message ?? err);
+    } finally {
+      void label;
+    }
+  };
+
+  const insertFinding = (order, rotation, source) => [
+    `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path, screenshot_rotation, unrotated_screenshot_path)
+     VALUES ($1, $2, 't', 'l', 'd', 'NOT READY', '/data/uploads/screenshots/report_r/frame_1.jpg', $3, $4)`,
+    [reportR, order, rotation, source],
+  ];
+
+  const notAQuarter = await refusedBy("45", ...insertFinding(1, 45, "/x.jpg"));
+  check(
+    "an angle that is not a quarter turn is refused",
+    notAQuarter !== null &&
+      notAQuarter.includes("findings_screenshot_rotation_quarter_turn"),
+    notAQuarter ?? "the insert was ACCEPTED",
+  );
+
+  const turnedWithNoSource = await refusedBy(
+    "90/null",
+    ...insertFinding(2, 90, null),
+  );
+  check(
+    "a turn with no source recorded is refused, because it could never be undone",
+    turnedWithNoSource !== null &&
+      turnedWithNoSource.includes("findings_rotation_source_agrees"),
+    turnedWithNoSource ?? "the insert was ACCEPTED",
+  );
+
+  const unturnedWithASource = await refusedBy(
+    "0/path",
+    ...insertFinding(3, 0, "/x.jpg"),
+  );
+  check(
+    "and a source recorded against no turn is refused too, which is the other direction",
+    unturnedWithASource !== null &&
+      unturnedWithASource.includes("findings_rotation_source_agrees"),
+    unturnedWithASource ?? "the insert was ACCEPTED",
+  );
+
+  // The controls. Without these the three refusals above would pass against a
+  // column that rejected everything.
+  for (const [order, rotation, source] of [
+    [10, 0, null],
+    [11, 90, "/x.jpg"],
+    [12, 180, "/x.jpg"],
+    [13, 270, "/x.jpg"],
+  ]) {
+    const accepted = await refusedBy(
+      "control",
+      ...insertFinding(order, rotation, source),
+    );
+    check(
+      `and the control: a finding at ${rotation} degrees is accepted`,
+      accepted === null,
+      accepted ?? "",
+    );
+  }
+
+  await q(`DELETE FROM reports WHERE id = $1`, [reportR]);
 }
 
 console.log(
