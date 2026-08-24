@@ -874,6 +874,41 @@ describe("showing alternates at the angle the PM already chose", () => {
     expect(now.style.transform).toBe("");
   });
 
+  // A QUARTER TURN IS BOUNDED ON BOTH AXES, and a half turn is not.
+  //
+  // A transform runs after layout and does not exchange the element's width and
+  // height, so turning a picture that was fitted wide leaves it sticking out of
+  // a preview box that is not square. Bounding both axes by the same value makes
+  // the turn map the box onto itself. A half turn changes no dimension, so
+  // bounding it there would shrink a picture for no reason.
+  //
+  // jsdom performs NO LAYOUT, so this asserts the declared bound rather than the
+  // painted result. Whether the picture actually stays inside its container is a
+  // real-browser question, and it is checked by opening a turned finding's
+  // picker in production, which is where this product is tested.
+  it.each([
+    [90, true],
+    [270, true],
+    [180, false],
+  ])("bounds a %i turn on both axes: %s", async (angle, bounded) => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          screenshot_rotation: angle,
+        } as unknown as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb).toHaveStyle({ transform: `rotate(${angle}deg)` });
+    expect(thumb.style.maxWidth !== "").toBe(bounded);
+    expect(thumb.style.maxHeight !== "").toBe(bounded);
+  });
+
   // A finding nobody has turned is untouched, so the attribute is absent rather
   // than set to a zero turn: `rotate(0deg)` still creates a stacking context and
   // a containing block, which is a rendering change for every finding in the
