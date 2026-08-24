@@ -177,8 +177,210 @@ export const MARK_X = 612 - 60 - MARK_SLOT_PT; // letter width, right margin
 export const HEADER_TEXT_WIDTH = MARK_X - 60 - MARK_GUTTER_PT;
 
 const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18 + headingOverflow
-const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
 const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
+
+/**
+ * How tall a finding's picture is allowed to be, by the shape of the picture.
+ *
+ * There used to be one number here, 180, and a matching constant of 188 for the
+ * advance. `fit` preserves aspect ratio, so one box means the binding edge
+ * decides the size: a 16:9 frame filled the 295 points of width, and a 9:16
+ * frame bound on height and printed 101 points wide, about an inch and a half,
+ * with an empty column beside it. Of the 73 findings across the five reports
+ * readable from one account on 2026-08-24, 50 were portrait, because a
+ * walkthrough filmed upright on a phone is portrait video. Those five are the
+ * population every measurement in this comment is taken over, and they are not
+ * the same set as the eleven reports the comments below and in
+ * pdf-layout-version.ts cite from earlier dates.
+ *
+ * 240 is measured, not chosen. Re-rendering the five real production reports at
+ * candidate heights, the page cost is a STEP rather than a slope: one of them
+ * sits just under the two-findings-per-page threshold, so it pays five pages at
+ * any increase at all and pays nothing more until 245. Across the five, 68
+ * pages today and 74 at 240, and 245 costs one more. 241 through 244 were NOT
+ * measured, so "the last free value" would be a claim past the evidence; what
+ * was measured is that 240 costs 74 pages and 245 costs 75.
+ *
+ * THE PAGE COST IS NOT GUARDED BY ANY TEST, and this is the same admission
+ * FINDING_DETAIL_MIN_HEIGHT makes below. The evidence is five documents that do
+ * not live in this repository. What IS guarded is the drawn size: the test
+ * pins it with `toBeCloseTo(..., 0)`, which is half a point, so moving 240 to
+ * 245 goes red. That is drift protection, not cost protection. Nothing in the
+ * suite can tell you whether a new number costs a client another twenty pages,
+ * so re-measure against real reports before changing it.
+ *
+ * The predicate has no aspect floor, so an extreme portrait gets the tall box
+ * and gains almost nothing: measured, 120x20000 draws 1.44 wide and spends 248
+ * points doing it, against 1.08 and 180 before. No walkthrough produces that,
+ * and a floor is worth adding the day one does.
+ *
+ * The cliff is real and left in deliberately: 1090x1080 draws 181.7 wide and
+ * 1080x1090 draws 237.8, so a 2% difference in shape is a 31% difference in
+ * print. The continuous form, clamping `imgWidth * h / w` between the two,
+ * removes the branch and also widens 4:3 photographs, which bind on height
+ * today. It is a separate card because it moves every landscape picture between
+ * 1.0 and 1.64, which is exactly the guarantee the golden digest in
+ * `pdf-generator-pagination.test.ts` exists to hold.
+ */
+const PHOTO_BOX_HEIGHT_LANDSCAPE = 180;
+const PHOTO_BOX_HEIGHT_PORTRAIT = 240;
+
+/**
+ * The white space above and below a picture, once each.
+ *
+ * The old 188 was 4 + 180 + 4 and read as a single constant, which hid that one
+ * of the two halves was the literal `doc.y + 4` at the draw. Both halves are
+ * this constant now, so the two cannot drift apart; before, changing that 4
+ * desynchronised the advance from the ink silently.
+ * Not to be confused with FINDING_CARD_GAP, which is the gap BETWEEN findings.
+ */
+const PHOTO_GAP_PT = 4;
+
+/**
+ * What pdfkit hands back from `openImage`, and what it accepts back.
+ *
+ * `@types/pdfkit` is at 0.17.6 and knows neither: it declares no `openImage`
+ * at all, and `ImageSrc` is `Buffer | ArrayBuffer | string`, so handing an
+ * opened image to `image()` is a second, independent type error. Both casts are
+ * owned here rather than sprinkled at the call sites, so there is one place
+ * recording that the types are behind the runtime.
+ *
+ * Probed against the installed pdfkit 0.18.0 rather than assumed, in both
+ * directions: `openImage` returns width, height and orientation, and
+ * `image(openedImage, ...)` draws. That is the distinction that separates this
+ * from the `as Date` in CLAUDE.md, which asserted a runtime fact that was false.
+ */
+interface OpenedImage {
+  width: number;
+  height: number;
+  /**
+   * EXIF orientation. ABSENT rather than 1 on a format that does not carry it,
+   * which is why every read of it defaults.
+   */
+  orientation?: number;
+  /**
+   * Everything else pdfkit put on this object and needs back when it draws.
+   *
+   * Declared, and deliberately impossible to satisfy by hand, because the two
+   * fields above are what this file READS and they are nowhere near what
+   * `image()` REQUIRES: it reaches for the object's own `embed`, its `obj` and
+   * its label. Without this brand a future caller could build a plausible
+   * `{ width, height }`, pass the type checker, and fail inside pdfkit. The
+   * only way to obtain one of these is to have opened it.
+   */
+  readonly [OPENED_BY_PDFKIT]: true;
+}
+
+/** Brand key for OpenedImage. Not exported, so nothing outside can forge one. */
+declare const OPENED_BY_PDFKIT: unique symbol;
+
+interface PdfkitImageApi {
+  openImage(src: string): OpenedImage;
+  image(
+    src: OpenedImage,
+    x: number,
+    y: number,
+    options: { fit: [number, number] },
+  ): unknown;
+}
+
+/**
+ * A finding's picture, measured once and used by both the reserve and the draw.
+ *
+ * Resolved beside `photoPath` and for the same reason its comment gives:
+ * deciding twice lets the reserve and the draw disagree, and every layout
+ * defect this renderer has shipped was exactly that disagreement.
+ */
+interface MeasuredPhoto {
+  image: OpenedImage;
+  boxHeight: number;
+  advance: number;
+}
+
+/**
+ * A measurement, or the reason there is not one.
+ *
+ * The reason is carried rather than discarded so the warning further down can
+ * name it. A null with no cause is what made "could not be read" a dead end
+ * for whoever reads the logs.
+ */
+type PhotoMeasurement =
+  | { photo: MeasuredPhoto; err?: undefined }
+  | { photo: null; err: unknown };
+
+/**
+ * Open a screenshot and decide how tall its box is, or answer null.
+ *
+ * THE PREDICATE READS THE SHAPE PDFKIT WILL DRAW, NOT THE SHAPE ON DISK.
+ * `openImage` reports raw pixel dimensions, and `image()` swaps them before it
+ * fits whenever EXIF orientation is above 4. A photograph taken upright on a
+ * phone is commonly stored as landscape pixels with orientation 6, so reading
+ * the raw fields calls it landscape, hands it the short box, and prints it at
+ * the width this whole change exists to fix. Every writer of `screenshot_path`
+ * strips EXIF today, so this is latent rather than live, and nothing connects
+ * those modules to this decision.
+ *
+ * NULL ON FAILURE RATHER THAN A THROW. This runs BEFORE the try/catch that has
+ * always wrapped the draw, so an unguarded open would turn one undecodable
+ * screenshot into a failed report, which is worse than the defect being fixed
+ * and invisible to every fixture, all of which use valid images. Null puts the
+ * finding on the same path as one whose file is absent, which the reserve, the
+ * draw and the caller all already handle.
+ */
+function measureFindingPhoto(
+  doc: PDFKit.PDFDocument,
+  photoPath: string,
+): PhotoMeasurement {
+  let image: OpenedImage;
+  try {
+    image = (doc as unknown as PdfkitImageApi).openImage(photoPath);
+  } catch (err) {
+    // Kept rather than swallowed. "Could not be read" is the line an operator
+    // acts on, and without the cause they cannot separate a truncated JPEG
+    // from EACCES from a format pdfkit does not know.
+    return { photo: null, err };
+  }
+  // A dimension of zero is not a picture, and it is not merely useless: pdfkit
+  // recognises an already-opened image by the truthiness of `width && height`,
+  // so an object carrying a zero falls through to being treated as a path and
+  // `image()` throws ERR_INVALID_ARG_TYPE. Probed with a JPEG whose SOF marker
+  // declares height 0: it opens cleanly and reports its real width against a
+  // height of zero. Refusing it here puts the finding on the photoless path
+  // instead of into the draw's catch.
+  if (
+    !Number.isFinite(image.width) ||
+    !Number.isFinite(image.height) ||
+    image.width <= 0 ||
+    image.height <= 0
+  ) {
+    return {
+      photo: null,
+      err: new Error(
+        `screenshot has a zero or non-finite dimension: ${image.width}x${image.height}`,
+      ),
+    };
+  }
+
+  // Conditional on the document, not only on the file: pdfkit honours
+  // `ignoreOrientation` from the `image()` options or the PDFDocument options,
+  // and this renderer sets neither, so the draw always applies the rotation.
+  // Setting it anywhere would desynchronise this predicate from the draw in
+  // silence, which is the failure this whole function is shaped to avoid.
+  const swapped = (image.orientation ?? 1) > 4;
+  const drawnWidth = swapped ? image.height : image.width;
+  const drawnHeight = swapped ? image.width : image.height;
+  const boxHeight =
+    drawnHeight > drawnWidth
+      ? PHOTO_BOX_HEIGHT_PORTRAIT
+      : PHOTO_BOX_HEIGHT_LANDSCAPE;
+  return {
+    photo: {
+      image,
+      boxHeight,
+      advance: PHOTO_GAP_PT + boxHeight + PHOTO_GAP_PT,
+    },
+  };
+}
 
 /**
  * The dark bar behind a finding's heading.
@@ -232,7 +434,9 @@ const FINDING_CARD_BAR_HEIGHT = 12;
  * drift would have started ellipsizing titles the API declares legal.
  *
  * The reserve stays affordable at 16: overflow 178.5 gives a block reserve of
- * 484.5 against the 664 a finding may claim on a fresh page.
+ * 499.5 for a landscape picture and 559.5 for a portrait one, against the 664 a
+ * finding may claim on a fresh page. (484.5 until the picture's box became
+ * shape-dependent, when the photo term went from a flat 188 to 188 or 248.)
  *
  * The DRAW is bounded to the same number, not just the arithmetic. Bounding one
  * and not the other is what silently loses text: the bar would stop while
@@ -561,6 +765,14 @@ export async function generatePdf(
             ? finding.screenshotPath
             : null;
 
+        // Measured here, beside the resolution above, for the reason its
+        // comment gives. `photo` is null both when there is no file and when
+        // there is one that cannot be opened; the two are told apart at the
+        // logging branch below, because "the frame is missing" is the signal
+        // an operator acts on and it would be a lie about the second case.
+        const measured = photoPath ? measureFindingPhoto(doc, photoPath) : null;
+        const photo = measured?.photo ?? null;
+
         // How far this heading runs PAST its first line, and zero for every
         // heading short enough not to wrap.
         //
@@ -628,7 +840,7 @@ export async function generatePdf(
         const blockReserve =
           FINDING_HEADER_HEIGHT +
           headingOverflow +
-          (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
+          (photo ? photo.advance : 0) +
           FINDING_BADGE_HEIGHT +
           FINDING_DETAIL_MIN_HEIGHT;
 
@@ -666,22 +878,64 @@ export async function generatePdf(
         doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
-        if (photoPath) {
+        if (photo) {
           try {
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
 
+            // WHAT HAPPENS IF THIS THROWS, since the reserve above already
+            // counted the picture. The catch neither draws nor advances, so
+            // the block comes out SHORTER than was reserved for it. That is
+            // the safe direction and is left alone deliberately: over
+            // reserving can only make the page break fire early, never strand
+            // a detail block past the bottom of a page, which is the failure
+            // this file exists to prevent. Advancing anyway would print a
+            // blank gap where a picture is not. The asymmetry predates the
+            // shape-dependent box; it was the same when the reserve added a
+            // flat 188.
+            //
+            // WHAT REACHES THIS CATCH, probed rather than reasoned, because an
+            // earlier version of this comment claimed nothing did.
+            //
+            // Not a corrupted JPEG: pdfkit forwards JPEG scan data as
+            // DCTDecode without decoding it, so one with its back 40% inverted
+            // opens AND draws. Nor a truncated one, if the cut is above the
+            // start-of-frame marker. Measured on a 1080x1920 JPEG cut at 2, 5,
+            // 20, 50 and 90 percent: every one opened, measured and EMBEDDED,
+            // so a contractor receives a half decoded picture and nothing
+            // reaches the logs. Only a cut below the marker fails, and it fails
+            // at the measurement. That is a real hazard from an interrupted
+            // write, it is not what this catch protects against, and the thing
+            // that would catch it is a trailing-marker check in the
+            // measurement.
+            //
+            // A ZERO DIMENSION does. pdfkit tells an opened image apart from a
+            // path by the truthiness of `width && height`, so an object
+            // carrying a zero is treated as a path and throws
+            // ERR_INVALID_ARG_TYPE here. `measureFindingPhoto` refuses those,
+            // which is what makes this branch quiet rather than unreachable,
+            // and the difference matters: delete that guard and this catch
+            // starts firing on a picture the reserve already counted.
+            //
+            // A PNG would be worse than this catch rather than caught by it:
+            // one carrying an alpha channel is decoded by png-js, which
+            // rethrows a zlib error from a callback, OUTSIDE any try. That is
+            // a process exit. Nothing writes a PNG screenshot here today.
+            //
             // The guard that used to sit here is gone on purpose. The block
-            // reserve above already includes FINDING_PHOTO_HEIGHT, so this one
+            // reserve above already includes photo.advance, so this one
             // could only fire when that reserve is wrong, and what it did about
             // it was add a page mid-block, leaving the header on one page and
             // the photo on the next. A backstop that splits the card is a worse
             // outcome than the miscalculation it is covering for, and it hid
             // the wrong reserve instead of surfacing it.
-            doc.image(photoPath, imgX, doc.y + 4, {
-              fit: [imgWidth, 180],
-            });
-            doc.y = doc.y + 188;
+            (doc as unknown as PdfkitImageApi).image(
+              photo.image,
+              imgX,
+              doc.y + PHOTO_GAP_PT,
+              { fit: [imgWidth, photo.boxHeight] },
+            );
+            doc.y = doc.y + photo.advance;
           } catch (err) {
             logger.warn(
               { err, path: finding.screenshotPath },
@@ -689,13 +943,28 @@ export async function generatePdf(
             );
           }
         } else if (finding.screenshotPath) {
-          // The row names a file that is not there. Silently omitting it was how a
-          // regenerated PDF could come out with fewer images than the one it
-          // replaced, with nothing in the logs. ensure-fresh-pdf.ts checks for
-          // this before rendering; this is the backstop for every other caller.
+          // The row names a file that is not there, OR one that is there and
+          // cannot be opened. Silently omitting either was how a regenerated
+          // PDF could come out with fewer images than the one it replaced, with
+          // nothing in the logs. ensure-fresh-pdf.ts checks for absence before
+          // rendering; this is the backstop for every other caller.
+          //
+          // The two are logged apart on purpose. "The frame is missing" is the
+          // line an operator READS, so applying it to a file that is present
+          // and undecodable sends them looking for an extraction failure that
+          // did not happen. Nothing CONSUMES it: the decline in
+          // ensure-fresh-pdf.ts is keyed on the file existing, not on it being
+          // readable, so a present but undecodable screenshot still lets a
+          // renderer-only rebuild replace a good stored PDF.
           logger.warn(
-            { path: finding.screenshotPath, finding: finding.displayOrder },
-            "A finding's screenshot file is missing; rendering the PDF without it",
+            {
+              path: finding.screenshotPath,
+              finding: finding.displayOrder,
+              err: measured?.err,
+            },
+            photoPath
+              ? "A finding's screenshot is present but could not be read; rendering the PDF without it"
+              : "A finding's screenshot file is missing; rendering the PDF without it",
           );
         }
 
