@@ -83,6 +83,46 @@ describe("a finding with no picture in the PDF", () => {
     expect(messages.some((m) => /could not be read/.test(m))).toBe(false);
   });
 
+  /**
+   * The only assertion in the repository that can see the dimension guard.
+   *
+   * A picture whose width or height is zero is refused at the measurement. Take
+   * that guard away and pdfkit treats the opened object as a path, `image()`
+   * throws ERR_INVALID_ARG_TYPE, and the draw's own catch logs "Failed to embed
+   * screenshot" instead. NOTHING about the rendered PDF differs between the
+   * two: the cursor advance sits inside the try after `image()` so it is
+   * skipped either way, and the page-break reserve only decides whether a break
+   * fires. A mutant deleting the guard survives every layout assertion in the
+   * pagination suite, which is why this lives here.
+   */
+  it("says COULD NOT BE READ for a zero dimension, not a failed embed", async () => {
+    const zeroHeight = path.join(tmpDir, "zero.jpg");
+    const whole = await sharp({
+      create: {
+        width: 320,
+        height: 180,
+        channels: 3,
+        background: { r: 200, g: 30, b: 30 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    const buf = Buffer.from(whole);
+    for (let i = 0; i < buf.length - 9; i += 1) {
+      // Start-of-frame marker; the two bytes after length and precision are the
+      // height.
+      if (buf[i] === 0xff && buf[i + 1] === 0xc0) {
+        buf.writeUInt16BE(0, i + 5);
+        break;
+      }
+    }
+    fs.writeFileSync(zeroHeight, buf);
+
+    const messages = await renderWith(zeroHeight, "zero-dimension.pdf");
+    expect(messages.some((m) => /could not be read/.test(m))).toBe(true);
+    expect(messages.some((m) => /Failed to embed/.test(m))).toBe(false);
+  });
+
   it("says the file COULD NOT BE READ when it is there and undecodable", async () => {
     const truncated = path.join(tmpDir, "truncated.jpg");
     const whole = await sharp({

@@ -9,6 +9,7 @@ import {
   generatePdf,
   drawnLabelY,
   MAX_FINDING_HEADING_LINES,
+  MARK_X,
 } from "./pdf-generator";
 import type { ReportDocument } from "./report-document";
 
@@ -215,16 +216,25 @@ function findingBars(pdf: Buffer): Array<{ y: number; height: number }> {
  * with pdfkit's own flip matrix, `1 0 0 -1 0 792 cm`, so a first-match regex
  * reports 1x1 for every image on the page. Measured while writing this.
  *
- * `y` IS THE BOTTOM EDGE, top-down, not the top. Measured from the brand mark,
- * which sits at the very top of page 1 and reports y 120 with d 90, so its top
- * is 30. Text is not in this frame at all: `Tm` is written un-flipped, which is
- * what `topDown` exists to convert.
+ * `y` IS THE BOTTOM EDGE for an unrotated image, top-down. Measured from the
+ * brand mark, which sits at the very top of page 1 and reports y 120 with d 90,
+ * so its top is 30. Text is not in this frame at all: `Tm` is written
+ * un-flipped, which is what `topDown` exists to convert.
  *
- * A second trap, for anyone extending this to EXIF-bearing files: pdfkit emits
- * a ROTATION matrix as well for orientation 5 to 8, and `a`/`d` are then in the
- * pre-rotation frame, so they are the displayed height and width the other way
- * round. The rotation matrix does not match this pattern, which is deliberate,
- * but it means `a` is not always the width on the page.
+ * IT IS NOT THE BOTTOM FOR EVERY ORIENTATION. Measured through the real
+ * renderer, one finding, a 1920x1080 source at each EXIF orientation:
+ *
+ *   1 -> a,d,x,y =  295.2 -166.05     60  266.05   y is the bottom
+ *   3 -> a,d,x,y =  295.2 -166.05 -235.2  100      x is negative
+ *   6 -> a,d,x,y =    240    -135     60  100      y is the TOP
+ *   7 -> a,d,x,y =   -240    -135    300  100      a is negative
+ *   8 -> a,d,x,y =    240    -135   -180  235      x is negative
+ *
+ * Two consequences. `a` and `d` are in the pre-rotation frame for 5 to 8, so
+ * `a` is not always the width on the page. And every value can be negative,
+ * which is why this pattern accepts a sign on all four: an earlier version
+ * required digits, so orientations 3, 7 and 8 matched nothing at all and an
+ * assertion that no picture was drawn passed on a picture that was.
  */
 function drawnImages(
   pdf: Buffer,
@@ -232,7 +242,7 @@ function drawnImages(
   const out: Array<{ a: number; d: number; x: number; y: number }> = [];
   for (const stream of pageStreams(pdf)) {
     for (const m of stream.matchAll(
-      /([\d.]+) 0 0 (-?[\d.]+) ([\d.]+) ([\d.]+) cm\s*\/I\d+ Do/g,
+      /(-?[\d.]+) 0 0 (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) cm\s*\/I\d+ Do/g,
     )) {
       out.push({
         a: Number(m[1]),
@@ -249,13 +259,20 @@ function drawnImages(
  * Just the finding screenshots, which is not every image on the page.
  *
  * Texas Metal's mark is drawn on page 1 and matches the same pattern, so an
- * unfiltered count is 2 for a one-finding report. The screenshot is the only
- * image drawn at the left margin; the mark sits against the right one.
+ * unfiltered count is 2 for a one-finding report.
+ *
+ * FILTERED BY EXCLUDING THE MARK, not by selecting the left margin. Those are
+ * the same thing for an unrotated picture and are not the same thing at all
+ * once EXIF orientation is in play: see the table above, where a rotated
+ * screenshot is drawn at x = -235.2, 300 or -180. Selecting `x === 60` would
+ * drop those, and it is the ABSENCE assertions that would then pass on a
+ * picture that was drawn. The mark is a static asset with no orientation, so
+ * its x is always MARK_X.
  */
 function findingPhotos(
   pdf: Buffer,
 ): Array<{ a: number; d: number; x: number; y: number }> {
-  return drawnImages(pdf).filter((image) => image.x === 60);
+  return drawnImages(pdf).filter((image) => image.x !== MARK_X);
 }
 
 /**
@@ -1466,7 +1483,10 @@ describe("a picture is boxed by its shape", () => {
       findingsWithPhotos(2, 12, truncatedJpegPath),
       "truncated.pdf",
     );
-    expect(pageCount(pdf)).toBeGreaterThanOrEqual(1);
+    // Not `pageCount >= 1`, which every rendered PDF satisfies. A renderer that
+    // dropped the whole finding, heading and location and all, would pass that
+    // and fail this.
+    expect(pageTexts(pdf).join("\n")).toContain("Kitchen line 1");
     expect(findingPhotos(pdf).length).toBe(0);
   });
 
@@ -1514,7 +1534,10 @@ describe("a picture is boxed by its shape", () => {
       "corrupt-header.pdf",
     );
     expect(findingPhotos(pdf).length).toBe(0);
-    expect(pageCount(pdf)).toBeGreaterThanOrEqual(1);
+    // Not `pageCount >= 1`, which every rendered PDF satisfies. A renderer that
+    // dropped the whole finding, heading and location and all, would pass that
+    // and fail this.
+    expect(pageTexts(pdf).join("\n")).toContain("Kitchen line 1");
   });
 
   /**
@@ -1549,12 +1572,18 @@ describe("a picture is boxed by its shape", () => {
     );
     expect(findingPhotos(pdf).length).toBe(0);
 
-    // "No picture was drawn" is true whether the guard refuses it or the draw
-    // throws and is caught, so it cannot tell the two apart. What CAN is the
-    // page-break reserve: refused at the measurement, the finding reserves
-    // nothing for a picture and lays out exactly like one that never had a
-    // screenshot. Left to the draw, the reserve still counts 188 points for an
-    // image that never appears, and the detail block sits that much lower.
+    // The finding itself must survive, or "no picture" and "no finding" are
+    // the same green.
+    expect(pageTexts(pdf).join("\\n")).toContain("Kitchen line 1");
+
+    // A zero-dimension picture lays out exactly like a finding that never had
+    // one. Worth stating what this does NOT prove: it cannot separate the guard
+    // refusing the picture from the draw throwing and being caught. The reserve
+    // differs between those two, but the reserve only decides whether a page
+    // break fires, and the cursor advance sits INSIDE the try after `image()`,
+    // so nothing moves either way. A mutant deleting the guard survives every
+    // assertion in this file. What separates them is which line is logged, and
+    // that is asserted in pdf-generator-photo-logging.test.ts.
     const noPhoto = await render(
       {
         ...baseDocument,

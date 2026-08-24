@@ -186,15 +186,20 @@ const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
  * advance. `fit` preserves aspect ratio, so one box means the binding edge
  * decides the size: a 16:9 frame filled the 295 points of width, and a 9:16
  * frame bound on height and printed 101 points wide, about an inch and a half,
- * with an empty column beside it. 50 of the 73 findings in production were
- * portrait, because a walkthrough filmed upright on a phone is portrait video,
- * so that was the majority of every report a general contractor received.
+ * with an empty column beside it. Of the 73 findings across the five reports
+ * readable from one account on 2026-08-24, 50 were portrait, because a
+ * walkthrough filmed upright on a phone is portrait video. Those five are the
+ * population every measurement in this comment is taken over, and they are not
+ * the same set as the eleven reports the comments below and in
+ * pdf-layout-version.ts cite from earlier dates.
  *
  * 240 is measured, not chosen. Re-rendering the five real production reports at
  * candidate heights, the page cost is a STEP rather than a slope: one of them
  * sits just under the two-findings-per-page threshold, so it pays five pages at
  * any increase at all and pays nothing more until 245. Across the five, 68
- * pages today and 74 at 240, and 240 is the last value before the next step.
+ * pages today and 74 at 240, and 245 costs one more. 241 through 244 were NOT
+ * measured, so "the last free value" would be a claim past the evidence; what
+ * was measured is that 240 costs 74 pages and 245 costs 75.
  *
  * THE PAGE COST IS NOT GUARDED BY ANY TEST, and this is the same admission
  * FINDING_DETAIL_MIN_HEIGHT makes below. The evidence is five documents that do
@@ -203,6 +208,11 @@ const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
  * 245 goes red. That is drift protection, not cost protection. Nothing in the
  * suite can tell you whether a new number costs a client another twenty pages,
  * so re-measure against real reports before changing it.
+ *
+ * The predicate has no aspect floor, so an extreme portrait gets the tall box
+ * and gains almost nothing: measured, 120x20000 draws 1.44 wide and spends 248
+ * points doing it, against 1.08 and 180 before. No walkthrough produces that,
+ * and a floor is worth adding the day one does.
  *
  * The cliff is real and left in deliberately: 1090x1080 draws 181.7 wide and
  * 1080x1090 draws 237.8, so a 2% difference in shape is a 31% difference in
@@ -288,6 +298,17 @@ interface MeasuredPhoto {
 }
 
 /**
+ * A measurement, or the reason there is not one.
+ *
+ * The reason is carried rather than discarded so the warning further down can
+ * name it. A null with no cause is what made "could not be read" a dead end
+ * for whoever reads the logs.
+ */
+type PhotoMeasurement =
+  | { photo: MeasuredPhoto; err?: undefined }
+  | { photo: null; err: unknown };
+
+/**
  * Open a screenshot and decide how tall its box is, or answer null.
  *
  * THE PREDICATE READS THE SHAPE PDFKIT WILL DRAW, NOT THE SHAPE ON DISK.
@@ -309,28 +330,42 @@ interface MeasuredPhoto {
 function measureFindingPhoto(
   doc: PDFKit.PDFDocument,
   photoPath: string,
-): MeasuredPhoto | null {
+): PhotoMeasurement {
   let image: OpenedImage;
   try {
     image = (doc as unknown as PdfkitImageApi).openImage(photoPath);
-  } catch {
-    return null;
+  } catch (err) {
+    // Kept rather than swallowed. "Could not be read" is the line an operator
+    // acts on, and without the cause they cannot separate a truncated JPEG
+    // from EACCES from a format pdfkit does not know.
+    return { photo: null, err };
   }
   // A dimension of zero is not a picture, and it is not merely useless: pdfkit
   // recognises an already-opened image by the truthiness of `width && height`,
   // so an object carrying a zero falls through to being treated as a path and
   // `image()` throws ERR_INVALID_ARG_TYPE. Probed with a JPEG whose SOF marker
-  // declares height 0, which opens cleanly and reports 2x0. Refusing it here
-  // puts the finding on the photoless path instead of into the draw's catch.
+  // declares height 0: it opens cleanly and reports its real width against a
+  // height of zero. Refusing it here puts the finding on the photoless path
+  // instead of into the draw's catch.
   if (
     !Number.isFinite(image.width) ||
     !Number.isFinite(image.height) ||
     image.width <= 0 ||
     image.height <= 0
   ) {
-    return null;
+    return {
+      photo: null,
+      err: new Error(
+        `screenshot has a zero or non-finite dimension: ${image.width}x${image.height}`,
+      ),
+    };
   }
 
+  // Conditional on the document, not only on the file: pdfkit honours
+  // `ignoreOrientation` from the `image()` options or the PDFDocument options,
+  // and this renderer sets neither, so the draw always applies the rotation.
+  // Setting it anywhere would desynchronise this predicate from the draw in
+  // silence, which is the failure this whole function is shaped to avoid.
   const swapped = (image.orientation ?? 1) > 4;
   const drawnWidth = swapped ? image.height : image.width;
   const drawnHeight = swapped ? image.width : image.height;
@@ -338,7 +373,13 @@ function measureFindingPhoto(
     drawnHeight > drawnWidth
       ? PHOTO_BOX_HEIGHT_PORTRAIT
       : PHOTO_BOX_HEIGHT_LANDSCAPE;
-  return { image, boxHeight, advance: PHOTO_GAP_PT + boxHeight + PHOTO_GAP_PT };
+  return {
+    photo: {
+      image,
+      boxHeight,
+      advance: PHOTO_GAP_PT + boxHeight + PHOTO_GAP_PT,
+    },
+  };
 }
 
 /**
@@ -729,7 +770,8 @@ export async function generatePdf(
         // there is one that cannot be opened; the two are told apart at the
         // logging branch below, because "the frame is missing" is the signal
         // an operator acts on and it would be a lie about the second case.
-        const photo = photoPath ? measureFindingPhoto(doc, photoPath) : null;
+        const measured = photoPath ? measureFindingPhoto(doc, photoPath) : null;
+        const photo = measured?.photo ?? null;
 
         // How far this heading runs PAST its first line, and zero for every
         // heading short enough not to wrap.
@@ -857,7 +899,15 @@ export async function generatePdf(
             //
             // Not a corrupted JPEG: pdfkit forwards JPEG scan data as
             // DCTDecode without decoding it, so one with its back 40% inverted
-            // opens AND draws, and a truncated header fails at MEASUREMENT.
+            // opens AND draws. Nor a truncated one, if the cut is above the
+            // start-of-frame marker. Measured on a 1080x1920 JPEG cut at 2, 5,
+            // 20, 50 and 90 percent: every one opened, measured and EMBEDDED,
+            // so a contractor receives a half decoded picture and nothing
+            // reaches the logs. Only a cut below the marker fails, and it fails
+            // at the measurement. That is a real hazard from an interrupted
+            // write, it is not what this catch protects against, and the thing
+            // that would catch it is a trailing-marker check in the
+            // measurement.
             //
             // A ZERO DIMENSION does. pdfkit tells an opened image apart from a
             // path by the truthiness of `width && height`, so an object
@@ -900,11 +950,18 @@ export async function generatePdf(
           // rendering; this is the backstop for every other caller.
           //
           // The two are logged apart on purpose. "The frame is missing" is the
-          // line an operator acts on and it feeds the reasoning about which
-          // reports can be rebuilt, so applying it to a file that is present
-          // and undecodable sends them looking for the wrong thing.
+          // line an operator READS, so applying it to a file that is present
+          // and undecodable sends them looking for an extraction failure that
+          // did not happen. Nothing CONSUMES it: the decline in
+          // ensure-fresh-pdf.ts is keyed on the file existing, not on it being
+          // readable, so a present but undecodable screenshot still lets a
+          // renderer-only rebuild replace a good stored PDF.
           logger.warn(
-            { path: finding.screenshotPath, finding: finding.displayOrder },
+            {
+              path: finding.screenshotPath,
+              finding: finding.displayOrder,
+              err: measured?.err,
+            },
             photoPath
               ? "A finding's screenshot is present but could not be read; rendering the PDF without it"
               : "A finding's screenshot file is missing; rendering the PDF without it",
