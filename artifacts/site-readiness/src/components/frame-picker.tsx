@@ -134,10 +134,22 @@ function candidateTurn(
   if (!rotation) return undefined;
   const style: React.CSSProperties = { transform: `rotate(${rotation}deg)` };
   if (rotation === 90 || rotation === 270) {
-    // The container's own height cap, applied to BOTH axes, and never past the
-    // width actually available on a phone.
-    style.maxWidth = "min(45vh, 100%)";
-    style.maxHeight = "min(45vh, 100%)";
+    // BOUNDED IN CONTAINER UNITS, never in per cent.
+    //
+    // `100%` looks like the obvious way to say "no wider than the box I am in",
+    // and for `max-height` it silently means nothing at all: a percentage height
+    // resolves against the parent's height, the preview box is sized by its
+    // contents, so the whole `min()` computes to none and the cap disappears.
+    // Measured in a browser on this exact markup: with a percentage the turned
+    // picture painted 508px wide inside a 286px box, overflowing by 111px on
+    // each side and being cropped there by the clip. With a container unit it
+    // painted 286px. It shipped once in the percentage form.
+    //
+    // `cqw` is a share of the CONTAINER'S OWN WIDTH, which is a real length on
+    // both axes, so bounding both by the same value makes a quarter turn map the
+    // box onto itself. The parent declares the containment this depends on.
+    style.maxWidth = "min(45vh, 100cqw)";
+    style.maxHeight = "min(45vh, 100cqw)";
   }
   return style;
 }
@@ -443,7 +455,14 @@ export function FramePicker({
                   cannot reach past this box, and if that arithmetic is ever
                   broken the picture stops at the edge instead of crossing the
                   controls underneath it. */}
-              <div className="relative bg-black min-h-[220px] flex items-center justify-center overflow-hidden">
+              <div
+                className="relative bg-black min-h-[220px] flex items-center justify-center overflow-hidden"
+                // THE CONTAINMENT THE TURN'S ENVELOPE MEASURES AGAINST. Without
+                // it `cqw` falls back to the nearest ancestor that does declare
+                // one, or to the viewport, and a quarter turn stops being bounded
+                // by the box it has to fit inside.
+                style={{ containerType: "inline-size" }}
+              >
                 {previewState === "loading" && current && !showingCurrent && (
                   <p
                     role="status"
