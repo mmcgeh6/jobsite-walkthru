@@ -909,6 +909,29 @@ describe("showing alternates at the angle the PM already chose", () => {
     expect(thumb.style.maxHeight !== "").toBe(bounded);
   });
 
+  // THE SECOND DEFENCE, and it is not redundant with the envelope above. The
+  // envelope is arithmetic and arithmetic can be broken by a later edit; the
+  // clip is what decides whether breaking it puts a picture across the controls
+  // underneath or just crops it at the edge of the black box.
+  it("clips the preview box", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          screenshot_rotation: 90,
+        } as unknown as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    const preview = (
+      await screen.findByAltText("The picture this finding shows now")
+    ).parentElement!;
+    expect(preview.className).toContain("overflow-hidden");
+  });
+
   // A finding nobody has turned is untouched, so the attribute is absent rather
   // than set to a zero turn: `rotate(0deg)` still creates a stacking context and
   // a containing block, which is a rendering change for every finding in the
