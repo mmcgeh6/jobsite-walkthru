@@ -9,6 +9,7 @@ import {
   listCandidates,
   chooseCandidate,
   restoreOriginal,
+  restoreFindingQuery,
   candidateRowsQuery,
   RollbackWith,
   type CandidateRow,
@@ -391,6 +392,30 @@ describe("the statement that carries the authorization", () => {
     // Its partner, for the same reason: the two describe one fact and the
     // schema refuses a row carrying one without the other.
     expect(sql).toContain('"findings"."unrotated_screenshot_path"');
+  });
+
+  // THE SAME HOLE, ONE PATH OVER. Restoring reads its own row, and its own
+  // fixture, so dropping the angle there survived this file entirely until the
+  // select was extracted far enough to be rendered.
+  it("selects the angle the restore path has to carry", () => {
+    const dialect = new PgDialect();
+    const built = restoreFindingQuery(
+      makeRenderable(),
+      7,
+      11,
+    ) as unknown as Parameters<typeof dialect.sqlToQuery>[0];
+    const { sql } = dialect.sqlToQuery(
+      (built as unknown as { getSQL: () => never }).getSQL(),
+    );
+    // UNQUALIFIED, and asserted against the select list rather than the whole
+    // statement. drizzle renders a column bare when only one table is involved,
+    // which the candidate query above does not show because it joins. Matching
+    // the whole statement would also accept the name appearing in a WHERE.
+    const selected = sql.slice(0, sql.indexOf(' from "findings"'));
+    expect(selected).toContain('"screenshot_rotation"');
+    expect(selected).toContain('"original_screenshot_path"');
+    // The row lock, which is what serialises this against a turn in another tab.
+    expect(sql).toContain("for update");
   });
 });
 

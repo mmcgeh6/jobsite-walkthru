@@ -705,6 +705,40 @@ export async function chooseCandidate(
   };
 }
 
+/**
+ * The finding row `restoreOriginal` locks, as a builder rather than inline.
+ *
+ * EXTRACTED SO ITS COLUMNS ARE FALSIFIABLE. Every other test on this path drives
+ * a recording fake that hands back whatever its fixture names, so a column
+ * deleted from the real select is invisible to all of them: restoring would
+ * silently stop carrying the PM's angle with the whole suite green. Rendering
+ * this through drizzle's real dialect is the only assertion that can see it,
+ * which is the same reason `candidateRowsQuery` is its own function.
+ */
+export function restoreFindingQuery(
+  db: CandidateDb,
+  reportId: number,
+  findingId: number,
+) {
+  return db
+    .select({
+      id: findingsTable.id,
+      originalScreenshotPath: findingsTable.originalScreenshotPath,
+      // Read for the same reason the candidate query reads it, and with the same
+      // hazard: without this line the angle is undefined, undefined is falsy,
+      // and restoring silently goes back to handing the PM a sideways picture.
+      screenshotRotation: findingsTable.screenshotRotation,
+    })
+    .from(findingsTable)
+    .where(
+      and(
+        eq(findingsTable.id, findingId),
+        eq(findingsTable.reportId, reportId),
+      ),
+    )
+    .for("update");
+}
+
 export type RestoreOutcome =
   | { ok: true; restoredPath: string }
   | { ok: false; kind: "not_found" }
@@ -755,23 +789,7 @@ export async function restoreOriginal(
   const held = await lockReport(db, args.reportId);
   if (held.length === 0) return { ok: false, kind: "not_found" };
 
-  const found = await db
-    .select({
-      id: findingsTable.id,
-      originalScreenshotPath: findingsTable.originalScreenshotPath,
-      // Read for the same reason the candidate query reads it, and with the same
-      // hazard: without this line the angle is undefined, undefined is falsy,
-      // and restoring silently goes back to handing the PM a sideways picture.
-      screenshotRotation: findingsTable.screenshotRotation,
-    })
-    .from(findingsTable)
-    .where(
-      and(
-        eq(findingsTable.id, args.findingId),
-        eq(findingsTable.reportId, args.reportId),
-      ),
-    )
-    .for("update");
+  const found = await restoreFindingQuery(db, args.reportId, args.findingId);
 
   const finding = found[0];
   if (!finding || !finding.originalScreenshotPath) {
