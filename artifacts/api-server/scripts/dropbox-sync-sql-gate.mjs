@@ -504,21 +504,40 @@ section("0. the statements here still match the ones the server runs");
       "updatedAt: sql`now()`",
     ],
     [
-      // The pointer moves back and the CHOICE RECORD STAYS. Clearing it made
-      // the finding report `expired`, apologising for frames released after
-      // seven days one tap after the PM released them, and destroyed the only
-      // record that a choice was ever made.
-      "picker: a restore moves the pointer back and clears only the original",
-      "screenshotPath: finding.originalScreenshotPath, originalScreenshotPath: null,",
+      // The pointer moves to the picture this call actually wrote, and the
+      // CHOICE RECORD STAYS. Clearing that made the finding report `expired`,
+      // apologising for frames released after seven days one tap after the PM
+      // released them, and destroyed the only record that a choice was made.
+      "picker: a restore moves the pointer to what it wrote, and clears only the original",
+      "screenshotPath: turn.screenshotPath, originalScreenshotPath: null,",
     ],
     [
-      // Both picker writes install a picture that carries no turn in its bytes,
-      // so both must clear the pair. Without it the row goes on claiming an
-      // angle the new file does not have, and the next turn reads the stale
-      // source column and brings back the frame the PM just replaced. Every
-      // CHECK constraint stays satisfied through that, so nothing raises.
-      "picker: adopting a frame clears any turn the finding was carrying",
-      "screenshotRotation: 0, unrotatedScreenshotPath: null,",
+      // BOTH PICKER WRITES CARRY THE PM'S ANGLE, and the three columns come from
+      // one turn rather than being set apart from each other: the schema refuses
+      // an angle without the source it was derived from, and the file the path
+      // names has to be the one the angle describes.
+      //
+      // These two fragments are ANCHORED ON THEIR OWN CALL SITE rather than
+      // written once, because the two writers differ only in how they spell the
+      // finding id. One fragment would be satisfied by either, so deleting the
+      // carry from one of them would measure green.
+      "picker: adopting a frame carries the turn the finding was already at",
+      "screenshotRotation: turn.screenshotRotation, unrotatedScreenshotPath: turn.unrotatedScreenshotPath, }) .where(eq(findingsTable.id, findingId));",
+    ],
+    [
+      "picker: restoring the original carries it too",
+      "screenshotRotation: turn.screenshotRotation, unrotatedScreenshotPath: turn.unrotatedScreenshotPath, }) .where(eq(findingsTable.id, args.findingId));",
+    ],
+    [
+      // ZERO RETURNS BEFORE THE DESTINATION IS DERIVED. Continuing would write a
+      // name ending `_r0.jpg`, which the screenshot route's alternation refuses,
+      // so a finding nobody has turned would stop being able to serve its own
+      // picture. This is also the fragment the OLD clear-the-turn check would
+      // have matched by accident once the behaviour changed: it searched for the
+      // same two assignments, which now live here, in a different function,
+      // meaning that check went on passing while asserting something false.
+      "picker: a finding nobody turned takes the early return",
+      "if (rotation === 0) { return { screenshotPath: unturnedPath, screenshotRotation: 0, unrotatedScreenshotPath: null,",
     ],
     [
       // And the original it remembers is the UNTURNED picture, never a derived
