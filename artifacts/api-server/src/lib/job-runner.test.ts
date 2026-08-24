@@ -141,7 +141,7 @@ const { kickJobRunner, reconcileInterruptedJobs, sweepOrphanedVideos } =
   await import("./job-runner");
 const { MAX_REPORT_JOB_ATTEMPTS } = await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
-const { GeminiPollTimeoutError } = await import("./gemini");
+const { GeminiDeadlineError } = await import("./gemini");
 
 afterAll(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -214,7 +214,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
     claimReturns = [claimed];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settle();
@@ -237,6 +237,35 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
+  // ONE POLICY FOR ALL THREE PHASES, and this is the test that says the
+  // runner must not learn to tell them apart.
+  //
+  // The budget is shared across the upload, the wait for ACTIVE and the
+  // analysis call, so `GeminiDeadlineError` arrives carrying any of the three.
+  // The right answer is identical in each case: requeue, keep the video, spend
+  // one attempt. A future reader who adds `err.phase === "poll"` to the
+  // condition in `job-runner.ts` would silently make an upload deadline
+  // terminal, which DELETES the PM's 500MB walkthrough and asks a project
+  // manager to drive back to the jobsite. That edit passes every other test in
+  // this block, because every other one raises the poll phase.
+  it.each(["upload", "analysis"] as const)(
+    "requeues and keeps the video when the %s phase runs out of budget too",
+    async (phase) => {
+      const queued = job();
+      const claimed = { ...queued, status: "running", attempts: 1 };
+      selectResults = [[queued], []];
+      claimReturns = [claimed];
+      runReportPipeline.mockRejectedValue(new GeminiDeadlineError(phase));
+
+      kickJobRunner();
+      await settle();
+
+      expect(updates.find((u) => u.values.status === "queued")).toBeDefined();
+      expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+      expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    },
+  );
+
   it("fails it for good at the cap, and frees the video then", async () => {
     const queued = job({ id: 2, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
@@ -246,7 +275,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     };
     selectResults = [[queued], []];
     claimReturns = [claimed];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settle();
@@ -270,7 +299,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
     claimReturns = [claimed];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settle();
@@ -294,7 +323,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
     claimReturns = [claimed];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
     // The claim wins, then every requeue write rejects so the retry loop is
     // exhausted. Through `returningQueue`, NOT `thenErrors`: the requeue reads
     // its result with `.returning()`, which never goes through `c.then`, so
@@ -335,7 +364,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     claimReturns = [claimed];
     // The claim wins; every requeue attempt matches no row.
     returningQueue = [[claimed], [], [], []];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settleRetries();
@@ -360,7 +389,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     selectResults = [[queued], []];
     claimReturns = [claimed];
     returningQueue = [[claimed], new Error("db blip"), [claimed]];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settleRetries();
@@ -387,7 +416,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     claimReturns = [
       { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS + 1 },
     ];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settle();
@@ -447,7 +476,7 @@ describe("the runner, when Gemini's poll passes its deadline", () => {
     const queued = job({ id: 5 });
     selectResults = [[queued], []];
     claimReturns = [{ ...queued, status: "running", attempts: 1 }];
-    runReportPipeline.mockRejectedValue(new GeminiPollTimeoutError());
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("poll"));
 
     kickJobRunner();
     await settle();

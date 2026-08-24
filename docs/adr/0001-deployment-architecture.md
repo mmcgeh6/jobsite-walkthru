@@ -98,11 +98,17 @@ reliability hardening are different amounts of work:
 - **Migrations**: adopt versioned migrations (`drizzle-kit generate` + `migrate`) for
   prod — never `push` against a live prod DB (no history, no rollback).
 - **Gemini**: set `media_resolution: "low"` in `gemini.ts` (~3× fewer video tokens).
-  The Files API poll's 10-min cap is now enforced against the request rather
-  than only between requests, and exceeding it requeues the job under the
-  attempt cap with the video kept, so "no retry" no longer holds. Still open:
-  bounds on `files.upload` and `generateContent`, which are unbounded, and any
-  backoff WITHIN the poll.
+  The 10-min cap is now enforced against the request rather than only between
+  requests, and exceeding it requeues the job under the attempt cap with the
+  video kept, so "no retry" no longer holds. That cap now covers the whole
+  analysis, not just the Files API poll: `files.upload` and `generateContent`
+  share the same budget rather than carrying separate caps of their own, so the
+  worst case stays the ten minutes a project manager is told about instead of
+  becoming the sum of three numbers. Measured against seven complete production
+  runs on 2026-08-23, whose worst total was 110.4s across all three phases.
+  Note the SDK documents its abort signal as client-side only: an expired
+  budget stops the server waiting, and does not stop Gemini working or billing.
+  Still open: any backoff WITHIN the poll.
 
 ## Firm monthly cost (for Julie)
 

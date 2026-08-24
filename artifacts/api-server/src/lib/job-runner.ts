@@ -9,7 +9,7 @@ import {
   type ReportJobStage,
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
-import { GeminiPollTimeoutError } from "./gemini-errors";
+import { GeminiDeadlineError } from "./gemini-errors";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -253,12 +253,19 @@ async function runJob(job: ReportJob): Promise<void> {
     // NOTE this spends the same `attempts` budget as the boot reconcile, so a
     // job interrupted by a deploy gets one deadline retry rather than two. The
     // argument for sharing one column lives on that column.
-    if (err instanceof GeminiPollTimeoutError && canRetryJob(job.attempts)) {
+    // ONE condition for all three analysis phases, not three. The error is
+    // raised the same way whether the upload, the wait for ACTIVE or the
+    // analysis call ran out of the shared budget, and the right answer is
+    // identical in each case: requeue, keep the video, spend one attempt. The
+    // phase rides along on the error for the log line below and deliberately
+    // does not appear in this test, because a discriminator the runner branches
+    // on is a second policy waiting to drift from the first.
+    if (err instanceof GeminiDeadlineError && canRetryJob(job.attempts)) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
-        { jobId: job.id, attempt: job.attempts },
-        "Gemini poll passed its deadline; requeueing with the video kept",
+        { jobId: job.id, attempt: job.attempts, phase: err.phase },
+        "Gemini analysis passed its deadline; requeueing with the video kept",
       );
       outcome = { requeue: true };
     } else {
