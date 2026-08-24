@@ -4,8 +4,12 @@ import { GeminiDeadlineError } from "./gemini-errors";
 /**
  * THE BOUNDARY THE RETRY DEPENDS ON, which nothing else can see.
  *
- * `analyzeVideo` raises `GeminiDeadlineError` when the poll passes its
- * budget, and `job-runner.ts` branches on that CLASS to requeue the job and
+ * `analyzeVideo` raises `GeminiDeadlineError` when the ONE budget shared by
+ * the upload, the wait for ACTIVE and the analysis call expires, whichever of
+ * the three was running. The phase it carries is irrelevant to this boundary:
+ * what has to survive the rethrow is the CLASS.
+ *
+ * `job-runner.ts` branches on that class to requeue the job and
  * keep the PM's video instead of failing it and deleting it. Between them sits
  * `runReportPipeline`, and its rethrow is what carries the type across.
  *

@@ -46,7 +46,7 @@ export class GeminiDeadlineError extends Error {
   readonly phase: GeminiPhase;
 
   constructor(phase: GeminiPhase) {
-    super(`Timed out during the ${phase} phase of the Gemini analysis`);
+    super(`Timed out in the ${phase} phase, against one shared Gemini budget`);
     this.name = "GeminiDeadlineError";
     this.phase = phase;
   }

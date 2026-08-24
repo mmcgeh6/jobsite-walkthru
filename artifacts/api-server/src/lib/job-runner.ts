@@ -216,7 +216,10 @@ async function runJob(job: ReportJob): Promise<void> {
     "Starting report generation",
   );
 
-  let outcome: { reportId: number } | { error: string } | { requeue: true };
+  let outcome:
+    | { reportId: number }
+    | { error: string; keepVideo?: boolean }
+    | { requeue: true };
   try {
     const { reportId } = await runReportPipeline({
       videoPath: job.videoPath,
@@ -274,7 +277,41 @@ async function runJob(job: ReportJob): Promise<void> {
       // the failure the PM actually feels in the field. (ClickUp 86bba0335)
       logger.error({ err, jobId: job.id }, "Report generation failed");
       captureJobError(err, "report_generation", job.id);
-      outcome = { error: GENERIC_FAILURE };
+      // KEEP THE VIDEO WHEN WE GAVE UP ON THE CLOCK RATHER THAN ON THE WORK.
+      //
+      // A deadline reaching the attempt cap lands here, and deleting the video
+      // at that point is the exact outcome the budget exists to avoid: a 500MB
+      // walkthrough uploaded from a jobsite over cellular is the expensive
+      // thing in this product, and `failed` is terminal with no retry control
+      // anywhere in the UI.
+      //
+      // Two ways the last attempt dies unfairly, both found by review rather
+      // than by a failure:
+      //
+      //   The abandoned upload is not cancellable. `files.upload` never reads
+      //   the abort signal in @google/genai 2.6.0, so a deadline there leaves
+      //   the transfer running with its own chunk retries. The requeue is
+      //   immediate, so attempt 2 starts a second transfer of the same file
+      //   competing with the first for one uplink, which makes it MORE likely
+      //   to expire than the attempt that provoked it.
+      //
+      //   A deadline can beat a response that already arrived. The timer
+      //   callback and the resolution microtask can land in the same tick, and
+      //   if the abort goes first the race rejects, discarding an analysis
+      //   Gemini completed and billed. One tick wide out of ten minutes, and
+      //   the only direction in which a success becomes a loss.
+      //
+      // Neither is fixed here: the real repair is a requeue delay, which needs
+      // a column this card does not add. What IS fixed is the consequence.
+      // The video survives instead of being destroyed, `sweepOrphanedVideos`
+      // reclaims it within VIDEO_SWEEP_GRACE_MS so the disk cost is bounded,
+      // and the card's own promise, that a budget set too low costs an attempt
+      // rather than the PM's upload, becomes true at the cap as well as before
+      // it.
+      outcome = {
+        error: GENERIC_FAILURE,
+        keepVideo: err instanceof GeminiDeadlineError,
+      };
     }
   }
 
@@ -302,7 +339,12 @@ async function runJob(job: ReportJob): Promise<void> {
   // A BRANCH, not an unconditional call that happens to be unreachable on the
   // requeue path. Keeping the video is the point of that path, so the decision
   // is written where a reader looks for it.
-  if (!("requeue" in outcome)) discardVideo(job);
+  //
+  // `keepVideo` is the second way to reach that same decision, and it is set
+  // only where a deadline ended the last attempt. A successful run still
+  // discards, which is what stops this becoming a disk leak dressed as caution.
+  const keepVideo = "keepVideo" in outcome && outcome.keepVideo === true;
+  if (!("requeue" in outcome) && !keepVideo) discardVideo(job);
 }
 
 /**

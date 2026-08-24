@@ -108,7 +108,17 @@ reliability hardening are different amounts of work:
   runs on 2026-08-23, whose worst total was 110.4s across all three phases.
   Note the SDK documents its abort signal as client-side only: an expired
   budget stops the server waiting, and does not stop Gemini working or billing.
-  Still open: any backoff WITHIN the poll.
+  Still open, and a capacity fact rather than a tidiness one: on the UPLOAD the
+  signal is not merely advisory, it is never read at all, so an expired budget
+  leaves the chunked transfer running with its own retries, holding a file
+  handle, a socket and ~16MB of live buffers on the 2GB instance that is also
+  the web server. Because the requeue is immediate, the retry competes with
+  that abandoned transfer for one uplink and is more likely to expire than the
+  attempt that provoked it. Bounded by the attempt cap and by Gemini's own
+  expiry, and the terminal failure now KEEPS the walkthrough rather than
+  deleting it, so the cost is disk and quota rather than a lost upload. The
+  real repair is a requeue delay, which needs a `not_before` column.
+  Also still open: any backoff WITHIN the poll.
 
 ## Firm monthly cost (for Julie)
 

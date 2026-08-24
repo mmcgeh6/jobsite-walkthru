@@ -913,6 +913,14 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
   // it exercises none of this.
   const hangs = () => new Promise(() => {});
 
+  // A settle-able delay, for the one test that needs a phase to CONSUME part of
+  // the budget rather than hang forever or resolve instantly. Fake timers drive
+  // it, so the wall clock is untouched.
+  const sleep = (ms: number) =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
   afterEach(() => {
     vi.useRealTimers();
     log.warn.mockReset();
@@ -931,16 +939,6 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     });
   });
 
-  // THE DEFECT ITSELF. Before the deadline became a timer raced against the
-  // request, this hung for ever: the elapsed check lived at the top of the
-  // loop, so a request that never settles meant it was never evaluated again.
-  //
-  // The mock ignores the abortSignal entirely, deliberately. That models the
-  // worst real case rather than the friendliest one, because @google/genai
-  // 2.6.0 wires a signal by ADDING A LISTENER and never reading `.aborted`, so
-  // a signal handed over after the deadline already passed cancels nothing.
-  // Our liveness cannot rest on the SDK acting on it, and this test is what
-  // says so.
   // THE UPLOAD, which had no bound at all until this card. A hung
   // `files.upload` held the report in the analysing stage for ever with job
   // concurrency at 1, so every queued walkthrough waited behind it.
@@ -1013,34 +1011,67 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     expect(genai.delete).toHaveBeenCalledTimes(1);
   });
 
-  // THE CASE A SHARED BUDGET CREATES, and the reason every phase is raced
-  // rather than merely handed the signal.
+  // THE THING THE WHOLE DESIGN RESTS ON: the three phases share ONE budget,
+  // they do not get one each.
   //
-  // The budget can expire during the poll's three second sleep. The next thing
-  // that runs is `generateContent`, which then receives a signal that has
-  // ALREADY aborted. @google/genai 2.6.0 wires a signal with
-  // `addEventListener` and never reads `.aborted`, so a listener registered on
-  // an already-aborted signal never fires and that request would go out with
-  // no bound whatever. This models it at its worst: the mock ignores the
-  // signal entirely and never settles.
+  // Every other test in this block hangs a single phase and lets the other two
+  // resolve instantly, so all of them pass just as well against a budget that
+  // is re-armed per phase. That mutant is not hypothetical: adding
+  // `deadlineTimer.refresh?.()` beside each `phase =` assignment turns the real
+  // worst case into 3x ANALYSIS_TIMEOUT_MS, which is thirty minutes of a
+  // concurrency-1 queue held by one report, and leaves the suite green.
   //
-  // Probed rather than assumed: with the race removed from the analysis call
-  // and only the signal passed, this test hangs until vitest's timeout, which
-  // is the unbounded request arriving as a red test instead of as a wedged
-  // production queue.
-  it("still bounds the analysis when the budget expired during the poll", async () => {
-    // One PROCESSING answer then a hang, so the budget runs out inside the
-    // sleep between polls rather than inside a request.
-    genai.get.mockResolvedValueOnce({ state: "PROCESSING" }).mockResolvedValue({
-      state: "ACTIVE",
-      uri: "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+  // So this one SPENDS the budget across two phases: the upload consumes 60% of
+  // it before succeeding, then the analysis hangs. Advancing the remaining 40%
+  // plus a margin must already have rejected. Under a per-phase budget the
+  // analysis would still have a full budget of its own at that point and
+  // nothing would have rejected yet.
+  it("spends ONE budget across the phases, not one per phase", async () => {
+    const SPENT_ON_UPLOAD = ANALYSIS_TIMEOUT_MS * 0.6;
+    genai.upload.mockImplementation(async () => {
+      await sleep(SPENT_ON_UPLOAD);
+      return { name: "files/abc123" };
     });
     genai.generateContent.mockImplementation(hangs);
     vi.useFakeTimers();
 
     try {
       const call = analyzeVideo(input);
-      const settled = expect(call).rejects.toBeInstanceOf(GeminiDeadlineError);
+      const settled = expect(call).rejects.toMatchObject({
+        phase: "analysis",
+      });
+      // The upload's 60% plus the remaining 40%, and not a millisecond of a
+      // second budget. Derived from the constant so the test is about the
+      // MECHANISM; the value itself is pinned separately above.
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS + 1000);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // THE CASE THE SHARED BUDGET CREATES, and the one the `race` on the SLEEP is
+  // the sole bound for.
+  //
+  // The budget can expire while the poll is sleeping between requests rather
+  // than inside one. Nothing about that sleep is reachable by an abort signal,
+  // so if it were awaited bare the deadline would not be noticed until the next
+  // request came back, and `generateContent` would then be entered with the
+  // budget already gone.
+  //
+  // An earlier version of this test claimed to cover exactly this and did not:
+  // it answered PROCESSING once and then ACTIVE, so the poll finished after one
+  // interval and the budget expired 597 seconds later inside a hanging
+  // `generateContent`, making it a duplicate of the analysis test above. Two
+  // independent reviewers caught it. It now keeps answering PROCESSING, so the
+  // abort really does land in the sleep.
+  it("catches a budget that expires while the poll is sleeping", async () => {
+    genai.get.mockResolvedValue({ state: "PROCESSING" });
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toMatchObject({ phase: "poll" });
       await vi.advanceTimersByTimeAsync(
         ANALYSIS_TIMEOUT_MS + POLL_INTERVAL_MS * 2,
       );
@@ -1048,8 +1079,25 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    // THE GUARANTEE, and the reason this is not just another timeout test: the
+    // analysis must never be entered once the budget is gone. If it were, it
+    // would be handed a signal that has already aborted, which the SDK wires
+    // with addEventListener and therefore never acts on, so the request would
+    // go out with no bound at all.
+    expect(genai.generateContent).not.toHaveBeenCalled();
   });
 
+  // THE DEFECT ITSELF. Before the deadline became a timer raced against the
+  // request, this hung for ever: the elapsed check lived at the top of the
+  // loop, so a request that never settles meant it was never evaluated again.
+  //
+  // The mock ignores the abortSignal entirely, deliberately. That models the
+  // worst real case rather than the friendliest one, because @google/genai
+  // 2.6.0 wires a signal by ADDING A LISTENER and never reading `.aborted`, so
+  // a signal handed over after the deadline already passed cancels nothing.
+  // Our liveness cannot rest on the SDK acting on it, and this test is what
+  // says so.
   it("abandons a poll request that never settles, at the budget", async () => {
     genai.get.mockImplementation(hangs);
     vi.useFakeTimers();
@@ -1119,11 +1167,13 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     expect(genai.generateContent).toHaveBeenCalledTimes(1);
   });
 
-  // ONE deadline for the phase, not one per request. Without this, re-arming
-  // the timer on every request passes both hang tests above and every
-  // signal-shape assertion below, while silently converting a ten minute phase
-  // budget into an unbounded loop of ten minute requests.
-  it("spends one budget across the whole phase, not one per request", async () => {
+  // ONE deadline for the whole CALL, not one per request. Without this,
+  // re-arming the timer on every request passes both hang tests above and every
+  // signal-shape assertion below, while silently converting a ten minute budget
+  // into an unbounded loop of ten minute requests. "phase" is now a type with
+  // three members, so it is the wrong word for the budget's scope: the sibling
+  // test above covers one-per-PHASE, this one covers one-per-REQUEST.
+  it("spends one budget across the whole call, not one per request", async () => {
     // Each request answers well inside the budget, so no single one could trip
     // a per-request timeout; together they run past it.
     genai.get.mockResolvedValue({ state: "PROCESSING" });
@@ -1177,6 +1227,15 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     // deadline, and an aborted poll must never cancel the delete that stops
     // the upload being orphaned. Collapsing the two controllers into one would
     // pass every other assertion here.
+    // AND the analysis call, which is the phase where the signal genuinely
+    // cancels (`generateContentInternal` forwards it) and therefore the one
+    // place dropping it costs a live request and its socket. The race would
+    // still bound liveness without it, so nothing else in this file goes red.
+    const [genArgs] = genai.generateContent.mock.calls[0] as [
+      { config?: { abortSignal?: AbortSignal } },
+    ];
+    expect(genArgs.config?.abortSignal).toBe(signals[0]);
+
     const [deleteArgs] = genai.delete.mock.calls[0] as [
       { config?: { abortSignal?: AbortSignal } },
     ];
@@ -1293,17 +1352,18 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
     );
   });
 
-  // The phase durations are the entire justification for deferring the bounds
-  // on the upload and the analysis call: without them those budgets stay
-  // guesses. A log nobody asserts is a log the next refactor deletes.
+  // The phase durations are what CHOSE the budget, and what a future
+  // re-derivation of it reads. They were once the justification for deferring
+  // the upload and analysis bounds; both landed in this change, so nothing is
+  // deferred any more. A log nobody asserts is a log the next refactor deletes.
   it("logs a duration for each of the three Gemini phases", async () => {
     await analyzeVideo(input);
 
     // PER MESSAGE, and the value must be a NUMBER. Asserting only that the
     // three keys exist somewhere across every log call passes on
     // `pollMs: undefined`, and on a key attached to the wrong line. These
-    // durations are the entire reason it is defensible to defer the bounds on
-    // the upload and the analysis call, and that is a claim about values.
+    // durations are what a re-derivation of the budget reads, and that is a
+    // claim about values, not about which keys exist.
     const fieldsFor = (fragment: string) => {
       const call = log.info.mock.calls.find(
         ([, msg]) => typeof msg === "string" && msg.includes(fragment),
