@@ -944,6 +944,41 @@ describe("showing alternates at the angle the PM already chose", () => {
     expect(thumb).toHaveStyle({ transform: `rotate(${angle}deg)` });
     expect(thumb.style.maxWidth !== "").toBe(bounded);
     expect(thumb.style.maxHeight !== "").toBe(bounded);
+
+    // THE UNIT, not just the presence, and this is the assertion that would
+    // have caught what production did. A percentage max-height resolves against
+    // the parent's height; the preview box is sized by its contents, so the cap
+    // computes to none and vanishes. Measured in a browser: the same markup
+    // painted 508px wide inside a 286px box with a percentage, and 286px with a
+    // container unit. jsdom performs no layout, so the unit is the only part of
+    // this a component test can see.
+    if (bounded) {
+      expect(thumb.style.maxWidth).toContain("cqw");
+      expect(thumb.style.maxHeight).toContain("cqw");
+      expect(thumb.style.maxWidth).not.toContain("%");
+      expect(thumb.style.maxHeight).not.toContain("%");
+    }
+  });
+
+  // AND THE CONTAINMENT THE UNIT MEASURES AGAINST. Without it `cqw` falls back
+  // to an ancestor that does declare one, or to the viewport, and the bound
+  // stops describing the box the picture has to fit inside.
+  it("declares the containment the bound is measured against", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          screenshot_rotation: 90,
+        } as unknown as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    const preview = (
+      await screen.findByAltText("The picture this finding shows now")
+    ).parentElement!;
+    expect(preview.style.containerType).toBe("inline-size");
   });
 
   // THE SECOND DEFENCE, and it is not redundant with the envelope above. The
