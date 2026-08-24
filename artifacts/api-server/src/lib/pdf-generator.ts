@@ -198,10 +198,11 @@ const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
  *
  * THE PAGE COST IS NOT GUARDED BY ANY TEST, and this is the same admission
  * FINDING_DETAIL_MIN_HEIGHT makes below. The evidence is five documents that do
- * not live in this repository. A test pins the drawn width to within about two
- * points, which stops silent drift, but 240 can be moved to 245 with the whole
- * suite green and the only thing that would notice is a client counting pages.
- * Re-measure against real reports rather than trusting the suite.
+ * not live in this repository. What IS guarded is the drawn size: the test
+ * pins it with `toBeCloseTo(..., 0)`, which is half a point, so moving 240 to
+ * 245 goes red. That is drift protection, not cost protection. Nothing in the
+ * suite can tell you whether a new number costs a client another twenty pages,
+ * so re-measure against real reports before changing it.
  *
  * The cliff is real and left in deliberately: 1090x1080 draws 181.7 wide and
  * 1080x1090 draws 237.8, so a 2% difference in shape is a 31% difference in
@@ -241,9 +242,26 @@ const PHOTO_GAP_PT = 4;
 interface OpenedImage {
   width: number;
   height: number;
-  /** EXIF orientation, 1 when absent. Above 4 means the drawn axes are swapped. */
+  /**
+   * EXIF orientation. ABSENT rather than 1 on a format that does not carry it,
+   * which is why every read of it defaults.
+   */
   orientation?: number;
+  /**
+   * Everything else pdfkit put on this object and needs back when it draws.
+   *
+   * Declared, and deliberately impossible to satisfy by hand, because the two
+   * fields above are what this file READS and they are nowhere near what
+   * `image()` REQUIRES: it reaches for the object's own `embed`, its `obj` and
+   * its label. Without this brand a future caller could build a plausible
+   * `{ width, height }`, pass the type checker, and fail inside pdfkit. The
+   * only way to obtain one of these is to have opened it.
+   */
+  readonly [OPENED_BY_PDFKIT]: true;
 }
+
+/** Brand key for OpenedImage. Not exported, so nothing outside can forge one. */
+declare const OPENED_BY_PDFKIT: unique symbol;
 
 interface PdfkitImageApi {
   openImage(src: string): OpenedImage;
@@ -805,6 +823,30 @@ export async function generatePdf(
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
 
+            // WHAT HAPPENS IF THIS THROWS, since the reserve above already
+            // counted the picture. The catch neither draws nor advances, so
+            // the block comes out SHORTER than was reserved for it. That is
+            // the safe direction and is left alone deliberately: over
+            // reserving can only make the page break fire early, never strand
+            // a detail block past the bottom of a page, which is the failure
+            // this file exists to prevent. Advancing anyway would print a
+            // blank gap where a picture is not. The asymmetry predates the
+            // shape-dependent box; it was the same when the reserve added a
+            // flat 188.
+            //
+            // For the formats this pipeline actually produces the branch is
+            // unreachable, which is worth recording rather than leaving as an
+            // unexplained mutation survivor. Every screenshot is a JPEG, and
+            // pdfkit forwards JPEG scan data as DCTDecode without decoding it,
+            // so a truncated or corrupted JPEG fails at MEASUREMENT instead.
+            // Probed: a JPEG with its back 40% inverted opens and draws.
+            //
+            // A PNG is the reachable case and it is worse than this catch: one
+            // carrying an alpha channel is decoded by png-js, which rethrows a
+            // zlib error from a callback, OUTSIDE any try. That is a process
+            // exit, not a missing picture. Nothing writes a PNG screenshot
+            // here today.
+            //
             // The guard that used to sit here is gone on purpose. The block
             // reserve above already includes photo.advance, so this one
             // could only fire when that reserve is wrong, and what it did about

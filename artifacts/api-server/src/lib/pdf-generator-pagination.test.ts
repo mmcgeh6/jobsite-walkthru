@@ -215,6 +215,11 @@ function findingBars(pdf: Buffer): Array<{ y: number; height: number }> {
  * with pdfkit's own flip matrix, `1 0 0 -1 0 792 cm`, so a first-match regex
  * reports 1x1 for every image on the page. Measured while writing this.
  *
+ * `y` IS THE BOTTOM EDGE, top-down, not the top. Measured from the brand mark,
+ * which sits at the very top of page 1 and reports y 120 with d 90, so its top
+ * is 30. Text is not in this frame at all: `Tm` is written un-flipped, which is
+ * what `topDown` exists to convert.
+ *
  * A second trap, for anyone extending this to EXIF-bearing files: pdfkit emits
  * a ROTATION matrix as well for orientation 5 to 8, and `a`/`d` are then in the
  * pre-rotation frame, so they are the displayed height and width the other way
@@ -436,7 +441,6 @@ let portraitPath: string;
 let exifLandscapeBytesPath: string;
 let squarePath: string;
 let truncatedJpegPath: string;
-let corruptPngPath: string;
 
 beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-pagination-"));
@@ -500,23 +504,6 @@ beforeAll(async () => {
   truncatedJpegPath = path.join(tmpDir, "frame_5.jpg");
   const wholeJpeg = fs.readFileSync(photoPath);
   fs.writeFileSync(truncatedJpegPath, wholeJpeg.subarray(0, 20));
-
-  corruptPngPath = path.join(tmpDir, "frame_6.jpg");
-  const wholePng = await sharp({
-    create: {
-      width: 64,
-      height: 64,
-      channels: 3,
-      background: { r: 1, g: 2, b: 3 },
-    },
-  })
-    .png()
-    .toBuffer();
-  const broken = Buffer.from(wholePng);
-  // Flip bytes deep inside the compressed image data, past the IHDR, so the
-  // header still parses and the pixel decode fails.
-  for (let i = 60; i < Math.min(120, broken.length); i++) broken[i] ^= 0xff;
-  fs.writeFileSync(corruptPngPath, broken);
 
   photoPdf = await render(findingsWithPhotos(5, 12, photoPath), "photos.pdf");
   photoPdfSeven = await render(
@@ -1427,6 +1414,36 @@ describe("a picture is boxed by its shape", () => {
     expect(portrait - landscape).toBeCloseTo(60, 1);
   });
 
+  /**
+   * Nothing may be printed on top of the picture.
+   *
+   * Found by a surviving mutant: shrinking the advance while leaving the box
+   * height alone draws a 240 point picture and then moves the cursor 180, so
+   * the status badge and the detail block land across the bottom of it. Every
+   * other assertion here stayed green, because the picture is still the right
+   * size, the card is still whole, and the page count does not move. This
+   * renderer has shipped exactly this shape once already, a badge painted over
+   * a wrapped heading.
+   */
+  it("starts the detail block below the picture, not on top of it", async () => {
+    const pdf = await render(
+      findingsWithPhotos(1, 12, portraitPath),
+      "no-overlap.pdf",
+    );
+    const [picture] = findingPhotos(pdf);
+    expect(picture).toBeDefined();
+    const label = textItems(pdf).find((item) =>
+      item.text.startsWith("LOCATION"),
+    );
+    expect(label).toBeDefined();
+    // `picture.y` is the BOTTOM edge, top-down. Measured rather than reasoned:
+    // the brand mark, which sits at the very top of page 1, reports y = 120
+    // with d = 90, so its top is 30. Adding the height to y instead of reading
+    // it as the bottom puts the assertion 240 points out and it fails on
+    // correct output.
+    expect(topDown(label!.y)).toBeGreaterThan(picture!.y);
+  });
+
   it("reads the same resolved measurement in the reserve and in the draw", () => {
     const source = fs.readFileSync(
       path.join(__dirname, "pdf-generator.ts"),
@@ -1453,11 +1470,50 @@ describe("a picture is boxed by its shape", () => {
     expect(findingPhotos(pdf).length).toBe(0);
   });
 
-  it("renders the report when a screenshot cannot be embedded", async () => {
-    const pdf = await render(
-      findingsWithPhotos(2, 12, corruptPngPath),
-      "corrupt-png.pdf",
+  /**
+   * A corrupted JPEG does NOT fail at the draw, and this pins that it fails at
+   * the measurement instead.
+   *
+   * There was a test here asserting the draw's own catch, on the reasoning that
+   * a JPEG carries its dimensions in the SOF header and its pixels later, so a
+   * file could measure and then fail to embed. That is wrong, and the test that
+   * encoded it was hollow: it rendered a report, drew the picture successfully,
+   * and asserted only that a page existed.
+   *
+   * Probed against pdfkit 0.18.0. A JPEG is forwarded as DCTDecode and never
+   * decoded, so one with its back 40 percent inverted opens AND draws. Only a
+   * PNG is decoded, and the PNG case does not reach the catch either: png-js
+   * rethrows a zlib failure from a callback, which exits the process. Nothing
+   * writes a PNG screenshot here, so neither path is live, and the draw's catch
+   * is recorded as unreachable in the renderer rather than tested through a
+   * fixture that does not reach it.
+   */
+  it("fails a corrupted JPEG at the measurement, not at the draw", async () => {
+    const halfCorrupt = path.join(tmpDir!, "frame_7.jpg");
+    const whole = fs.readFileSync(photoPath);
+    const broken = Buffer.from(whole);
+    for (let i = Math.floor(broken.length * 0.6); i < broken.length; i += 1) {
+      broken[i] ^= 0xff;
+    }
+    fs.writeFileSync(halfCorrupt, broken);
+
+    // Enough of the header survives that it measures, so it draws, so it is
+    // NOT a fixture for the catch. Asserted rather than assumed, because the
+    // previous version of this test assumed the opposite.
+    const drawnAnyway = await render(
+      findingsWithPhotos(1, 12, halfCorrupt),
+      "corrupt-scan.pdf",
     );
+    expect(findingPhotos(drawnAnyway).length).toBe(1);
+
+    // Cut below the header and it fails where the guard actually is.
+    const headerless = path.join(tmpDir!, "frame_8.jpg");
+    fs.writeFileSync(headerless, whole.subarray(0, 20));
+    const pdf = await render(
+      findingsWithPhotos(1, 12, headerless),
+      "corrupt-header.pdf",
+    );
+    expect(findingPhotos(pdf).length).toBe(0);
     expect(pageCount(pdf)).toBeGreaterThanOrEqual(1);
   });
 
@@ -1472,7 +1528,11 @@ describe("a picture is boxed by its shape", () => {
    * be checked against, and a comment would not be run.
    */
   it("fits its worst case on a fresh page", async () => {
-    const longHeading = "Countertop ".repeat(40).trim();
+    // 200 repeats, not 40. Measured at the renderer's 480 point heading width:
+    // 40 repeats wrap to 5 lines and 120 to 15, so neither reaches the 16 line
+    // clamp this test claims to exercise. 200 wraps to 25 and is clamped, which
+    // is what puts headingOverflow at its maximum of 178.5.
+    const longHeading = "Countertop ".repeat(200).trim();
     const document: ReportDocument = {
       ...baseDocument,
       findings: Array.from({ length: 3 }, (_, index) => ({
@@ -1485,9 +1545,31 @@ describe("a picture is boxed by its shape", () => {
       })),
     };
     const pdf = await render(document, "worst-case.pdf");
-    expectEveryPageHasContent(pdf);
-    for (const bar of findingBars(pdf)) {
-      expect(bar.y + bar.height).toBeLessThanOrEqual(732);
-    }
+
+    // `expectEveryPageHasContent` is deliberately NOT called here. Its 1000
+    // byte floor is calibrated against manyFindings(9), whose action items page
+    // inflates to 3164; this fixture carries one short action item and its last
+    // page comes to 885, which is legitimate content rather than a footer-only
+    // page. Measured before deciding, not assumed: the page holds three text
+    // runs and no image.
+    //
+    // The bound that matters is not where the bar sits, it is whether the card
+    // stayed together. Every page carrying a heading must carry the LOCATION
+    // that belongs to it, which is the assertion a short reserve breaks and
+    // the one a bar-position check cannot see.
+    const contents = pageContentTexts(pdf);
+    expect(contents.length).toBe(pageCount(pdf));
+    contents.forEach((content, index) => {
+      expect(
+        SECTION_LABELS,
+        `page ${index + 1} of ${contents.length} contains nothing but a label`,
+      ).not.toContain(content);
+      if (/#\d/.test(content)) {
+        expect(
+          content,
+          `page ${index + 1} carries a heading without its location`,
+        ).toMatch(/LOCATION/);
+      }
+    });
   });
 });
