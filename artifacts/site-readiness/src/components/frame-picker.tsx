@@ -99,6 +99,39 @@ function offsetLabel(
   return seconds < 0 ? `${seconds}s` : `+${seconds}s`;
 }
 
+/**
+ * The CSS turn that puts a RAW CANDIDATE frame at the angle the PM has already
+ * chosen for this finding.
+ *
+ * ONLY A CANDIDATE, and getting this wrong is the trap. A finding's own
+ * `screenshot_url` already serves bytes that were physically turned on disk at
+ * save time, which is the whole premise of the rotation feature, so applying
+ * this to it would turn the picture a SECOND time. The alternates are raw frames
+ * straight off the strip and have never been turned at all. The two share one
+ * image element in the preview below, which is exactly how a single unconditional
+ * transform would have gone wrong for every finding a PM has ever turned.
+ *
+ * A quarter turn also gets a SQUARE ENVELOPE. A transform runs after layout and
+ * does not exchange the element's width and height, so turning a box that was
+ * fitted wide leaves it sticking out of a container that is not square. Bounding
+ * both axes by the same value makes a quarter turn map the box onto itself. A
+ * half turn changes no dimension and needs none of this.
+ */
+function candidateTurn(rotation: number | undefined): {
+  className: string;
+  style: React.CSSProperties | undefined;
+} {
+  if (!rotation) return { className: "", style: undefined };
+  const style: React.CSSProperties = { transform: `rotate(${rotation}deg)` };
+  if (rotation === 90 || rotation === 270) {
+    // The container's own height cap, applied to BOTH axes, and never past the
+    // width actually available on a phone.
+    style.maxWidth = "min(45vh, 100%)";
+    style.maxHeight = "min(45vh, 100%)";
+  }
+  return { className: "", style };
+}
+
 export function FramePicker({
   report,
   finding,
@@ -396,7 +429,11 @@ export function FramePicker({
               {/* The preview is the instrument the decision is made from, and
                   it is a full-size JPEG over a jobsite connection. Without
                   these two states the PM watches an unexplained black box. */}
-              <div className="relative bg-black min-h-[220px] flex items-center justify-center">
+              {/* CLIPPED, belt and braces. The turn below is bounded so it
+                  cannot reach past this box, and if that arithmetic is ever
+                  broken the picture stops at the edge instead of crossing the
+                  controls underneath it. */}
+              <div className="relative bg-black min-h-[220px] flex items-center justify-center overflow-hidden">
                 {previewState === "loading" && current && !showingCurrent && (
                   <p
                     role="status"
@@ -447,6 +484,16 @@ export function FramePicker({
                     // portrait frame lands. The container reserves the height
                     // instead, so either orientation settles into one box.
                     className="max-h-[45vh] w-full object-contain"
+                    // THE CANDIDATE ONLY. `showingCurrent || !current` is the
+                    // same condition that picks the source two lines up, and it
+                    // has to be the same one: the finding's own picture is
+                    // already turned in its bytes, so a turn applied here would
+                    // be the second.
+                    style={
+                      showingCurrent || !current
+                        ? undefined
+                        : candidateTurn(finding.screenshot_rotation).style
+                    }
                   />
                 )}
                 <span className="absolute top-2 left-2 bg-black/80 text-white font-mono text-[10px] uppercase px-2 py-1">
@@ -607,6 +654,11 @@ export function FramePicker({
                         // orientation uncropped, which is the whole reason the
                         // server caps an edge rather than a named axis.
                         className="w-[100px] h-[100px] object-contain bg-black"
+                        // ALWAYS a raw candidate here, so this needs none of the
+                        // preview's condition. The box is a fixed square, so a
+                        // quarter turn has an identical footprint and no
+                        // envelope is needed either.
+                        style={candidateTurn(finding.screenshot_rotation).style}
                       />
                       {/* SOLID BACKGROUND, and outside the image is not an
                           option here so it is opaque instead. There is no

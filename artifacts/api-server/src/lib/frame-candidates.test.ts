@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import path from "path";
+import sharp from "sharp";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
   chosenScreenshotName,
@@ -52,6 +53,7 @@ function row(over: Partial<CandidateRow> = {}): CandidateRow {
     chosenAt: null,
     screenshotPath: "/data/screenshots/report_a/frame_2.jpg",
     originalScreenshotPath: null,
+    screenshotRotation: 0,
     findingTimestamp: "00:35",
     ...over,
   };
@@ -135,10 +137,94 @@ const copyFrame = async (from: string, to: string) => {
   return true;
 };
 
+/** Every path handed to the byte-writing half, in order. */
+const written: string[] = [];
+/** Set by a test to make the SECOND write fail after the first one succeeded. */
+let writeFails = false;
+/** Whether an exclusive write reports that it created the file. */
+let writeCreates = true;
+/** Set by a test to make the source of a turn unreadable. */
+let sourceReadable = true;
+
+/**
+ * A real, ASYMMETRIC JPEG.
+ *
+ * Not a solid rectangle, and not a square. Dimensions alone cannot tell 90 from
+ * 270, because both swap the axes, and cannot tell 0 from 180, because neither
+ * changes them. The only thing that can catch a turn applied the wrong way round
+ * is where a marked corner ends up, so this carries a bright block in one corner
+ * of an otherwise dark picture.
+ */
+const MARKED_JPEG = await sharp({
+  create: {
+    width: 40,
+    height: 20,
+    channels: 3,
+    background: { r: 10, g: 10, b: 10 },
+  },
+})
+  .composite([
+    {
+      input: await sharp({
+        create: {
+          width: 8,
+          height: 8,
+          channels: 3,
+          background: { r: 250, g: 250, b: 250 },
+        },
+      })
+        .png()
+        .toBuffer(),
+      top: 0,
+      left: 0,
+    },
+  ])
+  .jpeg()
+  .toBuffer();
+
+/** Where the bright block sits, as a corner name. */
+async function markedCorner(bytes: Buffer): Promise<string> {
+  const { data, info } = await sharp(bytes)
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const at = (x: number, y: number) =>
+    data[(y * info.width + x) * info.channels] ?? 0;
+  const w = info.width - 1;
+  const h = info.height - 1;
+  const corners: Array<[string, number]> = [
+    ["top-left", at(2, 2)],
+    ["top-right", at(w - 2, 2)],
+    ["bottom-right", at(w - 2, h - 2)],
+    ["bottom-left", at(2, h - 2)],
+  ];
+  const brightest = corners.reduce((a, b) => (b[1] > a[1] ? b : a));
+  return brightest[0];
+}
+
+/** The four filesystem doubles both writers now take. */
+const FS_DEPS = {
+  readSource: async () => (sourceReadable ? MARKED_JPEG : null),
+  writeExclusive: async (at: string, bytes: Buffer) => {
+    written.push(at);
+    if (writeFails) throw new Error("disk full");
+    lastWritten = bytes;
+    return writeCreates;
+  },
+  withinRoot: async () => rootAllows,
+};
+
+/** The bytes the last exclusive write received, for the direction assertions. */
+let lastWritten: Buffer | null = null;
+
 beforeEach(() => {
   copied.length = 0;
+  written.length = 0;
   rootAllows = true;
   originalReadable = true;
+  writeFails = false;
+  writeCreates = true;
+  sourceReadable = true;
+  lastWritten = null;
 });
 
 /** True unless a test says otherwise, so containment is exercised explicitly. */
@@ -154,7 +240,7 @@ const ARGS = {
   userId: 99,
   now: NOW,
   copyFrame,
-  withinRoot: async () => rootAllows,
+  ...FS_DEPS,
 };
 
 describe("naming the adopted frame", () => {
@@ -589,6 +675,7 @@ describe("putting the original back", () => {
       {
         id: 11,
         originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+        screenshotRotation: 0,
       },
     ];
     r.returning = [[{ id: 7 }], [{ id: 42 }]];
@@ -599,6 +686,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(out).toEqual({
@@ -623,6 +711,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
@@ -645,6 +734,7 @@ describe("putting the original back", () => {
       {
         id: 11,
         originalScreenshotPath: "/data/screenshots/report_a/frame_2.jpg",
+        screenshotRotation: 0,
       },
     ];
     r.returning = [[{ id: 7 }]];
@@ -655,15 +745,21 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(r.sets.map((x) => Object.keys(x).sort().join(","))).toEqual([
       "revision,updatedAt,updatedBy",
       "originalScreenshotPath,screenshotPath,screenshotRotation,unrotatedScreenshotPath",
     ]);
-    // The recorded original is always an unturned picture, so putting it back
-    // leaves the finding unturned.
+    // A finding NOBODY HAS TURNED comes back untouched, and this is the case
+    // that must stay byte-identical to the behaviour before the turn was
+    // carried: no second file, no derived name, the recorded original itself.
     expect(r.sets.at(-1)!.screenshotRotation).toBe(0);
+    expect(r.sets.at(-1)!.screenshotPath).toBe(
+      "/data/screenshots/report_a/frame_2.jpg",
+    );
+    expect(written).toEqual([]);
     expect(r.sets.at(-1)!.unrotatedScreenshotPath).toBeNull();
     expect(r.sets.some((x) => "chosenAt" in x)).toBe(false);
   });
@@ -672,7 +768,9 @@ describe("putting the original back", () => {
   // that too would put a strip back on screen whose every thumbnail 404s.
   it("does not un-reclaim the alternates", async () => {
     const r = recorder();
-    r.selectRows = [{ id: 11, originalScreenshotPath: "/x/frame_2.jpg" }];
+    r.selectRows = [
+      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+    ];
     r.returning = [[{ id: 7 }]];
 
     await restoreOriginal(r.db, {
@@ -681,6 +779,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(r.sets.some((x) => "reclaimedAt" in x)).toBe(false);
@@ -701,6 +800,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
@@ -713,7 +813,9 @@ describe("putting the original back", () => {
   // screen that shows it.
   it("refuses when the recorded original is no longer readable", async () => {
     const r = recorder();
-    r.selectRows = [{ id: 11, originalScreenshotPath: "/x/frame_2.jpg" }];
+    r.selectRows = [
+      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+    ];
     r.returning = [[{ id: 7 }]];
     originalReadable = false;
 
@@ -723,6 +825,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(out).toEqual({ ok: false, kind: "not_found" });
@@ -732,7 +835,9 @@ describe("putting the original back", () => {
 
   it("refuses a stale revision and writes nothing to the finding", async () => {
     const r = recorder();
-    r.selectRows = [{ id: 11, originalScreenshotPath: "/x/frame_2.jpg" }];
+    r.selectRows = [
+      { id: 11, originalScreenshotPath: "/x/frame_2.jpg", screenshotRotation: 0 },
+    ];
     r.returning = [[]];
 
     const out = await restoreOriginal(r.db, {
@@ -741,6 +846,7 @@ describe("putting the original back", () => {
       expectedRevision: 4,
       userId: 99,
       originalIsUsable: async () => originalReadable,
+      ...FS_DEPS,
     });
 
     expect(out).toEqual({ ok: false, kind: "revision_conflict" });
