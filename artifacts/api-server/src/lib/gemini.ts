@@ -301,14 +301,40 @@ export async function analyzeVideo(
   // `generateContent` is handed an already-aborted signal on the very next
   // line. The race is what guarantees OUR liveness whatever the SDK does.
   //
-  // The signal still goes to the SDK, because that is what cancels a live
-  // request and frees its socket. Note what it does NOT do: the SDK documents
-  // the signal as "a client-only operation. Using it to cancel an operation
-  // will not cancel the request in the service. You will still be charged
-  // usage for any applicable operations." So an expired budget stops us
-  // waiting; it does not stop Gemini working or billing. The backstop against
-  // a cap set too low burning quota on repeated attempts is
-  // MAX_REPORT_JOB_ATTEMPTS in the runner, not this number.
+  // The signal still goes to the SDK, and what it buys DIFFERS BY PHASE. Read
+  // in 2.6.0's `dist/node` rather than assumed, because the wrong summary here
+  // is what makes the race look like belt and braces:
+  //
+  //   files.get        `getInternal` forwards `config.abortSignal` to the
+  //                    request. Cancelled for real.
+  //   generateContent  `generateContentInternal` forwards it. Cancelled for
+  //                    real.
+  //   files.upload     `uploadFile(file, config)` reads `mimeType`, `name` and
+  //                    `displayName`, hands `config.httpOptions` to
+  //                    `fetchUploadUrl`, and then calls
+  //                    `uploader.upload(file, uploadUrl, this)` with NO config
+  //                    at all. The signal is never read. INERT.
+  //
+  // So on the upload the race is not merely the guarantee, it is the ONLY
+  // thing that happens: we stop waiting, and the chunked transfer carries on
+  // holding its file handle and its socket until it finishes by itself. That
+  // is a real cost and it is why the attempt cap matters, but it is bounded by
+  // MAX_REPORT_JOB_ATTEMPTS rather than unbounded, and the alternative is a
+  // report that hangs for ever. Passing the signal anyway is deliberate: it is
+  // part of the documented `UploadFileConfig`, it costs nothing, and it starts
+  // working the day the SDK forwards it. `gemini.test.ts` pins the installed
+  // version at exactly 2.6.0, so that day arrives as a red test.
+  //
+  // NOT fixable with `httpOptions.timeout` here: that reaches only
+  // `fetchUploadUrl`, not the chunk uploader, and it mutates undici's GLOBAL
+  // dispatcher, which would silently change the timeout behaviour of
+  // `dropbox-client.ts`. See CLEANUP_TIMEOUT_MS for that trap in full.
+  //
+  // Separately, and true of all three: the SDK documents the signal as "a
+  // client-only operation. Using it to cancel an operation will not cancel the
+  // request in the service. You will still be charged usage for any applicable
+  // operations." An expired budget stops us waiting; it does not stop Gemini
+  // working or billing.
   const deadline = new AbortController();
   const deadlineTimer = setTimeout(() => deadline.abort(), ANALYSIS_TIMEOUT_MS);
   // A hung job must not hold a shutting-down process open. Same reason the
@@ -383,15 +409,19 @@ export async function analyzeVideo(
   // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
   // omitted. Harmless only because that basename is multer's random hex. Do not
   // give VIDEOS_DIR human-readable filenames without revisiting this.
-  // BOUNDED, and the one exit this whole function cannot clean up after.
+  // BOUNDED BY THE RACE ALONE, and the one exit this whole function cannot
+  // clean up after. The `abortSignal` below is inert on this specific call in
+  // 2.6.0; the block at the top of this function has the reading that proves
+  // it and says why the argument stays anyway.
   //
   // An abort here rejects before `uploadedFile.name` exists, so the `finally`
   // below never runs and the file, if Gemini committed one, is orphaned. That
   // is the same orphan the cleanup block already documents as out of reach,
   // except a deadline makes it reachable on purpose rather than only on a
-  // network failure, and the SDK's "will not cancel the request in the
-  // service" note means the server may well finish an upload we stopped
-  // waiting for. Deliberately not fixed here: deleting it needs a name we
+  // network failure. Two separate reasons the server may finish an upload we
+  // walked away from: the transfer is never actually cancelled, and the SDK's
+  // own note says cancelling "will not cancel the request in the service"
+  // regardless. Deliberately not fixed here: deleting it needs a name we
   // never received, and the resumable upload's session URL, which the SDK does
   // not surface. Gemini expires uploads on its own, so the cost is quota for a
   // while rather than a leak that grows without bound.

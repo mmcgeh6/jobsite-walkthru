@@ -527,6 +527,16 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
   // This does not test the SDK, which is not reachable from here. It makes the
   // version move loudly, so somebody re-reads the uploader and raises the bound
   // deliberately. Raise it WITH that re-read, not to make a red suite go green.
+  //
+  // A SECOND guarantee now rides on this same pin. Read at 2.6.0:
+  // `uploadFile(file, config)` uses `mimeType`, `name` and `displayName`,
+  // passes `config.httpOptions` to `fetchUploadUrl`, and calls
+  // `uploader.upload(file, uploadUrl, this)` with no config, so the
+  // `abortSignal` the upload is given is never read. `getInternal` and
+  // `generateContentInternal` both DO forward it. `analyzeVideo` therefore
+  // races every phase rather than trusting the signal, and passes the signal
+  // on the upload anyway so it starts working the day the SDK forwards it.
+  // When this pin goes red, re-read that too.
   it("pins the exact SDK version whose upload path was actually read", () => {
     // Read by path rather than resolved. `@google/genai` declares an `exports`
     // map that does not list `./package.json`, so `require.resolve` throws
@@ -936,10 +946,11 @@ describe("analyzeVideo: the deadline binds the request, not the loop", () => {
   // concurrency at 1, so every queued walkthrough waited behind it.
   //
   // Deleting `abortSignal` from the upload call does NOT fail this test, and
-  // that is correct rather than a gap: the race is what enforces our liveness,
-  // exactly as it does for the poll, because the SDK's listener-only wiring
-  // means the signal alone guarantees nothing. The signal's presence is pinned
-  // separately, in the argv assertion above.
+  // that is correct rather than a gap. On this call the signal is not merely
+  // insufficient, it is INERT: `uploadFile` in 2.6.0 never reads it. The race
+  // is the entire bound here, so a test of the bound cannot see the signal at
+  // all. Its presence is pinned separately by the argv assertion above, and
+  // the reason to keep passing something the SDK ignores is on the constant.
   it("abandons an upload that never settles, at the budget", async () => {
     genai.upload.mockImplementation(hangs);
     vi.useFakeTimers();
