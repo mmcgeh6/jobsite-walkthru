@@ -418,7 +418,7 @@ let photoPdf: Buffer;
 /**
  * A second shape, and it is not redundant.
  *
- * `photoPdf` catches FINDING_PHOTO_HEIGHT and FINDING_DETAIL_MIN_HEIGHT going
+ * `photoPdf` catches the photo advance and FINDING_DETAIL_MIN_HEIGHT going
  * to zero, but NOT the `maxY()` to `page.height` swap, which is the exact 60
  * point mistake that caused this bug in the first place. That swap was swept
  * across 192 shapes and breaks only at 7 to 9 findings with SHORT descriptions,
@@ -625,7 +625,7 @@ describe("generatePdf finding blocks", () => {
   // heading must carry exactly as many LOCATION labels as it has headings.
   //
   // Measured coverage, so the next reader knows what this does and does not
-  // buy. Mutating each reserve term to zero: FINDING_PHOTO_HEIGHT and
+  // buy. Mutating each reserve term to zero: the photo advance and
   // FINDING_DETAIL_MIN_HEIGHT go red on the 5 finding shape, the `maxY()` to
   // `page.height` swap goes red on the 7 finding shape, and
   // FINDING_HEADER_HEIGHT and FINDING_BADGE_HEIGHT survive BOTH. That last
@@ -1518,12 +1518,76 @@ describe("a picture is boxed by its shape", () => {
   });
 
   /**
+   * A zero dimension is refused at the measurement, not left to the draw.
+   *
+   * pdfkit tells an already-opened image apart from a path by the truthiness of
+   * `width && height`, so an object carrying a zero is treated as a path and
+   * `image()` throws ERR_INVALID_ARG_TYPE. Probed: a JPEG whose SOF marker
+   * declares height 0 opens cleanly and reports 2x0.
+   *
+   * Without the guard this is the ONE input that reaches the draw's catch, and
+   * it reaches it after the reserve has already counted a picture that never
+   * appears. A 1x1 image draws fine, so the square fixture does not cover this.
+   */
+  it("refuses a picture with a zero dimension", async () => {
+    const zeroHeight = path.join(tmpDir!, "frame_9.jpg");
+    const good = fs.readFileSync(photoPath);
+    const buf = Buffer.from(good);
+    for (let i = 0; i < buf.length - 9; i += 1) {
+      // Start-of-frame marker: the two bytes after the length and precision
+      // carry the height.
+      if (buf[i] === 0xff && buf[i + 1] === 0xc0) {
+        buf.writeUInt16BE(0, i + 5);
+        break;
+      }
+    }
+    fs.writeFileSync(zeroHeight, buf);
+
+    const pdf = await render(
+      findingsWithPhotos(1, 12, zeroHeight),
+      "zero-dimension.pdf",
+    );
+    expect(findingPhotos(pdf).length).toBe(0);
+
+    // "No picture was drawn" is true whether the guard refuses it or the draw
+    // throws and is caught, so it cannot tell the two apart. What CAN is the
+    // page-break reserve: refused at the measurement, the finding reserves
+    // nothing for a picture and lays out exactly like one that never had a
+    // screenshot. Left to the draw, the reserve still counts 188 points for an
+    // image that never appears, and the detail block sits that much lower.
+    const noPhoto = await render(
+      {
+        ...baseDocument,
+        findings: [
+          {
+            ...baseDocument.findings[0]!,
+            description: "requirement ".repeat(12).trim(),
+            screenshotPath: null,
+          },
+        ],
+      },
+      "no-photo-at-all.pdf",
+    );
+    const locationY = (buffer: Buffer) => {
+      const label = textItems(buffer).find((item) =>
+        item.text.startsWith("LOCATION"),
+      );
+      expect(label).toBeDefined();
+      return topDown(label!.y);
+    };
+    expect(locationY(pdf)).toBeCloseTo(locationY(noPhoto), 1);
+  });
+
+  /**
    * The worst shape the reserve has to hold, with its slack stated.
    *
    * 18 header + 178.5 of heading overflow at the 16 line clamp + 248 photo + 28
-   * badge + 87 detail minimum is 559.5, against 672 of usable page. The 112
-   * points of slack mean this cannot fail until the box passes roughly 350, so
-   * it is a bound with a number attached rather than a guard that is close to
+   * badge + 87 detail minimum is 559.5. The page offers 672, but the guard
+   * weighs `doc.y + FINDING_CARD_GAP + blockReserve`, so 8 of those are spent
+   * before the reserve is, and a finding may claim 664. That leaves 104.5 of
+   * slack, not the 112 an earlier version of this comment claimed by forgetting
+   * the gap, and it puts the ceiling on the portrait box near 344 rather than
+   * 352. So this is a bound with a number attached rather than a guard close to
    * firing. It is here because the number is the one a future box change has to
    * be checked against, and a comment would not be run.
    */

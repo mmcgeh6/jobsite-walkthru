@@ -219,8 +219,9 @@ const PHOTO_BOX_HEIGHT_PORTRAIT = 240;
  * The white space above and below a picture, once each.
  *
  * The old 188 was 4 + 180 + 4 and read as a single constant, which hid that one
- * of the two halves is the literal `doc.y + 4` at the draw. Changing that 4
- * without changing this would desynchronise the advance from the ink silently.
+ * of the two halves was the literal `doc.y + 4` at the draw. Both halves are
+ * this constant now, so the two cannot drift apart; before, changing that 4
+ * desynchronised the advance from the ink silently.
  * Not to be confused with FINDING_CARD_GAP, which is the gap BETWEEN findings.
  */
 const PHOTO_GAP_PT = 4;
@@ -315,6 +316,21 @@ function measureFindingPhoto(
   } catch {
     return null;
   }
+  // A dimension of zero is not a picture, and it is not merely useless: pdfkit
+  // recognises an already-opened image by the truthiness of `width && height`,
+  // so an object carrying a zero falls through to being treated as a path and
+  // `image()` throws ERR_INVALID_ARG_TYPE. Probed with a JPEG whose SOF marker
+  // declares height 0, which opens cleanly and reports 2x0. Refusing it here
+  // puts the finding on the photoless path instead of into the draw's catch.
+  if (
+    !Number.isFinite(image.width) ||
+    !Number.isFinite(image.height) ||
+    image.width <= 0 ||
+    image.height <= 0
+  ) {
+    return null;
+  }
+
   const swapped = (image.orientation ?? 1) > 4;
   const drawnWidth = swapped ? image.height : image.width;
   const drawnHeight = swapped ? image.width : image.height;
@@ -377,7 +393,9 @@ const FINDING_CARD_BAR_HEIGHT = 12;
  * drift would have started ellipsizing titles the API declares legal.
  *
  * The reserve stays affordable at 16: overflow 178.5 gives a block reserve of
- * 484.5 against the 664 a finding may claim on a fresh page.
+ * 499.5 for a landscape picture and 559.5 for a portrait one, against the 664 a
+ * finding may claim on a fresh page. (484.5 until the picture's box became
+ * shape-dependent, when the photo term went from a flat 188 to 188 or 248.)
  *
  * The DRAW is bounded to the same number, not just the arithmetic. Bounding one
  * and not the other is what silently loses text: the bar would stop while
@@ -834,18 +852,25 @@ export async function generatePdf(
             // shape-dependent box; it was the same when the reserve added a
             // flat 188.
             //
-            // For the formats this pipeline actually produces the branch is
-            // unreachable, which is worth recording rather than leaving as an
-            // unexplained mutation survivor. Every screenshot is a JPEG, and
-            // pdfkit forwards JPEG scan data as DCTDecode without decoding it,
-            // so a truncated or corrupted JPEG fails at MEASUREMENT instead.
-            // Probed: a JPEG with its back 40% inverted opens and draws.
+            // WHAT REACHES THIS CATCH, probed rather than reasoned, because an
+            // earlier version of this comment claimed nothing did.
             //
-            // A PNG is the reachable case and it is worse than this catch: one
-            // carrying an alpha channel is decoded by png-js, which rethrows a
-            // zlib error from a callback, OUTSIDE any try. That is a process
-            // exit, not a missing picture. Nothing writes a PNG screenshot
-            // here today.
+            // Not a corrupted JPEG: pdfkit forwards JPEG scan data as
+            // DCTDecode without decoding it, so one with its back 40% inverted
+            // opens AND draws, and a truncated header fails at MEASUREMENT.
+            //
+            // A ZERO DIMENSION does. pdfkit tells an opened image apart from a
+            // path by the truthiness of `width && height`, so an object
+            // carrying a zero is treated as a path and throws
+            // ERR_INVALID_ARG_TYPE here. `measureFindingPhoto` refuses those,
+            // which is what makes this branch quiet rather than unreachable,
+            // and the difference matters: delete that guard and this catch
+            // starts firing on a picture the reserve already counted.
+            //
+            // A PNG would be worse than this catch rather than caught by it:
+            // one carrying an alpha channel is decoded by png-js, which
+            // rethrows a zlib error from a callback, OUTSIDE any try. That is
+            // a process exit. Nothing writes a PNG screenshot here today.
             //
             // The guard that used to sit here is gone on purpose. The block
             // reserve above already includes photo.advance, so this one

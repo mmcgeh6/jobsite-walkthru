@@ -20,7 +20,9 @@ import heicConvert from "heic-convert";
  * than one that fails:
  *
  * - EXIF orientation. A phone held upright records landscape pixels plus a
- *   "rotate me" flag. Browsers honour it, pdfkit does not, so the same photo
+ *   "rotate me" flag. Browsers honour it, and so does pdfkit 0.18.0, which
+ *   swaps the axes before it fits whenever the flag is above 4. Stripping the
+ *   flag here is still what keeps the two from having to agree, so the photo
  *   looks right in the app and lies on its side in the PDF.
  * - Size. A 12MP photo is around 4MB and pdfkit embeds it whole, so a handful of
  *   manual findings turns a report into a 30MB download over jobsite cellular.
@@ -35,7 +37,8 @@ import heicConvert from "heic-convert";
 /**
  * The longest edge of a stored photo, in pixels.
  *
- * The PDF draws a screenshot into a box 320pt wide and 180pt tall
+ * The PDF draws a screenshot into a box 295pt wide and 180 or 240pt tall,
+ * the taller one when the picture is portrait
  * (pdf-generator.ts), so at 150dpi it can never use more than ~670px. 1600 is
  * comfortably above that, which leaves room for the app's own full-size view and
  * for the box to grow, while cutting a 12MP phone photo to roughly a tenth of
