@@ -2238,6 +2238,32 @@ router.get(
  * would then be served for ever as the rotated picture. Only this function
  * knows the write was its own.
  */
+/**
+ * The bytes of a screenshot this process is about to derive from, or null when
+ * the path names nothing usable.
+ *
+ * SHARED BY ALL THREE WRITERS, and that is the point of it being a function
+ * rather than three inline closures. Turning a picture, adopting a frame at an
+ * angle and restoring an original at an angle all read a stored path and hand it
+ * to the same encoder, so they have to agree about what counts as readable.
+ * `O_NOFOLLOW` and the containment check are the agreement.
+ *
+ * A refusal is null rather than a throw because "the file is gone" is an ordinary
+ * outcome on this disk: the reclamation sweep and a deleted report both reach it.
+ * The caller decides whether its own moment makes that routine or a fault.
+ */
+async function readScreenshotBytes(filePath: string): Promise<Buffer | null> {
+  const contained = await containedIn(SCREENSHOTS_DIR, filePath);
+  if (contained.kind !== "inside") return null;
+  const opened = await openRegularFile(contained.path);
+  if (!opened.ok) return null;
+  try {
+    return await opened.handle.readFile();
+  } finally {
+    await opened.handle.close();
+  }
+}
+
 async function writeScreenshotExclusive(
   to: string,
   bytes: Buffer,
@@ -2379,17 +2405,7 @@ router.post(
               rotation: body.rotation,
               expectedRevision: body.expected_revision,
               userId,
-              readSource: async (filePath) => {
-                const contained = await containedIn(SCREENSHOTS_DIR, filePath);
-                if (contained.kind !== "inside") return null;
-                const opened = await openRegularFile(contained.path);
-                if (!opened.ok) return null;
-                try {
-                  return await opened.handle.readFile();
-                } finally {
-                  await opened.handle.close();
-                }
-              },
+              readSource: readScreenshotBytes,
               writeExclusive: writeScreenshotExclusive,
               discard: async (filePath) => {
                 await fs.promises.rm(filePath, { force: true }).catch(() => {});
@@ -2505,6 +2521,17 @@ router.post(
                 await opened.handle.close();
                 return true;
               },
+              // THE SAME FOUR THE ROTATION ROUTE INJECTS, and deliberately the
+              // same functions rather than near-copies: putting the original
+              // back at the PM's angle is the same write the rotation route
+              // performs, so it has to tolerate the same collisions and clean up
+              // the same way.
+              readSource: readScreenshotBytes,
+              writeExclusive: writeScreenshotExclusive,
+              withinRoot: async (candidate) =>
+                (await containedIn(SCREENSHOTS_DIR, candidate)).kind ===
+                "inside",
+              discardFrame,
             }),
           )
           .catch(refusalFromRollback);
@@ -2558,6 +2585,11 @@ router.post(
             discardFrame,
             withinRoot: async (candidate) =>
               (await containedIn(SCREENSHOTS_DIR, candidate)).kind === "inside",
+            // Adopting carries the PM's angle into the frame it adopts, which
+            // means a second write, so this path now needs the reader and the
+            // byte-comparing writer the rotation route already uses.
+            readSource: readScreenshotBytes,
+            writeExclusive: writeScreenshotExclusive,
           }),
         )
         .catch(refusalFromRollback);

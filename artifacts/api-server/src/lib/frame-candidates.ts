@@ -2,6 +2,11 @@ import fs from "fs/promises";
 import path from "path";
 import { openRegularFile } from "./open-regular-file";
 import { STRIP_DIR_NAME } from "./frame-strip";
+import {
+  isRotation,
+  rotateJpeg,
+  rotatedScreenshotName,
+} from "./screenshot-rotation";
 import { and, eq, asc, isNull, sql } from "drizzle-orm";
 import {
   findingFrameCandidatesTable,
@@ -68,6 +73,12 @@ export interface CandidateRow {
   originalScreenshotPath: string | null;
   /** Null unless the PM has turned this finding's picture; then it is the source. */
   unrotatedScreenshotPath: string | null;
+  /**
+   * The angle the PM has already put this finding at, which adopting carries
+   * into the frame it adopts. Read from the row and never from the request: a
+   * client-supplied angle would let a stale tab decide what bytes get written.
+   */
+  screenshotRotation: number;
   findingTimestamp: string | null;
 }
 
@@ -106,6 +117,15 @@ export function candidateRowsQuery(
       // Read so that adopting a frame records the UNTURNED picture as the
       // original rather than a derived one. See the pointer write below.
       unrotatedScreenshotPath: findingsTable.unrotatedScreenshotPath,
+      // Read so that adopting CARRIES the turn instead of clearing it.
+      //
+      // ITS ABSENCE WOULD BE SILENT, which is why it is called out here rather
+      // than left to read as one more column. Dropping this line makes
+      // `target.screenshotRotation` undefined, undefined is falsy, the carry
+      // branch is never taken, and adopting quietly goes back to discarding the
+      // PM's turn with no error and no failing assertion anywhere that does not
+      // check the stored VALUE.
+      screenshotRotation: findingsTable.screenshotRotation,
       // The moment the finding describes, which is what the strip was captured
       // around and what every offset is rendered relative to.
       findingTimestamp: findingsTable.timestamp,
@@ -267,6 +287,142 @@ export interface ChooseArgs {
    * Optional so a test can leave it out and see the copy stand.
    */
   discardFrame?: (at: string) => Promise<void>;
+  /** The bytes, or null when the file this path names is gone. */
+  readSource: (filePath: string) => Promise<Buffer | null>;
+  /**
+   * Writes bytes under a name nothing else may already own, resolving true when
+   * it CREATED the file.
+   *
+   * It MUST tolerate an existing name whose bytes match, and refuse one whose
+   * bytes differ. A turned file's name is a pure function of its source and its
+   * angle, so restoring at an angle the finding was directly turned to earlier
+   * derives the name that first turn already wrote and left behind. Turn, adopt,
+   * restore is an ordinary sequence rather than a corner, so a bare exclusive
+   * create would fail on the common path. The encode is deterministic in source,
+   * angle and quality, so the collision holds the same picture; bytes that
+   * differ are somebody else's file and refusing is correct.
+   */
+  writeExclusive: (filePath: string, bytes: Buffer) => Promise<boolean>;
+}
+
+/** What a picker write stores, plus the files it is responsible for undoing. */
+interface CarriedTurn {
+  screenshotPath: string;
+  screenshotRotation: number;
+  unrotatedScreenshotPath: string | null;
+  /** Every file THIS call created, in the order it created them. */
+  created: string[];
+}
+
+/**
+ * Put an unturned picture at the angle the finding is already at.
+ *
+ * THE ANGLE DESCRIBES THE CAMERA, NOT THE FRAME. Every frame in a strip comes
+ * from the same few seconds of the same walkthrough, so if the finding's picture
+ * is on its side then so is every alternate. A PM who has already said which way
+ * is up should not have to say it again for each frame they audition.
+ *
+ * This REVERSES the pair of writes that used to clear `screenshot_rotation` and
+ * `unrotated_screenshot_path` here. The reason recorded for clearing them was
+ * that the adopted file carries no turn in its bytes, so the row would claim an
+ * angle its picture did not have and the next turn would read
+ * `unrotated_screenshot_path` and resurrect the frame the PM had just replaced.
+ * That reason is answered rather than overruled: the bytes ARE turned now, and
+ * the source recorded beside them is the file they were turned from.
+ *
+ * ZERO RETURNS BEFORE THE DESTINATION IS EVEN DERIVED, and that is not an
+ * optimisation. `rotateJpeg` hands back the same buffer at 0, so continuing
+ * would write it to a name ending `_r0.jpg`, which `SERVABLE_SCREENSHOT_FILENAME`
+ * deliberately refuses: a finding nobody has turned would stop being able to
+ * serve its own picture. At zero this must leave the disk and the row exactly as
+ * the old code left them.
+ *
+ * `rotateJpeg` is called rather than injected, on purpose. A stubbed rotation
+ * would let every test pass while the picture came out a quarter turn from where
+ * it belongs, because the only thing that can tell 90 from 270 is real pixels.
+ */
+async function carryTurn(
+  unturnedPath: string,
+  rotation: number,
+  createdUnturned: boolean,
+  deps: Pick<ChooseArgs, "readSource" | "writeExclusive" | "withinRoot">,
+): Promise<CarriedTurn> {
+  const created = createdUnturned ? [unturnedPath] : [];
+  if (rotation === 0) {
+    return {
+      screenshotPath: unturnedPath,
+      screenshotRotation: 0,
+      unrotatedScreenshotPath: null,
+      created,
+    };
+  }
+
+  // NARROWED FROM THE COLUMN, not asserted. `screenshot_rotation` is a
+  // `smallint`, so it arrives as a plain number, and the CHECK constraint that
+  // keeps it to a quarter turn lives in the schema rather than in the type. The
+  // constraint's own comment says it exists because the column outlives the
+  // route, so this is the same argument one layer up: a value that is not a
+  // quarter turn must stop here rather than reach sharp, which would happily
+  // turn a picture 45 degrees and store it as the finding's screenshot.
+  if (!isRotation(rotation)) {
+    throw new Error(`not a quarter turn: ${rotation}`);
+  }
+
+  // A BASENAME, so it has to be joined. `rotatedScreenshotName` returns
+  // `frame_1042_r90.jpg` and nothing else; handing that straight to a write
+  // would put it beside the process working directory instead of beside its
+  // source, and the containment check below would be the only thing to notice.
+  const turnedPath = path.join(
+    path.dirname(unturnedPath),
+    rotatedScreenshotName(unturnedPath, rotation),
+  );
+  if (!(await deps.withinRoot(turnedPath))) {
+    throw new Error(
+      `turned screenshot resolved outside the tree: ${turnedPath}`,
+    );
+  }
+
+  // THROWN, not refused. Every routine refusal on both callers is decided before
+  // anything is written; by the time this runs the revision has been bumped, so
+  // an unreadable source is a genuine fault and has to roll the whole thing back
+  // rather than commit a bump for a change that did not happen.
+  const bytes = await deps.readSource(unturnedPath);
+  if (!bytes) {
+    throw new Error(`could not read the picture to turn: ${unturnedPath}`);
+  }
+
+  const turned = await rotateJpeg(bytes, rotation);
+  if (await deps.writeExclusive(turnedPath, turned)) created.push(turnedPath);
+
+  return {
+    screenshotPath: turnedPath,
+    screenshotRotation: rotation,
+    unrotatedScreenshotPath: unturnedPath,
+    created,
+  };
+}
+
+/**
+ * Undo every file a failed write created, and NOTHING else.
+ *
+ * A file this call did not create belongs to somebody else: an exclusive create
+ * that tolerated an existing name did so because the bytes matched, which means
+ * an earlier visit to the same angle wrote it and something may still point at
+ * it. Deleting it here would be this feature reaching outside its own blast
+ * radius, which is the exact rule `copyFrameExclusive` states about itself.
+ *
+ * Reverse order so a directory empties from the leaf. A discard that throws must
+ * not stop the others and must not replace the error that brought us here: the
+ * original failure is what the caller has to see.
+ */
+async function discardCreated(
+  created: readonly string[],
+  discardFrame?: (at: string) => Promise<void>,
+): Promise<void> {
+  if (!discardFrame) return;
+  for (const at of [...created].reverse()) {
+    await discardFrame(at).catch(() => {});
+  }
 }
 
 /**
@@ -481,42 +637,106 @@ export async function chooseCandidate(
   //    which is the exact case the exclusive create exists to protect.
   const created = await args.copyFrame(target.path, newPath);
 
+  // EVERY FILE THIS CALL CREATED, not one flag for one file. The turn below adds
+  // a second write, so a single boolean can no longer say what the undo owns:
+  // it would either leave the turned file behind on a rollback, or delete a copy
+  // that a previous attempt made and this one merely reused.
+  let owned: string[] = created ? [newPath] : [];
+  // What the finding ends up pointing at, which is the turned file whenever the
+  // PM had turned this finding. Reported back so the route and its tests read
+  // the picture that was actually stored rather than the copy it came from.
+  let chosenPath = newPath;
+
   try {
+    // 4b. The turn, carried into the frame being adopted.
+    //
+    //     INSIDE THIS TRY, and it is the reason the try now opens above the
+    //     copy's own bookkeeping rather than only around the pointer write. A
+    //     throw between the copy and the pointer used to escape the catch
+    //     entirely and leak the copy for good.
+    const turn = await carryTurn(
+      newPath,
+      target.screenshotRotation,
+      created,
+      args,
+    );
+    owned = turn.created;
+
     // 5. The pointer. `original_screenshot_path` is written only when it is
     //    still null, so a restore followed by anything else can never lose the
     //    frame the pipeline originally picked.
     await db
       .update(findingsTable)
       .set({
-        screenshotPath: newPath,
+        screenshotPath: turn.screenshotPath,
         // THE UNROTATED PICTURE IS WHAT GETS REMEMBERED, not whatever the
         // pointer happened to name. A PM who turned this finding is pointing at
         // a derived file, and recording that as "the original" would make a
         // later restore hand back turned bytes labelled as untouched, so the
         // next turn would turn them a second time.
         originalScreenshotPath: sql`coalesce(${findingsTable.originalScreenshotPath}, ${target.unrotatedScreenshotPath ?? target.screenshotPath})`,
-        // ADOPTING A FRAME CLEARS THE TURN, because the adopted file carries no
-        // turn in its bytes. Leaving the pair alone was the defect: the row went
-        // on claiming an angle the new picture did not have, and the next turn
-        // read `unrotated_screenshot_path` as its source and silently brought
-        // back the frame the PM had just replaced. Both CHECK constraints stay
-        // satisfied throughout, so nothing raises and nothing is logged.
-        screenshotRotation: 0,
-        unrotatedScreenshotPath: null,
+        // ADOPTING A FRAME CARRIES THE TURN. These two come from `carryTurn`
+        // together with the path above, and the three cannot be set apart from
+        // each other: `findings_rotation_source_agrees` requires an angle and a
+        // source to be present or absent together, and the picture the path
+        // names has to be the one the angle describes.
+        //
+        // This used to clear both, so an adopted frame arrived on its side for a
+        // PM who had already turned the finding, and adopting silently undid
+        // work they had done. The reason recorded for clearing was that the
+        // adopted file carried no turn in its bytes; it does now.
+        screenshotRotation: turn.screenshotRotation,
+        unrotatedScreenshotPath: turn.unrotatedScreenshotPath,
       })
       .where(eq(findingsTable.id, findingId));
+
+    chosenPath = turn.screenshotPath;
   } catch (err) {
-    if (created) await args.discardFrame?.(newPath);
+    await discardCreated(owned, args.discardFrame);
     throw err;
   }
 
   return {
     ok: true,
     repeat: false,
-    newScreenshotPath: newPath,
+    newScreenshotPath: chosenPath,
     previousScreenshotPath: target.screenshotPath,
     stripDir,
   };
+}
+
+/**
+ * The finding row `restoreOriginal` locks, as a builder rather than inline.
+ *
+ * EXTRACTED SO ITS COLUMNS ARE FALSIFIABLE. Every other test on this path drives
+ * a recording fake that hands back whatever its fixture names, so a column
+ * deleted from the real select is invisible to all of them: restoring would
+ * silently stop carrying the PM's angle with the whole suite green. Rendering
+ * this through drizzle's real dialect is the only assertion that can see it,
+ * which is the same reason `candidateRowsQuery` is its own function.
+ */
+export function restoreFindingQuery(
+  db: CandidateDb,
+  reportId: number,
+  findingId: number,
+) {
+  return db
+    .select({
+      id: findingsTable.id,
+      originalScreenshotPath: findingsTable.originalScreenshotPath,
+      // Read for the same reason the candidate query reads it, and with the same
+      // hazard: without this line the angle is undefined, undefined is falsy,
+      // and restoring silently goes back to handing the PM a sideways picture.
+      screenshotRotation: findingsTable.screenshotRotation,
+    })
+    .from(findingsTable)
+    .where(
+      and(
+        eq(findingsTable.id, findingId),
+        eq(findingsTable.reportId, reportId),
+      ),
+    )
+    .for("update");
 }
 
 export type RestoreOutcome =
@@ -553,25 +773,23 @@ export async function restoreOriginal(
      * renders a broken image on every screen that shows it.
      */
     originalIsUsable: (candidate: string) => Promise<boolean>;
+    /**
+     * The same three as the adopt path, for the same reason: putting the
+     * original back at the angle the PM is holding means writing a turned copy
+     * of it, so this function performs a filesystem write for the first time and
+     * needs the undo that goes with one.
+     */
+    readSource: ChooseArgs["readSource"];
+    writeExclusive: ChooseArgs["writeExclusive"];
+    withinRoot: ChooseArgs["withinRoot"];
+    discardFrame?: ChooseArgs["discardFrame"];
   },
 ): Promise<RestoreOutcome> {
   // The report first, for the deadlock reason `chooseCandidate` gives above.
   const held = await lockReport(db, args.reportId);
   if (held.length === 0) return { ok: false, kind: "not_found" };
 
-  const found = await db
-    .select({
-      id: findingsTable.id,
-      originalScreenshotPath: findingsTable.originalScreenshotPath,
-    })
-    .from(findingsTable)
-    .where(
-      and(
-        eq(findingsTable.id, args.findingId),
-        eq(findingsTable.reportId, args.reportId),
-      ),
-    )
-    .for("update");
+  const found = await restoreFindingQuery(db, args.reportId, args.findingId);
 
   const finding = found[0];
   if (!finding || !finding.originalScreenshotPath) {
@@ -600,18 +818,40 @@ export async function restoreOriginal(
 
   if (bumped.length === 0) return { ok: false, kind: "revision_conflict" };
 
-  await db
-    .update(findingsTable)
-    .set({
-      screenshotPath: finding.originalScreenshotPath,
-      originalScreenshotPath: null,
-      // The recorded original is always an unturned picture (see the adopt
-      // path), so putting it back means the finding is unturned again. Leaving
-      // a stale angle here would describe bytes that do not carry it.
-      screenshotRotation: 0,
-      unrotatedScreenshotPath: null,
-    })
-    .where(eq(findingsTable.id, args.findingId));
+  // THE ORIGINAL COMES BACK AT THE ANGLE THE PM IS HOLDING. The recorded
+  // original is always an unturned picture, which is what makes this a turn of
+  // it rather than a turn of something already turned. Restoring at zero instead
+  // would hand back a sideways picture to a PM who had already said which way is
+  // up, which is the same complaint this card is about, one path over.
+  //
+  // The destination it derives is the SAME NAME the finding's first direct turn
+  // wrote, because both are that original at that angle. That is why the write
+  // has to be the byte-comparing one: this collision is the ordinary case.
+  let restored = finding.originalScreenshotPath;
+  let owned: string[] = [];
+  try {
+    const turn = await carryTurn(
+      finding.originalScreenshotPath,
+      finding.screenshotRotation,
+      false,
+      args,
+    );
+    owned = turn.created;
+    restored = turn.screenshotPath;
+
+    await db
+      .update(findingsTable)
+      .set({
+        screenshotPath: turn.screenshotPath,
+        originalScreenshotPath: null,
+        screenshotRotation: turn.screenshotRotation,
+        unrotatedScreenshotPath: turn.unrotatedScreenshotPath,
+      })
+      .where(eq(findingsTable.id, args.findingId));
+  } catch (err) {
+    await discardCreated(owned, args.discardFrame);
+    throw err;
+  }
 
   // `chosen_at` IS DELIBERATELY LEFT ALONE, and an earlier version cleared it.
   //
@@ -629,7 +869,9 @@ export async function restoreOriginal(
   // What actually changed is the pointer, and `original_screenshot_path` going
   // null is what says there is nothing left to put back. The surface reads that
   // rather than inferring it from a reason.
-  return { ok: true, restoredPath: finding.originalScreenshotPath };
+  // The file the finding now POINTS AT, which is the turned copy whenever the PM
+  // is holding an angle, not the untouched original it was derived from.
+  return { ok: true, restoredPath: restored };
 }
 
 /**

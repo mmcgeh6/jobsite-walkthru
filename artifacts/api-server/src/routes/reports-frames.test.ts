@@ -4,6 +4,7 @@ import request from "supertest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import sharp from "sharp";
 
 /**
  * THE THREE PICKER ROUTES.
@@ -183,9 +184,49 @@ function candidate(over: Record<string, unknown> = {}) {
       "frame_2.jpg",
     ),
     originalScreenshotPath: null,
+    // A REAL ROW ALWAYS HAS ONE: the column is NOT NULL with a default of 0, so
+    // a fixture that omits it is describing a row the database cannot hold, and
+    // the picker refuses an angle it cannot recognise rather than guessing.
+    screenshotRotation: 0,
     findingTimestamp: "00:35",
     ...over,
   };
+}
+
+/**
+ * A real, ASYMMETRIC JPEG.
+ *
+ * A quarter turn is invisible in a square and a half turn is invisible in
+ * anything uniform, so this carries a bright block in one corner and the
+ * assertions read where it landed.
+ */
+async function markedJpeg(): Promise<Buffer> {
+  return await sharp({
+    create: {
+      width: 40,
+      height: 20,
+      channels: 3,
+      background: { r: 10, g: 10, b: 10 },
+    },
+  })
+    .composite([
+      {
+        input: await sharp({
+          create: {
+            width: 8,
+            height: 8,
+            channels: 3,
+            background: { r: 250, g: 250, b: 250 },
+          },
+        })
+          .png()
+          .toBuffer(),
+        top: 0,
+        left: 0,
+      },
+    ])
+    .jpeg()
+    .toBuffer();
 }
 
 beforeAll(async () => {
@@ -613,6 +654,68 @@ describe("choosing a frame", () => {
     ).toBe("FULL-FRAME-BYTES");
   });
 
+  // END TO END AT AN ANGLE, through the real reader and the real exclusive
+  // write, which is what the unit tests around `chooseCandidate` cannot reach:
+  // they inject doubles for both. This is the only place the bytes on disk are
+  // the bytes a general contractor would receive.
+  it("writes the adopted frame at the angle the finding is already at", async () => {
+    // A REAL, ASYMMETRIC JPEG. A quarter turn is invisible in a square, and a
+    // half turn is invisible in anything uniform, so the strip frame carries a
+    // bright corner and the assertion reads where it landed.
+    const marked = await markedJpeg();
+    fs.writeFileSync(path.join(stripDir, "strip_003.jpg"), marked);
+
+    queryResults = chooseQueue([candidate({ screenshotRotation: 90 })]);
+    returningResults = [[{ id: 7 }], [{ id: 42 }]];
+
+    const res = await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ frame_index: 3, expected_revision: 4 });
+
+    expect(res.status).toBe(200);
+    const reportDir = path.join(dataDir, "uploads", "screenshots", "report_a");
+    const left = fs.readdirSync(reportDir);
+    // BOTH files: the untouched copy, which is what a later turn is derived
+    // from, and the turned one the finding now points at.
+    expect(left).toContain("frame_1042.jpg");
+    expect(left).toContain("frame_1042_r90.jpg");
+
+    const pointer = setValues.find((s) => "screenshotPath" in s.values);
+    expect(pointer?.values).toMatchObject({
+      screenshotPath: path.join(reportDir, "frame_1042_r90.jpg"),
+      screenshotRotation: 90,
+      unrotatedScreenshotPath: path.join(reportDir, "frame_1042.jpg"),
+    });
+
+    // The picture really turned, and it turned CLOCKWISE. Dimensions alone
+    // cannot say which way: 90 and 270 swap the axes identically.
+    const turned = await sharp(
+      fs.readFileSync(path.join(reportDir, "frame_1042_r90.jpg")),
+    )
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect([turned.info.width, turned.info.height]).toEqual([20, 40]);
+    const at = (x: number, y: number) =>
+      turned.data[(y * turned.info.width + x) * turned.info.channels] ?? 0;
+    // Top-left went to the top-right.
+    expect(at(turned.info.width - 3, 2)).toBeGreaterThan(200);
+    expect(at(2, 2)).toBeLessThan(60);
+  });
+
+  // THE REGRESSION BAR. A finding nobody has turned reaches the disk exactly as
+  // it did before the angle was carried: one file, no derived name.
+  it("writes only the copy when the finding is not turned", async () => {
+    happyPath();
+    await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ frame_index: 3, expected_revision: 4 });
+
+    const reportDir = path.join(dataDir, "uploads", "screenshots", "report_a");
+    expect(
+      fs.readdirSync(reportDir).filter((n) => n.startsWith("frame_1042")),
+    ).toEqual(["frame_1042.jpg"]);
+  });
+
   it("moves the pointer and records where the original was", async () => {
     happyPath();
     await request(app)
@@ -651,7 +754,7 @@ describe("restoring the original", () => {
 
     // lock, finding read, the pointer write, then the report response.
     queryResults = chooseQueue(
-      [{ id: 11, originalScreenshotPath: original }],
+      [{ id: 11, originalScreenshotPath: original, screenshotRotation: 0 }],
       1,
     );
     returningResults = [[{ id: 7 }], [{ id: 42 }]];
@@ -665,13 +768,87 @@ describe("restoring the original", () => {
     expect(pointer?.values).toEqual({
       screenshotPath: original,
       originalScreenshotPath: null,
-      // The recorded original is always an UNTURNED picture, so putting it back
-      // leaves the finding unturned. Left alone, the row would go on claiming an
-      // angle these bytes do not carry, and the next turn would read a stale
-      // source and resurrect a picture the PM had replaced.
+      // THIS finding was never turned, so putting the original back leaves it
+      // untouched. A finding the PM HAS turned keeps its angle, which is the
+      // test below rather than this one.
       screenshotRotation: 0,
       unrotatedScreenshotPath: null,
     });
+  });
+
+  // RESTORE AT AN ANGLE, through the real reader and the real exclusive write.
+  // The unit tests around `restoreOriginal` inject doubles for both, so this is
+  // the only place the bytes that reach the disk are the product's own.
+  it("puts the original back at the angle the PM is holding", async () => {
+    const original = path.join(
+      dataDir,
+      "uploads",
+      "screenshots",
+      "report_a",
+      "frame_2.jpg",
+    );
+    fs.writeFileSync(original, await markedJpeg());
+
+    queryResults = chooseQueue(
+      [{ id: 11, originalScreenshotPath: original, screenshotRotation: 90 }],
+      1,
+    );
+    returningResults = [[{ id: 7 }], [{ id: 42 }]];
+
+    const res = await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ restore_original: true, expected_revision: 4 });
+
+    expect(res.status).toBe(200);
+    const turned = original.replace(/\.jpg$/, "_r90.jpg");
+    expect(fs.existsSync(turned)).toBe(true);
+
+    const pointer = setValues.find((s) => "screenshotPath" in s.values);
+    expect(pointer?.values).toEqual({
+      screenshotPath: turned,
+      originalScreenshotPath: null,
+      screenshotRotation: 90,
+      unrotatedScreenshotPath: original,
+    });
+    // The untouched original is still there, because a later turn is derived
+    // from it and the restore never overwrites in place.
+    expect(fs.readFileSync(original)).toEqual(await markedJpeg());
+  });
+
+  // THE COLLISION, exercised against the real writer rather than a flag on a
+  // double. A turned file's name is a pure function of its source and its
+  // angle, so restoring at an angle this finding was turned to earlier lands on
+  // the name that first turn already wrote. Turn, adopt, restore is three taps,
+  // so a writer that refused an existing name would fail on the ordinary path.
+  it("accepts a turned file an earlier turn already left there", async () => {
+    const original = path.join(
+      dataDir,
+      "uploads",
+      "screenshots",
+      "report_a",
+      "frame_2.jpg",
+    );
+    const source = await markedJpeg();
+    fs.writeFileSync(original, source);
+    // EXACTLY what the product will produce: same source, same angle, same
+    // quality. Bytes that merely looked similar would prove nothing, because
+    // the writer compares them.
+    fs.writeFileSync(
+      original.replace(/\.jpg$/, "_r90.jpg"),
+      await sharp(source).rotate(90).jpeg({ quality: 85 }).toBuffer(),
+    );
+
+    queryResults = chooseQueue(
+      [{ id: 11, originalScreenshotPath: original, screenshotRotation: 90 }],
+      1,
+    );
+    returningResults = [[{ id: 7 }], [{ id: 42 }]];
+
+    const res = await request(app)
+      .post("/api/reports/7/findings/11/frame")
+      .send({ restore_original: true, expected_revision: 4 });
+
+    expect(res.status).toBe(200);
   });
 
   it("refuses when the recorded original is no longer on disk", async () => {
@@ -679,6 +856,7 @@ describe("restoring the original", () => {
       [
         {
           id: 11,
+          screenshotRotation: 0,
           originalScreenshotPath: path.join(
             dataDir,
             "uploads",

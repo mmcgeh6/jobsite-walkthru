@@ -828,3 +828,163 @@ describe("putting the original back", () => {
     });
   });
 });
+
+describe("showing alternates at the angle the PM already chose", () => {
+  // THE POINT OF THE CARD. The alternates are raw frames straight off the
+  // strip, so a finding a PM has turned shows every candidate on its side next
+  // to an upright current picture, and picking one used to undo the turn.
+  it("turns a rail thumbnail to the finding's angle", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    // BY ITS SOURCE, because the thumbnail carries an empty alt on purpose:
+    // the tile around it already names the frame and its offset, and a
+    // duplicate description would be announced twice.
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb).toHaveStyle({ transform: "rotate(90deg)" });
+  });
+
+  // THE SECOND ROTATION IS THE BUG. One image element is toggled between a
+  // candidate and the finding's own picture, and the finding's picture is
+  // already turned IN ITS BYTES on disk. A transform applied to both turns that
+  // one twice, and it would do so for exactly the findings this feature exists
+  // to serve. Two independent reviewers found this in the plan before it was
+  // written; this is what keeps it found.
+  it("never turns the picture the finding already shows", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    // Before anything is picked the preview is already showing "Now".
+    const now = await screen.findByAltText(
+      "The picture this finding shows now",
+    );
+    expect(now.style.transform).toBe("");
+  });
+
+  // THE STATE THE PREVIOUS TEST CANNOT SEE, and the one a PM actually reaches.
+  // With nothing picked, the condition that separates the two images is never
+  // put to work: there is no candidate, so `!current` alone decides it. Pick a
+  // frame and press Compare and the toggle is what decides, which is the half
+  // that double-turns the PM's own picture if it is dropped.
+  it("still never turns it after a frame is picked and Compare is pressed", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({ screenshot_rotation: 90 } as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    await userEvent.click(await screen.findByTestId("rail-thumb-1"));
+
+    // The candidate is showing, and IT is turned.
+    const candidate = await screen.findByAltText(/^Frame at /);
+    expect(candidate).toHaveStyle({ transform: "rotate(90deg)" });
+    // Both axes bounded, on the full preview rather than only the square rail:
+    // this is the box that is not square, so it is the one a quarter turn can
+    // push outside its container.
+    expect(candidate.style.maxWidth).not.toBe("");
+    expect(candidate.style.maxHeight).not.toBe("");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /compare with the picture/i }),
+    );
+
+    const now = await screen.findByAltText(
+      "The picture this finding shows now",
+    );
+    expect(now.style.transform).toBe("");
+    expect(now.style.maxWidth).toBe("");
+  });
+
+  // A QUARTER TURN IS BOUNDED ON BOTH AXES, and a half turn is not.
+  //
+  // A transform runs after layout and does not exchange the element's width and
+  // height, so turning a picture that was fitted wide leaves it sticking out of
+  // a preview box that is not square. Bounding both axes by the same value makes
+  // the turn map the box onto itself. A half turn changes no dimension, so
+  // bounding it there would shrink a picture for no reason.
+  //
+  // jsdom performs NO LAYOUT, so this asserts the declared bound rather than the
+  // painted result. Whether the picture actually stays inside its container is a
+  // real-browser question, and it is checked by opening a turned finding's
+  // picker in production, which is where this product is tested.
+  it.each([
+    [90, true],
+    [270, true],
+    [180, false],
+  ])("bounds a %i turn on both axes: %s", async (angle, bounded) => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          screenshot_rotation: angle,
+        } as unknown as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb).toHaveStyle({ transform: `rotate(${angle}deg)` });
+    expect(thumb.style.maxWidth !== "").toBe(bounded);
+    expect(thumb.style.maxHeight !== "").toBe(bounded);
+  });
+
+  // THE SECOND DEFENCE, and it is not redundant with the envelope above. The
+  // envelope is arithmetic and arithmetic can be broken by a later edit; the
+  // clip is what decides whether breaking it puts a picture across the controls
+  // underneath or just crops it at the edge of the black box.
+  it("clips the preview box", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(
+      <FramePicker
+        report={REPORT}
+        finding={finding({
+          screenshot_rotation: 90,
+        } as unknown as Partial<Finding>)}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+    await userEvent.click(await screen.findByTestId("rail-thumb-1"));
+
+    // Around the CANDIDATE, which is the image that carries a turn, so the clip
+    // is asserted on the box that a turn can overflow rather than on the one it
+    // never touches.
+    const preview = (await screen.findByAltText(/^Frame at /)).parentElement!;
+    expect(preview.className).toContain("overflow-hidden");
+  });
+
+  // A finding nobody has turned is untouched, so the attribute is absent rather
+  // than set to a zero turn: `rotate(0deg)` still creates a stacking context and
+  // a containing block, which is a rendering change for every finding in the
+  // product to no purpose.
+  it("leaves an unturned finding's frames alone", async () => {
+    stubFetch(() => jsonResponse(STRIP));
+    renderSignedIn(<FramePicker report={REPORT} finding={finding()} />);
+
+    await userEvent.click(screen.getByRole("button", { name: /show 3/i }));
+
+    // BY ITS SOURCE, because the thumbnail carries an empty alt on purpose:
+    // the tile around it already names the frame and its offset, and a
+    // duplicate description would be announced twice.
+    const thumb = await screen.findByTestId("rail-thumb-1");
+    expect(thumb.style.transform).toBe("");
+  });
+});
