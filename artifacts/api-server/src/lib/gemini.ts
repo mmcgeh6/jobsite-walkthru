@@ -130,26 +130,63 @@ export const GeminiReportResultSchema = z.object({
 export type GeminiFinding = z.infer<typeof GeminiFindingSchema>;
 export type GeminiReportResult = z.infer<typeof GeminiReportResultSchema>;
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) =>
+  new Promise((resolve) => {
+    // UNREF'd for the same reason the analysis deadline is. When the deadline
+    // wins the race against this sleep, nothing clears this handle, so a refed
+    // 3 second timer would survive the abort and hold a shutting-down process
+    // open, which is precisely the invariant the deadline's own unref claims.
+    setTimeout(resolve, ms).unref?.();
+  });
 
 /**
- * How long a freshly uploaded video may stay in PROCESSING, and how often to
- * ask. Exported so `gemini.test.ts` can DERIVE its fake-clock advance from the
+ * How long the WHOLE analysis may take: the upload, the wait for PROCESSING to
+ * become ACTIVE, and the analysis call, sharing one budget. `POLL_INTERVAL_MS`
+ * is how often the middle phase asks.
+ *
+ * **It was `POLL_TIMEOUT_MS` and it bounded the poll alone.** The other two
+ * phases took no deadline at all, so either one hanging held a report in the
+ * analysing stage for ever, with job concurrency at 1 and everything queued
+ * waiting behind it. ONE budget rather than three, because ten minutes was
+ * always meant to be the wait for a video to be processed: three independent
+ * caps would silently make the real worst case the sum of them, and nothing on
+ * the PM's screen would say the promised ten minutes had become twenty.
+ *
+ * The trade that buys, stated rather than glossed: a slow upload now eats into
+ * what is left for the analysis, where a per-phase cap would have handed the
+ * poll a fresh budget however long the upload took.
+ *
+ * **Why 600000 is still the right number, measured rather than kept by
+ * inertia.** Seven complete runs in production on 2026-08-23, over footage from
+ * 13.7MB/20s to 301MB/4m10s. Worst TOTAL was 110.4s (upload 8.8, poll 43.6,
+ * analysis 58.0), so the budget is 5.4x the worst real run, and the upload is
+ * 8% of it. The 500MB ceiling in `routes/reports.ts` is 1.66x the largest
+ * sample, which extrapolates that upload to roughly 14.6s.
+ *
+ * **What that sample cannot tell you**, so that nobody reads 5.4x as more
+ * certainty than it is: seven runs, one afternoon, one instance, and every one
+ * of them a deliberate field test rather than PM traffic. Phase durations have
+ * only been logged since `dda3816` and the PM rollout has not happened, so
+ * waiting does not grow this sample; generating more walkthroughs does. The
+ * headroom and the retry classification in `job-runner.ts` are what cover the
+ * gap, not the sample size.
+ *
+ * Exported so `gemini.test.ts` can DERIVE its fake-clock advance from the
  * budget instead of restating it. That coupling is the point: with the number
  * written out in both places, lowering the cap passes the suite, and a one
  * minute cap abandons every walkthrough Gemini needs longer than a minute to
- * process, which is the large-video case this budget exists for. ADR 0001
- * records the cap as well, and that copy is prose rather than a second source
- * of truth.
+ * process. Because a derived test passes for ANY value, the value itself is
+ * pinned by a separate assertion. ADR 0001 records the cap as well, and that
+ * copy is prose rather than a second source of truth.
  */
-export const POLL_TIMEOUT_MS = 10 * 60 * 1000;
+export const ANALYSIS_TIMEOUT_MS = 10 * 60 * 1000;
 export const POLL_INTERVAL_MS = 3000;
 
 // Re-exported so existing importers of this module are unchanged. It LIVES in
 // gemini-errors.ts, which imports no SDK, because `job-runner.ts` reads it
 // under test factories that mock this module away. See that file.
-export { GeminiPollTimeoutError } from "./gemini-errors";
-import { GeminiPollTimeoutError } from "./gemini-errors";
+export { GeminiDeadlineError } from "./gemini-errors";
+import { GeminiDeadlineError, type GeminiPhase } from "./gemini-errors";
 
 /**
  * The deadline on the best-effort cleanup DELETE, and it is a liveness bound
@@ -257,6 +294,118 @@ export async function analyzeVideo(
     "Uploading video to Gemini Files API",
   );
 
+  // ONE deadline for the whole call, armed before the first byte moves.
+  //
+  // EVERY PHASE IS RACED against `expired`, and it is worth being exact about
+  // what that buys, because an earlier version of this comment was not and got
+  // it backwards.
+  //
+  // Where the race is the ONLY bound: `files.upload`, whose signal is inert
+  // (see the reading below), and the `sleep` between polls, which no signal
+  // reaches at all. Where the SDK really would cancel on its own: `files.get`
+  // and `generateContent`. So the race is not a backstop on two of the four
+  // awaits, it is the whole mechanism.
+  //
+  // What the race also does is make one hazard UNREACHABLE rather than merely
+  // unlikely, and the distinction matters because the hazard is real in the
+  // SDK. `includeExtraHttpOptionsToRequestInit` in 2.6.0 does
+  // `abortSignal.addEventListener('abort', ...)` and never reads
+  // `abortSignal.aborted`, so a signal handed over AFTER the deadline passed
+  // wires an internal controller nobody will ever abort and that request goes
+  // out unbounded. No phase here can be entered in that state, because every
+  // await between phases goes through `race`: an abort during the sleep
+  // rejects out of the poll block, and the only code between the last raced
+  // await and the next SDK call is synchronous, which a macrotask timer cannot
+  // interleave with. Add one unraced await between phases and that guarantee
+  // is gone with nothing to say so.
+  //
+  // The signal still goes to the SDK, and what it buys DIFFERS BY PHASE. Read
+  // in 2.6.0's `dist/node` rather than assumed, because the wrong summary here
+  // is what makes the race look like belt and braces:
+  //
+  //   files.get        `getInternal` forwards `config.abortSignal` to the
+  //                    request. Cancelled for real.
+  //   generateContent  `generateContentInternal` forwards it. Cancelled for
+  //                    real.
+  //   files.upload     `uploadFile(file, config)` reads `mimeType`, `name` and
+  //                    `displayName`, hands `config.httpOptions` to
+  //                    `fetchUploadUrl`, and then calls
+  //                    `uploader.upload(file, uploadUrl, this)` with NO config
+  //                    at all. The signal is never read. INERT.
+  //
+  // So on the upload the race is not merely the guarantee, it is the ONLY
+  // thing that happens: we stop waiting, and the chunked transfer carries on
+  // holding its file handle and its socket until it finishes by itself. That
+  // is a real cost and it is why the attempt cap matters, but it is bounded by
+  // MAX_REPORT_JOB_ATTEMPTS rather than unbounded, and the alternative is a
+  // report that hangs for ever. Passing the signal anyway is deliberate: it is
+  // part of the documented `UploadFileConfig`, it costs nothing, and it starts
+  // working the day the SDK forwards it. `gemini.test.ts` pins the installed
+  // version at exactly 2.6.0, so that day arrives as a red test.
+  //
+  // NOT fixable with `httpOptions.timeout` here: that reaches only
+  // `fetchUploadUrl`, not the chunk uploader, and it mutates undici's GLOBAL
+  // dispatcher, which would silently change the timeout behaviour of
+  // `dropbox-client.ts`. See CLEANUP_TIMEOUT_MS for that trap in full.
+  //
+  // Separately, and true of all three: the SDK documents the signal as "a
+  // client-only operation. Using it to cancel an operation will not cancel the
+  // request in the service. You will still be charged usage for any applicable
+  // operations." An expired budget stops us waiting; it does not stop Gemini
+  // working or billing.
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(() => deadline.abort(), ANALYSIS_TIMEOUT_MS);
+  // A hung job must not hold a shutting-down process open. Same reason the
+  // drain retry in `job-runner.ts` is unref'd. Optional call because the handle
+  // is typed as the DOM's `number` in some configurations while Node returns a
+  // `Timeout`; measured present on both the real handle and the one vitest's
+  // fake timers hand back.
+  deadlineTimer.unref?.();
+
+  // ONE listener of OURS, created once rather than per phase or per request.
+  // This does not make the signal listener-free: the SDK adds its own listener
+  // per request and never removes it, so a full budget retains one per poll
+  // request until the call ends, ANALYSIS_TIMEOUT_MS divided by
+  // POLL_INTERVAL_MS of them. Racing this one pending promise also retains a
+  // reaction record per `race()` call, which is a SECOND growth term the
+  // listener count on its own does not describe.
+  //
+  // Measured rather than assumed to be a problem, on Node 22.22.3 with
+  // --expose-gc: 210 B per SDK listener and 313 B per race, and a full budget
+  // is about 201 listeners plus about 400 races, so roughly 167 KB held for
+  // the duration of ONE call. It is released when the call returns: fifty
+  // sequential calls retained 71.9 KB in total afterwards, which is noise
+  // rather than fifty times the per-call graph. Node also emits no listener
+  // warning for an AbortSignal (probed at 200), so nothing would have told us.
+  // Giving every request a child controller to unsubscribe would be complexity
+  // bought with nothing.
+  //
+  // `phase` is read at REJECTION time, not at construction, so this single
+  // promise reports whichever phase was running when the budget expired.
+  //
+  // AND THE ERROR IS BUILT ONCE, at abort, then delivered to every later
+  // `race()`. So the phase it carries is right only because no phase can be
+  // entered after the abort, which holds solely because every await between
+  // phases is raced. That is the same invariant the block above rests on, and
+  // it is why `race` is a helper rather than three hand-written races: with
+  // the shape written out per site, the day somebody adds a fourth phase the
+  // missing race is invisible, and the first symptom is a deadline reporting
+  // the PREVIOUS phase's label on the runner's log line.
+  let phase: GeminiPhase = "upload";
+  const expired = new Promise<never>((_, reject) => {
+    deadline.signal.addEventListener(
+      "abort",
+      () => reject(new GeminiDeadlineError(phase)),
+      { once: true },
+    );
+  });
+  // Every SDK call and every sleep goes through here. A helper rather than
+  // three hand-written races: with the shape written out three times, the day
+  // somebody adds a fourth phase the missing race is invisible, and "is every
+  // phase bounded" stops being answerable by reading one line.
+  const race = <T>(work: Promise<T>): Promise<T> =>
+    Promise.race([work, expired]);
+
   // The PATH, not the bytes. `UploadFileParameters.file` is `string | Blob`.
   //
   // This used to be `fs.readFileSync` into a Buffer and then `new Blob([buf])`,
@@ -296,14 +445,45 @@ export async function analyzeVideo(
   // `X-Goog-Upload-File-Name` header from the basename, which the Blob branch
   // omitted. Harmless only because that basename is multer's random hex. Do not
   // give VIDEOS_DIR human-readable filenames without revisiting this.
+  // BOUNDED BY THE RACE ALONE, and the one exit this whole function cannot
+  // clean up after. The `abortSignal` below is inert on this specific call in
+  // 2.6.0; the block at the top of this function has the reading that proves
+  // it and says why the argument stays anyway.
+  //
+  // An abort here rejects before `uploadedFile.name` exists, so the `finally`
+  // below never runs and the file, if Gemini committed one, is orphaned. That
+  // is the same orphan the cleanup block already documents as out of reach,
+  // except a deadline makes it reachable on purpose rather than only on a
+  // network failure. Two separate reasons the server may finish an upload we
+  // walked away from: the transfer is never actually cancelled, and the SDK's
+  // own note says cancelling "will not cancel the request in the service"
+  // regardless. Deliberately not fixed here: deleting it needs a name we
+  // never received, and the resumable upload's session URL, which the SDK does
+  // not surface. Gemini expires uploads on its own, so the cost is quota for a
+  // while rather than a leak that grows without bound.
   const uploadStartedAt = Date.now();
-  const uploadedFile = await ai.files.upload({
-    file: input.videoPath,
-    config: {
-      mimeType: resolvedMimeType,
-      displayName: toDisplayName(input.displayName),
-    },
-  });
+  let uploadedFile;
+  try {
+    uploadedFile = await race(
+      ai.files.upload({
+        file: input.videoPath,
+        config: {
+          mimeType: resolvedMimeType,
+          displayName: toDisplayName(input.displayName),
+          abortSignal: deadline.signal,
+        },
+      }),
+    );
+  } catch (err) {
+    // The ONE exit that reaches neither the cleanup block below nor its
+    // `clearTimeout`, because that block begins after this await resolves. Not
+    // clearing here leaks an armed timer holding this closure for the rest of
+    // the budget on every failed upload. It is unref'd, so it cannot hold a
+    // shutting-down process open, which is exactly why the leak would never
+    // announce itself.
+    clearTimeout(deadlineTimer);
+    throw err;
+  }
 
   // EVERYTHING THAT CAN THROW WHILE THE UPLOAD EXISTS GOES INSIDE THIS TRY.
   //
@@ -363,58 +543,22 @@ export async function analyzeVideo(
     // `job-runner.ts` has no per-job timeout, every queued report waits behind
     // it with the PM watching the analysing stage and no error anywhere.
     //
-    // Handing the SDK an `abortSignal` is necessary but NOT sufficient, and
-    // the gap is the whole reason this is a race. Read
-    // `includeExtraHttpOptionsToRequestInit` in @google/genai 2.6.0: it does
-    // `abortSignal.addEventListener('abort', ...)` and never reads
-    // `abortSignal.aborted`. A listener added to a signal that has ALREADY
-    // aborted never fires, so a signal handed over after the deadline passed
-    // wires an internal controller nobody will ever abort and the request goes
-    // out unbounded. The deadline would then fail to fire in exactly the case
-    // this exists for: it expires during the three second sleep, and the very
-    // next request is the poisoned one.
-    //
-    // So the signal still goes to the SDK, because that is what cancels a live
-    // request and frees its socket, and the race is what guarantees OUR
-    // liveness whatever the SDK does with it. The sleep is raced too, or the
-    // deadline overshoots by up to one interval.
-    //
-    // ONE listener of OURS, created once outside the loop rather than per
-    // iteration. Note this does not make the signal listener-free: the SDK adds
-    // its own listener per request and never removes it, so a full budget
-    // retains one per request until the phase ends, so POLL_TIMEOUT_MS divided
-    // by POLL_INTERVAL_MS of them. Measured rather
-    // than assumed to be a problem: Node emits no listener warning for an
-    // AbortSignal, and the controllers are released with the phase, so giving
-    // every request a child controller to unsubscribe would be complexity
-    // bought with nothing.
+    // The controller, the timer and the reason the SDK's own signal is not
+    // enough now live at the top of this function, because the budget is
+    // shared with the upload and the analysis call. The sleep is raced too, or
+    // the deadline overshoots by up to one interval.
+    phase = "poll";
     const pollStartedAt = Date.now();
-    const pollDeadline = new AbortController();
-    const pollTimer = setTimeout(() => pollDeadline.abort(), POLL_TIMEOUT_MS);
-    // A hung job must not hold a shutting-down process open. Same reason the
-    // drain retry in `job-runner.ts` is unref'd. Optional call because the
-    // handle is typed as the DOM's `number` in some configurations while Node
-    // returns a `Timeout`; measured present on both the real handle and the
-    // one vitest's fake timers hand back.
-    pollTimer.unref?.();
 
     let fileInfo;
-    try {
-      const pollExpired = new Promise<never>((_, reject) => {
-        pollDeadline.signal.addEventListener(
-          "abort",
-          () => reject(new GeminiPollTimeoutError()),
-          { once: true },
-        );
-      });
+    {
       const pollOnce = () =>
-        Promise.race([
+        race(
           ai.files.get({
             name: uploadedFile.name!,
-            config: { abortSignal: pollDeadline.signal },
+            config: { abortSignal: deadline.signal },
           }),
-          pollExpired,
-        ]);
+        );
 
       fileInfo = await pollOnce();
 
@@ -422,7 +566,7 @@ export async function analyzeVideo(
         if (fileInfo.state === "FAILED") {
           throw new Error("Gemini file processing failed");
         }
-        await Promise.race([sleep(POLL_INTERVAL_MS), pollExpired]);
+        await race(sleep(POLL_INTERVAL_MS));
         fileInfo = await pollOnce();
         logger.info({ state: fileInfo.state }, "File state");
       }
@@ -430,53 +574,61 @@ export async function analyzeVideo(
       // version translated an SDK-raised abort into the typed error here, and
       // a mutation battery showed the branch was unreachable: deleting it and
       // widening it both left every test green. The race is why. Our abort
-      // listener is registered when `pollExpired` is constructed, before the
-      // first request exists, so on abort it rejects ahead of anything the
-      // SDK's own cancellation can produce, and the typed error is always what
+      // listener is registered when `expired` is constructed, before the first
+      // request exists, so on abort it rejects ahead of anything the SDK's own
+      // cancellation can produce, and the typed error is always what
       // propagates. A branch no test can reach is worse than no branch, because
       // it reads as a guarantee.
-    } finally {
-      // Cleared the moment the poll phase ends, NOT in the cleanup `finally`
-      // below: left armed it would still be counting during
-      // `generateContent`, which is unbounded and can legitimately run for
-      // minutes. `clearTimeout` cannot throw, so the contract on that block is
-      // untouched. Nothing else goes in here, and the duration is logged on
-      // the success path below rather than here, because a logger that cannot
-      // write would otherwise replace the typed error and the runner would
-      // read a retryable timeout as a terminal failure and delete the video.
-      clearTimeout(pollTimer);
+      //
+      // NO `finally` clearing a timer here either, and that is the change the
+      // shared budget makes. The poll used to own a timer that had to be
+      // cleared the moment this phase ended, precisely because
+      // `generateContent` was unbounded and could legitimately run for
+      // minutes. It is bounded now, by this same deadline, so the timer stays
+      // armed through it and is cleared once for the whole call in the cleanup
+      // block below.
     }
 
-    // Phase durations, so the bounds still missing from `files.upload` and
-    // `generateContent` can be chosen from production data rather than
-    // guessed. Deferring those bounds is only defensible while this exists.
+    // Phase durations. These chose the budget above rather than justifying a
+    // deferral: with all three bounded, they are what a future re-derivation
+    // reads.
     logger.info(
       { pollMs: Date.now() - pollStartedAt },
       "File is ACTIVE, generating content",
     );
 
+    // BOUNDED by whatever is left of the budget. Unlike the upload, this call
+    // really does honour the signal (`generateContentInternal` forwards it), so
+    // the race here is uniformity rather than the sole bound: it keeps "every
+    // await goes through `race`" true, which is the invariant that makes the
+    // already-aborted-signal state unreachable and keeps the phase label
+    // honest. The reading behind both claims is at the top of this function.
+    phase = "analysis";
     const generateStartedAt = Date.now();
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              fileData: {
-                fileUri: fileInfo.uri!,
-                mimeType: resolvedMimeType,
+    const response = await race(
+      ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                fileData: {
+                  fileUri: fileInfo.uri!,
+                  mimeType: resolvedMimeType,
+                },
               },
-            },
-            { text: SYSTEM_PROMPT },
-          ],
+              { text: SYSTEM_PROMPT },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: RESPONSE_SCHEMA,
+          abortSignal: deadline.signal,
         },
-      ],
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: RESPONSE_SCHEMA,
-      },
-    });
+      }),
+    );
 
     text = response.text;
     logger.info(
@@ -488,6 +640,30 @@ export async function analyzeVideo(
     // is not sufficient on its own: a logger whose destination has been torn
     // down throws from inside that catch, and the escaping error would be the
     // one the caller sees instead of the real cause.
+    //
+    // FIRST, and before the delete, because the delete is AWAITED and can take
+    // up to CLEANUP_TIMEOUT_MS.
+    //
+    // The reason is NOT that an armed deadline would abort the delete: the
+    // delete carries `AbortSignal.timeout(CLEANUP_TIMEOUT_MS)`, a different
+    // signal entirely, so it cannot. An earlier version of this comment said
+    // it could, which is the kind of plausible-but-false reason that survives
+    // review because nobody re-reads the line below it. The real reason is
+    // narrower: clearing after the await leaves the timer armed for the
+    // duration of the cleanup, holding this whole closure, and `unref` means
+    // that leak can never announce itself.
+    //
+    // TOGETHER WITH the `clearTimeout` in the upload's catch above, this is
+    // the entire guarantee that no timer outlives this call, and the two sites
+    // are an ENUMERATION rather than a structure. Verified exhaustive today by
+    // walking every exit; the standing hazard is that anything added between
+    // the upload's catch and this `try` which can throw or await would leak an
+    // armed timer, silently. A single `try { ...whole body... } finally` would
+    // make it unfalsifiable instead, and is worth doing the next time this
+    // function is opened for another reason.
+    //
+    // `clearTimeout` cannot throw, so the contract on this block is untouched.
+    clearTimeout(deadlineTimer);
     try {
       await ai.files.delete({
         name: uploadedFile.name!,

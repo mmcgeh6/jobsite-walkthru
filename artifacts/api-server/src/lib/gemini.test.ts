@@ -9,10 +9,10 @@ import {
   GeminiReportResultSchema,
   GeminiFindingSchema,
   RESPONSE_SCHEMA,
-  POLL_TIMEOUT_MS,
+  ANALYSIS_TIMEOUT_MS,
   POLL_INTERVAL_MS,
   CLEANUP_TIMEOUT_MS,
-  GeminiPollTimeoutError,
+  GeminiDeadlineError,
 } from "./gemini";
 
 // The Gemini SDK, stubbed for the whole file.
@@ -397,6 +397,10 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
         // rejects video/quicktime.
         mimeType: "video/mov",
         displayName: "walkthrough.mov",
+        // The shared deadline. An EXACT object match rather than
+        // `objectContaining`, so dropping the signal from this call fails
+        // here as well as in the bound's own test below.
+        abortSignal: expect.any(AbortSignal),
       },
     });
   });
@@ -523,6 +527,16 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
   // This does not test the SDK, which is not reachable from here. It makes the
   // version move loudly, so somebody re-reads the uploader and raises the bound
   // deliberately. Raise it WITH that re-read, not to make a red suite go green.
+  //
+  // A SECOND guarantee now rides on this same pin. Read at 2.6.0:
+  // `uploadFile(file, config)` uses `mimeType`, `name` and `displayName`,
+  // passes `config.httpOptions` to `fetchUploadUrl`, and calls
+  // `uploader.upload(file, uploadUrl, this)` with no config, so the
+  // `abortSignal` the upload is given is never read. `getInternal` and
+  // `generateContentInternal` both DO forward it. `analyzeVideo` therefore
+  // races every phase rather than trusting the signal, and passes the signal
+  // on the upload anyway so it starts working the day the SDK forwards it.
+  // When this pin goes red, re-read that too.
   it("pins the exact SDK version whose upload path was actually read", () => {
     // Read by path rather than resolved. `@google/genai` declares an `exports`
     // map that does not list `./package.json`, so `require.resolve` throws
@@ -703,7 +717,9 @@ describe("analyzeVideo: cleaning up the uploaded file", () => {
       // out here instead: lowering the cap in the module passes this test, and
       // a one minute cap throws away every walkthrough that needs longer than a
       // minute to process. Two more intervals so the loop reaches its own check.
-      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS + POLL_INTERVAL_MS * 2);
+      await vi.advanceTimersByTimeAsync(
+        ANALYSIS_TIMEOUT_MS + POLL_INTERVAL_MS * 2,
+      );
       await settled;
     } finally {
       vi.useRealTimers();
@@ -716,7 +732,7 @@ describe("analyzeVideo: cleaning up the uploaded file", () => {
   // A poll REQUEST that errors, as opposed to a poll that reports failure.
   // Distinct code path: this one throws out of the SDK call itself.
   // THE BUDGET'S VALUE, which the test above cannot reach. Deriving the advance
-  // from POLL_TIMEOUT_MS is what makes that test about the MECHANISM, and the
+  // from ANALYSIS_TIMEOUT_MS is what makes that test about the MECHANISM, and the
   // same derivation is exactly why it cannot see the number: it advances past
   // whatever the budget happens to be, so every value passes. Both directions
   // were probed against the derived test and both stayed green.
@@ -726,8 +742,16 @@ describe("analyzeVideo: cleaning up the uploaded file", () => {
   // needing several minutes on a long video is the ordinary case, not the edge.
   // Too high holds a concurrency-1 queue behind one stuck file. Change it on
   // purpose, with this line, and update ADR 0001 to match.
-  it("waits ten minutes for a video to finish processing, and asks every three seconds", () => {
-    expect(POLL_TIMEOUT_MS).toBe(10 * 60 * 1000);
+  //
+  // It now covers the upload and the analysis call as well as the poll, and it
+  // did NOT change value when it grew to cover them. That is the measured
+  // result rather than an omission: across seven complete production runs on
+  // 2026-08-23 the worst TOTAL of all three phases was 110.4s, so ten minutes
+  // is 5.4x the worst real walkthrough. Three separate caps would have made the
+  // true worst case their sum, and the ten minutes a PM was promised would have
+  // become twenty with nothing saying so.
+  it("gives the whole analysis ten minutes, and asks every three seconds", () => {
+    expect(ANALYSIS_TIMEOUT_MS).toBe(10 * 60 * 1000);
     expect(POLL_INTERVAL_MS).toBe(3000);
   });
 
@@ -876,7 +900,7 @@ describe("analyzeVideo: cleaning up the uploaded file", () => {
   });
 });
 
-describe("analyzeVideo: the poll deadline binds the request, not the loop", () => {
+describe("analyzeVideo: the deadline binds the request, not the loop", () => {
   const VIDEO_PATH = "/var/data/videos/6f1c2b9e0a";
   const input = {
     videoPath: VIDEO_PATH,
@@ -888,6 +912,14 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
   // `vi.fn()` resolving undefined: that is a fast success with a bad shape, and
   // it exercises none of this.
   const hangs = () => new Promise(() => {});
+
+  // A settle-able delay, for the one test that needs a phase to CONSUME part of
+  // the budget rather than hang forever or resolve instantly. Fake timers drive
+  // it, so the wall clock is untouched.
+  const sleep = (ms: number) =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
 
   afterEach(() => {
     vi.useRealTimers();
@@ -907,6 +939,155 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     });
   });
 
+  // THE UPLOAD, which had no bound at all until this card. A hung
+  // `files.upload` held the report in the analysing stage for ever with job
+  // concurrency at 1, so every queued walkthrough waited behind it.
+  //
+  // Deleting `abortSignal` from the upload call does NOT fail this test, and
+  // that is correct rather than a gap. On this call the signal is not merely
+  // insufficient, it is INERT: `uploadFile` in 2.6.0 never reads it. The race
+  // is the entire bound here, so a test of the bound cannot see the signal at
+  // all. Its presence is pinned separately by the argv assertion above, and
+  // the reason to keep passing something the SDK ignores is on the constant.
+  it("abandons an upload that never settles, at the budget", async () => {
+    genai.upload.mockImplementation(hangs);
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toBeInstanceOf(GeminiDeadlineError);
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // NO CLEANUP ATTEMPT, and this is the documented hole rather than an
+    // oversight. The abort lands before the upload resolves, so no file name
+    // ever arrives and there is nothing to delete, while the SDK's own note
+    // says cancelling "will not cancel the request in the service" and Gemini
+    // may hold a file anyway. Asserted so the limitation is a decision on the
+    // record, not something a future reader discovers.
+    expect(genai.delete).not.toHaveBeenCalled();
+  });
+
+  // THE PHASE, which rides on the error for the runner's log line. Getting it
+  // wrong is not a wrong message on its own, but it is the only thing that
+  // says WHICH call ran out of budget when a report is investigated later.
+  it("names the phase that ran out of budget", async () => {
+    genai.upload.mockImplementation(hangs);
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toMatchObject({ phase: "upload" });
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // THE ANALYSIS CALL, the second half of this card and the long pole in
+  // production: 58s on the worst of seven real runs, against 43.6s for the
+  // poll and 8.8s for the upload.
+  it("abandons an analysis call that never settles, at the budget", async () => {
+    genai.generateContent.mockImplementation(hangs);
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toMatchObject({
+        phase: "analysis",
+      });
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // The upload DID resolve here, so unlike the upload case above the cleanup
+    // block is reachable and the file must not be orphaned.
+    expect(genai.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // THE THING THE WHOLE DESIGN RESTS ON: the three phases share ONE budget,
+  // they do not get one each.
+  //
+  // Every other test in this block hangs a single phase and lets the other two
+  // resolve instantly, so all of them pass just as well against a budget that
+  // is re-armed per phase. That mutant is not hypothetical: adding
+  // `deadlineTimer.refresh?.()` beside each `phase =` assignment turns the real
+  // worst case into 3x ANALYSIS_TIMEOUT_MS, which is thirty minutes of a
+  // concurrency-1 queue held by one report, and leaves the suite green.
+  //
+  // So this one SPENDS the budget across two phases: the upload consumes 60% of
+  // it before succeeding, then the analysis hangs. Advancing the remaining 40%
+  // plus a margin must already have rejected. Under a per-phase budget the
+  // analysis would still have a full budget of its own at that point and
+  // nothing would have rejected yet.
+  it("spends ONE budget across the phases, not one per phase", async () => {
+    const SPENT_ON_UPLOAD = ANALYSIS_TIMEOUT_MS * 0.6;
+    genai.upload.mockImplementation(async () => {
+      await sleep(SPENT_ON_UPLOAD);
+      return { name: "files/abc123" };
+    });
+    genai.generateContent.mockImplementation(hangs);
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toMatchObject({
+        phase: "analysis",
+      });
+      // The upload's 60% plus the remaining 40%, and not a millisecond of a
+      // second budget. Derived from the constant so the test is about the
+      // MECHANISM; the value itself is pinned separately above.
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS + 1000);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // THE CASE THE SHARED BUDGET CREATES, and the one the `race` on the SLEEP is
+  // the sole bound for.
+  //
+  // The budget can expire while the poll is sleeping between requests rather
+  // than inside one. Nothing about that sleep is reachable by an abort signal,
+  // so if it were awaited bare the deadline would not be noticed until the next
+  // request came back, and `generateContent` would then be entered with the
+  // budget already gone.
+  //
+  // An earlier version of this test claimed to cover exactly this and did not:
+  // it answered PROCESSING once and then ACTIVE, so the poll finished after one
+  // interval and the budget expired 597 seconds later inside a hanging
+  // `generateContent`, making it a duplicate of the analysis test above. Two
+  // independent reviewers caught it. It now keeps answering PROCESSING, so the
+  // abort really does land in the sleep.
+  it("catches a budget that expires while the poll is sleeping", async () => {
+    genai.get.mockResolvedValue({ state: "PROCESSING" });
+    vi.useFakeTimers();
+
+    try {
+      const call = analyzeVideo(input);
+      const settled = expect(call).rejects.toMatchObject({ phase: "poll" });
+      await vi.advanceTimersByTimeAsync(
+        ANALYSIS_TIMEOUT_MS + POLL_INTERVAL_MS * 2,
+      );
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // THE GUARANTEE, and the reason this is not just another timeout test: the
+    // analysis must never be entered once the budget is gone. If it were, it
+    // would be handed a signal that has already aborted, which the SDK wires
+    // with addEventListener and therefore never acts on, so the request would
+    // go out with no bound at all.
+    expect(genai.generateContent).not.toHaveBeenCalled();
+  });
+
   // THE DEFECT ITSELF. Before the deadline became a timer raced against the
   // request, this hung for ever: the elapsed check lived at the top of the
   // loop, so a request that never settles meant it was never evaluated again.
@@ -923,12 +1104,10 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
 
     try {
       const call = analyzeVideo(input);
-      const settled = expect(call).rejects.toBeInstanceOf(
-        GeminiPollTimeoutError,
-      );
+      const settled = expect(call).rejects.toBeInstanceOf(GeminiDeadlineError);
       // DERIVED from the budget, never restated: a test carrying the number
       // itself passes against any value the module happens to hold.
-      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
       await settled;
     } finally {
       vi.useRealTimers();
@@ -948,10 +1127,8 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
 
     try {
       const call = analyzeVideo(input);
-      const settled = expect(call).rejects.toBeInstanceOf(
-        GeminiPollTimeoutError,
-      );
-      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS);
+      const settled = expect(call).rejects.toBeInstanceOf(GeminiDeadlineError);
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
       await settled;
     } finally {
       vi.useRealTimers();
@@ -970,7 +1147,7 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     genai.get.mockImplementation(() => {
       elapsed += POLL_INTERVAL_MS;
       return Promise.resolve(
-        elapsed >= POLL_TIMEOUT_MS * 0.9
+        elapsed >= ANALYSIS_TIMEOUT_MS * 0.9
           ? { state: "ACTIVE", uri: "https://example.invalid/files/abc123" }
           : { state: "PROCESSING" },
       );
@@ -980,7 +1157,7 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     let result;
     try {
       const call = analyzeVideo(input);
-      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS * 0.95);
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS * 0.95);
       result = await call;
     } finally {
       vi.useRealTimers();
@@ -990,11 +1167,13 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     expect(genai.generateContent).toHaveBeenCalledTimes(1);
   });
 
-  // ONE deadline for the phase, not one per request. Without this, re-arming
-  // the timer on every request passes both hang tests above and every
-  // signal-shape assertion below, while silently converting a ten minute phase
-  // budget into an unbounded loop of ten minute requests.
-  it("spends one budget across the whole phase, not one per request", async () => {
+  // ONE deadline for the whole CALL, not one per request. Without this,
+  // re-arming the timer on every request passes both hang tests above and every
+  // signal-shape assertion below, while silently converting a ten minute budget
+  // into an unbounded loop of ten minute requests. "phase" is now a type with
+  // three members, so it is the wrong word for the budget's scope: the sibling
+  // test above covers one-per-PHASE, this one covers one-per-REQUEST.
+  it("spends one budget across the whole call, not one per request", async () => {
     // Each request answers well inside the budget, so no single one could trip
     // a per-request timeout; together they run past it.
     genai.get.mockResolvedValue({ state: "PROCESSING" });
@@ -1002,10 +1181,8 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
 
     try {
       const call = analyzeVideo(input);
-      const settled = expect(call).rejects.toBeInstanceOf(
-        GeminiPollTimeoutError,
-      );
-      await vi.advanceTimersByTimeAsync(POLL_TIMEOUT_MS);
+      const settled = expect(call).rejects.toBeInstanceOf(GeminiDeadlineError);
+      await vi.advanceTimersByTimeAsync(ANALYSIS_TIMEOUT_MS);
       await settled;
     } finally {
       vi.useRealTimers();
@@ -1050,6 +1227,15 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     // deadline, and an aborted poll must never cancel the delete that stops
     // the upload being orphaned. Collapsing the two controllers into one would
     // pass every other assertion here.
+    // AND the analysis call, which is the phase where the signal genuinely
+    // cancels (`generateContentInternal` forwards it) and therefore the one
+    // place dropping it costs a live request and its socket. The race would
+    // still bound liveness without it, so nothing else in this file goes red.
+    const [genArgs] = genai.generateContent.mock.calls[0] as [
+      { config?: { abortSignal?: AbortSignal } },
+    ];
+    expect(genArgs.config?.abortSignal).toBe(signals[0]);
+
     const [deleteArgs] = genai.delete.mock.calls[0] as [
       { config?: { abortSignal?: AbortSignal } },
     ];
@@ -1057,11 +1243,12 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     expect(deleteArgs.config?.abortSignal).not.toBe(signals[0]);
   });
 
-  // The timer must not outlive the phase it bounds. Left armed it keeps
-  // counting through `generateContent`, which is unbounded and can legitimately
-  // take minutes, and it holds a shutting-down process open. Deleting the
-  // clearTimeout is invisible to every other test in this file.
-  it("leaves no timer armed after a successful poll", async () => {
+  // The timer must not outlive the call it bounds. Left armed it keeps
+  // counting through the best-effort cleanup DELETE, which carries its own
+  // shorter deadline and must not be cancelled by this one, and it holds a
+  // shutting-down process open. Deleting the clearTimeout is invisible to
+  // every other test in this file.
+  it("leaves no timer armed after a successful analysis", async () => {
     vi.useFakeTimers();
     try {
       await analyzeVideo(input);
@@ -1071,10 +1258,39 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     }
   });
 
-  // The bound is on the POLL. Arming it before the upload silently converts it
-  // into an upload-plus-poll budget, and a 500MB upload is the one call here
-  // that is legitimately slow.
-  it("is not armed while the upload is still in flight", async () => {
+  // THE SAME CLAIM IN THE ONE CASE THAT SKIPS THE CLEANUP BLOCK. The upload
+  // resolving is what opens the `try` whose `finally` clears this timer, so an
+  // upload that REJECTS reaches neither, and the clear has to be on that path
+  // explicitly. The timer is unref'd, so a leak here cannot hold a process
+  // open and would never announce itself; deleting that one clearTimeout
+  // leaves every other test in this file green.
+  it("leaves no timer armed when the upload itself fails", async () => {
+    vi.useFakeTimers();
+    genai.upload.mockRejectedValue(new Error("connection reset"));
+
+    try {
+      await expect(analyzeVideo(input)).rejects.toThrow(/connection reset/);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // ARMED BEFORE THE UPLOAD, DELIBERATELY, and this assertion is inverted from
+  // what it said before the budget was shared.
+  //
+  // It used to require the opposite, reasoning that arming early "silently
+  // converts it into an upload-plus-poll budget, and a 500MB upload is the one
+  // call here that is legitimately slow". That was correct while the upload
+  // had NO bound of its own: shortening the poll's budget bought nothing,
+  // because a hung upload still hung for ever. Now the upload is bounded by
+  // this very timer, so arming it late would leave the first phase unbounded
+  // again, which is the defect this card exists to fix.
+  //
+  // The old objection is answered by measurement rather than dismissed: across
+  // seven production runs the upload was 8% of the worst total (8.8s of
+  // 110.4s), and the whole budget is 5.4x that worst total.
+  it("is armed while the upload is still in flight", async () => {
     vi.useFakeTimers();
     let armedDuringUpload: number | null = null;
     genai.upload.mockImplementation(async () => {
@@ -1088,7 +1304,7 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
       vi.useRealTimers();
     }
 
-    expect(armedDuringUpload).toBe(0);
+    expect(armedDuringUpload).toBe(1);
   });
 
   // TRANSLATION, both directions. A wrong answer here is not a wrong message:
@@ -1102,7 +1318,7 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
 
     await expect(analyzeVideo(input)).rejects.toThrow(/operation was aborted/);
     await expect(analyzeVideo(input)).rejects.not.toBeInstanceOf(
-      GeminiPollTimeoutError,
+      GeminiDeadlineError,
     );
   });
 
@@ -1132,21 +1348,22 @@ describe("analyzeVideo: the poll deadline binds the request, not the loop", () =
     const call = analyzeVideo(input);
     await expect(call).rejects.toThrow(/model overloaded/);
     await expect(analyzeVideo(input)).rejects.not.toBeInstanceOf(
-      GeminiPollTimeoutError,
+      GeminiDeadlineError,
     );
   });
 
-  // The phase durations are the entire justification for deferring the bounds
-  // on the upload and the analysis call: without them those budgets stay
-  // guesses. A log nobody asserts is a log the next refactor deletes.
+  // The phase durations are what CHOSE the budget, and what a future
+  // re-derivation of it reads. They were once the justification for deferring
+  // the upload and analysis bounds; both landed in this change, so nothing is
+  // deferred any more. A log nobody asserts is a log the next refactor deletes.
   it("logs a duration for each of the three Gemini phases", async () => {
     await analyzeVideo(input);
 
     // PER MESSAGE, and the value must be a NUMBER. Asserting only that the
     // three keys exist somewhere across every log call passes on
     // `pollMs: undefined`, and on a key attached to the wrong line. These
-    // durations are the entire reason it is defensible to defer the bounds on
-    // the upload and the analysis call, and that is a claim about values.
+    // durations are what a re-derivation of the budget reads, and that is a
+    // claim about values, not about which keys exist.
     const fieldsFor = (fragment: string) => {
       const call = log.info.mock.calls.find(
         ([, msg]) => typeof msg === "string" && msg.includes(fragment),
