@@ -46,6 +46,7 @@ const finding = (
   trade: "Concrete",
   screenshot_url: null,
   added_on: "2026-08-07",
+  screenshot_rotation: 0 as const,
   // The state every report generated before alternate frames existed is in,
   // permanently: its walkthrough video was deleted within an hour, so the
   // frames can never be captured. Chosen as the fixture default deliberately,

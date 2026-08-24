@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.17.0
+ * OpenAPI spec version: 0.18.0
  */
 
 export * from './authUser';
@@ -20,6 +20,7 @@ export * from './finding';
 export * from './findingCreateInput';
 export * from './findingCreateInputStatus';
 export * from './findingDeleteInput';
+export * from './findingScreenshotRotation';
 export * from './findingStatus';
 export * from './findingUpdateInput';
 export * from './findingUpdateInputStatus';
@@ -55,4 +56,6 @@ export * from './reportSummary';
 export * from './reportSummaryOverallStatus';
 export * from './reportUpdateInput';
 export * from './reportUpdateInputOverallStatus';
+export * from './screenshotRotationInput';
+export * from './screenshotRotationInputRotation';
 export * from './unauthorizedResponse';

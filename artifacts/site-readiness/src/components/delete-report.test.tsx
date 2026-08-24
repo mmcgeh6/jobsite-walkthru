@@ -73,6 +73,7 @@ const baseReport: Report = {
       trade: "Concrete",
       screenshot_url: null,
       added_on: "2026-08-07",
+      screenshot_rotation: 0 as const,
       frames: {
         available: false as const,
         count: 0 as const,

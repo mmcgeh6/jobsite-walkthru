@@ -7,6 +7,8 @@ import {
   jsonb,
   index,
   uniqueIndex,
+  smallint,
+  check,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
@@ -287,6 +289,46 @@ export const findingsTable = pgTable(
     // process offset. See dropbox-sync-row.ts, which exists because the Dropbox
     // sweeper met this in production.
     createdAt: timestamp("created_at").defaultNow().notNull(),
+    // How far this finding's picture has been turned, clockwise, in degrees.
+    //
+    // A PM who turns the phone sideways part way through a walkthrough gets
+    // sideways screenshots, and the extraction is FAITHFUL when that happens:
+    // the video really is sideways there, so nothing upstream can correct it
+    // without guessing at intent. Measured 2026-08-23 across five real
+    // walkthroughs: one has such a stretch and 2 of its 15 findings came back
+    // on their side.
+    //
+    // ABSOLUTE, never a delta. The control is a "turn it clockwise" tap, but
+    // the request carries the resulting angle, so a retry on a jobsite
+    // connection cannot turn the picture twice, and re-sending the angle a
+    // finding already has can answer 200 without writing. A delta contract
+    // makes both impossible.
+    //
+    // The bytes are turned at SAVE time and `screenshot_path` points at the
+    // turned file, so this column describes what was already done rather than
+    // instructing a reader to do it. That is what keeps every other consumer
+    // correct without knowing this feature exists: the PDF renderer, the file
+    // serve route and an OLD BINARY still running during a rollback all read
+    // `screenshot_path` and get a picture that is already the right way up.
+    // Turning it on the way out instead would let a rolled-back process render
+    // an unrotated PDF under the CURRENT revision, and because delivery is
+    // tracked by revision, a later correction that changes only the renderer
+    // would never re-send it: the contractor would keep the wrong document.
+    screenshotRotation: smallint("screenshot_rotation").notNull().default(0),
+    // The file the current rotation was derived FROM, and null whenever
+    // `screenshot_rotation` is 0.
+    //
+    // It is what makes turning it back exact rather than approximate. Turning a
+    // JPEG four times around to reach zero re-encodes it four times, so
+    // "reversible" and "a picture nobody turned is untouched" cannot both be
+    // true that way. Keeping the source means every angle is ONE encode from
+    // the original and zero is the original itself, byte for byte.
+    //
+    // Distinct from `original_screenshot_path`, which is owned by the frame
+    // picker's restore and means "the frame the pipeline chose". A PM can adopt
+    // an alternate frame and then turn it, and those two facts have to be
+    // recorded separately or one of the two restores starts lying.
+    unrotatedScreenshotPath: text("unrotated_screenshot_path"),
   },
   (table) => [
     // Findings are always queried and grouped by report_id (see reports.ts routes),
@@ -321,6 +363,28 @@ export const findingsTable = pgTable(
     uniqueIndex("findings_report_id_finding_order_idx").on(
       table.reportId,
       table.findingOrder,
+    ),
+    // A quarter turn or nothing. The route validates the same four values with
+    // zod before the statement runs, and that is the check a PM ever sees;
+    // this one exists because the column outlives the route and a later writer
+    // reaching the table another way should not be able to store 45.
+    //
+    // Deliberately NOT the error anyone is expected to hit. drizzle wraps a
+    // driver error, putting `code` and `constraint` on `.cause`, which is the
+    // trap that once turned every refusal in this product into a 500, so a
+    // constraint left to do a validator's job surfaces as a generic failure
+    // with nothing useful in it.
+    check(
+      "findings_screenshot_rotation_quarter_turn",
+      sql`${table.screenshotRotation} IN (0, 90, 180, 270)`,
+    ),
+    // The two rotation columns describe one fact and cannot disagree. A
+    // non-zero angle without the file it was derived from cannot be turned
+    // back, and a source path recorded against angle 0 names a file nothing
+    // points at.
+    check(
+      "findings_rotation_source_agrees",
+      sql`(${table.screenshotRotation} = 0) = (${table.unrotatedScreenshotPath} IS NULL)`,
     ),
   ],
 );

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.17.0
+ * OpenAPI spec version: 0.18.0
  */
 import {
   useMutation,
@@ -48,6 +48,7 @@ import type {
   ReportStats,
   ReportSummary,
   ReportUpdateInput,
+  ScreenshotRotationInput,
   UnauthorizedResponse
 } from './api.schemas';
 
@@ -1896,6 +1897,86 @@ export function useGetFindingFrameImage<TData = Awaited<ReturnType<typeof getFin
 
 
 
+
+export const getRotateFindingScreenshotUrl = (reportId: number,
+    findingId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/findings/${findingId}/rotation`
+}
+
+/**
+ * A project manager who turned the phone sideways part way through a walkthrough gets sideways screenshots, and the extraction is faithful when that happens: the video really is sideways there, so nothing upstream can correct it without guessing.
+THE BYTES ARE TURNED, NOT A FLAG SET. The turned copy is written to a new file and the finding points at it, so `screenshot_url` CHANGES. That is the point rather than a side effect: an unchanged URL leaves the browser showing the picture it already decoded, and the caller sees nothing happen. Every other consumer, the PDF renderer included, keeps reading one path and needs to know nothing about rotation.
+THE SOURCE SURVIVES, which is what makes `rotation: 0` exact. It restores the original file rather than turning the picture three more times, so a screenshot nobody ever turned is byte-identical to the one the pipeline wrote, and one that was turned and put back is too.
+Re-sending the angle the finding ALREADY has answers 200 without writing and without checking `expected_revision`, for the reason the frame chooser gives: on a jobsite the request usually arrives and the response is what gets lost, so a retry must not report a failure for an operation that worked.
+Bumps the report's revision, which rebuilds the PDF on the next download and re-delivers the corrected report to the client's Dropbox, replacing the file at that path. Copies already downloaded out of Dropbox are not reached.
+
+ * @summary Turn a finding's screenshot the right way up
+ */
+export const rotateFindingScreenshot = async (reportId: number,
+    findingId: number,
+    screenshotRotationInput: ScreenshotRotationInput, options?: RequestInit): Promise<Report | void> => {
+
+  return customFetch<Report | void>(getRotateFindingScreenshotUrl(reportId,findingId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      screenshotRotationInput,)
+  }
+);}
+
+
+
+
+export const getRotateFindingScreenshotMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof rotateFindingScreenshot>>, TError,{reportId: number;findingId: number;data: BodyType<ScreenshotRotationInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof rotateFindingScreenshot>>, TError,{reportId: number;findingId: number;data: BodyType<ScreenshotRotationInput>}, TContext> => {
+
+const mutationKey = ['rotateFindingScreenshot'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof rotateFindingScreenshot>>, {reportId: number;findingId: number;data: BodyType<ScreenshotRotationInput>}> = (props) => {
+          const {reportId,findingId,data} = props ?? {};
+
+          return  rotateFindingScreenshot(reportId,findingId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RotateFindingScreenshotMutationResult = NonNullable<Awaited<ReturnType<typeof rotateFindingScreenshot>>>
+    export type RotateFindingScreenshotMutationBody = BodyType<ScreenshotRotationInput>
+    export type RotateFindingScreenshotMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Turn a finding's screenshot the right way up
+ */
+export const useRotateFindingScreenshot = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof rotateFindingScreenshot>>, TError,{reportId: number;findingId: number;data: BodyType<ScreenshotRotationInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof rotateFindingScreenshot>>,
+        TError,
+        {reportId: number;findingId: number;data: BodyType<ScreenshotRotationInput>},
+        TContext
+      > => {
+      return useMutation(getRotateFindingScreenshotMutationOptions(options));
+    }
 
 export const getChooseFindingFrameUrl = (reportId: number,
     findingId: number,) => {

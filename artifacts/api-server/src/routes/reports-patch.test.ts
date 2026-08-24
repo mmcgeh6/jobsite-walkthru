@@ -711,6 +711,7 @@ describe("the detail response after the id change", () => {
           status: "NOT READY",
           trade: null,
           screenshotPath: null,
+          screenshotRotation: 270,
           createdAt: new Date("2026-01-16T01:30:00Z"),
         },
       ],
@@ -724,6 +725,13 @@ describe("the detail response after the id change", () => {
     // 91 and 1 deliberately.
     expect(res.body.findings[0].id).toBe(91);
     expect(res.body.findings[0].display_order).toBe(1);
+    // The angle comes off the ROW, and is pinned here because it is required by
+    // the contract and drives the whole rotate control: which angle the next
+    // tap goes to, whether a save is offered at all, and whether the card fits
+    // the picture instead of cropping it. Hard-coding it to zero passed every
+    // route test before this line existed. 270 rather than 90, so a mutant
+    // returning some other constant cannot pass by coincidence.
+    expect(res.body.findings[0].screenshot_rotation).toBe(270);
   });
 
   it("sends added_on as the JOBSITE's calendar day, not an instant", async () => {

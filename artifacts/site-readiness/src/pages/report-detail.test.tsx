@@ -40,6 +40,7 @@ const finding = (
   trade: "Concrete",
   screenshot_url: null,
   added_on: "2026-08-07",
+  screenshot_rotation: 0 as const,
   // The state every report generated before alternate frames existed is in,
   // permanently: its walkthrough video was deleted within an hour, so the
   // frames can never be captured. Chosen as the fixture default deliberately,
@@ -338,6 +339,7 @@ describe("ReportDetail finding added date", () => {
         {
           ...finding(11, 1, "NOT READY", "Slab undercut"),
           added_on: "2026-02-31",
+          screenshot_rotation: 0 as const,
         },
       ]),
     );
@@ -349,6 +351,68 @@ describe("ReportDetail finding added date", () => {
     // The chip does not.
     expect(screen.queryByText(/February 31/)).not.toBeInTheDocument();
     expect(document.querySelector("time")).toBeNull();
+  });
+});
+
+/**
+ * HOW A TURNED PICTURE IS SHOWN ON THE CARD.
+ *
+ * The image block is roughly 1.75 times as wide as it is tall, so a landscape
+ * frame fills it with almost nothing lost. A picture a PM turned a quarter is
+ * portrait, and filling the same box crops it to about its middle third, which
+ * is where the thing they turned it to see usually is not.
+ *
+ * Pinned here because nothing else can see it. The branch is a rendering
+ * decision on this page, and switching it off leaves every page test green
+ * while quietly cropping the pictures the whole rotation feature exists to make
+ * legible.
+ */
+describe("a turned picture on the finding card", () => {
+  const withRotation = (rotation: 0 | 90 | 180 | 270) => ({
+    ...finding(11, 1, "NOT READY", "Slab undercut"),
+    screenshot_url: "/api/reports/5/screenshots/frame_1.jpg",
+    screenshot_rotation: rotation,
+  });
+
+  const classesOfPicture = () =>
+    document
+      .querySelector<HTMLImageElement>('img[alt="Slab undercut"]')
+      ?.getAttribute("class") ?? "";
+
+  it("FITS a quarter-turned picture rather than cropping it", async () => {
+    for (const rotation of [90, 270] as const) {
+      stubReport(report([withRotation(rotation)]));
+      const { unmount } = renderSignedIn(<ReportDetail />);
+      await waitFor(() =>
+        expect(
+          document.querySelector('img[alt="Slab undercut"]'),
+        ).not.toBeNull(),
+      );
+      expect({
+        rotation,
+        fitted: classesOfPicture().includes("object-contain"),
+      }).toEqual({ rotation, fitted: true });
+      unmount();
+    }
+  });
+
+  it("still fills the box for the two angles that do not change its shape", async () => {
+    for (const rotation of [0, 180] as const) {
+      stubReport(report([withRotation(rotation)]));
+      const { unmount } = renderSignedIn(<ReportDetail />);
+      await waitFor(() =>
+        expect(
+          document.querySelector('img[alt="Slab undercut"]'),
+        ).not.toBeNull(),
+      );
+      const classes = classesOfPicture();
+      expect({
+        rotation,
+        filled: classes.includes("object-cover"),
+        fitted: classes.includes("object-contain"),
+      }).toEqual({ rotation, filled: true, fitted: false });
+      unmount();
+    }
   });
 });
 

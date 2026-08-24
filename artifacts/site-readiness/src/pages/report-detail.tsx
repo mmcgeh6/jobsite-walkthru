@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import { FramePicker, RestoreOriginalFrame } from "@/components/frame-picker";
+import { RotateScreenshot } from "@/components/rotate-screenshot";
 import { DropboxDelivery } from "@/components/dropbox-delivery";
 import { DeleteReportSection } from "@/components/delete-report";
 import { RenameProjectSection } from "@/components/rename-project";
@@ -972,7 +973,22 @@ export function ReportDetail() {
                           <img
                             src={finding.screenshot_url}
                             alt={finding.title}
-                            className="absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                            /* A turned picture is FITTED, not cropped, and
+                               that is the difference between showing the
+                               defect and showing a band of wall. This box is
+                               about 1.75 times as wide as it is tall, so a
+                               landscape frame fills it with almost no loss
+                               while a picture turned a quarter is portrait and
+                               would be cropped to roughly its middle third,
+                               which is exactly where the thing a PM turned it
+                               to see usually is not. 180 is left cropping
+                               because it does not change the proportions. */
+                            className={
+                              finding.screenshot_rotation === 90 ||
+                              finding.screenshot_rotation === 270
+                                ? "absolute inset-0 w-full h-full object-contain object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                                : "absolute inset-0 w-full h-full object-cover object-center opacity-90 group-hover:opacity-100 transition-opacity"
+                            }
                           />
                           {/* The whole badge is conditional, not just the text
                             inside it. A finding a PM added by hand has no
@@ -1071,6 +1087,10 @@ export function ReportDetail() {
                             report={report}
                             finding={finding}
                           />
+                          {/* Alongside the picker and for the same reason: on
+                              the read-only card, never inside the editor, whose
+                              frozen revision a turn would invalidate. */}
+                          <RotateScreenshot report={report} finding={finding} />
                         </div>
                       </div>
                     </div>

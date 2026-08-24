@@ -1070,6 +1070,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
       trade: null,
       screenshot_url: null,
       added_on: "2026-08-07",
+      screenshot_rotation: 0 as const,
       frames: {
         available: false as const,
         count: 0 as const,
@@ -1108,6 +1109,7 @@ describe("FindingEditor, a finding with no timestamp", () => {
       trade: null,
       screenshot_url: null,
       added_on: "2026-08-07",
+      screenshot_rotation: 0 as const,
       frames: {
         available: false as const,
         count: 0 as const,

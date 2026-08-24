@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.17.0
+ * OpenAPI spec version: 0.18.0
  */
 export interface HealthStatus {
   status: string;
@@ -432,6 +432,21 @@ export const FindingStatus = {
 } as const;
 
 /**
+ * How far this finding's picture has already been turned, clockwise, in degrees.
+It describes what was DONE, not what a reader should do. The bytes behind `screenshot_url` are already the right way up, so a client that ignores this field still shows and prints the correct picture. What it is for is the control: knowing the current angle is what lets one be labelled, and what lets "put it back" be offered only when there is something to put back.
+A rotation changes `screenshot_url`, because the turned copy is a new file with its own name. That is deliberate and is the reason this is not a flag: an unchanged URL leaves the browser showing the picture it already cached, and a project manager sees nothing happen.
+ */
+export type FindingScreenshotRotation = typeof FindingScreenshotRotation[keyof typeof FindingScreenshotRotation];
+
+
+export const FindingScreenshotRotation = {
+  NUMBER_0: 0,
+  NUMBER_90: 90,
+  NUMBER_180: 180,
+  NUMBER_270: 270,
+} as const;
+
+/**
  * Present exactly when `available` is false.
 `never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.
 `manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.
@@ -520,6 +535,10 @@ export interface Finding {
      * @nullable
      */
   screenshot_url?: string | null;
+  /** How far this finding's picture has already been turned, clockwise, in degrees.
+  It describes what was DONE, not what a reader should do. The bytes behind `screenshot_url` are already the right way up, so a client that ignores this field still shows and prints the correct picture. What it is for is the control: knowing the current angle is what lets one be labelled, and what lets "put it back" be offered only when there is something to put back.
+  A rotation changes `screenshot_url`, because the turned copy is a new file with its own name. That is deliberate and is the reason this is not a flag: an unchanged URL leaves the browser showing the picture it already cached, and a project manager sees nothing happen. */
+  screenshot_rotation: FindingScreenshotRotation;
   /**
      * The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.
   A DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite's timezone (America/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.
@@ -550,6 +569,33 @@ export interface FrameStripEntry {
  */
 export interface FrameStrip {
   frames: FrameStripEntry[];
+}
+
+/**
+ * The angle the picture should END UP at, clockwise from how the pipeline extracted it. ABSOLUTE, never a step.
+The control is a "turn it clockwise" tap, so a step would be the obvious encoding and is the wrong one on this product's network. A request that arrives and whose response is lost is the ordinary case on a jobsite, and a repeated step turns the picture twice; a repeated absolute angle is the angle it already has. It is also what lets the same value be answered 200 without writing.
+`0` means put it back the way it came, and restores the original bytes rather than turning it three more times.
+ */
+export type ScreenshotRotationInputRotation = typeof ScreenshotRotationInputRotation[keyof typeof ScreenshotRotationInputRotation];
+
+
+export const ScreenshotRotationInputRotation = {
+  NUMBER_0: 0,
+  NUMBER_90: 90,
+  NUMBER_180: 180,
+  NUMBER_270: 270,
+} as const;
+
+export interface ScreenshotRotationInput {
+  /** The angle the picture should END UP at, clockwise from how the pipeline extracted it. ABSOLUTE, never a step.
+  The control is a "turn it clockwise" tap, so a step would be the obvious encoding and is the wrong one on this product's network. A request that arrives and whose response is lost is the ordinary case on a jobsite, and a repeated step turns the picture twice; a repeated absolute angle is the angle it already has. It is also what lets the same value be answered 200 without writing.
+  `0` means put it back the way it came, and restores the original bytes rather than turning it three more times. */
+  rotation: ScreenshotRotationInputRotation;
+  /**
+     * The report revision the caller was looking at. Refused if the report has moved since, exactly as every other write in this document is.
+     * @minimum 1
+     */
+  expected_revision: number;
 }
 
 /**

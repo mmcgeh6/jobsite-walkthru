@@ -35,6 +35,7 @@ import {
   ProofreadTextBody,
   ProofreadTextResponse,
   ChooseFindingFrameBody,
+  RotateFindingScreenshotBody,
 } from "@workspace/api-zod";
 import {
   validateQuery,
@@ -74,6 +75,12 @@ import {
   refusalFromRollback,
 } from "../lib/frame-candidates";
 import { openRegularFile } from "../lib/open-regular-file";
+import { SERVABLE_SCREENSHOT_FILENAME } from "../lib/servable-screenshot";
+import {
+  isRotation,
+  rotateScreenshot,
+  rotateRefusalFromRollback,
+} from "../lib/screenshot-rotation";
 import { removeStripDirectory } from "../lib/frame-strip-retention";
 import {
   describeFrameAvailability,
@@ -757,6 +764,12 @@ async function buildReportResponse(reportId: number) {
         screenshot_url: f.screenshotPath
           ? `/api/reports/${report.id}/screenshots/${path.basename(f.screenshotPath)}`
           : null,
+        // What was already DONE to the picture, not an instruction. The bytes
+        // behind `screenshot_url` are the right way up, so a reader that
+        // ignores this still renders correctly; it is here so a control can
+        // label itself and offer "put it back" only when there is something to
+        // put back.
+        screenshot_rotation: f.screenshotRotation,
         // A calendar DAY, resolved here so no client ever has to pick a
         // timezone for it. Sending `f.createdAt.toISOString()` instead is the
         // conventional shape and is what makes the app and the PDF able to
@@ -1230,7 +1243,9 @@ router.delete(
                   sql`(starts_with(${findingsTable.screenshotPath}, ${directory + path.sep})
                        OR ${findingsTable.screenshotPath} = ${directory}
                        OR starts_with(${findingsTable.originalScreenshotPath}, ${directory + path.sep})
-                       OR ${findingsTable.originalScreenshotPath} = ${directory})`,
+                       OR ${findingsTable.originalScreenshotPath} = ${directory}
+                       OR starts_with(${findingsTable.unrotatedScreenshotPath}, ${directory + path.sep})
+                       OR ${findingsTable.unrotatedScreenshotPath} = ${directory})`,
                 )
                 .limit(1);
               return row !== undefined;
@@ -1248,6 +1263,12 @@ router.delete(
                   or(
                     eq(findingsTable.screenshotPath, file),
                     eq(findingsTable.originalScreenshotPath, file),
+                    // The third path column, and it is live: a finding that has
+                    // been turned points `screenshot_path` at the turned copy
+                    // while this one still names the picture it came from, so a
+                    // guard that omitted it would reclaim the ONLY file a
+                    // rotation can be undone to.
+                    eq(findingsTable.unrotatedScreenshotPath, file),
                   ),
                 )
                 .limit(1);
@@ -1748,6 +1769,11 @@ router.delete(
               // the one the pipeline chose, and a record that names one of them
               // is not the complete record the line below claims to be.
               originalScreenshotPath: findingsTable.originalScreenshotPath,
+              // THREE now. A finding that was turned points `screenshot_path`
+              // at the turned copy while this names the picture it came from,
+              // so a record listing two of the three is not the complete record
+              // the line below claims to be.
+              unrotatedScreenshotPath: findingsTable.unrotatedScreenshotPath,
             });
 
           // Rolls the parent bump back with it, exactly as the PATCH does. It
@@ -1792,6 +1818,7 @@ router.delete(
           deletedStatus: outcome.status,
           orphanedScreenshot: outcome.screenshotPath,
           orphanedOriginalScreenshot: outcome.originalScreenshotPath,
+          orphanedRotationSource: outcome.unrotatedScreenshotPath,
         },
         "deleted a finding",
       );
@@ -2197,6 +2224,224 @@ router.get(
   },
 );
 
+/**
+ * Write bytes under a name nothing else may already own.
+ *
+ * The same contract as `copyFrameExclusive`, for bytes this process produced
+ * rather than a file it is copying. A name already taken is TOLERATED, because
+ * the rotated name is derived from the source and the angle: only a previous
+ * visit to this same angle, or an attempt that died before committing, can have
+ * written it, and both hold the same picture.
+ *
+ * A failed write removes its own leftover. `ENOSPC` on a 10GB disk can leave a
+ * truncated file behind, and because the name is deterministic that leftover
+ * would then be served for ever as the rotated picture. Only this function
+ * knows the write was its own.
+ */
+async function writeScreenshotExclusive(
+  to: string,
+  bytes: Buffer,
+): Promise<boolean> {
+  try {
+    await fs.promises.writeFile(to, bytes, { flag: "wx" });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      // A SHORT WRITE POISONS THE NAME FOR EVER otherwise, exactly as it would
+      // for `copyFrameExclusive`. `ENOSPC` on a 10GB disk can leave a truncated
+      // file behind and throw, and because the name is deterministic that
+      // leftover is what every later attempt at this angle would adopt.
+      await fs.promises.rm(to, { force: true }).catch(() => {});
+      throw err;
+    }
+    // THE BYTES ARE COMPARED, not assumed. Tolerating any file already at this
+    // name is right for a clean retry and wrong for the case that produces a
+    // damaged one: `writeFile` is not atomic, so a kill, an OOM or a container
+    // restart part way through leaves a TRUNCATED file under the exact name the
+    // next attempt derives. Returning `false` there would point the finding at
+    // it permanently, serve it to the PM and embed it in the document the
+    // contractor receives. `copyFrameExclusive` compares for the same reason.
+    const existing = await openRegularFile(to);
+    if (!existing.ok) throw err;
+    try {
+      const found = await existing.handle.readFile();
+      if (!found.equals(bytes)) throw err;
+    } finally {
+      await existing.handle.close();
+    }
+    return false;
+  }
+}
+
+// POST /api/reports/:reportId/findings/:findingId/rotation
+router.post(
+  "/:reportId/findings/:findingId/rotation",
+  validateBody(RotateFindingScreenshotBody, { controlKeys: CONTROL_KEYS }),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    const findingId = parsePathId(req.params.findingId);
+    if (reportId === null || findingId === null) {
+      res.status(400).json({ error: "Invalid report or finding ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, RotateFindingScreenshotBody);
+
+      if (!isUsableRevision(body.expected_revision)) {
+        res.status(400).json({ error: "Invalid expected_revision" });
+        return;
+      }
+
+      // The generated schema already narrows this to the four literals, so this
+      // is a second mechanism rather than the only one. It is here because the
+      // column outlives the route: the CHECK constraint in the schema is the
+      // last line of defence and drizzle wraps a driver error with `code` and
+      // `constraint` on `.cause`, which is the trap that once turned every
+      // refusal in this product into a 500. A validator that answers 400 is
+      // what a caller should ever meet.
+      if (!isRotation(body.rotation)) {
+        res.status(400).json({ error: "Invalid rotation" });
+        return;
+      }
+
+      const userId = req.user?.id ?? null;
+
+      // THE CATCH IS CHAINED ONTO THE TRANSACTION, never inside the callback.
+      // A sentinel caught within its own callback never crosses the transaction
+      // boundary, so the writes it was raised to undo commit anyway.
+      const outcome = await db
+        .transaction((tx) =>
+          rotateScreenshot(
+            {
+              lockReport: (id) =>
+                tx
+                  .select({ id: reportsTable.id })
+                  .from(reportsTable)
+                  .where(eq(reportsTable.id, id))
+                  .for("update"),
+              lockFinding: (rid, fid) =>
+                tx
+                  .select({
+                    screenshotPath: findingsTable.screenshotPath,
+                    screenshotRotation: findingsTable.screenshotRotation,
+                    unrotatedScreenshotPath:
+                      findingsTable.unrotatedScreenshotPath,
+                  })
+                  .from(findingsTable)
+                  .where(
+                    and(
+                      eq(findingsTable.id, fid),
+                      eq(findingsTable.reportId, rid),
+                    ),
+                  )
+                  .for("update"),
+              bumpReport: (id, expectedRevision, uid) =>
+                tx
+                  .update(reportsTable)
+                  .set({
+                    revision: sql`${reportsTable.revision} + 1`,
+                    // EXPLICIT, and not decoration. The column forbids
+                    // `$onUpdate`, so it moves only where a route moves it, and
+                    // delivery eligibility is anchored on it. A bump without it
+                    // rebuilds the PDF on the next download and NEVER
+                    // re-delivers the corrected report to the client's Dropbox,
+                    // which is the acceptance criterion of this card.
+                    updatedAt: sql`now()`,
+                    updatedBy: uid,
+                  })
+                  .where(
+                    and(
+                      eq(reportsTable.id, id),
+                      eq(reportsTable.revision, expectedRevision),
+                    ),
+                  )
+                  .returning({ id: reportsTable.id }),
+              setRotation: (fid, rid, next) =>
+                tx
+                  .update(findingsTable)
+                  .set({
+                    screenshotPath: next.screenshotPath,
+                    screenshotRotation: next.screenshotRotation,
+                    unrotatedScreenshotPath: next.unrotatedScreenshotPath,
+                  })
+                  .where(
+                    and(
+                      eq(findingsTable.id, fid),
+                      eq(findingsTable.reportId, rid),
+                    ),
+                  )
+                  .returning({ id: findingsTable.id }),
+            },
+            {
+              reportId,
+              findingId,
+              rotation: body.rotation,
+              expectedRevision: body.expected_revision,
+              userId,
+              readSource: async (filePath) => {
+                const contained = await containedIn(SCREENSHOTS_DIR, filePath);
+                if (contained.kind !== "inside") return null;
+                const opened = await openRegularFile(contained.path);
+                if (!opened.ok) return null;
+                try {
+                  return await opened.handle.readFile();
+                } finally {
+                  await opened.handle.close();
+                }
+              },
+              writeExclusive: writeScreenshotExclusive,
+              discard: async (filePath) => {
+                await fs.promises.rm(filePath, { force: true }).catch(() => {});
+              },
+              withinRoot: async (candidate) =>
+                (await containedIn(SCREENSHOTS_DIR, candidate)).kind ===
+                "inside",
+            },
+          ),
+        )
+        .catch(rotateRefusalFromRollback);
+
+      if (!outcome.ok) {
+        switch (outcome.kind) {
+          case "gone":
+            res.status(410).json({
+              error: "That picture is no longer available",
+            });
+            return;
+          case "revision_conflict":
+            res.status(409).json({
+              error: "This report changed while you were looking at it",
+            });
+            return;
+          default:
+            res.status(404).json({ error: "Nothing to turn" });
+            return;
+        }
+      }
+
+      // Committed, so a failed read-back is not a failed rotation.
+      const report = await buildReportResponse(reportId).catch((err) => {
+        req.log.error(
+          { err },
+          "Turned the screenshot but could not read the report back",
+        );
+        return null;
+      });
+      if (!report) {
+        res.status(204).end();
+        return;
+      }
+      res.json(report);
+      return;
+    } catch (err) {
+      req.log.error({ err }, "Failed to turn a screenshot");
+      res.status(500).json({ error: "Failed to turn the screenshot" });
+      return;
+    }
+  },
+);
+
 // POST /api/reports/:reportId/findings/:findingId/frame
 router.post(
   "/:reportId/findings/:findingId/frame",
@@ -2430,23 +2675,6 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to serve PDF" });
   }
 });
-
-/**
- * The two filename shapes this server ever writes for a finding's image.
- *
- * `frame_<n>.jpg` comes from the generation pipeline, one per finding, numbered
- * from the array index. `photo_<32 hex>.jpg` is a photo a PM uploaded, named
- * from 16 random bytes.
- *
- * An exact alternation of two known shapes, and NOT a general pattern like
- * `[\w.-]+\.jpg`. This is defence in depth rather than the real gate: the actual
- * authorization is resolveOwnedScreenshotPath matching the requested basename
- * against paths this server itself wrote for THIS report, and the served path is
- * the stored one rather than anything rebuilt from client input. But a
- * path-serving route is not the place to widen a validator by more than the
- * feature needs, and adding a third shape should require thinking about it.
- */
-const SERVABLE_SCREENSHOT_FILENAME = /^(?:frame_\d+|photo_[0-9a-f]{32})\.jpg$/;
 
 // POST /api/reports/:reportId/dropbox-sync
 //

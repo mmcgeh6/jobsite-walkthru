@@ -51,6 +51,7 @@ function finding(over: Partial<Finding> = {}): Finding {
     description: "d",
     status: "NOT READY",
     added_on: "2026-08-01",
+    screenshot_rotation: 0 as const,
     screenshot_url: "/api/reports/7/screenshots/frame_1.jpg",
     frames: { available: true, count: 3 },
     ...over,
