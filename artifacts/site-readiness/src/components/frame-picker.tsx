@@ -116,12 +116,22 @@ function offsetLabel(
  * fitted wide leaves it sticking out of a container that is not square. Bounding
  * both axes by the same value makes a quarter turn map the box onto itself. A
  * half turn changes no dimension and needs none of this.
+ *
+ * NOT MOTION, so it is deliberately exempt from a reduced-motion preference.
+ * Nothing here animates and nothing transitions: this is the picture's
+ * orientation, the same way its width is, and honouring a motion preference by
+ * leaving it on its side would hand somebody a sideways photograph because they
+ * asked for fewer animations.
+ *
+ * `transform-origin` is left at its default of centre, which is the correct one:
+ * the image is centred in its box by its fit mode, so turning it about the
+ * middle keeps it there. Anything else would swing it out of the container the
+ * envelope above was sized for.
  */
-function candidateTurn(rotation: number | undefined): {
-  className: string;
-  style: React.CSSProperties | undefined;
-} {
-  if (!rotation) return { className: "", style: undefined };
+function candidateTurn(
+  rotation: number | undefined,
+): React.CSSProperties | undefined {
+  if (!rotation) return undefined;
   const style: React.CSSProperties = { transform: `rotate(${rotation}deg)` };
   if (rotation === 90 || rotation === 270) {
     // The container's own height cap, applied to BOTH axes, and never past the
@@ -129,7 +139,7 @@ function candidateTurn(rotation: number | undefined): {
     style.maxWidth = "min(45vh, 100%)";
     style.maxHeight = "min(45vh, 100%)";
   }
-  return { className: "", style };
+  return style;
 }
 
 export function FramePicker({
@@ -492,7 +502,7 @@ export function FramePicker({
                     style={
                       showingCurrent || !current
                         ? undefined
-                        : candidateTurn(finding.screenshot_rotation).style
+                        : candidateTurn(finding.screenshot_rotation)
                     }
                   />
                 )}
@@ -658,7 +668,7 @@ export function FramePicker({
                         // preview's condition. The box is a fixed square, so a
                         // quarter turn has an identical footprint and no
                         // envelope is needed either.
-                        style={candidateTurn(finding.screenshot_rotation).style}
+                        style={candidateTurn(finding.screenshot_rotation)}
                         // The empty alt above is deliberate, so the suite has no
                         // accessible name to find this by. A test id is the
                         // honest way to reach a node that is correctly
