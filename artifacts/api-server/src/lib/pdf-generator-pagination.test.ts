@@ -3,6 +3,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import zlib from "zlib";
+import crypto from "crypto";
 import sharp from "sharp";
 import {
   generatePdf,
@@ -202,6 +203,80 @@ function findingBars(pdf: Buffer): Array<{ y: number; height: number }> {
 }
 
 /**
+ * Every image placement, as the transform matrix pdfkit writes before drawing.
+ *
+ * `a` and `d` are the width and the (negated) height the image occupies in the
+ * current frame. Nothing else in this file reads image geometry: `textItems`
+ * parses text, `findingBars` parses the card rectangle. Without this, a test
+ * about how big a picture prints has to proxy the answer through bar pitch or
+ * page count, which is the hollow assertion this repository keeps writing down.
+ *
+ * ANCHOR ON THE `Do`, NOT ON THE FIRST `cm`. Every page's content stream OPENS
+ * with pdfkit's own flip matrix, `1 0 0 -1 0 792 cm`, so a first-match regex
+ * reports 1x1 for every image on the page. Measured while writing this.
+ *
+ * A second trap, for anyone extending this to EXIF-bearing files: pdfkit emits
+ * a ROTATION matrix as well for orientation 5 to 8, and `a`/`d` are then in the
+ * pre-rotation frame, so they are the displayed height and width the other way
+ * round. The rotation matrix does not match this pattern, which is deliberate,
+ * but it means `a` is not always the width on the page.
+ */
+function drawnImages(
+  pdf: Buffer,
+): Array<{ a: number; d: number; x: number; y: number }> {
+  const out: Array<{ a: number; d: number; x: number; y: number }> = [];
+  for (const stream of pageStreams(pdf)) {
+    for (const m of stream.matchAll(
+      /([\d.]+) 0 0 (-?[\d.]+) ([\d.]+) ([\d.]+) cm\s*\/I\d+ Do/g,
+    )) {
+      out.push({
+        a: Number(m[1]),
+        d: Math.abs(Number(m[2])),
+        x: Number(m[3]),
+        y: Number(m[4]),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Just the finding screenshots, which is not every image on the page.
+ *
+ * Texas Metal's mark is drawn on page 1 and matches the same pattern, so an
+ * unfiltered count is 2 for a one-finding report. The screenshot is the only
+ * image drawn at the left margin; the mark sits against the right one.
+ */
+function findingPhotos(
+  pdf: Buffer,
+): Array<{ a: number; d: number; x: number; y: number }> {
+  return drawnImages(pdf).filter((image) => image.x === 60);
+}
+
+/**
+ * A stable identity for a page's drawing commands.
+ *
+ * Hashed rather than stored whole: the golden below is five pages of inflated
+ * PostScript and this repository is a client deliverable. What it has to catch
+ * is "did the landscape rendering move", and a digest answers that exactly.
+ *
+ * THE WHOLE FILE CANNOT BE COMPARED. pdfkit stamps `info.CreationDate` and
+ * derives the trailer file ID from it at millisecond resolution, so two renders
+ * of one document are never byte-identical: measured at the same length and 54
+ * bytes different. Content streams carry neither, and two renders of this
+ * fixture hash identically, which is what makes this assertion possible at all.
+ */
+function pageStreamDigests(pdf: Buffer): string[] {
+  return pageStreams(pdf).map((stream) =>
+    crypto
+      .createHash("sha256")
+      .update(stream, "latin1")
+      .digest("hex")
+      .slice(0, 16),
+  );
+}
+
+/**
  * The heading lines of each finding, top-down, grouped per finding.
  *
  * A new group starts at every run beginning with `#`, which is how
@@ -347,6 +422,22 @@ let photoPdf: Buffer;
  */
 let photoPdfSeven: Buffer;
 
+/**
+ * The shape fixtures this file did not have before card 86bbkcqq6.
+ *
+ * Every pre-existing photo fixture is 320x180, which is landscape, so nothing
+ * here could see the portrait path at all. `exifLandscapeBytesPath` is the one
+ * worth explaining: it holds LANDSCAPE pixels tagged with EXIF orientation 6,
+ * which is what a phone writes for a picture taken upright. pdfkit swaps the
+ * two before it fits, so the file draws as a portrait, and a predicate reading
+ * the raw fields calls it landscape and hands it the short box.
+ */
+let portraitPath: string;
+let exifLandscapeBytesPath: string;
+let squarePath: string;
+let truncatedJpegPath: string;
+let corruptPngPath: string;
+
 beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-pagination-"));
   // A real JPEG, generated rather than committed, exactly as
@@ -364,6 +455,68 @@ beforeAll(async () => {
   })
     .jpeg()
     .toFile(photoPath);
+
+  portraitPath = path.join(tmpDir, "frame_2.jpg");
+  await sharp({
+    create: {
+      width: 1080,
+      height: 1920,
+      channels: 3,
+      background: { r: 30, g: 90, b: 200 },
+    },
+  })
+    .jpeg()
+    .toFile(portraitPath);
+
+  exifLandscapeBytesPath = path.join(tmpDir, "frame_3.jpg");
+  await sharp({
+    create: {
+      width: 1920,
+      height: 1080,
+      channels: 3,
+      background: { r: 30, g: 200, b: 90 },
+    },
+  })
+    .jpeg()
+    .withMetadata({ orientation: 6 })
+    .toFile(exifLandscapeBytesPath);
+
+  squarePath = path.join(tmpDir, "frame_4.jpg");
+  await sharp({
+    create: {
+      width: 400,
+      height: 400,
+      channels: 3,
+      background: { r: 120, g: 120, b: 120 },
+    },
+  })
+    .jpeg()
+    .toFile(squarePath);
+
+  // Header intact, scan data cut off. pdfkit reads dimensions from the SOF
+  // marker, so this one measures fine and throws when it embeds... except it
+  // does not: truncating below the SOF makes it throw at open instead. Both
+  // halves are asserted, from the two files rather than from one guess.
+  truncatedJpegPath = path.join(tmpDir, "frame_5.jpg");
+  const wholeJpeg = fs.readFileSync(photoPath);
+  fs.writeFileSync(truncatedJpegPath, wholeJpeg.subarray(0, 20));
+
+  corruptPngPath = path.join(tmpDir, "frame_6.jpg");
+  const wholePng = await sharp({
+    create: {
+      width: 64,
+      height: 64,
+      channels: 3,
+      background: { r: 1, g: 2, b: 3 },
+    },
+  })
+    .png()
+    .toBuffer();
+  const broken = Buffer.from(wholePng);
+  // Flip bytes deep inside the compressed image data, past the IHDR, so the
+  // header still parses and the pixel decode fails.
+  for (let i = 60; i < Math.min(120, broken.length); i++) broken[i] ^= 0xff;
+  fs.writeFileSync(corruptPngPath, broken);
 
   photoPdf = await render(findingsWithPhotos(5, 12, photoPath), "photos.pdf");
   photoPdfSeven = await render(
@@ -1133,5 +1286,208 @@ describe("the ADDED line", () => {
 
     expect(text).toContain("July 27, 2026");
     expect(text).toContain("August 3, 2026");
+  });
+});
+
+/**
+ * How big a picture prints, and what that costs the page.
+ *
+ * Card 86bbkcqq6. The renderer used to fit every screenshot into one 295 by 180
+ * box and advance a constant 188. `fit` preserves aspect, so a landscape frame
+ * filled the box and a portrait one bound on height and printed 101 points
+ * wide, about an inch and a half, with an empty column beside it. 50 of the 73
+ * findings in production were portrait, because a walkthrough filmed upright on
+ * a phone produces portrait video.
+ *
+ * The box height now depends on the picture's shape. Everything else about the
+ * block is unchanged, and the landscape digest below is what proves it.
+ */
+describe("a picture is boxed by its shape", () => {
+  /**
+   * The page content streams of a landscape-only report, from BEFORE the box
+   * height became shape-dependent.
+   *
+   * Captured at f0f45f8 by rendering this exact fixture and printing the
+   * digests, then pasted here. It cannot be regenerated from the current code,
+   * which is the whole point: it is the only thing in the suite that would
+   * notice this card leaking into the landscape path.
+   *
+   * A legitimate future layout change will move these. Re-capture deliberately,
+   * from the commit before the change, and say in the commit message what moved.
+   */
+  const LANDSCAPE_GOLDEN = [
+    "a9530302d250fd7e",
+    "9308cd5aa1b292d5",
+    "f279b7c2ae6e41e2",
+    "c68aa0a862f0fece",
+    "09342dd740ce8810",
+  ];
+
+  it("leaves a landscape-only report's drawing commands untouched", async () => {
+    const pdf = await render(
+      findingsWithPhotos(5, 12, photoPath),
+      "landscape-golden.pdf",
+    );
+    expect(pageStreamDigests(pdf)).toEqual(LANDSCAPE_GOLDEN);
+  });
+
+  it("prints a 9:16 picture at 135 points wide, not 101", async () => {
+    const pdf = await render(
+      findingsWithPhotos(1, 12, portraitPath),
+      "portrait-one.pdf",
+    );
+    const images = findingPhotos(pdf);
+    expect(images.length).toBe(1);
+    // Pinned to the value, not to a floor. A floor of 130 passes at a box of
+    // 240, 245, 260 and 300 alike, and the argument for 240 rather than 245 is
+    // a page count measured outside this repository.
+    expect(images[0]!.a).toBeCloseTo(135, 0);
+    expect(images[0]!.d).toBeCloseTo(240, 0);
+  });
+
+  it("still prints a 16:9 picture at the full box width", async () => {
+    const pdf = await render(
+      findingsWithPhotos(1, 12, photoPath),
+      "landscape-one.pdf",
+    );
+    const images = findingPhotos(pdf);
+    expect(images.length).toBe(1);
+    expect(images[0]!.a).toBeCloseTo(295.2, 0);
+    expect(images[0]!.d).toBeCloseTo(166.05, 0);
+  });
+
+  // The square is the only input that separates `>` from `>=`, and no frame
+  // this product produces is square, so nothing else in the suite can pin the
+  // spelling.
+  it("gives a square picture the landscape box", async () => {
+    const pdf = await render(
+      findingsWithPhotos(1, 12, squarePath),
+      "square-one.pdf",
+    );
+    const images = findingPhotos(pdf);
+    expect(images.length).toBe(1);
+    expect(images[0]!.d).toBeCloseTo(180, 0);
+  });
+
+  /**
+   * The predicate reads the shape pdfkit will DRAW, not the shape on disk.
+   *
+   * pdfkit swaps width and height before fitting whenever EXIF orientation is
+   * above 4, so a portrait photograph stored as landscape pixels draws upright.
+   * Reading the raw fields hands that file the short box and prints it at the
+   * width this card exists to fix. Latent today, because all three writers of
+   * screenshot_path strip EXIF, and nothing connects those modules to this
+   * decision.
+   *
+   * Asserted on the LONG EDGE rather than on `a`, because for a rotated image
+   * pdfkit emits a rotation matrix as well and `a` is then the height.
+   */
+  it("boxes a portrait photo stored as landscape pixels as a portrait", async () => {
+    const pdf = await render(
+      findingsWithPhotos(1, 12, exifLandscapeBytesPath),
+      "exif-one.pdf",
+    );
+    const images = findingPhotos(pdf);
+    expect(images.length).toBe(1);
+    const longEdge = Math.max(images[0]!.a, images[0]!.d);
+    const shortEdge = Math.min(images[0]!.a, images[0]!.d);
+    expect(longEdge).toBeCloseTo(240, 0);
+    expect(shortEdge).toBeCloseTo(135, 0);
+  });
+
+  /**
+   * The reserve and the draw are one value.
+   *
+   * Bar pitch measures the DRAW only: the reserve decides nothing but whether
+   * addPage fires, so mutating it while the draw keeps its advance leaves every
+   * pitch untouched. That half is covered by the source assertion below, which
+   * is the technique this file already uses twice for behaviour no rendered
+   * output distinguishes.
+   */
+  it("advances by exactly the box it drew, and not by a constant", async () => {
+    // The advance is measured as a DIFFERENCE between two one-finding reports
+    // that are identical apart from the picture's shape. Everything above the
+    // picture is at the same y in both, so whatever the detail block's own
+    // height turns out to be cancels, and what is left is the 60 points the
+    // taller box added: 4 + 240 + 4 against 4 + 180 + 4.
+    //
+    // Bar pitch was the obvious measure and does not work here: at 240 a
+    // portrait finding no longer shares a page with the next one, so the two
+    // bars are on different pages and their y values are not comparable.
+    const locationY = async (shape: string, name: string) => {
+      const pdf = await render(findingsWithPhotos(1, 12, shape), name);
+      const label = textItems(pdf).find((item) =>
+        item.text.startsWith("LOCATION"),
+      );
+      expect(label).toBeDefined();
+      return topDown(label!.y);
+    };
+    const landscape = await locationY(photoPath, "advance-landscape.pdf");
+    const portrait = await locationY(portraitPath, "advance-portrait.pdf");
+    expect(portrait - landscape).toBeCloseTo(60, 1);
+  });
+
+  it("reads the same resolved measurement in the reserve and in the draw", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "pdf-generator.ts"),
+      "utf8",
+    );
+    // A source scan, for the same reason the two above it are: no rendered
+    // output separates a wrong reserve from a right one until a card splits
+    // across a page, and by then the fixture that would catch it is a
+    // coincidence rather than an assertion.
+    expect(source).toMatch(/photo \? photo\.advance : 0/);
+    expect(source).toMatch(/doc\.y = doc\.y \+ photo\.advance/);
+    expect(source).toMatch(/fit: \[imgWidth, photo\.boxHeight\]/);
+    // The constant this replaced must be gone, not sitting beside its
+    // replacement waiting for someone to reach for it.
+    expect(source).not.toMatch(/FINDING_PHOTO_HEIGHT/);
+  });
+
+  it("renders the report when a screenshot cannot be measured", async () => {
+    const pdf = await render(
+      findingsWithPhotos(2, 12, truncatedJpegPath),
+      "truncated.pdf",
+    );
+    expect(pageCount(pdf)).toBeGreaterThanOrEqual(1);
+    expect(findingPhotos(pdf).length).toBe(0);
+  });
+
+  it("renders the report when a screenshot cannot be embedded", async () => {
+    const pdf = await render(
+      findingsWithPhotos(2, 12, corruptPngPath),
+      "corrupt-png.pdf",
+    );
+    expect(pageCount(pdf)).toBeGreaterThanOrEqual(1);
+  });
+
+  /**
+   * The worst shape the reserve has to hold, with its slack stated.
+   *
+   * 18 header + 178.5 of heading overflow at the 16 line clamp + 248 photo + 28
+   * badge + 87 detail minimum is 559.5, against 672 of usable page. The 112
+   * points of slack mean this cannot fail until the box passes roughly 350, so
+   * it is a bound with a number attached rather than a guard that is close to
+   * firing. It is here because the number is the one a future box change has to
+   * be checked against, and a comment would not be run.
+   */
+  it("fits its worst case on a fresh page", async () => {
+    const longHeading = "Countertop ".repeat(40).trim();
+    const document: ReportDocument = {
+      ...baseDocument,
+      findings: Array.from({ length: 3 }, (_, index) => ({
+        ...baseDocument.findings[0]!,
+        displayOrder: index + 1,
+        title: longHeading,
+        location: `Kitchen line ${index + 1}`,
+        description: "requirement ".repeat(12).trim(),
+        screenshotPath: portraitPath,
+      })),
+    };
+    const pdf = await render(document, "worst-case.pdf");
+    expectEveryPageHasContent(pdf);
+    for (const bar of findingBars(pdf)) {
+      expect(bar.y + bar.height).toBeLessThanOrEqual(732);
+    }
   });
 });

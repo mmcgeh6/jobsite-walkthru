@@ -177,8 +177,135 @@ export const MARK_X = 612 - 60 - MARK_SLOT_PT; // letter width, right margin
 export const HEADER_TEXT_WIDTH = MARK_X - 60 - MARK_GUTTER_PT;
 
 const FINDING_HEADER_HEIGHT = 18; // doc.y = cardY + 18 + headingOverflow
-const FINDING_PHOTO_HEIGHT = 188; // doc.y = doc.y + 188
 const FINDING_BADGE_HEIGHT = 28; // doc.y = doc.y + 28
+
+/**
+ * How tall a finding's picture is allowed to be, by the shape of the picture.
+ *
+ * There used to be one number here, 180, and a matching constant of 188 for the
+ * advance. `fit` preserves aspect ratio, so one box means the binding edge
+ * decides the size: a 16:9 frame filled the 295 points of width, and a 9:16
+ * frame bound on height and printed 101 points wide, about an inch and a half,
+ * with an empty column beside it. 50 of the 73 findings in production were
+ * portrait, because a walkthrough filmed upright on a phone is portrait video,
+ * so that was the majority of every report a general contractor received.
+ *
+ * 240 is measured, not chosen. Re-rendering the five real production reports at
+ * candidate heights, the page cost is a STEP rather than a slope: one of them
+ * sits just under the two-findings-per-page threshold, so it pays five pages at
+ * any increase at all and pays nothing more until 245. Across the five, 68
+ * pages today and 74 at 240, and 240 is the last value before the next step.
+ *
+ * THE PAGE COST IS NOT GUARDED BY ANY TEST, and this is the same admission
+ * FINDING_DETAIL_MIN_HEIGHT makes below. The evidence is five documents that do
+ * not live in this repository. A test pins the drawn width to within about two
+ * points, which stops silent drift, but 240 can be moved to 245 with the whole
+ * suite green and the only thing that would notice is a client counting pages.
+ * Re-measure against real reports rather than trusting the suite.
+ *
+ * The cliff is real and left in deliberately: 1090x1080 draws 181.7 wide and
+ * 1080x1090 draws 237.8, so a 2% difference in shape is a 31% difference in
+ * print. The continuous form, clamping `imgWidth * h / w` between the two,
+ * removes the branch and also widens 4:3 photographs, which bind on height
+ * today. It is a separate card because it moves every landscape picture between
+ * 1.0 and 1.64, which is exactly the guarantee the golden digest in
+ * `pdf-generator-pagination.test.ts` exists to hold.
+ */
+const PHOTO_BOX_HEIGHT_LANDSCAPE = 180;
+const PHOTO_BOX_HEIGHT_PORTRAIT = 240;
+
+/**
+ * The white space above and below a picture, once each.
+ *
+ * The old 188 was 4 + 180 + 4 and read as a single constant, which hid that one
+ * of the two halves is the literal `doc.y + 4` at the draw. Changing that 4
+ * without changing this would desynchronise the advance from the ink silently.
+ * Not to be confused with FINDING_CARD_GAP, which is the gap BETWEEN findings.
+ */
+const PHOTO_GAP_PT = 4;
+
+/**
+ * What pdfkit hands back from `openImage`, and what it accepts back.
+ *
+ * `@types/pdfkit` is at 0.17.6 and knows neither: it declares no `openImage`
+ * at all, and `ImageSrc` is `Buffer | ArrayBuffer | string`, so handing an
+ * opened image to `image()` is a second, independent type error. Both casts are
+ * owned here rather than sprinkled at the call sites, so there is one place
+ * recording that the types are behind the runtime.
+ *
+ * Probed against the installed pdfkit 0.18.0 rather than assumed, in both
+ * directions: `openImage` returns width, height and orientation, and
+ * `image(openedImage, ...)` draws. That is the distinction that separates this
+ * from the `as Date` in CLAUDE.md, which asserted a runtime fact that was false.
+ */
+interface OpenedImage {
+  width: number;
+  height: number;
+  /** EXIF orientation, 1 when absent. Above 4 means the drawn axes are swapped. */
+  orientation?: number;
+}
+
+interface PdfkitImageApi {
+  openImage(src: string): OpenedImage;
+  image(
+    src: OpenedImage,
+    x: number,
+    y: number,
+    options: { fit: [number, number] },
+  ): unknown;
+}
+
+/**
+ * A finding's picture, measured once and used by both the reserve and the draw.
+ *
+ * Resolved beside `photoPath` and for the same reason its comment gives:
+ * deciding twice lets the reserve and the draw disagree, and every layout
+ * defect this renderer has shipped was exactly that disagreement.
+ */
+interface MeasuredPhoto {
+  image: OpenedImage;
+  boxHeight: number;
+  advance: number;
+}
+
+/**
+ * Open a screenshot and decide how tall its box is, or answer null.
+ *
+ * THE PREDICATE READS THE SHAPE PDFKIT WILL DRAW, NOT THE SHAPE ON DISK.
+ * `openImage` reports raw pixel dimensions, and `image()` swaps them before it
+ * fits whenever EXIF orientation is above 4. A photograph taken upright on a
+ * phone is commonly stored as landscape pixels with orientation 6, so reading
+ * the raw fields calls it landscape, hands it the short box, and prints it at
+ * the width this whole change exists to fix. Every writer of `screenshot_path`
+ * strips EXIF today, so this is latent rather than live, and nothing connects
+ * those modules to this decision.
+ *
+ * NULL ON FAILURE RATHER THAN A THROW. This runs BEFORE the try/catch that has
+ * always wrapped the draw, so an unguarded open would turn one undecodable
+ * screenshot into a failed report, which is worse than the defect being fixed
+ * and invisible to every fixture, all of which use valid images. Null puts the
+ * finding on the same path as one whose file is absent, which the reserve, the
+ * draw and the caller all already handle.
+ */
+function measureFindingPhoto(
+  doc: PDFKit.PDFDocument,
+  photoPath: string,
+): MeasuredPhoto | null {
+  let image: OpenedImage;
+  try {
+    image = (doc as unknown as PdfkitImageApi).openImage(photoPath);
+  } catch {
+    return null;
+  }
+  const swapped = (image.orientation ?? 1) > 4;
+  const drawnWidth = swapped ? image.height : image.width;
+  const drawnHeight = swapped ? image.width : image.height;
+  const boxHeight =
+    drawnHeight > drawnWidth
+      ? PHOTO_BOX_HEIGHT_PORTRAIT
+      : PHOTO_BOX_HEIGHT_LANDSCAPE;
+  return { image, boxHeight, advance: PHOTO_GAP_PT + boxHeight + PHOTO_GAP_PT };
+}
 
 /**
  * The dark bar behind a finding's heading.
@@ -561,6 +688,13 @@ export async function generatePdf(
             ? finding.screenshotPath
             : null;
 
+        // Measured here, beside the resolution above, for the reason its
+        // comment gives. `photo` is null both when there is no file and when
+        // there is one that cannot be opened; the two are told apart at the
+        // logging branch below, because "the frame is missing" is the signal
+        // an operator acts on and it would be a lie about the second case.
+        const photo = photoPath ? measureFindingPhoto(doc, photoPath) : null;
+
         // How far this heading runs PAST its first line, and zero for every
         // heading short enough not to wrap.
         //
@@ -628,7 +762,7 @@ export async function generatePdf(
         const blockReserve =
           FINDING_HEADER_HEIGHT +
           headingOverflow +
-          (photoPath ? FINDING_PHOTO_HEIGHT : 0) +
+          (photo ? photo.advance : 0) +
           FINDING_BADGE_HEIGHT +
           FINDING_DETAIL_MIN_HEIGHT;
 
@@ -666,22 +800,25 @@ export async function generatePdf(
         doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
-        if (photoPath) {
+        if (photo) {
           try {
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
 
             // The guard that used to sit here is gone on purpose. The block
-            // reserve above already includes FINDING_PHOTO_HEIGHT, so this one
+            // reserve above already includes photo.advance, so this one
             // could only fire when that reserve is wrong, and what it did about
             // it was add a page mid-block, leaving the header on one page and
             // the photo on the next. A backstop that splits the card is a worse
             // outcome than the miscalculation it is covering for, and it hid
             // the wrong reserve instead of surfacing it.
-            doc.image(photoPath, imgX, doc.y + 4, {
-              fit: [imgWidth, 180],
-            });
-            doc.y = doc.y + 188;
+            (doc as unknown as PdfkitImageApi).image(
+              photo.image,
+              imgX,
+              doc.y + PHOTO_GAP_PT,
+              { fit: [imgWidth, photo.boxHeight] },
+            );
+            doc.y = doc.y + photo.advance;
           } catch (err) {
             logger.warn(
               { err, path: finding.screenshotPath },
@@ -689,13 +826,21 @@ export async function generatePdf(
             );
           }
         } else if (finding.screenshotPath) {
-          // The row names a file that is not there. Silently omitting it was how a
-          // regenerated PDF could come out with fewer images than the one it
-          // replaced, with nothing in the logs. ensure-fresh-pdf.ts checks for
-          // this before rendering; this is the backstop for every other caller.
+          // The row names a file that is not there, OR one that is there and
+          // cannot be opened. Silently omitting either was how a regenerated
+          // PDF could come out with fewer images than the one it replaced, with
+          // nothing in the logs. ensure-fresh-pdf.ts checks for absence before
+          // rendering; this is the backstop for every other caller.
+          //
+          // The two are logged apart on purpose. "The frame is missing" is the
+          // line an operator acts on and it feeds the reasoning about which
+          // reports can be rebuilt, so applying it to a file that is present
+          // and undecodable sends them looking for the wrong thing.
           logger.warn(
             { path: finding.screenshotPath, finding: finding.displayOrder },
-            "A finding's screenshot file is missing; rendering the PDF without it",
+            photoPath
+              ? "A finding's screenshot is present but could not be read; rendering the PDF without it"
+              : "A finding's screenshot file is missing; rendering the PDF without it",
           );
         }
 
