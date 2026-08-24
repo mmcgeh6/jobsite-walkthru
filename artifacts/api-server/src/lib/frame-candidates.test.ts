@@ -521,11 +521,10 @@ describe("adopting a candidate", () => {
       "reclaimedAt",
       "originalScreenshotPath,screenshotPath,screenshotRotation,unrotatedScreenshotPath",
     ]);
-    // ADOPTING CLEARS THE TURN. The adopted file carries no turn in its bytes,
-    // so a row that went on claiming an angle would describe a picture that
-    // does not have it, and the next turn would read the stale source column
-    // and silently bring back the frame the PM had just replaced. Both CHECK
-    // constraints stay satisfied through all of that, so nothing raises.
+    // A FINDING NOBODY HAS TURNED, which is the fixture's default and the only
+    // case where carrying the angle and clearing it produce the same row. The
+    // assertion is here to pin the untouched case, NOT to say that adopting
+    // discards a turn: it does not, and the tests further down are what say so.
     const pointer = r.sets.at(-1)!;
     expect(pointer.screenshotRotation).toBe(0);
     expect(pointer.unrotatedScreenshotPath).toBeNull();
@@ -975,6 +974,48 @@ describe("carrying the PM's turn through the picker", () => {
 
     expect(out).toMatchObject({ ok: true, repeat: false });
     expect(await markedCorner(lastWritten!)).toBe(corner);
+  });
+
+  // THE REMEMBERED ORIGINAL MUST BE THE UNTURNED PICTURE, and nothing asserted
+  // its VALUE before this. The expression picks `unrotated_screenshot_path` when
+  // the finding was already turned, in preference to the turned file the pointer
+  // currently names. Replacing it with the pointer left the whole suite green
+  // while making a later restore hand back turned bytes labelled untouched, so
+  // the next turn would turn them a second time. That is the exact defect the
+  // expression's own comment says it exists to prevent.
+  //
+  // Rendered rather than read off the object: it is a drizzle `sql` template, so
+  // the captured value is a fragment and only its parameters say which path it
+  // chose.
+  it.each([
+    ["the unturned source when the finding was turned", "/u.jpg", "/u.jpg"],
+    [
+      "the pointer itself when it was not",
+      null,
+      "/data/screenshots/report_a/frame_2.jpg",
+    ],
+  ])("remembers %s", async (_name, unrotated, expected) => {
+    const r = recorder();
+    r.selectRows = [
+      row({
+        screenshotRotation: unrotated ? 90 : 0,
+        unrotatedScreenshotPath: unrotated,
+      }),
+    ];
+    r.returning = [[{ id: 7 }], [{ id: 42 }], []];
+
+    await chooseCandidate(r.db, ARGS);
+
+    const dialect = new PgDialect();
+    const { params } = dialect.sqlToQuery(
+      r.sets.at(-1)!.originalScreenshotPath as never,
+    );
+    expect(params).toContain(expected);
+    // And never the candidate's own strip file, which is what a fallback
+    // reaching for the wrong field would produce.
+    expect(params).not.toContain(
+      "/data/screenshots/report_a/strip_2/strip_003.jpg",
+    );
   });
 
   // THE POINT OF THE CARD. The angle survives, and the row still describes what

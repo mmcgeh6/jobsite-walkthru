@@ -768,10 +768,9 @@ describe("restoring the original", () => {
     expect(pointer?.values).toEqual({
       screenshotPath: original,
       originalScreenshotPath: null,
-      // The recorded original is always an UNTURNED picture, so putting it back
-      // leaves the finding unturned. Left alone, the row would go on claiming an
-      // angle these bytes do not carry, and the next turn would read a stale
-      // source and resurrect a picture the PM had replaced.
+      // THIS finding was never turned, so putting the original back leaves it
+      // untouched. A finding the PM HAS turned keeps its angle, which is the
+      // test below rather than this one.
       screenshotRotation: 0,
       unrotatedScreenshotPath: null,
     });
