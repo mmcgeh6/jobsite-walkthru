@@ -456,8 +456,10 @@ export interface DropboxSyncConfig {
    * bound directly rather than staging three inert reports to observe it, which
    * would make the test about the fixture instead of about the bound.
    *
-   * Must be an integer from 1 to `SYNC_CANDIDATE_WINDOW`; anything else throws.
-   * See `maxAttemptsOf` for why both ends are refused rather than clamped.
+   * Must be an integer from 1 to the RESOLVED candidate window, which is
+   * `candidateWindow` when set and `SYNC_CANDIDATE_WINDOW` otherwise; anything
+   * else throws. See `maxAttemptsOf` for why both ends are refused rather than
+   * clamped, and why the ceiling follows the window rather than the constant.
    */
   maxAttemptsPerTick?: number;
   maxPdfBytes?: number;
@@ -634,7 +636,7 @@ export async function runDropboxSyncTick(
   const { store, config } = deps;
   const leaseSeconds = leaseSecondsOf(deps);
   const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
-  const maxAttempts = maxAttemptsOf(config);
+  const maxAttempts = maxAttemptsOf(config, window);
 
   // Before any query. A render in progress means somebody is waiting on a
   // download, and nothing here is worth a second of that.
@@ -910,7 +912,29 @@ export async function runDropboxSyncTick(
  * claimed the environment could reach it, which is the kind of false statement
  * this file treats as a defect in its own right.
  */
-function maxAttemptsOf(config: DropboxSyncConfig): number {
+function maxAttemptsOf(
+  config: DropboxSyncConfig,
+  candidateWindow: number,
+): number {
+  // THE RESOLVED WINDOW, not the constant. Checking against
+  // `SYNC_CANDIDATE_WINDOW` accepted `{ candidateWindow: 1,
+  // maxAttemptsPerTick: 3 }`, and because each pass takes its own read that
+  // configuration really does make three attempts against a window of one:
+  // every read excludes what the last attempt touched and offers the next row.
+  // The ceiling has to be the window this tick will actually use. Raised by a
+  // review bot on a second pass.
+  //
+  // The window is checked here too, though it is not this function's field.
+  // Once the ceiling is derived from it, a window below one makes every
+  // `maxAttemptsPerTick` throw with a message about the wrong setting, and a
+  // window of zero is its own silent outage: `listCandidates` would return
+  // nothing for ever while every other signal stayed healthy, which is exactly
+  // the shape refused below.
+  if (!Number.isInteger(candidateWindow) || candidateWindow < 1) {
+    throw new RangeError(
+      `candidateWindow must be an integer of at least 1; got ${candidateWindow}`,
+    );
+  }
   const maxAttempts = config.maxAttemptsPerTick ?? SYNC_MAX_ATTEMPTS_PER_TICK;
   // BOTH ENDS. The first version checked only the lower one, which is the end
   // the constant's docblock does not argue about: its entire cost case is that
@@ -923,10 +947,10 @@ function maxAttemptsOf(config: DropboxSyncConfig): number {
   if (
     !Number.isInteger(maxAttempts) ||
     maxAttempts < 1 ||
-    maxAttempts > SYNC_CANDIDATE_WINDOW
+    maxAttempts > candidateWindow
   ) {
     throw new RangeError(
-      `maxAttemptsPerTick must be an integer between 1 and ${SYNC_CANDIDATE_WINDOW}; got ${maxAttempts}`,
+      `maxAttemptsPerTick must be an integer between 1 and ${candidateWindow}; got ${maxAttempts}`,
     );
   }
   return maxAttempts;

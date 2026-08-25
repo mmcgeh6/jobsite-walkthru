@@ -2765,6 +2765,32 @@ describe("the attempt bound", () => {
     }
   });
 
+  it("refuses a bound above the window this tick will actually use", async () => {
+    // Checking against the constant accepted a bound of three beside a window
+    // of one, and with a read per pass that configuration really does make
+    // three attempts: each read excludes what the last attempt touched and
+    // offers the next row. The ceiling has to follow the resolved window.
+    const h = makeHarness({
+      config: { candidateWindow: 1, maxAttemptsPerTick: 3 },
+    });
+    await expect(runDropboxSyncTick(h.deps)).rejects.toThrow(RangeError);
+    expect(h.store.claim).not.toHaveBeenCalled();
+
+    // A window below one is refused too, and by name. Once the ceiling is
+    // derived from the window, a zero window would otherwise throw about
+    // `maxAttemptsPerTick`, which is the wrong setting to send someone to.
+    const zeroWindow = makeHarness({ config: { candidateWindow: 0 } });
+    await expect(runDropboxSyncTick(zeroWindow.deps)).rejects.toThrow(
+      /candidateWindow/,
+    );
+
+    // And the same bound is accepted when the window can carry it.
+    const fits = makeHarness({
+      config: { candidateWindow: 1, maxAttemptsPerTick: 1 },
+    });
+    expect((await runDropboxSyncTick(fits.deps)).kind).toBe("synced");
+  });
+
   it("says once, not twice a minute, that the bound is costing a delivery", async () => {
     // The state this warns about can last, and the tick repeats every thirty
     // seconds. The all-quarantined error twenty lines away is latched for
