@@ -11,6 +11,8 @@ import {
   DropboxSyncError,
   SYNC_CANDIDATE_WINDOW,
   SYNC_LEASE_SECONDS,
+  SYNC_MAX_ATTEMPTS_PER_TICK,
+  endsTheTick,
   SYNC_TICK_MS,
   BACKOFF_BASE_MS,
   BACKOFF_CEILING_MS,
@@ -21,6 +23,7 @@ import {
   sanitiseStoredError,
   resetQuarantineForTests,
   type DropboxSyncDeps,
+  type SyncTickResult,
 } from "./dropbox-sync-runner";
 import {
   SYNC_QUIET_PERIOD_MS,
@@ -2356,5 +2359,386 @@ describe("a misconfigured lease", () => {
     const h = makeHarness({ config: { leaseSeconds: 47 } });
     expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
     expect(h.store.claim).toHaveBeenCalledWith(7, 47);
+  });
+});
+
+/**
+ * A tick spent on a report that did nothing.
+ *
+ * The starvation this fixes is invisible to every other test in this file,
+ * measured rather than assumed: the whole change landed with all 1647 tests in
+ * this package green, because not one of them drives a second eligible
+ * candidate behind an inert first one. That is the shape these have to have,
+ * and any of them that passes on the old code is not testing the change.
+ *
+ * TWO CANDIDATES, NOT ONE, in every case below. With a single candidate the
+ * walk has nothing to move on to, so the old and the new code agree exactly and
+ * the test measures nothing. The assertion that matters is always about the
+ * SECOND report.
+ */
+describe("a tick whose first attempt does nothing", () => {
+  const HEALTHY = 8;
+
+  /** Two eligible reports, oldest-behind first, distinguishable by id. */
+  function twoCandidates(firstOver: Partial<SyncCandidate> = {}) {
+    return [
+      makeCandidate({ reportId: 7, behindSince: t(BASE), ...firstOver }),
+      makeCandidate({
+        reportId: HEALTHY,
+        projectId: 9,
+        behindSince: t(BASE + 1),
+      }),
+    ];
+  }
+
+  /**
+   * Make the post-render read answer per report rather than uniformly.
+   *
+   * The harness returns one stored render for every id, which is what makes it
+   * readable for single-candidate tests and useless here: report 7 has to lose
+   * its render race while report 8 does not. Pushed into `order` by hand so the
+   * call sequence stays as legible as the harness's own.
+   */
+  function staleRenderFor(h: Harness, staleId: number) {
+    h.store.readStoredPdfRender.mockImplementation(async (id: number) => {
+      h.order.push("readStoredPdfRender");
+      return {
+        // Below the candidate's revision of 3, so `syncOne` refuses to upload
+        // a file older than the report and releases without counting a failure.
+        pdfRevision: id === staleId ? 2 : 3,
+        pdfLayoutVersion: STORED_LAYOUT,
+        pdfProjectName: STORED_PROJECT_NAME,
+      };
+    });
+  }
+
+  it("delivers the next eligible report when the first one lost its render race", async () => {
+    const h = makeHarness({ candidates: twoCandidates() });
+    staleRenderFor(h, 7);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    // The whole card in three assertions. Report 7 is released untouched, and
+    // report 8 reaches the general contractor in the SAME tick rather than in
+    // some later one that report 7 would have owned just as completely.
+    expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
+    expect(h.uploader.uploadPdf).toHaveBeenCalledTimes(1);
+    expect(h.uploader.uploadPdf.mock.calls[0][0]).toContain("report-8.pdf");
+    expect(result).toEqual({
+      kind: "synced",
+      reportId: HEALTHY,
+      syncedRevision: 3,
+    });
+  });
+
+  it("delivers the next eligible report when another worker holds the first", async () => {
+    const h = makeHarness({ candidates: twoCandidates() });
+    h.store.claim.mockImplementation(async (id: number) => {
+      h.order.push("claim");
+      return id !== 7;
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    // A lost claim costs nothing at all: no render, no write, no counter. It is
+    // the cheapest inert outcome and the clearest case for continuing.
+    expect(h.store.claim).toHaveBeenCalledWith(7, SYNC_LEASE_SECONDS);
+    expect(h.uploader.uploadPdf.mock.calls[0][0]).toContain("report-8.pdf");
+    expect(result.kind).toBe("synced");
+  });
+
+  it("still renders only the reports it attempts, not the whole window", async () => {
+    // The cost side of the same change. `ensureFreshPdf` is the expensive call
+    // and the reason the bound exists; a walk that rendered every eligible
+    // candidate before choosing would be a worse bug than the one being fixed.
+    const h = makeHarness({ candidates: twoCandidates() });
+    staleRenderFor(h, 7);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.ensureFreshPdf).toHaveBeenCalledTimes(2);
+    expect(h.ensureFreshPdf.mock.calls.map((call) => call[0])).toEqual([7, 8]);
+  });
+});
+
+/**
+ * The other half, and the one that keeps the change from becoming a hammer.
+ *
+ * Continuing on an outcome that DID something would be the regression this
+ * introduces, and each of these outcomes is a different reason not to. They are
+ * separate tests rather than a loop because the reasons do not generalise: one
+ * is about a person waiting, one about a cap, one about not retrying a service
+ * that just failed.
+ */
+describe("a tick whose first attempt does something", () => {
+  function twoCandidates() {
+    return [
+      makeCandidate({ reportId: 7, behindSince: t(BASE) }),
+      makeCandidate({ reportId: 8, projectId: 9, behindSince: t(BASE + 1) }),
+    ];
+  }
+
+  it("stops after one delivery", async () => {
+    // One delivery per tick is the deliberate cap the file's header states, and
+    // it is the property most easily lost by writing the walk as a loop over
+    // everything eligible.
+    const h = makeHarness({ candidates: twoCandidates() });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(h.uploader.uploadPdf).toHaveBeenCalledTimes(1);
+    expect(h.store.claim).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+  });
+
+  it("stops on a failure rather than retrying Dropbox in the same tick", async () => {
+    // A transient failure has just written a backoff, so report 7 is no longer
+    // at the head and the queue moves on its own. Continuing would mean asking
+    // Dropbox again immediately after Dropbox refused, which is the traffic the
+    // backoff curve exists to prevent.
+    const h = makeHarness({
+      candidates: twoCandidates(),
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("Dropbox said 503", "transient");
+      }),
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result.kind).toBe("failed");
+    expect(h.store.recordTransientFailure).toHaveBeenCalledTimes(1);
+    expect(h.store.claim).toHaveBeenCalledTimes(1);
+    expect(h.store.claim).not.toHaveBeenCalledWith(8, expect.anything());
+  });
+
+  it("stops when a person starts a render mid-tick", async () => {
+    // The one inert-looking outcome that must NOT continue. `render-busy`
+    // writes nothing and moves no counter, exactly like the two outcomes that
+    // do continue, so a rule written on "did it record anything" gets this
+    // backwards. The tick already yields on this condition before it queries
+    // anything; walking on would step past that guarantee AND start a second
+    // render while somebody is waiting on the first.
+    // Flipped on the CLAIM, which is after the tick's own opening check and
+    // before `syncOne` re-checks. Flipping it any later, inside the render for
+    // instance, is too late to be observed at all: the re-check sits above
+    // `ensureFreshPdf`, so report 7 syncs and the test passes on the wrong
+    // branch. It did, first time.
+    let downloading = false;
+    const h = makeHarness({
+      candidates: twoCandidates(),
+      renderInFlight: () => downloading,
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      downloading = true;
+      return true;
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "render-busy" });
+    expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
+    expect(h.store.claim).toHaveBeenCalledTimes(1);
+    expect(h.ensureFreshPdf).not.toHaveBeenCalled();
+  });
+
+  it("stops when the file on disk is the file already delivered", async () => {
+    // A write landed and the row leaves the behind set, so this report cannot
+    // starve anything on the next tick either. Continuing would buy a second
+    // render in a tick that already spent one, for a report nobody is waiting
+    // on.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportId: 7,
+          syncedRevision: 3,
+          syncedLayoutVersion: STORED_LAYOUT,
+          syncedProjectName: STORED_PROJECT_NAME,
+        }),
+        makeCandidate({ reportId: 8, projectId: 9, behindSince: t(BASE + 1) }),
+      ],
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
+    expect(h.store.recordNothingToSend).toHaveBeenCalledWith(7);
+    expect(h.store.claim).toHaveBeenCalledTimes(1);
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The bound on how much one tick may try.
+ *
+ * Driven through the config rather than by staging enough inert reports to hit
+ * the real constant, so the test is about the bound and not about the fixture.
+ * The default's own value is asserted separately, below, because a test that
+ * only ever supplies its own number cannot notice the shipped one changing.
+ */
+describe("the attempt bound", () => {
+  /** Four eligible reports, every one of them held by another worker. */
+  function fourRaced(h: Harness) {
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return false;
+    });
+  }
+
+  const fourCandidates = () =>
+    [7, 8, 9, 10].map((reportId, i) =>
+      makeCandidate({
+        reportId,
+        projectId: reportId,
+        behindSince: t(BASE + i),
+      }),
+    );
+
+  it("stops trying after the configured number of attempts", async () => {
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledTimes(2);
+    expect(h.store.claim.mock.calls.map((call) => call[0])).toEqual([7, 8]);
+    // The last attempt's own outcome, which is the honest answer: nothing was
+    // delivered and the reason is the reason the final attempt gave.
+    expect(result).toEqual({ kind: "raced", reportId: 8 });
+  });
+
+  it("says so when the bound is what stopped it, rather than dropping the rest silently", async () => {
+    // The starvation is otherwise completely silent. Each attempt logs its own
+    // reason correctly, and the poller's stall detector only fires on a tick
+    // that never SETTLES, which these do, promptly.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(warn).toHaveBeenCalledWith(
+      { maxAttempts: 2, eligible: 4, window: SYNC_CANDIDATE_WINDOW },
+      expect.stringContaining("attempt bound"),
+    );
+  });
+
+  it("does not cry starvation when the window simply ran out", async () => {
+    // The other direction, and the reason the log line carries a condition
+    // rather than firing whenever a tick delivers nothing. Two eligible reports
+    // and a bound of three: the walk ended because there was nothing left to
+    // try, which is an ordinary quiet tick and not something to page anyone
+    // about.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates().slice(0, 2),
+      config: { maxAttemptsPerTick: 3 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("attempt bound"),
+    );
+  });
+
+  it("ships a bound above one, so the fix is actually on by default", async () => {
+    // The shipped value, asserted on its own. Every test above supplies its own
+    // number, so all of them would pass with the default at 1, which is exactly
+    // the old behaviour. Reported as a property rather than as an equality: the
+    // number is a cost decision that may be tuned, the fix being ON is not.
+    expect(SYNC_MAX_ATTEMPTS_PER_TICK).toBeGreaterThan(1);
+
+    const h = makeHarness({ candidates: fourCandidates() });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim.mock.calls.length).toBe(SYNC_MAX_ATTEMPTS_PER_TICK);
+  });
+
+  it("refuses a bound that would deliver nothing, rather than clamping it", async () => {
+    // Zero is what a mis-typed configuration value looks like, and clamping it
+    // would leave the sweeper reading candidates and delivering nothing for
+    // ever with every other signal in the file healthy. A throw is reported by
+    // the poller as a broken loop, which is the honest description.
+    for (const bad of [0, -1, 1.5]) {
+      const h = makeHarness({ config: { maxAttemptsPerTick: bad } });
+      await expect(runDropboxSyncTick(h.deps)).rejects.toThrow(RangeError);
+      expect(h.store.claim).not.toHaveBeenCalled();
+    }
+  });
+});
+
+/**
+ * The classification itself, asserted over every member of the union.
+ *
+ * The walk is tested through behaviour above; this is the part that behaviour
+ * cannot reach. `idle` and `deferred` are outcomes of a TICK and never of an
+ * attempt, so no fixture can drive them into the predicate, and a predicate
+ * that is a partial function of its own parameter type is how the next outcome
+ * added to `SyncTickResult` silently starts continuing the walk.
+ */
+describe("endsTheTick", () => {
+  it("continues on exactly the two outcomes that touched nothing", () => {
+    expect(endsTheTick({ kind: "raced", reportId: 7 })).toBe(false);
+    expect(endsTheTick({ kind: "render-race", reportId: 7 })).toBe(false);
+  });
+
+  it("stops on every other outcome, including the two an attempt cannot return", () => {
+    const stopping: SyncTickResult[] = [
+      { kind: "render-busy" },
+      { kind: "idle" },
+      { kind: "deferred", candidates: 3 },
+      { kind: "synced", reportId: 7, syncedRevision: 3 },
+      { kind: "nothing-newer", reportId: 7 },
+      { kind: "failed", reportId: 7, classification: "transient" },
+      { kind: "failed", reportId: 7, classification: "permanent" },
+    ];
+
+    for (const outcome of stopping) {
+      expect(endsTheTick(outcome)).toBe(true);
+    }
+  });
+
+  it("classifies every member of the union, so a new outcome cannot default to continuing", () => {
+    // The control for the two tests above: they assert nine literals, and a
+    // union that grew a tenth member would leave both of them green. Counting
+    // the union's members is not possible at run time, so this asserts the
+    // TYPE-level completeness instead, by requiring every kind listed here to
+    // be assignable and the list to be exhaustive.
+    const kinds: SyncTickResult["kind"][] = [
+      "render-busy",
+      "idle",
+      "deferred",
+      "raced",
+      "synced",
+      "render-race",
+      "nothing-newer",
+      "failed",
+    ];
+    // If a member is added to `SyncTickResult`, this assignment stops
+    // type-checking and this file fails to compile, which is the point.
+    const exhaustive: Record<SyncTickResult["kind"], true> = {
+      "render-busy": true,
+      idle: true,
+      deferred: true,
+      raced: true,
+      synced: true,
+      "render-race": true,
+      "nothing-newer": true,
+      failed: true,
+    };
+
+    expect(Object.keys(exhaustive).sort()).toEqual([...kinds].sort());
   });
 });

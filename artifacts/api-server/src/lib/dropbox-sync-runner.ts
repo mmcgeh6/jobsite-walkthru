@@ -22,10 +22,26 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *   3. Read a window of candidates, oldest-behind first.
  *   4. Walk the window and take the FIRST eligible one. Not the first one.
  *   5. Claim it, render it, push it, record what happened.
+ *   6. If that attempt did nothing at all, try the next eligible one, up to
+ *      `SYNC_MAX_ATTEMPTS_PER_TICK`.
  *
- * One report per tick, on purpose. `MAX_CONCURRENT_RENDERS` is 2 and it is
- * global, so a tick that queued twenty renders would put every PM's download
- * behind them on the same event loop.
+ * One DELIVERY per tick, on purpose, and that is a narrower claim than the one
+ * this paragraph used to make. `MAX_CONCURRENT_RENDERS` is 2 and it is global,
+ * so a tick that queued twenty renders would put every PM's download behind
+ * them on the same event loop.
+ *
+ * Step 6 is why "one delivery" is not "one attempt". An attempt that returns
+ * having written nothing and moved no counter leaves the report exactly where
+ * it was, at the head of `ORDER BY behind_since ASC`, so the tick was spent and
+ * the queue did not move. `release` writes `now() + RENDER_RACE_RETRY_MS`,
+ * which is two ticks, and `listCandidates` excludes a row inside that window,
+ * so one such report costs every OTHER tick rather than every tick. Two of
+ * them, out of phase, cost all of them, and nothing anywhere says so: the
+ * poller's stall detector only fires on a tick that never SETTLES, and these
+ * settle promptly and correctly. Card 86bbm9232.
+ *
+ * WHICH OUTCOMES CONTINUE THE WALK is the whole decision, and it is narrow on
+ * purpose. See `endsTheTick`.
  *
  * WIRED AND RUNNING IN PRODUCTION since 2026-08-11. `index.ts:99` hands
  * `startDropboxSyncPoller` to `dropbox-sync-boot.ts`, which refuses to start
@@ -165,6 +181,31 @@ export const BACKOFF_CEILING_MS = 30 * 60_000;
  * nudge rather than a backoff and no counter is touched.
  */
 export const RENDER_RACE_RETRY_MS = 60_000;
+
+/**
+ * How many reports one tick may TRY before giving the loop back.
+ *
+ * A cost bound, not a correctness one, and the difference decides what a
+ * reader should expect of it. The walk stops the moment an attempt does
+ * anything, so this number is only ever spent on attempts that did nothing at
+ * all: a report another worker holds, or one whose render lost its own race.
+ * With a bound of three the tick still delivers while fewer than three of the
+ * leading eligible candidates are inert, which covers every population this
+ * product has. It is not a promise that a fourth inert report cannot delay a
+ * fifth healthy one; that case is reported rather than prevented.
+ *
+ * Three rather than the window, because every attempt past the first pays for
+ * a render. `SYNC_CANDIDATE_WINDOW` is 25 and a tick that rendered 25 reports
+ * would spend minutes of event loop to deliver one.
+ *
+ * IT DOES NOT TOUCH `MAX_CONCURRENT_RENDERS`, and reading it as if it did is
+ * the mistake worth heading off. That cap bounds SIMULTANEOUS renders; the
+ * attempts here are awaited one after another, so at most one of them is in
+ * flight at a time however high this goes. What grows with this number is the
+ * DURATION of a tick, and the poller is non-overlapping, so a longer tick
+ * costs ticks rather than concurrency.
+ */
+export const SYNC_MAX_ATTEMPTS_PER_TICK = 3;
 
 /**
  * How many parked reports one success is allowed to un-park.
@@ -388,6 +429,16 @@ export interface DropboxSyncConfig {
   syncEpoch: Date;
   leaseSeconds?: number;
   candidateWindow?: number;
+  /**
+   * Overrides `SYNC_MAX_ATTEMPTS_PER_TICK`. Present so the suite can drive the
+   * bound directly rather than staging three inert reports to observe it, which
+   * would make the test about the fixture instead of about the bound.
+   *
+   * Refused below zero and at zero. Zero would read as a legal "look but never
+   * deliver" mode, and nothing wants that: it is what a mis-typed environment
+   * variable looks like, and it would stop every delivery silently.
+   */
+  maxAttemptsPerTick?: number;
   maxPdfBytes?: number;
   /**
    * How long the folder call and the upload get, together, before they are
@@ -595,7 +646,7 @@ export async function runDropboxSyncTick(
   const quarantined = candidates.filter((candidate) =>
     isQuarantined(candidate.reportId),
   ).length;
-  const chosen = candidates.find(
+  const eligible = candidates.filter(
     (candidate) =>
       isEligible(candidate, now) && !isQuarantined(candidate.reportId),
   );
@@ -607,8 +658,7 @@ export async function runDropboxSyncTick(
   // silent, which is the escalation an operator most needs told. Found by the
   // red team.
   if (quarantined < candidates.length) allQuarantinedReported = false;
-  if (chosen) reportWhy(chosen, now);
-  if (!chosen) {
+  if (eligible.length === 0) {
     // No `&& candidates.length > 0` here. An empty window returns `idle` above,
     // so that condition can never be false at this point: it read as a guard,
     // it was dead code, and mutation proved it by deleting it with the suite
@@ -653,11 +703,140 @@ export async function runDropboxSyncTick(
     return { kind: "deferred", candidates: candidates.length };
   }
 
-  if (!(await store.claim(chosen.reportId, leaseSeconds))) {
-    return { kind: "raced", reportId: chosen.reportId };
+  const maxAttempts = maxAttemptsOf(config);
+  // At least one, because `eligible.length === 0` returned above and
+  // `maxAttemptsOf` refuses anything below one. Every path below therefore
+  // reaches a real attempt, and there is no branch here for "the plan was
+  // empty" to hide a mistake in.
+  const plan = eligible.slice(0, maxAttempts);
+
+  // Every attempt but the last. The last is outside the loop rather than
+  // guarded inside it, so the function's final statement is an attempt's own
+  // result and no unreachable fallback return has to be invented to satisfy
+  // the compiler.
+  for (let i = 0; i < plan.length - 1; i += 1) {
+    const outcome = await attemptOne(plan[i], deps, leaseSeconds, now);
+    if (endsTheTick(outcome)) return outcome;
+    logger.info(
+      {
+        reportId: plan[i].reportId,
+        outcome: outcome.kind,
+        attempt: i + 1,
+        maxAttempts,
+      },
+      "a Dropbox sync attempt did nothing; trying the next eligible report in the same tick",
+    );
   }
 
-  return await syncOne(chosen, deps);
+  const outcome = await attemptOne(
+    plan[plan.length - 1],
+    deps,
+    leaseSeconds,
+    now,
+  );
+  // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
+  // allowed did nothing AND the bound is what stopped the walk rather than the
+  // window running out. That is the starvation this card exists for, and it is
+  // otherwise completely silent: each of those attempts logged its own reason,
+  // correctly, and the poller's stall detector cannot see it because these
+  // ticks settle promptly. Without this line the only symptom is the client
+  // saying documents stopped arriving.
+  if (!endsTheTick(outcome) && eligible.length > plan.length) {
+    logger.warn(
+      { maxAttempts, eligible: eligible.length, window },
+      "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
+    );
+  }
+  return outcome;
+}
+
+/**
+ * The bound, resolved and validated in ONE place, the same way the lease is.
+ *
+ * Refused at zero as well as below it. A zero would leave `plan` empty and the
+ * walk would deliver nothing for ever while every other signal in the file
+ * stayed healthy: candidates read, nothing claimed, no failure counted, no log
+ * line that says anything is wrong. That is the shape of a silent outage, and
+ * it is reachable from one mis-typed configuration value, so it throws here
+ * rather than being clamped. A throw is reported by the poller as a broken
+ * loop, which is the honest description.
+ */
+function maxAttemptsOf(config: DropboxSyncConfig): number {
+  const maxAttempts = config.maxAttemptsPerTick ?? SYNC_MAX_ATTEMPTS_PER_TICK;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError(
+      `maxAttemptsPerTick must be an integer of at least 1; got ${maxAttempts}`,
+    );
+  }
+  return maxAttempts;
+}
+
+/**
+ * Claim one candidate and sync it, or report that somebody else holds it.
+ *
+ * Extracted so the walk above reads as a walk. `reportWhy` belongs here rather
+ * than at the top of the tick: it names the rule that RELEASED this report, and
+ * a tick that attempts three reports has three of those to say, not one.
+ */
+async function attemptOne(
+  candidate: SyncCandidate,
+  deps: DropboxSyncDeps,
+  leaseSeconds: number,
+  now: Date,
+): Promise<SyncTickResult> {
+  reportWhy(candidate, now);
+  if (!(await deps.store.claim(candidate.reportId, leaseSeconds))) {
+    return { kind: "raced", reportId: candidate.reportId };
+  }
+  return await syncOne(candidate, deps);
+}
+
+/**
+ * Whether an attempt's outcome is the end of the tick.
+ *
+ * The whole decision of this card, so it is one named predicate rather than a
+ * condition inlined into the walk. The rule is narrow deliberately: a tick
+ * moves on ONLY from an outcome that touched nothing, and every outcome that
+ * wrote something, counted something or yielded to somebody stops it.
+ *
+ *  - `raced` CONTINUES. Another worker holds the lease, so this process did no
+ *    work and wrote nothing. `job-runner.ts` already continues its own claim
+ *    loop on exactly this outcome.
+ *  - `render-race` CONTINUES. This is the outcome the card is about. Nothing is
+ *    recorded and no counter moves, on purpose: the report is popular, not
+ *    broken. It keeps `behind_since`, so it keeps the head of the queue, and
+ *    before this it also kept the tick.
+ *  - `render-busy` STOPS, and it is the one continuing outcome that must not.
+ *    A person is waiting on a download. The top of the tick yields on the same
+ *    condition before it queries anything, so continuing the walk here would
+ *    walk straight past the guarantee that check exists to give, and would do
+ *    it while starting another render.
+ *  - `synced` STOPS. One delivery per tick is the deliberate cap.
+ *  - `nothing-newer` STOPS. A write landed and the row leaves the behind set,
+ *    so it cannot recur and cannot starve anything. Continuing would only buy
+ *    a second render in a tick that already spent one.
+ *  - `failed` STOPS, either classification. A counter moved and the row backed
+ *    off, so this report is no longer at the head and the queue moves on its
+ *    own next tick. Continuing after a TRANSIENT failure would also mean
+ *    retrying Dropbox immediately after Dropbox failed, which is exactly the
+ *    traffic the backoff curve exists to prevent.
+ *  - `idle` and `deferred` are outcomes of the tick, never of an attempt, so
+ *    they cannot arrive here. They are listed as stopping rather than omitted
+ *    because omitting them would make this a partial function of its own
+ *    parameter type, and the next outcome added would then silently continue
+ *    the walk. Adding a member to `SyncTickResult` should be a decision made
+ *    here, not a default inherited from how this was written.
+ *
+ * EXPORTED FOR ITS OWN TEST, and that is worth one line of justification since
+ * nothing in production imports it. Reached through the walk, each of these
+ * eight outcomes needs a fixture that produces it, and four of them are already
+ * hard to stage; the two that cannot arrive at all could not be covered at any
+ * price. So the walk is tested through behaviour and the CLASSIFICATION is
+ * tested directly, which is the only way to assert that every member is
+ * classified rather than that the ones a fixture reached are.
+ */
+export function endsTheTick(outcome: SyncTickResult): boolean {
+  return outcome.kind !== "raced" && outcome.kind !== "render-race";
 }
 
 function isEligible(candidate: SyncCandidate, now: Date): boolean {
