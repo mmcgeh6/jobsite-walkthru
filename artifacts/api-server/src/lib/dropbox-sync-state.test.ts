@@ -23,8 +23,14 @@ const row = (over: Partial<DropboxSyncRow> = {}): DropboxSyncRow => ({
   retryAfter: null,
   permanentFailures: 0,
   transientFailures: 0,
+  // NOT BEHIND by default, which is the honest pairing with a row that has
+  // never synced anything: the marking statement writes this, and a fixture
+  // that carried an anchor would put every test below down the behind path.
+  behindSince: null,
   ...over,
 });
+
+const BEHIND_AT = new Date("2026-08-11T11:00:00.000Z");
 
 describe("deriveDropboxSyncStatus", () => {
   it("says delivery is off before it says anything about the report", () => {
@@ -186,6 +192,61 @@ describe("deriveDropboxSyncStatus", () => {
     expect(status.state).toBe("pending");
     expect(status.syncedAt).toBeNull();
     expect(status.hasStaleCopy).toBe(false);
+  });
+
+  it("does not say synced while the sweeper still has the report queued", () => {
+    // THE RENAME AND RENDERER AXES, from this module's side. Both leave the
+    // revisions equal by construction, so the content test alone reports the
+    // contractor as holding the current copy while the sweeper is actively
+    // trying to replace it. `behind_since` is the sweeper's own answer and the
+    // only signal here that can see either axis.
+    const status = deriveDropboxSyncStatus(
+      4,
+      row({ syncedRevision: 4, syncedAt: SYNCED_AT, behindSince: BEHIND_AT }),
+      true,
+    );
+
+    expect(status.state).toBe("pending");
+    // They hold a document, it is just the wrong one. Read off the revision
+    // alone this said false, which tells a PM the contractor has nothing.
+    expect(status.hasStaleCopy).toBe(true);
+    expect(status.syncedAt).toBe(SYNCED_AT);
+  });
+
+  it("reports a repeatedly failing rename delivery as retrying, with its next attempt", () => {
+    // The case that made this worth closing rather than carding. The name arm
+    // now records a transient failure, and before this change that failure was
+    // unreachable from here: the synced branch returned first, so the panel
+    // showed a delivered report with no reason and no next attempt, and
+    // `canRequestDropboxPush` offers a button only in `stuck`.
+    const status = deriveDropboxSyncStatus(
+      4,
+      row({
+        syncedRevision: 4,
+        syncedAt: SYNCED_AT,
+        behindSince: BEHIND_AT,
+        transientFailures: 3,
+        retryAfter: RETRY_AT,
+      }),
+      true,
+    );
+
+    expect(status.state).toBe("retrying");
+    expect(status.nextAttemptAt).toBe(RETRY_AT);
+  });
+
+  it("still says synced when the content is current and the sweeper agrees", () => {
+    // The control. Without it the two assertions above pass on an
+    // implementation that never says `synced` at all.
+    const status = deriveDropboxSyncStatus(
+      4,
+      row({ syncedRevision: 4, syncedAt: SYNCED_AT, behindSince: null }),
+      true,
+    );
+
+    expect(status.state).toBe("synced");
+    expect(status.hasStaleCopy).toBe(false);
+    expect(status.nextAttemptAt).toBe(null);
   });
 });
 
