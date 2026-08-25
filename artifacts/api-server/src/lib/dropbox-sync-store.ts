@@ -19,7 +19,6 @@ import {
   retryAfterFromDbNow,
   assertRecoveryBounds,
 } from "./dropbox-sync-sql";
-import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -195,7 +194,7 @@ export interface DropboxSyncStore {
     syncedRevision: number,
     syncedLayoutVersion: string | null,
   ): Promise<void>;
-  recordRenderAttempt(reportId: number, layoutVersion: string): Promise<void>;
+  recordNothingToSend(reportId: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
   deadLetter(reportId: number, message: string): Promise<void>;
   /**
@@ -304,7 +303,7 @@ async function markReportsBehind(epoch: Date): Promise<number> {
     SELECT r.id, ${DB_NOW_NAIVE}, ${DB_NOW_NAIVE}
       FROM reports r
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -314,7 +313,7 @@ async function markReportsBehind(epoch: Date): Promise<number> {
        AND EXISTS (
              SELECT 1 FROM reports r2
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), PDF_LAYOUT_VERSION)})
+                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"))})
   `);
   return result.rowCount ?? 0;
 }
@@ -354,7 +353,7 @@ async function listCandidates(
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
@@ -536,86 +535,46 @@ async function recordSuccess(
       permanentFailures: 0,
       transientFailures: 0,
       lastError: null,
-      // Cleared so the memo can only ever cost an extra attempt and never
-      // suppress one, which is the direction to be wrong in for something that
-      // decides whether a client deliverable gets sent.
-      //
-      // WHAT IT COSTS, said plainly rather than overstated. The path that
-      // reaches here with the file still behind the current build is an upload
-      // driven by the delivery clause after a declined rebuild: the bytes
-      // changed hands, the drawing did not. Clearing the memo there buys one
-      // more render on the next tick, which declines again and re-records. So
-      // this line is worth one wasted render per report per build, and an
-      // earlier version of this comment claimed it prevented a suppressed
-      // delivery, which could not be constructed and was not true.
-      //
-      // What it buys for that render: the memo can never outlive the question
-      // it answered. `recordRenderAttempt` writes it on one narrow path, and a
-      // value left standing across a delivery is a suppression waiting for a
-      // path nobody has thought of yet. Pinned by a source scan rather than a
-      // test, because nothing under `pnpm run test` can execute this module,
-      // and a mutation battery found the line unguarded without one.
-      renderAttemptedLayoutVersion: null,
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
 }
 
 /**
- * This build looked, and there is nothing better to send than what the client
- * already has.
+ * The render produced nothing the client does not already have, so release the
+ * lease and record NOTHING.
  *
- * The exit that makes the renderer test converge. A rebuild the renderer
- * DECLINED leaves `reports.pdf_layout_version` deliberately untouched, so the
- * clause that selected this report stays true; recording the build that tried is
- * the only thing standing between that and a claim, a render and an upload every
- * thirty seconds for ever. The schema comment on the column walks through why
- * none of the existing brakes (the quiet period, the ceiling, the failure cap,
- * the in-process decline memo) catch it.
+ * Reachable when the delivery clause selects a report whose rebuild then lands
+ * on the same pair the client already holds: a report whose stored renderer was
+ * unknown, re-rendered into the value that was delivered. Uploading would
+ * rewrite a document a general contractor may already be reading, for no
+ * change.
  *
- * NOT A FAILURE, so no counter moves and `behind_since` is left alone. Nothing
- * went wrong: the sweeper asked whether it could improve the client's copy and
- * the honest answer was no. Scoring it as a failure would burn the permanent cap
- * on a report that is working exactly as intended, which is the same over-eager
- * permanence the runner's taxonomy already refuses elsewhere.
+ * NO DURABLE MEMO, and an earlier version of this had one. It existed to make a
+ * third eligibility clause converge, comparing the stored renderer against this
+ * process's own constant; that clause was removed before shipping because two
+ * builds overlapping during a deploy would alternate uploads with it, and the
+ * memo went with it. Without that clause there is nothing to converge: the
+ * delivery clause is false the moment this path is reached, because the two
+ * sides being equal is the very thing that brought us here.
  *
- * The lease is released so the row is immediately available again. It will not
- * be selected again by this build, because the clause it would be selected by is
- * the one this statement just answered.
+ * THE ANCHOR GOES, THOUGH. This write ends the report's behind-life, and
+ * `markReportsBehind` only ever offers rows whose `behind_since IS NULL`, so an
+ * anchor left standing survives for ever. On the report's next real edit the
+ * ceiling rule measures against it, fires on the first tick, skips the quiet
+ * period entirely, and pushes a half-edited document to the general contractor.
+ * That is verbatim the hazard the marking statement's guard exists to close,
+ * and this path reached it from a direction that guard cannot see. Two
+ * reviewers found it independently.
+ *
+ * NOT A FAILURE, so no counter moves. Nothing went wrong: the sweeper asked
+ * whether it had anything to send and the honest answer was no.
  */
-async function recordRenderAttempt(
-  reportId: number,
-  layoutVersion: string,
-): Promise<void> {
+async function recordNothingToSend(reportId: number): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
     .set({
-      renderAttemptedLayoutVersion: layoutVersion,
       retryAfter: null,
-      // THE ANCHOR GOES WITH IT, and leaving it set was a real defect that two
-      // independent reviewers found in the same pass.
-      //
-      // This write resolves the report's behind-ness: every clause of
-      // `reportIsBehind` is false the moment it lands. But `markReportsBehind`
-      // only ever offers rows whose `behind_since IS NULL`, and its ON CONFLICT
-      // arm is unreachable for a row its SELECT did not offer, so
-      // `recordSuccess` used to be the only statement in the file that cleared
-      // this column. A report resolved through THIS path kept its anchor for
-      // ever.
-      //
-      // What that costs is not a tidiness problem. On that report's next real
-      // edit, `decideSyncEligibility` measures `now - behind_since` against the
-      // ceiling, finds an anchor from a previous deploy, and returns
-      // `ceiling-reached` on the FIRST tick, so the quiet period is skipped
-      // entirely and a half-edited document is pushed into the general
-      // contractor's folder on the project manager's first keystroke. That is
-      // verbatim the hazard the marking statement's own docblock describes and
-      // that its ON CONFLICT guard exists to close; this path re-opened it from
-      // a direction that guard cannot see.
-      //
-      // So the rule is the invariant, not the two call sites: anything that
-      // ends a report's behind-life clears the anchor, whether it ended by
-      // delivering or by finding nothing worth delivering.
       behindSince: null,
       updatedAt: new Date(),
     })
@@ -858,7 +817,7 @@ export const dropboxSyncStore: DropboxSyncStore = {
   readStoredPdfRender,
   recordDropboxPath,
   recordSuccess,
-  recordRenderAttempt,
+  recordNothingToSend,
   recordPermanentFailure,
   deadLetter,
   recordTransientFailure,

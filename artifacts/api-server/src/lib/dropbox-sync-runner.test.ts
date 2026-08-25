@@ -27,7 +27,6 @@ import {
   SYNC_CEILING_MS,
 } from "./dropbox-sync-eligibility";
 import { retryAfterFromDbNow } from "./dropbox-sync-sql";
-import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { logger } from "./logger";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
@@ -172,7 +171,7 @@ function makeHarness(
     ),
     recordDropboxPath: track("recordDropboxPath", undefined),
     recordSuccess: track("recordSuccess", undefined),
-    recordRenderAttempt: track("recordRenderAttempt", undefined),
+    recordNothingToSend: track("recordNothingToSend", undefined),
     recordPermanentFailure: track("recordPermanentFailure", undefined),
     deadLetter: track("deadLetter", undefined),
     recordTransientFailure: track("recordTransientFailure", undefined),
@@ -778,13 +777,9 @@ describe("runDropboxSyncTick", () => {
     expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
-    // The build that LOOKED, which is this process's constant, and the one
-    // place in this file where that constant is the right answer. It is a
-    // record of who asked the question, not of what drew any file.
-    expect(h.store.recordRenderAttempt).toHaveBeenCalledWith(
-      7,
-      PDF_LAYOUT_VERSION,
-    );
+    // Released, and nothing durable recorded. The predicate is already false
+    // for this row, because the two sides being equal is what brought us here.
+    expect(h.store.recordNothingToSend).toHaveBeenCalledWith(7);
     // Not a failure. Nothing went wrong, so scoring it would burn the permanent
     // cap on a report behaving exactly as designed.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
@@ -792,11 +787,10 @@ describe("runDropboxSyncTick", () => {
   });
 
   it("still uploads when only the RENDERER moved and the revision stands still", async () => {
-    // The gap this whole change exists for, from the runner's side. A renderer
-    // improvement does not touch `revision`, so the content test can never see
-    // it. Measured in production on 2026-08-25: one of the two reports in the
-    // client's folder was drawn by the previous renderer with
-    // `synced_revision = revision`, and nothing would ever have corrected it.
+    // The gap this change exists for, from the runner's side. A download that
+    // rebuilds a report after a renderer change moves `pdf_layout_version` and
+    // leaves `revision` alone, so the content test can never see it and the
+    // improved file sits on our disk while the row says the client is current.
     //
     // Half of the pair comparison. With the two conditions joined by OR instead
     // of AND, or with either side dropped, this report is read as already
@@ -817,7 +811,7 @@ describe("runDropboxSyncTick", () => {
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
     expect(h.uploader.uploadPdf).toHaveBeenCalled();
-    expect(h.store.recordRenderAttempt).not.toHaveBeenCalled();
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
   });
 
   it("still uploads when only the CONTENT moved and the renderer stands still", async () => {
@@ -840,16 +834,14 @@ describe("runDropboxSyncTick", () => {
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 4 });
     expect(h.uploader.uploadPdf).toHaveBeenCalled();
-    expect(h.store.recordRenderAttempt).not.toHaveBeenCalled();
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
   });
 
-  it("records the renderer that drew the file, never the one this process runs", async () => {
-    // The distinction the two columns exist to keep apart. A declined rebuild
-    // uploads the OLDER file, so stamping this process's constant would tell
-    // the row the general contractor holds a rendering nobody ever sent them,
-    // and the next genuine improvement would be suppressed as already
-    // delivered. The fixture's disk value is deliberately not the constant, so
-    // the two are distinguishable at all.
+  it("records the renderer that drew the file, read back rather than assumed", async () => {
+    // The whole point of the column. A declined rebuild uploads the OLDER file,
+    // so recording anything this process computed would tell the row the
+    // general contractor holds a rendering nobody sent them, and the next
+    // genuine difference would be read as already delivered.
     const h = makeHarness({
       candidates: [makeCandidate({ reportRevision: 3 })],
       pdfRevision: 3,
@@ -858,8 +850,33 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    expect(STORED_LAYOUT).not.toBe(PDF_LAYOUT_VERSION);
     expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3, STORED_LAYOUT);
+  });
+
+  it("uploads rather than deciding two unknown renderers are the same file", async () => {
+    // `null === null` is two unknowns, not one file. The delivered copy and the
+    // copy on disk can be from different builds that both predate the column,
+    // because a download can re-render between two uploads. Treating that as
+    // "they already have it" is a client deliverable silently withheld, and the
+    // only exit would be a content edit or a rename. An upload costs one
+    // overwrite. Raised by the red team.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: null,
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
   });
 
   it("records a null renderer rather than inventing one for a file drawn before the column existed", async () => {

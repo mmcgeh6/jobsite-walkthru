@@ -1,0 +1,26 @@
+-- Which renderer drew the PDF that is in the client's Dropbox right now.
+--
+-- The sync row already recorded WHICH REVISION was delivered and never WHICH
+-- RENDERER drew it, so a report re-rendered by a download after its last upload
+-- was indistinguishable from one the client already holds.
+--
+-- ROLLBACK: do nothing. The previous image names this column nowhere, in its
+-- INSERT column lists, its SELECT lists or its drizzle schema object, so
+-- rolling the image back leaves a working system carrying one column nobody
+-- reads.
+--
+-- DO NOT DROP IT AS PART OF AN IMAGE ROLLBACK. The ledger row survives a DROP
+-- and drizzle picks migrations by the journal timestamp rather than by hash, so
+-- this file sits at the high-water mark and will never be offered again. With
+-- the column gone and the newer image live, the candidate query names it and
+-- the success writer sets it, so every sweeper tick throws and no report
+-- reaches the client. Recovery would be a new migration or hand-written SQL
+-- against production.
+--
+-- NO BACKFILL, deliberately. Filling it from reports.pdf_layout_version would
+-- assert that the file already in the client's Dropbox was drawn by whatever
+-- drew the file on disk now, which is exactly the assumption this column exists
+-- to stop anyone making. Null reads as "not in sync" and heals on the first
+-- tick. The accepted cost is one redundant overwrite per already-delivered
+-- report inside the epoch window on this deploy; there were two.
+ALTER TABLE "report_dropbox_syncs" ADD COLUMN "synced_layout_version" text;

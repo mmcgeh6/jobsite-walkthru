@@ -168,14 +168,9 @@ const BUILD = "build-under-test";
 // way the statements are. Parameterised on the two aliases because the marking
 // statement asks it twice under different names, which is exactly why the
 // product keeps it in one fragment rather than three hand written copies.
-//
-// $N here is the LAYOUT VERSION placeholder. The caller decides which number,
-// because these statements already carry parameters of their own.
-const behindOn = (syncAlias, reportAlias, layoutParam) => `(
+const behindOn = (syncAlias, reportAlias) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
-    OR (    ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${layoutParam}
-        AND ${syncAlias}.render_attempted_layout_version IS DISTINCT FROM ${layoutParam})
   )`;
 
 const MARK_UNGUARDED = `
@@ -183,7 +178,7 @@ const MARK_UNGUARDED = `
     SELECT r.id, ${DB_NOW}, ${DB_NOW}
       FROM reports r
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${behindOn("s", "r", "$2")}
+     WHERE ${behindOn("s", "r")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -195,7 +190,7 @@ const MARK = `${MARK_UNGUARDED}
        AND EXISTS (
              SELECT 1 FROM reports r2
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${behindOn("report_dropbox_syncs", "r2", "$2")})`;
+                AND ${behindOn("report_dropbox_syncs", "r2")})`;
 
 const CANDIDATES = `
     SELECT s.report_id,
@@ -213,7 +208,7 @@ const CANDIDATES = `
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${behindOn("s", "r", "$4")}
+     WHERE ${behindOn("s", "r")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < $2
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
@@ -281,7 +276,7 @@ section("0. the statements here still match the ones the server runs");
       // subqueries drifting independently, so it became an EXISTS over the same
       // joined row and both arms now interpolate one fragment.
       "marking: the guard re-checks under the lock, over the same joined row",
-      'AND EXISTS ( SELECT 1 FROM reports r2 WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), PDF_LAYOUT_VERSION)})',
+      'AND EXISTS ( SELECT 1 FROM reports r2 WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"))})',
     ],
     [
       // ONE FRAGMENT PER STATEMENT, WITH THE JOIN THAT DISTINGUISHES THEM.
@@ -299,11 +294,11 @@ section("0. the statements here still match the ones the server runs");
       // The preceding join line is what makes each one unique, so each fragment
       // now fails on its own.
       "marking: behind is the shared predicate, over the outer-joined row",
-      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}',
+      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}',
     ],
     [
       "candidates: the same predicate, over the inner-joined row",
-      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}',
+      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}',
     ],
     [
       // The READ that turns a stored column into "what drew the delivered
@@ -313,7 +308,7 @@ section("0. the statements here still match the ones the server runs");
       "post-render read: both halves of the pair come from the row",
       "SELECT pdf_revision, pdf_layout_version FROM reports WHERE id = ${reportId}",
     ],
-    // THE THREE CLAUSES OF THAT PREDICATE, searched in the helpers file where it
+    // THE TWO CLAUSES OF THAT PREDICATE, searched in the helpers file where it
     // now lives. They are listed one per entry rather than as one block because
     // each answers a different question and each has its own way of going
     // wrong, and because a single long fragment would report "the predicate
@@ -329,14 +324,6 @@ section("0. the statements here still match the ones the server runs");
       // the entire existing population on the deploy that adds these columns.
       "behind: our file is not the file they have",
       "OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version",
-    ],
-    [
-      // The clause that closes the gap, and its own convergence guard. Without
-      // the second half a report whose rebuild is declined is re-uploaded on
-      // every tick for ever, because a declined rebuild deliberately leaves
-      // `pdf_layout_version` untouched.
-      "behind: our file could be better and this build has not tried",
-      "OR ( ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${layoutVersion} AND ${syncAlias}.render_attempted_layout_version IS DISTINCT FROM ${layoutVersion})",
     ],
     [
       "candidates: the delivered pair the runner compares against",
@@ -693,14 +680,14 @@ await q(`INSERT INTO projects (name) VALUES ('Willow Bend')`);
 section("2. a report's normal life");
 await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc)
          VALUES (1, 's', 'NOT READY', '[]'::jsonb)`);
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 let row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check("a never-synced report is given an anchor", row?.behind_since != null);
 
 const firstAnchor = String(row.behind_since);
 await new Promise((r) => setTimeout(r, 20));
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -723,46 +710,63 @@ await q(
   [BUILD],
 );
 await q(`UPDATE reports SET pdf_layout_version = $1 WHERE id = 1`, [BUILD]);
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check("an in-sync report is not given an anchor", row.behind_since === null);
 
-// The control the check above needs to mean anything. Move ONLY the renderer,
-// leaving the revision and the delivered pair alone, and the same statement
-// must anchor the report. Without this, an implementation that lost the third
-// clause entirely passes every assertion in this section.
+// The control the check above needs to mean anything. Move ONLY the file's
+// renderer, leaving both revisions alone, and the same statement must anchor
+// the report. Without this, an implementation that lost the delivery clause
+// passes every assertion in this section. This is the shape a download-driven
+// rebuild leaves behind, which is the case the content test could never see.
 await q(
   `UPDATE reports SET pdf_layout_version = 'a-newer-renderer' WHERE id = 1`,
 );
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
-  "a report whose RENDERER moved is anchored, with its revision standing still",
+  "a report whose FILE was redrawn is anchored, with its revision standing still",
   row.behind_since !== null,
 );
 
-// And it settles. Recording that this build looked is what stops the same row
-// being re-anchored on every tick once its rebuild has been declined.
+// And it settles once a delivery records the renderer that actually went out.
 await q(
   `UPDATE report_dropbox_syncs
       SET behind_since = NULL,
-          render_attempted_layout_version = $1
+          synced_layout_version = 'a-newer-renderer'
     WHERE report_id = 1`,
-  [BUILD],
 );
-await q(`UPDATE reports SET pdf_layout_version = $1 WHERE id = 1`, [BUILD]);
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
-  "and once this build has looked and found nothing better, it stays unanchored",
+  "and once the delivery records what drew it, it stays unanchored",
+  row.behind_since === null,
+);
+
+// TWO UNKNOWNS ARE READ AS IN SYNC HERE, deliberately. Both sides null makes
+// `IS DISTINCT FROM` false, so this statement leaves such a row alone. The
+// RUNNER is what refuses to act on that equality: it requires both halves to be
+// known before deciding the client already holds the file, so an unknown falls
+// through to an upload rather than to a silent withhold.
+await q(
+  `UPDATE report_dropbox_syncs
+      SET behind_since = NULL, synced_layout_version = NULL
+    WHERE report_id = 1`,
+);
+await q(`UPDATE reports SET pdf_layout_version = NULL WHERE id = 1`);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "two unknown renderers do not anchor the row; the runner decides that case",
   row.behind_since === null,
 );
 
 await q(`UPDATE reports SET revision = 2, updated_at = ${DB_NOW} WHERE id = 1`);
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -803,25 +807,21 @@ const forceConflict = (guard) =>
      ${guard}`);
 
 // The guard as the product now spells it: an EXISTS over the same joined row,
-// asking the identical question the INSERT arm asks. It reads its build as a
-// literal rather than a parameter because `forceConflict` takes none, and the
-// value is this file's own constant either way.
+// asking the identical question the INSERT arm asks.
 const GUARD = `WHERE report_dropbox_syncs.behind_since IS NULL
                  AND EXISTS (
                        SELECT 1 FROM reports r2
                         WHERE r2.id = report_dropbox_syncs.report_id
-                          AND ${behindOn("report_dropbox_syncs", "r2", `'${BUILD}'`)})`;
+                          AND ${behindOn("report_dropbox_syncs", "r2")})`;
 
 await q(`UPDATE reports SET revision = 5 WHERE id = 1`);
-// IN SYNC ON ALL THREE AXES, not just the revision. The two renderer columns
-// have to agree with the build as well, or this row is legitimately behind and
-// the guard below would be refusing for the wrong reason while still looking
-// green.
+// IN SYNC ON BOTH AXES, not just the revision. The delivered renderer has to
+// match the file's as well, or this row is legitimately behind and the guard
+// below would be refusing for the wrong reason while still looking green.
 await q(
   `UPDATE report_dropbox_syncs
       SET synced_revision = 5,
           synced_layout_version = $1,
-          render_attempted_layout_version = $1,
           behind_since = NULL
     WHERE report_id = 1`,
   [BUILD],
@@ -846,7 +846,7 @@ check("WITH the guard, the same write is refused", row.behind_since === null);
 
 // And the real statement, on the real state, still does the right thing.
 await forceConflict(GUARD);
-await q(MARK, [EPOCH, BUILD]);
+await q(MARK, [EPOCH]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -857,14 +857,14 @@ check(
 section("4. the epoch filter is on updated_at, not created_at");
 await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, created_at, updated_at)
          VALUES (1, 's', 'NOT READY', '[]'::jsonb, '2020-01-01', '2020-01-01')`);
-await q(MARK, [new Date("2025-01-01"), BUILD]);
+await q(MARK, [new Date("2025-01-01")]);
 check(
   "a report untouched since before the epoch stays out",
   (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
     .length === 0,
 );
 await q(`UPDATE reports SET updated_at = ${DB_NOW} WHERE id = 2`);
-await q(MARK, [new Date("2025-01-01"), BUILD]);
+await q(MARK, [new Date("2025-01-01")]);
 check(
   "the same pre-launch report enters the moment a PM edits it",
   (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
@@ -904,7 +904,7 @@ await q(
 );
 await q(`UPDATE reports SET revision = 9 WHERE id = 1`);
 
-let candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
+let candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
 check(
   "oldest-behind sorts first",
   candidates[0]?.report_id === 2,
@@ -936,7 +936,7 @@ check(
 await q(
   `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 2`,
 );
-candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
 check(
   "a dead-lettered report is not a candidate",
   !candidates.some((c) => c.report_id === 2),
@@ -945,7 +945,7 @@ check(
 await q(
   `UPDATE report_dropbox_syncs SET permanent_failures = 0, retry_after = ${DB_NOW} + interval '5 minutes' WHERE report_id = 2`,
 );
-candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
 check(
   "a report inside its backoff, or under a live lease, is not a candidate",
   !candidates.some((c) => c.report_id === 2),
@@ -1433,7 +1433,7 @@ section("10. deleting a report takes everything that hangs off it");
      VALUES ('succeeded', 1, '/data/uploads/videos/v.mov', 'v.mov', 'video/quicktime', $1)`,
     [reportId],
   );
-  await q(MARK, [EPOCH, BUILD]);
+  await q(MARK, [EPOCH]);
 
   const countsFor = async (id) => ({
     findings: Number(

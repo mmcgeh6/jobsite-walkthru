@@ -228,6 +228,21 @@ describe("the renderer columns keep their separate jobs", () => {
     return body.slice(open, body.indexOf("})", open));
   };
 
+  it("releases the lease on the terminal path, so the row comes straight back", () => {
+    // The lease is the exclusion, so a terminal path that does not release it
+    // parks the row until the lease expires instead of freeing it at once. It
+    // is covered by the retryAfter scan above as a value, and here as a
+    // presence, because that scan checks WHAT every write assigns and cannot
+    // notice a write being deleted.
+    const body = stripComments(
+      source.slice(
+        source.indexOf("async function recordNothingToSend("),
+        source.indexOf("async function recordPermanentFailure("),
+      ),
+    );
+    expect(body).toContain("retryAfter: null,");
+  });
+
   it("records the delivered renderer from the file, never from this process", () => {
     // The whole value of `synced_layout_version` is that it describes the bytes
     // the general contractor received. A declined rebuild uploads the OLDER
@@ -291,15 +306,18 @@ describe("the renderer columns keep their separate jobs", () => {
     // report's next life and fires on the first tick. The quiet period is then
     // skipped and a half-edited document goes to the general contractor.
     //
-    // `recordRenderAttempt` shipped without this for one review round, found by
-    // two independent reviewers in the same pass, so the guard is over both
-    // writers rather than over the one that was missing.
+    // The terminal path shipped without this for one review round, found by two
+    // independent reviewers in the same pass, so the guard is over both writers
+    // rather than over the one that was missing.
     for (const [name, body] of [
       ["recordSuccess", recordSuccessColumns()],
       [
-        "recordRenderAttempt",
+        "recordNothingToSend",
         stripComments(
-          source.slice(source.indexOf("async function recordRenderAttempt(")),
+          source.slice(
+            source.indexOf("async function recordNothingToSend("),
+            source.indexOf("async function recordPermanentFailure("),
+          ),
         ),
       ],
     ] as const) {
@@ -308,27 +326,5 @@ describe("the renderer columns keep their separate jobs", () => {
         `${name} resolves a report's behind-life without clearing behind_since`,
       ).toContain("behindSince: null,");
     }
-  });
-
-  it("clears the attempted-build memo on every success", () => {
-    // A memo that outlives the question it answered can only suppress an
-    // attempt, and the thing it would suppress is a client deliverable. The
-    // mutant is deleting this one line: it changes nothing any behaviour test
-    // in this package can observe, because none of them can execute this
-    // module.
-    expect(source).toContain("async function recordSuccess(");
-    expect(recordSuccessColumns()).toContain(
-      "renderAttemptedLayoutVersion: null,",
-    );
-  });
-
-  it("writes the attempted-build memo from this process, which is the one place that is right", () => {
-    // The mirror of the first assertion, and the pair is what makes either of
-    // them mean anything. This column records WHO LOOKED, so the running build
-    // is the correct value here and the wrong value ten lines earlier.
-    const body = source.slice(
-      source.indexOf("async function recordRenderAttempt("),
-    );
-    expect(body).toMatch(/renderAttemptedLayoutVersion:\s*layoutVersion,/);
   });
 });

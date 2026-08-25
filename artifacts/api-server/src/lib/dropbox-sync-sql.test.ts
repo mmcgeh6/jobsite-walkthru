@@ -183,10 +183,9 @@ describe("assertRecoveryBounds", () => {
 });
 
 describe("reportIsBehind", () => {
-  const rendered = () =>
-    render(reportIsBehind(sql.raw("s"), sql.raw("r"), "build-under-test"));
+  const rendered = () => render(reportIsBehind(sql.raw("s"), sql.raw("r")));
 
-  it("renders three independent reasons, aliased and parameterised", () => {
+  it("renders two independent reasons, aliased", () => {
     const { sql: text, params } = rendered();
 
     // THE WHOLE STATEMENT, for the reason this file's header gives. The three
@@ -199,14 +198,14 @@ describe("reportIsBehind", () => {
     // logs, which is the failure mode this module was rewritten to make loud.
     expect(text.replace(/\s+/g, " ").trim()).toBe(
       "( coalesce(s.synced_revision, -1) <> r.revision " +
-        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version " +
-        "OR ( r.pdf_layout_version IS DISTINCT FROM $1 " +
-        "AND s.render_attempted_layout_version IS DISTINCT FROM $2) )",
+        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version )",
     );
-    // The build is a BOUND PARAMETER on both sides, never interpolated. It is a
-    // digest today and therefore hex, so nothing about it needs quoting, and
-    // that is exactly the kind of fact that stops being true quietly.
-    expect(params).toEqual(["build-under-test", "build-under-test"]);
+    // NO PARAMETERS, and that is the assertion that pins the removed clause
+    // out. The third clause compared the stored renderer against this
+    // process's own constant, which is what made two builds overlapping during
+    // a deploy alternate uploads into the client's folder. A parameter
+    // appearing here means it came back.
+    expect(params).toEqual([]);
   });
 
   it("takes both aliases from its arguments, so the two arms can differ", () => {
@@ -218,11 +217,7 @@ describe("reportIsBehind", () => {
     // render both arms valid and make the ON CONFLICT arm ask about a
     // different row than the one it is updating.
     const { sql: text } = render(
-      reportIsBehind(
-        sql.raw("report_dropbox_syncs"),
-        sql.raw("r2"),
-        "build-under-test",
-      ),
+      reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2")),
     );
 
     expect(text).toContain("report_dropbox_syncs.synced_layout_version");

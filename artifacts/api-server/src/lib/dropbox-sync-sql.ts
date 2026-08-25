@@ -46,7 +46,7 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
   sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /**
- * IS THERE ANYTHING BETTER TO SEND THIS REPORT'S GENERAL CONTRACTOR?
+ * IS OUR COPY OF THIS REPORT DIFFERENT FROM THE ONE THE CLIENT HOLDS?
  *
  * The one predicate that decides what reaches the client, in one place, because
  * it appears in three statements: the marking statement's SELECT, that same
@@ -58,77 +58,58 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * dialect and pins the text, and nothing in `pnpm run test` can import the
  * store.
  *
- * Three independent reasons a report can be behind, and no one of them implies
- * another:
+ * Two independent reasons, and neither implies the other:
  *
  *  1. THE CONTENT MOVED. The original test, and the only one there used to be.
  *
  *  2. OUR FILE IS NOT THE FILE THEY HAVE. Delivered revision or delivered
- *     renderer differs from what is on disk now. This is what catches a report
- *     whose PDF was rebuilt by a download after the last upload, and it is what
- *     makes the first upload of the new columns happen at all, since
- *     `synced_layout_version` starts null.
- *
- *  3. OUR FILE COULD BE BETTER, AND THIS BUILD HAS NOT TRIED YET. The clause
- *     that closes the gap this whole change exists for.
- *     `reports.pdf_layout_version` is written in exactly one place, inside a
- *     render that was STORED, and the sweeper only renders AFTER eligibility has
- *     selected the report. So a predicate that compares the delivered version
- *     against the file on disk can never fire on its own after a deploy: both
- *     sides hold the old value, the report is never selected, the render never
- *     happens and the column never moves. Only a comparison against THIS
- *     PROCESS'S constant breaks that circle.
- *
- *     Its second half is what stops the circle spinning for ever. A rebuild that
- *     the renderer declines leaves `pdf_layout_version` untouched on purpose, so
- *     the first half of this clause stays true; without the attempted-build
- *     memo the same report would be claimed, rendered and re-uploaded every
- *     thirty second tick, permanently. See `render_attempted_layout_version` in
- *     the schema for why none of the existing brakes catch that.
+ *     renderer differs from what is on disk now. This is the half that was
+ *     missing, and its absence was not theoretical: `reports.pdf_layout_version`
+ *     moves when a DOWNLOAD rebuilds a report after a renderer change, with
+ *     `revision` standing still, so the improved file sat on our disk while the
+ *     row said the client was up to date. Recording what actually went out is
+ *     what makes the comparison possible at all.
  *
  * `IS DISTINCT FROM`, never `<>`. Every column named here is nullable and `NULL
  * <> 'anything'` is UNKNOWN, which a WHERE clause treats as false: plain
  * inequality would miss every transition into or out of null, which is to say
- * the entire existing population on the deploy that adds these columns.
+ * the entire existing population on the deploy that adds the column.
  *
- * WHAT THIS COSTS AT SCALE, measured rather than guessed, and deliberately NOT
- * fixed here. Clause 3 is true for every report inside the epoch window on the
- * first tick after a deploy that moves the renderer digest, so that tick marks
- * the whole population behind at once. `now()` is the transaction timestamp, so
- * every one of those rows gets a byte-identical `behind_since`, the tie breaks
- * on `r.id`, and the runner delivers one report per thirty second tick. A
- * project manager's edit arriving during that drain gets a strictly later
- * anchor and therefore sorts BEHIND the whole backlog.
+ * WHAT THIS DELIBERATELY DOES NOT ASK, and why the third clause was pulled
+ * before it ever shipped.
  *
- * At six reports, which is production today, the drain is three minutes and
- * nobody can see it. At around 120 it is an hour, and above roughly 2880 a
- * renderer deploy means an edit made that day is not delivered that day. The
- * shape is what matters, not today's number: this is the first thing here whose
- * cost is proportional to the POPULATION rather than to the edit rate.
+ * The obvious next question is "could our file be BETTER", comparing
+ * `reports.pdf_layout_version` against this process's own `PDF_LAYOUT_VERSION`
+ * so that a renderer improvement reaches the client without waiting for someone
+ * to open the report. That clause was written, reviewed, and removed, and the
+ * reason is worth keeping because it will occur to the next person too.
  *
- * Left alone on purpose. The fixes all change how the queue is ordered, which
- * is a different piece of work from closing the gap this predicate exists to
- * close, and doing both in one change makes neither reviewable. If the drain
- * ever becomes visible, the cheapest version is to leave the anchor null for a
- * row selected only by clause 3 and let `NULLS LAST` park it behind real edits.
+ * For a few minutes of every deploy TWO PROCESSES RUN, on different builds,
+ * ticking this predicate every thirty seconds against one database. `isFresh`
+ * in `ensure-fresh-pdf.ts` is exact equality against the running build's
+ * constant, so each process considers the OTHER's rendering stale. With that
+ * clause live: the new build renders and uploads, the old build sees a digest
+ * that is not its own, re-renders the file back down, uploads the older
+ * drawing, and the two alternate a full render and a full overwrite of the
+ * general contractor's file on every tick until the old process exits. Found
+ * independently by two reviewers in the same pass.
  *
- * The remaining null case is deliberate rather than overlooked. A report
- * rendered before `pdf_layout_version` existed holds null on both sides of
- * clause 2, and `NULL IS DISTINCT FROM NULL` is false, so that clause reads it
- * as in sync when the honest answer is "unknown". Clause 3 selects it anyway,
- * because null is distinct from the constant, and the render then stamps the
- * column. The case heals, but through a different clause than the one that gets
- * it wrong, which is why it is a test rather than a comment.
+ * `ensure-fresh-pdf.ts` accepts the same two-build disagreement on the download
+ * path, and its written argument for accepting it rests on the sweeper not
+ * being able to see a renderer change. That clause would have made that
+ * argument false.
+ *
+ * A digest of the renderer's source cannot be ORDERED, so neither process can
+ * tell "improve" from "revert". Closing that gap needs a fence deciding which
+ * build may act, which is its own piece of work rather than a third clause
+ * here.
  */
 export const reportIsBehind = (
   syncAlias: ReturnType<typeof sql.raw>,
   reportAlias: ReturnType<typeof sql.raw>,
-  layoutVersion: string,
 ) => sql`(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
-    OR (    ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${layoutVersion}
-        AND ${syncAlias}.render_attempted_layout_version IS DISTINCT FROM ${layoutVersion})
   )`;
 
 /**

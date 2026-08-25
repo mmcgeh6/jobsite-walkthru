@@ -3,7 +3,6 @@ import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
 import { assertRecoveryBounds } from "./dropbox-sync-sql";
-import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
 /**
@@ -428,14 +427,13 @@ export type SyncTickResult =
   | { kind: "synced"; reportId: number; syncedRevision: number }
   | { kind: "render-race"; reportId: number }
   /**
-   * This build looked and had nothing better to send than what the client
-   * already holds. Not a failure, and not a race.
+   * The file on disk is the file already delivered. Not a failure, and not a
+   * race.
    *
-   * Reachable only through the renderer clause: the report was selected because
-   * its stored PDF was drawn by an older build, the rebuild was declined because
-   * it would have lost a picture, and the file on disk is therefore byte for
-   * byte the one already in Dropbox. Uploading it again would rewrite a document
-   * a general contractor may already be holding, for no change.
+   * Reachable through the delivery clause: the report was selected because the
+   * pair recorded against it differed from the pair on disk, and the rebuild
+   * then landed on the recorded pair. Uploading would rewrite a document a
+   * general contractor may already be holding, for no change.
    */
   | { kind: "nothing-newer"; reportId: number }
   | {
@@ -800,21 +798,22 @@ async function syncOne(
     // edit landing mid-upload correctly leaves this row behind rather than being
     // recorded as delivered.
 
-    // NOTHING BETTER TO SEND. The pair on disk is the pair already delivered, so
-    // the general contractor is holding these exact bytes.
-    //
-    // Only the renderer clause can select a report into this state: it was
-    // picked up because its stored PDF was drawn by an older build, and the
-    // rebuild declined rather than lose a picture, so `pdf_layout_version` did
-    // not move. Recording that this build looked is what stops the same report
-    // being claimed, rendered and re-uploaded on every thirty second tick for
-    // ever; see `render_attempted_layout_version` in the schema for why none of
-    // the other brakes catch it.
+    // NOTHING TO SEND. The pair on disk is the pair already delivered, so the
+    // general contractor is holding these exact bytes and uploading would
+    // rewrite a document they may already be reading, for no change.
     //
     // COMPARED AS A PAIR, not one field then the other. Either alone is
     // satisfiable while the file genuinely differs: a rebuild that only moved
-    // the renderer leaves the revision equal, and a rebuild that only moved the
+    // the renderer leaves the revision equal, and one that only moved the
     // content leaves the renderer equal.
+    //
+    // BOTH HALVES MUST BE KNOWN. `null === null` is not "the same file", it is
+    // two unknowns, and this branch would turn that into a decision not to
+    // deliver. The delivered copy and the copy on disk can be from two
+    // different builds that both predate the renderer column, because a
+    // download can re-render between two uploads. An unknown falls through to
+    // the upload, which costs one overwrite and cannot silently withhold a
+    // client deliverable. Raised by the red team.
     //
     // Both sides come from the same two sources every time. The delivered half
     // is on the candidate row, read in the same statement that selected it; the
@@ -823,17 +822,22 @@ async function syncOne(
     // would draw.
     if (
       pdfRevision === candidate.syncedRevision &&
-      stored?.pdfLayoutVersion === candidate.syncedLayoutVersion
+      stored?.pdfLayoutVersion != null &&
+      stored.pdfLayoutVersion === candidate.syncedLayoutVersion
     ) {
-      await store.recordRenderAttempt(reportId, PDF_LAYOUT_VERSION);
+      await store.recordNothingToSend(reportId);
+      // A landed write, so it clears the un-recorded-failure counter for the
+      // same reason the success and failure paths do. See
+      // `noteRowAcceptedAWrite`: the rule is that any write this row accepts
+      // proves the row accepts writes, not that the write was a delivery.
+      noteRowAcceptedAWrite(reportId);
       logger.info(
         {
           reportId,
           pdfRevision,
-          layoutVersion: stored?.pdfLayoutVersion,
-          attemptedLayoutVersion: PDF_LAYOUT_VERSION,
+          layoutVersion: stored.pdfLayoutVersion,
         },
-        "skipped a Dropbox sync because this build had nothing better to send than the delivered file",
+        "skipped a Dropbox sync because the delivered file is the file on disk",
       );
       return { kind: "nothing-newer", reportId };
     }

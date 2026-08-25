@@ -1,5 +1,5 @@
 {
-  "id": "b639e573-8393-46c9-82bd-133c4cdf70af",
+  "id": "5e237eed-1c73-43dd-bc34-24f471880147",
   "prevId": "ac97896e-8bd7-42f6-aea8-402caf9e2561",
   "version": "7",
   "dialect": "postgresql",
@@ -60,12 +60,6 @@
         },
         "synced_layout_version": {
           "name": "synced_layout_version",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "render_attempted_layout_version": {
-          "name": "render_attempted_layout_version",
           "type": "text",
           "primaryKey": false,
           "notNull": false

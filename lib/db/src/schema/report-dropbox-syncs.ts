@@ -77,38 +77,6 @@ export const reportDropboxSyncsTable = pgTable(
     // it. There were two.
     syncedLayoutVersion: text("synced_layout_version"),
 
-    // Which build has already tried to improve this report's stored PDF and got
-    // nothing better to send.
-    //
-    // IT EXISTS TO MAKE THE RENDERER TEST CONVERGE, and without it that test
-    // cannot be written at all. A rebuild is DECLINED when the fresh render
-    // comes out with fewer pictures than the stored file and the content did
-    // not move: `ensure-fresh-pdf.ts` keeps the stored file and deliberately
-    // stamps nothing, so `reports.pdf_layout_version` does not move either.
-    // Eligibility phrased against the running build would therefore still be
-    // true on the next tick, and the next, for ever.
-    //
-    // The churn that produces is not once per ceiling window, it is once every
-    // THIRTY SECONDS: `recordSuccess` clears `behind_since`, the lease and both
-    // counters, and the quiet period is anchored on `reports.updated_at`, which
-    // an upload does not move. Nothing else stops it either. The ceiling is an
-    // extra eligibility trigger rather than a throttle, the permanent-failure
-    // cap never moves because the upload succeeded, and the decline memo inside
-    // `ensure-fresh-pdf.ts` prevents a repeated RENDER, not a repeated UPLOAD.
-    // So the client's folder would take an identical file twice a minute for
-    // ever, which is exactly the churn the quiet period was built to stop.
-    //
-    // Recorded when a claimed tick finds it has nothing better to send. Reset to
-    // null on success, because a delivery means the situation changed and the
-    // next question deserves a fresh answer.
-    //
-    // A SEPARATE COLUMN RATHER THAN A SECOND MEANING ON THE ONE ABOVE. The two
-    // are written on mutually exclusive outcomes of a single tick, so they never
-    // compete, and folding them together would give one column two jobs with
-    // incompatible reset policies. This table's header already describes making
-    // that exact mistake once, with `attempts`, and undoing it.
-    renderAttemptedLayoutVersion: text("render_attempted_layout_version"),
-
     // The first tick that observed this report behind. Cleared by whatever ENDS
     // that behind-life, which is a delivery or a sweep that found nothing worth
     // delivering. It used to say "cleared on success", and that was accurate
