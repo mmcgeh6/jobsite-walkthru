@@ -5,6 +5,7 @@ import type { ReportDocument, ReportDocumentFinding } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
 import { calendarDayAt, formatCalendarDay } from "./report-dates";
 import { TME_MARK_PNG } from "./brand-mark";
+import { hasJpegFrameMarkers } from "./jpeg-markers";
 
 /**
  * The line a general contractor reads to tell two copies of one report apart.
@@ -298,6 +299,26 @@ interface MeasuredPhoto {
 }
 
 /**
+ * A picture this render left out, and which of the two reasons it was.
+ *
+ * The two are kept apart all the way to the caller rather than counted
+ * together. "The frame is missing" is the line an operator acts on, so saying
+ * it about a file sitting on disk sends them looking for an extraction failure
+ * that did not happen, and a caller that collapses them writes that lie into
+ * its own log.
+ */
+export type OmittedPhoto = {
+  findingOrder: number;
+  path: string;
+  reason: "missing" | "unreadable";
+};
+
+/** What a render reports about itself. */
+export type RenderOutcome = {
+  omittedPhotos: OmittedPhoto[];
+};
+
+/**
  * A measurement, or the reason there is not one.
  *
  * The reason is carried rather than discarded so the warning further down can
@@ -331,6 +352,20 @@ function measureFindingPhoto(
   doc: PDFKit.PDFDocument,
   photoPath: string,
 ): PhotoMeasurement {
+  // BEFORE the open, because the open is what cannot tell. pdfkit reads SOF for
+  // the dimensions and never looks at the end of the file, so a half-written
+  // screenshot opens, reports its declared size and draws. See the docblock on
+  // `hasJpegFrameMarkers` for what this does and does not claim, and for why a
+  // wrong answer here is safe.
+  if (!hasJpegFrameMarkers(photoPath)) {
+    return {
+      photo: null,
+      err: new Error(
+        `screenshot does not begin like a JPEG or carries no terminal marker: ${photoPath}`,
+      ),
+    };
+  }
+
   let image: OpenedImage;
   try {
     image = (doc as unknown as PdfkitImageApi).openImage(photoPath);
@@ -548,8 +583,19 @@ export function drawnLabelY<TPage extends { margins: { top: number } }>(
 export async function generatePdf(
   document: ReportDocument,
   outputPath: string,
-): Promise<void> {
+): Promise<RenderOutcome> {
   return new Promise((resolve, reject) => {
+    // What this render actually left out, filled in by `draw()` below and
+    // handed back so the caller can decide about the document it got rather
+    // than about the one it predicted. A guard that reads the filesystem
+    // beforehand is a second opinion on what pdfkit will do, and a second
+    // opinion can disagree: a file of exactly `FF D8 FF D9` carries both
+    // markers and is still refused by pdfkit for having no SOF, so a
+    // path-based guard would call it fine, the render would drop its picture,
+    // and the rebuild would replace a good stored document with a poorer one.
+    // That is the loss the guard exists to prevent, arriving through the
+    // guard. There is one answer here, and it is what happened.
+    const omittedPhotos: OmittedPhoto[] = [];
     const doc = new PDFDocument({
       size: "LETTER",
       margins: { top: 60, bottom: 60, left: 60, right: 60 },
@@ -582,7 +628,7 @@ export async function generatePdf(
     stream.on("finish", () => {
       if (settled) return;
       settled = true;
-      resolve();
+      resolve({ omittedPhotos });
     });
 
     try {
@@ -878,7 +924,12 @@ export async function generatePdf(
         doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
-        if (photo) {
+        //
+        // `photoPath` is tested alongside `photo` for the type checker, not for
+        // the logic: a measurement only exists when the resolution above found
+        // a file, so the second test cannot independently fail. It is what lets
+        // the omission recorded below name the path that was actually opened.
+        if (photo && photoPath) {
           try {
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
@@ -937,8 +988,21 @@ export async function generatePdf(
             );
             doc.y = doc.y + photo.advance;
           } catch (err) {
+            // Counted too. The measurement said this picture was drawable and
+            // the draw then threw, so the document came out without it exactly
+            // as if the file had been unreadable, and the caller has to hear
+            // about it for the same reason.
+            omittedPhotos.push({
+              findingOrder: finding.displayOrder,
+              // `photoPath`, not the row's column. Reaching this branch at all
+              // means the measurement succeeded, which means the resolution
+              // above found a file, so this is the path that was actually
+              // opened rather than the one the row happens to name.
+              path: photoPath,
+              reason: "unreadable",
+            });
             logger.warn(
-              { err, path: finding.screenshotPath },
+              { err, path: photoPath },
               "Failed to embed screenshot",
             );
           }
@@ -952,10 +1016,16 @@ export async function generatePdf(
           // The two are logged apart on purpose. "The frame is missing" is the
           // line an operator READS, so applying it to a file that is present
           // and undecodable sends them looking for an extraction failure that
-          // did not happen. Nothing CONSUMES it: the decline in
-          // ensure-fresh-pdf.ts is keyed on the file existing, not on it being
-          // readable, so a present but undecodable screenshot still lets a
-          // renderer-only rebuild replace a good stored PDF.
+          // did not happen. The same distinction is now what the caller acts
+          // on, rather than only what an operator reads: it is recorded on the
+          // outcome below, so ensure-fresh-pdf.ts can decide about the picture
+          // this render actually dropped instead of guessing beforehand which
+          // ones it would.
+          omittedPhotos.push({
+            findingOrder: finding.displayOrder,
+            path: finding.screenshotPath,
+            reason: photoPath ? "unreadable" : "missing",
+          });
           logger.warn(
             {
               path: finding.screenshotPath,
