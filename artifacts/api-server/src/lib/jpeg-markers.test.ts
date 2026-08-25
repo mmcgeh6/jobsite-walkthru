@@ -170,29 +170,33 @@ describe("beginsAndEndsLikeJpeg", () => {
     });
 
     /**
-     * A NAMED PIPE, which is the one non-regular file that can hang the whole
-     * process rather than merely being refused.
+     * A NAMED PIPE, WITH A WRITER ATTACHED so this test cannot hang.
      *
-     * `open` on a FIFO with no writer BLOCKS INSIDE THE OPEN unless
-     * `O_NONBLOCK` is set, so the `isFile` refusal never runs. This function is
-     * synchronous and runs once per finding on every render, on the event loop
-     * that also answers the health check, so one such path stalls everything.
-     * Measured before the flag was added: a five second probe timed out.
-     *
-     * The timeout in this test is the assertion. Without `O_NONBLOCK` it does
-     * not fail, it never returns.
+     * With a writer present the open returns whatever the flags are, so what
+     * this measures is the `isFile` refusal on the far side of it. The flag
+     * that stops the WRITERLESS case is asserted separately below, and the
+     * reason it is asserted rather than exercised is worth reading.
      */
-    it("for a named pipe, without blocking on it", () => {
+    it("for a named pipe", () => {
       const fifo = path.join(tmpDir, "a-pipe.jpg");
       try {
         execFileSync("mkfifo", [fifo]);
       } catch {
-        // No mkfifo on this machine. Skipped rather than silently passing,
-        // because a green here would otherwise mean nothing was tested.
-        return;
+        // No mkfifo on this machine. Returning here would pass silently, so
+        // fail instead: a green result would mean nothing was measured.
+        expect.unreachable("mkfifo is required to measure this");
       }
-      expect(beginsAndEndsLikeJpeg(fifo)).toBe(false);
-    }, 5000);
+      // O_RDWR, not O_WRONLY. Opening a pipe write-only needs a reader
+      // already waiting or it fails ENXIO, and opening it non-blocking
+      // write-only fails the same way. Read-write always succeeds at once and
+      // keeps a writer attached for as long as the descriptor is held.
+      const writer = fs.openSync(fifo, fs.constants.O_RDWR);
+      try {
+        expect(beginsAndEndsLikeJpeg(fifo)).toBe(false);
+      } finally {
+        fs.closeSync(writer);
+      }
+    });
 
     it("for a file it cannot read", () => {
       const forbidden = write("forbidden.jpg", whole);
@@ -222,6 +226,70 @@ describe("beginsAndEndsLikeJpeg", () => {
    */
   it("sharp still ends its JPEG output with the terminal marker", () => {
     expect(whole.subarray(-2).toString("hex")).toBe("ffd9");
+  });
+
+  /**
+   * THE FLAG IS ASSERTED, NOT EXERCISED, and that is deliberate.
+   *
+   * A behavioural test would open a writerless FIFO, which is exactly what
+   * blocks: `open` waits inside the syscall, and because this function is
+   * synchronous the event loop never turns, so vitest's own timeout cannot
+   * fire. Measured while writing this file: removing the flag did not fail the
+   * suite, it HUNG the runner, and a mutation run sat on it for twenty minutes.
+   * A test that hangs CI instead of failing it is worse than no test.
+   *
+   * So the guard reads the source. It is the same shape this repository uses
+   * elsewhere for a property whose failure mode cannot be exercised safely.
+   */
+  it("opens without blocking, so a writerless pipe cannot stall the loop", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "jpeg-markers.ts"),
+      "utf8",
+    );
+    const flags = source.slice(
+      source.indexOf("fd = fs.openSync("),
+      source.indexOf("} catch {"),
+    );
+    expect(flags).toContain("O_NONBLOCK");
+    expect(flags).toContain("O_NOFOLLOW");
+    expect(flags).toContain("O_RDONLY");
+  });
+
+  /**
+   * NOT A JPEG, BUT IT ENDS LIKE ONE. The tail check alone accepts this, so it
+   * is the head check and nothing else that refuses it.
+   *
+   * Without this fixture, "drop the head check" survives the whole suite: every
+   * other non-JPEG here also fails the TAIL test, so the two checks were never
+   * told apart. Measured as a survivor before this existed.
+   */
+  it("refuses a file that ends like a JPEG but does not begin like one", () => {
+    const impostor = Buffer.concat([
+      Buffer.from("RIFF....WEBPVP8 "),
+      Buffer.alloc(32),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    expect(beginsAndEndsLikeJpeg(write("impostor.jpg", impostor))).toBe(false);
+  });
+
+  /**
+   * THE THIRD HEAD BYTE, which nothing else in this file needs.
+   *
+   * A real JPEG is `FF D8` followed by another marker, so the byte after the
+   * start-of-image is always `FF`. A file that is `FF D8 00` is not one. With
+   * the head shortened to two bytes this passes, which is why "head shortened
+   * to two bytes" survived until this fixture existed, and it is also the
+   * spelling `sniffPhotoFormat` uses.
+   */
+  it("refuses a file whose third byte is not part of a marker", () => {
+    const twoByteHead = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0x00, 0x11, 0x22]),
+      Buffer.alloc(16),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    expect(beginsAndEndsLikeJpeg(write("two-byte-head.jpg", twoByteHead))).toBe(
+      false,
+    );
   });
 
   /**
