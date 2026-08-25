@@ -576,6 +576,18 @@ async function recordNothingToSend(reportId: number): Promise<void> {
     .set({
       retryAfter: null,
       behindSince: null,
+      // The behind-life ends here, so the next one starts clean, and this is
+      // the counter's own documented reset policy applied to a resolution that
+      // is not a delivery. Left standing it does two things, both wrong on a
+      // life in which nothing failed: `dropbox-sync-state.ts` reads any
+      // non-zero value as `retrying` and tells a project manager a delivery is
+      // being retried, and the backoff curve resumes mid-exponent on the first
+      // real failure of the NEXT life.
+      //
+      // Not a claim that Dropbox is healthy, which is what `recordSuccess`
+      // means by clearing it. Nothing was sent here, so nothing was learned
+      // about Dropbox. What ended is the life the counter was counting.
+      transientFailures: 0,
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));

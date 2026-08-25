@@ -194,12 +194,34 @@ describe("the renderer columns keep their separate jobs", () => {
   const stripComments = (text: string) =>
     text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 
+  /**
+   * The source between two function markers, with both boundaries CHECKED.
+   *
+   * `indexOf` answers -1 for a marker it cannot find, and `slice(-1, n)` is not
+   * an error: it returns the last character, or an empty string, and every
+   * assertion over it then passes or fails for a reason that has nothing to do
+   * with the property. A rename of either function would silently turn this
+   * whole file into a scan of one character. Raised by review, and it is the
+   * third instrument failure this one file has produced, so it fails loudly
+   * rather than narrowing.
+   */
+  const bodyBetween = (startMarker: string, endMarker: string) => {
+    const start = source.indexOf(startMarker);
+    const end = source.indexOf(endMarker);
+    expect(
+      start,
+      `the store no longer contains ${startMarker}`,
+    ).toBeGreaterThan(-1);
+    expect(end, `the store no longer contains ${endMarker}`).toBeGreaterThan(
+      start,
+    );
+    return stripComments(source.slice(start, end));
+  };
+
   const recordSuccessBody = () =>
-    stripComments(
-      source.slice(
-        source.indexOf("async function recordSuccess("),
-        source.indexOf("async function recordRenderAttempt("),
-      ),
+    bodyBetween(
+      "async function recordSuccess(",
+      "async function recordNothingToSend(",
     );
 
   /**
@@ -228,17 +250,37 @@ describe("the renderer columns keep their separate jobs", () => {
     return body.slice(open, body.indexOf("})", open));
   };
 
+  it("closes the behind-life cleanly on the terminal path", () => {
+    // Three writes, one meaning: this life is over. The lease is released so
+    // the row comes straight back rather than waiting out a claim, the anchor
+    // goes so the ceiling cannot fire on it in the next life, and the transient
+    // counter goes so that life does not start reading as `retrying` with a
+    // backoff curve already part-way up. Asserted here because nothing under
+    // `pnpm run test` can execute this module.
+    const body = bodyBetween(
+      "async function recordNothingToSend(",
+      "async function recordPermanentFailure(",
+    );
+    for (const write of [
+      "retryAfter: null,",
+      "behindSince: null,",
+      "transientFailures: 0,",
+    ]) {
+      expect(body, `the terminal path no longer writes ${write}`).toContain(
+        write,
+      );
+    }
+  });
+
   it("releases the lease on the terminal path, so the row comes straight back", () => {
     // The lease is the exclusion, so a terminal path that does not release it
     // parks the row until the lease expires instead of freeing it at once. It
     // is covered by the retryAfter scan above as a value, and here as a
     // presence, because that scan checks WHAT every write assigns and cannot
     // notice a write being deleted.
-    const body = stripComments(
-      source.slice(
-        source.indexOf("async function recordNothingToSend("),
-        source.indexOf("async function recordPermanentFailure("),
-      ),
+    const body = bodyBetween(
+      "async function recordNothingToSend(",
+      "async function recordPermanentFailure(",
     );
     expect(body).toContain("retryAfter: null,");
   });
@@ -283,11 +325,9 @@ describe("the renderer columns keep their separate jobs", () => {
     // tests inject a fake store so this function never executes, and the PGlite
     // gate never runs it either. The write being honest is worth nothing if the
     // value handed to it was invented one function earlier.
-    const body = stripComments(
-      source.slice(
-        source.indexOf("async function readStoredPdfRender("),
-        source.indexOf("async function recordDropboxPath("),
-      ),
+    const body = bodyBetween(
+      "async function readStoredPdfRender(",
+      "async function recordDropboxPath(",
     );
     expect(body).toContain("async function readStoredPdfRender(");
     expect(body).toMatch(
@@ -313,11 +353,9 @@ describe("the renderer columns keep their separate jobs", () => {
       ["recordSuccess", recordSuccessColumns()],
       [
         "recordNothingToSend",
-        stripComments(
-          source.slice(
-            source.indexOf("async function recordNothingToSend("),
-            source.indexOf("async function recordPermanentFailure("),
-          ),
+        bodyBetween(
+          "async function recordNothingToSend(",
+          "async function recordPermanentFailure(",
         ),
       ],
     ] as const) {
