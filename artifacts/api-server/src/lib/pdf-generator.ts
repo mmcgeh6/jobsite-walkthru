@@ -1001,10 +1001,7 @@ export async function generatePdf(
               path: photoPath,
               reason: "unreadable",
             });
-            logger.warn(
-              { err, path: photoPath },
-              "Failed to embed screenshot",
-            );
+            logger.warn({ err, path: photoPath }, "Failed to embed screenshot");
           }
         } else if (finding.screenshotPath) {
           // The row names a file that is not there, OR one that is there and

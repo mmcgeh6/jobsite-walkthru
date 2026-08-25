@@ -82,10 +82,7 @@ export function hasJpegFrameMarkers(filePath: string): boolean {
     // `O_NOFOLLOW` refuses a symlinked final component, matching the rule
     // `open-regular-file.ts` records: reading through a link returned the
     // outside file's bytes there, and refusing is the safe direction here too.
-    fd = fs.openSync(
-      filePath,
-      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-    );
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   } catch {
     return false;
   }
@@ -105,7 +102,13 @@ export function hasJpegFrameMarkers(filePath: string): boolean {
 
     const windowLength = Math.min(TAIL_WINDOW_BYTES, stat.size);
     const tail = Buffer.alloc(windowLength);
-    const read = fs.readSync(fd, tail, 0, windowLength, stat.size - windowLength);
+    const read = fs.readSync(
+      fd,
+      tail,
+      0,
+      windowLength,
+      stat.size - windowLength,
+    );
 
     // A short read is not a whole file. Comparing what did arrive would let a
     // file shrinking under us answer about bytes that are no longer its end.

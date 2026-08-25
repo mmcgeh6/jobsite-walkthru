@@ -139,8 +139,9 @@ vi.mock("./pdf-generator", () => ({
     // ever exercises absence passes just as well against that guard, and the
     // whole change here would be a mutation survivor. The tests that matter are
     // the ones where a file is PRESENT and still lost.
-    const findings = (doc as { findings: Array<{ screenshotPath: string | null }> })
-      .findings;
+    const findings = (
+      doc as { findings: Array<{ screenshotPath: string | null }> }
+    ).findings;
     const derived = findings
       .map((finding, index) => ({ finding, index }))
       .filter(
