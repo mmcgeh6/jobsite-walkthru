@@ -3,7 +3,7 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { eq } from "drizzle-orm";
 import { db, reportsTable, projectsTable } from "@workspace/db";
-import { generatePdf } from "./pdf-generator";
+import { generatePdf, type RenderOutcome } from "./pdf-generator";
 import { loadReportDocument } from "./report-document";
 import { pdfStorageFilename } from "./report-filenames";
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
@@ -313,17 +313,27 @@ async function regenerate(
   const document = await loadReportDocument(reportId);
   if (!document) return null;
 
-  // A screenshot whose row still names a file that is gone.
+  // WHICH PICTURES ARE LOST IS ASKED OF THE RENDER, NOT OF THE FILESYSTEM, and
+  // the question is therefore asked further down rather than here.
   //
-  // generatePdf silently omits the image in that case, so the render SUCCEEDS
-  // and produces a document strictly worse than the one already on disk, which
-  // the rename below then destroys. The stale-file fallback in ensureFreshPdf
-  // only fires on a throw, so nothing would notice. Found by the migration
-  // review, which is also why 0007 no longer marks every existing PDF stale.
-  const missingScreenshots = document.findings.filter(
-    (finding) =>
-      finding.screenshotPath !== null && !fs.existsSync(finding.screenshotPath),
-  );
+  // This used to be a `filter` over `existsSync` taken before rendering, and
+  // the answer it gave was a prediction of what pdfkit would do with each file.
+  // A prediction can be wrong in the direction that costs the most: a file of
+  // exactly `FF D8 FF D9` carries both JPEG markers and is still refused by
+  // pdfkit for having no SOF marker, so the prediction said "fine", the render
+  // dropped the picture, and the rename below put that document over the one a
+  // general contractor already had. That is the loss this branch exists to
+  // prevent, arriving through this branch.
+  //
+  // Existence was also only ever half the question. A file present and
+  // undecodable was counted as fine here while the renderer dropped it, which
+  // is the same loss by the other route.
+  //
+  // So the render happens first, onto the temporary path it already used, and
+  // reports what it actually left out. There is one answer, it belongs to the
+  // bytes that were really drawn, and nothing can disagree with it. The cost is
+  // rendering a document that may be discarded, which is seconds of pdfkit on a
+  // path that only runs after a renderer change.
 
   // Refused outright when nothing about the report has changed and a good file
   // already exists. Logged and carried on with when the CONTENT moved.
@@ -367,35 +377,6 @@ async function regenerate(
     state.pdfProjectName !== null && state.pdfProjectName !== state.projectName;
   const contentUnchanged =
     state.pdfRevision === state.revision && !nameDefinitelyChanged;
-  if (
-    missingScreenshots.length > 0 &&
-    contentUnchanged &&
-    state.pdfPath !== null &&
-    fs.existsSync(state.pdfPath)
-  ) {
-    logger.warn(
-      {
-        reportId,
-        missingScreenshots: missingScreenshots.length,
-        totalFindings: document.findings.length,
-        storedPath: state.pdfPath,
-      },
-      "declined to re-render a report for a renderer change alone; its screenshot files are missing, so the rebuild would drop images the stored file still has",
-    );
-    return state.pdfPath;
-  }
-
-  if (missingScreenshots.length > 0) {
-    logger.error(
-      {
-        reportId,
-        missingScreenshots: missingScreenshots.length,
-        totalFindings: document.findings.length,
-      },
-      "rendering a report PDF without screenshots whose files are missing; the new file will have fewer images than the one it replaces",
-    );
-  }
-
   // Render beside the target, never onto it. pdfkit streams over seconds, so
   // writing in place means every download during that window gets whatever
   // bytes have landed so far. The UUID keeps two renders of the same report
@@ -406,16 +387,73 @@ async function regenerate(
     `.${path.basename(targetPath)}.${randomUUID()}.tmp`,
   );
 
-  try {
-    await withRenderSlot(() => generatePdf(document, tempPath));
-    await fs.promises.rename(tempPath, targetPath);
-  } catch (err) {
+  const discardTemp = async () => {
     try {
       await fs.promises.unlink(tempPath);
     } catch {
       // Nothing to clean up, or we cannot. Either way the failure that matters
-      // is the one being rethrown by the caller's catch.
+      // is the one being rethrown, or the decision already taken above it.
     }
+  };
+
+  let outcome: RenderOutcome;
+  try {
+    outcome = await withRenderSlot(() => generatePdf(document, tempPath));
+  } catch (err) {
+    await discardTemp();
+    throw err;
+  }
+
+  // Counted apart, never summed. "The frame is missing" is the line an operator
+  // acts on, so saying it about a file sitting on disk sends them looking for
+  // an extraction failure that did not happen. The renderer keeps the two
+  // reasons apart all the way here precisely so this log does not have to
+  // guess, and folding them back into one number would put that lie into the
+  // one message a person actually reads.
+  const missing = outcome.omittedPhotos.filter((p) => p.reason === "missing");
+  const unreadable = outcome.omittedPhotos.filter(
+    (p) => p.reason === "unreadable",
+  );
+
+  if (
+    outcome.omittedPhotos.length > 0 &&
+    contentUnchanged &&
+    state.pdfPath !== null &&
+    fs.existsSync(state.pdfPath)
+  ) {
+    // The document just rendered is strictly worse than the one already on
+    // disk, and nothing about the report has changed to justify replacing it.
+    // Throw away what was rendered rather than the deliverable.
+    await discardTemp();
+    logger.warn(
+      {
+        reportId,
+        missingScreenshots: missing.length,
+        unreadableScreenshots: unreadable.length,
+        totalFindings: document.findings.length,
+        storedPath: state.pdfPath,
+      },
+      "declined to re-render a report for a renderer change alone; the render came out missing pictures the stored file still has",
+    );
+    return state.pdfPath;
+  }
+
+  if (outcome.omittedPhotos.length > 0) {
+    logger.error(
+      {
+        reportId,
+        missingScreenshots: missing.length,
+        unreadableScreenshots: unreadable.length,
+        totalFindings: document.findings.length,
+      },
+      "rendering a report PDF without some screenshots; the new file will have fewer images than the one it replaces",
+    );
+  }
+
+  try {
+    await fs.promises.rename(tempPath, targetPath);
+  } catch (err) {
+    await discardTemp();
     throw err;
   }
 
