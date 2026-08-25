@@ -968,19 +968,27 @@ describe("runDropboxSyncTick", () => {
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
   });
 
-  it("records the jobsite name that was drawn, never the one the project has now", async () => {
-    // The same discipline the renderer column documents, on the axis where it
-    // is easiest to get wrong: the live name is right there on the candidate
-    // row. Recording it after an upload would say the client holds a cover page
-    // they were never sent. The guard above means the two agree on every path
-    // that reaches an upload, so this assertion is about which SOURCE was read,
-    // and the fixture makes them differ to prove it.
+  it("records the drawn jobsite name on the ordinary rename delivery", async () => {
+    // The delivery this whole change exists for, end to end: a renamed jobsite,
+    // a render that picked the rename up, an upload, and a row that now says
+    // which name went out so the next tick leaves it alone.
+    //
+    // WHAT THIS CANNOT PROVE is which SOURCE that fourth argument came from.
+    // The guard above refuses every path where the drawn name and the live name
+    // differ, so by the time this call happens the two are equal by
+    // construction and `candidate.projectName` produces an identical
+    // assertion. Measured, not assumed: substituting it survived this test and
+    // all 1638 api-server tests. That property is pinned by the source scan in
+    // `dropbox-sync-runner-source-shape.test.ts` instead, which is the honest
+    // instrument for it.
     const h = makeHarness({
       candidates: [
         makeCandidate({
           projectName: "Willow Bend East",
           reportRevision: 3,
-          syncedProjectName: null,
+          syncedRevision: 3,
+          syncedLayoutVersion: STORED_LAYOUT,
+          syncedProjectName: "Willow Bend",
         }),
       ],
       pdfRevision: 3,
@@ -991,6 +999,7 @@ describe("runDropboxSyncTick", () => {
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
     expect(h.store.recordSuccess).toHaveBeenCalledWith(
       7,
       3,

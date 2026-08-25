@@ -776,6 +776,35 @@ check(
   row.behind_since === null,
 );
 
+// AN UPLOAD THAT PREDATES THE COLUMN MUST BE ANCHORED, and this check is the
+// only thing in the repository that measures it. Null on one side against a
+// real jobsite name on the other is the state of EVERY already-delivered report
+// on the deploy that adds the column, so it is the population the migration's
+// "null reads as not in sync and heals on the first tick" claim is about.
+//
+// It is here because `<>` in place of `IS DISTINCT FROM` survives every other
+// check in this section: `NULL <> 'Willow Bend'` is UNKNOWN, a WHERE clause
+// treats that as false, and the row is silently never anchored. Measured, by
+// mutation: with the fragment updated in lockstep so the drift scan could not
+// mask it, that spelling passed all 149 other checks.
+await q(
+  `UPDATE report_dropbox_syncs
+      SET synced_project_name = NULL, behind_since = NULL
+    WHERE report_id = 1`,
+);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "a delivery that predates the name column is anchored, not read as in sync",
+  row.behind_since !== null,
+);
+await q(
+  `UPDATE report_dropbox_syncs
+      SET synced_project_name = 'Willow Bend', behind_since = NULL
+    WHERE report_id = 1`,
+);
+
 // THE NAME AXIS, and its control, in the same shape as the renderer above.
 //
 // This is the whole card: `routes/projects.ts` renames the jobsite and moves
