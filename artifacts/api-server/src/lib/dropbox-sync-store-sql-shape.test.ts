@@ -263,17 +263,17 @@ describe("the renderer columns keep their separate jobs", () => {
     // independently in one pass.
     const columns = recordSuccessColumns();
 
-    // REQUIRE the write. A scan that can only fail is not a guard, and a scan
-    // whose instrument check is satisfied by a declaration is worse, because it
-    // reports coverage it does not have.
+    // REQUIRE THE PASS-THROUGH SPELLING, not merely the absence of one bad
+    // identifier. Asserting `not PDF_LAYOUT_VERSION` names the mistake that was
+    // made once and accepts every other invented value: a mutation replacing
+    // the shorthand with any string literal at all passed it. What has to be
+    // true is that the value CAME FROM the argument, and shorthand (or the
+    // explicit self-assignment prettier would collapse) is the only spelling
+    // that can express that.
     expect(
-      /syncedLayoutVersion\s*(,|:)/.test(columns),
-      "recordSuccess does not write synced_layout_version at all",
+      /syncedLayoutVersion\s*(,|:\s*syncedLayoutVersion\s*,)/.test(columns),
+      "recordSuccess assigns synced_layout_version from something other than the value read back off the file",
     ).toBe(true);
-    expect(
-      columns,
-      "recordSuccess stamps this process's renderer instead of the one that drew the uploaded file",
-    ).not.toMatch(/PDF_LAYOUT_VERSION/);
   });
 
   it("reads the delivered renderer out of the row, never out of this process", () => {
