@@ -101,9 +101,22 @@ let renderTargets: string[] = [];
 let renderBehaviour: "ok" | "throw" = "ok";
 /** Set to gate a render so two callers can overlap. */
 let renderGate: Promise<void> | null = null;
+/**
+ * Pictures this fake reports as dropped, ON TOP of the ones it derives below.
+ *
+ * Scripted rather than derived for the `unreadable` case, because that is the
+ * one the caller cannot work out for itself: a file that is present and cannot
+ * be drawn looks identical to a good one from the outside, and the whole point
+ * of taking the answer from the render is that only the render knows.
+ */
+let extraOmissions: Array<{
+  findingOrder: number;
+  path: string;
+  reason: "missing" | "unreadable";
+}> = [];
 
 vi.mock("./pdf-generator", () => ({
-  generatePdf: vi.fn(async (_doc: unknown, outputPath: string) => {
+  generatePdf: vi.fn(async (doc: unknown, outputPath: string) => {
     renderTargets.push(outputPath);
     // Partial bytes BEFORE the failure, because that is what pdfkit does: it
     // opens a write stream and streams into it, so a render that dies leaves a
@@ -115,6 +128,34 @@ vi.mock("./pdf-generator", () => ({
     if (renderGate) await renderGate;
     if (renderBehaviour === "throw") throw new Error("pdfkit fell over");
     fs.writeFileSync(outputPath, "%PDF-1.4 rendered");
+
+    // An absent file is derived rather than scripted, because the real renderer
+    // demonstrably does exactly this and `pdf-generator-photo-logging.test.ts`
+    // pins it. Deriving it keeps every test above written in terms of the
+    // document rather than in terms of this fake's bookkeeping.
+    //
+    // IT IS ALSO WHY THE UNREADABLE CASE MUST NOT BE DERIVED. Absence is the
+    // one thing the old pre-render guard could see too, so a test that only
+    // ever exercises absence passes just as well against that guard, and the
+    // whole change here would be a mutation survivor. The tests that matter are
+    // the ones where a file is PRESENT and still lost.
+    const findings = (
+      doc as { findings: Array<{ screenshotPath: string | null }> }
+    ).findings;
+    const derived = findings
+      .map((finding, index) => ({ finding, index }))
+      .filter(
+        ({ finding }) =>
+          finding.screenshotPath !== null &&
+          !fs.existsSync(finding.screenshotPath),
+      )
+      .map(({ finding, index }) => ({
+        findingOrder: index + 1,
+        path: finding.screenshotPath as string,
+        reason: "missing" as const,
+      }));
+
+    return { omittedPhotos: [...derived, ...extraOmissions] };
   }),
 }));
 
@@ -125,7 +166,8 @@ vi.mock("./logger", () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-const { ensureFreshPdf, isRenderInFlight } = await import("./ensure-fresh-pdf");
+const { ensureFreshPdf, isRenderInFlight, clearDeclinedRenderMemo } =
+  await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
 const { logger } = await import("./logger");
 
@@ -136,10 +178,14 @@ const pdfsDir = path.join(tempDir, "uploads", "pdfs");
 const storedPath = path.join(pdfsDir, "report-5.pdf");
 
 beforeEach(() => {
+  // Module state that outlives one test, and every fixture here is report 5.
+  // Without this a decline in one test answers the next test's first call.
+  clearDeclinedRenderMemo();
   updates.length = 0;
   renderTargets = [];
   renderBehaviour = "ok";
   renderGate = null;
+  extraOmissions = [];
   documentRevision = 1;
   documentExists = true;
   documentFindings = [];
@@ -609,10 +655,19 @@ describe("never writing onto the file someone might be downloading", () => {
     const result = await ensureFreshPdf(5);
 
     expect(result).toBe(storedPath);
-    expect(generatePdf).not.toHaveBeenCalled();
+    // The render DOES happen now, and is then thrown away. Deciding beforehand
+    // meant predicting what the renderer would do with each file, and a
+    // prediction can say "fine" about a file the renderer drops, which replaces
+    // a good deliverable with a poorer one. What is asserted instead is the
+    // thing that actually matters, that the stored file survives untouched.
+    expect(generatePdf).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(storedPath, "utf8")).toBe(
       "%PDF the good one, with photographs",
     );
+    // The discarded render must not be left lying next to the target. It is
+    // written to a dotted temporary name in the same directory, so anything
+    // beyond the stored file itself is a leak.
+    expect(fs.readdirSync(pdfsDir)).toEqual([path.basename(storedPath)]);
     // Left stale on purpose: nothing is lost, and the report rebuilds the
     // moment the frames come back or a PM edits it. Stamping it here would
     // record the old rendering as current and close that door for good.
@@ -673,11 +728,122 @@ describe("never writing onto the file someone might be downloading", () => {
     const result = await ensureFreshPdf(5);
 
     expect(result).toBe(storedPath);
-    expect(generatePdf).not.toHaveBeenCalled();
+    // Rendered and discarded, as above. The stored file surviving is the claim.
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    expect(fs.readdirSync(pdfsDir)).toEqual([path.basename(storedPath)]);
+    expect(updates).toHaveLength(0);
+  });
+
+  /**
+   * THE OTHER COUNT PAIR. The decline's diagnosis is asserted in exactly one
+   * other place, and there it is always {missing: 0, unreadable: 1}, so
+   * hardcoding those two numbers passes the whole suite. Measured. A log line
+   * that always says the same thing is a constant, not a diagnosis, and this is
+   * the same defect this file already fixed once for the fallback message.
+   */
+  it("names a MISSING file as missing when it declines", async () => {
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "an-older-build",
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    await ensureFreshPdf(5);
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        missingScreenshots: 1,
+        unreadableScreenshots: 0,
+      }),
+      expect.stringContaining("declined to replace"),
+    );
+  });
+
+  /**
+   * A file that is PRESENT and cannot be drawn, driven through the fake's
+   * scripted arm rather than derived from the filesystem.
+   *
+   * Until this existed the `unreadable` reason was never exercised anywhere in
+   * this file: every decline here came from an absent file, which is the one
+   * case the design this replaced could also see. A suite whose only omissions
+   * are absences passes just as well against that older design.
+   */
+  it("declines for a screenshot that is present and cannot be drawn", async () => {
+    const present = path.join(pdfsDir, "half-written.jpg");
+    fs.writeFileSync(present, "not really a picture");
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "an-older-build",
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: present }];
+    extraOmissions = [{ findingOrder: 1, path: present, reason: "unreadable" }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
     expect(fs.readFileSync(storedPath, "utf8")).toBe(
       "%PDF the good one, with photographs",
     );
     expect(updates).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        missingScreenshots: 0,
+        unreadableScreenshots: 1,
+      }),
+      expect.stringContaining("declined to replace"),
+    );
+  });
+
+  /**
+   * The third and last place the temporary file is discarded, and the only one
+   * no test reached. Measured: deleting `await discardTemp()` from the rename's
+   * catch passed all 1605 tests, because nothing here ever made a rename fail.
+   * A leak there is a multi-megabyte file per download on a 10GB disk.
+   */
+  it("leaves no temporary file behind when the rename itself fails", async () => {
+    // A non-empty DIRECTORY at the target: rename onto it fails, and the catch
+    // is the only thing that can clean up what was already rendered.
+    fs.rmSync(storedPath, { force: true });
+    fs.mkdirSync(storedPath, { recursive: true });
+    fs.writeFileSync(path.join(storedPath, "occupied"), "x");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+
+    try {
+      await ensureFreshPdf(5);
+
+      const leftovers = fs
+        .readdirSync(pdfsDir)
+        .filter((name) => name.endsWith(".tmp"));
+      expect(leftovers).toEqual([]);
+    } finally {
+      // Removed here rather than by the shared cleanup, which only unlinks
+      // FILES. Leaving a directory named like the stored PDF makes every later
+      // test in this file fail with EISDIR, which is what happened.
+      fs.rmSync(storedPath, { recursive: true, force: true });
+    }
   });
 
   it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {
@@ -731,9 +897,17 @@ describe("never writing onto the file someone might be downloading", () => {
     await ensureFreshPdf(5);
 
     expect(generatePdf).toHaveBeenCalledTimes(1);
+    // The two reasons are counted apart, and the zero is asserted rather than
+    // omitted: a version that summed them into one number reads identically on
+    // this fixture, and the message an operator acts on would then say "missing"
+    // about a file sitting on disk.
     expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ missingScreenshots: 1, totalFindings: 2 }),
-      expect.stringContaining("without screenshots"),
+      expect.objectContaining({
+        missingScreenshots: 1,
+        unreadableScreenshots: 0,
+        totalFindings: 2,
+      }),
+      expect.stringContaining("without some screenshots"),
     );
   });
 

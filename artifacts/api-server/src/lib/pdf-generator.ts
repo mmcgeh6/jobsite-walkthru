@@ -5,6 +5,7 @@ import type { ReportDocument, ReportDocumentFinding } from "./report-document";
 import type { SiteStatus } from "./status-vocabulary";
 import { calendarDayAt, formatCalendarDay } from "./report-dates";
 import { TME_MARK_PNG } from "./brand-mark";
+import { beginsAndEndsLikeJpeg } from "./jpeg-markers";
 
 /**
  * The line a general contractor reads to tell two copies of one report apart.
@@ -298,6 +299,26 @@ interface MeasuredPhoto {
 }
 
 /**
+ * A picture this render left out, and which of the two reasons it was.
+ *
+ * The two are kept apart all the way to the caller rather than counted
+ * together. "The frame is missing" is the line an operator acts on, so saying
+ * it about a file sitting on disk sends them looking for an extraction failure
+ * that did not happen, and a caller that collapses them writes that lie into
+ * its own log.
+ */
+export type OmittedPhoto = {
+  findingOrder: number;
+  path: string;
+  reason: "missing" | "unreadable";
+};
+
+/** What a render reports about itself. */
+export type RenderOutcome = {
+  omittedPhotos: OmittedPhoto[];
+};
+
+/**
  * A measurement, or the reason there is not one.
  *
  * The reason is carried rather than discarded so the warning further down can
@@ -331,6 +352,20 @@ function measureFindingPhoto(
   doc: PDFKit.PDFDocument,
   photoPath: string,
 ): PhotoMeasurement {
+  // BEFORE the open, because the open is what cannot tell. pdfkit reads SOF for
+  // the dimensions and never looks at the end of the file, so a half-written
+  // screenshot opens, reports its declared size and draws. See the docblock on
+  // `beginsAndEndsLikeJpeg` for what this does and does not claim, and for why a
+  // wrong answer here is safe.
+  if (!beginsAndEndsLikeJpeg(photoPath)) {
+    return {
+      photo: null,
+      err: new Error(
+        `screenshot does not begin like a JPEG or carries no terminal marker: ${photoPath}`,
+      ),
+    };
+  }
+
   let image: OpenedImage;
   try {
     image = (doc as unknown as PdfkitImageApi).openImage(photoPath);
@@ -548,8 +583,19 @@ export function drawnLabelY<TPage extends { margins: { top: number } }>(
 export async function generatePdf(
   document: ReportDocument,
   outputPath: string,
-): Promise<void> {
+): Promise<RenderOutcome> {
   return new Promise((resolve, reject) => {
+    // What this render actually left out, filled in by `draw()` below and
+    // handed back so the caller can decide about the document it got rather
+    // than about the one it predicted. A guard that reads the filesystem
+    // beforehand is a second opinion on what pdfkit will do, and a second
+    // opinion can disagree: a file of exactly `FF D8 FF D9` carries both
+    // markers and is still refused by pdfkit for having no SOF, so a
+    // path-based guard would call it fine, the render would drop its picture,
+    // and the rebuild would replace a good stored document with a poorer one.
+    // That is the loss the guard exists to prevent, arriving through the
+    // guard. There is one answer here, and it is what happened.
+    const omittedPhotos: OmittedPhoto[] = [];
     const doc = new PDFDocument({
       size: "LETTER",
       margins: { top: 60, bottom: 60, left: 60, right: 60 },
@@ -582,7 +628,7 @@ export async function generatePdf(
     stream.on("finish", () => {
       if (settled) return;
       settled = true;
-      resolve();
+      resolve({ omittedPhotos });
     });
 
     try {
@@ -878,7 +924,12 @@ export async function generatePdf(
         doc.y = cardY + FINDING_HEADER_HEIGHT + headingOverflow;
 
         // Screenshot
-        if (photo) {
+        //
+        // `photoPath` is tested alongside `photo` for the type checker, not for
+        // the logic: a measurement only exists when the resolution above found
+        // a file, so the second test cannot independently fail. It is what lets
+        // the omission recorded below name the path that was actually opened.
+        if (photo && photoPath) {
           try {
             const imgWidth = Math.min(pageWidth * 0.6, 320);
             const imgX = 60;
@@ -897,17 +948,20 @@ export async function generatePdf(
             // WHAT REACHES THIS CATCH, probed rather than reasoned, because an
             // earlier version of this comment claimed nothing did.
             //
-            // Not a corrupted JPEG: pdfkit forwards JPEG scan data as
-            // DCTDecode without decoding it, so one with its back 40% inverted
-            // opens AND draws. Nor a truncated one, if the cut is above the
-            // start-of-frame marker. Measured on a 1080x1920 JPEG cut at 2, 5,
-            // 20, 50 and 90 percent: every one opened, measured and EMBEDDED,
-            // so a contractor receives a half decoded picture and nothing
-            // reaches the logs. Only a cut below the marker fails, and it fails
-            // at the measurement. That is a real hazard from an interrupted
-            // write, it is not what this catch protects against, and the thing
-            // that would catch it is a trailing-marker check in the
-            // measurement.
+            // NOT A TRUNCATED JPEG, AND THAT IS NO LONGER FOR THE REASON THIS
+            // COMMENT USED TO GIVE. pdfkit forwards JPEG scan data as
+            // DCTDecode without decoding it, so a file cut above the
+            // start-of-frame marker opens, measures and draws: probed on a
+            // 1080x1920 frame, the cuts at 20, 50 and 90 per cent all embedded
+            // while the cuts at 2 and 5 per cent threw at the open. This block
+            // used to close by naming a trailing-marker check in the
+            // measurement as the thing that would catch the rest. That check
+            // now exists, in `beginsAndEndsLikeJpeg`, so those files are
+            // refused before the open and never reach here.
+            //
+            // Nor a corrupted one whose damage stops short of the end: it still
+            // opens and draws, because neither pdfkit nor that check decodes
+            // anything. `pdf-generator-pagination.test.ts` pins both halves.
             //
             // A ZERO DIMENSION does. pdfkit tells an opened image apart from a
             // path by the truthiness of `width && height`, so an object
@@ -937,25 +991,51 @@ export async function generatePdf(
             );
             doc.y = doc.y + photo.advance;
           } catch (err) {
-            logger.warn(
-              { err, path: finding.screenshotPath },
-              "Failed to embed screenshot",
-            );
+            // Counted too. The measurement said this picture was drawable and
+            // the draw then threw, so the document came out without it exactly
+            // as if the file had been unreadable, and the caller has to hear
+            // about it for the same reason.
+            //
+            // NO TEST REACHES THIS PUSH, and that is recorded rather than left
+            // to be discovered as coverage. The only input that reached this
+            // catch was a zero dimension, which the measurement refuses, and
+            // the marker check now excludes the PNG path as well, so deleting
+            // this push leaves the behavioural suite green. It is defensive,
+            // like the catch it sits in.
+            omittedPhotos.push({
+              findingOrder: finding.displayOrder,
+              // `photoPath`, not the row's column. Reaching this branch at all
+              // means the measurement succeeded, which means the resolution
+              // above found a file, so this is the path that was actually
+              // opened rather than the one the row happens to name.
+              path: photoPath,
+              reason: "unreadable",
+            });
+            logger.warn({ err, path: photoPath }, "Failed to embed screenshot");
           }
         } else if (finding.screenshotPath) {
           // The row names a file that is not there, OR one that is there and
           // cannot be opened. Silently omitting either was how a regenerated
           // PDF could come out with fewer images than the one it replaced, with
-          // nothing in the logs. ensure-fresh-pdf.ts checks for absence before
-          // rendering; this is the backstop for every other caller.
+          // nothing in the logs.
           //
           // The two are logged apart on purpose. "The frame is missing" is the
           // line an operator READS, so applying it to a file that is present
           // and undecodable sends them looking for an extraction failure that
-          // did not happen. Nothing CONSUMES it: the decline in
-          // ensure-fresh-pdf.ts is keyed on the file existing, not on it being
-          // readable, so a present but undecodable screenshot still lets a
-          // renderer-only rebuild replace a good stored PDF.
+          // did not happen. The same distinction is now what the caller acts
+          // on, rather than only what an operator reads: it is recorded on the
+          // outcome below, so ensure-fresh-pdf.ts can decide about the picture
+          // this render actually dropped instead of guessing beforehand which
+          // ones it would.
+          omittedPhotos.push({
+            findingOrder: finding.displayOrder,
+            // `photoPath` when there is one, for the same reason the draw's
+            // catch uses it: that is the file that was actually opened. It is
+            // null exactly when the reason is "missing", where the row's column
+            // is the only path there is.
+            path: photoPath ?? finding.screenshotPath,
+            reason: photoPath ? "unreadable" : "missing",
+          });
           logger.warn(
             {
               path: finding.screenshotPath,

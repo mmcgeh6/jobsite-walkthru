@@ -1507,6 +1507,13 @@ describe("a picture is boxed by its shape", () => {
    * writes a PNG screenshot here, so neither path is live, and the draw's catch
    * is recorded as unreachable in the renderer rather than tested through a
    * fixture that does not reach it.
+   *
+   * WHAT CHANGED, AND WHY THE TITLE IS NOW MORE TRUE THAN IT WAS. The
+   * measurement gained a marker check, so a corruption reaching the END of the
+   * file is refused there rather than drawn. Both halves are asserted below,
+   * because they are different facts: pdfkit still does not decode a JPEG, and
+   * the measurement is what now notices. The second half is also the honest
+   * limit of the check, which is a marker check and not a corruption detector.
    */
   it("fails a corrupted JPEG at the measurement, not at the draw", async () => {
     const halfCorrupt = path.join(tmpDir!, "frame_7.jpg");
@@ -1517,12 +1524,33 @@ describe("a picture is boxed by its shape", () => {
     }
     fs.writeFileSync(halfCorrupt, broken);
 
-    // Enough of the header survives that it measures, so it draws, so it is
-    // NOT a fixture for the catch. Asserted rather than assumed, because the
-    // previous version of this test assumed the opposite.
-    const drawnAnyway = await render(
+    // Inverting the back 40 percent takes the terminal marker with it, so the
+    // measurement refuses this before pdfkit ever sees it. This assertion read
+    // `toBe(1)` until the marker check existed, and flipping it is the change.
+    const corruptedToTheEnd = await render(
       findingsWithPhotos(1, 12, halfCorrupt),
       "corrupt-scan.pdf",
+    );
+    expect(findingPhotos(corruptedToTheEnd).length).toBe(0);
+
+    // THE LIMIT, stated as a test rather than as a comment. Corrupt the middle
+    // and leave the last bytes alone and it still draws, because pdfkit forwards
+    // the file without decoding it and the check only reads the two ends. A
+    // reader who expects "unreadable" to mean "intact" needs to see this fail
+    // to draw before believing it, so it is asserted rather than described.
+    const middleCorrupt = path.join(tmpDir!, "frame_7b.jpg");
+    const middling = Buffer.from(whole);
+    for (
+      let i = Math.floor(middling.length * 0.6);
+      i < middling.length - 16;
+      i += 1
+    ) {
+      middling[i] ^= 0xff;
+    }
+    fs.writeFileSync(middleCorrupt, middling);
+    const drawnAnyway = await render(
+      findingsWithPhotos(1, 12, middleCorrupt),
+      "corrupt-middle.pdf",
     );
     expect(findingPhotos(drawnAnyway).length).toBe(1);
 

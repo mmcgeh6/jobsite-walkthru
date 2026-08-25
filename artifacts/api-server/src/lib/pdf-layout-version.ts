@@ -70,12 +70,14 @@
  * app is showing; a MISSED invalidation leaves a GC acting on a document this
  * system reports as current and knows is not. The rebuild is also no longer
  * destructive in the one case where it used to be: `ensure-fresh-pdf.ts`
- * declines a renderer-only rebuild whose screenshots have gone missing, rather
- * than renaming a poorer document over a better one.
+ * declines a renderer-only rebuild that came out without pictures the stored file
+ * may still have, rather than renaming a poorer document over a better one. It
+ * declines on any picture the render dropped, whether the file was missing or
+ * present and undrawable.
  *
  * An exclusion list for modules that "obviously do not draw" was considered and
  * rejected. It is a place for the next person to add `report-document.ts, it is
  * only types`, which is exactly the module PR #47 changed the rendering
  * through.
  */
-export const PDF_LAYOUT_VERSION = "00220d3dcc8f4928";
+export const PDF_LAYOUT_VERSION = "2214711f6d439e44";

@@ -141,4 +141,110 @@ describe("a finding with no picture in the PDF", () => {
     expect(messages.some((m) => /could not be read/.test(m))).toBe(true);
     expect(messages.some((m) => /missing/.test(m))).toBe(false);
   });
+
+  /**
+   * THE TRUNCATION THAT ACTUALLY REACHES THE DEFECT, which the fixture above
+   * does not.
+   *
+   * Twenty bytes is below the start-of-frame marker, so pdfkit refuses it on
+   * its own and that test passes identically with the marker check deleted. The
+   * damaging cut is a much later one: measured on this pdfkit, 20, 50 and 90
+   * per cent of a real frame all OPEN, report their declared dimensions and
+   * embed, so a general contractor receives a picture that decodes part of the
+   * way down.
+   *
+   * The outcome is asserted alongside the message, because they are consumed by
+   * different readers. A person reads the message; `ensure-fresh-pdf.ts` acts on
+   * the outcome, and it is what stops a rebuild replacing a good delivered
+   * document with this one.
+   */
+  it("refuses a half-written JPEG that pdfkit would happily draw", async () => {
+    const half = path.join(tmpDir, "half-written.jpg");
+    const whole = await sharp({
+      create: {
+        width: 320,
+        height: 180,
+        channels: 3,
+        background: { r: 30, g: 120, b: 200 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    fs.writeFileSync(half, whole.subarray(0, Math.floor(whole.length / 2)));
+
+    const outcome = await generatePdf(
+      {
+        ...baseDocument,
+        findings: [{ ...baseDocument.findings[0]!, screenshotPath: half }],
+      },
+      path.join(tmpDir, "half-written.pdf"),
+    );
+    const messages = vi
+      .mocked(logger.warn)
+      .mock.calls.map((call) => String(call[1]));
+
+    expect(messages.some((m) => /could not be read/.test(m))).toBe(true);
+    expect(messages.some((m) => /missing/.test(m))).toBe(false);
+    expect(outcome.omittedPhotos).toEqual([
+      { findingOrder: 1, path: half, reason: "unreadable" },
+    ]);
+  });
+
+  /**
+   * THE OTHER REASON, ON THE OUTCOME rather than in the message.
+   *
+   * The first test in this file asserts the WORDING for an absent file, and the
+   * caller does not read wording. Measured: making the renderer stamp every
+   * omission "unreadable" passed the whole suite, because the only assertion on
+   * the reason field was the unreadable one. The two consumers are different
+   * readers and both need pinning.
+   */
+  it("reports an ABSENT screenshot as missing, not as unreadable", async () => {
+    const absent = path.join(tmpDir, "never-extracted.jpg");
+
+    const outcome = await generatePdf(
+      {
+        ...baseDocument,
+        findings: [{ ...baseDocument.findings[0]!, screenshotPath: absent }],
+      },
+      path.join(tmpDir, "absent-outcome.pdf"),
+    );
+
+    expect(outcome.omittedPhotos).toEqual([
+      { findingOrder: 1, path: absent, reason: "missing" },
+    ]);
+  });
+
+  /**
+   * The control for the one above. Without it, a marker check that refused
+   * EVERY picture would pass every assertion in this file, and the feature
+   * would be "no report ever has a photograph" wearing a disguise.
+   */
+  it("reports nothing omitted when the picture is whole", async () => {
+    const good = path.join(tmpDir, "whole.jpg");
+    fs.writeFileSync(
+      good,
+      await sharp({
+        create: {
+          width: 320,
+          height: 180,
+          channels: 3,
+          background: { r: 30, g: 120, b: 200 },
+        },
+      })
+        .jpeg()
+        .toBuffer(),
+    );
+
+    const outcome = await generatePdf(
+      {
+        ...baseDocument,
+        findings: [{ ...baseDocument.findings[0]!, screenshotPath: good }],
+      },
+      path.join(tmpDir, "whole.pdf"),
+    );
+
+    expect(outcome.omittedPhotos).toEqual([]);
+    expect(vi.mocked(logger.warn)).not.toHaveBeenCalled();
+  });
 });
