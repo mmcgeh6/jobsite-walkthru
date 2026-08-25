@@ -33,7 +33,12 @@ describe("customFetch request deadline", () => {
   it("names the budget and the request, and carries no request body", async () => {
     stubFetch(() => new Promise<Response>(() => {}));
 
-    const error = await customFetch("/api/auth/login", {
+    // `customFetch` is generic in what it resolves to and defaults to
+    // `unknown`, so without an argument here the awaited union collapses to
+    // `unknown` and every assertion below reads a property off it unchecked.
+    // `never` is the honest argument: the stub above returns a promise that is
+    // never settled, so this call only ever rejects.
+    const error = await customFetch<never>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email: "pm@tmeco.com", password: "hunter2" }),
       timeoutMs: 20,

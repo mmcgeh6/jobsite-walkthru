@@ -26,9 +26,12 @@ afterEach(() => {
 /** Mirrors the API's observability tests — one scrub contract across the
  * whole app. Written so each test fails if the scrub were absent. */
 
-// v2.1 returns `| null` (fail-closed); tests that assert on fields use this
-// non-null helper. (coderabbit)
-function scrubEvent2(event: unknown) {
+// `scrubEvent` is fail-closed: it answers `null` to DROP an event rather than
+// to report nothing interesting. Every test below that reads a field off the
+// result goes through this, so a scrub that started dropping fails on the line
+// that says so instead of on a property read. The two tests that assert the
+// drop itself call `scrubEvent` directly, and must keep doing so.
+function scrubbedEvent(event: unknown) {
   const out = scrubEvent(event as never);
   if (out === null) throw new Error("unexpected null from scrubEvent");
   return out;
@@ -45,7 +48,9 @@ describe("scrubEvent", () => {
         query_string: "project=acme",
       },
     } as unknown as SentryTypes.ErrorEvent;
-    expect(scrubEvent(event).request).toEqual({ url: "https://app/reports" });
+    expect(scrubbedEvent(event).request).toEqual({
+      url: "https://app/reports",
+    });
   });
 
   it("scrubs breadcrumb URLs attached to the event, any category", () => {
@@ -55,7 +60,7 @@ describe("scrubEvent", () => {
         { category: "navigation", data: { from: "/a?b=1", to: "/c#d" } },
       ],
     } as unknown as SentryTypes.ErrorEvent;
-    const out = scrubEvent(event);
+    const out = scrubbedEvent(event);
     expect(out.breadcrumbs?.[0].data?.url).toBe("/api/reports");
     expect(out.breadcrumbs?.[1].data).toEqual({ from: "/a", to: "/c" });
   });
@@ -109,7 +114,7 @@ describe("v2 contract", () => {
         ],
       },
     } as unknown as SentryTypes.ErrorEvent;
-    const out = scrubEvent(event);
+    const out = scrubbedEvent(event);
     expect(out.message).toBe("boom at https://app/reports here");
     expect(out.exception?.values?.[0]?.value).toBe(
       "fetch https://api/x failed",
@@ -212,7 +217,7 @@ describe("v2 contract", () => {
       },
       message: "later https://api/x?t=1 scrubbed",
     } as unknown as SentryTypes.ErrorEvent;
-    const out = scrubEvent(event);
+    const out = scrubbedEvent(event);
     expect(out).toBe(event);
     expect(out.breadcrumbs).toBeUndefined();
     expect(out.message).toBe("later https://api/x scrubbed");
@@ -244,7 +249,7 @@ describe("v2.1 review fixes", () => {
         ip_address: "1.2.3.4",
       },
     } as unknown as SentryTypes.ErrorEvent;
-    const out = scrubEvent(event);
+    const out = scrubbedEvent(event);
     expect(out.user).toEqual({ id: "u1" });
     // a "//…@" inside a PATH is not credentials
     expect(stripUrlsInText("see https://h/p//user@host end")).toBe(
@@ -258,7 +263,7 @@ describe("v2.1 review fixes", () => {
         trace: { data: { "http.response.header.set_cookie": "sid=1" } },
       },
     } as unknown as SentryTypes.ErrorEvent;
-    const data = scrubEvent(event).contexts?.["trace"]?.["data"] as Record<
+    const data = scrubbedEvent(event).contexts?.["trace"]?.["data"] as Record<
       string,
       unknown
     >;
@@ -397,7 +402,7 @@ describe("cross-review fixes", () => {
     expect(stripUrlsInText("img //u:p@dl.host.com/m.jpg?sig=t x")).toBe(
       "img //dl.host.com/m.jpg x",
     );
-    const out = scrubEvent2({
+    const out = scrubbedEvent({
       transaction: "/reports?cursor=1",
       extra: { nested: { deep: ["GET https://x/y?t=1 500"] } },
     });
