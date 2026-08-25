@@ -229,6 +229,47 @@ describe("beginsAndEndsLikeJpeg", () => {
   });
 
   /**
+   * THE DESCRIPTOR IS CLOSED, counted rather than assumed.
+   *
+   * A leak is invisible to every assertion about the return value, so "never
+   * close the descriptor" survived the whole suite until this existed. It
+   * matters here more than most places: this runs once per finding on every
+   * render, so a leak is unbounded rather than one-off, and this module's
+   * comment records the renderer having already paid for exactly that once.
+   *
+   * Counted over a mix of accepted and refused files, because the close sits in
+   * a `finally` that every path goes through and a test using only one path
+   * would not notice a close moved onto the other.
+   */
+  it("closes the descriptor on every path", () => {
+    const openCount = () => {
+      try {
+        return fs.readdirSync("/proc/self/fd").length;
+      } catch {
+        return -1;
+      }
+    };
+    if (openCount() === -1) {
+      expect.unreachable("/proc/self/fd is required to count descriptors");
+    }
+
+    const good = write("fd-good.jpg", whole);
+    const cut = write("fd-cut.jpg", whole.subarray(0, whole.length >> 1));
+    const notThere = path.join(tmpDir, "fd-absent.jpg");
+
+    // Warm up first, so a lazily opened file of the runtime's own is not
+    // counted as this function's leak.
+    beginsAndEndsLikeJpeg(good);
+    const before = openCount();
+    for (let i = 0; i < 200; i += 1) {
+      beginsAndEndsLikeJpeg(good);
+      beginsAndEndsLikeJpeg(cut);
+      beginsAndEndsLikeJpeg(notThere);
+    }
+    expect(openCount()).toBe(before);
+  });
+
+  /**
    * THE FLAG IS ASSERTED, NOT EXERCISED, and that is deliberate.
    *
    * A behavioural test would open a writerless FIFO, which is exactly what

@@ -135,6 +135,14 @@ export function beginsAndEndsLikeJpeg(filePath: string): boolean {
     // report as `EISDIR`, and it is what rejects the FIFO and the device node
     // that `O_NONBLOCK` now lets us reach.
     const stat = fs.fstatSync(fd);
+    // ACKNOWLEDGED EQUIVALENT MUTANT, measured: deleting this line changes the
+    // answer for no input the tests can construct. A directory fails the read
+    // with EISDIR, a pipe with a writer fails it with EAGAIN because of the
+    // flag above, and a character device reads zeros that fail the head check.
+    // It stays because it is the only thing that would refuse a device whose
+    // first and last bytes happened to look like a picture, and because reading
+    // the type is what the refusal is actually ABOUT. Recorded so it is not
+    // counted as covered.
     if (!stat.isFile()) return false;
     if (stat.size < SHORTEST_HEAD_AND_TAIL) return false;
 
