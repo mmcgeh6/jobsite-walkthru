@@ -3,6 +3,7 @@ import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
 import { assertRecoveryBounds } from "./dropbox-sync-sql";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
 /**
@@ -426,6 +427,17 @@ export type SyncTickResult =
   | { kind: "raced"; reportId: number }
   | { kind: "synced"; reportId: number; syncedRevision: number }
   | { kind: "render-race"; reportId: number }
+  /**
+   * This build looked and had nothing better to send than what the client
+   * already holds. Not a failure, and not a race.
+   *
+   * Reachable only through the renderer clause: the report was selected because
+   * its stored PDF was drawn by an older build, the rebuild was declined because
+   * it would have lost a picture, and the file on disk is therefore byte for
+   * byte the one already in Dropbox. Uploading it again would rewrite a document
+   * a general contractor may already be holding, for no change.
+   */
+  | { kind: "nothing-newer"; reportId: number }
   | {
       kind: "failed";
       reportId: number;
@@ -755,7 +767,8 @@ async function syncOne(
     }
 
     // Re-read AFTER the render, because the render is what would have moved it.
-    const pdfRevision = await store.readPdfRevision(reportId);
+    const stored = await store.readStoredPdfRender(reportId);
+    const pdfRevision = stored?.pdfRevision ?? null;
     if (pdfRevision === null) {
       return await failTransiently(
         deps,
@@ -786,6 +799,44 @@ async function syncOne(
     // disk, never `candidate.reportRevision` and never a fresh read of it, so an
     // edit landing mid-upload correctly leaves this row behind rather than being
     // recorded as delivered.
+
+    // NOTHING BETTER TO SEND. The pair on disk is the pair already delivered, so
+    // the general contractor is holding these exact bytes.
+    //
+    // Only the renderer clause can select a report into this state: it was
+    // picked up because its stored PDF was drawn by an older build, and the
+    // rebuild declined rather than lose a picture, so `pdf_layout_version` did
+    // not move. Recording that this build looked is what stops the same report
+    // being claimed, rendered and re-uploaded on every thirty second tick for
+    // ever; see `render_attempted_layout_version` in the schema for why none of
+    // the other brakes catch it.
+    //
+    // COMPARED AS A PAIR, not one field then the other. Either alone is
+    // satisfiable while the file genuinely differs: a rebuild that only moved
+    // the renderer leaves the revision equal, and a rebuild that only moved the
+    // content leaves the renderer equal.
+    //
+    // Both sides come from the same two sources every time. The delivered half
+    // is on the candidate row, read in the same statement that selected it; the
+    // disk half is the post-render read above. Neither is `PDF_LAYOUT_VERSION`,
+    // because the question is what the two FILES are, not what this process
+    // would draw.
+    if (
+      pdfRevision === candidate.syncedRevision &&
+      stored?.pdfLayoutVersion === candidate.syncedLayoutVersion
+    ) {
+      await store.recordRenderAttempt(reportId, PDF_LAYOUT_VERSION);
+      logger.info(
+        {
+          reportId,
+          pdfRevision,
+          layoutVersion: stored?.pdfLayoutVersion,
+          attemptedLayoutVersion: PDF_LAYOUT_VERSION,
+        },
+        "skipped a Dropbox sync because this build had nothing better to send than the delivered file",
+      );
+      return { kind: "nothing-newer", reportId };
+    }
 
     const bytes = await deps.pdfSizeBytes(localPath);
     const maxBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
@@ -833,7 +884,16 @@ async function syncOne(
       clearTimeout(timer);
     }
 
-    await store.recordSuccess(reportId, pdfRevision);
+    // The renderer that drew the bytes just uploaded, from the same post-render
+    // read that supplied the revision, never this process's own constant. A
+    // declined rebuild uploads the OLDER file, so stamping the running build
+    // would record a rendering the general contractor was never sent, and the
+    // next renderer improvement would then be suppressed as already delivered.
+    await store.recordSuccess(
+      reportId,
+      pdfRevision,
+      stored?.pdfLayoutVersion ?? null,
+    );
     // A landed write, so it clears the un-recorded-failure counter for the same
     // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
     noteRowAcceptedAWrite(reportId);

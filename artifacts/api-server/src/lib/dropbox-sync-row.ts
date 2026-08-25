@@ -216,6 +216,30 @@ function text(value: unknown, column: string): string {
   return value;
 }
 
+/**
+ * A text column that is legitimately null.
+ *
+ * `synced_layout_version` and `pdf_layout_version` are the cases: null means the
+ * renderer behind those bytes is unknown, either because nothing has been
+ * uploaded or because the file predates the column.
+ *
+ * Same undefined-versus-null split as the two numeric siblings above, and here
+ * the consequence is the sharpest of the three. These values are compared as a
+ * PAIR to decide whether the client already holds this exact file; a dropped
+ * alias arriving as undefined would compare equal to nothing and make every
+ * report look like it had something new to send, for ever, which is the churn
+ * against the client's own storage that this pair of columns was added to
+ * prevent.
+ */
+export function nullableText(value: unknown, column: string): string | null {
+  if (value === undefined) {
+    throw new TypeError(
+      `${column} was not in the row at all; the statement no longer selects it`,
+    );
+  }
+  return value === null ? null : text(value, column);
+}
+
 export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
   const dropboxPath = row["dropbox_path"];
   if (dropboxPath !== null && typeof dropboxPath !== "string") {
@@ -245,6 +269,14 @@ export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
     transientFailures: wholeNumber(
       row["transient_failures"],
       "transient_failures",
+    ),
+    syncedRevision: nullableWholeNumber(
+      row["synced_revision"],
+      "synced_revision",
+    ),
+    syncedLayoutVersion: nullableText(
+      row["synced_layout_version"],
+      "synced_layout_version",
     ),
   };
 }

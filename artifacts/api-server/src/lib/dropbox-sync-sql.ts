@@ -46,6 +46,71 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
   sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /**
+ * IS THERE ANYTHING BETTER TO SEND THIS REPORT'S GENERAL CONTRACTOR?
+ *
+ * The one predicate that decides what reaches the client, in one place, because
+ * it appears in three statements: the marking statement's SELECT, that same
+ * statement's `ON CONFLICT DO UPDATE ... WHERE`, and `listCandidates`. Three
+ * hand written copies of a condition is three chances for one of them to drift,
+ * and a copy that drifts LOOSE uploads mid-edit while a copy that drifts TIGHT
+ * starves a report silently. It is here rather than in the store for this
+ * module's stated reason: `dropbox-sync-sql.test.ts` renders it through the real
+ * dialect and pins the text, and nothing in `pnpm run test` can import the
+ * store.
+ *
+ * Three independent reasons a report can be behind, and no one of them implies
+ * another:
+ *
+ *  1. THE CONTENT MOVED. The original test, and the only one there used to be.
+ *
+ *  2. OUR FILE IS NOT THE FILE THEY HAVE. Delivered revision or delivered
+ *     renderer differs from what is on disk now. This is what catches a report
+ *     whose PDF was rebuilt by a download after the last upload, and it is what
+ *     makes the first upload of the new columns happen at all, since
+ *     `synced_layout_version` starts null.
+ *
+ *  3. OUR FILE COULD BE BETTER, AND THIS BUILD HAS NOT TRIED YET. The clause
+ *     that closes the gap this whole change exists for.
+ *     `reports.pdf_layout_version` is written in exactly one place, inside a
+ *     render that was STORED, and the sweeper only renders AFTER eligibility has
+ *     selected the report. So a predicate that compares the delivered version
+ *     against the file on disk can never fire on its own after a deploy: both
+ *     sides hold the old value, the report is never selected, the render never
+ *     happens and the column never moves. Only a comparison against THIS
+ *     PROCESS'S constant breaks that circle.
+ *
+ *     Its second half is what stops the circle spinning for ever. A rebuild that
+ *     the renderer declines leaves `pdf_layout_version` untouched on purpose, so
+ *     the first half of this clause stays true; without the attempted-build
+ *     memo the same report would be claimed, rendered and re-uploaded every
+ *     thirty second tick, permanently. See `render_attempted_layout_version` in
+ *     the schema for why none of the existing brakes catch that.
+ *
+ * `IS DISTINCT FROM`, never `<>`. Every column named here is nullable and `NULL
+ * <> 'anything'` is UNKNOWN, which a WHERE clause treats as false: plain
+ * inequality would miss every transition into or out of null, which is to say
+ * the entire existing population on the deploy that adds these columns.
+ *
+ * The remaining null case is deliberate rather than overlooked. A report
+ * rendered before `pdf_layout_version` existed holds null on both sides of
+ * clause 2, and `NULL IS DISTINCT FROM NULL` is false, so that clause reads it
+ * as in sync when the honest answer is "unknown". Clause 3 selects it anyway,
+ * because null is distinct from the constant, and the render then stamps the
+ * column. The case heals, but through a different clause than the one that gets
+ * it wrong, which is why it is a test rather than a comment.
+ */
+export const reportIsBehind = (
+  syncAlias: ReturnType<typeof sql.raw>,
+  reportAlias: ReturnType<typeof sql.raw>,
+  layoutVersion: string,
+) => sql`(
+       coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
+    OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+    OR (    ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${layoutVersion}
+        AND ${syncAlias}.render_attempted_layout_version IS DISTINCT FROM ${layoutVersion})
+  )`;
+
+/**
  * The largest wait this module will accept, as a TYPE GUARD rather than policy.
  *
  * The callers own the backoff curve and its thirty minute ceiling, and both of

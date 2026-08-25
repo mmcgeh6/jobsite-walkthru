@@ -27,6 +27,7 @@ import {
   SYNC_CEILING_MS,
 } from "./dropbox-sync-eligibility";
 import { retryAfterFromDbNow } from "./dropbox-sync-sql";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { logger } from "./logger";
 import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
 
@@ -86,9 +87,28 @@ function makeCandidate(over: Partial<SyncCandidate> = {}): SyncCandidate {
     projectName: "Willow Bend",
     permanentFailures: 0,
     transientFailures: 0,
+    // NEVER DELIVERED, deliberately, and it has to stay that way. These two are
+    // what the runner compares the post-render read against to decide there is
+    // nothing worth sending, so a default that matched the disk would put every
+    // test in this file down that branch and none of them would exercise an
+    // upload any more. Null is also the honest pairing with `dropboxPath: null`
+    // above: this is a report the sweeper has never pushed.
+    syncedRevision: null,
+    syncedLayoutVersion: null,
     ...over,
   };
 }
+
+/**
+ * The renderer the fixture's file on disk was drawn by.
+ *
+ * A literal rather than `PDF_LAYOUT_VERSION`. The constant is a digest of the
+ * renderer's source, so it moves whenever anything in that graph is edited, and
+ * a fixture keyed on it would make these assertions depend on a value no test
+ * here has any opinion about. What the runner compares is one string against
+ * another; which strings they are is the product's business, not this file's.
+ */
+const STORED_LAYOUT = "renderer-that-drew-the-file";
 
 interface Harness {
   deps: DropboxSyncDeps;
@@ -107,6 +127,9 @@ function makeHarness(
     candidates?: SyncCandidate[];
     now?: Date;
     pdfRevision?: number | null;
+    pdfLayoutVersion?: string | null;
+    /** `null` for "no such report", distinct from a row with null columns. */
+    storedPdfRender?: null;
     claimed?: boolean;
     /** A function so a test can flip it mid-tick. */
     renderInFlight?: () => boolean;
@@ -134,12 +157,22 @@ function makeHarness(
       };
     }),
     claim: track("claim", options.claimed ?? true),
-    readPdfRevision: track(
-      "readPdfRevision",
-      options.pdfRevision === undefined ? 3 : options.pdfRevision,
+    readStoredPdfRender: track(
+      "readStoredPdfRender",
+      options.storedPdfRender === null
+        ? null
+        : {
+            pdfRevision:
+              options.pdfRevision === undefined ? 3 : options.pdfRevision,
+            pdfLayoutVersion:
+              options.pdfLayoutVersion === undefined
+                ? STORED_LAYOUT
+                : options.pdfLayoutVersion,
+          },
     ),
     recordDropboxPath: track("recordDropboxPath", undefined),
     recordSuccess: track("recordSuccess", undefined),
+    recordRenderAttempt: track("recordRenderAttempt", undefined),
     recordPermanentFailure: track("recordPermanentFailure", undefined),
     deadLetter: track("deadLetter", undefined),
     recordTransientFailure: track("recordTransientFailure", undefined),
@@ -457,8 +490,8 @@ describe("runDropboxSyncTick", () => {
     // and the general contractor gets another jobsite's document filed under
     // this one, permanently, with recordSuccess marking it delivered.
     expect(h.ensureFreshPdf).toHaveBeenCalledWith(2);
-    expect(h.store.readPdfRevision).toHaveBeenCalledWith(2);
-    expect(h.store.recordSuccess).toHaveBeenCalledWith(2, 3);
+    expect(h.store.readStoredPdfRender).toHaveBeenCalledWith(2);
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(2, 3, STORED_LAYOUT);
   });
 
   it("syncs one report per tick even when several are eligible", async () => {
@@ -601,7 +634,7 @@ describe("runDropboxSyncTick", () => {
       "/var/data/pdfs/report-7.pdf",
       expect.any(AbortSignal),
     );
-    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3);
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3, STORED_LAYOUT);
     // Success is recorded only after the bytes are gone. Reversed, a report
     // whose upload throws is written as synced, so `synced_revision <>
     // revision` excludes it from every future tick: it never retries, never
@@ -712,7 +745,137 @@ describe("runDropboxSyncTick", () => {
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 4 });
-    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 4);
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 4, STORED_LAYOUT);
+  });
+
+  it("sends nothing when the file on disk is the file already delivered", async () => {
+    // THE CONVERGENCE CASE, and the reason `render_attempted_layout_version`
+    // exists at all. This report was selected by the renderer clause: its
+    // stored PDF was drawn by an older build, so the sweeper picked it up and
+    // asked for a rebuild. The rebuild was declined because it would have lost
+    // a picture, which deliberately stamps nothing, so the file on disk is byte
+    // for byte the one the general contractor already has.
+    //
+    // Without the memo the same report is claimed, rendered and re-uploaded on
+    // every thirty second tick, for ever, rewriting a document somebody may
+    // already be reading. `recordSuccess` clears `behind_since`, the lease and
+    // both counters, and the quiet period is anchored on an edit timestamp an
+    // upload does not move, so nothing else in this system stops it.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: STORED_LAYOUT,
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: STORED_LAYOUT,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
+    // The build that LOOKED, which is this process's constant, and the one
+    // place in this file where that constant is the right answer. It is a
+    // record of who asked the question, not of what drew any file.
+    expect(h.store.recordRenderAttempt).toHaveBeenCalledWith(
+      7,
+      PDF_LAYOUT_VERSION,
+    );
+    // Not a failure. Nothing went wrong, so scoring it would burn the permanent
+    // cap on a report behaving exactly as designed.
+    expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("still uploads when only the RENDERER moved and the revision stands still", async () => {
+    // The gap this whole change exists for, from the runner's side. A renderer
+    // improvement does not touch `revision`, so the content test can never see
+    // it. Measured in production on 2026-08-25: one of the two reports in the
+    // client's folder was drawn by the previous renderer with
+    // `synced_revision = revision`, and nothing would ever have corrected it.
+    //
+    // Half of the pair comparison. With the two conditions joined by OR instead
+    // of AND, or with either side dropped, this report is read as already
+    // delivered and the improved rendering never leaves the building.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: "the-renderer-they-were-sent",
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: STORED_LAYOUT,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
+    expect(h.store.recordRenderAttempt).not.toHaveBeenCalled();
+  });
+
+  it("still uploads when only the CONTENT moved and the renderer stands still", async () => {
+    // The other half of the same pair, and it has to be its own test. With one
+    // fixture where both differ, a comparison that reads only one of the two
+    // fields is indistinguishable from one that reads both.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 4,
+          syncedRevision: 3,
+          syncedLayoutVersion: STORED_LAYOUT,
+        }),
+      ],
+      pdfRevision: 4,
+      pdfLayoutVersion: STORED_LAYOUT,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 4 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
+    expect(h.store.recordRenderAttempt).not.toHaveBeenCalled();
+  });
+
+  it("records the renderer that drew the file, never the one this process runs", async () => {
+    // The distinction the two columns exist to keep apart. A declined rebuild
+    // uploads the OLDER file, so stamping this process's constant would tell
+    // the row the general contractor holds a rendering nobody ever sent them,
+    // and the next genuine improvement would be suppressed as already
+    // delivered. The fixture's disk value is deliberately not the constant, so
+    // the two are distinguishable at all.
+    const h = makeHarness({
+      candidates: [makeCandidate({ reportRevision: 3 })],
+      pdfRevision: 3,
+      pdfLayoutVersion: STORED_LAYOUT,
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(STORED_LAYOUT).not.toBe(PDF_LAYOUT_VERSION);
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3, STORED_LAYOUT);
+  });
+
+  it("records a null renderer rather than inventing one for a file drawn before the column existed", async () => {
+    // `pdf_layout_version` is null for anything rendered before that column
+    // shipped. Null is "unknown", and writing the running build over it would
+    // claim knowledge this process does not have about bytes it did not draw.
+    const h = makeHarness({
+      candidates: [makeCandidate({ reportRevision: 3 })],
+      pdfRevision: 3,
+      pdfLayoutVersion: null,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(h.store.recordSuccess).toHaveBeenCalledWith(7, 3, null);
   });
 
   it("treats a report with no servable PDF as transient, not as broken", async () => {

@@ -51,6 +51,64 @@ export const reportDropboxSyncsTable = pgTable(
     syncedRevision: integer("synced_revision"),
     syncedAt: timestamp("synced_at"),
 
+    // Which build of the renderer drew the file that is in Dropbox right now.
+    //
+    // `synced_revision` answers "what did the report SAY when we uploaded it".
+    // This answers "what DREW the thing we uploaded", and the two are
+    // independent: `reports.pdf_layout_version` moves on a renderer change with
+    // the revision standing still, which is the whole reason that column exists.
+    // Without this one the sweeper's only test is the content test, so a
+    // renderer improvement reaches the app and the download route and NEVER
+    // reaches the general contractor. Measured on 2026-08-25: report 25 was
+    // delivered drawn by the previous renderer and `synced_revision = revision`,
+    // so nothing in the system would ever have corrected it.
+    //
+    // Written from the same post-render read that supplies `synced_revision`,
+    // never from this process's own `PDF_LAYOUT_VERSION`. THAT DISTINCTION IS
+    // THE COLUMN'S WHOLE VALUE. Recording the running build would make the row
+    // say the client holds a rendering that was never sent to them, which is
+    // the same lie in the opposite direction from the bug above. What is
+    // recorded is what was uploaded.
+    //
+    // NULL means the renderer that drew the delivered file is unknown: no
+    // upload yet, or an upload that predates this column. Both are read as
+    // "not in sync" by the eligibility clause, which is correct, and costs one
+    // redundant overwrite per already-delivered report on the deploy that adds
+    // it. There were two.
+    syncedLayoutVersion: text("synced_layout_version"),
+
+    // Which build has already tried to improve this report's stored PDF and got
+    // nothing better to send.
+    //
+    // IT EXISTS TO MAKE THE RENDERER TEST CONVERGE, and without it that test
+    // cannot be written at all. A rebuild is DECLINED when the fresh render
+    // comes out with fewer pictures than the stored file and the content did
+    // not move: `ensure-fresh-pdf.ts` keeps the stored file and deliberately
+    // stamps nothing, so `reports.pdf_layout_version` does not move either.
+    // Eligibility phrased against the running build would therefore still be
+    // true on the next tick, and the next, for ever.
+    //
+    // The churn that produces is not once per ceiling window, it is once every
+    // THIRTY SECONDS: `recordSuccess` clears `behind_since`, the lease and both
+    // counters, and the quiet period is anchored on `reports.updated_at`, which
+    // an upload does not move. Nothing else stops it either. The ceiling is an
+    // extra eligibility trigger rather than a throttle, the permanent-failure
+    // cap never moves because the upload succeeded, and the decline memo inside
+    // `ensure-fresh-pdf.ts` prevents a repeated RENDER, not a repeated UPLOAD.
+    // So the client's folder would take an identical file twice a minute for
+    // ever, which is exactly the churn the quiet period was built to stop.
+    //
+    // Recorded when a claimed tick finds it has nothing better to send. Reset to
+    // null on success, because a delivery means the situation changed and the
+    // next question deserves a fresh answer.
+    //
+    // A SEPARATE COLUMN RATHER THAN A SECOND MEANING ON THE ONE ABOVE. The two
+    // are written on mutually exclusive outcomes of a single tick, so they never
+    // compete, and folding them together would give one column two jobs with
+    // incompatible reset policies. This table's header already describes making
+    // that exact mistake once, with `attempts`, and undoing it.
+    renderAttemptedLayoutVersion: text("render_attempted_layout_version"),
+
     // The first tick that observed this report behind. Cleared on success.
     //
     // THIS COLUMN IS THE ANTI-STARVATION CEILING, and three designs died before
