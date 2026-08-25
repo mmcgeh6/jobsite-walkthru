@@ -250,6 +250,12 @@ describe("PDF_LAYOUT_VERSION", () => {
       // delivered report would silently keep the old one.
       "brand-mark.ts",
       "finding-order.ts",
+      // The marker check the measurement now runs before opening a picture.
+      // In the graph because a change to what it accepts changes which
+      // photographs appear in a document, which is exactly what this digest is
+      // for. It is a one-purpose module for that reason: anything else living
+      // in it would rebuild every stored PDF when it changed.
+      "jpeg-markers.ts",
       "logger.ts",
       "pdf-generator.ts",
       "report-dates.ts",
