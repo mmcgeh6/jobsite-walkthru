@@ -2775,6 +2775,42 @@ describe("the attempt bound", () => {
     expect(bound).toHaveLength(1);
   });
 
+  it("says it again after a quiet tick, not once per process", async () => {
+    // The latch used to clear only where an attempt produced a stopping
+    // outcome, so a tick that found nothing behind left it set and every later
+    // bound was silent for the life of the process. An idle tick is the most
+    // ordinary way the state goes away, which made this the likeliest path to
+    // it. Found by the outside model.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+    // Nothing behind at all: the tick returns idle without attempting anything.
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return { candidates: [], now: t(BASE + SYNC_QUIET_PERIOD_MS + 1) };
+    });
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("idle");
+    // And the state comes back.
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(2);
+  });
+
   it("says it again once the state has actually been away", async () => {
     // The other half, and the reason the latch is cleared where a tick ends
     // normally rather than only inside its own branch. A latch that never

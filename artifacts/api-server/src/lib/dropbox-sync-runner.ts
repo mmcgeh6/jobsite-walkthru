@@ -639,6 +639,18 @@ export async function runDropboxSyncTick(
   // download, and nothing here is worth a second of that.
   if (deps.isRenderInFlight()) return { kind: "render-busy" };
 
+  // EVERY TICK STARTS THE BOUND LATCH CLEAN, and carries it forward only by
+  // firing again. Clearing it at the return paths instead left it set through
+  // any tick that ended some other way, an idle one above all, so a state that
+  // genuinely went away and came back was reported once per PROCESS rather than
+  // once per transition. Reading it into a local here and re-setting it only in
+  // the warning's own branch makes "consecutive" the thing the latch measures,
+  // which is what once-per-transition means, and puts the whole rule in one
+  // place instead of at four returns. Found by the outside model, and it is the
+  // same defect as the alarm twenty lines down, arriving from the other side.
+  const boundAlreadyReported = attemptBoundReported;
+  attemptBoundReported = false;
+
   // Reports this tick has already tried. See the read below for why a process
   // local set is here at all when the query already excludes them.
   const attempted = new Set<number>();
@@ -819,13 +831,7 @@ export async function runDropboxSyncTick(
     const chosen = eligible[0];
     attempted.add(chosen.reportId);
     last = await attemptOne(chosen, deps, leaseSeconds, now);
-    if (endsTheTick(last)) {
-      // Cleared wherever the tick ends normally, not only where the bound is
-      // missed. A latch that only cleared inside its own branch would report
-      // the state ending at the moment it next began.
-      attemptBoundReported = false;
-      return last;
-    }
+    if (endsTheTick(last)) return last;
 
     if (attempt >= maxAttempts) {
       // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
@@ -849,18 +855,14 @@ export async function runDropboxSyncTick(
       if (untried > 0) {
         // LATCHED, like the all-quarantined error and for the same reason
         // stated there: an unlatched line on a thirty second tick is two a
-        // minute for as long as the state lasts, and this state can last. What
-        // clears it is any tick that does not end this way, which is the honest
-        // definition of the condition going away.
-        if (!attemptBoundReported) {
-          attemptBoundReported = true;
+        // minute for as long as the state lasts, and this state can last.
+        attemptBoundReported = true;
+        if (!boundAlreadyReported) {
           logger.warn(
             { maxAttempts, untried, window },
             "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
           );
         }
-      } else {
-        attemptBoundReported = false;
       }
       return last;
     }
