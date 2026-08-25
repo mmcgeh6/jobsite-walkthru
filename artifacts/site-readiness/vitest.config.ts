@@ -34,13 +34,24 @@ export default defineConfig({
     // Scoped: this config sets no `root`, and the repo's test script is
     // `pnpm -r --if-present run test`, so each package runs its own config.
     //
-    // ONE CONSEQUENCE WORTH KNOWING: a test under scripts/ RUNS but is not
-    // TYPECHECKED. tsconfig.json includes only `src/**/*`, and excludes
-    // `**/*.test.ts` on top of that, so CLAUDE.md's "test files ARE
-    // typechecked" holds for .test.tsx and has never held for .test.ts.
-    // interaction-feedback.test.ts and custom-property-syntax.test.ts are
-    // already in that position; widening the tsconfig would pull those in as a
-    // separate change.
+    // A test under scripts/ is now both RUN by this config and TYPECHECKED:
+    // tsconfig.json includes `scripts/**/*.ts` alongside `src/**/*`, and no
+    // longer excludes `**/*.test.ts`. It used to do neither. The cost of that
+    // was paid elsewhere in the package, where a fixture under src/lib sat
+    // three fields short of the generated type it was annotated as, across at
+    // least seven tagged releases, with the compiler silent.
+    // `scripts/src/frontend-typecheck-coverage.test.ts` fails if either half
+    // of the config is undone.
+    //
+    // WHAT A TEST HERE MUST NOT IMPORT is `mobile-gate.mjs`. The two .mjs
+    // siblings that ARE imported reach the program through `allowJs` and are
+    // inferred rather than checked, which is cheap because they are small.
+    // Measured, a single typechecked file importing the gate takes the program
+    // from 780 to 6,462 lines of JavaScript and check time from 7.3s to 11.2s,
+    // and `typecheck` sits inside the required CI check. That is the reason
+    // the glob above is extension-qualified: widening it to `scripts/**/*`
+    // would pull in all five .mjs at once. Import an extracted pure module,
+    // which is what the extraction convention above is describing.
     include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.{ts,tsx}"],
     // Vitest's default is 5000ms, and it assumes a test does almost nothing.
     // These do not. Measured on an idle 4-core box, the slowest test here is

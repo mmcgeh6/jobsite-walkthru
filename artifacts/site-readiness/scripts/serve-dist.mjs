@@ -35,6 +35,11 @@ const MIME = {
  * three of the four rules below would otherwise have no test that distinguishes
  * them.
  */
+/**
+ * @param {string} dist
+ * @param {string} pathname
+ * @returns {{ file: string, clamped: boolean }}
+ */
 export function resolveFile(dist, pathname) {
   // decodeURIComponent throws URIError on a malformed percent sequence, and in
   // the caller that was an UNCAUGHT throw: `GET /%` killed the gate process
@@ -113,6 +118,17 @@ export function resolveFile(dist, pathname) {
 }
 
 /** The gate's request handler. `dist` is passed in; this module derives nothing. */
+/**
+ * ANNOTATED FOR ITS TYPESCRIPT CALLERS. This module reaches the typecheck
+ * program through `allowJs`, and with `checkJs` off an unannotated parameter
+ * is inferred `any`, so `noImplicitAny` does not fire at the call site either:
+ * probed, `createHandler({ root: 1, nope: true })` reported no error at all.
+ * The sibling `font-snapshot.mjs` carries the same kind of annotation for the
+ * same reason, and nothing compares either one to its own body.
+ *
+ * @param {string} dist
+ * @returns {(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void}
+ */
 export function createHandler(dist) {
   return (req, res) => {
     const url = new URL(req.url, "http://x");

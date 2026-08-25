@@ -267,6 +267,13 @@ export function assertCapturedWith(manifest, userAgent) {
  * refusals cannot be called, which is exactly the shape the tests below it
  * exercise.
  *
+ * NOTHING COMPARES THIS TO THE BODY. `checkJs` is off for this package, so
+ * TypeScript takes the annotation as authoritative for every typechecked
+ * caller and never verifies it against the implementation. A wrong annotation
+ * surfaces indirectly, as errors in the callers; the direction that stays
+ * silent is the body changing shape while this is left alone. Edit it with the
+ * signature.
+ *
  * @param {{ root?: string, trusted?: { manifestSha256?: unknown } }} options
  */
 export function loadSnapshot({ root, trusted }) {
