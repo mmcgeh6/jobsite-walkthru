@@ -384,10 +384,10 @@ check:migrations` catches all of this and runs in CI.
   race. That reads as a broken feature and is really the budget. If a test needs
   more than a couple of seconds on an idle machine, fix the test rather than the
   number, and note that `scripts` is deliberately left on the defaults, and
-  what justifies that is the per-test figure rather than the total: its 713
-  tests take about 23s altogether, but the slowest single one is under 2s
-  against the 5s default, because the long ones spawn subprocesses rather
-  than waiting. Two fixes were measured and did NOT work, so do
+  that what justifies it is the PER-TEST figure rather than the total: it now
+  runs over seven hundred tests in twenty to thirty seconds, and the slowest
+  single one is still under 2s against the 5s default, because the long ones
+  spawn a subprocess rather than wait on anything. Two fixes were measured and did NOT work, so do
   not spend the afternoon on them again: `userEvent.setup({ delay: null })` and
   `pnpm --workspace-concurrency=1`. Three separate budgets are in play and
   raising one moves the failure into the next, which is exactly what happened
