@@ -144,15 +144,31 @@ function optsOutOfChecking(file: string): boolean {
   return false;
 }
 
-/** A path this file owns: safe to create, and safe to delete afterwards. */
+/**
+ * A path this file owns: safe to create, and safe to delete afterwards.
+ *
+ * Something already at one of these names is almost always a leftover from a
+ * run that died before its `finally`, and clearing it is what makes the next
+ * run self-heal instead of inheriting the failure. Almost always is not always:
+ * `.gitignore` reserves these names but does not make them untrackable, since
+ * `git add -f` overrides it. So the one case where deleting would destroy
+ * somebody's work is separated out and refused rather than assumed away.
+ */
 function claimScratchPath(target: string): void {
-  if (fs.existsSync(target)) {
-    // Either a crash left one behind or somebody added a real file at a name
-    // this test destroys. Removing it is right in the first case and wrong in
-    // the second, so it is removed only because the name is reserved: it is in
-    // `.gitignore` precisely so that it can never be a real tracked file.
-    fs.rmSync(target);
+  if (!fs.existsSync(target)) return;
+  const tracked = execFileSync("git", ["ls-files", "--", target], {
+    encoding: "utf8",
+    cwd: repoRoot,
+    timeout: 30_000,
+  }).trim();
+  if (tracked !== "") {
+    throw new Error(
+      `${path.relative(repoRoot, target)} is tracked, and this test uses that ` +
+        "path as scratch space it deletes. Rename the tracked file: the name " +
+        "is reserved in .gitignore for exactly this reason.",
+    );
   }
+  fs.rmSync(target);
 }
 
 /**
