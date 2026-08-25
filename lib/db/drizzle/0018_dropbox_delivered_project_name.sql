@@ -39,4 +39,20 @@
 -- new image goes live. The old image names this column nowhere, so its uploads
 -- leave it null, which the new image reads as "not in sync" and corrects on the
 -- first tick.
+--
+-- WHAT AN OLD IMAGE CAN STILL LEAVE BEHIND, stated because it is inherited
+-- rather than introduced and because the value looks authoritative once set.
+-- An old image's `recordSuccess` uploads and moves `synced_at` while preserving
+-- whatever non-null value this column already holds, so after a ROLLBACK the
+-- column describes a file that is no longer the one in the client's folder. It
+-- only becomes a lasting wrong answer if the name is later changed back to the
+-- one recorded here, which needs a rollback, a rename, an edit and a rename
+-- back, all inside the rollback window.
+--
+-- `synced_layout_version` has carried the identical hole since 0017 and its
+-- header accepts it on the same reasoning. Closing it needs a companion stamp
+-- per column, written by the new image and compared against `synced_at`, so
+-- that an upload no writer could vouch for reads as unknown. That is one change
+-- covering both columns, not a clause on this one, so it is a card rather than
+-- part of this migration.
 ALTER TABLE "report_dropbox_syncs" ADD COLUMN "synced_project_name" text;

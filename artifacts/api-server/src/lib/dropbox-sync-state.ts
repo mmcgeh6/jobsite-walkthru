@@ -156,19 +156,29 @@ export function deriveDropboxSyncStatus(
     };
   }
 
-  // THIS ANSWERS ABOUT THE CONTENT ONLY, and the sweeper now asks a wider
-  // question. Since the delivery clause landed, a report is also behind when the
-  // renderer that drew the file on disk differs from the one recorded against
-  // the copy the client holds, which happens when a download rebuilds a report
-  // after a renderer change. This function is not given either value, so for
-  // that case it says `synced` while the sweeper has the report queued.
+  // THIS ANSWERS ABOUT THE CONTENT ONLY, and the sweeper asks about three axes.
+  // A report is also behind when the renderer that drew the file on disk differs
+  // from the one recorded against the copy the client holds, which happens when
+  // a download rebuilds a report after a renderer change, and when the jobsite
+  // has been RENAMED since the last delivery, which moves nothing on the report
+  // row at all. This function is given none of those values, so in both cases it
+  // says `synced` while the sweeper has the report queued.
   //
-  // Bounded rather than permanent: the window closes on the tick that delivers,
-  // so it is the quiet period plus one tick, and the row is genuinely in sync
-  // afterwards. Widening this means carrying `reports.pdf_layout_version` into
-  // three route selects and through this signature, which is its own card. What
-  // is NOT acceptable is leaving the difference unstated, because a reader would
-  // otherwise take `synced` to mean what the sweeper means by it.
+  // USUALLY bounded, and the rename axis is where that word stops being safe.
+  // On the ordinary path the window closes on the tick that delivers, so it is
+  // the quiet period plus one tick. But this branch returns BEFORE the failure
+  // branch below, and a rename whose render never picks the new name up is
+  // released as a race rather than counted as a failure, so it never reaches
+  // `retrying` either: the panel would read `synced`, indefinitely, about a
+  // report the sweeper is re-claiming every tick. The revision axis has had the
+  // same shape since its own race arm existed; the rename axis makes it easier
+  // to reach.
+  //
+  // Widening this means carrying `reports.pdf_layout_version` and the live
+  // project name into three route selects and through this signature, which is
+  // its own card rather than a ride-along. What is NOT acceptable is leaving the
+  // difference unstated, because a reader would otherwise take `synced` to mean
+  // what the sweeper means by it.
   if (syncedRevision === reportRevision) {
     return {
       state: "synced",
