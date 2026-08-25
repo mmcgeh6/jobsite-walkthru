@@ -470,7 +470,10 @@ async function regenerate(
   );
 
   // Through the containment guard, not the raw column, so this exit matches
-  // every other exit from this module. The guard's own docblock makes the
+  // every other exit from this module. EQUIVALENT MUTANT, measured: no input
+  // can tell this from the raw column today, because `assertInsidePdfsDir` at
+  // the top of this function already threw for anything outside. It stays as
+  // defence in depth, which is the guard's own stated reason for existing. The guard's own docblock makes the
   // argument: one check on a value used in both directions is not a check, and
   // this branch RETURNS the path to a route that will stream it.
   const storedFile =
@@ -528,6 +531,13 @@ async function regenerate(
   // A render that was STORED settles anything an earlier decline recorded, even
   // when this one also lost pictures: whatever is on disk now came from this
   // build, so there is no older comparison left to skip a render for.
+  //
+  // EQUIVALENT MUTANT, measured: deleting this line changes nothing today,
+  // because reaching here at all means the memo did not match, `revision` only
+  // ever increases, and the map holds one entry per report so a stale one
+  // cannot accumulate. It stays because "the memo describes the file on disk"
+  // is the invariant, and leaving an entry that describes a replaced file is
+  // the kind of thing that becomes true later.
   declinedRenders.delete(reportId);
 
   // Written only after the rename. Recording the revision first would leave a

@@ -162,10 +162,19 @@ export function beginsAndEndsLikeJpeg(filePath: string): boolean {
 
     // A short read is not a whole file. Comparing what did arrive would let a
     // file shrinking under us answer about bytes that are no longer its end.
+    //
+    // EQUIVALENT MUTANT, measured: a regular file always returns the bytes
+    // asked for at an offset the fstat above proved is there, so only a file
+    // truncated between the two would differ and no test can arrange that. It
+    // stays because that race is the exact fault this whole check is about.
     if (read !== windowLength) return false;
 
     return tail.indexOf(JPEG_END_OF_IMAGE) !== -1;
   } catch {
+    // DEFENSIVE, and unreachable as the code stands: the type check above
+    // rejects everything whose read is known to fail, so nothing a test can
+    // build reaches here. Totality rests on the catch around the OPEN, which is
+    // covered. This one is for a read that fails on a real disk.
     return false;
   } finally {
     // This file has already paid for an unclosed descriptor once: one was
