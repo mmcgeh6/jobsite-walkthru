@@ -259,6 +259,19 @@ export interface DropboxSyncStore {
  * touches it, while untouched history stays out until a backfill runs
  * deliberately.
  *
+ * THE EPOCH CANNOT STRAND A DELIVERED REPORT ON THE RENAME AXIS, and it is
+ * worth writing down because a rename really does move nothing on the report
+ * row, so the filter looks like it should hide one. Two reviewers have now
+ * raised it.
+ *
+ * `updated_at` only ever moves forward, and a report cannot have been delivered
+ * without passing this same filter at the moment it was delivered. So every
+ * report that has a copy in the client's Dropbox still satisfies it, whatever
+ * happens to its jobsite name afterwards. A report the filter DOES exclude has
+ * no copy there at all, so there is nothing carrying a stale name to correct.
+ * That is the epoch doing its job rather than a hole in this clause: a
+ * pre-launch report is out of scope on all three axes, not just this one.
+ *
  * `(s.report_id IS NULL OR s.behind_since IS NULL)` covers two different rows
  * and an earlier version covered only the first. With just `s.report_id IS
  * NULL` this finds reports that have never synced and silently skips reports
