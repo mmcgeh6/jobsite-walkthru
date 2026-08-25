@@ -147,6 +147,7 @@ describe("mapCandidateRow", () => {
     transient_failures: 0,
     synced_revision: 12,
     synced_layout_version: "renderer-that-drew-the-delivered-file",
+    synced_project_name: "Willow Bend",
   };
 
   it("converts both timestamps to the instants they name", () => {
@@ -186,7 +187,7 @@ describe("mapCandidateRow", () => {
     });
   });
 
-  it("carries a never-delivered pair through as two nulls, not as undefined", () => {
+  it("carries a never-delivered set through as nulls, not as undefined", () => {
     // The state every report is in before its first upload, and the state EVERY
     // report was in on the deploy that added these columns. The runner compares
     // this pair against the post-render read to decide there is nothing worth
@@ -198,17 +199,24 @@ describe("mapCandidateRow", () => {
       ...row,
       synced_revision: null,
       synced_layout_version: null,
+      synced_project_name: null,
     });
     expect(mapped.syncedRevision).toBe(null);
     expect(mapped.syncedLayoutVersion).toBe(null);
+    expect(mapped.syncedProjectName).toBe(null);
     expect("syncedLayoutVersion" in mapped).toBe(true);
+    expect("syncedProjectName" in mapped).toBe(true);
   });
 
-  it("throws when the statement stops selecting the delivered pair", () => {
+  it("throws when the statement stops selecting a delivered column", () => {
     // A dropped alias is not a null, and the difference decides what reaches
     // the client. Read as "nothing delivered" it would upload on every tick for
     // ever; read as a throw it stops the tick and says which column went.
-    for (const column of ["synced_revision", "synced_layout_version"]) {
+    for (const column of [
+      "synced_revision",
+      "synced_layout_version",
+      "synced_project_name",
+    ]) {
       // Deleted from a copy rather than destructured out with a computed key,
       // which TypeScript refuses on an object literal with no index signature.
       const withoutColumn: Record<string, unknown> = { ...row };
@@ -306,6 +314,7 @@ describe("columns that are not timestamps", () => {
     transient_failures: 0,
     synced_revision: null,
     synced_layout_version: null,
+    synced_project_name: null,
   };
 
   it("refuses a missing id instead of carrying NaN into the claim", () => {
@@ -355,6 +364,7 @@ describe("whole-number columns get the same plain-decimal rule", () => {
     transient_failures: 0,
     synced_revision: null,
     synced_layout_version: null,
+    synced_project_name: null,
   };
 
   it.each(["", "   ", "0x10", "1e3", "1.5"])(

@@ -70,6 +70,41 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  *     row said the client was up to date. Recording what actually went out is
  *     what makes the comparison possible at all.
  *
+ *  3. THE JOBSITE HAS BEEN RENAMED SINCE WE LAST SENT IT. The only clause that
+ *     compares against something OUTSIDE the report row, and the only one that
+ *     names a column the delivered file's own bytes cannot carry.
+ *
+ * WHY THE THIRD CLAUSE READS `projects.name` AND NOT `reports.pdf_project_name`,
+ * which is the shape the other two use and the obvious thing to write.
+ *
+ * `pdf_project_name` records the jobsite name DRAWN on the file on disk, and
+ * migration 0013 states that exactly one writer may stamp it: the renderer, in
+ * the same statement that records the path it just wrote. So a rename moves
+ * neither `revision` nor `pdf_layout_version` nor `pdf_project_name`. Compare
+ * the sync row against `pdf_project_name` and all three sides hold the old name
+ * together, agree with each other, and the sweeper never looks: the cover page
+ * a general contractor holds names a jobsite that no longer exists, with a
+ * revision line matching the app exactly. `routes/projects.ts` cannot fix this
+ * by bumping the revision, and its refusal is deliberate rather than an
+ * oversight: the revision is the optimistic-locking token an open editor holds.
+ *
+ * THE TWO-BUILD HAZARD THAT KILLED THE RENDERER CLAUSE DOES NOT APPLY HERE, and
+ * the difference is worth stating because the shapes look identical. That clause
+ * compared a stored value against THIS PROCESS'S OWN CONSTANT, so two builds
+ * ticking the same database disagreed by construction and alternated overwrites
+ * of the contractor's file. `projects.name` is a database value. Both builds
+ * read the same row and get the same answer, so there is nothing to disagree
+ * about and no fence to design.
+ *
+ * WHAT THIS CLAUSE REQUIRES OF ITS CALLERS, and it is not free. It names a third
+ * table, so every statement asking this question has to join `projects`. The
+ * marking statement did not, in either arm. And it is the only clause whose two
+ * sides can fail to converge: the runner records what the render actually drew,
+ * while this compares what the project is called NOW, so a render that hands
+ * back a stale file would leave the row behind for ever and re-upload on every
+ * tick. `syncOne` carries the guard that closes that, next to the identical one
+ * for `pdf_revision`.
+ *
  * `IS DISTINCT FROM`, never `<>`. Every column named here is nullable and `NULL
  * <> 'anything'` is UNKNOWN, which a WHERE clause treats as false: plain
  * inequality would miss every transition into or out of null, which is to say
@@ -107,9 +142,11 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
 export const reportIsBehind = (
   syncAlias: ReturnType<typeof sql.raw>,
   reportAlias: ReturnType<typeof sql.raw>,
+  projectAlias: ReturnType<typeof sql.raw>,
 ) => sql`(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+    OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
   )`;
 
 /**

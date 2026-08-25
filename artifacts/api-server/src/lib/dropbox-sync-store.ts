@@ -155,16 +155,24 @@ export interface SyncCandidate {
   permanentFailures: number;
   transientFailures: number;
   /**
-   * What the client currently holds, as a PAIR: the revision that was uploaded
-   * and the renderer that drew it. Both null before the first delivery.
+   * What the client currently holds, as a SET: the revision that was uploaded,
+   * the renderer that drew it, and the jobsite name printed on it. All null
+   * before the first delivery.
    *
    * Carried on the candidate rather than re-read after the render because the
    * render cannot change them. Only an upload can, and the runner compares this
-   * pair against what the render left on disk to decide whether there is
+   * set against what the render left on disk to decide whether there is
    * anything worth sending at all.
+   *
+   * `syncedProjectName` belongs here for that comparison and NOT for the
+   * eligibility test, which asks a different question against `projects.name`.
+   * Leaving it off the candidate would make the nothing-to-send branch fire on
+   * a report whose only stale axis is its name, which is silently the whole
+   * defect this column was added to fix.
    */
   syncedRevision: number | null;
   syncedLayoutVersion: string | null;
+  syncedProjectName: string | null;
 }
 
 export interface SyncCandidateBatch {
@@ -193,6 +201,7 @@ export interface DropboxSyncStore {
     reportId: number,
     syncedRevision: number,
     syncedLayoutVersion: string | null,
+    syncedProjectName: string | null,
   ): Promise<void>;
   recordNothingToSend(reportId: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
@@ -302,8 +311,9 @@ async function markReportsBehind(epoch: Date): Promise<number> {
     INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
     SELECT r.id, ${DB_NOW_NAIVE}, ${DB_NOW_NAIVE}
       FROM reports r
+      JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -312,8 +322,9 @@ async function markReportsBehind(epoch: Date): Promise<number> {
      WHERE report_dropbox_syncs.behind_since IS NULL
        AND EXISTS (
              SELECT 1 FROM reports r2
+              JOIN projects p2 ON p2.id = r2.project_id
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"))})
+                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"))})
   `);
   return result.rowCount ?? 0;
 }
@@ -349,11 +360,12 @@ async function listCandidates(
            p.name       AS project_name,
            s.synced_revision                     AS synced_revision,
            s.synced_layout_version               AS synced_layout_version,
+           s.synced_project_name                 AS synced_project_name,
            ${DB_NOW_EPOCH_MS}                    AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
@@ -425,6 +437,7 @@ async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
 interface StoredPdfRenderShape {
   pdfRevision: number | null;
   pdfLayoutVersion: string | null;
+  pdfProjectName: string | null;
 }
 export type StoredPdfRender = StoredPdfRenderShape;
 
@@ -433,26 +446,36 @@ export type StoredPdfRender = StoredPdfRenderShape;
  * which build of the renderer drew it.
  *
  * Read AFTER `ensureFreshPdf` returns, never from the candidate row, because the
- * render is the thing that would have moved both. These are the values recorded
- * as `synced_revision` and `synced_layout_version`, and reading them separately
- * is what makes the difference between "the file we uploaded" and "what the
- * report said when we picked it up" visible instead of assumed.
+ * render is the thing that would have moved all three. These are the values
+ * recorded as `synced_revision`, `synced_layout_version` and
+ * `synced_project_name`, and reading them separately is what makes the
+ * difference between "the file we uploaded" and "what the report said when we
+ * picked it up" visible instead of assumed.
  *
- * The two travel together because they describe one file and are compared as
- * one pair. Reading the renderer from `PDF_LAYOUT_VERSION` instead would be the
+ * The three travel together because they describe one file and are compared as
+ * one set. Reading the renderer from `PDF_LAYOUT_VERSION` instead would be the
  * mistake this whole change exists to avoid: a render that was DECLINED leaves
  * the old file in place, so the running build is not what drew it, and recording
  * the constant would tell the row the client holds a rendering that was never
  * sent.
  *
- * `pdfRevision` null means no render has ever completed. `pdfLayoutVersion` null
- * means either that, or a render from before the column existed.
+ * `pdfRevision` null means no render has ever completed. `pdfLayoutVersion` and
+ * `pdfProjectName` null mean either that, or a render from before their columns
+ * existed.
+ *
+ * `pdfProjectName` is the one of the three the caller also has to COMPARE rather
+ * than just record. The other two are checked against the report row the
+ * candidate carried; this one is checked against the live jobsite name, because
+ * that is what the eligibility clause asks about. `syncOne` refuses to upload
+ * when the render did not pick the new name up, for the same reason it refuses
+ * a `pdfRevision` behind the candidate's.
  */
 async function readStoredPdfRender(
   reportId: number,
 ): Promise<StoredPdfRender | null> {
   const result = await db.execute(sql`
-    SELECT pdf_revision, pdf_layout_version FROM reports WHERE id = ${reportId}
+    SELECT pdf_revision, pdf_layout_version, pdf_project_name
+      FROM reports WHERE id = ${reportId}
   `);
   const row = (result.rows as Array<Record<string, unknown>>)[0];
   // No row means no such report. `undefined` INSIDE a row means the column is
@@ -469,6 +492,7 @@ async function readStoredPdfRender(
       row["pdf_layout_version"],
       "pdf_layout_version",
     ),
+    pdfProjectName: nullableText(row["pdf_project_name"], "pdf_project_name"),
   };
 }
 
@@ -519,6 +543,7 @@ async function recordSuccess(
   reportId: number,
   syncedRevision: number,
   syncedLayoutVersion: string | null,
+  syncedProjectName: string | null,
 ): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
@@ -529,6 +554,13 @@ async function recordSuccess(
       // rebuild uploads the older file, and stamping this process's constant
       // would record a rendering the general contractor was never sent.
       syncedLayoutVersion,
+      // The jobsite name PRINTED on the bytes just uploaded, from the same
+      // post-render read, never `candidate.projectName`. The live name is what
+      // the eligibility clause compares against, so recording it here would
+      // clear a report that still carries the old name on its cover and
+      // suppress the correction for ever. `syncOne` refuses to upload when the
+      // two disagree, which is what makes this pair converge.
+      syncedProjectName,
       syncedAt: new Date(),
       behindSince: null,
       retryAfter: null,

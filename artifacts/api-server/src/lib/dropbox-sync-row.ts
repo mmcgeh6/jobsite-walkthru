@@ -278,6 +278,10 @@ export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
       row["synced_layout_version"],
       "synced_layout_version",
     ),
+    syncedProjectName: nullableText(
+      row["synced_project_name"],
+      "synced_project_name",
+    ),
   };
 }
 

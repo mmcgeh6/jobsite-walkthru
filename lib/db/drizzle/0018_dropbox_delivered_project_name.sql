@@ -1,0 +1,42 @@
+-- Which jobsite name is printed on the PDF that is in the client's Dropbox now.
+--
+-- The third axis a delivered document can go stale along, after the revision
+-- (0007) and the renderer (0017), and the only one that moves with nothing on
+-- the report row moving with it. Renaming a jobsite corrects the app and the
+-- download and reaches Dropbox through nothing else: `routes/projects.ts`
+-- deliberately does not bump `reports.revision`, because that value is the
+-- optimistic-locking token an open editor holds, and `reports.pdf_project_name`
+-- (0013) only moves when a render actually redraws the file. So all three
+-- existing comparisons hold the old name together and agree with each other,
+-- while the general contractor keeps a cover page naming a jobsite that no
+-- longer exists, with a revision line matching the app exactly.
+--
+-- THE ELIGIBILITY CLAUSE COMPARES THIS AGAINST `projects.name`, the live name,
+-- not against `reports.pdf_project_name`. That is what makes the column worth
+-- adding: comparing against the stored name asks whether the file we hold
+-- matches the file they hold, and after a rename those two agree because both
+-- are wrong. It also means every statement asking the question now joins
+-- `projects`; the marking statement did not, in either arm.
+--
+-- NO BACKFILL, deliberately, and the same reasoning as 0017. Filling it from
+-- `reports.pdf_project_name` would assert that the file already in the client's
+-- Dropbox was drawn with whatever name the file on disk carries now, which is
+-- exactly the assumption this column exists to stop anyone making. Null reads as
+-- "not in sync" and heals on the first tick. The accepted cost is one redundant
+-- overwrite per already-delivered report inside the epoch window on this deploy.
+--
+-- ROLLBACK: do nothing. The previous image names this column nowhere, so rolling
+-- the image back leaves a working system carrying one column nobody reads.
+--
+-- DO NOT DROP IT AS PART OF AN IMAGE ROLLBACK, for the reason 0017 spells out:
+-- the ledger row survives a DROP and drizzle picks migrations by the journal
+-- timestamp rather than by hash, so this file sits at the high-water mark and
+-- will never be offered again. With the column gone and the newer image live,
+-- the candidate query names it and the success writer sets it, so every sweeper
+-- tick throws and no report reaches the client.
+--
+-- EXPAND-SAFE across the deploy window, where Render runs migrations BEFORE the
+-- new image goes live. The old image names this column nowhere, so its uploads
+-- leave it null, which the new image reads as "not in sync" and corrects on the
+-- first tick.
+ALTER TABLE "report_dropbox_syncs" ADD COLUMN "synced_project_name" text;

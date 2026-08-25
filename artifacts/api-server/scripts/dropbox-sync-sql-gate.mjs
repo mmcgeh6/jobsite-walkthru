@@ -168,17 +168,19 @@ const BUILD = "build-under-test";
 // way the statements are. Parameterised on the two aliases because the marking
 // statement asks it twice under different names, which is exactly why the
 // product keeps it in one fragment rather than three hand written copies.
-const behindOn = (syncAlias, reportAlias) => `(
+const behindOn = (syncAlias, reportAlias, projectAlias) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+    OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
   )`;
 
 const MARK_UNGUARDED = `
     INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
     SELECT r.id, ${DB_NOW}, ${DB_NOW}
       FROM reports r
+      JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${behindOn("s", "r")}
+     WHERE ${behindOn("s", "r", "p")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -189,8 +191,9 @@ const MARK = `${MARK_UNGUARDED}
      WHERE report_dropbox_syncs.behind_since IS NULL
        AND EXISTS (
              SELECT 1 FROM reports r2
+              JOIN projects p2 ON p2.id = r2.project_id
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${behindOn("report_dropbox_syncs", "r2")})`;
+                AND ${behindOn("report_dropbox_syncs", "r2", "p2")})`;
 
 const CANDIDATES = `
     SELECT s.report_id,
@@ -204,11 +207,12 @@ const CANDIDATES = `
            p.name       AS project_name,
            s.synced_revision                     AS synced_revision,
            s.synced_layout_version               AS synced_layout_version,
+           s.synced_project_name                 AS synced_project_name,
            (EXTRACT(EPOCH FROM now()) * 1000)                               AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${behindOn("s", "r")}
+     WHERE ${behindOn("s", "r", "p")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < $2
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
@@ -276,7 +280,7 @@ section("0. the statements here still match the ones the server runs");
       // subqueries drifting independently, so it became an EXISTS over the same
       // joined row and both arms now interpolate one fragment.
       "marking: the guard re-checks under the lock, over the same joined row",
-      'AND EXISTS ( SELECT 1 FROM reports r2 WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"))})',
+      'AND EXISTS ( SELECT 1 FROM reports r2 JOIN projects p2 ON p2.id = r2.project_id WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"))})',
     ],
     [
       // ONE FRAGMENT PER STATEMENT, WITH THE JOIN THAT DISTINGUISHES THEM.
@@ -294,19 +298,32 @@ section("0. the statements here still match the ones the server runs");
       // The preceding join line is what makes each one unique, so each fragment
       // now fails on its own.
       "marking: behind is the shared predicate, over the outer-joined row",
-      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}',
+      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
     ],
     [
       "candidates: the same predicate, over the inner-joined row",
-      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}',
+      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+    ],
+    [
+      // THE JOIN THE THIRD CLAUSE REQUIRES, pinned in the marking statement on
+      // its own. Nothing else in that statement names `projects`, so deleting
+      // this line does not merely narrow the predicate: it makes both arms
+      // reference an alias that no longer exists, and every tick throws. That
+      // is loud, which is why the fragment is here for DRIFT rather than for
+      // safety. What it actually guards is the quiet version, someone
+      // "simplifying" the marking statement back to its pre-rename shape by
+      // dropping the join and the clause together, which restores exactly the
+      // defect this column was added to fix and looks like a tidy-up.
+      "marking: the projects join the name clause reads from",
+      "FROM reports r JOIN projects p ON p.id = r.project_id",
     ],
     [
       // The READ that turns a stored column into "what drew the delivered
       // file". Dropping `pdf_layout_version` from this SELECT would make the
       // runner compare a real value against `undefined` for ever, and nothing
       // in the suite executes this statement.
-      "post-render read: both halves of the pair come from the row",
-      "SELECT pdf_revision, pdf_layout_version FROM reports WHERE id = ${reportId}",
+      "post-render read: every part of the delivered set comes from the row",
+      "SELECT pdf_revision, pdf_layout_version, pdf_project_name FROM reports WHERE id = ${reportId}",
     ],
     // THE TWO CLAUSES OF THAT PREDICATE, searched in the helpers file where it
     // now lives. They are listed one per entry rather than as one block because
@@ -326,8 +343,19 @@ section("0. the statements here still match the ones the server runs");
       "OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version",
     ],
     [
-      "candidates: the delivered pair the runner compares against",
-      "s.synced_revision AS synced_revision, s.synced_layout_version AS synced_layout_version,",
+      // THE ONE CLAUSE THAT READS OUTSIDE THE REPORT ROW, and the alias is the
+      // whole point. Rewritten as `${reportAlias}.pdf_project_name` it still
+      // compiles, still runs, and asks whether the file we hold matches the
+      // file they hold, which after a rename is true because both are wrong.
+      // Nothing else in this gate or in the suite can tell those two spellings
+      // apart from the outside, because the statement is valid either way and
+      // the only difference is which report never reaches the client.
+      "behind: the jobsite has been renamed since we last sent it",
+      "OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name",
+    ],
+    [
+      "candidates: the delivered set the runner compares against",
+      "s.synced_revision AS synced_revision, s.synced_layout_version AS synced_layout_version, s.synced_project_name AS synced_project_name,",
     ],
     [
       "marking: the epoch is on updated_at, never created_at",
@@ -695,16 +723,18 @@ check(
   String(row.behind_since) === firstAnchor,
 );
 
-// IN SYNC IS NOW A PAIR, NOT A REVISION, and the fixture has to say so.
-// Recording only the revision leaves both renderer columns null against a
-// non-null build, so the third clause fires and the report is correctly still
-// behind. That is the feature working, and it is exactly the state report 25
-// was found in on 2026-08-25: content current, drawn by a superseded renderer,
-// invisible to the old content-only test.
+// IN SYNC IS NOW A SET, NOT A REVISION, and the fixture has to say so.
+// Recording only the revision leaves the renderer and the name columns null
+// against a non-null build and a real jobsite name, so the later clauses fire
+// and the report is correctly still behind. That is the feature working, and
+// the renderer half is exactly the state report 25 was found in on 2026-08-25:
+// content current, drawn by a superseded renderer, invisible to the old
+// content-only test.
 await q(
   `UPDATE report_dropbox_syncs
       SET synced_revision = 1,
           synced_layout_version = $1,
+          synced_project_name = 'Willow Bend',
           behind_since = NULL
     WHERE report_id = 1`,
   [BUILD],
@@ -745,6 +775,75 @@ check(
   "and once the delivery records what drew it, it stays unanchored",
   row.behind_since === null,
 );
+
+// THE NAME AXIS, and its control, in the same shape as the renderer above.
+//
+// This is the whole card: `routes/projects.ts` renames the jobsite and moves
+// nothing on the report row, on purpose, because the revision is an open
+// editor's locking token. So the two clauses above are both false and only a
+// clause reading `projects.name` can ever notice. Nothing under `pnpm test`
+// executes this statement, and the wrong spelling of it,
+// `r.pdf_project_name` instead of `p.name`, is valid SQL that runs clean and
+// silently never anchors.
+await q(`UPDATE projects SET name = 'Willow Bend East' WHERE id = 1`);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "a report under a RENAMED jobsite is anchored, with revision and renderer standing still",
+  row.behind_since !== null,
+);
+
+// THE STORED NAME MUST NOT SATISFY IT. This is the control that separates the
+// two spellings, and it is the only check in this file that can. The file on
+// disk still carries the old name at this point, exactly as it does in
+// production before anything re-renders it, so an implementation comparing the
+// sync row against `reports.pdf_project_name` sees two equal values and leaves
+// the row alone. Both implementations pass the check above; only this one
+// fails the wrong one.
+await q(
+  `UPDATE report_dropbox_syncs SET behind_since = NULL WHERE report_id = 1`,
+);
+await q(`UPDATE reports SET pdf_project_name = 'Willow Bend' WHERE id = 1`);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "and the name on the FILE does not satisfy it; only the live jobsite name does",
+  row.behind_since !== null,
+);
+
+// And it settles once a delivery records the name that actually went out. One
+// upload per rename, not one per tick: without this the sweeper rewrites the
+// general contractor's file every thirty seconds for ever.
+await q(
+  `UPDATE report_dropbox_syncs
+      SET behind_since = NULL,
+          synced_project_name = 'Willow Bend East'
+    WHERE report_id = 1`,
+);
+await q(MARK, [EPOCH]);
+row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
+  .rows[0];
+check(
+  "one rename anchors once: recording the delivered name settles the row",
+  row.behind_since === null,
+);
+
+// RESTORE THE FIXTURE. Every later section in this file was written against a
+// jobsite called 'Willow Bend' and one of them asserts that name comes through
+// the candidate query, so leaving the rename in place fails a check about the
+// folder for a reason that has nothing to do with folders. Both columns go
+// back together: putting the project back without the sync row would leave this
+// report legitimately behind and quietly change what the later sections are
+// measuring.
+await q(`UPDATE projects SET name = 'Willow Bend' WHERE id = 1`);
+await q(
+  `UPDATE report_dropbox_syncs
+      SET synced_project_name = 'Willow Bend', behind_since = NULL
+    WHERE report_id = 1`,
+);
+await q(`UPDATE reports SET pdf_project_name = 'Willow Bend' WHERE id = 1`);
 
 // TWO UNKNOWNS ARE READ AS IN SYNC HERE, deliberately. Both sides null makes
 // `IS DISTINCT FROM` false, so this statement leaves such a row alone. The
@@ -811,17 +910,22 @@ const forceConflict = (guard) =>
 const GUARD = `WHERE report_dropbox_syncs.behind_since IS NULL
                  AND EXISTS (
                        SELECT 1 FROM reports r2
+                        JOIN projects p2 ON p2.id = r2.project_id
                         WHERE r2.id = report_dropbox_syncs.report_id
-                          AND ${behindOn("report_dropbox_syncs", "r2")})`;
+                          AND ${behindOn("report_dropbox_syncs", "r2", "p2")})`;
 
 await q(`UPDATE reports SET revision = 5 WHERE id = 1`);
-// IN SYNC ON BOTH AXES, not just the revision. The delivered renderer has to
-// match the file's as well, or this row is legitimately behind and the guard
-// below would be refusing for the wrong reason while still looking green.
+// IN SYNC ON EVERY AXIS, not just the revision. The delivered renderer has to
+// match the file's, and the delivered name the project's, or this row is
+// legitimately behind and the guard below would be refusing for the wrong
+// reason while still looking green.
 await q(
   `UPDATE report_dropbox_syncs
       SET synced_revision = 5,
           synced_layout_version = $1,
+          synced_project_name = (SELECT p.name FROM projects p
+                                   JOIN reports r ON r.project_id = p.id
+                                  WHERE r.id = 1),
           behind_since = NULL
     WHERE report_id = 1`,
   [BUILD],

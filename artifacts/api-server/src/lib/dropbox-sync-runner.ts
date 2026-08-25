@@ -766,8 +766,13 @@ async function syncOne(
 
     // Re-read AFTER the render, because the render is what would have moved it.
     const stored = await store.readStoredPdfRender(reportId);
+    // Both halves of this condition are the same outcome and always were: no
+    // such report, and a report with no recorded render, are equally "there is
+    // nothing here to describe the bytes we are about to send". Written as one
+    // check on `stored` rather than on the derived revision alone so the reads
+    // below narrow; the behaviour is unchanged.
     const pdfRevision = stored?.pdfRevision ?? null;
-    if (pdfRevision === null) {
+    if (stored === null || pdfRevision === null) {
       return await failTransiently(
         deps,
         candidate,
@@ -798,32 +803,76 @@ async function syncOne(
     // edit landing mid-upload correctly leaves this row behind rather than being
     // recorded as delivered.
 
+    // THE SAME REFUSAL ON THE NAME AXIS, and it is what makes the rename clause
+    // converge instead of looping.
+    //
+    // The eligibility clause asks whether the delivered name differs from the
+    // LIVE jobsite name, while `recordSuccess` records the name the render
+    // actually drew. Those two meet on a render that picked the rename up, and
+    // only on that. If `ensureFreshPdf` handed back a stale file, uploading it
+    // would put the old jobsite name in the client's folder AND record it as
+    // delivered, leaving the row behind on the very next tick: a full render and
+    // a full overwrite of the general contractor's file every thirty seconds,
+    // for ever, with nothing in the logs saying why. That is the same shape as
+    // the two-build fight that killed the renderer clause, arriving through a
+    // different door.
+    //
+    // A null `pdfProjectName` is a render from before that column existed, so
+    // the file on disk genuinely cannot say what is printed on it. It is
+    // refused rather than uploaded: this branch is reachable only for a report
+    // the name clause selected, and uploading an unknown there is how the old
+    // name gets recorded as the new one.
+    //
+    // Not a failure of any kind, so no counter moves, for the same reason the
+    // revision arm gives: the report is contended, not broken.
+    if (stored.pdfProjectName !== candidate.projectName) {
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
+      logger.info(
+        {
+          reportId,
+          renderedProjectName: stored.pdfProjectName,
+          projectName: candidate.projectName,
+        },
+        "skipped a Dropbox sync because the rendered PDF carries an older jobsite name; will retry",
+      );
+      return { kind: "render-race", reportId };
+    }
+
     // NOTHING TO SEND. The pair on disk is the pair already delivered, so the
     // general contractor is holding these exact bytes and uploading would
     // rewrite a document they may already be reading, for no change.
     //
-    // COMPARED AS A PAIR, not one field then the other. Either alone is
+    // COMPARED AS A SET, not one field then the next. Any one alone is
     // satisfiable while the file genuinely differs: a rebuild that only moved
-    // the renderer leaves the revision equal, and one that only moved the
-    // content leaves the renderer equal.
+    // the renderer leaves the revision equal, one that only moved the content
+    // leaves the renderer equal, and a rename moves neither.
     //
-    // BOTH HALVES MUST BE KNOWN. `null === null` is not "the same file", it is
-    // two unknowns, and this branch would turn that into a decision not to
-    // deliver. The delivered copy and the copy on disk can be from two
-    // different builds that both predate the renderer column, because a
-    // download can re-render between two uploads. An unknown falls through to
+    // EVERY OPTIONAL HALF MUST BE KNOWN. `null === null` is not "the same
+    // file", it is two unknowns, and this branch would turn that into a
+    // decision not to deliver. The delivered copy and the copy on disk can be
+    // from two different builds that both predate one of these columns, because
+    // a download can re-render between two uploads. An unknown falls through to
     // the upload, which costs one overwrite and cannot silently withhold a
     // client deliverable. Raised by the red team.
     //
-    // Both sides come from the same two sources every time. The delivered half
-    // is on the candidate row, read in the same statement that selected it; the
-    // disk half is the post-render read above. Neither is `PDF_LAYOUT_VERSION`,
-    // because the question is what the two FILES are, not what this process
-    // would draw.
+    // THE NAME AXIS HAD TO JOIN THIS TEST, not just the eligibility clause. A
+    // rename moves neither the revision nor the renderer, so with the name left
+    // out of this comparison a renamed report is selected, re-rendered with the
+    // corrected cover, and then declared already delivered on the strength of
+    // the two axes that did not move. The clause would have been live and the
+    // upload would never have happened.
+    //
+    // Every side comes from the same two sources. The delivered halves are on
+    // the candidate row, read in the same statement that selected it; the disk
+    // halves are the post-render read above. None of them is
+    // `PDF_LAYOUT_VERSION` or the live project name, because the question is
+    // what the two FILES are, not what this process would draw.
     if (
       pdfRevision === candidate.syncedRevision &&
       stored?.pdfLayoutVersion != null &&
-      stored.pdfLayoutVersion === candidate.syncedLayoutVersion
+      stored.pdfLayoutVersion === candidate.syncedLayoutVersion &&
+      stored.pdfProjectName != null &&
+      stored.pdfProjectName === candidate.syncedProjectName
     ) {
       await store.recordNothingToSend(reportId);
       // A landed write, so it clears the un-recorded-failure counter for the
@@ -897,6 +946,7 @@ async function syncOne(
       reportId,
       pdfRevision,
       stored?.pdfLayoutVersion ?? null,
+      stored?.pdfProjectName ?? null,
     );
     // A landed write, so it clears the un-recorded-failure counter for the same
     // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
