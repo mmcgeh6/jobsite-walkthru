@@ -135,10 +135,16 @@ export function deriveDropboxSyncStatus(
     return { state: "excluded", syncedAt, hasStaleCopy, nextAttemptAt: null };
   }
 
-  // Checked BEFORE the up-to-date comparison, and the order is load-bearing in
-  // one direction only: a dead-lettered report is by definition behind, so the
-  // two cannot both be true, but putting `synced` first would rely on that
-  // invariant holding rather than stating it.
+  // Checked BEFORE the up-to-date comparison, and the order is now load-bearing
+  // in both directions rather than one.
+  //
+  // It used to say a dead-lettered report is by definition behind, so the two
+  // could not both be true, and that stopped being true when the sweeper gained
+  // a second reason to consider a report behind. A report can now be behind on
+  // the RENDERER while `synced_revision` equals `revision`, so both branches can
+  // match one row and this order is what decides. `stuck` first is still the
+  // right answer: a report nothing will pick up again is the more urgent thing
+  // to say.
   if (row && row.permanentFailures >= MAX_PERMANENT_SYNC_FAILURES) {
     return {
       state: "stuck",
@@ -150,6 +156,19 @@ export function deriveDropboxSyncStatus(
     };
   }
 
+  // THIS ANSWERS ABOUT THE CONTENT ONLY, and the sweeper now asks a wider
+  // question. Since the delivery clause landed, a report is also behind when the
+  // renderer that drew the file on disk differs from the one recorded against
+  // the copy the client holds, which happens when a download rebuilds a report
+  // after a renderer change. This function is not given either value, so for
+  // that case it says `synced` while the sweeper has the report queued.
+  //
+  // Bounded rather than permanent: the window closes on the tick that delivers,
+  // so it is the quiet period plus one tick, and the row is genuinely in sync
+  // afterwards. Widening this means carrying `reports.pdf_layout_version` into
+  // three route selects and through this signature, which is its own card. What
+  // is NOT acceptable is leaving the difference unstated, because a reader would
+  // otherwise take `synced` to mean what the sweeper means by it.
   if (syncedRevision === reportRevision) {
     return {
       state: "synced",

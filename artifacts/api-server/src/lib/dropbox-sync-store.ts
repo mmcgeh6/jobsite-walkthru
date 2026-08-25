@@ -8,12 +8,14 @@ import {
 import {
   candidateBatchNow,
   mapCandidateRow,
+  nullableText,
   nullableWholeNumber,
 } from "./dropbox-sync-row";
 import {
   DB_NOW_EPOCH_MS,
   DB_NOW_NAIVE,
   epochMs,
+  reportIsBehind,
   retryAfterFromDbNow,
   assertRecoveryBounds,
 } from "./dropbox-sync-sql";
@@ -152,6 +154,17 @@ export interface SyncCandidate {
   projectName: string;
   permanentFailures: number;
   transientFailures: number;
+  /**
+   * What the client currently holds, as a PAIR: the revision that was uploaded
+   * and the renderer that drew it. Both null before the first delivery.
+   *
+   * Carried on the candidate rather than re-read after the render because the
+   * render cannot change them. Only an upload can, and the runner compares this
+   * pair against what the render left on disk to decide whether there is
+   * anything worth sending at all.
+   */
+  syncedRevision: number | null;
+  syncedLayoutVersion: string | null;
 }
 
 export interface SyncCandidateBatch {
@@ -174,9 +187,14 @@ export interface DropboxSyncStore {
   markReportsBehind(epoch: Date): Promise<number>;
   listCandidates(epoch: Date, limit: number): Promise<SyncCandidateBatch>;
   claim(reportId: number, leaseSeconds: number): Promise<boolean>;
-  readPdfRevision(reportId: number): Promise<number | null>;
+  readStoredPdfRender(reportId: number): Promise<StoredPdfRender | null>;
   recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
-  recordSuccess(reportId: number, syncedRevision: number): Promise<void>;
+  recordSuccess(
+    reportId: number,
+    syncedRevision: number,
+    syncedLayoutVersion: string | null,
+  ): Promise<void>;
+  recordNothingToSend(reportId: number): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
   deadLetter(reportId: number, message: string): Promise<void>;
   /**
@@ -257,26 +275,27 @@ export interface DropboxSyncStore {
  * that the unguarded version reproduces the bug. `pnpm run test` cannot reach
  * any of this.
  *
- * KNOWN GAP, and deliberately left open. "Behind" here means the CONTENT has
- * moved since the last push, and says nothing about the RENDERER. Since card
- * 86bbat1q6 a download rebuilds a PDF when the drawing code has changed even
- * though `revision` stood still (see ensure-fresh-pdf's isFresh), and this
- * statement will not notice: a report already delivered at revision 4 stays
- * `synced_revision = 4`, so the improved rendering reaches the app and the
- * download route and never reaches the client's Dropbox folder.
+ * THE GAP THIS PARAGRAPH USED TO DESCRIBE IS CLOSED. It said that "behind"
+ * meant the CONTENT had moved and said nothing about the RENDERER, so a report
+ * already delivered at revision 4 stayed `synced_revision = 4` and an improved
+ * rendering reached the app and the download route and never reached the
+ * client's Dropbox folder. It was live from 2026-08-11 and it was not
+ * theoretical: on 2026-08-25 report 25 sat in the general contractor's folder
+ * drawn by the previous renderer, with `synced_revision = revision`, and nothing
+ * in the system would ever have corrected it.
  *
- * THE GAP IS LIVE. This paragraph used to close with "this sweeper is not
- * wired into `index.ts` yet, so today the gap has no consequence"; it is wired
- * (`index.ts:99`) and has been ticking in production since 2026-08-11, so a
- * renderer improvement reaches the app and the download route and silently
- * never reaches the general contractor's folder.
+ * `reportIsBehind` is now the whole test, in all three places that ask it, and
+ * its docblock carries the reasoning. What is worth keeping HERE is the shape of
+ * the ON CONFLICT arm, which changed to accommodate it: it used to compare one
+ * scalar against a correlated subquery, and three clauses that way would be
+ * three subqueries drifting independently. `EXISTS` over the same joined row
+ * lets both arms of this statement ask the identical question.
  *
- * Not fixed here because the fix is a second column on this table plus the same
- * comparison in three statements plus its own entries in the gate's fragment
- * list. Closing it means recording the layout version alongside
- * `synced_revision` and comparing both. Stated here rather than in a card alone
- * because this comment is what the person writing that statement will actually
- * be reading.
+ * The two arms must agree, and nothing but that shared fragment makes them. An
+ * INSERT arm that is looser than the UPDATE arm marks a report behind that the
+ * conflict path then refuses to re-mark, so the report's anchor depends on
+ * whether a row happened to exist, which is the sort of difference that shows up
+ * as one report syncing late a month later.
  */
 async function markReportsBehind(epoch: Date): Promise<number> {
   const result = await db.execute(sql`
@@ -284,16 +303,17 @@ async function markReportsBehind(epoch: Date): Promise<number> {
     SELECT r.id, ${DB_NOW_NAIVE}, ${DB_NOW_NAIVE}
       FROM reports r
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE coalesce(s.synced_revision, -1) <> r.revision
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
        SET behind_since = coalesce(report_dropbox_syncs.behind_since, ${DB_NOW_NAIVE}),
            updated_at   = ${DB_NOW_NAIVE}
      WHERE report_dropbox_syncs.behind_since IS NULL
-       AND coalesce(report_dropbox_syncs.synced_revision, -1) <> (
-             SELECT r2.revision FROM reports r2
-              WHERE r2.id = report_dropbox_syncs.report_id)
+       AND EXISTS (
+             SELECT 1 FROM reports r2
+              WHERE r2.id = report_dropbox_syncs.report_id
+                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"))})
   `);
   return result.rowCount ?? 0;
 }
@@ -327,11 +347,13 @@ async function listCandidates(
            r.project_id AS project_id,
            ${epochMs(sql.raw("r.updated_at"))}    AS report_updated_at_ms,
            p.name       AS project_name,
+           s.synced_revision                     AS synced_revision,
+           s.synced_layout_version               AS synced_layout_version,
            ${DB_NOW_EPOCH_MS}                    AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE coalesce(s.synced_revision, -1) <> r.revision
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
@@ -400,20 +422,37 @@ async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
   return (result.rowCount ?? 0) > 0;
 }
 
+interface StoredPdfRenderShape {
+  pdfRevision: number | null;
+  pdfLayoutVersion: string | null;
+}
+export type StoredPdfRender = StoredPdfRenderShape;
+
 /**
- * Which revision the file currently on disk was rendered from.
+ * WHAT THE FILE ON DISK ACTUALLY IS: which revision it was drawn from, and
+ * which build of the renderer drew it.
  *
  * Read AFTER `ensureFreshPdf` returns, never from the candidate row, because the
- * render is the thing that would have moved it. This is the value that gets
- * recorded as `synced_revision`, and reading it separately is what makes the
- * difference between "the file we uploaded" and "what the report said when we
- * picked it up" visible instead of assumed.
+ * render is the thing that would have moved both. These are the values recorded
+ * as `synced_revision` and `synced_layout_version`, and reading them separately
+ * is what makes the difference between "the file we uploaded" and "what the
+ * report said when we picked it up" visible instead of assumed.
  *
- * Null means no render has ever completed for this report.
+ * The two travel together because they describe one file and are compared as
+ * one pair. Reading the renderer from `PDF_LAYOUT_VERSION` instead would be the
+ * mistake this whole change exists to avoid: a render that was DECLINED leaves
+ * the old file in place, so the running build is not what drew it, and recording
+ * the constant would tell the row the client holds a rendering that was never
+ * sent.
+ *
+ * `pdfRevision` null means no render has ever completed. `pdfLayoutVersion` null
+ * means either that, or a render from before the column existed.
  */
-async function readPdfRevision(reportId: number): Promise<number | null> {
+async function readStoredPdfRender(
+  reportId: number,
+): Promise<StoredPdfRender | null> {
   const result = await db.execute(sql`
-    SELECT pdf_revision FROM reports WHERE id = ${reportId}
+    SELECT pdf_revision, pdf_layout_version FROM reports WHERE id = ${reportId}
   `);
   const row = (result.rows as Array<Record<string, unknown>>)[0];
   // No row means no such report. `undefined` INSIDE a row means the column is
@@ -424,7 +463,13 @@ async function readPdfRevision(reportId: number): Promise<number | null> {
   // silent starvation the rest of this file was just rewritten to make loud,
   // so this last raw read converts rather than coerces too.
   if (!row) return null;
-  return nullableWholeNumber(row["pdf_revision"], "pdf_revision");
+  return {
+    pdfRevision: nullableWholeNumber(row["pdf_revision"], "pdf_revision"),
+    pdfLayoutVersion: nullableText(
+      row["pdf_layout_version"],
+      "pdf_layout_version",
+    ),
+  };
 }
 
 /**
@@ -473,17 +518,76 @@ async function recordDropboxPath(
 async function recordSuccess(
   reportId: number,
   syncedRevision: number,
+  syncedLayoutVersion: string | null,
 ): Promise<void> {
   await db
     .update(reportDropboxSyncsTable)
     .set({
       syncedRevision,
+      // What DREW the bytes that were uploaded, from the same post-render read
+      // that supplied the revision. Never `PDF_LAYOUT_VERSION`: a declined
+      // rebuild uploads the older file, and stamping this process's constant
+      // would record a rendering the general contractor was never sent.
+      syncedLayoutVersion,
       syncedAt: new Date(),
       behindSince: null,
       retryAfter: null,
       permanentFailures: 0,
       transientFailures: 0,
       lastError: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * The render produced nothing the client does not already have, so release the
+ * lease and record NOTHING.
+ *
+ * Reachable when the delivery clause selects a report whose rebuild then lands
+ * on the same pair the client already holds: a report whose stored renderer was
+ * unknown, re-rendered into the value that was delivered. Uploading would
+ * rewrite a document a general contractor may already be reading, for no
+ * change.
+ *
+ * NO DURABLE MEMO, and an earlier version of this had one. It existed to make a
+ * third eligibility clause converge, comparing the stored renderer against this
+ * process's own constant; that clause was removed before shipping because two
+ * builds overlapping during a deploy would alternate uploads with it, and the
+ * memo went with it. Without that clause there is nothing to converge: the
+ * delivery clause is false the moment this path is reached, because the two
+ * sides being equal is the very thing that brought us here.
+ *
+ * THE ANCHOR GOES, THOUGH. This write ends the report's behind-life, and
+ * `markReportsBehind` only ever offers rows whose `behind_since IS NULL`, so an
+ * anchor left standing survives for ever. On the report's next real edit the
+ * ceiling rule measures against it, fires on the first tick, skips the quiet
+ * period entirely, and pushes a half-edited document to the general contractor.
+ * That is verbatim the hazard the marking statement's guard exists to close,
+ * and this path reached it from a direction that guard cannot see. Two
+ * reviewers found it independently.
+ *
+ * NOT A FAILURE, so no counter moves. Nothing went wrong: the sweeper asked
+ * whether it had anything to send and the honest answer was no.
+ */
+async function recordNothingToSend(reportId: number): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      retryAfter: null,
+      behindSince: null,
+      // The behind-life ends here, so the next one starts clean, and this is
+      // the counter's own documented reset policy applied to a resolution that
+      // is not a delivery. Left standing it does two things, both wrong on a
+      // life in which nothing failed: `dropbox-sync-state.ts` reads any
+      // non-zero value as `retrying` and tells a project manager a delivery is
+      // being retried, and the backoff curve resumes mid-exponent on the first
+      // real failure of the NEXT life.
+      //
+      // Not a claim that Dropbox is healthy, which is what `recordSuccess`
+      // means by clearing it. Nothing was sent here, so nothing was learned
+      // about Dropbox. What ended is the life the counter was counting.
+      transientFailures: 0,
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
@@ -722,9 +826,10 @@ export const dropboxSyncStore: DropboxSyncStore = {
   markReportsBehind,
   listCandidates,
   claim,
-  readPdfRevision,
+  readStoredPdfRender,
   recordDropboxPath,
   recordSuccess,
+  recordNothingToSend,
   recordPermanentFailure,
   deadLetter,
   recordTransientFailure,

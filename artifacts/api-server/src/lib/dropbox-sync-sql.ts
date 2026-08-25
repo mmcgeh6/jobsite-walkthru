@@ -46,6 +46,73 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
   sql`(EXTRACT(EPOCH FROM (${column} AT TIME ZONE 'UTC')) * 1000)`;
 
 /**
+ * IS OUR COPY OF THIS REPORT DIFFERENT FROM THE ONE THE CLIENT HOLDS?
+ *
+ * The one predicate that decides what reaches the client, in one place, because
+ * it appears in three statements: the marking statement's SELECT, that same
+ * statement's `ON CONFLICT DO UPDATE ... WHERE`, and `listCandidates`. Three
+ * hand written copies of a condition is three chances for one of them to drift,
+ * and a copy that drifts LOOSE uploads mid-edit while a copy that drifts TIGHT
+ * starves a report silently. It is here rather than in the store for this
+ * module's stated reason: `dropbox-sync-sql.test.ts` renders it through the real
+ * dialect and pins the text, and nothing in `pnpm run test` can import the
+ * store.
+ *
+ * Two independent reasons, and neither implies the other:
+ *
+ *  1. THE CONTENT MOVED. The original test, and the only one there used to be.
+ *
+ *  2. OUR FILE IS NOT THE FILE THEY HAVE. Delivered revision or delivered
+ *     renderer differs from what is on disk now. This is the half that was
+ *     missing, and its absence was not theoretical: `reports.pdf_layout_version`
+ *     moves when a DOWNLOAD rebuilds a report after a renderer change, with
+ *     `revision` standing still, so the improved file sat on our disk while the
+ *     row said the client was up to date. Recording what actually went out is
+ *     what makes the comparison possible at all.
+ *
+ * `IS DISTINCT FROM`, never `<>`. Every column named here is nullable and `NULL
+ * <> 'anything'` is UNKNOWN, which a WHERE clause treats as false: plain
+ * inequality would miss every transition into or out of null, which is to say
+ * the entire existing population on the deploy that adds the column.
+ *
+ * WHAT THIS DELIBERATELY DOES NOT ASK, and why the third clause was pulled
+ * before it ever shipped.
+ *
+ * The obvious next question is "could our file be BETTER", comparing
+ * `reports.pdf_layout_version` against this process's own `PDF_LAYOUT_VERSION`
+ * so that a renderer improvement reaches the client without waiting for someone
+ * to open the report. That clause was written, reviewed, and removed, and the
+ * reason is worth keeping because it will occur to the next person too.
+ *
+ * For a few minutes of every deploy TWO PROCESSES RUN, on different builds,
+ * ticking this predicate every thirty seconds against one database. `isFresh`
+ * in `ensure-fresh-pdf.ts` is exact equality against the running build's
+ * constant, so each process considers the OTHER's rendering stale. With that
+ * clause live: the new build renders and uploads, the old build sees a digest
+ * that is not its own, re-renders the file back down, uploads the older
+ * drawing, and the two alternate a full render and a full overwrite of the
+ * general contractor's file on every tick until the old process exits. Found
+ * independently by two reviewers in the same pass.
+ *
+ * `ensure-fresh-pdf.ts` accepts the same two-build disagreement on the download
+ * path, and its written argument for accepting it rests on the sweeper not
+ * being able to see a renderer change. That clause would have made that
+ * argument false.
+ *
+ * A digest of the renderer's source cannot be ORDERED, so neither process can
+ * tell "improve" from "revert". Closing that gap needs a fence deciding which
+ * build may act, which is its own piece of work rather than a third clause
+ * here.
+ */
+export const reportIsBehind = (
+  syncAlias: ReturnType<typeof sql.raw>,
+  reportAlias: ReturnType<typeof sql.raw>,
+) => sql`(
+       coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
+    OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+  )`;
+
+/**
  * The largest wait this module will accept, as a TYPE GUARD rather than policy.
  *
  * The callers own the backoff curve and its thirty minute ceiling, and both of

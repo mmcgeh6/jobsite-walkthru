@@ -5,6 +5,7 @@ import {
   DB_NOW_EPOCH_MS,
   DB_NOW_NAIVE,
   epochMs,
+  reportIsBehind,
   MAX_RETRY_AFTER_MS,
   retryAfterFromDbNow,
   assertRecoveryBounds,
@@ -178,5 +179,50 @@ describe("assertRecoveryBounds", () => {
       /lease seconds, got -7/,
     );
     expect(() => assertRecoveryBounds(300, -7)).toThrow(/row limit, got -7/);
+  });
+});
+
+describe("reportIsBehind", () => {
+  const rendered = () => render(reportIsBehind(sql.raw("s"), sql.raw("r")));
+
+  it("renders two independent reasons, aliased", () => {
+    const { sql: text, params } = rendered();
+
+    // THE WHOLE STATEMENT, for the reason this file's header gives. The three
+    // clauses each have exactly one correct spelling, and every plausible
+    // rewrite of them is invisible to a substring check: OR becoming AND
+    // narrows the test to the intersection and starves reports silently, and
+    // `IS DISTINCT FROM` becoming `<>` makes every comparison against a null
+    // UNKNOWN, which a WHERE clause treats as false. Both of those are a
+    // deliverable that stops reaching a general contractor with nothing in the
+    // logs, which is the failure mode this module was rewritten to make loud.
+    expect(text.replace(/\s+/g, " ").trim()).toBe(
+      "( coalesce(s.synced_revision, -1) <> r.revision " +
+        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version )",
+    );
+    // NO PARAMETERS, and that is the assertion that pins the removed clause
+    // out. The third clause compared the stored renderer against this
+    // process's own constant, which is what made two builds overlapping during
+    // a deploy alternate uploads into the client's folder. A parameter
+    // appearing here means it came back.
+    expect(params).toEqual([]);
+  });
+
+  it("takes both aliases from its arguments, so the two arms can differ", () => {
+    // The marking statement asks this question twice about the same row under
+    // two different names: `s` joined to `r` in the INSERT arm, and the bare
+    // table name correlated to `r2` inside the ON CONFLICT arm. A fragment that
+    // hardcoded either alias would render one arm invalid rather than wrong,
+    // which is at least loud, but a fragment that hardcoded the TABLE would
+    // render both arms valid and make the ON CONFLICT arm ask about a
+    // different row than the one it is updating.
+    const { sql: text } = render(
+      reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2")),
+    );
+
+    expect(text).toContain("report_dropbox_syncs.synced_layout_version");
+    expect(text).toContain("r2.pdf_layout_version");
+    expect(text).not.toContain(" s.");
+    expect(text).not.toContain(" r.");
   });
 });

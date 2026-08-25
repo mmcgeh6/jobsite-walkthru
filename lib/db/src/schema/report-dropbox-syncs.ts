@@ -51,7 +51,39 @@ export const reportDropboxSyncsTable = pgTable(
     syncedRevision: integer("synced_revision"),
     syncedAt: timestamp("synced_at"),
 
-    // The first tick that observed this report behind. Cleared on success.
+    // Which build of the renderer drew the file that is in Dropbox right now.
+    //
+    // `synced_revision` answers "what did the report SAY when we uploaded it".
+    // This answers "what DREW the thing we uploaded", and the two are
+    // independent: `reports.pdf_layout_version` moves on a renderer change with
+    // the revision standing still, which is the whole reason that column exists.
+    // Without this one the sweeper's only test is the content test, so a
+    // renderer improvement reaches the app and the download route and NEVER
+    // reaches the general contractor. Measured on 2026-08-25: report 25 was
+    // delivered drawn by the previous renderer and `synced_revision = revision`,
+    // so nothing in the system would ever have corrected it.
+    //
+    // Written from the same post-render read that supplies `synced_revision`,
+    // never from this process's own `PDF_LAYOUT_VERSION`. THAT DISTINCTION IS
+    // THE COLUMN'S WHOLE VALUE. Recording the running build would make the row
+    // say the client holds a rendering that was never sent to them, which is
+    // the same lie in the opposite direction from the bug above. What is
+    // recorded is what was uploaded.
+    //
+    // NULL means the renderer that drew the delivered file is unknown: no
+    // upload yet, or an upload that predates this column. Both are read as
+    // "not in sync" by the eligibility clause, which is correct, and costs one
+    // redundant overwrite per already-delivered report on the deploy that adds
+    // it. There were two.
+    syncedLayoutVersion: text("synced_layout_version"),
+
+    // The first tick that observed this report behind. Cleared by whatever ENDS
+    // that behind-life, which is a delivery or a sweep that found nothing worth
+    // delivering. It used to say "cleared on success", and that was accurate
+    // until the second terminal outcome existed: an anchor surviving one of
+    // them is read by the ceiling rule on the report's NEXT life and fires it
+    // instantly, which skips the quiet period and pushes a half-edited document
+    // to the general contractor.
     //
     // THIS COLUMN IS THE ANTI-STARVATION CEILING, and three designs died before
     // it existed. A PM correcting a report more often than the quiet period

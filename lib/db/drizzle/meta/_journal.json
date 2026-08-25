@@ -120,6 +120,13 @@
       "when": 1787591783229,
       "tag": "0016_screenshot_rotation",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1787638756295,
+      "tag": "0017_dropbox_delivered_renderer",
+      "breakpoints": true
     }
   ]
 }

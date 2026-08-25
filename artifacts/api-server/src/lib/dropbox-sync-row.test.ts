@@ -145,6 +145,8 @@ describe("mapCandidateRow", () => {
     project_name: "Willow Bend",
     permanent_failures: 0,
     transient_failures: 0,
+    synced_revision: 12,
+    synced_layout_version: "renderer-that-drew-the-delivered-file",
   };
 
   it("converts both timestamps to the instants they name", () => {
@@ -179,7 +181,42 @@ describe("mapCandidateRow", () => {
       projectName: "Willow Bend",
       permanentFailures: 0,
       transientFailures: 0,
+      syncedRevision: 12,
+      syncedLayoutVersion: "renderer-that-drew-the-delivered-file",
     });
+  });
+
+  it("carries a never-delivered pair through as two nulls, not as undefined", () => {
+    // The state every report is in before its first upload, and the state EVERY
+    // report was in on the deploy that added these columns. The runner compares
+    // this pair against the post-render read to decide there is nothing worth
+    // sending, so a null arriving as `undefined` would compare equal to nothing
+    // and make every report look like it had something new. `toMatchObject`
+    // cannot see this: it passes on a missing key, which is exactly the shape
+    // being ruled out here.
+    const mapped = mapCandidateRow({
+      ...row,
+      synced_revision: null,
+      synced_layout_version: null,
+    });
+    expect(mapped.syncedRevision).toBe(null);
+    expect(mapped.syncedLayoutVersion).toBe(null);
+    expect("syncedLayoutVersion" in mapped).toBe(true);
+  });
+
+  it("throws when the statement stops selecting the delivered pair", () => {
+    // A dropped alias is not a null, and the difference decides what reaches
+    // the client. Read as "nothing delivered" it would upload on every tick for
+    // ever; read as a throw it stops the tick and says which column went.
+    for (const column of ["synced_revision", "synced_layout_version"]) {
+      // Deleted from a copy rather than destructured out with a computed key,
+      // which TypeScript refuses on an object literal with no index signature.
+      const withoutColumn: Record<string, unknown> = { ...row };
+      delete withoutColumn[column];
+      expect(() => mapCandidateRow(withoutColumn)).toThrow(
+        new RegExp(`${column} was not in the row at all`),
+      );
+    }
   });
 
   it("allows a null anchor, because the runner reports that case", () => {
@@ -267,6 +304,8 @@ describe("columns that are not timestamps", () => {
     project_name: "Willow Bend",
     permanent_failures: 0,
     transient_failures: 0,
+    synced_revision: null,
+    synced_layout_version: null,
   };
 
   it("refuses a missing id instead of carrying NaN into the claim", () => {
@@ -314,6 +353,8 @@ describe("whole-number columns get the same plain-decimal rule", () => {
     project_name: "Willow Bend",
     permanent_failures: 0,
     transient_failures: 0,
+    synced_revision: null,
+    synced_layout_version: null,
   };
 
   it.each(["", "   ", "0x10", "1e3", "1.5"])(

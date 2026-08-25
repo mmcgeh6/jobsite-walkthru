@@ -426,6 +426,16 @@ export type SyncTickResult =
   | { kind: "raced"; reportId: number }
   | { kind: "synced"; reportId: number; syncedRevision: number }
   | { kind: "render-race"; reportId: number }
+  /**
+   * The file on disk is the file already delivered. Not a failure, and not a
+   * race.
+   *
+   * Reachable through the delivery clause: the report was selected because the
+   * pair recorded against it differed from the pair on disk, and the rebuild
+   * then landed on the recorded pair. Uploading would rewrite a document a
+   * general contractor may already be holding, for no change.
+   */
+  | { kind: "nothing-newer"; reportId: number }
   | {
       kind: "failed";
       reportId: number;
@@ -755,7 +765,8 @@ async function syncOne(
     }
 
     // Re-read AFTER the render, because the render is what would have moved it.
-    const pdfRevision = await store.readPdfRevision(reportId);
+    const stored = await store.readStoredPdfRender(reportId);
+    const pdfRevision = stored?.pdfRevision ?? null;
     if (pdfRevision === null) {
       return await failTransiently(
         deps,
@@ -786,6 +797,50 @@ async function syncOne(
     // disk, never `candidate.reportRevision` and never a fresh read of it, so an
     // edit landing mid-upload correctly leaves this row behind rather than being
     // recorded as delivered.
+
+    // NOTHING TO SEND. The pair on disk is the pair already delivered, so the
+    // general contractor is holding these exact bytes and uploading would
+    // rewrite a document they may already be reading, for no change.
+    //
+    // COMPARED AS A PAIR, not one field then the other. Either alone is
+    // satisfiable while the file genuinely differs: a rebuild that only moved
+    // the renderer leaves the revision equal, and one that only moved the
+    // content leaves the renderer equal.
+    //
+    // BOTH HALVES MUST BE KNOWN. `null === null` is not "the same file", it is
+    // two unknowns, and this branch would turn that into a decision not to
+    // deliver. The delivered copy and the copy on disk can be from two
+    // different builds that both predate the renderer column, because a
+    // download can re-render between two uploads. An unknown falls through to
+    // the upload, which costs one overwrite and cannot silently withhold a
+    // client deliverable. Raised by the red team.
+    //
+    // Both sides come from the same two sources every time. The delivered half
+    // is on the candidate row, read in the same statement that selected it; the
+    // disk half is the post-render read above. Neither is `PDF_LAYOUT_VERSION`,
+    // because the question is what the two FILES are, not what this process
+    // would draw.
+    if (
+      pdfRevision === candidate.syncedRevision &&
+      stored?.pdfLayoutVersion != null &&
+      stored.pdfLayoutVersion === candidate.syncedLayoutVersion
+    ) {
+      await store.recordNothingToSend(reportId);
+      // A landed write, so it clears the un-recorded-failure counter for the
+      // same reason the success and failure paths do. See
+      // `noteRowAcceptedAWrite`: the rule is that any write this row accepts
+      // proves the row accepts writes, not that the write was a delivery.
+      noteRowAcceptedAWrite(reportId);
+      logger.info(
+        {
+          reportId,
+          pdfRevision,
+          layoutVersion: stored.pdfLayoutVersion,
+        },
+        "skipped a Dropbox sync because the delivered file is the file on disk",
+      );
+      return { kind: "nothing-newer", reportId };
+    }
 
     const bytes = await deps.pdfSizeBytes(localPath);
     const maxBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
@@ -833,7 +888,16 @@ async function syncOne(
       clearTimeout(timer);
     }
 
-    await store.recordSuccess(reportId, pdfRevision);
+    // The renderer that drew the bytes just uploaded, from the same post-render
+    // read that supplied the revision, never this process's own constant. A
+    // declined rebuild uploads the OLDER file, so stamping the running build
+    // would record a rendering the general contractor was never sent, and the
+    // next renderer improvement would then be suppressed as already delivered.
+    await store.recordSuccess(
+      reportId,
+      pdfRevision,
+      stored?.pdfLayoutVersion ?? null,
+    );
     // A landed write, so it clears the un-recorded-failure counter for the same
     // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
     noteRowAcceptedAWrite(reportId);
