@@ -191,6 +191,31 @@ describe("a finding with no picture in the PDF", () => {
   });
 
   /**
+   * THE OTHER REASON, ON THE OUTCOME rather than in the message.
+   *
+   * The first test in this file asserts the WORDING for an absent file, and the
+   * caller does not read wording. Measured: making the renderer stamp every
+   * omission "unreadable" passed the whole suite, because the only assertion on
+   * the reason field was the unreadable one. The two consumers are different
+   * readers and both need pinning.
+   */
+  it("reports an ABSENT screenshot as missing, not as unreadable", async () => {
+    const absent = path.join(tmpDir, "never-extracted.jpg");
+
+    const outcome = await generatePdf(
+      {
+        ...baseDocument,
+        findings: [{ ...baseDocument.findings[0]!, screenshotPath: absent }],
+      },
+      path.join(tmpDir, "absent-outcome.pdf"),
+    );
+
+    expect(outcome.omittedPhotos).toEqual([
+      { findingOrder: 1, path: absent, reason: "missing" },
+    ]);
+  });
+
+  /**
    * The control for the one above. Without it, a marker check that refused
    * EVERY picture would pass every assertion in this file, and the feature
    * would be "no report ever has a photograph" wearing a disguise.

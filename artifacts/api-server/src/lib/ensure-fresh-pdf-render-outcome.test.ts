@@ -267,6 +267,35 @@ describe("the rebuild guard, against the real renderer", () => {
   });
 
   /**
+   * THE MEMO IS NOT TRUSTED ON ITS OWN. It says "the stored file was better",
+   * which is a claim about two things, and one of them can vanish.
+   *
+   * Measured as a survivor before this existed: returning `state.pdfPath`
+   * straight from the memo, without re-checking that the file is still there,
+   * passed everything. That mutant hands the download route a path to a file
+   * that is gone, on a report that then never renders again for the life of the
+   * process.
+   */
+  it("renders again if the stored file vanishes after a decline", async () => {
+    rendererOnlyStaleness();
+    documentFindings = [{ screenshotPath: writeWhole("frame_1.jpg") }];
+    // Decline first, on a truncated picture, so the memo is set.
+    documentFindings = [{ screenshotPath: writeTruncated("frame_1.jpg") }];
+    await ensureFreshPdf(5);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(STORED_BYTES);
+
+    // Now the stored file goes, and the picture is repaired in the same breath.
+    fs.rmSync(storedPath, { force: true });
+    documentFindings = [{ screenshotPath: writeWhole("frame_1.jpg") }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(fs.existsSync(storedPath)).toBe(true);
+    expect(fs.readFileSync(storedPath).subarray(0, 4).toString()).toBe("%PDF");
+  });
+
+  /**
    * And it stops being remembered the moment the answer could differ. A content
    * edit is the case the decline never applied to anyway, so the memo must not
    * be what keeps the edit out of the document.
