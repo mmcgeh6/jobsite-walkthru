@@ -456,7 +456,8 @@ export interface DropboxSyncConfig {
    * bound directly rather than staging three inert reports to observe it, which
    * would make the test about the fixture instead of about the bound.
    *
-   * Refused below zero and at zero, see `maxAttemptsOf`.
+   * Must be an integer from 1 to `SYNC_CANDIDATE_WINDOW`; anything else throws.
+   * See `maxAttemptsOf` for why both ends are refused rather than clamped.
    */
   maxAttemptsPerTick?: number;
   maxPdfBytes?: number;
@@ -655,11 +656,17 @@ export async function runDropboxSyncTick(
   // local set is here at all when the query already excludes them.
   const attempted = new Set<number>();
   // The outcome of the last attempt made, or null while none has been made.
-  // Both are reachable at every return below, which is what keeps the `??`
-  // expressions honest rather than decorative: on the first pass this is null
-  // and the tick reports what the QUERY found, and on a later pass it is an
-  // attempt's own result and reporting `idle` would be a lie about a tick that
-  // did work.
+  //
+  // TWO of the three `??` expressions below are live and one is not, and the
+  // difference is worth stating rather than leaving a reader to trust all
+  // three. The empty-window return and the first pass's no-eligible return are
+  // both reachable on either side: on the first pass this is null and the tick
+  // reports what the QUERY found, and on a later pass it is an attempt's own
+  // result, where reporting `idle` or `deferred` would be a lie about a tick
+  // that did work. The third, on the `attempt > 1` return, can only be reached
+  // after an attempt assigned this, so its right-hand side is unreachable and
+  // exists to satisfy the compiler. It is labelled there. Do not read it as a
+  // guard, and do not go looking for the test that kills it.
   let last: SyncTickResult | null = null;
 
   for (let attempt = 1; ; attempt += 1) {
@@ -784,6 +791,12 @@ export async function runDropboxSyncTick(
         // Nothing to say. The population this read describes is one this tick
         // narrowed itself, so neither diagnostic below would be about the
         // world.
+        //
+        // `last` IS SET HERE, always: a second pass exists only after an
+        // attempt assigned it. The alternative is unreachable and is written
+        // only because the compiler cannot see that. Raised by a review bot,
+        // which is the right instinct in a file that deletes dead guards; this
+        // one cannot be deleted, so it is named instead.
         return last ?? { kind: "deferred", candidates: candidates.length };
       }
       if (quarantined >= candidates.length) {

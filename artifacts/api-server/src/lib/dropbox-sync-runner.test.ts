@@ -2654,21 +2654,34 @@ describe("the attempt bound", () => {
     // reason correctly, and the poller's stall detector only fires on a tick
     // that never SETTLES, which these do, promptly.
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const BOUND = 2;
+    const candidates = fourCandidates();
     const h = makeHarness({
-      candidates: fourCandidates(),
-      config: { maxAttemptsPerTick: 2 },
+      candidates,
+      config: { maxAttemptsPerTick: BOUND },
     });
     fourRaced(h);
 
     await runDropboxSyncTick(h.deps);
 
-    // TWO, and the field is named for what it counts. The final read excludes
+    // DERIVED FROM THE FIXTURE, not written down. `fourCandidates` sizes itself
+    // from `SYNC_MAX_ATTEMPTS_PER_TICK` so this test survives that constant
+    // moving, and a hard-coded expectation here would put the coupling straight
+    // back: a shipped bound of five grows the fixture to six and the count
+    // becomes four. The fixture's own size is asserted below, so this stays a
+    // real expectation rather than an actual compared against an actual.
+    expect(candidates.length).toBeGreaterThan(BOUND);
+    // The field is named for what it counts. The final read excludes
     // the reports this tick already tried, and the one being attempted on that
     // pass is then excluded too, so what is left is the number of reports this
     // tick could have delivered and did not. Reporting the raw eligible count
     // put a number in the log one above what the sentence beside it claims.
     expect(warn).toHaveBeenCalledWith(
-      { maxAttempts: 2, untried: 2, window: SYNC_CANDIDATE_WINDOW },
+      {
+        maxAttempts: BOUND,
+        untried: candidates.length - BOUND,
+        window: SYNC_CANDIDATE_WINDOW,
+      },
       expect.stringContaining("attempt bound"),
     );
   });
