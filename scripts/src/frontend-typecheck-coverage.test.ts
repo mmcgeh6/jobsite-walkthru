@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -319,6 +320,48 @@ describe("no front-end test file is outside its typecheck program", () => {
    * version of this file claimed in its title and never asserted.
    */
   describe("and every test file in the program is actually checked", () => {
+    /**
+     * The control for the half below, and it is not redundant: measured, the
+     * per-file scan is the ONLY thing that catches a `@ts-nocheck`, so
+     * blinding this function to `false` restores the defect with the rest of
+     * this file green. It writes to a temp directory rather than the repo,
+     * because unlike the membership checks this one resolves no project and so
+     * has no relative-path constraint tying it to a package.
+     */
+    it("the opt-out detector separates the directive from prose about it", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nocheck-control-"));
+      try {
+        const write = (name: string, body: string) => {
+          const file = path.join(dir, name);
+          fs.writeFileSync(file, body);
+          return file;
+        };
+        const directive = write(
+          "a.ts",
+          "// @ts-nocheck\nexport const a = 1;\n",
+        );
+        const inBlock = write(
+          "b.ts",
+          "/**\n * @ts-nocheck\n */\nexport const b = 1;\n",
+        );
+        const clean = write("c.ts", "export const c = 1;\n");
+        // The case that makes the rule usable in the files that have to
+        // explain it: TypeScript only honours the directive in the leading
+        // comment block, so a mention below the first statement is prose.
+        const prose = write(
+          "d.ts",
+          "export const d = 1;\n// never write @ts-nocheck here\n",
+        );
+
+        expect(optsOutOfChecking(directive)).toBe(true);
+        expect(optsOutOfChecking(inBlock)).toBe(true);
+        expect(optsOutOfChecking(clean)).toBe(false);
+        expect(optsOutOfChecking(prose)).toBe(false);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     for (const [name, pkgDir] of [
       ["site-readiness", SITE],
       ["mockup-sandbox", SANDBOX],
