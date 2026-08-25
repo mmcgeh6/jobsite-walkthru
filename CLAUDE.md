@@ -318,33 +318,53 @@ check:migrations` catches all of this and runs in CI.
   a control, because the first probe of it reported that NEITHER callback fired.
   A callback that only paints the form it lives in is fine on the call.
 
-- **A `.test.ts` file is NOT typechecked in the two frontend packages. A
-  `.test.tsx` file is.** The api-server checks all of its:
-  `artifacts/api-server/tsconfig.json` has no `exclude` at all and its
-  `include: ["src"]` pulls in every `.test.ts`. Both `artifacts/site-readiness`
-  and `artifacts/mockup-sandbox` list `**/*.test.ts` in their `exclude`, and
-  that pattern does not match `.test.tsx`, so component tests are checked and
-  library tests are not. mockup-sandbox has no tests at all today, so only
-  site-readiness currently loses anything, but the first test written there
-  would be unchecked too.
+- **Every test file is typechecked now, in all three packages, and one guard
+  keeps it that way.** This entry used to say the opposite, at length, and the
+  reason it is written out again rather than deleted is that the hole was
+  reopenable from two different directions and neither is obvious.
 
-  The asymmetry is invisible and costs something real: changing an exported
-  signature in `src/lib` leaves its own `.test.ts` calling the old one,
-  `typecheck` stays green, and the mismatch surfaces only when vitest runs.
-  That is not hypothetical, it is how this entry got written.
+  The api-server was always covered: `artifacts/api-server/tsconfig.json` has
+  no `exclude` at all and its `include: ["src"]` pulls in every `.test.ts`.
+  Both front-end packages used to list `**/*.test.ts` in `exclude`; that
+  pattern does not match `.test.tsx`, so component tests were checked and
+  library tests were not. `artifacts/site-readiness` was also holed a second
+  way, through an `include` covering `src` alone while two test files sit in
+  `scripts/`.
 
-  **This is a known gap, not a decision.** Deleting the pattern from
-  site-readiness surfaces 16 errors across 4 files, one of them a fixture that
-  has already drifted from the generated `Finding` type and nobody could see.
-  Closing it is its own card rather than a ride-along, because the errors are
-  in files unrelated to whatever change discovers this.
+  **What that cost, measured rather than argued.** Closing it surfaced 23
+  errors across six files. One was a fixture annotated as the generated
+  `Finding` type and three required fields short: it had drifted across at
+  least seven tagged releases and no instrument could see it. Six more were
+  real call-signature mismatches in the font snapshot's tests. One was a
+  suppression whose own comment named this gap as the reason it was needed.
 
-  Verified by probe in both directions rather than by reading, because this
-  entry previously claimed both packages were covered: appending
-  `const x: number = "a string"` to a `.test.tsx` fails `typecheck` with TS2322,
-  and appending the same line to `src/lib/report-editing.test.ts` passes.
-  `tsc --showConfig` prints the resolved `exclude` if you need to check it
-  again; plain reading of the file is what produced the wrong entry, twice.
+  **`scripts/src/frontend-typecheck-coverage.test.ts` is the guard**, and it
+  asks the compiler rather than reading the config: a narrowed `include`, a new
+  pattern, a moved directory or a renamed extension all reopen this with the
+  old text still in place. It asserts two separate things, because they are
+  separate: that no test file is outside its project's resolved program, and
+  that no test file exempts itself once inside. Membership is not checking, and
+  the first version of that guard conflated them: `@ts-nocheck` on one line
+  leaves `typecheck` green over a deliberate type error while the file is still
+  listed in the program.
+
+  **`allowJs` is on in site-readiness, and it reaches further than the two
+  files it was added for.** Those two are `scripts/font-snapshot.mjs` and
+  `scripts/serve-dist.mjs`, which the tests beside them import; inferring them
+  beats hand-written declarations, which is not a preference but a measurement,
+  since inference is what caught the six mismatches above. `checkJs` is off, so
+  nothing compares those files' JSDoc to their own bodies and an unannotated
+  parameter is inferred `any` with `noImplicitAny` silent at the call site.
+  Both carry annotations for that reason. It also means a `.js`, `.mjs` or
+  `.cjs` file placed under `src/` joins the program unchecked.
+
+  **Do not import `mobile-gate.mjs` from anything typechecked.** The scripts
+  include is extension-qualified (`scripts/**/*.ts`) deliberately: widening it
+  to `scripts/**/*` globs all five `.mjs` at once. Measured, a single
+  typechecked file importing the gate takes the program from 780 to 6,462 lines
+  of JavaScript and check time from 7.3s to 11.2s, and `typecheck` is inside
+  the required CI check. Import an extracted pure module instead, which is what
+  `serve-dist.mjs` and `font-snapshot.mjs` already are.
 
   A consequence that is specific to site-readiness: jest-dom must be imported as
   `@testing-library/jest-dom/vitest`, not `/matchers` plus a manual
@@ -363,8 +383,11 @@ check:migrations` catches all of this and runs in CI.
   out on each run of the root `pnpm run test`, in whichever package lost the CPU
   race. That reads as a broken feature and is really the budget. If a test needs
   more than a couple of seconds on an idle machine, fix the test rather than the
-  number, and note that `scripts` is deliberately left on the defaults (all 38
-  of its tests run in ~400ms). Two fixes were measured and did NOT work, so do
+  number, and note that `scripts` is deliberately left on the defaults, and
+  what justifies that is the per-test figure rather than the total: its 713
+  tests take about 23s altogether, but the slowest single one is under 2s
+  against the 5s default, because the long ones spawn subprocesses rather
+  than waiting. Two fixes were measured and did NOT work, so do
   not spend the afternoon on them again: `userEvent.setup({ delay: null })` and
   `pnpm --workspace-concurrency=1`. Three separate budgets are in play and
   raising one moves the failure into the next, which is exactly what happened
