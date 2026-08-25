@@ -284,8 +284,34 @@ section("0. the statements here still match the ones the server runs");
       'AND EXISTS ( SELECT 1 FROM reports r2 WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), PDF_LAYOUT_VERSION)})',
     ],
     [
-      "marking: behind is the shared predicate, aliased to the joined row",
-      'WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}',
+      // ONE FRAGMENT PER STATEMENT, WITH THE JOIN THAT DISTINGUISHES THEM.
+      //
+      // The predicate is interpolated identically into `markReportsBehind` and
+      // `listCandidates`, so a single fragment searched with `includes` is
+      // satisfied by EITHER site: reverting the candidate query alone to the
+      // old content-only test left this section green while reports were
+      // anchored on the renderer axis and then never selected, which is silent
+      // starvation of a client deliverable. Same failure this file already
+      // records for the picker fragments, one level down: there the haystack
+      // could not tell which FILE it had found a match in, here it could not
+      // tell which STATEMENT.
+      //
+      // The preceding join line is what makes each one unique, so each fragment
+      // now fails on its own.
+      "marking: behind is the shared predicate, over the outer-joined row",
+      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}',
+    ],
+    [
+      "candidates: the same predicate, over the inner-joined row",
+      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), PDF_LAYOUT_VERSION)}',
+    ],
+    [
+      // The READ that turns a stored column into "what drew the delivered
+      // file". Dropping `pdf_layout_version` from this SELECT would make the
+      // runner compare a real value against `undefined` for ever, and nothing
+      // in the suite executes this statement.
+      "post-render read: both halves of the pair come from the row",
+      "SELECT pdf_revision, pdf_layout_version FROM reports WHERE id = ${reportId}",
     ],
     // THE THREE CLAUSES OF THAT PREDICATE, searched in the helpers file where it
     // now lives. They are listed one per entry rather than as one block because

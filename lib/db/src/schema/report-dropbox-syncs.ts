@@ -109,7 +109,13 @@ export const reportDropboxSyncsTable = pgTable(
     // that exact mistake once, with `attempts`, and undoing it.
     renderAttemptedLayoutVersion: text("render_attempted_layout_version"),
 
-    // The first tick that observed this report behind. Cleared on success.
+    // The first tick that observed this report behind. Cleared by whatever ENDS
+    // that behind-life, which is a delivery or a sweep that found nothing worth
+    // delivering. It used to say "cleared on success", and that was accurate
+    // until the second terminal outcome existed: an anchor surviving one of
+    // them is read by the ceiling rule on the report's NEXT life and fires it
+    // instantly, which skips the quiet period and pushes a half-edited document
+    // to the general contractor.
     //
     // THIS COLUMN IS THE ANTI-STARVATION CEILING, and three designs died before
     // it existed. A PM correcting a report more often than the quiet period

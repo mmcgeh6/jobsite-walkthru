@@ -79,8 +79,19 @@ describe("the sweeper's store never computes a retry time in this process", () =
     // The count is the instrument check. A rename, a reformat or a bad regex
     // would otherwise make this whole file a green no-op, which is the failure
     // mode a source scan is most prone to.
+    //
+    // EXACT, not a floor, and the floor is why. It sat at five while a sixth
+    // writer was added by the change that introduced `recordRenderAttempt`, so
+    // the newest member of the population, the one most likely to be wrong, was
+    // the one member the instrument did not require. Deleting its
+    // `retryAfter: null` left the count at five and every assertion green,
+    // while the lease it should release stayed held until it expired.
+    //
+    // An exact count means adding a writer fails here until somebody looks at
+    // it, which is the point: this file's whole job is to notice a new writer
+    // of a column no test can execute.
     const assignments = retryAfterAssignments();
-    expect(assignments.length).toBeGreaterThanOrEqual(5);
+    expect(assignments.length).toBe(6);
   });
 
   it("assigns retryAfter only from the database clock, or null", () => {
@@ -105,11 +116,11 @@ describe("the sweeper's store never computes a retry time in this process", () =
   });
 
   it("finds the raw-SQL writes too, so that spelling is not a way around this", () => {
-    // Two today: `claim` takes the lease, and `clearDeepTransientBackoff`
-    // clears one. The count is the instrument check again: a rename of the
-    // column or a reformat that splits the SET onto its own line would
-    // otherwise silently reduce this whole scan to nothing.
-    expect(rawRetryAfterWrites().length).toBeGreaterThanOrEqual(2);
+    // The count is the instrument check again, and exact for the same reason
+    // as its sibling above: a rename of the column, or a reformat that splits
+    // the SET onto its own line, would otherwise silently reduce this whole
+    // scan to nothing, and a floor cannot notice a writer being ADDED.
+    expect(rawRetryAfterWrites().length).toBe(2);
   });
 
   it("anchors every raw-SQL write on the database clock, or clears it outright", () => {
@@ -157,23 +168,119 @@ describe("the sweeper's store never computes a retry time in this process", () =
  * these were found unguarded by a mutation battery, one of them silently.
  */
 describe("the renderer columns keep their separate jobs", () => {
+  /**
+   * `recordSuccess`'s body, bounded by the next function.
+   *
+   * A slice rather than a pattern over the whole file, because the properties
+   * below are about WHERE a value is written, and a file-wide scan cannot tell
+   * an assignment from a type annotation that happens to share the name.
+   */
+  /**
+   * Comments removed, because this file's own prose is written in the same
+   * words as the code it guards.
+   *
+   * Measured, not anticipated: the first version of the assertion below failed
+   * on `recordSuccess` because that function's docblock SAYS
+   * "Never PDF_LAYOUT_VERSION", and a scan for that identifier cannot tell the
+   * warning from the mistake. A source scan that counts its own documentation
+   * is the sibling failure to a source scan that counts type annotations, and
+   * this file has now shipped one of each.
+   *
+   * Deliberately naive: block comments and line comments, no string-literal
+   * awareness. The store contains no string literal carrying either identifier,
+   * and a scan that tried to parse TypeScript here would be a bigger thing to
+   * get wrong than the thing it guards.
+   */
+  const stripComments = (text: string) =>
+    text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+
+  const recordSuccessBody = () =>
+    stripComments(
+      source.slice(
+        source.indexOf("async function recordSuccess("),
+        source.indexOf("async function recordRenderAttempt("),
+      ),
+    );
+
   it("records the delivered renderer from the file, never from this process", () => {
     // The whole value of `synced_layout_version` is that it describes the bytes
     // the general contractor received. A declined rebuild uploads the OLDER
     // file, so stamping `PDF_LAYOUT_VERSION` here would record a rendering
     // nobody was ever sent, and the next genuine improvement would then be
     // suppressed as already delivered.
-    const assignment = /syncedLayoutVersion:\s*([^\n,]*)/g;
-    const values = [...source.matchAll(assignment)].map((m) => m[1].trim());
+    //
+    // SCANNED AS A BODY SLICE, NOT AS A PATTERN OVER THE WHOLE FILE, and the
+    // first version of this test is why. It matched `syncedLayoutVersion:` and
+    // the write is ES shorthand with no colon, so the only three things it ever
+    // found were the two type annotations and the parameter, all of them the
+    // text `string | null`. Its own anti-hollow guard, a count of at least one,
+    // was satisfied entirely by declarations. Deleting the write from
+    // `recordSuccess` left every assertion in this file green while the column
+    // was never written at all, which makes clause 2 of the eligibility
+    // predicate true for ever and re-uploads every delivered report into the
+    // client's folder every thirty seconds. Two reviewers found it
+    // independently in one pass.
+    const body = recordSuccessBody();
 
-    // The scan finding nothing must not read as a pass. This is the failure
-    // mode the sibling scan above already carries a guard for.
-    expect(values.length).toBeGreaterThanOrEqual(1);
-    for (const value of values) {
+    // REQUIRE the write, in either spelling. A scan that can only fail is not a
+    // guard, and a scan whose instrument check counts the wrong kind of match
+    // is worse, because it reports the coverage it does not have.
+    expect(
+      /syncedLayoutVersion\s*(,|:)/.test(body),
+      "recordSuccess does not write synced_layout_version at all",
+    ).toBe(true);
+    expect(
+      body,
+      "recordSuccess stamps this process's renderer instead of the one that drew the uploaded file",
+    ).not.toMatch(/PDF_LAYOUT_VERSION/);
+  });
+
+  it("reads the delivered renderer out of the row, never out of this process", () => {
+    // The READ side of the same property, and it had no guard at all. Replacing
+    // the column read with `PDF_LAYOUT_VERSION` typechecks, because `string`
+    // fits `string | null`, and leaves the whole package green: the runner
+    // tests inject a fake store so this function never executes, and the PGlite
+    // gate never runs it either. The write being honest is worth nothing if the
+    // value handed to it was invented one function earlier.
+    const body = stripComments(
+      source.slice(
+        source.indexOf("async function readStoredPdfRender("),
+        source.indexOf("async function recordDropboxPath("),
+      ),
+    );
+    expect(body).toContain("async function readStoredPdfRender(");
+    expect(body).toMatch(
+      /pdfLayoutVersion:\s*nullableText\(\s*row\["pdf_layout_version"\]/,
+    );
+    expect(
+      body,
+      "readStoredPdfRender invents the renderer instead of reading it",
+    ).not.toMatch(/PDF_LAYOUT_VERSION/);
+  });
+
+  it("clears the behind anchor on BOTH ways a behind-life can end", () => {
+    // The invariant, not the two call sites. `markReportsBehind` only ever
+    // offers rows whose anchor is null, so an anchor left standing by either
+    // terminal write survives for ever, and the ceiling rule reads it on the
+    // report's next life and fires on the first tick. The quiet period is then
+    // skipped and a half-edited document goes to the general contractor.
+    //
+    // `recordRenderAttempt` shipped without this for one review round, found by
+    // two independent reviewers in the same pass, so the guard is over both
+    // writers rather than over the one that was missing.
+    for (const [name, body] of [
+      ["recordSuccess", recordSuccessBody()],
+      [
+        "recordRenderAttempt",
+        stripComments(
+          source.slice(source.indexOf("async function recordRenderAttempt(")),
+        ),
+      ],
+    ] as const) {
       expect(
-        value,
-        `synced_layout_version is assigned ${value}, which is not the value read back from the file`,
-      ).not.toMatch(/PDF_LAYOUT_VERSION/);
+        body,
+        `${name} resolves a report's behind-life without clearing behind_since`,
+      ).toContain("behindSince: null,");
     }
   });
 
@@ -183,11 +290,8 @@ describe("the renderer columns keep their separate jobs", () => {
     // mutant is deleting this one line: it changes nothing any behaviour test
     // in this package can observe, because none of them can execute this
     // module.
-    const body = source.slice(
-      source.indexOf("async function recordSuccess("),
-      source.indexOf("async function recordRenderAttempt("),
-    );
-    expect(body).toContain("async function recordSuccess(");
+    const body = recordSuccessBody();
+    expect(source).toContain("async function recordSuccess(");
     expect(body).toContain("renderAttemptedLayoutVersion: null,");
   });
 

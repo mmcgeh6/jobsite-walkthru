@@ -91,6 +91,27 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * inequality would miss every transition into or out of null, which is to say
  * the entire existing population on the deploy that adds these columns.
  *
+ * WHAT THIS COSTS AT SCALE, measured rather than guessed, and deliberately NOT
+ * fixed here. Clause 3 is true for every report inside the epoch window on the
+ * first tick after a deploy that moves the renderer digest, so that tick marks
+ * the whole population behind at once. `now()` is the transaction timestamp, so
+ * every one of those rows gets a byte-identical `behind_since`, the tie breaks
+ * on `r.id`, and the runner delivers one report per thirty second tick. A
+ * project manager's edit arriving during that drain gets a strictly later
+ * anchor and therefore sorts BEHIND the whole backlog.
+ *
+ * At six reports, which is production today, the drain is three minutes and
+ * nobody can see it. At around 120 it is an hour, and above roughly 2880 a
+ * renderer deploy means an edit made that day is not delivered that day. The
+ * shape is what matters, not today's number: this is the first thing here whose
+ * cost is proportional to the POPULATION rather than to the edit rate.
+ *
+ * Left alone on purpose. The fixes all change how the queue is ordered, which
+ * is a different piece of work from closing the gap this predicate exists to
+ * close, and doing both in one change makes neither reviewable. If the drain
+ * ever becomes visible, the cheapest version is to leave the anchor null for a
+ * row selected only by clause 3 and let `NULLS LAST` park it behind real edits.
+ *
  * The remaining null case is deliberate rather than overlooked. A report
  * rendered before `pdf_layout_version` existed holds null on both sides of
  * clause 2, and `NULL IS DISTINCT FROM NULL` is false, so that clause reads it

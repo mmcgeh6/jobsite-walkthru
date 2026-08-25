@@ -599,7 +599,8 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   the mobile gate is.** `pnpm test` has no Postgres, so not one line of
   `dropbox-sync-store.ts` is reachable by the suite; the sweeper's rules were
   deliberately put in `dropbox-sync-runner.ts` behind injected dependencies
-  precisely because of that. What is left in SQL is still real: the marking
+  precisely because of that. What is left in SQL is still real: the eligibility
+  predicate that decides what reaches the general contractor, the marking
   statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
   gate applies every committed migration to PGlite and then runs those
   statements. It also greps **both** `dropbox-sync-store.ts` and
@@ -629,9 +630,11 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   seed and the statement were put in the same `BEGIN`.
 
   **Anything that needs no database belongs in vitest instead, and several
-  guards now live there.** `dropbox-sync-sql.ts` holds every SQL expression about time
-  (`DB_NOW_NAIVE`, `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) purely
-  so the suite can import it; `dropbox-sync-sql.test.ts` renders each one
+  guards now live there.** `dropbox-sync-sql.ts` holds the SQL fragments the suite
+  has to be able to render: every expression about time (`DB_NOW_NAIVE`,
+  `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) and `reportIsBehind`,
+  which is not a time expression but is the one predicate deciding what reaches
+  the client and appears in three statements; `dropbox-sync-sql.test.ts` renders each one
   through drizzle's real `PgDialect` and pins the exact statement text and
   parameters. `dropbox-sync-store-sql-shape.test.ts` is a source scan proving
   the store never assigns `retry_after` from a value this process computed, in

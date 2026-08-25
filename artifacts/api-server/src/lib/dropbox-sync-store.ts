@@ -423,6 +423,12 @@ async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
   return (result.rowCount ?? 0) > 0;
 }
 
+interface StoredPdfRenderShape {
+  pdfRevision: number | null;
+  pdfLayoutVersion: string | null;
+}
+export type StoredPdfRender = StoredPdfRenderShape;
+
 /**
  * WHAT THE FILE ON DISK ACTUALLY IS: which revision it was drawn from, and
  * which build of the renderer drew it.
@@ -443,11 +449,6 @@ async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
  * `pdfRevision` null means no render has ever completed. `pdfLayoutVersion` null
  * means either that, or a render from before the column existed.
  */
-export interface StoredPdfRender {
-  pdfRevision: number | null;
-  pdfLayoutVersion: string | null;
-}
-
 async function readStoredPdfRender(
   reportId: number,
 ): Promise<StoredPdfRender | null> {
@@ -591,6 +592,31 @@ async function recordRenderAttempt(
     .set({
       renderAttemptedLayoutVersion: layoutVersion,
       retryAfter: null,
+      // THE ANCHOR GOES WITH IT, and leaving it set was a real defect that two
+      // independent reviewers found in the same pass.
+      //
+      // This write resolves the report's behind-ness: every clause of
+      // `reportIsBehind` is false the moment it lands. But `markReportsBehind`
+      // only ever offers rows whose `behind_since IS NULL`, and its ON CONFLICT
+      // arm is unreachable for a row its SELECT did not offer, so
+      // `recordSuccess` used to be the only statement in the file that cleared
+      // this column. A report resolved through THIS path kept its anchor for
+      // ever.
+      //
+      // What that costs is not a tidiness problem. On that report's next real
+      // edit, `decideSyncEligibility` measures `now - behind_since` against the
+      // ceiling, finds an anchor from a previous deploy, and returns
+      // `ceiling-reached` on the FIRST tick, so the quiet period is skipped
+      // entirely and a half-edited document is pushed into the general
+      // contractor's folder on the project manager's first keystroke. That is
+      // verbatim the hazard the marking statement's own docblock describes and
+      // that its ON CONFLICT guard exists to close; this path re-opened it from
+      // a direction that guard cannot see.
+      //
+      // So the rule is the invariant, not the two call sites: anything that
+      // ends a report's behind-life clears the anchor, whether it ended by
+      // delivering or by finding nothing worth delivering.
+      behindSince: null,
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
