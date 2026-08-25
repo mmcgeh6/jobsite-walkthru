@@ -94,7 +94,8 @@ vi.mock("./logger", () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-const { ensureFreshPdf } = await import("./ensure-fresh-pdf");
+const { ensureFreshPdf, clearDeclinedRenderMemo } =
+  await import("./ensure-fresh-pdf");
 const { logger } = await import("./logger");
 
 const pdfsDir = path.join(tempDir, "uploads", "pdfs");
@@ -104,6 +105,10 @@ const STORED_BYTES = "%PDF the delivered one, with photographs";
 let wholeJpeg: Buffer;
 
 beforeEach(async () => {
+  // Module state that outlives one test. Every fixture here is report 5 at
+  // revision 1 under one jobsite name, so without this the first decline
+  // answers every later test's first call.
+  clearDeclinedRenderMemo();
   updates.length = 0;
   documentRevision = 1;
   documentFindings = [];
@@ -190,8 +195,96 @@ describe("the rebuild guard, against the real renderer", () => {
         missingScreenshots: 0,
         unreadableScreenshots: 1,
       }),
-      expect.stringContaining("declined to re-render"),
+      expect.stringContaining("declined to replace"),
     );
+  });
+
+  /**
+   * ONE BAD PICTURE OUT OF SEVERAL, which is the shape a real report has.
+   *
+   * Every other test here uses a single finding, and with one finding "some
+   * pictures were dropped" and "every picture was dropped" are the same
+   * sentence. Measured: with only single-finding fixtures, changing the decline
+   * condition from `> 0` to `=== document.findings.length` passes the entire
+   * api-server suite, and that mutant is a five-finding report losing one
+   * screenshot and having its delivered PDF replaced anyway, which is exactly
+   * the loss this branch exists to prevent.
+   */
+  it("declines when only ONE of several pictures cannot be drawn", async () => {
+    rendererOnlyStaleness();
+    documentFindings = [
+      { screenshotPath: writeWhole("frame_1.jpg") },
+      { screenshotPath: writeTruncated("frame_2.jpg") },
+      { screenshotPath: writeWhole("frame_3.jpg") },
+    ];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(STORED_BYTES);
+    expect(updates).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        missingScreenshots: 0,
+        unreadableScreenshots: 1,
+        totalFindings: 3,
+      }),
+      expect.stringContaining("declined to replace"),
+    );
+  });
+
+  /**
+   * THE DECLINE IS REMEMBERED, so the next download does not render again to
+   * reach the same conclusion.
+   *
+   * Without this the cost is not "an extra stat": a report that will always
+   * decline pays a whole pdfkit render on every single download, for ever, and
+   * throws it away. Four independent reviews landed on this.
+   *
+   * The render is counted through the warning, because the renderer is real
+   * here. One warning means one render; the second call answered from the memo
+   * without touching pdfkit.
+   */
+  it("does not render again on the next download of a declining report", async () => {
+    rendererOnlyStaleness();
+    documentFindings = [{ screenshotPath: writeTruncated("frame_1.jpg") }];
+
+    const first = await ensureFreshPdf(5);
+    const second = await ensureFreshPdf(5);
+
+    expect(first).toBe(storedPath);
+    expect(second).toBe(storedPath);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(STORED_BYTES);
+    // COUNTED BY MESSAGE, not by total calls. `logger` is one mock shared with
+    // the renderer, and a single render emits two warnings: the renderer's
+    // "could not be read" and this module's decline. A bare call count reads 2
+    // for one render and would have called this test green with the memo
+    // deleted. Measured while writing it.
+    const declines = vi
+      .mocked(logger.warn)
+      .mock.calls.filter((call) => /declined to replace/.test(String(call[1])));
+    expect(declines).toHaveLength(1);
+  });
+
+  /**
+   * And it stops being remembered the moment the answer could differ. A content
+   * edit is the case the decline never applied to anyway, so the memo must not
+   * be what keeps the edit out of the document.
+   */
+  it("renders again once the content moves, despite an earlier decline", async () => {
+    rendererOnlyStaleness();
+    documentFindings = [{ screenshotPath: writeTruncated("frame_1.jpg") }];
+    await ensureFreshPdf(5);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(STORED_BYTES);
+
+    store!.revision = 2;
+    documentRevision = 2;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(fs.readFileSync(storedPath, "utf8")).not.toBe(STORED_BYTES);
+    expect(updates).toHaveLength(1);
   });
 
   /**

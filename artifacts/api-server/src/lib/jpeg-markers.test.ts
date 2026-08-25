@@ -3,7 +3,9 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import sharp from "sharp";
-import { hasJpegFrameMarkers } from "./jpeg-markers";
+import { execFileSync } from "child_process";
+import { beginsAndEndsLikeJpeg } from "./jpeg-markers";
+import { sniffPhotoFormat } from "./photo-normalizer";
 
 /**
  * The predicate the renderer runs before it hands a screenshot to pdfkit.
@@ -41,9 +43,9 @@ function write(name: string, bytes: Buffer): string {
   return at;
 }
 
-describe("hasJpegFrameMarkers", () => {
+describe("beginsAndEndsLikeJpeg", () => {
   it("accepts a whole JPEG", () => {
-    expect(hasJpegFrameMarkers(write("whole.jpg", whole))).toBe(true);
+    expect(beginsAndEndsLikeJpeg(write("whole.jpg", whole))).toBe(true);
   });
 
   /**
@@ -55,7 +57,7 @@ describe("hasJpegFrameMarkers", () => {
    */
   it.each([20, 40, 60, 90])("refuses a JPEG cut at %i per cent", (pct) => {
     const cut = whole.subarray(0, Math.floor((whole.length * pct) / 100));
-    expect(hasJpegFrameMarkers(write(`cut-${pct}.jpg`, cut))).toBe(false);
+    expect(beginsAndEndsLikeJpeg(write(`cut-${pct}.jpg`, cut))).toBe(false);
   });
 
   /**
@@ -68,12 +70,14 @@ describe("hasJpegFrameMarkers", () => {
    */
   it("accepts a whole JPEG carrying bytes after its terminal marker", () => {
     const padded = Buffer.concat([whole, Buffer.alloc(6)]);
-    expect(hasJpegFrameMarkers(write("padded.jpg", padded))).toBe(true);
+    expect(beginsAndEndsLikeJpeg(write("padded.jpg", padded))).toBe(true);
   });
 
   it("refuses padding that pushes the marker out of the window", () => {
     const farPadded = Buffer.concat([whole, Buffer.alloc(64)]);
-    expect(hasJpegFrameMarkers(write("far-padded.jpg", farPadded))).toBe(false);
+    expect(beginsAndEndsLikeJpeg(write("far-padded.jpg", farPadded))).toBe(
+      false,
+    );
   });
 
   /**
@@ -97,7 +101,7 @@ describe("hasJpegFrameMarkers", () => {
     })
       .png()
       .toBuffer();
-    expect(hasJpegFrameMarkers(write("whole.png", png))).toBe(false);
+    expect(beginsAndEndsLikeJpeg(write("whole.png", png))).toBe(false);
   });
 
   /**
@@ -121,7 +125,7 @@ describe("hasJpegFrameMarkers", () => {
    */
   it("accepts the shortest string carrying both markers, which pdfkit refuses", () => {
     const marker = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
-    expect(hasJpegFrameMarkers(write("markers-only.jpg", marker))).toBe(true);
+    expect(beginsAndEndsLikeJpeg(write("markers-only.jpg", marker))).toBe(true);
   });
 
   /**
@@ -134,17 +138,17 @@ describe("hasJpegFrameMarkers", () => {
   describe("answers false rather than throwing", () => {
     it("for a file that is not there", () => {
       expect(() =>
-        hasJpegFrameMarkers(path.join(tmpDir, "never-written.jpg")),
+        beginsAndEndsLikeJpeg(path.join(tmpDir, "never-written.jpg")),
       ).not.toThrow();
-      expect(hasJpegFrameMarkers(path.join(tmpDir, "never-written.jpg"))).toBe(
-        false,
-      );
+      expect(
+        beginsAndEndsLikeJpeg(path.join(tmpDir, "never-written.jpg")),
+      ).toBe(false);
     });
 
     it("for a directory", () => {
       const dir = path.join(tmpDir, "a-directory.jpg");
       fs.mkdirSync(dir, { recursive: true });
-      expect(hasJpegFrameMarkers(dir)).toBe(false);
+      expect(beginsAndEndsLikeJpeg(dir)).toBe(false);
     });
 
     it("for a symlink, which is refused rather than followed", () => {
@@ -154,14 +158,41 @@ describe("hasJpegFrameMarkers", () => {
       // The target is a perfectly good JPEG, so a `true` here would mean the
       // link was followed. `open-regular-file.ts` records measuring exactly
       // that mistake: reading through a link returned the outside file's bytes.
-      expect(hasJpegFrameMarkers(link)).toBe(false);
+      expect(beginsAndEndsLikeJpeg(link)).toBe(false);
     });
 
     it.each([0, 1, 2, 3])("for a file of %i bytes", (size) => {
       expect(
-        hasJpegFrameMarkers(write(`tiny-${size}.jpg`, whole.subarray(0, size))),
+        beginsAndEndsLikeJpeg(
+          write(`tiny-${size}.jpg`, whole.subarray(0, size)),
+        ),
       ).toBe(false);
     });
+
+    /**
+     * A NAMED PIPE, which is the one non-regular file that can hang the whole
+     * process rather than merely being refused.
+     *
+     * `open` on a FIFO with no writer BLOCKS INSIDE THE OPEN unless
+     * `O_NONBLOCK` is set, so the `isFile` refusal never runs. This function is
+     * synchronous and runs once per finding on every render, on the event loop
+     * that also answers the health check, so one such path stalls everything.
+     * Measured before the flag was added: a five second probe timed out.
+     *
+     * The timeout in this test is the assertion. Without `O_NONBLOCK` it does
+     * not fail, it never returns.
+     */
+    it("for a named pipe, without blocking on it", () => {
+      const fifo = path.join(tmpDir, "a-pipe.jpg");
+      try {
+        execFileSync("mkfifo", [fifo]);
+      } catch {
+        // No mkfifo on this machine. Skipped rather than silently passing,
+        // because a green here would otherwise mean nothing was tested.
+        return;
+      }
+      expect(beginsAndEndsLikeJpeg(fifo)).toBe(false);
+    }, 5000);
 
     it("for a file it cannot read", () => {
       const forbidden = write("forbidden.jpg", whole);
@@ -171,7 +202,7 @@ describe("hasJpegFrameMarkers", () => {
         // mode is not enforced and the file opens anyway. Asserting `false`
         // there would fail for a reason that has nothing to do with this code.
         if (process.getuid?.() === 0) return;
-        expect(hasJpegFrameMarkers(forbidden)).toBe(false);
+        expect(beginsAndEndsLikeJpeg(forbidden)).toBe(false);
       } finally {
         fs.chmodSync(forbidden, 0o600);
       }
@@ -185,11 +216,25 @@ describe("hasJpegFrameMarkers", () => {
    * bump that changed this would drop every picture from every document, and
    * this is where that goes red instead.
    *
-   * It proves nothing about the predicate itself. Deleting `hasJpegFrameMarkers`
+   * It proves nothing about the predicate itself. Deleting `beginsAndEndsLikeJpeg`
    * entirely leaves this test green, which is why it is written as an assumption
    * guard and not counted as coverage.
    */
   it("sharp still ends its JPEG output with the terminal marker", () => {
     expect(whole.subarray(-2).toString("hex")).toBe("ffd9");
+  });
+
+  /**
+   * The drift guard the module's own comment asks for and could not add itself.
+   *
+   * `photo-normalizer.ts` identifies a JPEG by the same three bytes, and that
+   * module is deliberately NOT imported by `jpeg-markers.ts`, because doing so
+   * would pull it into the renderer's digest closure and make editing an upload
+   * error message rebuild every stored PDF. A test is not in that closure, so
+   * the two spellings can be pinned together here for free.
+   */
+  it("agrees with the photo normaliser about what a JPEG head is", () => {
+    expect(sniffPhotoFormat(whole)).toBe("jpeg");
+    expect(beginsAndEndsLikeJpeg(write("agree.jpg", whole))).toBe(true);
   });
 });

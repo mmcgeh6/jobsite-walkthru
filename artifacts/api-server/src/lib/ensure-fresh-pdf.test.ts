@@ -166,7 +166,8 @@ vi.mock("./logger", () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-const { ensureFreshPdf, isRenderInFlight } = await import("./ensure-fresh-pdf");
+const { ensureFreshPdf, isRenderInFlight, clearDeclinedRenderMemo } =
+  await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
 const { logger } = await import("./logger");
 
@@ -177,6 +178,9 @@ const pdfsDir = path.join(tempDir, "uploads", "pdfs");
 const storedPath = path.join(pdfsDir, "report-5.pdf");
 
 beforeEach(() => {
+  // Module state that outlives one test, and every fixture here is report 5.
+  // Without this a decline in one test answers the next test's first call.
+  clearDeclinedRenderMemo();
   updates.length = 0;
   renderTargets = [];
   renderBehaviour = "ok";
@@ -731,6 +735,115 @@ describe("never writing onto the file someone might be downloading", () => {
     );
     expect(fs.readdirSync(pdfsDir)).toEqual([path.basename(storedPath)]);
     expect(updates).toHaveLength(0);
+  });
+
+  /**
+   * THE OTHER COUNT PAIR. The decline's diagnosis is asserted in exactly one
+   * other place, and there it is always {missing: 0, unreadable: 1}, so
+   * hardcoding those two numbers passes the whole suite. Measured. A log line
+   * that always says the same thing is a constant, not a diagnosis, and this is
+   * the same defect this file already fixed once for the fallback message.
+   */
+  it("names a MISSING file as missing when it declines", async () => {
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "an-older-build",
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+
+    await ensureFreshPdf(5);
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        missingScreenshots: 1,
+        unreadableScreenshots: 0,
+      }),
+      expect.stringContaining("declined to replace"),
+    );
+  });
+
+  /**
+   * A file that is PRESENT and cannot be drawn, driven through the fake's
+   * scripted arm rather than derived from the filesystem.
+   *
+   * Until this existed the `unreadable` reason was never exercised anywhere in
+   * this file: every decline here came from an absent file, which is the one
+   * case the design this replaced could also see. A suite whose only omissions
+   * are absences passes just as well against that older design.
+   */
+  it("declines for a screenshot that is present and cannot be drawn", async () => {
+    const present = path.join(pdfsDir, "half-written.jpg");
+    fs.writeFileSync(present, "not really a picture");
+    fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 4,
+      pdfLayoutVersion: "an-older-build",
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+    documentFindings = [{ screenshotPath: present }];
+    extraOmissions = [{ findingOrder: 1, path: present, reason: "unreadable" }];
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBe(storedPath);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe(
+      "%PDF the good one, with photographs",
+    );
+    expect(updates).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        missingScreenshots: 0,
+        unreadableScreenshots: 1,
+      }),
+      expect.stringContaining("declined to replace"),
+    );
+  });
+
+  /**
+   * The third and last place the temporary file is discarded, and the only one
+   * no test reached. Measured: deleting `await discardTemp()` from the rename's
+   * catch passed all 1605 tests, because nothing here ever made a rename fail.
+   * A leak there is a multi-megabyte file per download on a 10GB disk.
+   */
+  it("leaves no temporary file behind when the rename itself fails", async () => {
+    // A non-empty DIRECTORY at the target: rename onto it fails, and the catch
+    // is the only thing that can clean up what was already rendered.
+    fs.rmSync(storedPath, { force: true });
+    fs.mkdirSync(storedPath, { recursive: true });
+    fs.writeFileSync(path.join(storedPath, "occupied"), "x");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 2,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 2;
+
+    try {
+      await ensureFreshPdf(5);
+
+      const leftovers = fs
+        .readdirSync(pdfsDir)
+        .filter((name) => name.endsWith(".tmp"));
+      expect(leftovers).toEqual([]);
+    } finally {
+      // Removed here rather than by the shared cleanup, which only unlinks
+      // FILES. Leaving a directory named like the stored PDF makes every later
+      // test in this file fail with EISDIR, which is what happened.
+      fs.rmSync(storedPath, { recursive: true, force: true });
+    }
   });
 
   it("still rebuilds when the CONTENT moved, even with screenshots missing", async () => {

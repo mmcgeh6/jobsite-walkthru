@@ -296,6 +296,69 @@ function servableStoredFile(pdfPath: string | null): string | null {
   return fs.existsSync(pdfPath) ? pdfPath : null;
 }
 
+/**
+ * Reports THIS PROCESS has already rendered and then declined to store.
+ *
+ * WITHOUT THIS, A DECLINE IS UNBOUNDED. The decline deliberately stamps nothing,
+ * so `isFresh` keeps answering false, so the next download renders again and
+ * discards that too. Under the old design that repetition cost one `existsSync`
+ * per finding; now it is a whole pdfkit render, measured in this file at 88ms
+ * for ten findings and 184ms for twenty-five with photographs, synchronous, on
+ * the loop that also answers the health check. On every download. For ever.
+ *
+ * It is worse than "per download". The single-flight map above hands waiters
+ * back to the top of the loop rather than to a settled answer, and a declining
+ * report never becomes fresh, so each waiter starts its OWN render. N people
+ * downloading one wedged report cost N renders, not one.
+ *
+ * The deploy that ships a renderer change moves `PDF_LAYOUT_VERSION`, which
+ * makes every stored PDF stale at once, so the whole declining population
+ * enters that state on the same afternoon rather than one report at a time.
+ *
+ * THIS IS NOT THE PREDICTION THE DESIGN REMOVED, and the difference is the
+ * whole point. That prediction guessed what pdfkit would do with a file it had
+ * never opened, and could be wrong. This remembers what a real render actually
+ * DID, keyed on the only things that can change the answer.
+ *
+ * The layout version is deliberately NOT in the key. This map lives in the
+ * process, and a process cannot outlive its own build, so a stale layout
+ * version is unreachable here by construction.
+ *
+ * WHAT IT COSTS, said plainly rather than discovered later: a screenshot
+ * repaired on disk no longer takes effect on the next download. It takes effect
+ * on the next edit, the next rename, or the next deploy. That is a real
+ * regression against "it rebuilds the moment the frames come back", accepted
+ * because the alternative is a permanent render loop on the request path, and
+ * because a file returning to that directory by hand is rare while downloads
+ * are not.
+ */
+const declinedRenders = new Map<number, string>();
+
+/**
+ * Empty the decline memo. FOR TESTS, and it has no caller in the product.
+ *
+ * It exists because the memo is module state that outlives a single test, and
+ * every fixture in this module's suites is the same report id at the same
+ * revision under the same jobsite name. Without a reset, one test's decline
+ * answers the next test's first call and that test silently measures the memo
+ * instead of the thing it names. That already happened once while this was
+ * being written.
+ *
+ * The alternative, giving each test a different revision, would make the two
+ * tests that must call twice with the SAME key unwritable.
+ */
+export function clearDeclinedRenderMemo(): void {
+  declinedRenders.clear();
+}
+
+function declineKey(state: ReportPdfState): string {
+  // NUL as the separator, because a jobsite name is free text and every
+  // PRINTABLE separator can appear inside one. The revision is a number and
+  // cannot contribute one; the name can, and a collision here would hand back a
+  // document stored under a different jobsite's name.
+  return `${state.revision}\u0000${state.projectName}`;
+}
+
 async function regenerate(
   reportId: number,
   state: ReportPdfState,
@@ -310,30 +373,21 @@ async function regenerate(
     path.join(PDFS_DIR, pdfStorageFilename(reportId, state.projectName));
   assertInsidePdfsDir(targetPath);
 
+  // Answered before the document is even loaded, because the answer cannot have
+  // changed. See `declinedRenders`: this build already rendered this exact
+  // revision of this jobsite and found the result worse than what is stored.
+  //
+  // The stored file is re-checked rather than assumed. If it has gone since the
+  // decline was recorded, the memo is describing a comparison that no longer has
+  // a second side, so it is dropped and the render happens for real.
+  if (declinedRenders.get(reportId) === declineKey(state)) {
+    const stored = servableStoredFile(state.pdfPath);
+    if (stored !== null) return stored;
+    declinedRenders.delete(reportId);
+  }
+
   const document = await loadReportDocument(reportId);
   if (!document) return null;
-
-  // WHICH PICTURES ARE LOST IS ASKED OF THE RENDER, NOT OF THE FILESYSTEM, and
-  // the question is therefore asked further down rather than here.
-  //
-  // This used to be a `filter` over `existsSync` taken before rendering, and
-  // the answer it gave was a prediction of what pdfkit would do with each file.
-  // A prediction can be wrong in the direction that costs the most: a file of
-  // exactly `FF D8 FF D9` carries both JPEG markers and is still refused by
-  // pdfkit for having no SOF marker, so the prediction said "fine", the render
-  // dropped the picture, and the rename below put that document over the one a
-  // general contractor already had. That is the loss this branch exists to
-  // prevent, arriving through this branch.
-  //
-  // Existence was also only ever half the question. A file present and
-  // undecodable was counted as fine here while the renderer dropped it, which
-  // is the same loss by the other route.
-  //
-  // So the render happens first, onto the temporary path it already used, and
-  // reports what it actually left out. There is one answer, it belongs to the
-  // bytes that were really drawn, and nothing can disagree with it. The cost is
-  // rendering a document that may be discarded, which is seconds of pdfkit on a
-  // path that only runs after a renderer change.
 
   // Refused outright when nothing about the report has changed and a good file
   // already exists. Logged and carried on with when the CONTENT moved.
@@ -415,27 +469,41 @@ async function regenerate(
     (p) => p.reason === "unreadable",
   );
 
-  if (
-    outcome.omittedPhotos.length > 0 &&
-    contentUnchanged &&
-    state.pdfPath !== null &&
-    fs.existsSync(state.pdfPath)
-  ) {
-    // The document just rendered is strictly worse than the one already on
-    // disk, and nothing about the report has changed to justify replacing it.
-    // Throw away what was rendered rather than the deliverable.
+  // Through the containment guard, not the raw column, so this exit matches
+  // every other exit from this module. The guard's own docblock makes the
+  // argument: one check on a value used in both directions is not a check, and
+  // this branch RETURNS the path to a route that will stream it.
+  const storedFile =
+    outcome.omittedPhotos.length > 0 && contentUnchanged
+      ? servableStoredFile(state.pdfPath)
+      : null;
+
+  if (storedFile !== null) {
+    // The document just rendered came out with fewer pictures than the one
+    // already on disk, and nothing about the report has changed to justify
+    // replacing it. Throw away what was rendered rather than the deliverable.
     await discardTemp();
+
+    // Recorded so the next download does not repeat this render to reach the
+    // same conclusion. Nothing that could change the answer is missing from the
+    // key, and the entry dies with the process.
+    declinedRenders.set(reportId, declineKey(state));
+
     logger.warn(
       {
         reportId,
         missingScreenshots: missing.length,
         unreadableScreenshots: unreadable.length,
         totalFindings: document.findings.length,
-        storedPath: state.pdfPath,
+        storedPath: storedFile,
       },
-      "declined to re-render a report for a renderer change alone; the render came out missing pictures the stored file still has",
+      // States what was CHECKED, not what is hoped. Whether the stored file
+      // actually has more pictures is not knowable here: nothing records what
+      // it was rendered with, so a report whose stored copy was itself built
+      // without a picture reaches this branch too.
+      "declined to replace a stored report PDF for a renderer change alone; this render came out without some pictures",
     );
-    return state.pdfPath;
+    return storedFile;
   }
 
   if (outcome.omittedPhotos.length > 0) {
@@ -456,6 +524,11 @@ async function regenerate(
     await discardTemp();
     throw err;
   }
+
+  // A render that was STORED settles anything an earlier decline recorded, even
+  // when this one also lost pictures: whatever is on disk now came from this
+  // build, so there is no older comparison left to skip a render for.
+  declinedRenders.delete(reportId);
 
   // Written only after the rename. Recording the revision first would leave a
   // report marked as freshly rendered while the file on disk is still the old

@@ -138,7 +138,15 @@ vi.mock("@workspace/db", () => {
 });
 
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
-vi.mock("../lib/pdf-generator", () => ({ generatePdf: vi.fn() }));
+// Resolves the renderer's real shape, not `undefined`. These four files do
+// NOT mock ensure-fresh-pdf, so the real one runs and reads
+// `outcome.omittedPhotos`. A bare `vi.fn()` resolves undefined, that read
+// throws, the render catch swallows it, and the test passes on the
+// stale-file fallback instead of the path it means to exercise. Nothing
+// typechecks a mock factory, so nothing would have said so.
+vi.mock("../lib/pdf-generator", () => ({
+  generatePdf: vi.fn(async () => ({ omittedPhotos: [] })),
+}));
 
 const running = vi.hoisted(() => ({ value: false }));
 const epoch = vi.hoisted(() => ({ value: null as Date | null }));
