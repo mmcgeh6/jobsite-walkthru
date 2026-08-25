@@ -58,13 +58,13 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * dialect and pins the text, and nothing in `pnpm run test` can import the
  * store.
  *
- * Two independent reasons, and neither implies the other:
+ * Three independent reasons, and none implies another:
  *
  *  1. THE CONTENT MOVED. The original test, and the only one there used to be.
  *
  *  2. OUR FILE IS NOT THE FILE THEY HAVE. Delivered revision or delivered
- *     renderer differs from what is on disk now. This is the half that was
- *     missing, and its absence was not theoretical: `reports.pdf_layout_version`
+ *     renderer differs from what is on disk now. Its absence was not
+ *     theoretical: `reports.pdf_layout_version`
  *     moves when a DOWNLOAD rebuilds a report after a renderer change, with
  *     `revision` standing still, so the improved file sat on our disk while the
  *     row said the client was up to date. Recording what actually went out is
@@ -110,8 +110,9 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * inequality would miss every transition into or out of null, which is to say
  * the entire existing population on the deploy that adds the column.
  *
- * WHAT THIS DELIBERATELY DOES NOT ASK, and why the third clause was pulled
- * before it ever shipped.
+ * WHAT THIS DELIBERATELY DOES NOT ASK, and why the RENDERER-IMPROVEMENT clause
+ * was pulled before it ever shipped. Named rather than numbered on purpose:
+ * there is a third clause in the predicate now, and it is not this one.
  *
  * The obvious next question is "could our file be BETTER", comparing
  * `reports.pdf_layout_version` against this process's own `PDF_LAYOUT_VERSION`
@@ -189,9 +190,12 @@ export const MAX_RETRY_AFTER_MS = 365 * 24 * 60 * 60 * 1000;
  * instruction. Whether that is safe depends on the sweeper's tick, and this
  * module does not know the tick, so the floor that keeps a retry off the very
  * next pass is a property of EACH CALL SITE rather than of this function.
- * `failTransiently` carries one, at `BACKOFF_BASE_MS`. `release` does not: its
- * only caller passes the constant `RENDER_RACE_RETRY_MS`, which is already
- * above the tick. A second caller of `release` has to bring its own floor.
+ * `failTransiently` carries one, at `BACKOFF_BASE_MS`. `release` does not:
+ * EVERY caller passes the constant `RENDER_RACE_RETRY_MS`, which is already
+ * above the tick. Stated as an invariant rather than as a count of call sites,
+ * because the count has changed twice and a reader who checks the number
+ * instead of the property concludes the guarantee is enforced by there being
+ * one caller. A caller that passes anything else has to bring its own floor.
  *
  * A NEGATIVE wait is refused, because it is not an instruction, it is the
  * defect: a retry time already in the past, which the claim's exclusion admits

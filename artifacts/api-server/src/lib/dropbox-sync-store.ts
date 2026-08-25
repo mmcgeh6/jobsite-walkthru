@@ -221,9 +221,12 @@ export interface DropboxSyncStore {
    * "release with no delay"; nothing called it and nothing tested it, so it
    * went. Be clear about what that did and did not remove: `release(id, 0)`
    * still writes `retry_after = now()`, which the claim's exclusion admits on
-   * the very next tick. The capability was renamed, not deleted. The one caller
-   * passes `RENDER_RACE_RETRY_MS`, which is above the tick; a second caller has
-   * to bring its own floor, because this function does not know the tick.
+   * the very next tick. The capability was renamed, not deleted. EVERY caller
+   * passes `RENDER_RACE_RETRY_MS`, which is above the tick; a caller passing
+   * anything else has to bring its own floor, because this function does not
+   * know the tick. Stated as an invariant rather than as a count: the number of
+   * call sites has moved twice, and a reader who checks the count concludes the
+   * guarantee rests on there being only one.
    */
   release(reportId: number, retryAfterMs: number): Promise<void>;
   /**
@@ -442,8 +445,8 @@ interface StoredPdfRenderShape {
 export type StoredPdfRender = StoredPdfRenderShape;
 
 /**
- * WHAT THE FILE ON DISK ACTUALLY IS: which revision it was drawn from, and
- * which build of the renderer drew it.
+ * WHAT THE FILE ON DISK ACTUALLY IS: which revision it was drawn from, which
+ * build of the renderer drew it, and which jobsite name is printed on it.
  *
  * Read AFTER `ensureFreshPdf` returns, never from the candidate row, because the
  * render is the thing that would have moved all three. These are the values
@@ -577,18 +580,27 @@ async function recordSuccess(
  * lease and record NOTHING.
  *
  * Reachable when the delivery clause selects a report whose rebuild then lands
- * on the same pair the client already holds: a report whose stored renderer was
+ * on the same set the client already holds: a report whose stored renderer was
  * unknown, re-rendered into the value that was delivered. Uploading would
  * rewrite a document a general contractor may already be reading, for no
  * change.
  *
- * NO DURABLE MEMO, and an earlier version of this had one. It existed to make a
- * third eligibility clause converge, comparing the stored renderer against this
- * process's own constant; that clause was removed before shipping because two
- * builds overlapping during a deploy would alternate uploads with it, and the
- * memo went with it. Without that clause there is nothing to converge: the
- * delivery clause is false the moment this path is reached, because the two
- * sides being equal is the very thing that brought us here.
+ * NO DURABLE MEMO, and an earlier version of this had one. It existed to make
+ * the RENDERER-IMPROVEMENT clause converge, comparing the stored renderer
+ * against this process's own constant; that clause was removed before shipping
+ * because two builds overlapping during a deploy would alternate uploads with
+ * it, and the memo went with it. Named rather than numbered, because the
+ * predicate now genuinely has a third clause and it is a different one.
+ *
+ * Without that clause there is nothing to converge on the revision and renderer
+ * axes: the delivery clause is false the moment this path is reached, because
+ * the two sides being equal is the very thing that brought us here. THE NAME
+ * AXIS CONVERGES DIFFERENTLY, and it is worth being exact rather than letting
+ * the sentence above cover it. Its two sides are the delivered name and the
+ * LIVE one, which this branch never compares; what makes them meet is the
+ * refusal in `syncOne`, which declines to upload at all until the render has
+ * picked the rename up. Reaching here therefore means the rename was already
+ * delivered.
  *
  * THE ANCHOR GOES, THOUGH. This write ends the report's behind-life, and
  * `markReportsBehind` only ever offers rows whose `behind_since IS NULL`, so an

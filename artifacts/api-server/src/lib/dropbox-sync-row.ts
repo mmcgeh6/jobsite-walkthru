@@ -219,17 +219,18 @@ function text(value: unknown, column: string): string {
 /**
  * A text column that is legitimately null.
  *
- * `synced_layout_version` and `pdf_layout_version` are the cases: null means the
- * renderer behind those bytes is unknown, either because nothing has been
- * uploaded or because the file predates the column.
+ * Four columns now: `synced_layout_version` and `pdf_layout_version`, where
+ * null means the renderer behind those bytes is unknown, and
+ * `synced_project_name` and `pdf_project_name`, where null means the jobsite
+ * name printed on them is unknown. In every case the cause is the same, either
+ * nothing has been uploaded or the file predates the column.
  *
  * Same undefined-versus-null split as the two numeric siblings above, and here
- * the consequence is the sharpest of the three. These values are compared as a
- * PAIR to decide whether the client already holds this exact file; a dropped
- * alias arriving as undefined would compare equal to nothing and make every
- * report look like it had something new to send, for ever, which is the churn
- * against the client's own storage that this pair of columns was added to
- * prevent.
+ * the consequence is the sharpest. These values are compared as a SET to decide
+ * whether the client already holds this exact file; a dropped alias arriving as
+ * undefined would compare equal to nothing and make every report look like it
+ * had something new to send, for ever, which is the churn against the client's
+ * own storage that these columns were added to prevent.
  */
 export function nullableText(value: unknown, column: string): string | null {
   if (value === undefined) {

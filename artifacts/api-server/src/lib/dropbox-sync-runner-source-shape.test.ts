@@ -83,6 +83,50 @@ function recordSuccessArguments(): string {
   throw new Error("unbalanced parentheses walking the recordSuccess call");
 }
 
+/**
+ * The condition of the nothing-to-send branch, as one normalised string.
+ *
+ * THE SECOND CALL SITE THE GUARD MADE INDISTINGUISHABLE, and leaving it out was
+ * a measured hole rather than a theoretical one. Rewriting
+ * `stored.pdfProjectName === candidate.syncedProjectName` as
+ * `candidate.projectName === candidate.syncedProjectName` passes all 1641
+ * api-server tests, `tsc --noEmit` and the PGlite gate, because the guard above
+ * has already proved those two expressions equal. The scan below is scoped to
+ * `recordSuccess`'s arguments, so it did not see it either.
+ *
+ * The consequence is the mirror of the one that motivates this whole file: with
+ * the guard relaxed, this branch starts asking whether the LIVE name matches
+ * what the client holds, decides a report with a corrected cover page is
+ * already delivered, and withholds it for ever.
+ */
+function nothingToSendCondition(): string {
+  const marker = "recordNothingToSend(";
+  const call = code.indexOf(marker);
+  expect(call, "no recordNothingToSend call in the runner").toBeGreaterThan(-1);
+
+  // Walk BACKWARDS to the `if (` that guards it, so this cannot drift onto some
+  // other condition if the branch moves.
+  const ifAt = code.lastIndexOf("if (", call);
+  expect(ifAt, "recordNothingToSend is no longer inside an if").toBeGreaterThan(
+    -1,
+  );
+
+  let depth = 0;
+  for (let i = ifAt + 2; i < code.length; i++) {
+    if (code[i] === "(") depth++;
+    else if (code[i] === ")") {
+      depth--;
+      if (depth === 0) {
+        return code
+          .slice(ifAt + 3, i + 1)
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+    }
+  }
+  throw new Error("unbalanced parentheses walking the nothing-to-send if");
+}
+
 describe("what the runner records as delivered", () => {
   it("reads every delivered value from the post-render read", () => {
     const args = recordSuccessArguments();
@@ -92,9 +136,34 @@ describe("what the runner records as delivered", () => {
     // `candidate.reportRevision`, `candidate.syncedLayoutVersion` and
     // `candidate.projectName` are all in scope, all type-check, and all record
     // something other than what was uploaded.
-    expect(args).toBe(
-      "reportId, pdfRevision, stored?.pdfLayoutVersion ?? null, stored?.pdfProjectName ?? null,",
-    );
+    //
+    // Compared as a normalised list rather than as one byte-exact string. An
+    // earlier version pinned the prettier output including its trailing comma,
+    // which made a reformat fail this file for a reason that has nothing to do
+    // with what it guards.
+    expect(
+      args
+        .replace(/,\s*$/, "")
+        .split(",")
+        .map((a) => a.trim()),
+    ).toEqual([
+      "reportId",
+      "pdfRevision",
+      "stored?.pdfLayoutVersion ?? null",
+      "stored?.pdfProjectName ?? null",
+    ]);
+  });
+
+  it("decides nothing-to-send from the two FILES, never from the live name", () => {
+    const condition = nothingToSendCondition();
+
+    // The delivered halves legitimately come from the candidate row; the disk
+    // halves must come from the post-render read. `candidate.projectName` is
+    // the LIVE name and is the one expression that must not appear here.
+    expect(condition).toContain("stored.pdfProjectName");
+    expect(condition).toContain("candidate.syncedProjectName");
+    expect(condition).not.toContain("candidate.projectName");
+    expect(condition).not.toContain("PDF_LAYOUT_VERSION");
   });
 
   it("never records a delivered value taken from the candidate row", () => {
@@ -112,5 +181,9 @@ describe("what the runner records as delivered", () => {
     expect(code).toContain("export async function runDropboxSyncTick");
     // And prove the comment stripper did not eat the code with the comments.
     expect(code).toContain("store.recordSuccess(");
+    // The second walker needs its own control, for the same reason: a condition
+    // it could not locate would satisfy every `not.toContain` above.
+    expect(nothingToSendCondition().length).toBeGreaterThan(60);
+    expect(nothingToSendCondition()).toContain("pdfRevision");
   });
 });

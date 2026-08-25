@@ -431,9 +431,14 @@ export type SyncTickResult =
    * race.
    *
    * Reachable through the delivery clause: the report was selected because the
-   * pair recorded against it differed from the pair on disk, and the rebuild
-   * then landed on the recorded pair. Uploading would rewrite a document a
-   * general contractor may already be holding, for no change.
+   * set recorded against it differed from the set on disk, and the rebuild then
+   * landed on the recorded set. Uploading would rewrite a document a general
+   * contractor may already be holding, for no change.
+   *
+   * A RENAME is the third way in and the one a reader would not expect here,
+   * because it moves nothing on the report row at all. It reaches this outcome
+   * only when the delivered name already equals the drawn one, which after the
+   * refusal in `syncOne` means the rename was already delivered.
    */
   | { kind: "nothing-newer"; reportId: number }
   | {
@@ -769,8 +774,10 @@ async function syncOne(
     // Both halves of this condition are the same outcome and always were: no
     // such report, and a report with no recorded render, are equally "there is
     // nothing here to describe the bytes we are about to send". Written as one
-    // check on `stored` rather than on the derived revision alone so the reads
-    // below narrow; the behaviour is unchanged.
+    // check on `stored` so TypeScript narrows it for the guard below, which
+    // reads `stored.pdfProjectName` directly; the behaviour is unchanged. The
+    // three `stored?.` reads further down keep their optional chaining, which
+    // is now redundant rather than load-bearing.
     const pdfRevision = stored?.pdfRevision ?? null;
     if (stored === null || pdfRevision === null) {
       return await failTransiently(
@@ -813,32 +820,55 @@ async function syncOne(
     // would put the old jobsite name in the client's folder AND record it as
     // delivered, leaving the row behind on the very next tick: a full render and
     // a full overwrite of the general contractor's file every thirty seconds,
-    // for ever, with nothing in the logs saying why. That is the same shape as
-    // the two-build fight that killed the renderer clause, arriving through a
-    // different door.
+    // for ever. That is the same shape as the two-build fight that killed the
+    // renderer clause, arriving through a different door.
     //
-    // A null `pdfProjectName` is a render from before that column existed, so
-    // the file on disk genuinely cannot say what is printed on it. It is
-    // refused rather than uploaded: this branch is reachable only for a report
-    // the name clause selected, and uploading an unknown there is how the old
-    // name gets recorded as the new one.
+    // A COUNTED FAILURE, NOT A RACE, and that is the correction. The arm above
+    // releases without moving a counter because a revision it does not like is
+    // genuinely contention: another render is in flight and will resolve it.
+    // This one is not, and three reviewers found the same loop independently.
+    // There are two ways in and NEITHER heals on retry:
     //
-    // Not a failure of any kind, so no counter moves, for the same reason the
-    // revision arm gives: the report is contended, not broken.
+    //   1. `ensureFreshPdf` DECLINES. `regenerate` reads a null
+    //      `pdf_project_name` as "cannot tell" rather than as a rename, on
+    //      purpose, so for a report with an omitted photo and a null name it
+    //      returns the stored file and stamps nothing. `isFresh` refuses that
+    //      same file for ever, so the two never meet.
+    //   2. The render THROWS. `renderOnce` falls back to the stored file, whose
+    //      name never advances, so a persistent render fault loops the same way.
+    //
+    // Released at a flat sixty seconds, either one is claimed, rendered and
+    // released on every other tick, for ever. `release` does not clear
+    // `behind_since`, so the row also keeps its anchor and sorts first under
+    // `ORDER BY s.behind_since ASC` for ever: the pass delivers exactly one
+    // report per tick, so TWO such rows deliver nothing at all, silently.
+    // `failTransiently` is what this needs instead. It backs off on the same
+    // curve as every other failure here, to a thirty minute ceiling, and it
+    // moves a counter, so the row stops owning the head of the queue and the
+    // fault stops being invisible.
+    //
+    // WHAT THIS DELIBERATELY STILL WITHHOLDS, because an earlier version of
+    // this comment claimed the opposite and was wrong. The guard is NOT scoped
+    // to reports the name clause selected; it runs for every report reaching
+    // this point. So a report behind on the RENDERER whose drawn name is
+    // unknown is now withheld where it used to be delivered. That is a real
+    // narrowing and it is the right side to err on: the alternative is
+    // uploading a file we cannot vouch for and recording an unknown name, which
+    // leaves the row behind and rewrites the contractor's document on every
+    // tick. Withholding is bounded and visible; looping into their storage is
+    // neither. Measured against production before merging: zero reports have a
+    // null `pdf_project_name`, so the withheld population is empty today.
     if (stored.pdfProjectName !== candidate.projectName) {
-      await store.release(reportId, RENDER_RACE_RETRY_MS);
-      logger.info(
-        {
-          reportId,
-          renderedProjectName: stored.pdfProjectName,
-          projectName: candidate.projectName,
-        },
-        "skipped a Dropbox sync because the rendered PDF carries an older jobsite name; will retry",
+      return await failTransiently(
+        deps,
+        candidate,
+        stored.pdfProjectName === null
+          ? "the rendered PDF does not record which jobsite name is printed on it"
+          : "the rendered PDF still carries an older jobsite name",
       );
-      return { kind: "render-race", reportId };
     }
 
-    // NOTHING TO SEND. The pair on disk is the pair already delivered, so the
+    // NOTHING TO SEND. The set on disk is the set already delivered, so the
     // general contractor is holding these exact bytes and uploading would
     // rewrite a document they may already be reading, for no change.
     //
@@ -847,13 +877,22 @@ async function syncOne(
     // the renderer leaves the revision equal, one that only moved the content
     // leaves the renderer equal, and a rename moves neither.
     //
-    // EVERY OPTIONAL HALF MUST BE KNOWN. `null === null` is not "the same
+    // EVERY OPTIONAL MEMBER MUST BE KNOWN. `null === null` is not "the same
     // file", it is two unknowns, and this branch would turn that into a
     // decision not to deliver. The delivered copy and the copy on disk can be
     // from two different builds that both predate one of these columns, because
-    // a download can re-render between two uploads. An unknown falls through to
-    // the upload, which costs one overwrite and cannot silently withhold a
-    // client deliverable. Raised by the red team.
+    // a download can re-render between two uploads. An unknown renderer falls
+    // through to the upload, which costs one overwrite and cannot silently
+    // withhold a client deliverable. Raised by the red team.
+    //
+    // THE NAME MEMBER IS DIFFERENT, and saying so matters because the sentence
+    // above does not apply to it. An unknown drawn name never reaches here at
+    // all: the guard forty lines up refuses it as a counted failure, so
+    // `stored.pdfProjectName` is provably a non-null string by this point and
+    // its null check cannot fire. It stays as the thing that keeps this branch
+    // correct if that guard is ever relaxed, which is the same defence-in-depth
+    // argument `ensure-fresh-pdf.ts` makes about its own containment check. Do
+    // not go looking for the test that kills it; there cannot be one.
     //
     // THE NAME AXIS HAD TO JOIN THIS TEST, not just the eligibility clause. A
     // rename moves neither the revision nor the renderer, so with the name left
@@ -885,6 +924,9 @@ async function syncOne(
           reportId,
           pdfRevision,
           layoutVersion: stored.pdfLayoutVersion,
+          // The axis this branch gained last, and the one a production read
+          // would otherwise have no way to see.
+          projectName: stored.pdfProjectName,
         },
         "skipped a Dropbox sync because the delivered file is the file on disk",
       );

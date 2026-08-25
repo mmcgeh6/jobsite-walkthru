@@ -171,10 +171,17 @@ export const reportsTable = pgTable(
     // `revision` is the optimistic lock token that patchReport and deleteReport
     // compare `expected_revision` against, so a rename would answer a PM whose
     // edit form was already open with "somebody else edited this report" when
-    // nobody had. And the Dropbox sweeper treats a report whose synced revision
-    // differs as owed a delivery, so one rename would push every report in the
-    // jobsite through a fresh render and a fresh upload into the client's own
-    // storage. An exact comparison here costs one column and moves neither.
+    // nobody had. That argument still stands on its own and is now the whole of
+    // it.
+    //
+    // THE SECOND HALF OF THIS PARAGRAPH USED TO SAY a rename must not push every
+    // report in the jobsite through a fresh render and upload into the client's
+    // storage. That is no longer a cost to avoid, it is the deliberate design:
+    // `report_dropbox_syncs.synced_project_name` drives exactly one re-render
+    // and one re-upload per report on a rename, because the alternative is a
+    // general contractor holding a cover page naming a jobsite that no longer
+    // exists. A reader sizing the blast radius of a rename should expect those
+    // uploads, bounded by one report per sweeper tick.
     //
     // Nullable permanently, same meaning as `pdf_layout_version`: a row
     // rendered before this existed cannot say which name is on its file, and

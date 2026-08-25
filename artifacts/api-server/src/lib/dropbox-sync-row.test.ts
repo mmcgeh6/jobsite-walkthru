@@ -142,11 +142,17 @@ describe("mapCandidateRow", () => {
     report_updated_at_ms: "1786567155064.000000",
     behind_since_ms: "1786567149616.000000",
     dropbox_path: null,
-    project_name: "Willow Bend",
+    project_name: "Willow Bend East",
     permanent_failures: 0,
     transient_failures: 0,
     synced_revision: 12,
     synced_layout_version: "renderer-that-drew-the-delivered-file",
+    // DIFFERENT from `project_name` above, deliberately, and it is the only
+    // reason this fixture can tell a correct mapper from one that read
+    // `project_name` into `syncedProjectName`. Equal strings make those two
+    // indistinguishable, and the confusion is real enough that the runner and
+    // the store each spend a paragraph warning about it. This is also the state
+    // the column exists for: the jobsite has been renamed since the delivery.
     synced_project_name: "Willow Bend",
   };
 
@@ -179,11 +185,15 @@ describe("mapCandidateRow", () => {
       reportRevision: 13,
       projectId: 8,
       dropboxPath: null,
-      projectName: "Willow Bend",
+      projectName: "Willow Bend East",
       permanentFailures: 0,
       transientFailures: 0,
       syncedRevision: 12,
       syncedLayoutVersion: "renderer-that-drew-the-delivered-file",
+      // The axis this fixture's two different names exist to separate. Left
+      // out, a mapper that read `project_name` into both fields passed every
+      // assertion here.
+      syncedProjectName: "Willow Bend",
     });
   });
 

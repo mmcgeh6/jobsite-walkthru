@@ -927,17 +927,24 @@ describe("runDropboxSyncTick", () => {
 
     const result = await runDropboxSyncTick(h.deps);
 
-    expect(result).toEqual({ kind: "render-race", reportId: 7 });
+    expect(result).toEqual({
+      kind: "failed",
+      reportId: 7,
+      classification: "transient",
+    });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
-    // Released with the race delay, and NOT recorded as nothing to send: that
-    // path clears `behind_since`, and this report genuinely is still behind.
-    expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
+    // NOT recorded as nothing to send: that path clears `behind_since`, and
+    // this report genuinely is still behind.
     expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
-    // No counter moves. The report is contended, not broken, exactly as on the
-    // revision arm next to it.
-    expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
-    expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    // A COUNTED failure, not a flat release, and this is the assertion that
+    // stops the loop coming back. Neither way into this branch heals on retry,
+    // so a release that moves no counter is claimed and re-rendered on every
+    // other tick for ever, keeps its `behind_since` anchor at the head of the
+    // queue, and starves every other report with nothing above `info` in the
+    // logs. The counter is what backs it off and makes it visible.
+    expect(h.store.recordTransientFailure).toHaveBeenCalled();
+    expect(h.store.release).not.toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
   });
 
   it("refuses a file that cannot say which jobsite name is printed on it", async () => {
@@ -963,9 +970,17 @@ describe("runDropboxSyncTick", () => {
 
     const result = await runDropboxSyncTick(h.deps);
 
-    expect(result).toEqual({ kind: "render-race", reportId: 7 });
+    expect(result).toEqual({
+      kind: "failed",
+      reportId: 7,
+      classification: "transient",
+    });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
+    // The one that cannot heal at all: `regenerate` reads a null name as
+    // "cannot tell" and declines, so no retry ever stamps one. Counted rather
+    // than released for exactly that reason.
+    expect(h.store.recordTransientFailure).toHaveBeenCalled();
   });
 
   it("records the drawn jobsite name on the ordinary rename delivery", async () => {

@@ -165,9 +165,10 @@ const DB_NOW = `(now() AT TIME ZONE 'UTC')`;
 const BUILD = "build-under-test";
 
 // The one predicate that decides what reaches the client, copied here the same
-// way the statements are. Parameterised on the two aliases because the marking
-// statement asks it twice under different names, which is exactly why the
-// product keeps it in one fragment rather than three hand written copies.
+// way the statements are. Parameterised on THREE aliases, sync, report and
+// project, because the marking statement asks it twice under different names.
+// The project alias is the one the whole rename clause turns on, and it is why
+// both arms of that statement had to gain a join.
 const behindOn = (syncAlias, reportAlias, projectAlias) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
@@ -325,11 +326,12 @@ section("0. the statements here still match the ones the server runs");
       "post-render read: every part of the delivered set comes from the row",
       "SELECT pdf_revision, pdf_layout_version, pdf_project_name FROM reports WHERE id = ${reportId}",
     ],
-    // THE TWO CLAUSES OF THAT PREDICATE, searched in the helpers file where it
-    // now lives. They are listed one per entry rather than as one block because
-    // each answers a different question and each has its own way of going
-    // wrong, and because a single long fragment would report "the predicate
-    // changed" without saying which half of the client deliverable it broke.
+    // THE THREE CLAUSES OF THAT PREDICATE, searched in the helpers file where
+    // it now lives. They are listed one per entry rather than as one block
+    // because each answers a different question and each has its own way of
+    // going wrong, and because a single long fragment would report "the
+    // predicate changed" without saying which part of the client deliverable it
+    // broke.
     [
       "behind: the content moved",
       "coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision",

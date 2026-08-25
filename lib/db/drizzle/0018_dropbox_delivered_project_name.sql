@@ -23,7 +23,13 @@
 -- Dropbox was drawn with whatever name the file on disk carries now, which is
 -- exactly the assumption this column exists to stop anyone making. Null reads as
 -- "not in sync" and heals on the first tick. The accepted cost is one redundant
--- overwrite per already-delivered report inside the epoch window on this deploy.
+-- overwrite per already-delivered report inside the epoch window on this
+-- deploy. MEASURED against production before merging rather than inherited from
+-- 0017's header, which is where an earlier draft of this line got its number:
+-- two rows carry a `synced_at`, and no report anywhere has a null
+-- `pdf_project_name`. So this deploy rewrites two files in the client's folder,
+-- one per sweeper tick, and the population that the runner's name refusal
+-- withholds is empty.
 --
 -- ROLLBACK: do nothing. The previous image names this column nowhere, so rolling
 -- the image back leaves a working system carrying one column nobody reads.
