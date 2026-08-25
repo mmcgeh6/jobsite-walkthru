@@ -442,9 +442,7 @@ export interface DropboxSyncConfig {
    * bound directly rather than staging three inert reports to observe it, which
    * would make the test about the fixture instead of about the bound.
    *
-   * Refused below zero and at zero. Zero would read as a legal "look but never
-   * deliver" mode, and nothing wants that: it is what a mis-typed environment
-   * variable looks like, and it would stop every delivery silently.
+   * Refused below zero and at zero, see `maxAttemptsOf`.
    */
   maxAttemptsPerTick?: number;
   maxPdfBytes?: number;
@@ -793,13 +791,22 @@ export async function runDropboxSyncTick(
 /**
  * The bound, resolved and validated in ONE place, the same way the lease is.
  *
- * Refused at zero as well as below it. A zero would leave `plan` empty and the
- * walk would deliver nothing for ever while every other signal in the file
- * stayed healthy: candidates read, nothing claimed, no failure counted, no log
- * line that says anything is wrong. That is the shape of a silent outage, and
- * it is reachable from one mis-typed configuration value, so it throws here
- * rather than being clamped. A throw is reported by the poller as a broken
- * loop, which is the honest description.
+ * Refused at zero as well as below it. A zero would make the walk deliver
+ * nothing for ever while every other signal in the file stayed healthy:
+ * candidates read, nothing claimed, no failure counted, no log line saying
+ * anything is wrong. That is the shape of a silent outage, so it throws rather
+ * than being clamped, and a throw is reported by the poller as a broken loop.
+ *
+ * UNREACHABLE IN PRODUCTION TODAY, and saying so is the point rather than an
+ * admission. `dropbox-sync-boot.ts` builds the config from two environment
+ * variables and passes `{ rootFolder, syncEpoch }` alone, so this knob, the
+ * lease, the window, the size cap and the upload deadline are every one of them
+ * defaults. Nothing here is defended against a mis-typed environment variable,
+ * because there is no environment variable; what it is defended against is the
+ * next caller that starts passing a config. `leaseSecondsOf` above carries the
+ * same property and states it the same way. An earlier version of this comment
+ * claimed the environment could reach it, which is the kind of false statement
+ * this file treats as a defect in its own right.
  */
 function maxAttemptsOf(config: DropboxSyncConfig): number {
   const maxAttempts = config.maxAttemptsPerTick ?? SYNC_MAX_ATTEMPTS_PER_TICK;
