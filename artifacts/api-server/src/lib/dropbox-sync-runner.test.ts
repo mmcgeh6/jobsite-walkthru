@@ -2451,12 +2451,36 @@ describe("a tick whose first attempt does nothing", () => {
     // The cost side of the same change. `ensureFreshPdf` is the expensive call
     // and the reason the bound exists; a walk that rendered every eligible
     // candidate before choosing would be a worse bug than the one being fixed.
-    const h = makeHarness({ candidates: twoCandidates() });
-    staleRenderFor(h, 7);
+    //
+    // FOUR CANDIDATES AGAINST A BOUND OF TWO, and the shape is the whole test.
+    // With two candidates and a walk that attempts both, the window and the
+    // attempted set are the same set, so "not the whole window" has nothing to
+    // exclude and a render-everything-then-choose implementation measures
+    // identical. Reports 9 and 10 exist only so that there is something the
+    // assertion can prove was never rendered.
+    const h = makeHarness({
+      candidates: [7, 8, 9, 10].map((reportId, i) =>
+        makeCandidate({
+          reportId,
+          projectId: reportId,
+          behindSince: t(BASE + i),
+        }),
+      ),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    // Every render hands back a stale file, so both attempts are inert and the
+    // walk stops on the bound rather than on a delivery.
+    h.store.readStoredPdfRender.mockImplementation(async () => {
+      h.order.push("readStoredPdfRender");
+      return {
+        pdfRevision: 2,
+        pdfLayoutVersion: STORED_LAYOUT,
+        pdfProjectName: STORED_PROJECT_NAME,
+      };
+    });
 
     await runDropboxSyncTick(h.deps);
 
-    expect(h.ensureFreshPdf).toHaveBeenCalledTimes(2);
     expect(h.ensureFreshPdf.mock.calls.map((call) => call[0])).toEqual([7, 8]);
   });
 });
@@ -2488,6 +2512,10 @@ describe("a tick whose first attempt does something", () => {
 
     expect(h.uploader.uploadPdf).toHaveBeenCalledTimes(1);
     expect(h.store.claim).toHaveBeenCalledTimes(1);
+    // The part an older test does not already hold: the walk did not go round
+    // again. Without this the case is covered by "syncs one report per tick
+    // even when several are eligible", over a strictly larger fixture.
+    expect(h.store.listCandidates).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
   });
 
@@ -2506,6 +2534,11 @@ describe("a tick whose first attempt does something", () => {
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result.kind).toBe("failed");
+    expect(h.store.recordTransientFailure).toHaveBeenCalledWith(
+      7,
+      expect.stringContaining("503"),
+      BACKOFF_BASE_MS,
+    );
     expect(h.store.recordTransientFailure).toHaveBeenCalledTimes(1);
     expect(h.store.claim).toHaveBeenCalledTimes(1);
     expect(h.store.claim).not.toHaveBeenCalledWith(8, expect.anything());
@@ -2585,13 +2618,19 @@ describe("the attempt bound", () => {
     });
   }
 
+  // SIZED FROM THE CONSTANT, not a fixed four. The last test in this describe
+  // asserts the walk spends exactly `SYNC_MAX_ATTEMPTS_PER_TICK` attempts, and
+  // with a hard-coded four a shipped bound of five would run out of candidates
+  // and go red for a reason that has nothing to do with the property.
   const fourCandidates = () =>
-    [7, 8, 9, 10].map((reportId, i) =>
-      makeCandidate({
-        reportId,
-        projectId: reportId,
-        behindSince: t(BASE + i),
-      }),
+    Array.from(
+      { length: Math.max(4, SYNC_MAX_ATTEMPTS_PER_TICK + 1) },
+      (_, i) =>
+        makeCandidate({
+          reportId: 7 + i,
+          projectId: 7 + i,
+          behindSince: t(BASE + i),
+        }),
     );
 
   it("stops trying after the configured number of attempts", async () => {
@@ -2623,13 +2662,13 @@ describe("the attempt bound", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    // THREE, not four. The count comes from the final pass's own read, which
-    // excludes the reports this tick already tried, so it answers "how many
-    // could this tick still have delivered" rather than "how many were behind
-    // when it started". The second number is the one a reader would assume and
-    // it is the less useful of the two.
+    // TWO, and the field is named for what it counts. The final read excludes
+    // the reports this tick already tried, and the one being attempted on that
+    // pass is then excluded too, so what is left is the number of reports this
+    // tick could have delivered and did not. Reporting the raw eligible count
+    // put a number in the log one above what the sentence beside it claims.
     expect(warn).toHaveBeenCalledWith(
-      { maxAttempts: 2, eligible: 3, window: SYNC_CANDIDATE_WINDOW },
+      { maxAttempts: 2, untried: 2, window: SYNC_CANDIDATE_WINDOW },
       expect.stringContaining("attempt bound"),
     );
   });
@@ -2701,11 +2740,67 @@ describe("the attempt bound", () => {
     // would leave the sweeper reading candidates and delivering nothing for
     // ever with every other signal in the file healthy. A throw is reported by
     // the poller as a broken loop, which is the honest description.
-    for (const bad of [0, -1, 1.5]) {
+    //
+    // BOTH ENDS, and the upper one is the end the constant's docblock actually
+    // argues about: its case is that a tick rendering the whole window would
+    // spend minutes of event loop to deliver one report. A validator that
+    // refuses 0 and accepts 25 enforces the bound nobody was worried about.
+    for (const bad of [0, -1, 1.5, SYNC_CANDIDATE_WINDOW + 1, 1_000]) {
       const h = makeHarness({ config: { maxAttemptsPerTick: bad } });
       await expect(runDropboxSyncTick(h.deps)).rejects.toThrow(RangeError);
       expect(h.store.claim).not.toHaveBeenCalled();
     }
+  });
+
+  it("says once, not twice a minute, that the bound is costing a delivery", async () => {
+    // The state this warns about can last, and the tick repeats every thirty
+    // seconds. The all-quarantined error twenty lines away is latched for
+    // exactly this reason, and its comment is the argument: a thirty second
+    // tick turns a harmless line into double the log volume of the busiest
+    // path.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
+  it("says it again once the state has actually been away", async () => {
+    // The other half, and the reason the latch is cleared where a tick ends
+    // normally rather than only inside its own branch. A latch that never
+    // cleared would report the state ending at the moment it next began.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+    // A tick that delivers: the condition is gone, so the latch clears.
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+    // And back again.
+    fourRaced(h);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(2);
   });
 });
 
@@ -2740,36 +2835,45 @@ describe("endsTheTick", () => {
     }
   });
 
-  it("classifies every member of the union, so a new outcome cannot default to continuing", () => {
-    // The control for the two tests above: they assert nine literals, and a
-    // union that grew a tenth member would leave both of them green. Counting
-    // the union's members is not possible at run time, so this asserts the
-    // TYPE-level completeness instead, by requiring every kind listed here to
-    // be assignable and the list to be exhaustive.
-    const kinds: SyncTickResult["kind"][] = [
-      "render-busy",
-      "idle",
-      "deferred",
-      "raced",
-      "synced",
-      "render-race",
-      "nothing-newer",
-      "failed",
-    ];
-    // If a member is added to `SyncTickResult`, this assignment stops
-    // type-checking and this file fails to compile, which is the point.
-    const exhaustive: Record<SyncTickResult["kind"], true> = {
+  it("classifies every member of the union, and executes every classification", () => {
+    // THE PREDICATE IS DRIVEN FROM THE RECORD, which is the whole point. The
+    // first version of this test asserted one hand-written list against another
+    // hand-written list five lines below it and never called `endsTheTick` at
+    // all: a tautology that proved the author typed eight strings twice. The
+    // compile error on a new union member was real, but clearing it meant
+    // adding a key to two literals, and nothing then forced the new kind
+    // through an assertion.
+    //
+    // Now the record IS the expectation. A member added to `SyncTickResult`
+    // fails to compile until someone writes down whether it ends the tick, and
+    // that answer is executed rather than admired.
+    const expected: Record<SyncTickResult["kind"], boolean> = {
+      raced: false,
+      "render-race": false,
       "render-busy": true,
       idle: true,
       deferred: true,
-      raced: true,
       synced: true,
-      "render-race": true,
       "nothing-newer": true,
       failed: true,
     };
+    const sample: Record<SyncTickResult["kind"], SyncTickResult> = {
+      raced: { kind: "raced", reportId: 7 },
+      "render-race": { kind: "render-race", reportId: 7 },
+      "render-busy": { kind: "render-busy" },
+      idle: { kind: "idle" },
+      deferred: { kind: "deferred", candidates: 3 },
+      synced: { kind: "synced", reportId: 7, syncedRevision: 3 },
+      "nothing-newer": { kind: "nothing-newer", reportId: 7 },
+      failed: { kind: "failed", reportId: 7, classification: "transient" },
+    };
 
-    expect(Object.keys(exhaustive).sort()).toEqual([...kinds].sort());
+    for (const kind of Object.keys(expected) as SyncTickResult["kind"][]) {
+      expect(endsTheTick(sample[kind])).toBe(expected[kind]);
+    }
+    // And that the loop above was not empty, which is how a table-driven test
+    // reports a clean pass over nothing.
+    expect(Object.keys(expected)).toHaveLength(8);
   });
 });
 
@@ -2904,6 +3008,9 @@ describe("a tick that did work before the queue emptied", () => {
       kind: "render-race",
       reportId: 7,
     });
+    // Without this the assertion above is satisfied by a one-attempt tick that
+    // never reached the fallback this test is named for.
+    expect(h.store.listCandidates).toHaveBeenCalledTimes(2);
   });
 
   it("reports what it did, not deferred, when what is left is still mid-edit", async () => {
@@ -2922,5 +3029,152 @@ describe("a tick that did work before the queue emptied", () => {
       kind: "render-race",
       reportId: 7,
     });
+    expect(h.store.listCandidates).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * The two things the re-read broke, and neither was visible to any assertion.
+ *
+ * Both found by review rather than by the suite, and both are about the walk
+ * measuring a population it narrowed itself: `release` and `claim` write
+ * `retry_after` above the tick, so a later read of the same tick no longer
+ * contains the reports this tick already touched.
+ */
+describe("what a later read of the same tick may be used for", () => {
+  /**
+   * A store whose reads SHRINK, the way the real one does.
+   *
+   * The default harness returns a static list, which is exactly why neither of
+   * these regressions could be seen: the mechanism that creates the second,
+   * smaller read is a database exclusion the suite never executes.
+   */
+  function shrinkingStore(h: Harness, reads: SyncCandidate[][]) {
+    let read = 0;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      const candidates = reads[Math.min(read, reads.length - 1)];
+      read += 1;
+      return { candidates, now: t(BASE + SYNC_QUIET_PERIOD_MS + 1) };
+    });
+  }
+
+  it("does not announce a total quarantine on a population the walk itself narrowed", async () => {
+    // THE FIXTURE HAS TO REALLY QUARANTINE SOMETHING, and the first version of
+    // this test did not. It asserted that an error was not logged in a scenario
+    // where nothing was ever quarantined, so it passed against the defect and
+    // against the fix alike. Mutation caught it: restoring the bug left this
+    // green. Quarantine is entered only by MAX_UNRECORDED_FAILURES consecutive
+    // bookkeeping writes that the row refuses, so it has to be driven.
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      uploadPdf: vi.fn(async () => {
+        throw new DropboxSyncError("503 from Dropbox", "transient");
+      }),
+    });
+    h.store.recordTransientFailure.mockRejectedValue(
+      new Error('invalid byte sequence for encoding "UTF8": 0x00'),
+    );
+
+    // Report 7 alone in the window, until it is given up on. One tick MORE
+    // than the failure bound: the third failure is what quarantines it, and
+    // the alarm cannot fire until a later read finds it already quarantined
+    // with nothing else behind.
+    for (let i = 0; i < MAX_UNRECORDED_FAILURES + 1; i += 1) {
+      await runDropboxSyncTick(h.deps);
+    }
+    // The alarm is EXPECTED to have fired by now: at this point report 7 really
+    // is the whole behind set and really is quarantined. Everything after this
+    // line is about the alarm firing a second time for a bad reason.
+    const legitimate = error.mock.calls.filter((call) =>
+      String(call[1]).includes("has been quarantined"),
+    ).length;
+    expect(legitimate).toBe(1);
+
+    // Now a healthy report 8 arrives beside the quarantined 7 and loses its
+    // render race. The first read holds both, so the latch is armed again. The
+    // second read holds only the quarantined 7, because report 8 was just
+    // released and the store excludes a row inside its retry window.
+    let read = 0;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      const candidates =
+        read === 0
+          ? [
+              makeCandidate({ reportId: 7, behindSince: t(BASE) }),
+              makeCandidate({
+                reportId: 8,
+                projectId: 9,
+                behindSince: t(BASE + 1),
+              }),
+            ]
+          : [makeCandidate({ reportId: 7, behindSince: t(BASE) })];
+      read += 1;
+      return { candidates, now: t(BASE + SYNC_QUIET_PERIOD_MS + 1) };
+    });
+    h.store.readStoredPdfRender.mockImplementation(async () => {
+      h.order.push("readStoredPdfRender");
+      return {
+        pdfRevision: 2,
+        pdfLayoutVersion: STORED_LAYOUT,
+        pdfProjectName: STORED_PROJECT_NAME,
+      };
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    // Report 8 is behind, is not quarantined, and goes out about a minute
+    // later. Saying nothing behind will be delivered until the process
+    // restarts would send an operator to restart a process that is working,
+    // and because the first pass of every tick re-arms the latch it would say
+    // it again every thirty seconds.
+    expect(h.store.release).toHaveBeenCalledWith(8, RENDER_RACE_RETRY_MS);
+    const afterwards = error.mock.calls.filter((call) =>
+      String(call[1]).includes("has been quarantined"),
+    ).length;
+    expect(afterwards).toBe(legitimate);
+  });
+
+  it("anchors behind_since before every read, not only the first", async () => {
+    // `dropbox-sync-store.ts` justifies clearing the anchor on success with the
+    // sentence "the window where the row is behind with a null anchor closes
+    // inside one tick, because markReportsBehind runs before listCandidates on
+    // every pass". A walk that marked once and read three times made that false
+    // for the second and third read, and the report that fell in the gap is
+    // warned about as evidence of a broken marking statement.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({ reportId: 7, behindSince: t(BASE) }),
+        makeCandidate({ reportId: 8, projectId: 9, behindSince: t(BASE + 1) }),
+      ],
+      config: { maxAttemptsPerTick: 3 },
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return false;
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    // ABSOLUTE FIRST, then the relation. Comparing two actuals is satisfied by
+    // an implementation that hoisted BOTH statements back out of the loop: one
+    // read, one mark, still in the right order. Two candidates against a bound
+    // of three with every claim refused is exactly three reads.
+    expect(h.store.listCandidates).toHaveBeenCalledTimes(3);
+    expect(h.store.markReportsBehind.mock.calls.length).toBe(
+      h.store.listCandidates.mock.calls.length,
+    );
+    // And in that order, every time: an anchor written after the read it was
+    // meant to inform is an anchor a tick late.
+    const marks = h.order.filter(
+      (step) => step === "markReportsBehind" || step === "listCandidates",
+    );
+    expect(marks).toEqual(
+      Array.from({ length: h.store.listCandidates.mock.calls.length }, () => [
+        "markReportsBehind",
+        "listCandidates",
+      ]).flat(),
+    );
   });
 });

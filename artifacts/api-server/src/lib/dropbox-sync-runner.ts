@@ -107,7 +107,8 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance
  * `isRenderInFlight()` cannot see the other process's render and the headline
  * "yield to a person" guarantee is simply void; the global render cap becomes
- * four; "one report per tick" becomes two. Worse, `regenerate()` writes
+ * four; "one delivery per tick" becomes two, and the attempt bound becomes two
+ * bounds running side by side. Worse, `regenerate()` writes
  * `reports.pdf_path`, an absolute path on the RENDERING instance's local disk,
  * into the shared database, and this is the first thing in the codebase that
  * renders without a request. Do not scale this service out until report PDFs
@@ -196,7 +197,13 @@ export const RENDER_RACE_RETRY_MS = 60_000;
  * A cost bound, not a correctness one, and the difference decides what a
  * reader should expect of it. The walk stops the moment an attempt does
  * anything, so this number is only ever spent on attempts that did nothing at
- * all: a report another worker holds, or one whose render lost its own race.
+ * all: a report whose claim was refused, or one whose render lost its own
+ * race. Note what a refused claim means HERE rather than in general: this
+ * service runs as ONE instance, as the header says twice, so the only writer
+ * of `retry_after` is this same process and a refusal means the row carries a
+ * lease or a backoff we wrote, or the report is gone. "Another worker holds
+ * it" is the multi-instance reading, and that deployment is the one the header
+ * tells you not to create.
  * With a bound of three the tick still delivers while fewer than three of the
  * leading eligible candidates are inert, which covers every population this
  * product has. It is not a promise that a fourth inert report cannot delay a
@@ -209,9 +216,16 @@ export const RENDER_RACE_RETRY_MS = 60_000;
  * IT DOES NOT TOUCH `MAX_CONCURRENT_RENDERS`, and reading it as if it did is
  * the mistake worth heading off. That cap bounds SIMULTANEOUS renders; the
  * attempts here are awaited one after another, so at most one of them is in
- * flight at a time however high this goes. What grows with this number is the
- * DURATION of a tick, and the poller is non-overlapping, so a longer tick
- * costs ticks rather than concurrency.
+ * flight at a time however high this goes.
+ *
+ * WHAT DOES GROW IS EVENT LOOP TIME, and saying "the duration of a tick" reads
+ * as scheduling when the cost is sharper than that. pdfkit is synchronous CPU
+ * on the loop that serves requests, so each attempt is an uninterrupted block,
+ * measured in `ensure-fresh-pdf.ts` at 88ms for a ten-finding report and 184ms
+ * with twenty-five findings and photographs. This number multiplies how many of
+ * those one tick can contain. Three of them is a fifth of a second in the worst
+ * measured case, against a thirty second tick, which is why three is
+ * comfortable and twenty-five would not be.
  */
 export const SYNC_MAX_ATTEMPTS_PER_TICK = 3;
 
@@ -625,11 +639,6 @@ export async function runDropboxSyncTick(
   // download, and nothing here is worth a second of that.
   if (deps.isRenderInFlight()) return { kind: "render-busy" };
 
-  // ONCE PER TICK, not once per attempt. A report that becomes behind while
-  // this tick is walking can wait thirty seconds; re-stamping anchors between
-  // attempts would add a write to the rare path for no gain.
-  await store.markReportsBehind(config.syncEpoch);
-
   // Reports this tick has already tried. See the read below for why a process
   // local set is here at all when the query already excludes them.
   const attempted = new Set<number>();
@@ -658,6 +667,24 @@ export async function runDropboxSyncTick(
     //
     // Re-reading costs one indexed query per extra attempt, and only on the
     // path where an attempt did nothing, which is the rare one.
+    // BEFORE EVERY READ, not once per tick, and that is an invariant another
+    // file names rather than a preference. `dropbox-sync-store.ts` justifies
+    // clearing `behind_since` on success with the sentence "the window where
+    // the row is behind with a null anchor closes inside one tick, because
+    // `markReportsBehind` runs before `listCandidates` on every pass". A walk
+    // that marked once and read three times made that false for the second and
+    // third read: a report going behind mid-walk on an axis that does not move
+    // `updated_at`, a rename or a renderer change, comes back with a null
+    // anchor, and `reportWhy` then warns that the marking statement did not
+    // reach it, which is untrue and sends a reader after a broken statement.
+    //
+    // An earlier version of this comment called the extra write a cost for no
+    // gain. Both halves were wrong: keeping a documented invariant true is the
+    // gain, and there is barely a cost, because both arms of the statement are
+    // guarded on `behind_since IS NULL` and touch nothing in steady state.
+    // Found by review.
+    await store.markReportsBehind(config.syncEpoch);
+
     const { candidates, now } = await store.listCandidates(
       config.syncEpoch,
       window,
@@ -706,6 +733,34 @@ export async function runDropboxSyncTick(
     // quarantined too, the condition went false and true again with the alarm
     // silent, which is the escalation an operator most needs told. Found by the
     // red team.
+    // ONLY THE FIRST READ OF A TICK CAN HONESTLY SAY THIS, and every diagnostic
+    // below depends on it. A later read has this tick's own work excluded from
+    // it: `release` and `claim` both write `retry_after` above the tick, and
+    // `listCandidates` filters on that column, so the walk SHRINKS the
+    // population it is then measuring.
+    //
+    // Measured consequence, found by review. One quarantined report beside one
+    // healthy report that loses its render race: the first read sees both and
+    // resets the latch, the second read sees the quarantined one alone, and the
+    // alarm fires saying nothing already behind will be delivered until the
+    // process restarts. The healthy report goes out sixty seconds later, so the
+    // sentence is false, and because the reset happens on every tick's first
+    // pass the line repeats on a cycle. That is precisely the "once per
+    // transition, not once per tick" property the latch exists to provide, lost
+    // to the change that introduced the second read.
+    //
+    // The mid-edit warning below is gated for the same reason, though it errs
+    // the other way: on a later read it would go quiet rather than lie.
+    // NO PASS GUARD ON THE RESET, and its absence is the considered version.
+    // Gating this on the first pass reads like the right symmetry with the
+    // alarm below and is unreachable: the reset needs some candidate to be
+    // un-quarantined, and a pass where that is FALSE has an empty `eligible`
+    // and returns before it can reach a second pass. So a later pass can only
+    // ever be reached by a pass that already reset. Mutation proved it, exactly
+    // the way this file's `candidates.length > 0` guard was proved dead a few
+    // lines down, and the rule there applies here: a condition that reads as a
+    // guard and cannot fire is worse than no condition, because the next reader
+    // trusts it.
     if (quarantined < candidates.length) allQuarantinedReported = false;
     if (eligible.length === 0) {
       // No `&& candidates.length > 0` here. An empty window returns `idle`
@@ -713,6 +768,12 @@ export async function runDropboxSyncTick(
       // guard, it was dead code, and mutation proved it by deleting it with the
       // suite still green. The test that claimed to cover it was passing on the
       // early return instead.
+      if (attempt > 1) {
+        // Nothing to say. The population this read describes is one this tick
+        // narrowed itself, so neither diagnostic below would be about the
+        // world.
+        return last ?? { kind: "deferred", candidates: candidates.length };
+      }
       if (quarantined >= candidates.length) {
         // ONCE PER TRANSITION, not once per tick. The same diff argues in the
         // opposite direction for the un-park line, which was made conditional
@@ -758,7 +819,13 @@ export async function runDropboxSyncTick(
     const chosen = eligible[0];
     attempted.add(chosen.reportId);
     last = await attemptOne(chosen, deps, leaseSeconds, now);
-    if (endsTheTick(last)) return last;
+    if (endsTheTick(last)) {
+      // Cleared wherever the tick ends normally, not only where the bound is
+      // missed. A latch that only cleared inside its own branch would report
+      // the state ending at the moment it next began.
+      attemptBoundReported = false;
+      return last;
+    }
 
     if (attempt >= maxAttempts) {
       // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
@@ -772,19 +839,39 @@ export async function runDropboxSyncTick(
       // `eligible.length > 1` rather than a comparison against the bound: this
       // is the LAST pass's own read, so anything beyond the one just attempted
       // is a report this tick could have delivered and did not.
-      if (eligible.length > 1) {
-        logger.warn(
-          { maxAttempts, eligible: eligible.length, window },
-          "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
-        );
+      // UNTRIED, not eligible. The sentence says a report was not tried, so
+      // the number beside it has to be the number of reports not tried; the
+      // final read's `eligible` includes the one this pass just attempted, so
+      // reporting it directly puts a count in the log that is one above what
+      // the message claims. An operator reconciling the two would find the
+      // message wrong rather than the count.
+      const untried = eligible.length - 1;
+      if (untried > 0) {
+        // LATCHED, like the all-quarantined error and for the same reason
+        // stated there: an unlatched line on a thirty second tick is two a
+        // minute for as long as the state lasts, and this state can last. What
+        // clears it is any tick that does not end this way, which is the honest
+        // definition of the condition going away.
+        if (!attemptBoundReported) {
+          attemptBoundReported = true;
+          logger.warn(
+            { maxAttempts, untried, window },
+            "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
+          );
+        }
+      } else {
+        attemptBoundReported = false;
       }
       return last;
     }
 
-    logger.info(
-      { reportId: chosen.reportId, outcome: last.kind, attempt, maxAttempts },
-      "a Dropbox sync attempt did nothing; trying the next eligible report in the same tick",
-    );
+    // NO LINE HERE, deliberately. Every attempt already logged the rule that
+    // released it (`reportWhy`) and the reason it did nothing, so a third line
+    // saying the walk continued adds no fact. It is not free either: this runs
+    // on a thirty second tick, and the same argument the all-quarantined latch
+    // is built on applies, that an unlatched line on a repeating path is how a
+    // log stops being read. The bound's own warning below is the one thing the
+    // other lines cannot say.
   }
 }
 
@@ -810,9 +897,21 @@ export async function runDropboxSyncTick(
  */
 function maxAttemptsOf(config: DropboxSyncConfig): number {
   const maxAttempts = config.maxAttemptsPerTick ?? SYNC_MAX_ATTEMPTS_PER_TICK;
-  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+  // BOTH ENDS. The first version checked only the lower one, which is the end
+  // the constant's docblock does not argue about: its entire cost case is that
+  // a tick rendering the whole window would spend minutes of event loop to
+  // deliver one report. Accepting 25, or a million, while refusing 0 enforces
+  // the bound nobody was worried about and leaves the one that was. The window
+  // is the ceiling because `attempted` drains `eligible` anyway, and it is
+  // also the number the docblock calls unacceptable, so it is the right
+  // refusal. `leaseSecondsOf` bounds both ends for the same reason.
+  if (
+    !Number.isInteger(maxAttempts) ||
+    maxAttempts < 1 ||
+    maxAttempts > SYNC_CANDIDATE_WINDOW
+  ) {
     throw new RangeError(
-      `maxAttemptsPerTick must be an integer of at least 1; got ${maxAttempts}`,
+      `maxAttemptsPerTick must be an integer between 1 and ${SYNC_CANDIDATE_WINDOW}; got ${maxAttempts}`,
     );
   }
   return maxAttempts;
@@ -842,17 +941,29 @@ async function attemptOne(
  * Whether an attempt's outcome is the end of the tick.
  *
  * The whole decision of this card, so it is one named predicate rather than a
- * condition inlined into the walk. The rule is narrow deliberately: a tick
- * moves on ONLY from an outcome that touched nothing, and every outcome that
- * wrote something, counted something or yielded to somebody stops it.
+ * condition inlined into the walk. The rule is: the walk continues past an
+ * outcome that neither DELIVERED nor COUNTED A FAILURE, and stops on every
+ * other one.
  *
- *  - `raced` CONTINUES. Another worker holds the lease, so this process did no
- *    work and wrote nothing. `job-runner.ts` already continues its own claim
- *    loop on exactly this outcome.
- *  - `render-race` CONTINUES. This is the outcome the card is about. Nothing is
- *    recorded and no counter moves, on purpose: the report is popular, not
- *    broken. It keeps `behind_since`, so it keeps the head of the queue, and
- *    before this it also kept the tick.
+ * An earlier version of this sentence said "touched nothing", which is false
+ * of one of the two outcomes it continues on: `render-race` reaches its return
+ * only after `release` writes `retry_after` sixty seconds out. What matters is
+ * not whether a write happened but whether the report moved towards the client
+ * or towards a backoff, and a released report has done neither.
+ *
+ *  - `raced` CONTINUES. The claim was refused, so this process did no work and
+ *    wrote nothing on this attempt. On one instance that means the row already
+ *    carries a lease or a backoff this process wrote, or the report has been
+ *    deleted; on two it would mean another worker. Either way there is nothing
+ *    here to do. `job-runner.ts` already continues its own claim loop on
+ *    exactly this outcome.
+ *  - `render-race` CONTINUES. This is the outcome the card is about. No
+ *    counter moves, on purpose: the report is popular, not broken. It keeps
+ *    `behind_since`, so it returns to the head of the queue as soon as the
+ *    sixty second nudge `release` writes has passed, and before this it also
+ *    kept the tick. It does not keep the head of the queue THROUGHOUT, which
+ *    an earlier version of this line implied and the file's own header
+ *    correctly denies: that same write excludes it from the next two reads.
  *  - `render-busy` STOPS, and it is the one continuing outcome that must not.
  *    A person is waiting on a download. The top of the tick yields on the same
  *    condition before it queries anything, so continuing the walk here would
@@ -868,11 +979,17 @@ async function attemptOne(
  *    retrying Dropbox immediately after Dropbox failed, which is exactly the
  *    traffic the backoff curve exists to prevent.
  *  - `idle` and `deferred` are outcomes of the tick, never of an attempt, so
- *    they cannot arrive here. They are listed as stopping rather than omitted
- *    because omitting them would make this a partial function of its own
- *    parameter type, and the next outcome added would then silently continue
- *    the walk. Adding a member to `SyncTickResult` should be a decision made
- *    here, not a default inherited from how this was written.
+ *    they cannot arrive here. They are documented anyway because the list is
+ *    what a reader checks a new member against.
+ *
+ * WHAT ACTUALLY FORCES A DECISION ON A NEW MEMBER is the exhaustive record in
+ * the test, not this list and not the shape of the expression below. Being a
+ * deny-list, this returns true for anything it does not name, so a member
+ * added to `SyncTickResult` defaults to STOPPING the tick. That is the safe
+ * default and it is deliberate. An earlier version of this comment claimed the
+ * opposite, that a new outcome would silently CONTINUE the walk, which would
+ * only be true of an allow-list and is the more alarming of the two readings,
+ * so it is worth being clear which one is here.
  *
  * EXPORTED FOR ITS OWN TEST, and that is worth one line of justification since
  * nothing in production imports it. Reached through the walk, each of these
@@ -1064,14 +1181,20 @@ async function syncOne(
     //      name never advances, so a persistent render fault loops the same way.
     //
     // Released at a flat sixty seconds, either one is claimed, rendered and
-    // released on every other tick, for ever. `release` does not clear
-    // `behind_since`, so the row also keeps its anchor and sorts first under
-    // `ORDER BY s.behind_since ASC` for ever: the pass delivers exactly one
-    // report per tick, so TWO such rows deliver nothing at all, silently.
-    // `failTransiently` is what this needs instead. It backs off on the same
-    // curve as every other failure here, to a thirty minute ceiling, and it
-    // moves a counter, so the row stops owning the head of the queue and the
-    // fault stops being invisible.
+    // released on every other tick, for ever, burning a render each time and
+    // moving nothing. `release` does not clear `behind_since`, so the row keeps
+    // its anchor and returns to the front under `ORDER BY s.behind_since ASC`
+    // as soon as the nudge expires. `failTransiently` is what this needs
+    // instead: it backs off on the same curve as every other failure here, to a
+    // thirty minute ceiling, and it MOVES A COUNTER, so the fault stops being
+    // invisible.
+    //
+    // This used to argue from a stronger consequence, that two such rows
+    // deliver nothing at all because the pass delivers one report per tick.
+    // That is no longer true, and it is worth saying which part changed rather
+    // than quietly deleting it: the walk added for card 86bbm9232 steps past
+    // exactly this outcome, so two of these rows now cost attempts rather than
+    // the whole tick. The conclusion is unchanged and rests on the counter.
     //
     // WHAT THIS DELIBERATELY STILL WITHHOLDS, because an earlier version of
     // this comment claimed the opposite and was wrong. The guard is NOT scoped
@@ -1345,6 +1468,9 @@ const unrecordedFailures = new Map<number, number>();
 /** Latch for the all-quarantined alarm, so it says so once, not every tick. */
 let allQuarantinedReported = false;
 
+/** The same, for the attempt bound's warning. See where it is written. */
+let attemptBoundReported = false;
+
 /**
  * A cap on that map, because it is the one structure here that only ever grows.
  *
@@ -1414,6 +1540,9 @@ function isQuarantined(reportId: number): boolean {
 export function resetQuarantineForTests(): void {
   unrecordedFailures.clear();
   allQuarantinedReported = false;
+  // Not a quarantine, but the same kind of thing and the same hazard: a latch
+  // left set by one test silences the line every later test would assert on.
+  attemptBoundReported = false;
 }
 
 async function failPermanently(
