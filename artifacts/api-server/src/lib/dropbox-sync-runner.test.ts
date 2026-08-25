@@ -2623,18 +2623,48 @@ describe("the attempt bound", () => {
 
     await runDropboxSyncTick(h.deps);
 
+    // THREE, not four. The count comes from the final pass's own read, which
+    // excludes the reports this tick already tried, so it answers "how many
+    // could this tick still have delivered" rather than "how many were behind
+    // when it started". The second number is the one a reader would assume and
+    // it is the less useful of the two.
     expect(warn).toHaveBeenCalledWith(
-      { maxAttempts: 2, eligible: 4, window: SYNC_CANDIDATE_WINDOW },
+      { maxAttempts: 2, eligible: 3, window: SYNC_CANDIDATE_WINDOW },
       expect.stringContaining("attempt bound"),
     );
   });
 
-  it("does not cry starvation when the window simply ran out", async () => {
-    // The other direction, and the reason the log line carries a condition
-    // rather than firing whenever a tick delivers nothing. Two eligible reports
-    // and a bound of three: the walk ended because there was nothing left to
-    // try, which is an ordinary quiet tick and not something to page anyone
-    // about.
+  it("does not cry starvation when the bound and the queue ran out together", async () => {
+    // The other direction, and the reason the line carries a condition rather
+    // than firing whenever a tick delivers nothing.
+    //
+    // TWO candidates against a bound of TWO, deliberately. That is the only
+    // shape that reaches the bound branch with nothing left over: the second
+    // pass's read offers exactly the report being attempted, so `eligible` is
+    // one long and there is no untried report to warn about. Relaxing the
+    // comparison to "one or more" measured green against a bound of three and
+    // two candidates, because that fixture never reaches this branch at all, it
+    // leaves through the empty-queue return above. Found by mutation.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates().slice(0, 2),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("attempt bound"),
+    );
+  });
+
+  it("does not cry starvation when the queue drained before the bound", async () => {
+    // The path the fixture above used to take, kept as its own case rather than
+    // deleted: the walk ran out of eligible reports with an attempt still in
+    // hand, which is an ordinary quiet tick.
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
     const h = makeHarness({
       candidates: fourCandidates().slice(0, 2),
@@ -2740,5 +2770,157 @@ describe("endsTheTick", () => {
     };
 
     expect(Object.keys(exhaustive).sort()).toEqual([...kinds].sort());
+  });
+});
+
+/**
+ * Every attempt decides on facts read for IT, not on the first read of the tick.
+ *
+ * Found by the outside model against the first version of the walk, which read
+ * the window once and then worked through it. `ensureFreshPdf` runs for
+ * seconds, so every candidate after the first was being judged on a snapshot
+ * taken before that render: its eligibility, its revision, and its jobsite name.
+ */
+describe("the freshness of each attempt", () => {
+  it("freezes a never-delivered report's Dropbox path from the name read for ITS attempt", () => {
+    // The sharpest consequence, and the reason this is not a tidiness point.
+    // `syncOne` computes `dropbox_path` from `candidate.projectName` for a
+    // report that has never been delivered, and NOTHING ever recomputes it. A
+    // rename landing while an earlier report rendered would have been frozen
+    // out of the client's folder name permanently.
+    const RENAMED = "Willow Bend East";
+    const reads = [
+      [
+        makeCandidate({ reportId: 7, behindSince: t(BASE) }),
+        makeCandidate({
+          reportId: 8,
+          projectId: 9,
+          projectName: "Willow Bend",
+          behindSince: t(BASE + 1),
+        }),
+      ],
+      [
+        makeCandidate({
+          reportId: 8,
+          projectId: 9,
+          projectName: RENAMED,
+          behindSince: t(BASE + 1),
+        }),
+      ],
+    ];
+    const h = makeHarness();
+    let read = 0;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      const candidates = reads[Math.min(read, reads.length - 1)];
+      read += 1;
+      return { candidates, now: t(BASE + SYNC_QUIET_PERIOD_MS + 1) };
+    });
+    // Report 7 loses its render race, so the walk moves on and report 8 is
+    // attempted on the SECOND read.
+    h.store.readStoredPdfRender.mockImplementation(async (id: number) => {
+      h.order.push("readStoredPdfRender");
+      return {
+        pdfRevision: id === 7 ? 2 : 3,
+        pdfLayoutVersion: STORED_LAYOUT,
+        pdfProjectName: id === 7 ? STORED_PROJECT_NAME : RENAMED,
+      };
+    });
+
+    return runDropboxSyncTick(h.deps).then(() => {
+      expect(h.store.listCandidates).toHaveBeenCalledTimes(2);
+      expect(h.store.recordDropboxPath).toHaveBeenCalledWith(
+        8,
+        "willow-bend-east-9/willow-bend-east-report-8.pdf",
+      );
+    });
+  });
+
+  it("does not re-attempt a report it already tried, even if the query keeps offering it", async () => {
+    // BELT AND BRACES over the store's own exclusion, and not redundant. The
+    // database excludes both shapes through `retry_after`, which `release` and
+    // `claim` write and `listCandidates` filters on. That is SQL, and nothing
+    // in this package executes a line of it, so nothing here could tell a
+    // working exclusion from a deleted one. A tick that re-attempted the report
+    // it just released would restore this card's starvation inside one tick.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({ reportId: 7, behindSince: t(BASE) }),
+        makeCandidate({ reportId: 8, projectId: 9, behindSince: t(BASE + 1) }),
+      ],
+      config: { maxAttemptsPerTick: 3 },
+    });
+    // Every read returns both reports, exactly as a database with a broken
+    // exclusion would.
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return false;
+    });
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.claim.mock.calls.map((call) => call[0])).toEqual([7, 8]);
+  });
+});
+
+/**
+ * What a tick REPORTS when the walk did work and then the queue emptied.
+ *
+ * Both of these were holes, found by mutation rather than by reading: reverting
+ * either `??` to the bare literal it replaced left the whole file green. The
+ * distinction is not cosmetic. `idle` means "nothing was behind" and `deferred`
+ * means "nothing was settled enough", and a tick that released a report and
+ * then found the queue drained satisfies neither. It is the poller's only
+ * record of what the tick actually did.
+ */
+describe("a tick that did work before the queue emptied", () => {
+  const twoReads = (h: Harness, second: SyncCandidate[]) => {
+    let read = 0;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      const candidates =
+        read === 0
+          ? [makeCandidate({ reportId: 7, behindSince: t(BASE) })]
+          : second;
+      read += 1;
+      return { candidates, now: t(BASE + SYNC_QUIET_PERIOD_MS + 1) };
+    });
+    // Report 7 loses its render race, so the walk continues to a second read.
+    h.store.readStoredPdfRender.mockImplementation(async () => {
+      h.order.push("readStoredPdfRender");
+      return {
+        pdfRevision: 2,
+        pdfLayoutVersion: STORED_LAYOUT,
+        pdfProjectName: STORED_PROJECT_NAME,
+      };
+    });
+  };
+
+  it("reports what it did, not idle, when nothing is left behind", async () => {
+    const h = makeHarness();
+    twoReads(h, []);
+
+    expect(await runDropboxSyncTick(h.deps)).toEqual({
+      kind: "render-race",
+      reportId: 7,
+    });
+  });
+
+  it("reports what it did, not deferred, when what is left is still mid-edit", async () => {
+    const h = makeHarness();
+    // Behind, but edited a moment ago, so inside the quiet period.
+    twoReads(h, [
+      makeCandidate({
+        reportId: 8,
+        projectId: 9,
+        reportUpdatedAt: t(BASE + SYNC_QUIET_PERIOD_MS),
+        behindSince: t(BASE + SYNC_QUIET_PERIOD_MS),
+      }),
+    ]);
+
+    expect(await runDropboxSyncTick(h.deps)).toEqual({
+      kind: "render-race",
+      reportId: 7,
+    });
   });
 });

@@ -22,8 +22,16 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *   3. Read a window of candidates, oldest-behind first.
  *   4. Walk the window and take the FIRST eligible one. Not the first one.
  *   5. Claim it, render it, push it, record what happened.
- *   6. If that attempt did nothing at all, try the next eligible one, up to
- *      `SYNC_MAX_ATTEMPTS_PER_TICK`.
+ *   6. If that attempt did nothing at all, go back to 3 and try the next
+ *      eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
+ *
+ * Step 6 goes back to the READ, not to the window it already has, and that is
+ * not an efficiency detail. A render runs for seconds, and every field the
+ * decision rests on comes from the read: eligibility, revision, jobsite name,
+ * and the clock itself. Reusing them would judge a later report on facts that
+ * predate the earlier render, which is how a mid-edit document gets uploaded
+ * inside its own quiet period and how a rename gets frozen out of the client's
+ * folder name for ever.
  *
  * One DELIVERY per tick, on purpose, and that is a narrower claim than the one
  * this paragraph used to make. `MAX_CONCURRENT_RENDERS` is 2 and it is global,
@@ -613,141 +621,173 @@ export async function runDropboxSyncTick(
   const { store, config } = deps;
   const leaseSeconds = leaseSecondsOf(deps);
   const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
+  const maxAttempts = maxAttemptsOf(config);
 
   // Before any query. A render in progress means somebody is waiting on a
   // download, and nothing here is worth a second of that.
   if (deps.isRenderInFlight()) return { kind: "render-busy" };
 
+  // ONCE PER TICK, not once per attempt. A report that becomes behind while
+  // this tick is walking can wait thirty seconds; re-stamping anchors between
+  // attempts would add a write to the rare path for no gain.
   await store.markReportsBehind(config.syncEpoch);
 
-  const { candidates, now } = await store.listCandidates(
-    config.syncEpoch,
-    window,
-  );
-  if (candidates.length === 0) return { kind: "idle" };
+  // Reports this tick has already tried. See the read below for why a process
+  // local set is here at all when the query already excludes them.
+  const attempted = new Set<number>();
+  // The outcome of the last attempt made, or null while none has been made.
+  // Both are reachable at every return below, which is what keeps the `??`
+  // expressions honest rather than decorative: on the first pass this is null
+  // and the tick reports what the QUERY found, and on a later pass it is an
+  // attempt's own result and reporting `idle` would be a lie about a tick that
+  // did work.
+  let last: SyncTickResult | null = null;
 
-  // Quarantine is checked BEFORE the claim, not inside `syncOne`. Claiming a
-  // report we have already given up on would write the lease, take the tick,
-  // and hand back nothing: the loop this bounds would keep its shape and only
-  // lose its last step.
-  //
-  // It is checked AFTER the query rather than inside it, and that has a cost
-  // worth stating rather than discovering. A quarantined report is still
-  // behind, so it stays a candidate and keeps its place in the oldest-behind
-  // ordering; it therefore occupies a slot in the window. `SYNC_CANDIDATE_WINDOW`
-  // exists to fix exactly this shape of starvation for mid-edit reports, and
-  // quarantine reintroduces it: with the whole window quarantined, a healthy
-  // report just outside it is never looked at. Putting the set into the SQL
-  // would fix it and would mean sending a process-local list into every query,
-  // so instead the condition is made LOUD below. Reaching it needs
-  // MAX_UNRECORDED_FAILURES failed writes on each of twenty five reports while
-  // the reads and the claim keep working, which is a database that is broken in
-  // a very specific way, and a restart clears every quarantine.
-  const quarantined = candidates.filter((candidate) =>
-    isQuarantined(candidate.reportId),
-  ).length;
-  const eligible = candidates.filter(
-    (candidate) =>
-      isEligible(candidate, now) && !isQuarantined(candidate.reportId),
-  );
-  // CLEARED ON THE CONDITION, not on the outcome. The first version cleared it
-  // only inside `if (chosen)`, which is strictly narrower: the all-quarantined
-  // condition also goes false when a newly-behind report arrives that is still
-  // inside its quiet period, and nothing is chosen. If that report was then
-  // quarantined too, the condition went false and true again with the alarm
-  // silent, which is the escalation an operator most needs told. Found by the
-  // red team.
-  if (quarantined < candidates.length) allQuarantinedReported = false;
-  if (eligible.length === 0) {
-    // No `&& candidates.length > 0` here. An empty window returns `idle` above,
-    // so that condition can never be false at this point: it read as a guard,
-    // it was dead code, and mutation proved it by deleting it with the suite
-    // still green. The test that claimed to cover it was passing on the early
-    // return instead.
-    if (quarantined >= candidates.length) {
-      // ONCE PER TRANSITION, not once per tick. The same diff argues in the
-      // opposite direction for the un-park line, which was made conditional
-      // precisely because a thirty second tick turns a harmless line into
-      // double the log volume of the busiest path. This one repeats for ever
-      // until someone acts, which is worse, so it gets the same treatment.
-      // Reset below, on any tick that finds something to work on.
-      // Distinct from the mid-edit case below, and an error rather than a warn,
-      // because nothing is going to change on its own: every report the sweeper
-      // can see has been given up on by this process, so no report reaches the
-      // contractor until someone restarts it or fixes the write.
-      if (!allQuarantinedReported) {
-        allQuarantinedReported = true;
-        logger.error(
-          { window, quarantined, candidates: candidates.length },
-          // Says what the BRANCH is true of. It fires on
-          // `quarantined >= candidates.length`, which is "everything currently
-          // behind", not "nothing can ever be delivered": a report edited a
-          // minute from now becomes behind, is not quarantined, and goes out on
-          // the next tick. The first version said the latter and would have
-          // sent a reader to restart a process that was about to recover.
-          "every report currently behind has been quarantined; nothing already behind will be delivered until this process restarts",
+  for (let attempt = 1; ; attempt += 1) {
+    // RE-READ PER ATTEMPT, with a fresh database clock.
+    //
+    // The first version of this walk read the window once and then worked
+    // through it, which quietly made every candidate after the first one a
+    // decision taken on stale facts. `ensureFreshPdf` can run for seconds, and
+    // `reportUpdatedAt`, `reportRevision`, `projectName` and `now` all come
+    // from the read. So a PM editing a later report during an earlier render
+    // would have had it uploaded on an eligibility decision that predated the
+    // edit, inside the two minute quiet period the check exists to enforce.
+    // Worse, `projectName` is what `syncOne` freezes into `dropbox_path` for a
+    // report that has never been delivered, and that value is never recomputed:
+    // a rename landing during an earlier render would have been frozen out of
+    // the client's folder name permanently. Found by the outside model.
+    //
+    // Re-reading costs one indexed query per extra attempt, and only on the
+    // path where an attempt did nothing, which is the rare one.
+    const { candidates, now } = await store.listCandidates(
+      config.syncEpoch,
+      window,
+    );
+    if (candidates.length === 0) return last ?? { kind: "idle" };
+
+    // Quarantine is checked BEFORE the claim, not inside `syncOne`. Claiming a
+    // report we have already given up on would write the lease, take the tick,
+    // and hand back nothing: the loop this bounds would keep its shape and only
+    // lose its last step.
+    //
+    // It is checked AFTER the query rather than inside it, and that has a cost
+    // worth stating rather than discovering. A quarantined report is still
+    // behind, so it stays a candidate and keeps its place in the oldest-behind
+    // ordering; it therefore occupies a slot in the window. `SYNC_CANDIDATE_WINDOW`
+    // exists to fix exactly this shape of starvation for mid-edit reports, and
+    // quarantine reintroduces it: with the whole window quarantined, a healthy
+    // report just outside it is never looked at. Putting the set into the SQL
+    // would fix it and would mean sending a process-local list into every query,
+    // so instead the condition is made LOUD below. Reaching it needs
+    // MAX_UNRECORDED_FAILURES failed writes on each of twenty five reports while
+    // the reads and the claim keep working, which is a database that is broken in
+    // a very specific way, and a restart clears every quarantine.
+    const quarantined = candidates.filter((candidate) =>
+      isQuarantined(candidate.reportId),
+    ).length;
+    // `attempted` is BELT AND BRACES, and it is not redundant. The store
+    // excludes both shapes on its own: `release` writes a `retry_after` above
+    // the tick and `claim` writes the lease there, and `listCandidates` filters
+    // on that column. But that exclusion is SQL, and nothing under `pnpm test`
+    // executes a line of it, so nothing in this package could tell a working
+    // exclusion from a deleted one. A tick that re-attempted the report it just
+    // released would be the starvation this card fixes, restored inside a
+    // single tick, so the rule is stated where the suite can reach it as well
+    // as where the database enforces it.
+    const eligible = candidates.filter(
+      (candidate) =>
+        isEligible(candidate, now) &&
+        !isQuarantined(candidate.reportId) &&
+        !attempted.has(candidate.reportId),
+    );
+    // CLEARED ON THE CONDITION, not on the outcome. The first version cleared it
+    // only inside `if (chosen)`, which is strictly narrower: the all-quarantined
+    // condition also goes false when a newly-behind report arrives that is still
+    // inside its quiet period, and nothing is chosen. If that report was then
+    // quarantined too, the condition went false and true again with the alarm
+    // silent, which is the escalation an operator most needs told. Found by the
+    // red team.
+    if (quarantined < candidates.length) allQuarantinedReported = false;
+    if (eligible.length === 0) {
+      // No `&& candidates.length > 0` here. An empty window returns `idle`
+      // above, so that condition can never be false at this point: it read as a
+      // guard, it was dead code, and mutation proved it by deleting it with the
+      // suite still green. The test that claimed to cover it was passing on the
+      // early return instead.
+      if (quarantined >= candidates.length) {
+        // ONCE PER TRANSITION, not once per tick. The same diff argues in the
+        // opposite direction for the un-park line, which was made conditional
+        // precisely because a thirty second tick turns a harmless line into
+        // double the log volume of the busiest path. This one repeats for ever
+        // until someone acts, which is worse, so it gets the same treatment.
+        // Reset above, on any pass that finds something to work on.
+        // Distinct from the mid-edit case below, and an error rather than a
+        // warn, because nothing is going to change on its own: every report the
+        // sweeper can see has been given up on by this process, so no report
+        // reaches the contractor until someone restarts it or fixes the write.
+        if (!allQuarantinedReported) {
+          allQuarantinedReported = true;
+          logger.error(
+            { window, quarantined, candidates: candidates.length },
+            // Says what the BRANCH is true of. It fires on
+            // `quarantined >= candidates.length`, which is "everything
+            // currently behind", not "nothing can ever be delivered": a report
+            // edited a minute from now becomes behind, is not quarantined, and
+            // goes out on the next tick. The first version said the latter and
+            // would have sent a reader to restart a process that was about to
+            // recover.
+            "every report currently behind has been quarantined; nothing already behind will be delivered until this process restarts",
+          );
+        }
+      } else if (candidates.length >= window) {
+        // Not a silent cap. Every report in the window is mid-edit, so a
+        // settled one just outside it is waiting on somebody else's typing.
+        // `quarantined` is reported here too: without it this line claims
+        // everything is being edited, which stopped being true the moment
+        // quarantine existed, and a log line that names the wrong cause sends
+        // the next person to the wrong place.
+        logger.warn(
+          { window, quarantined },
+          "every Dropbox sync candidate in the window is still being edited or quarantined; a settled report outside the window is not being seen",
         );
       }
-    } else if (candidates.length >= window) {
-      // Not a silent cap. Every report in the window is mid-edit, so a settled
-      // one just outside it is waiting on somebody else's typing. `quarantined`
-      // is reported here too: without it this line claims everything is being
-      // edited, which stopped being true the moment quarantine existed, and a
-      // log line that names the wrong cause sends the next person to the wrong
-      // place.
-      logger.warn(
-        { window, quarantined },
-        "every Dropbox sync candidate in the window is still being edited or quarantined; a settled report outside the window is not being seen",
-      );
+      return last ?? { kind: "deferred", candidates: candidates.length };
     }
-    return { kind: "deferred", candidates: candidates.length };
-  }
 
-  const maxAttempts = maxAttemptsOf(config);
-  // At least one, because `eligible.length === 0` returned above and
-  // `maxAttemptsOf` refuses anything below one. Every path below therefore
-  // reaches a real attempt, and there is no branch here for "the plan was
-  // empty" to hide a mistake in.
-  const plan = eligible.slice(0, maxAttempts);
+    // The oldest-behind eligible report this pass. `eligible` is non-empty
+    // here, so this is a real candidate and not an optional one.
+    const chosen = eligible[0];
+    attempted.add(chosen.reportId);
+    last = await attemptOne(chosen, deps, leaseSeconds, now);
+    if (endsTheTick(last)) return last;
 
-  // Every attempt but the last. The last is outside the loop rather than
-  // guarded inside it, so the function's final statement is an attempt's own
-  // result and no unreachable fallback return has to be invented to satisfy
-  // the compiler.
-  for (let i = 0; i < plan.length - 1; i += 1) {
-    const outcome = await attemptOne(plan[i], deps, leaseSeconds, now);
-    if (endsTheTick(outcome)) return outcome;
+    if (attempt >= maxAttempts) {
+      // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
+      // allowed did nothing AND another eligible report was left untried. That
+      // is the starvation this card exists for, and it is otherwise completely
+      // silent: each attempt logged its own reason, correctly, and the poller's
+      // stall detector cannot see it because these ticks settle promptly.
+      // Without this line the only symptom is the client saying documents
+      // stopped arriving.
+      //
+      // `eligible.length > 1` rather than a comparison against the bound: this
+      // is the LAST pass's own read, so anything beyond the one just attempted
+      // is a report this tick could have delivered and did not.
+      if (eligible.length > 1) {
+        logger.warn(
+          { maxAttempts, eligible: eligible.length, window },
+          "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
+        );
+      }
+      return last;
+    }
+
     logger.info(
-      {
-        reportId: plan[i].reportId,
-        outcome: outcome.kind,
-        attempt: i + 1,
-        maxAttempts,
-      },
+      { reportId: chosen.reportId, outcome: last.kind, attempt, maxAttempts },
       "a Dropbox sync attempt did nothing; trying the next eligible report in the same tick",
     );
   }
-
-  const outcome = await attemptOne(
-    plan[plan.length - 1],
-    deps,
-    leaseSeconds,
-    now,
-  );
-  // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
-  // allowed did nothing AND the bound is what stopped the walk rather than the
-  // window running out. That is the starvation this card exists for, and it is
-  // otherwise completely silent: each of those attempts logged its own reason,
-  // correctly, and the poller's stall detector cannot see it because these
-  // ticks settle promptly. Without this line the only symptom is the client
-  // saying documents stopped arriving.
-  if (!endsTheTick(outcome) && eligible.length > plan.length) {
-    logger.warn(
-      { maxAttempts, eligible: eligible.length, window },
-      "every Dropbox sync attempt this tick did nothing and the attempt bound was reached; an eligible report was not tried",
-    );
-  }
-  return outcome;
 }
 
 /**
