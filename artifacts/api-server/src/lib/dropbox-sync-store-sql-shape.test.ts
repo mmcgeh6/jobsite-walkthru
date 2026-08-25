@@ -148,3 +148,56 @@ describe("the sweeper's store never computes a retry time in this process", () =
     expect(source).not.toMatch(/retryAfter(Ms)?[:?]* *: *Date/);
   });
 });
+
+/**
+ * The two renderer columns, held to their separate jobs.
+ *
+ * Same instrument and same reason as the scan above: this module cannot be
+ * imported, so the only reachable question is what its source says. Both of
+ * these were found unguarded by a mutation battery, one of them silently.
+ */
+describe("the renderer columns keep their separate jobs", () => {
+  it("records the delivered renderer from the file, never from this process", () => {
+    // The whole value of `synced_layout_version` is that it describes the bytes
+    // the general contractor received. A declined rebuild uploads the OLDER
+    // file, so stamping `PDF_LAYOUT_VERSION` here would record a rendering
+    // nobody was ever sent, and the next genuine improvement would then be
+    // suppressed as already delivered.
+    const assignment = /syncedLayoutVersion:\s*([^\n,]*)/g;
+    const values = [...source.matchAll(assignment)].map((m) => m[1].trim());
+
+    // The scan finding nothing must not read as a pass. This is the failure
+    // mode the sibling scan above already carries a guard for.
+    expect(values.length).toBeGreaterThanOrEqual(1);
+    for (const value of values) {
+      expect(
+        value,
+        `synced_layout_version is assigned ${value}, which is not the value read back from the file`,
+      ).not.toMatch(/PDF_LAYOUT_VERSION/);
+    }
+  });
+
+  it("clears the attempted-build memo on every success", () => {
+    // A memo that outlives the question it answered can only suppress an
+    // attempt, and the thing it would suppress is a client deliverable. The
+    // mutant is deleting this one line: it changes nothing any behaviour test
+    // in this package can observe, because none of them can execute this
+    // module.
+    const body = source.slice(
+      source.indexOf("async function recordSuccess("),
+      source.indexOf("async function recordRenderAttempt("),
+    );
+    expect(body).toContain("async function recordSuccess(");
+    expect(body).toContain("renderAttemptedLayoutVersion: null,");
+  });
+
+  it("writes the attempted-build memo from this process, which is the one place that is right", () => {
+    // The mirror of the first assertion, and the pair is what makes either of
+    // them mean anything. This column records WHO LOOKED, so the running build
+    // is the correct value here and the wrong value ten lines earlier.
+    const body = source.slice(
+      source.indexOf("async function recordRenderAttempt("),
+    );
+    expect(body).toMatch(/renderAttemptedLayoutVersion:\s*layoutVersion,/);
+  });
+});

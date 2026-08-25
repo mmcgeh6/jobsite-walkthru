@@ -535,11 +535,25 @@ async function recordSuccess(
       permanentFailures: 0,
       transientFailures: 0,
       lastError: null,
-      // Cleared because a delivery changes the situation. The memo says "this
-      // build already looked and found nothing better to send", and something
-      // was just sent, so the answer it records is spent. Leaving it would
-      // suppress the one attempt the next tick is owed if this delivery itself
-      // moved the file to a renderer that is still behind the current build.
+      // Cleared so the memo can only ever cost an extra attempt and never
+      // suppress one, which is the direction to be wrong in for something that
+      // decides whether a client deliverable gets sent.
+      //
+      // WHAT IT COSTS, said plainly rather than overstated. The path that
+      // reaches here with the file still behind the current build is an upload
+      // driven by the delivery clause after a declined rebuild: the bytes
+      // changed hands, the drawing did not. Clearing the memo there buys one
+      // more render on the next tick, which declines again and re-records. So
+      // this line is worth one wasted render per report per build, and an
+      // earlier version of this comment claimed it prevented a suppressed
+      // delivery, which could not be constructed and was not true.
+      //
+      // What it buys for that render: the memo can never outlive the question
+      // it answered. `recordRenderAttempt` writes it on one narrow path, and a
+      // value left standing across a delivery is a suppression waiting for a
+      // path nobody has thought of yet. Pinned by a source scan rather than a
+      // test, because nothing under `pnpm run test` can execute this module,
+      // and a mutation battery found the line unguarded without one.
       renderAttemptedLayoutVersion: null,
       updatedAt: new Date(),
     })
