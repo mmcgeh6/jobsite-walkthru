@@ -75,6 +75,19 @@ const finding: Finding = {
   status: "NOT READY",
   trade: "Concrete",
   screenshot_url: null,
+  // The three fields below are REQUIRED by the generated `Finding`, and this
+  // fixture went without them through three releases because this file was not
+  // typechecked. Nothing in `report-editing.ts` reads any of them, so their
+  // absence changed no assertion; what it did was let the annotation on the
+  // line above claim a contract the object did not satisfy.
+  //
+  // The values are the consistent ones for a finding with no picture, not
+  // placeholders: an untouched screenshot is 0 degrees, and `extraction_failed`
+  // is the schema's own reason for a finding that has no screenshot at all,
+  // which is what `screenshot_url: null` says here.
+  screenshot_rotation: 0,
+  added_on: "2026-08-14",
+  frames: { available: false, reason: "extraction_failed" },
 };
 
 describe("the field limits stay in step with openapi.yaml", () => {

@@ -3,9 +3,6 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-// @ts-expect-error -- a plain .mjs sibling with no types; this file is not
-// typechecked either (tsconfig includes only src/** and excludes *.test.ts),
-// so the import is checked by the test run rather than by tsc.
 import { createHandler, resolveFile } from "./serve-dist.mjs";
 
 // The file server behind the mobile gate used to join a request path onto the

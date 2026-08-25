@@ -33,11 +33,26 @@ describe("customFetch request deadline", () => {
   it("names the budget and the request, and carries no request body", async () => {
     stubFetch(() => new Promise<Response>(() => {}));
 
+    // The success branch is REJECTED here rather than merely typed away.
+    // `customFetch` is generic in what it resolves to and defaults to
+    // `unknown`, so a bare `.catch` leaves the awaited value `unknown` and
+    // every assertion below reads a property off it unchecked. Declaring the
+    // success branch impossible with a type argument fixes that and proves
+    // nothing: a call that RESOLVED with an object carrying these three fields
+    // would still satisfy every expectation in this test.
     const error = await customFetch("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email: "pm@tmeco.com", password: "hunter2" }),
       timeoutMs: 20,
-    }).catch((caught: unknown) => caught as RequestTimeoutError);
+    }).then(
+      () => {
+        throw new Error("the request resolved; it was supposed to time out");
+      },
+      (caught: unknown) => {
+        expect(caught).toBeInstanceOf(RequestTimeoutError);
+        return caught as RequestTimeoutError;
+      },
+    );
 
     expect(error.timeoutMs).toBe(20);
     expect(error.method).toBe("POST");

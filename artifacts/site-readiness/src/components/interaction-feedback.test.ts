@@ -99,7 +99,6 @@ async function compileStylesheet(candidates: string[]): Promise<string> {
 
   const compiler = await compile(read("src/index.css"), {
     base: pkgRoot,
-    onDependency() {},
     loadStylesheet: async (id: string, basedir: string) => {
       const file = resolveCss(id, basedir);
       return {

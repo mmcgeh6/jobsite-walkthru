@@ -259,6 +259,23 @@ export function assertCapturedWith(manifest, userAgent) {
  * the stylesheet the app actually serves rather than against a string a caller
  * chose, which is the stronger of the two.
  */
+/**
+ * BOTH PROPERTIES ARE OPTIONAL, and that is the signature rather than an
+ * oversight. The first two things this function does are refuse a call with no
+ * `root` and refuse one with no committed digest, and each refusal carries its
+ * own exit code. A signature requiring them would describe a function whose
+ * refusals cannot be called, which is exactly the shape the tests below it
+ * exercise.
+ *
+ * NOTHING COMPARES THIS TO THE BODY. `checkJs` is off for this package, so
+ * TypeScript takes the annotation as authoritative for every typechecked
+ * caller and never verifies it against the implementation. A wrong annotation
+ * surfaces indirectly, as errors in the callers; the direction that stays
+ * silent is the body changing shape while this is left alone. Edit it with the
+ * signature.
+ *
+ * @param {{ root?: string, trusted?: { manifestSha256?: unknown } }} options
+ */
 export function loadSnapshot({ root, trusted }) {
   if (!root) {
     throw missing(
