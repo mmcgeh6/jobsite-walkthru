@@ -202,6 +202,32 @@ describe("the renderer columns keep their separate jobs", () => {
       ),
     );
 
+  /**
+   * The `.set({...})` object alone, which is the only place a COLUMN is
+   * written.
+   *
+   * The third hollow instrument this one property has produced, and each was
+   * narrower than the last. A file-wide pattern for the colon form matched only
+   * type annotations. Scanning the whole function body fixed that and was still
+   * satisfied by the function's own PARAMETER declaration, which carries the
+   * same name and a colon: deleting the write from the update object left the
+   * assertion green because `syncedLayoutVersion: string | null` is in scope
+   * four lines above it.
+   *
+   * A declaration is not a write, and a parameter list is not a column list.
+   * Only the update object can answer the question this file is asking, so it
+   * is the only thing scanned.
+   */
+  const recordSuccessColumns = () => {
+    const body = recordSuccessBody();
+    const open = body.indexOf(".set({");
+    expect(
+      open,
+      "recordSuccess no longer writes through .set({...})",
+    ).toBeGreaterThan(-1);
+    return body.slice(open, body.indexOf("})", open));
+  };
+
   it("records the delivered renderer from the file, never from this process", () => {
     // The whole value of `synced_layout_version` is that it describes the bytes
     // the general contractor received. A declined rebuild uploads the OLDER
@@ -220,17 +246,17 @@ describe("the renderer columns keep their separate jobs", () => {
     // predicate true for ever and re-uploads every delivered report into the
     // client's folder every thirty seconds. Two reviewers found it
     // independently in one pass.
-    const body = recordSuccessBody();
+    const columns = recordSuccessColumns();
 
-    // REQUIRE the write, in either spelling. A scan that can only fail is not a
-    // guard, and a scan whose instrument check counts the wrong kind of match
-    // is worse, because it reports the coverage it does not have.
+    // REQUIRE the write. A scan that can only fail is not a guard, and a scan
+    // whose instrument check is satisfied by a declaration is worse, because it
+    // reports coverage it does not have.
     expect(
-      /syncedLayoutVersion\s*(,|:)/.test(body),
+      /syncedLayoutVersion\s*(,|:)/.test(columns),
       "recordSuccess does not write synced_layout_version at all",
     ).toBe(true);
     expect(
-      body,
+      columns,
       "recordSuccess stamps this process's renderer instead of the one that drew the uploaded file",
     ).not.toMatch(/PDF_LAYOUT_VERSION/);
   });
@@ -269,7 +295,7 @@ describe("the renderer columns keep their separate jobs", () => {
     // two independent reviewers in the same pass, so the guard is over both
     // writers rather than over the one that was missing.
     for (const [name, body] of [
-      ["recordSuccess", recordSuccessBody()],
+      ["recordSuccess", recordSuccessColumns()],
       [
         "recordRenderAttempt",
         stripComments(
@@ -290,9 +316,10 @@ describe("the renderer columns keep their separate jobs", () => {
     // mutant is deleting this one line: it changes nothing any behaviour test
     // in this package can observe, because none of them can execute this
     // module.
-    const body = recordSuccessBody();
     expect(source).toContain("async function recordSuccess(");
-    expect(body).toContain("renderAttemptedLayoutVersion: null,");
+    expect(recordSuccessColumns()).toContain(
+      "renderAttemptedLayoutVersion: null,",
+    );
   });
 
   it("writes the attempted-build memo from this process, which is the one place that is right", () => {
