@@ -74,6 +74,87 @@ function rawRetryAfterWrites(): string[] {
     .map((line) => line.trim());
 }
 
+/**
+ * The `.set({...})` object of `recordSuccess`, as one normalised string.
+ *
+ * A SECOND PROPERTY IN THE SAME FILE, and it is here for the same reason the
+ * first one is: nothing under `pnpm run test` can execute a line of the store,
+ * and the manual PGlite gate never calls `recordSuccess` at all, so this write
+ * is reachable by no assertion anywhere in the repository.
+ *
+ * MEASURED, not feared. Deleting the bare `syncedProjectName,` line from that
+ * object, while leaving the parameter in the signature so it is still declared
+ * and still passed, exits `tsc --noEmit` clean and passes all 1641 api-server
+ * tests and the gate. In production that is the exact loop the runner's guard
+ * exists to prevent: the row keeps the name it was delivered under, the
+ * eligibility clause stays true for ever, and the general contractor's document
+ * is re-rendered and overwritten every thirty seconds.
+ *
+ * The runner has a source scan of its own and it cannot see this: it reads the
+ * CALL SITE, and a value that is declared, passed and then dropped on the floor
+ * is indistinguishable from one that is stored. A declaration is not a write.
+ */
+function recordSuccessSetObject(): string {
+  const marker = "async function recordSuccess(";
+  const start = source.indexOf(marker);
+  expect(start, "recordSuccess is gone from the store").toBeGreaterThan(-1);
+
+  const setAt = source.indexOf(".set({", start);
+  expect(
+    setAt,
+    "recordSuccess no longer writes through .set({...})",
+  ).toBeGreaterThan(-1);
+
+  // Walk to the matching brace rather than to the next `}`, because the object
+  // contains nested calls with braces of their own.
+  let depth = 0;
+  for (let i = source.indexOf("{", setAt); i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        return source
+          .slice(setAt, i + 1)
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/\/\/[^\n]*/g, "")
+          .replace(/\s+/g, " ");
+      }
+    }
+  }
+  throw new Error("unbalanced braces walking recordSuccess's .set object");
+}
+
+describe("what the store records as delivered", () => {
+  it("writes every part of the delivered set, not just the ones with a test", () => {
+    const setObject = recordSuccessSetObject();
+
+    // Each of these is a column whose absence is silent: the row simply keeps
+    // its previous value, which reads as a truthful record of a delivery that
+    // never carried it.
+    for (const column of [
+      "syncedRevision",
+      "syncedLayoutVersion",
+      "syncedProjectName",
+    ]) {
+      expect(
+        setObject,
+        `recordSuccess no longer writes ${column}; the row will keep its old value and the eligibility clause will stay true for ever`,
+      ).toContain(column);
+    }
+  });
+
+  it("read the real object, rather than an empty string", () => {
+    // The instrument check the rest of this file already insists on. A scan
+    // that walked to the wrong brace, or over a renamed function, would pass
+    // every assertion above by finding nothing to contradict them.
+    const setObject = recordSuccessSetObject();
+
+    expect(setObject.startsWith(".set({")).toBe(true);
+    expect(setObject.length).toBeGreaterThan(80);
+    expect(setObject).toContain("behindSince");
+  });
+});
+
 describe("the sweeper's store never computes a retry time in this process", () => {
   it("finds every retryAfter assignment, so the scan cannot pass by matching nothing", () => {
     // The count is the instrument check. A rename, a reformat or a bad regex

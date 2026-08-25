@@ -77,6 +77,38 @@ export const reportDropboxSyncsTable = pgTable(
     // it. There were two.
     syncedLayoutVersion: text("synced_layout_version"),
 
+    // Which jobsite name is printed on the file that is in Dropbox right now.
+    //
+    // The third axis a delivered document can go stale along, and the only one
+    // that moves without anything on the report row moving with it. Renaming a
+    // jobsite corrects the app and the download and reaches Dropbox through
+    // nothing else: `routes/projects.ts` deliberately does not bump
+    // `reports.revision`, because that value is the optimistic-locking token an
+    // open editor is holding, and `reports.pdf_project_name` only moves when a
+    // render actually redraws the file. So without this column the general
+    // contractor keeps a cover page naming a jobsite that no longer exists, with
+    // a revision line matching the app exactly.
+    //
+    // The eligibility clause compares this against `projects.name`, the LIVE
+    // name, not against `reports.pdf_project_name`. Comparing against the stored
+    // name would ask whether the file we hold matches the file they hold, and
+    // after a rename those two agree: both are wrong. See `reportIsBehind` in
+    // `dropbox-sync-sql.ts` for why that comparison is safe against the
+    // two-build deploy window that killed the renderer clause, and why this one
+    // needs a `projects` join in every statement that asks.
+    //
+    // Written from the same post-render read that supplies the other two, never
+    // from the candidate row's `project_name`. The distinction is the same one
+    // `synced_layout_version` documents above: what is recorded is what was
+    // UPLOADED. Recording the live name after uploading a stale file would say
+    // the client holds a document they were never sent, and would then suppress
+    // the correction for ever.
+    //
+    // NULL means unknown: no upload yet, or an upload that predates this column.
+    // Read as "not in sync", which costs one redundant overwrite per
+    // already-delivered report on the deploy that adds it.
+    syncedProjectName: text("synced_project_name"),
+
     // The first tick that observed this report behind. Cleared by whatever ENDS
     // that behind-life, which is a delivery or a sweep that found nothing worth
     // delivering. It used to say "cleared on success", and that was accurate

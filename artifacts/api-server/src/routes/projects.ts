@@ -137,11 +137,15 @@ router.get("/", async (req: Request, res: Response) => {
 // What makes it more than an UPDATE of one column: the name is drawn on the
 // cover of every PDF filed under this jobsite and is baked into the filename
 // the browser saves, and nothing on those report rows moves when it changes.
-// `reports.pdf_project_name` closes that, and it is closed by the RENDERER
-// noticing a mismatch on the next download rather than by anything here. This
-// statement therefore touches exactly one row, which is the point: see the
-// column's own comment for why bumping every report's `revision` instead would
-// break optimistic locking and push N uploads into the client's Dropbox.
+// `reports.pdf_project_name` closes that for the app and the download, by the
+// RENDERER noticing a mismatch, and `report_dropbox_syncs.synced_project_name`
+// closes it for the client's Dropbox on the sweeper's own thirty second timer,
+// with no download needed. Neither is done here. This statement therefore
+// touches exactly one row, which is the point.
+//
+// The N uploads happen either way, so the surviving reason not to bump every
+// report's `revision` instead is the optimistic lock alone: see the column's
+// own comment.
 router.patch(
   "/:projectId",
   validateBody(RenameProjectBody),

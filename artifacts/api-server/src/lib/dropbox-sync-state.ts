@@ -64,6 +64,19 @@ export interface DropboxSyncRow {
   retryAfter: Date | null;
   permanentFailures: number;
   transientFailures: number;
+  /**
+   * The sweeper's OWN answer to "is this report behind", set by the marking
+   * statement and cleared by whatever ends that behind-life.
+   *
+   * Read here rather than re-deriving the predicate, which is the whole point:
+   * the sweeper decides on three axes and this module is given one of them, so
+   * any comparison written here would be a fourth copy of a question that
+   * already exists in three places and would drift from them.
+   *
+   * Both call sites already select the whole sync row, so this costs no new
+   * plumbing.
+   */
+  behindSince: Date | null;
 }
 
 export interface DropboxSyncStatus {
@@ -111,10 +124,20 @@ export function deriveDropboxSyncStatus(
 ): DropboxSyncStatus {
   const syncedAt = row?.syncedAt ?? null;
   const syncedRevision = row?.syncedRevision ?? null;
+  // The sweeper's own verdict, and it is what stops this function answering a
+  // narrower question than the one the reader is asking. See the field's
+  // docblock: the content test below can only see one of three axes.
+  const sweeperSaysBehind = (row?.behindSince ?? null) !== null;
+  const contentDelivered = syncedRevision === reportRevision;
+  const inSync = contentDelivered && !sweeperSaysBehind;
   // A stale copy, not merely "has ever synced". `syncedAt` survives the report
   // going behind again, which is exactly the case this describes.
-  const hasStaleCopy =
-    syncedRevision !== null && syncedRevision !== reportRevision;
+  //
+  // `!inSync` rather than a revision comparison, because a rename leaves the
+  // revisions equal while the contractor holds a document naming a jobsite that
+  // no longer exists. That is the definition of an older copy, and reading it
+  // off the revision alone would tell a PM the contractor has NOTHING.
+  const hasStaleCopy = syncedRevision !== null && !inSync;
 
   if (!enabled) {
     return { state: "off", syncedAt, hasStaleCopy, nextAttemptAt: null };
@@ -156,20 +179,32 @@ export function deriveDropboxSyncStatus(
     };
   }
 
-  // THIS ANSWERS ABOUT THE CONTENT ONLY, and the sweeper now asks a wider
-  // question. Since the delivery clause landed, a report is also behind when the
-  // renderer that drew the file on disk differs from the one recorded against
-  // the copy the client holds, which happens when a download rebuilds a report
-  // after a renderer change. This function is not given either value, so for
-  // that case it says `synced` while the sweeper has the report queued.
+  // IN SYNC MEANS BOTH: the content the client holds is current, AND the sweeper
+  // does not consider this report behind for some other reason.
   //
-  // Bounded rather than permanent: the window closes on the tick that delivers,
-  // so it is the quiet period plus one tick, and the row is genuinely in sync
-  // afterwards. Widening this means carrying `reports.pdf_layout_version` into
-  // three route selects and through this signature, which is its own card. What
-  // is NOT acceptable is leaving the difference unstated, because a reader would
-  // otherwise take `synced` to mean what the sweeper means by it.
-  if (syncedRevision === reportRevision) {
+  // The second half was missing and it mattered. The sweeper decides on three
+  // axes, the delivered revision, the renderer that drew the delivered file, and
+  // the jobsite name printed on it, and this function used to be given only the
+  // first. So a report whose renderer had improved, or whose jobsite had been
+  // renamed, read as `synced` here while the sweeper had it queued. Both of
+  // those leave the revisions equal by construction, which is exactly why the
+  // content test cannot see them.
+  //
+  // Worse than a stale label: this branch returns BEFORE the failure branch, so
+  // a report failing that delivery over and over reported `synced` with no next
+  // attempt and no reason, and `canRequestDropboxPush` offers a button only in
+  // `stuck`, so there was no way back either. Four independent reviewers raised
+  // it, which is the reason it is closed here rather than carded.
+  //
+  // `behind_since` rather than a comparison of our own. It is the sweeper's own
+  // answer, written by the marking statement, so this cannot drift from the
+  // predicate the way a fourth hand-written copy of it would.
+  //
+  // ONE WINDOW REMAINS, bounded and self-correcting: between the edit or rename
+  // and the tick that anchors it, at most one tick, this still reads `synced`.
+  // Closing that would mean re-deriving the predicate here, which is the thing
+  // this deliberately does not do.
+  if (inSync) {
     return {
       state: "synced",
       syncedAt,

@@ -183,9 +183,10 @@ describe("assertRecoveryBounds", () => {
 });
 
 describe("reportIsBehind", () => {
-  const rendered = () => render(reportIsBehind(sql.raw("s"), sql.raw("r")));
+  const rendered = () =>
+    render(reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p")));
 
-  it("renders two independent reasons, aliased", () => {
+  it("renders three independent reasons, aliased", () => {
     const { sql: text, params } = rendered();
 
     // THE WHOLE STATEMENT, for the reason this file's header gives. The three
@@ -198,7 +199,8 @@ describe("reportIsBehind", () => {
     // logs, which is the failure mode this module was rewritten to make loud.
     expect(text.replace(/\s+/g, " ").trim()).toBe(
       "( coalesce(s.synced_revision, -1) <> r.revision " +
-        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version )",
+        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version " +
+        "OR s.synced_project_name IS DISTINCT FROM p.name )",
     );
     // NO PARAMETERS, and that is the assertion that pins the removed clause
     // out. The third clause compared the stored renderer against this
@@ -217,12 +219,19 @@ describe("reportIsBehind", () => {
     // render both arms valid and make the ON CONFLICT arm ask about a
     // different row than the one it is updating.
     const { sql: text } = render(
-      reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2")),
+      reportIsBehind(
+        sql.raw("report_dropbox_syncs"),
+        sql.raw("r2"),
+        sql.raw("p2"),
+      ),
     );
 
     expect(text).toContain("report_dropbox_syncs.synced_layout_version");
+    expect(text).toContain("report_dropbox_syncs.synced_project_name");
     expect(text).toContain("r2.pdf_layout_version");
+    expect(text).toContain("p2.name");
     expect(text).not.toContain(" s.");
     expect(text).not.toContain(" r.");
+    expect(text).not.toContain(" p.");
   });
 });

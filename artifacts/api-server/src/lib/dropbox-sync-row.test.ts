@@ -142,11 +142,18 @@ describe("mapCandidateRow", () => {
     report_updated_at_ms: "1786567155064.000000",
     behind_since_ms: "1786567149616.000000",
     dropbox_path: null,
-    project_name: "Willow Bend",
+    project_name: "Willow Bend East",
     permanent_failures: 0,
     transient_failures: 0,
     synced_revision: 12,
     synced_layout_version: "renderer-that-drew-the-delivered-file",
+    // DIFFERENT from `project_name` above, deliberately, and it is the only
+    // reason this fixture can tell a correct mapper from one that read
+    // `project_name` into `syncedProjectName`. Equal strings make those two
+    // indistinguishable, and the confusion is real enough that the runner and
+    // the store each spend a paragraph warning about it. This is also the state
+    // the column exists for: the jobsite has been renamed since the delivery.
+    synced_project_name: "Willow Bend",
   };
 
   it("converts both timestamps to the instants they name", () => {
@@ -178,15 +185,19 @@ describe("mapCandidateRow", () => {
       reportRevision: 13,
       projectId: 8,
       dropboxPath: null,
-      projectName: "Willow Bend",
+      projectName: "Willow Bend East",
       permanentFailures: 0,
       transientFailures: 0,
       syncedRevision: 12,
       syncedLayoutVersion: "renderer-that-drew-the-delivered-file",
+      // The axis this fixture's two different names exist to separate. Left
+      // out, a mapper that read `project_name` into both fields passed every
+      // assertion here.
+      syncedProjectName: "Willow Bend",
     });
   });
 
-  it("carries a never-delivered pair through as two nulls, not as undefined", () => {
+  it("carries a never-delivered set through as nulls, not as undefined", () => {
     // The state every report is in before its first upload, and the state EVERY
     // report was in on the deploy that added these columns. The runner compares
     // this pair against the post-render read to decide there is nothing worth
@@ -198,17 +209,24 @@ describe("mapCandidateRow", () => {
       ...row,
       synced_revision: null,
       synced_layout_version: null,
+      synced_project_name: null,
     });
     expect(mapped.syncedRevision).toBe(null);
     expect(mapped.syncedLayoutVersion).toBe(null);
+    expect(mapped.syncedProjectName).toBe(null);
     expect("syncedLayoutVersion" in mapped).toBe(true);
+    expect("syncedProjectName" in mapped).toBe(true);
   });
 
-  it("throws when the statement stops selecting the delivered pair", () => {
+  it("throws when the statement stops selecting a delivered column", () => {
     // A dropped alias is not a null, and the difference decides what reaches
     // the client. Read as "nothing delivered" it would upload on every tick for
     // ever; read as a throw it stops the tick and says which column went.
-    for (const column of ["synced_revision", "synced_layout_version"]) {
+    for (const column of [
+      "synced_revision",
+      "synced_layout_version",
+      "synced_project_name",
+    ]) {
       // Deleted from a copy rather than destructured out with a computed key,
       // which TypeScript refuses on an object literal with no index signature.
       const withoutColumn: Record<string, unknown> = { ...row };
@@ -306,6 +324,7 @@ describe("columns that are not timestamps", () => {
     transient_failures: 0,
     synced_revision: null,
     synced_layout_version: null,
+    synced_project_name: null,
   };
 
   it("refuses a missing id instead of carrying NaN into the claim", () => {
@@ -355,6 +374,7 @@ describe("whole-number columns get the same plain-decimal rule", () => {
     transient_failures: 0,
     synced_revision: null,
     synced_layout_version: null,
+    synced_project_name: null,
   };
 
   it.each(["", "   ", "0x10", "1e3", "1.5"])(
