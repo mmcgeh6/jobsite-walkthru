@@ -611,6 +611,16 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   which is why the list is long and why adding a clause to **either** file means
   adding a fragment to the gate.
 
+  **That drift scan will MASK a hole in the executed checks, and it did.** The
+  two halves are in one script, so a mutation of the predicate fails the
+  fragment comparison first and the run goes red for a reason that says nothing
+  about whether anything below actually exercised the change. Two of five
+  mutations of the rename clause were killed only by the fragment. To measure
+  the executed checks, mutate the product AND the gate's copied fragment in
+  lockstep, then read which check fires. Doing that found `IS DISTINCT FROM`
+  rewritten as `<>` surviving all 149 other checks, which is the entire
+  already-delivered population on the deploy that adds a nullable column.
+
   **`retry_after` is written by four different mechanisms, and nothing in the
   row says which one wrote it.** The transient backoff, the permanent backoff,
   the render-race nudge, and `claim`, which stores the LEASE there. Their ranges
