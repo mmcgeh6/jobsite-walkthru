@@ -42,11 +42,22 @@ export interface JobWatchdogDeps {
  * separated out to avoid.
  *
  * IT DOES NOT RUN IMMEDIATELY, and that is the one place it deliberately
- * differs from the strip sweep. `index.ts` already awaits a reconcile at boot
- * and kicks the runner from it, so a pass here as well would be a second
- * concurrent reconcile racing the first over the same rows. The first tick
- * arrives one interval later, which is soon enough for a mechanism whose
- * staleness window is six of them.
+ * differs from the strip sweep. `index.ts` fires a reconcile at boot and kicks
+ * the runner from it, so a pass here as well would be a second reconcile over
+ * the same rows within the same tick. The first tick arrives one interval
+ * later, which is soon enough for a mechanism whose staleness window is six of
+ * them.
+ *
+ * That boot call is fire-and-forget, NOT awaited, and an earlier version of
+ * this paragraph said the opposite and rested the argument on it. So the
+ * interval is a head start rather than a guarantee: a database slow enough to
+ * keep the boot pass running past fifteen seconds still produces two
+ * concurrent passes, and `inFlight` below cannot see that one because it lives
+ * in this module. What bounds the damage is that a reconcile is safe to run
+ * twice. Both arms are compare-and-swaps that read their own match count, so
+ * the loser writes nothing and counts nothing; the visible cost of an overlap
+ * is a duplicated log line, and the reason the pass no longer deletes a video
+ * is that the same property has to hold for the filesystem too.
  *
  * It kicks the runner when it requeues something, for the reason the boot path
  * does: a requeued row is queued with nothing coming to claim it.

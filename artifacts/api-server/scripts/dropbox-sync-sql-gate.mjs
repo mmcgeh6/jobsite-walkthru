@@ -2017,6 +2017,83 @@ section("12. turning a screenshot: the two constraints the route relies on");
   await q(`DELETE FROM reports WHERE id = $1`, [reportR]);
 }
 
+section("13. the heartbeat backfill's cast, which decides a deploy");
+// Migration 0020 adds `report_jobs.heartbeat_at` and stamps every row that is
+// running at that instant, to buy the old image's in-flight jobs one staleness
+// window while the new image boots. The column is a NAIVE timestamp, every
+// other writer fills it with a JavaScript Date (UTC through drizzle's mapper),
+// and this one statement fills it from SQL.
+//
+// So `AT TIME ZONE 'UTC'` is the whole statement. A bare `now()` renders in the
+// SESSION timezone, and this client is in Houston: the rows would land five or
+// six hours in the past, which is two hundred times past the ninety second
+// cutoff, and the FIRST watchdog pass would reclaim jobs the old image is
+// actively running. That is the defect the statement exists to prevent,
+// arriving through the statement meant to prevent it.
+//
+// Nothing else can test this. The migration is applied once and never re-run,
+// the api-server suite has no Postgres, and a check under UTC alone measures
+// identical for both spellings, which is the same trap section 7 documents.
+// RUN THIS UNDER TZ=America/Chicago as well as the default.
+{
+  const STALE_AFTER_MS = 6 * 15_000;
+  const jobId = 801;
+  await q(
+    `INSERT INTO report_jobs (id, status, video_path, original_filename, mime_type)
+     VALUES ($1, 'running', '/tmp/v.mov', 'walk.mov', 'video/mov')`,
+    [jobId],
+  );
+
+  // The statement, copied verbatim from the migration. Copied rather than read
+  // for the same reason every other section copies its SQL, and with the same
+  // hazard: if the migration is ever edited this drifts. It cannot be, in
+  // practice, because an applied migration is immutable and CI enforces it.
+  await q(
+    `UPDATE report_jobs SET heartbeat_at = (now() AT TIME ZONE 'UTC') WHERE status = 'running'`,
+  );
+
+  // Read back as an epoch, the way `dropbox-sync-row.ts` does, because a naive
+  // timestamp coming back through a driver is exactly where this repo has been
+  // caught before.
+  const readEpoch = async (id) =>
+    Number(
+      (
+        await q(
+          `SELECT EXTRACT(EPOCH FROM (heartbeat_at AT TIME ZONE 'UTC')) * 1000 AS ms
+             FROM report_jobs WHERE id = $1`,
+          [id],
+        )
+      ).rows[0].ms,
+    );
+
+  const stamped = await readEpoch(jobId);
+  const drift = Math.abs(Date.now() - stamped);
+  check(
+    `the cast stamps the same instant the API's own clock would (drift ${Math.round(drift)}ms)`,
+    drift < STALE_AFTER_MS,
+    `drift was ${Math.round(drift)}ms, which is past the ${STALE_AFTER_MS}ms staleness window`,
+  );
+
+  // The control, and the only thing that makes the check above mean anything.
+  // Under TZ=UTC the two spellings are identical and this reports that; under
+  // a Houston session the bare one is hours out, which is the whole point.
+  await q(`UPDATE report_jobs SET heartbeat_at = now() WHERE id = $1`, [jobId]);
+  const uncast = await readEpoch(jobId);
+  const uncastDrift = Math.abs(Date.now() - uncast);
+  if (uncastDrift < STALE_AFTER_MS) {
+    console.log(
+      `  SKIP: the session timezone is UTC, so a bare now() measures identical (${Math.round(uncastDrift)}ms). Re-run under TZ=America/Chicago.`,
+    );
+  } else {
+    check(
+      `and the control: a bare now() lands ${Math.round(uncastDrift / 1000)}s out, which the window would reclaim`,
+      uncastDrift >= STALE_AFTER_MS,
+    );
+  }
+
+  await q(`DELETE FROM report_jobs WHERE id = $1`, [jobId]);
+}
+
 console.log(
   `\n${failures === 0 ? "PASS: the sweeper's SQL does what the runner assumes." : `FAIL: ${failures} check(s)`}`,
 );

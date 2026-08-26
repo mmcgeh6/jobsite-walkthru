@@ -192,3 +192,41 @@ describe("starting the report job watchdog", () => {
     expect(reconcile).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("the watchdog's production wiring", () => {
+  it("reclaims through the real reconcile when nothing is injected", async () => {
+    // Every other test in this file injects all four dependencies, so the `??`
+    // defaults never run: measured, replacing the default reconcile with an
+    // inline no-op left all eight green. That is a watchdog wired to nothing
+    // in production with the suite fully clean, which is the shape this
+    // repository has been caught by before.
+    const armed: ArmedTimer[] = [];
+    const setIntervalFn = ((fn: () => void, ms?: number) => {
+      armed.push({ fn, ms: ms ?? -1, unrefed: false });
+      return { unref: () => undefined };
+    }) as unknown as typeof setInterval;
+
+    startJobWatchdog({ setIntervalFn });
+
+    expect(armed).toHaveLength(1);
+    // Firing it reaches the real `reconcileInterruptedJobs`, which reaches the
+    // real `db`. There is no database here, so the call rejects; the assertion
+    // is that it was ATTEMPTED, which is the wiring. A default that pointed at
+    // nothing would resolve quietly instead.
+    let threw = false;
+    const original = console.error;
+    console.error = () => undefined;
+    try {
+      armed[0].fn();
+      await new Promise((r) => setTimeout(r, 20));
+      threw = captureJobError.mock.calls.length > 0;
+    } finally {
+      console.error = original;
+    }
+    expect(threw).toBe(true);
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.any(Error),
+      "job_watchdog",
+    );
+  });
+});

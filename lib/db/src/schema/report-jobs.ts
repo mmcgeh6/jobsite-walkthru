@@ -26,11 +26,11 @@ export const reportJobsTable = pgTable(
     id: serial("id").primaryKey(),
 
     // queued -> running -> queued | succeeded | failed. The return to `queued`
-    // is a RE-RUN of this job, written by the boot reconcile after a restart
-    // and by the runner when Gemini's poll passes its deadline, and it is
-    // bounded by `attempts` below. Terminal states are still final: nothing
-    // reopens a succeeded or failed row, so the history of what was attempted
-    // stays readable.
+    // is a RE-RUN of this job, written by the reclaim when a run stops saying
+    // it is there (see `heartbeat_at`) and by the runner when Gemini's poll
+    // passes its deadline, and it is bounded by `attempts` below. Terminal
+    // states are still final: nothing reopens a succeeded or failed row, so the
+    // history of what was attempted stays readable.
     status: text("status").notNull().default("queued"),
 
     // Which part of the pipeline is running, for the progress text the PM sees.
@@ -44,8 +44,8 @@ export const reportJobsTable = pgTable(
     // It bounds how many runs a job gets. It no longer orders them: see
     // `not_before` below for what took that over and why.
     //
-    // TWO things spend it, and they share one cap. The boot reconcile requeues
-    // a job a restart interrupted, and the runner requeues one whose Gemini
+    // TWO things spend it, and they share one cap. The reclaim requeues a job
+    // whose run stopped reporting in, and the runner requeues one whose Gemini
     // poll passed its deadline. So a job that loses a run to a deploy has one
     // deadline retry left rather than two, and a job that spends both runs on
     // deadlines has nothing left for a restart. That coupling is accepted
@@ -123,14 +123,14 @@ export const reportJobsTable = pgTable(
     // comparison against it comes from the same process clock through the same
     // drizzle mapper, so no database clock enters the question.
     //
-    // The two columns below are NOT the same story, and an earlier version of
-    // this note claimed they were. Both default to `now()` and the only INSERT
-    // supplies neither, so `created_at` is written by Postgres and never by
-    // JS, and `updated_at` is written by Postgres once and by JS afterwards.
-    // Nothing compares those to this one today. The claim query orders by
-    // `created_at` while gating on `not_before`, which is two clocks in one
-    // statement doing two unrelated jobs; keep it that way rather than letting
-    // a future comparison grow between them.
+    // The columns below are NOT the same story, and an earlier version of this
+    // note claimed they were. `created_at` and `updated_at` both default to
+    // `now()` and the only INSERT supplies neither, so `created_at` is written
+    // by Postgres and never by JS, and `updated_at` is written by Postgres
+    // once and by JS afterwards. Nothing compares either to THIS column. The
+    // claim query orders by `created_at` while gating on `not_before`, which
+    // is two clocks in one statement doing two unrelated jobs; keep it that
+    // way rather than letting a comparison grow between them.
     notBefore: timestamp("not_before"),
 
     // When the process running this job last said it was still there.
@@ -145,13 +145,21 @@ export const reportJobsTable = pgTable(
     // abandoned and a row that is three minutes into a Gemini analysis look
     // identical through it.
     //
-    // NULL MEANS RECLAIMABLE, which is the opposite polarity to `not_before`
-    // above, and the two nulls are worth telling apart because they arrive
-    // the same way. A row reaches this column with a null when no run has
-    // ever been claimed under this protocol: a row still `queued`, or one
-    // left `running` by an image that predates the column. In both cases
-    // nobody is coming back for it, so treating the null as fresh would
+    // A NULL LEANS RECLAIMABLE, which is the opposite polarity to `not_before`
+    // above, and the two nulls are worth telling apart because they arrive the
+    // same way. A row reaches this column with a null when no run has been
+    // claimed under this protocol: a row still `queued`, or one left `running`
+    // by an image that predates the column. Treating a null as FRESH would
     // restore exactly the stuck row this exists to reclaim.
+    //
+    // It only leans, though: the reclaim requires a null AND an `updated_at`
+    // older than the same cutoff. That second half exists because "predates
+    // the column" includes rows the OLD image claims during a deploy window,
+    // which it is actively running. `reclaimableRunning` in `job-runner.ts`
+    // carries the argument; the short version is that `updated_at` is the only
+    // signal an image with no knowledge of this column still leaves behind.
+    // That is the ONE comparison against `updated_at` in this table, and it
+    // governs only rows this column cannot speak for.
     //
     // WRITTEN AND COMPARED AS A JAVASCRIPT DATE, never `now()`, for the same
     // reason as `not_before`: this is a naive `timestamp`, a JS Date arrives
@@ -165,8 +173,9 @@ export const reportJobsTable = pgTable(
   },
   (table) => [
     // The runner picks the oldest queued job that is not held back by
-    // `not_before`, and the boot reconcile sweeps everything left running.
-    // Both filter on status first, which is why this index is on status alone:
+    // `not_before`, and the reclaim takes the running rows whose heartbeat has
+    // lapsed. Both filter on status FIRST and then on a nullable timestamp,
+    // which is why this index is on status alone:
     // at this product's volume the queue is empty most of the time, so the
     // rows this narrows to are a handful and sorting them is free.
     index("report_jobs_status_idx").on(table.status),
@@ -210,7 +219,7 @@ export const MAX_REPORT_JOB_ATTEMPTS = 2;
  *
  * One predicate because the boundary is now read in two places that must stay
  * exact complements: the runner, when a Gemini poll passes its deadline, and
- * the boot reconcile, when a restart interrupted a run. Written as two
+ * the reclaim, when a run stopped reporting in. Written as two
  * opposing comparisons they drift, and the drift is silent in one direction
  * (a job gets a run it should not) and permanent in the other.
  */
