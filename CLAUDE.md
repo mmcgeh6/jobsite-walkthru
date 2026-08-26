@@ -806,13 +806,63 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   The reading is taken before anything is removed and is logged even on a pass
   skipped for generation, which is exactly when the disk is busiest.
 
-  **Containment is `containedIn`, imported, never reimplemented**, and three
-  separate guards stop three separate escapes: `lstat` (not `stat`) refuses a
-  symlink standing where a report directory should be, `containedIn` realpaths
-  the parent chain and refuses a relocated root, and `fs.rm` not following links
-  is what keeps a symlink inside a removed directory from reaching outside it.
-  The third is a property of the primitive rather than of any check here, and a
-  test pins it.
+  **It is DISARMED by default and rehearses instead.** Without
+  `ORPHAN_SWEEP_DELETE` set to exactly `true` it walks all three roots, applies
+  the real keep set, logs the paths it would take, and removes nothing. Exactly
+  that string, not a truthy test, because `=false` and `=0` both satisfy a
+  truthy test and that is how a variable meant to disarm something becomes the
+  thing that armed it. The rehearsal gets its own log line and that line never
+  says "removed": a line claiming reclamation over bytes still on disk is the
+  lie `frame-strip-boot.ts` records paying for. Arming it is a dashboard change
+  on the API service, deliberately absent from `render.yaml`, which has never
+  synced and would otherwise describe a service it has never configured.
+
+  **THE KEEP SET WAS ONCE COLLAPSED TWICE, and this is the entry that exists so
+  it is not done again.** `dirExpr` strips the filename in SQL; the function it
+  feeds takes a DIRECTORY and walks up to the direct child of the root. An
+  earlier version of that function was written for a full file path and refused
+  anything fewer than two segments below the root, so it answered null for every
+  finding and the keep set protected only directories that happened to hold an
+  alternate frame, which is one level deeper. Sixty-eight tests were green over
+  it: the contract tests passed full file paths, the boot tests stub the keep set
+  entirely, and gate section 14 asserted the SQL produced a directory and then
+  never passed that directory through the contract. Both halves validated their
+  own half. The gate now pins the DEPTH each statement returns, one level for a
+  finding and two for a candidate, which is the assertion that closes the seam.
+
+  **Containment is `containedIn`, imported, never reimplemented, and it cannot
+  refuse anything for this caller.** Be precise about that, because claiming
+  otherwise is how the previous card hid an unguarded writer: every candidate is
+  `path.join` of the root and a name that came from a `readdir` of that root, so
+  it is always a direct child and both sides realpath to the same place. The
+  three guards that DO refuse an escape are the name's provenance, the `lstat`
+  (not `stat`) type check, which reports a symlink as neither file nor
+  directory, and `fs.rm` not following links. The last is a property of the
+  primitive rather than of any check here.
+
+  **Test the production wiring, not the fixture's copy of it.** The filesystem
+  and database deps live in `orphan-artifact-sweep-boot.ts` and are exported for
+  exactly this reason. Measured by review: swapping the real `lstat` for `stat`,
+  and the real `fs.rm` for `fs.rmdir`, both left the whole suite green, because
+  the tests named for those guarantees got their entries from the fixture's own
+  reimplementation. Same for the predicate in `generation-in-progress.ts`:
+  rewriting its comparison so one running report reads as idle survived
+  everything, since every sweep test injects the answer.
+
+  **A file is re-stated immediately before it is removed, a directory is not.**
+  The PDF target path is deterministic and reused, so a stranded file can age
+  past the grace and then be replaced by a real render while the pass is still
+  walking; removing it on the old reading deletes a live document. A directory
+  cannot come back to life that way, because the pipeline mints a fresh
+  `report_<uuid>` per run and never reuses one.
+
+  **A stored path outside the swept root is an ERROR in the log, not a silent
+  absence.** Contributing nothing to the keep set is the same thing as licensing
+  the sweep to delete whatever it finds, and the likely cause is `DATA_DIR`
+  respelled to an alias of the same volume: the rows keep the old prefix while
+  enumeration through the new alias finds the same live files. The keep set is
+  lexical and containment is realpath, so the two cannot be reconciled in code;
+  saying so out loud is the fix.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
