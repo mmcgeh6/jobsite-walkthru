@@ -99,10 +99,12 @@ let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function scheduleWake(at: Date): void {
   if (wakeTimer) clearTimeout(wakeTimer);
-  // +1 so the timer cannot fire on the boundary and find `not_before` equal to
-  // now rather than past it, which would burn the wake on a claim that still
-  // refuses and leave nothing scheduled behind it.
-  const delay = Math.max(0, at.getTime() - Date.now()) + 1;
+  // No boundary fudge. An earlier version added a millisecond to stop the
+  // timer firing while `not_before` was still equal to now; the gate is `<=`,
+  // so equality passes, and a wake that fires early re-enters this branch and
+  // reschedules anyway. Node clamps a zero delay to a millisecond regardless,
+  // so the fudge changed nothing except what the comment claimed.
+  const delay = Math.max(0, at.getTime() - Date.now());
   wakeTimer = setTimeout(() => {
     wakeTimer = null;
     kickJobRunner();
@@ -266,6 +268,39 @@ export function claimableNow(now: Date) {
 }
 
 /**
+ * The rows that are queued and waiting out a delay.
+ *
+ * Exported and pinned for the same reason `claimableNow` is: this condition
+ * sits in a SELECT, and the runner's fake records an UPDATE's WHERE while
+ * discarding a SELECT's, so nothing that goes through `kickJobRunner` can see
+ * it. Both clauses were measured invisible, and they fail differently.
+ *
+ * `isNotNull` cannot change which row comes back. Reaching this query means no
+ * queued row was claimable, so none has a null `not_before`. It is not
+ * redundant against the DATABASE though: without it, correctness would rest on
+ * Postgres sorting nulls last under a plain ascending sort, which is a default
+ * rather than anything this code states. If it moved, the query would answer
+ * with a null and the wake would be dropped in silence.
+ *
+ * THE STATUS CLAUSE IS THE DANGEROUS ONE, and reading the paragraph above and
+ * concluding the whole condition is decorative is the mistake to avoid. A
+ * claimed row keeps the `not_before` it was requeued with, now in the past,
+ * and a row can sit `running` with one indefinitely: `runJob` deliberately
+ * leaves a row `running` for the boot reconcile when its finalising write will
+ * not land. Without `status = 'queued'` this query returns that row, its
+ * instant is already past, `scheduleWake` clamps the delay to a millisecond,
+ * and the timer kicks a drain that finds nothing and asks again. That is an
+ * unbounded loop of two round trips per millisecond, on the single instance
+ * whose concurrency is one specifically so the health check is not starved.
+ */
+export function heldBack() {
+  return and(
+    eq(reportJobsTable.status, "queued"),
+    isNotNull(reportJobsTable.notBefore),
+  );
+}
+
+/**
  * Take the oldest queued job that is allowed to start yet.
  *
  * The UPDATE is a compare-and-swap on `status = 'queued'`, not a blind write.
@@ -310,24 +345,10 @@ async function claimNextJob(): Promise<ClaimResult> {
     // job that becomes claimable first is the one to wake for, and it is not
     // necessarily the oldest.
     //
-    // THE isNotNull FILTER CANNOT BE KILLED BY A TEST HERE, and it is kept
-    // anyway; leaving that unsaid is how an untested line gets deleted later
-    // as dead weight. Reaching this point means no queued row was claimable,
-    // so no queued row has a null `not_before` and the filter cannot change
-    // which row comes back. It is not redundant against the DATABASE though:
-    // without it, correctness would rest on Postgres sorting nulls last under
-    // a plain ascending sort. That is a default rather than something this
-    // code states, and if it moved, the query would answer with a null and the
-    // wake would be dropped in silence.
     const [held] = await db
       .select({ notBefore: reportJobsTable.notBefore })
       .from(reportJobsTable)
-      .where(
-        and(
-          eq(reportJobsTable.status, "queued"),
-          isNotNull(reportJobsTable.notBefore),
-        ),
-      )
+      .where(heldBack())
       .orderBy(asc(reportJobsTable.notBefore))
       .limit(1);
     return held?.notBefore
@@ -340,6 +361,12 @@ async function claimNextJob(): Promise<ClaimResult> {
     .set({
       status: "running",
       stage: "analyzing",
+      // Cleared because it has been served. It is only ever read for a
+      // `queued` row, so leaving it would be harmless in principle and is the
+      // kind of harmless that turns into a hot loop the moment a filter above
+      // is weakened: a `running` row carrying a past instant is exactly what
+      // the held query must never return.
+      notBefore: null,
       // Counted at claim time, not at failure time, because the failure we are
       // counting is a crash, and a crashed process does not get to write a row.
       attempts: candidate.attempts + 1,
@@ -750,10 +777,16 @@ export async function reconcileInterruptedJobs(): Promise<{
               // job requeued here is the oldest queued row and goes first, so
               // a video that kills the process by exhausting the 2GB plan
               // would take the next boot's whole drain with it before any
-              // healthy upload got a turn. A minute is enough for the healthy
-              // work to claim ahead of it, and the attempt cap still stops the
-              // crash loop; this only decides who waits for whom in the
-              // meantime.
+              // healthy upload got a turn.
+              //
+              // Be exact about what a minute buys, because the loose version
+              // of this sentence is what someone would lean on to raise the
+              // attempt cap. Concurrency is one and a report takes minutes, so
+              // the window lets exactly ONE healthy job be claimed ahead of
+              // the killer, not all of them: the next claim after that job
+              // finishes sees the killer as the oldest claimable row. The cap
+              // is what bounds the damage, at two boots. Raising it buys
+              // another restart AND another round of this.
               notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
               updatedAt: new Date(requeuedAt),
             },

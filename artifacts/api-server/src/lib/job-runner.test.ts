@@ -163,6 +163,7 @@ const {
   reconcileInterruptedJobs,
   sweepOrphanedVideos,
   claimableNow,
+  heldBack,
   cancelScheduledWakeForTests,
   RETRY_BACKOFF_MS,
 } = await import("./job-runner");
@@ -911,6 +912,26 @@ describe("the gate that decides a job may start yet", () => {
     expect(String(params[1])).toMatch(/Z$/);
   });
 
+  it("keeps the held query to QUEUED rows, whole condition pinned", () => {
+    // The second invisible SELECT condition. Deleting either clause from it
+    // left every test in this file green, so it gets the same treatment as
+    // the gate above rather than a comment promising it is fine.
+    //
+    // The status clause is the one that matters. A row can sit `running`
+    // indefinitely when its finalising write will not land, and it used to
+    // keep the `not_before` it was requeued with. Without this clause the
+    // query returns that row with an instant already in the past, the wake is
+    // scheduled for zero, and the timer kicks a drain that finds nothing and
+    // asks again: an unbounded loop on the one instance whose concurrency is
+    // one so the health check is not starved.
+    const { sql: text, params } = new PgDialect().sqlToQuery(heldBack()!);
+
+    expect(text).toBe(
+      '("report_jobs"."status" = $1 and "report_jobs"."not_before" is not null)',
+    );
+    expect(params).toEqual(["queued"]);
+  });
+
   it("lets a row with no recorded delay through, which is every upload", () => {
     // The null arm carries the entire normal path: nothing writes
     // `not_before` at enqueue, so a gate without it would hold every upload
@@ -1058,17 +1079,27 @@ describe("waking up for a job that is only waiting on the clock", () => {
    * test chooses, and no other timer in the runner shares that value.
    */
   function captureWake(delayNear: number) {
-    const calls: Array<{ delay: number; fire: () => void }> = [];
+    const calls: Array<{
+      delay: number;
+      fire: () => void;
+      handle: { unrefed: boolean };
+    }> = [];
     const real = globalThis.setTimeout;
     const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
       fn: () => void,
       delay?: number,
     ) => {
       if (typeof delay === "number" && Math.abs(delay - delayNear) <= 50) {
-        calls.push({ delay, fire: fn });
-        // A handle that satisfies `.unref()` without ever firing on its own,
-        // so the test decides when the wake happens.
-        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+        // A handle that RECORDS `.unref()` and never fires on its own, so
+        // the test decides when the wake happens.
+        const handle = {
+          unrefed: false,
+          unref: () => {
+            handle.unrefed = true;
+          },
+        };
+        calls.push({ delay, fire: fn, handle });
+        return handle as unknown as ReturnType<typeof setTimeout>;
       }
       return real(fn, delay);
     }) as typeof setTimeout);
@@ -1091,7 +1122,11 @@ describe("waking up for a job that is only waiting on the clock", () => {
     // delay is the row's own instant, not a fixed poll.
     expect(wake.calls).toHaveLength(1);
     expect(wake.calls[0].delay).toBeGreaterThan(4_000);
-    expect(wake.calls[0].delay).toBeLessThanOrEqual(5_001);
+    expect(wake.calls[0].delay).toBeLessThanOrEqual(5_000);
+    // Unref'd, which the runner states as a guarantee and nothing observed.
+    // A pending sixty second wake that keeps the event loop alive outlives the
+    // host's shutdown grace and turns a clean stop into a kill.
+    expect(wake.calls[0].handle.unrefed).toBe(true);
   });
 
   it("wakes for the job that becomes claimable FIRST, not the oldest", async () => {

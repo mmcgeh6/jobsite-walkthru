@@ -118,9 +118,19 @@ export const reportJobsTable = pgTable(
     // the opposite of the rule the Dropbox sweeper's `retry_after` follows.
     // Both are right, because what has to be consistent is a single COLUMN's
     // idea of what time it is. These are naive `timestamp` columns, so a JS
-    // Date arrives as UTC while `now()` is read in the session timezone; the
-    // whole of this table is already written from JS, including the two
-    // columns below, and the client is in Houston.
+    // Date arrives as UTC while `now()` is read in the session timezone, and
+    // the client is in Houston. Every write of THIS column and every
+    // comparison against it comes from the same process clock through the same
+    // drizzle mapper, so no database clock enters the question.
+    //
+    // The two columns below are NOT the same story, and an earlier version of
+    // this note claimed they were. Both default to `now()` and the only INSERT
+    // supplies neither, so `created_at` is written by Postgres and never by
+    // JS, and `updated_at` is written by Postgres once and by JS afterwards.
+    // Nothing compares those to this one today. The claim query orders by
+    // `created_at` while gating on `not_before`, which is two clocks in one
+    // statement doing two unrelated jobs; keep it that way rather than letting
+    // a future comparison grow between them.
     notBefore: timestamp("not_before"),
 
     createdAt: timestamp("created_at").defaultNow().notNull(),
