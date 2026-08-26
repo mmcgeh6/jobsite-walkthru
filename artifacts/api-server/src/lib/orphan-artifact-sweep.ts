@@ -32,11 +32,11 @@ import { containedIn } from "./report-artifacts";
  *     age, because there is nothing else to ask.
  *
  * Pure of the filesystem, the database and the clock, the same way
- * `frame-strip-retention.ts` is, so the suite can drive every branch. This is
- * a delete loop over client jobsite media; the containment work is
- * `containedIn`, which is imported rather than reimplemented because this
- * repository has already shipped a symlink escape here once, WITH a test
- * asserting the escape was correct.
+ * `frame-strip-retention.ts` is, so the suite can drive every branch. This is a
+ * delete loop over client jobsite media, and `removeGuarded` below says exactly
+ * which guard refuses which escape, because this repository has already shipped
+ * a symlink escape in a sibling module WITH a test asserting the escape was
+ * correct.
  */
 
 /**
@@ -49,6 +49,16 @@ import { containedIn } from "./report-artifacts";
  *      that inserts the rows pointing at them. `generationInProgress` is the
  *      first guard on that window and this is the second, because the answer to
  *      that question is read once at the top of a pass that then does IO.
+ *
+ *      BE PRECISE ABOUT WHAT THIS BUYS, because an earlier version of this
+ *      comment implied standing protection and there is none. A directory's
+ *      mtime moves when an entry is added to or removed from IT, and then never
+ *      again: serving a screenshot does not touch it, rendering the PDF does
+ *      not, and writing inside an existing `strip_N/` does not. So an hour
+ *      after generation ends a live report's directory has zero mtime
+ *      protection, permanently, and the KEEP SET is the only thing between it
+ *      and a recursive remove. The hour covers the write moment. Nothing else
+ *      does, which is why the keep set is where the care goes.
  *   2. `ensure-fresh-pdf.ts` renames its temp file onto the target and stamps
  *      `pdf_path` afterwards, in a separate statement. Between those two the
  *      file exists and no row names it. Measured at 88ms for ten findings and
@@ -99,6 +109,8 @@ export type OrphanRefusal =
   | "relocated"
   | "not-a-directory"
   | "not-a-file"
+  /** Rewritten between the listing and the removal, so it is live after all. */
+  | "touched-since-listing"
   | "removal-failed";
 
 export interface DiskUsage {
@@ -117,6 +129,18 @@ export interface OrphanSweepResult {
   removedScreenshotDirs: string[];
   removedPdfs: string[];
   removedStagedPhotos: string[];
+  /**
+   * What a REHEARSAL decided, when nothing was removed.
+   *
+   * A SEPARATE LIST, never the three above with a flag beside them. A log line
+   * reading "removed" about bytes still on disk is the exact lie
+   * `frame-strip-boot.ts` records paying for: it wrote its tombstones before
+   * the sweep ran, so a removal that failed left the database certain the disk
+   * had been freed precisely when it had not. The reader of this log is
+   * deciding whether to arm the deletion, so the two words cannot be the same
+   * word.
+   */
+  wouldRemove: string[];
   refused: OrphanRefused[];
   /** The pass did nothing because a report was being generated. */
   skippedForGeneration?: boolean;
@@ -169,40 +193,88 @@ export interface OrphanSweepDeps {
   /** Recursive remove, which must not follow links. */
   removeDirectory: (dir: string) => Promise<void>;
   removeFile: (file: string) => Promise<void>;
+  /**
+   * The entry's mtime RIGHT NOW, or null if it has gone.
+   *
+   * Asked again immediately before a file is removed, because the listing that
+   * decided it was stale was taken at the top of a pass that then did IO and
+   * ran four queries. The PDF target path is DETERMINISTIC and reused: a
+   * stranded unnamed PDF can age past the grace, and then a download renders a
+   * fresh one and renames it onto that same path while the pass is still
+   * walking. Removing it on the strength of the old reading deletes a live
+   * document and leaves the row pointing at nothing. Found by cross-model
+   * review; the static "just renamed" fixture cannot see an interleaving.
+   *
+   * Files only. A directory cannot come back to life the same way, because the
+   * pipeline mints a fresh `report_<uuid>` for every run and never reuses one,
+   * so an orphan directory stays an orphan.
+   */
+  freshMtimeMs: (file: string) => Promise<number | null>;
+  /**
+   * Walk, decide, log, and DELETE NOTHING. The default in production.
+   *
+   * This is a delete loop over client jobsite media, and a construction-site
+   * screenshot cannot be regenerated once its walkthrough video is gone. The
+   * keep set is proven by the suite, by the rendered-SQL tests and by the PGlite
+   * gate, and none of that is the same thing as having read the list this
+   * reclaimer produces on the real disk. So the first release rehearses: the
+   * pass says exactly what it would take, an operator reads it against what
+   * they expect, and only then is `ORPHAN_SWEEP_DELETE` set.
+   *
+   * It is a rehearsal rather than a switch that skips the work: everything
+   * above the removal still runs, so the list is the real decision of the real
+   * predicate rather than a guess about it. Refusals are still recorded, which
+   * is what makes a rehearsal able to report a symlink or an unremovable entry.
+   */
+  dryRun: boolean;
   diskUsage: () => Promise<DiskUsage | null>;
   now: () => number;
 }
 
 /**
- * Which direct child of `root` a stored path lives under, or null.
+ * Which direct child of `root` a DIRECTORY inside it belongs to, or null.
  *
- * A stored path can sit at any depth: `<root>/report_x/frame_1.jpg` for a
- * screenshot and `<root>/report_x/strip_2/frame_3.jpg` for an alternate frame.
- * What the sweep decides about is the DIRECT CHILD, so this walks to it rather
- * than assuming a depth. Assuming one is how a keep set built for screenshots
- * silently fails to protect strips.
+ * THE INPUT IS A DIRECTORY, NEVER A FILE, and that sentence is the whole
+ * function. An earlier version took a stored file path and refused anything
+ * fewer than two segments below the root, which is correct for a file and
+ * catastrophically wrong for a directory. Its caller collapses the filename
+ * away IN SQL first, so it was handed `<root>/report_abc`, one segment,
+ * and answered null. The effect: `findings.screenshot_path` contributed
+ * NOTHING to the keep set, and the first pass on real data would have deleted
+ * the pipeline screenshot directory of every report that had no alternate
+ * frames, which is every report predating the frame picker. Unrecoverable,
+ * because the walkthrough video is reclaimed within the hour.
  *
- * Null for a path that is not under the root, and null for a path that IS a
- * direct child: a file stored directly in the root nominates no directory, and
- * letting it nominate the root itself would put the whole tree in the keep set,
- * or worse, in the removal set. Same rule `containedIn` enforces by refusing a
- * candidate equal to its own root.
+ * Every test was green over it. Both halves were tested against the input
+ * their own author had in mind, and nothing tested the composition; the gate
+ * asserted the SQL produced a directory and then never passed that directory
+ * through here. THE SEAM WAS THE DEFECT, so there is now one contract instead
+ * of two collapses that happened to compose. Found by cross-model review.
+ *
+ * Depths in play, both of which must answer the same directory:
+ *   `<root>/report_x`          a finding's screenshot, after the SQL collapse
+ *   `<root>/report_x/strip_2`  an alternate frame's, after the same collapse
+ *
+ * Null for a path not under the root, and null for the root itself: nominating
+ * the root would put the whole tree into the keep set, or worse into the
+ * removal set. Same rule `containedIn` enforces by refusing a candidate equal
+ * to its own root.
  *
  * Lexical on purpose, with no realpath. It answers "what does the database
  * refer to", which is a question about strings; whether the thing on disk may
- * be removed is `containedIn`'s question and is asked separately, against the
- * entry the sweep actually found rather than against a stored value.
+ * be removed is `containedIn`'s question, asked separately against the entry
+ * the sweep actually found rather than against a stored value.
  */
-export function screenshotDirForStoredPath(
+export function topLevelDirFor(
   root: string,
-  storedPath: string,
+  directoryInside: string,
 ): string | null {
   const resolvedRoot = path.resolve(root);
-  const resolved = path.resolve(storedPath);
+  const resolved = path.resolve(directoryInside);
   if (!resolved.startsWith(resolvedRoot + path.sep)) return null;
   const relative = path.relative(resolvedRoot, resolved);
   const segments = relative.split(path.sep).filter((s) => s.length > 0);
-  if (segments.length < 2) return null;
+  if (segments.length < 1) return null;
   return path.join(resolvedRoot, segments[0] as string);
 }
 
@@ -228,6 +300,7 @@ export async function sweepOrphanArtifacts(
     removedScreenshotDirs: [],
     removedPdfs: [],
     removedStagedPhotos: [],
+    wouldRemove: [],
     refused: [],
     disk: await deps.diskUsage(),
   };
@@ -252,7 +325,7 @@ export async function sweepOrphanArtifacts(
       result.refused.push({ path: full, reason: "not-a-directory" });
       continue;
     }
-    await removeGuarded(roots.screenshots, full, result, "dir", deps);
+    await removeGuarded(roots.screenshots, full, result, "dir", deps, cutoff);
   }
 
   const keptPdfs = await deps.keptPdfFiles();
@@ -264,7 +337,7 @@ export async function sweepOrphanArtifacts(
       result.refused.push({ path: full, reason: "not-a-file" });
       continue;
     }
-    await removeGuarded(roots.pdfs, full, result, "pdf", deps);
+    await removeGuarded(roots.pdfs, full, result, "pdf", deps, cutoff);
   }
 
   for (const entry of await deps.listStagedEntries()) {
@@ -274,7 +347,7 @@ export async function sweepOrphanArtifacts(
       result.refused.push({ path: full, reason: "not-a-file" });
       continue;
     }
-    await removeGuarded(roots.staging, full, result, "staged", deps);
+    await removeGuarded(roots.staging, full, result, "staged", deps, cutoff);
   }
 
   return result;
@@ -283,15 +356,35 @@ export async function sweepOrphanArtifacts(
 /**
  * Containment, then removal, then record which.
  *
- * `containedIn` is asked about the entry the sweep FOUND, not about a value out
- * of the database, and that is the one thing this function exists to keep true.
- * It realpaths the parent chain, which is what refuses a relocated root; the
- * `isDirectory` / `isFile` check above it, taken from `lstat` rather than
- * `stat`, is what refuses a symlink standing where a report directory should
- * be; and the removal primitive not following links is what keeps a symlink
- * INSIDE a report directory from reaching outside it. Three separate guards for
- * three separate escapes, which is the split `frame-strip-retention.ts`
- * documents after an earlier comment credited `containedIn` with all of it.
+ * BE PRECISE ABOUT WHICH GUARD DOES WHAT, because an earlier version of this
+ * comment claimed three and `containedIn` is not one of them for this caller.
+ * The same overclaim in a sibling module is what hid a fifth unguarded writer
+ * on the card before this one.
+ *
+ * `containedIn` CANNOT REFUSE ANYTHING HERE, and that is a property of how the
+ * candidate is built rather than a weakness in it. Every path reaching this
+ * function is `path.join(path.resolve(root), name)` where `name` came from a
+ * readdir of that same root, so it is always a direct child, its `dirname` is
+ * always the root, and both sides realpath to the same place. The reachable
+ * answers are `inside` and, if the root itself has gone, `absent`. It is called
+ * anyway for one reason: this function's contract is "a path may be removed",
+ * and the day something passes it a value read out of the database, the guard
+ * is already in place rather than being remembered. It also costs one realpath.
+ *
+ * What actually refuses an escape is elsewhere, and there are three:
+ *
+ *   1. the NAME comes from a readdir rather than from a column, so it cannot
+ *      contain a separator and cannot traverse. This is the guard doing the
+ *      most work and it is not a line of code, which is exactly why it is
+ *      written down;
+ *   2. the `isDirectory` / `isFile` check in the caller, taken from `lstat`
+ *      rather than `stat`, refuses a symlink standing where a report directory
+ *      or a stored PDF should be. `stat` would follow it and report the type of
+ *      the target;
+ *   3. `fs.rm` does not follow links, which is what stops a symlink INSIDE a
+ *      removed directory from reaching outside it. That is a property of the
+ *      primitive rather than of anything here, and a test pins it so swapping
+ *      it for something that resolves first goes red.
  */
 async function removeGuarded(
   root: string,
@@ -299,6 +392,7 @@ async function removeGuarded(
   result: OrphanSweepResult,
   kind: "dir" | "pdf" | "staged",
   deps: OrphanSweepDeps,
+  cutoff: number,
 ): Promise<void> {
   const contained = await containedIn(root, full);
   if (contained.kind === "outside" || contained.kind === "relocated") {
@@ -306,6 +400,27 @@ async function removeGuarded(
     return;
   }
   if (contained.kind === "absent") return;
+
+  // ASKED AGAIN, for a file, immediately before the irreversible line. See
+  // `freshMtimeMs`: the reading that put this entry in the removal set is now
+  // several queries old, and a PDF's target path is deterministic enough to
+  // have been rewritten in the meantime.
+  if (kind !== "dir") {
+    const now = await deps.freshMtimeMs(contained.path);
+    if (now === null) return;
+    if (now > cutoff) {
+      result.refused.push({ path: full, reason: "touched-since-listing" });
+      return;
+    }
+  }
+
+  // The rehearsal stops HERE, after every decision and before the only
+  // irreversible line in the module. Nothing above this point is skipped, so
+  // the list it produces is what the armed pass would actually take.
+  if (deps.dryRun) {
+    result.wouldRemove.push(contained.path);
+    return;
+  }
 
   try {
     if (kind === "dir") await deps.removeDirectory(contained.path);

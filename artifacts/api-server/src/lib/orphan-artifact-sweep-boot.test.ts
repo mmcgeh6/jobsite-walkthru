@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { startOrphanSweep } from "./orphan-artifact-sweep-boot";
+import { deletionArmed, startOrphanSweep } from "./orphan-artifact-sweep-boot";
 import {
   DISK_CRITICAL_BYTES,
   DISK_LOW_BYTES,
@@ -21,6 +21,7 @@ function empty(over: Partial<OrphanSweepResult> = {}): OrphanSweepResult {
     removedScreenshotDirs: [],
     removedPdfs: [],
     removedStagedPhotos: [],
+    wouldRemove: [],
     refused: [],
     disk: HEALTHY_DISK,
     ...over,
@@ -233,7 +234,8 @@ describe("what the pass says about what it removed", () => {
     startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
     await new Promise(setImmediate);
     const call = l.warn.mock.calls.find(
-      (c) => c[1] === "reclaimed orphaned report artifacts",
+      (c) =>
+        c[1] === "declined to touch some artifacts; they stay on the volume",
     );
     expect(call?.[0]).toMatchObject({ refusedTotal: 1 });
   });
@@ -250,9 +252,81 @@ describe("what the pass says about what it removed", () => {
     startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
     await new Promise(setImmediate);
     const call = l.warn.mock.calls.find(
-      (c) => c[1] === "reclaimed orphaned report artifacts",
+      (c) =>
+        c[1] === "declined to touch some artifacts; they stay on the volume",
     );
     expect(call?.[0]).toMatchObject({ refusedTotal: 25 });
     expect((call?.[0] as { refused: unknown[] }).refused).toHaveLength(20);
+  });
+});
+
+describe("whether deletion is armed", () => {
+  it("is disarmed when the variable is absent", () => {
+    expect(deletionArmed({})).toBe(false);
+  });
+
+  it("is armed only by the exact string", () => {
+    expect(deletionArmed({ ORPHAN_SWEEP_DELETE: "true" })).toBe(true);
+  });
+
+  it("is NOT armed by a value that merely looks set", () => {
+    // A truthiness test would arm on every one of these, which turns the
+    // variable meant to disarm the reclaimer into the thing that armed it.
+    for (const value of ["false", "0", "no", "off", "TRUE", "1", " true", ""]) {
+      expect(deletionArmed({ ORPHAN_SWEEP_DELETE: value })).toBe(false);
+    }
+  });
+});
+
+describe("what the rehearsal says", () => {
+  it("names the paths it would take, and says how to arm it", async () => {
+    // The list IS the outcome here, unlike a removal where the number is: the
+    // only reason to run disarmed is for a person to read it against the
+    // reports they know exist.
+    const run = vi
+      .fn()
+      .mockResolvedValue(empty({ wouldRemove: ["/a/report_x", "/a/one.pdf"] }));
+    const l = log();
+    startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
+    await new Promise(setImmediate);
+    const call = l.warn.mock.calls.find((c) =>
+      String(c[1]).includes("NOT removed"),
+    );
+    expect(call?.[0]).toMatchObject({
+      wouldRemove: ["/a/report_x", "/a/one.pdf"],
+      wouldRemoveTotal: 2,
+    });
+    expect(String(call?.[1])).toContain("ORPHAN_SWEEP_DELETE=true");
+  });
+
+  it("does NOT claim anything was reclaimed", async () => {
+    // A log line reading "removed" about bytes still on disk is the lie this
+    // whole split exists to prevent.
+    const run = vi.fn().mockResolvedValue(empty({ wouldRemove: ["/a/x"] }));
+    const l = log();
+    startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
+    await new Promise(setImmediate);
+    expect(messages(l.warn)).not.toContain(
+      "reclaimed orphaned report artifacts",
+    );
+  });
+
+  it("stays quiet when a rehearsal finds nothing", async () => {
+    const run = vi.fn().mockResolvedValue(empty());
+    const l = log();
+    startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
+    await new Promise(setImmediate);
+    expect(messages(l.warn).join(" ")).not.toContain("NOT removed");
+  });
+
+  it("reports an ARMED pass separately, and as a removal", async () => {
+    const run = vi
+      .fn()
+      .mockResolvedValue(empty({ removedScreenshotDirs: ["/a/report_x"] }));
+    const l = log();
+    startOrphanSweep({ run, setIntervalFn: fakeTimer().setIntervalFn, log: l });
+    await new Promise(setImmediate);
+    expect(messages(l.warn)).toContain("reclaimed orphaned report artifacts");
+    expect(messages(l.warn).join(" ")).not.toContain("NOT removed");
   });
 });

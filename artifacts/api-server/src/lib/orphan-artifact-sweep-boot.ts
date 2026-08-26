@@ -18,7 +18,7 @@ import {
   DISK_CRITICAL_BYTES,
   DISK_LOW_BYTES,
   ORPHAN_SWEEP_INTERVAL_MS,
-  screenshotDirForStoredPath,
+  topLevelDirFor,
   sweepOrphanArtifacts,
   type DiskUsage,
   type OrphanSweepDeps,
@@ -42,7 +42,10 @@ import { logger } from "./logger";
  * would hard-code a depth per table.
  */
 export function dirExpr(column: AnyColumn) {
-  return sql<string>`regexp_replace(${column}, '/[^/]*$', '')`;
+  // `string | null`, not `string`. `regexp_replace` of NULL is NULL, and all
+  // three finding columns are nullable, so a caller typed as non-null would be
+  // handing `null` to something that had been promised a string.
+  return sql<string | null>`regexp_replace(${column}, '/[^/]*$', '')`;
 }
 
 /**
@@ -60,9 +63,12 @@ export function dirExpr(column: AnyColumn) {
  */
 export function findingScreenshotDirQuery() {
   return db
-    .selectDistinct({ dir: dirExpr(findingsTable.screenshotPath) })
-    .from(findingsTable)
-    .where(isNotNull(findingsTable.screenshotPath));
+    .selectDistinct({
+      dir: dirExpr(findingsTable.screenshotPath),
+      originalDir: dirExpr(findingsTable.originalScreenshotPath),
+      unrotatedDir: dirExpr(findingsTable.unrotatedScreenshotPath),
+    })
+    .from(findingsTable);
 }
 
 export function candidateDirQuery() {
@@ -90,8 +96,11 @@ export function storedPdfPathQuery() {
  *
  * THREE SOURCES, and dropping any one of them deletes live client media:
  *
- *   1. `findings.screenshot_path`, the pipeline's own frames and a PM's
- *      normalised photos.
+ *   1. all three of `findings.screenshot_path`,
+ *      `findings.original_screenshot_path` and
+ *      `findings.unrotated_screenshot_path`: the pipeline's frames, a PM's
+ *      normalised photos, the frame the picker can restore to, and the
+ *      untouched copy a rotation can be undone to.
  *   2. `finding_frame_candidates`, whose files live in `strip_<n>`
  *      subdirectories INSIDE the report directory. A keep set built from
  *      findings alone loses the report directory of any report whose findings
@@ -112,13 +121,48 @@ export function storedPdfPathQuery() {
 export async function keptScreenshotDirs(): Promise<Set<string>> {
   const kept = new Set<string>();
 
+  // A path the database names that is NOT under the directory this process
+  // sweeps. It contributes nothing to the keep set, which is the same thing as
+  // "the sweep is free to delete whatever it finds", so it must not be silent.
+  //
+  // The realistic cause is `DATA_DIR` respelled to a mount alias of the same
+  // volume: the stored rows keep the old prefix and never enter the keep set,
+  // while enumeration through the new alias finds the same live files and every
+  // counter reads clean. That is a keep set that is SHORT rather than wrong, and
+  // a short keep set on this code path is unrecoverable data loss. The keep set
+  // is lexical while containment is realpath, so the two cannot be reconciled
+  // here; what they can do is say so out loud. Raised by cross-model review.
+  const foreign: string[] = [];
+
   const add = (stored: string | null): void => {
     if (stored === null) return;
-    const dir = screenshotDirForStoredPath(SCREENSHOTS_DIR, stored);
-    if (dir !== null) kept.add(dir);
+    const dir = topLevelDirFor(SCREENSHOTS_DIR, stored);
+    if (dir === null) {
+      if (path.resolve(stored) !== path.resolve(SCREENSHOTS_DIR)) {
+        foreign.push(stored);
+      }
+      return;
+    }
+    kept.add(dir);
   };
 
-  for (const row of await findingScreenshotDirQuery()) add(row.dir);
+  // ALL THREE PATH COLUMNS, and no WHERE. The delete route already treats the
+  // three as load-bearing together, with a comment saying why in as many words:
+  // a guard that omitted one would reclaim the only file a rotation can be
+  // undone to. Nothing writes them into different directories today, and every
+  // one of those "today"s is a convention two modules away rather than a
+  // property of this one. A second remover over the same tree must not have a
+  // narrower view than the remover already shipped.
+  //
+  // Dropping the `IS NOT NULL` filter is required by reading three columns
+  // rather than one: a row whose `screenshot_path` is null can still carry a
+  // non-null original. `add` skips a null, so the filter bought nothing and
+  // would now exclude rows that matter.
+  for (const row of await findingScreenshotDirQuery()) {
+    add(row.dir);
+    add(row.originalDir);
+    add(row.unrotatedDir);
+  }
 
   for (const row of await candidateDirQuery()) {
     add(row.dir);
@@ -127,6 +171,17 @@ export async function keptScreenshotDirs(): Promise<Set<string>> {
 
   for (const row of await survivingReportIdQuery()) {
     kept.add(path.resolve(manualPhotoDir(row.id)));
+  }
+
+  if (foreign.length > 0) {
+    logger.error(
+      {
+        screenshotsDir: path.resolve(SCREENSHOTS_DIR),
+        examples: foreign.slice(0, 5),
+        total: foreign.length,
+      },
+      "the database names screenshots outside the directory this process sweeps; those reports are NOT protected by the keep set, so do not arm the reclaimer until DATA_DIR agrees with the stored paths",
+    );
   }
 
   return kept;
@@ -160,7 +215,7 @@ export async function keptPdfFiles(): Promise<Set<string>> {
  * than reported: something else removed it, which is the outcome this pass
  * wanted anyway.
  */
-async function listEntries(root: string): Promise<OrphanSweepEntry[]> {
+export async function listEntries(root: string): Promise<OrphanSweepEntry[]> {
   const names = await fs.readdir(root);
   const entries: OrphanSweepEntry[] = [];
   for (const name of names) {
@@ -201,7 +256,18 @@ export async function diskUsage(): Promise<DiskUsage | null> {
   }
 }
 
-function realDeps(): OrphanSweepDeps {
+/**
+ * EXPORTED so a test can reach the production primitives.
+ *
+ * Everything in here used to be reachable only through `runOrphanSweep`, which
+ * needs a database, so every filesystem assertion in the suite ran against the
+ * FIXTURE's reimplementation of `lstat` and `fs.rm` instead. Measured by review:
+ * swapping the real `fs.lstat` for `fs.stat`, and the real `fs.rm` for
+ * `fs.rmdir`, both left the entire 1790-test suite green while the tests named
+ * for those exact guarantees carried comments explaining why they could not.
+ * That is the same shape as a font check that returns true with no font.
+ */
+export function realDeps(env: NodeJS.ProcessEnv): OrphanSweepDeps {
   return {
     generationInProgress,
     listScreenshotEntries: () => listEntries(SCREENSHOTS_DIR),
@@ -215,20 +281,53 @@ function realDeps(): OrphanSweepDeps {
     // before removing goes red rather than shipping a symlink escape.
     removeDirectory: (dir) => fs.rm(dir, { recursive: true, force: true }),
     removeFile: (file) => fs.rm(file, { force: true }),
+    // `lstat`, so a link is not followed to report its target's mtime.
+    freshMtimeMs: async (file) => {
+      try {
+        return (await fs.lstat(file)).mtimeMs;
+      } catch {
+        return null;
+      }
+    },
+    dryRun: !deletionArmed(env),
     diskUsage,
     now: () => Date.now(),
   };
 }
 
+/**
+ * Whether this deployment may actually delete.
+ *
+ * CLOSED BY DEFAULT, and the default is the point rather than caution for its
+ * own sake. Every other guard in this module is an argument that the keep set is
+ * right; none of them is the same thing as an operator having read the list this
+ * reclaimer produces on the real disk, against the reports they know exist. A
+ * screenshot cannot be regenerated once its walkthrough video is gone, so the
+ * first pass on real data rehearses and says what it would take.
+ *
+ * EXACTLY `"true"`, not a truthiness test. `ORPHAN_SWEEP_DELETE=false` and
+ * `=0` both arm a truthy check, which is the shape that turns a variable meant
+ * to disarm something into the thing that armed it.
+ *
+ * It is read per pass rather than captured at boot so an operator can arm it
+ * with a variable change, which on Render restarts the service anyway; reading
+ * it here keeps that from being load-bearing.
+ */
+export function deletionArmed(env: NodeJS.ProcessEnv): boolean {
+  return env["ORPHAN_SWEEP_DELETE"] === "true";
+}
+
 /** One pass. Exported so an operator, or a test, can run it without a timer. */
-export async function runOrphanSweep(): Promise<OrphanSweepResult> {
+export async function runOrphanSweep(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OrphanSweepResult> {
   return sweepOrphanArtifacts(
     {
       screenshots: SCREENSHOTS_DIR,
       pdfs: PDFS_DIR,
       staging: PHOTO_STAGING_DIR,
     },
-    realDeps(),
+    realDeps(env),
   );
 }
 
@@ -338,20 +437,53 @@ export function startOrphanSweep(deps: OrphanSweepBootDeps = {}): void {
           );
           return;
         }
+        // THE REHEARSAL GETS ITS OWN LINE, and it names the paths rather than
+        // counting them. Counting is right for a removal, where the paths are
+        // gone and the number is the outcome; here the list IS the outcome,
+        // because the only reason to run disarmed is for a person to read it
+        // against the reports they know exist. Capped, because an operator
+        // reads twenty paths and a log pipeline does not want two hundred.
+        // THREE INDEPENDENT LINES, one per thing that can be true, rather than
+        // one line whose wording depends on which branch reached it. A pass
+        // that removed nothing and refused one entry used to print "reclaimed
+        // orphaned report artifacts", which is false about both halves.
+        if (result.wouldRemove.length > 0) {
+          log.warn(
+            {
+              wouldRemove: result.wouldRemove.slice(0, 20),
+              wouldRemoveTotal: result.wouldRemove.length,
+            },
+            "orphaned report artifacts found, and NOT removed: set ORPHAN_SWEEP_DELETE=true to arm the reclaimer",
+          );
+        }
+
         const removed =
           result.removedScreenshotDirs.length +
           result.removedPdfs.length +
           result.removedStagedPhotos.length;
-        if (removed > 0 || result.refused.length > 0) {
+        if (removed > 0) {
           log.warn(
             {
               removedScreenshotDirs: result.removedScreenshotDirs.length,
               removedPdfs: result.removedPdfs.length,
               removedStagedPhotos: result.removedStagedPhotos.length,
+            },
+            "reclaimed orphaned report artifacts",
+          );
+        }
+
+        // The card's own acceptance criterion: anything the sweep declines to
+        // touch is NAMED rather than passed over. Its own line, because a
+        // refusal is a fact about the disk regardless of whether the pass was
+        // armed, and burying it in either message above made it invisible in
+        // whichever mode was not running.
+        if (result.refused.length > 0) {
+          log.warn(
+            {
               refused: result.refused.slice(0, 20),
               refusedTotal: result.refused.length,
             },
-            "reclaimed orphaned report artifacts",
+            "declined to touch some artifacts; they stay on the volume",
           );
         }
       })

@@ -3,12 +3,13 @@ import fs from "fs";
 import fsp from "fs/promises";
 import os from "os";
 import path from "path";
+import { VIDEO_SWEEP_GRACE_MS } from "./job-runner";
 import {
   DISK_CRITICAL_BYTES,
   DISK_LOW_BYTES,
   ORPHAN_GRACE_MS,
   ORPHAN_SWEEP_INTERVAL_MS,
-  screenshotDirForStoredPath,
+  topLevelDirFor,
   sweepOrphanArtifacts,
   type OrphanSweepDeps,
   type OrphanSweepEntry,
@@ -98,6 +99,17 @@ function deps(over: Partial<OrphanSweepDeps> = {}): OrphanSweepDeps {
     keptPdfFiles: async () => new Set<string>(),
     removeDirectory: (dir) => fsp.rm(dir, { recursive: true, force: true }),
     removeFile: (file) => fsp.rm(file, { force: true }),
+    freshMtimeMs: async (file) => {
+      try {
+        return (await fsp.lstat(file)).mtimeMs;
+      } catch {
+        return null;
+      }
+    },
+    // ARMED by default in the fixtures, so every assertion above measures the
+    // real removal. The rehearsal has its own describe block, which is the only
+    // place that passes true.
+    dryRun: false,
     diskUsage: async () => ({ totalBytes: 10_000, freeBytes: 9_000 }),
     now: () => NOW,
     ...over,
@@ -108,55 +120,49 @@ function roots() {
   return { screenshots, pdfs, staging };
 }
 
-describe("which directory a stored path belongs to", () => {
-  it("maps a screenshot path to its report directory", () => {
-    expect(
-      screenshotDirForStoredPath("/a/shots", "/a/shots/report_x/frame_1.jpg"),
-    ).toBe(path.resolve("/a/shots/report_x"));
+describe("which top-level directory a path belongs to", () => {
+  // THE INPUT IS A DIRECTORY, never a file. Its caller collapses the filename
+  // away in SQL first, so every fixture here is a directory. The earlier
+  // version of this block passed full file paths, which is the input the
+  // product never produces, and that is how a keep set that protected NOTHING
+  // measured green across sixty-eight tests.
+  const SHOTS = path.resolve("/a/shots");
+
+  it("maps a report directory to itself", () => {
+    // The shape `dirExpr` produces from a finding's screenshot path, and the
+    // one the old contract answered null for.
+    expect(topLevelDirFor("/a/shots", "/a/shots/report_x")).toBe(
+      path.join(SHOTS, "report_x"),
+    );
   });
 
-  it("maps an alternate frame one level deeper to the SAME directory", () => {
-    // The reason this function walks instead of taking the dirname. A keep set
-    // built with `dirname` protects screenshots and silently fails to protect
-    // the strips of a report whose findings all have a null screenshot.
-    expect(
-      screenshotDirForStoredPath(
-        "/a/shots",
-        "/a/shots/report_x/strip_2/frame_3.jpg",
-      ),
-    ).toBe(path.resolve("/a/shots/report_x"));
-  });
-
-  it("refuses a file sitting directly in the root", () => {
-    // It nominates no directory. Answering the root would put the whole tree
-    // into the keep set, or into the removal set.
-    expect(screenshotDirForStoredPath("/a/shots", "/a/shots/loose.jpg")).toBe(
-      null,
+  it("maps a strip directory up to its report directory", () => {
+    // The shape `dirExpr` produces from an alternate frame, one level deeper.
+    // Both depths must answer the same directory or the sweep protects one
+    // population and deletes the other.
+    expect(topLevelDirFor("/a/shots", "/a/shots/report_x/strip_2")).toBe(
+      path.join(SHOTS, "report_x"),
     );
   });
 
   it("refuses the root itself", () => {
-    expect(screenshotDirForStoredPath("/a/shots", "/a/shots")).toBe(null);
+    // Nominating the root would put the whole tree into the keep set, or worse
+    // into the removal set.
+    expect(topLevelDirFor("/a/shots", "/a/shots")).toBe(null);
   });
 
   it("refuses a path outside the root", () => {
-    expect(
-      screenshotDirForStoredPath("/a/shots", "/a/other/report_x/f.jpg"),
-    ).toBe(null);
+    expect(topLevelDirFor("/a/shots", "/a/other/report_x")).toBe(null);
   });
 
   it("refuses a sibling whose name merely starts with the root", () => {
-    expect(
-      screenshotDirForStoredPath("/a/shots", "/a/shots-archive/report_x/f.jpg"),
-    ).toBe(null);
+    expect(topLevelDirFor("/a/shots", "/a/shots-archive/report_x")).toBe(null);
   });
 
   it("resolves a traversal before deciding, rather than after", () => {
     // Without `path.resolve` this reads as inside the root and the syscall
     // resolves the escape afterwards.
-    expect(
-      screenshotDirForStoredPath("/a/shots", "/a/shots/../evil/report_x/f.jpg"),
-    ).toBe(null);
+    expect(topLevelDirFor("/a/shots", "/a/shots/../evil/report_x")).toBe(null);
   });
 });
 
@@ -188,6 +194,26 @@ describe("reclaiming screenshot directories", () => {
     const result = await sweepOrphanArtifacts(roots(), deps());
     expect(result.removedScreenshotDirs).toEqual([]);
     expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  it("removes an entry sitting EXACTLY on the grace boundary", async () => {
+    // The operator, not the constant. `>` and `>=` differ on precisely this one
+    // millisecond and agree everywhere else, so without a fixture on the
+    // boundary the comparison is untested and either spelling measures green.
+    // An hour of untouched is an hour, so the boundary belongs to the sweep.
+    const exact = makeDir("report_on_the_line", ORPHAN_GRACE_MS);
+    expect(fs.statSync(exact).mtimeMs).toBe(NOW - ORPHAN_GRACE_MS);
+    const result = await sweepOrphanArtifacts(roots(), deps());
+    expect(result.removedScreenshotDirs).toEqual([exact]);
+  });
+
+  it("keeps an entry one millisecond inside the grace boundary", async () => {
+    // The other side of the same line, so the pair pins the operator rather
+    // than one arbitrary point on the correct side of it.
+    const inside = makeDir("report_just_inside", ORPHAN_GRACE_MS - 1);
+    const result = await sweepOrphanArtifacts(roots(), deps());
+    expect(result.removedScreenshotDirs).toEqual([]);
+    expect(fs.existsSync(inside)).toBe(true);
   });
 
   it("names a loose FILE in the screenshots root instead of removing it", async () => {
@@ -237,26 +263,40 @@ describe("reclaiming screenshot directories", () => {
     // candidate and not the root would put every real report directory outside
     // a root that had not been resolved. That failure is silent in the worst
     // way: it refuses everything and reclaims nothing while every counter reads
-    // clean. This is the control for the refusal assertions above.
+    // clean.
+    //
+    // SO THE ASSERTION IS THE REMOVAL, not the absence of a refusal. An earlier
+    // version asserted only that no refusal said "outside", which review
+    // measured as passing when the loop never called the remover at all, and
+    // again when a relocated root was accepted rather than refused. An
+    // assertion that cannot see the failure its own comment describes is worse
+    // than no assertion.
     const real = path.join(root, "real-shots");
     fs.mkdirSync(real, { recursive: true });
     const linkedRoot = path.join(root, "linked-shots");
     fs.symlinkSync(real, linkedRoot);
     const orphan = path.join(real, "report_dead");
     fs.mkdirSync(orphan);
+    fs.writeFileSync(path.join(orphan, "frame_1.jpg"), "x");
     const t = new Date(NOW - STALE);
     fs.utimesSync(orphan, t, t);
 
     const result = await sweepOrphanArtifacts(
       { screenshots: linkedRoot, pdfs, staging },
-      deps({
-        listScreenshotEntries: () => listReal(linkedRoot),
-      }),
+      deps({ listScreenshotEntries: () => listReal(linkedRoot) }),
     );
-    // The entry is inside once both sides are realpathed, so this is the
-    // control for the assertion above rather than a refusal: what must never
-    // happen is a removal decided on the unresolved string.
-    expect(result.refused.map((r) => r.reason)).not.toContain("outside");
+
+    expect(result.refused).toEqual([]);
+    // The path REPORTED is the one the sweep was walking, not its realpath:
+    // `containedIn` resolves both sides to compare them and then hands back the
+    // resolved candidate rather than the real one. That is the right choice for
+    // a log an operator reads against the paths their own configuration uses,
+    // and it is asserted rather than assumed because the two are equal on every
+    // machine where the data directory is not a mount.
+    expect(result.removedScreenshotDirs).toEqual([
+      path.join(linkedRoot, "report_dead"),
+    ]);
+    expect(fs.existsSync(orphan)).toBe(false);
   });
 
   it("records a removal that fails and carries on with the next entry", async () => {
@@ -333,6 +373,79 @@ describe("reclaiming stored PDFs", () => {
   });
 });
 
+describe("a file rewritten between the listing and the removal", () => {
+  it("is refused rather than deleted", async () => {
+    // The PDF target path is DETERMINISTIC and reused: a stranded unnamed PDF
+    // can age past the grace, and then a download renders a fresh one and
+    // renames it onto that same path while the pass is still walking. The
+    // listing that condemned it is by then several queries old. Removing it on
+    // the old reading deletes a live document and leaves the row pointing at
+    // nothing.
+    const pdf = makeFile(pdfs, "report-3-site-readiness.pdf");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({ freshMtimeMs: async () => NOW }),
+    );
+    expect(result.removedPdfs).toEqual([]);
+    expect(result.refused).toEqual([
+      { path: pdf, reason: "touched-since-listing" },
+    ]);
+    expect(fs.existsSync(pdf)).toBe(true);
+  });
+
+  it("is skipped silently when it has already gone", async () => {
+    // Something else removed it, which is the outcome this pass wanted.
+    makeFile(pdfs, "report-3-site-readiness.pdf");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({ freshMtimeMs: async () => null }),
+    );
+    expect(result.removedPdfs).toEqual([]);
+    expect(result.refused).toEqual([]);
+  });
+
+  it("is asked again for a STAGED file too", async () => {
+    const staged = makeFile(staging, "abc");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({ freshMtimeMs: async () => NOW }),
+    );
+    expect(result.removedStagedPhotos).toEqual([]);
+    expect(result.refused).toEqual([
+      { path: staged, reason: "touched-since-listing" },
+    ]);
+  });
+
+  it("is NOT asked about a directory, which cannot come back to life", async () => {
+    // The pipeline mints a fresh `report_<uuid>` for every run and never reuses
+    // one, so an orphan directory stays an orphan. Asking would be a syscall
+    // per entry for a case that cannot arise, and a fresh mtime on a directory
+    // has an innocent cause the file case does not: the strip sweep removing an
+    // expired `strip_N` from inside it.
+    const orphan = makeDir("report_dead");
+    const freshMtimeMs = vi.fn(async () => NOW);
+    const result = await sweepOrphanArtifacts(roots(), deps({ freshMtimeMs }));
+    expect(result.removedScreenshotDirs).toEqual([orphan]);
+    expect(freshMtimeMs).not.toHaveBeenCalled();
+  });
+
+  it("still refuses on the RE-READ when the listing was stale the other way", async () => {
+    // The inverse, and the reason the recheck is a comparison rather than a
+    // presence test: a listing can also be stale in the direction that makes an
+    // entry look FRESH. The recheck uses the same cutoff as the listing, so the
+    // two agree about what stale means.
+    const pdf = makeFile(pdfs, "report-4-site-readiness.pdf", 5_000);
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({ freshMtimeMs: async () => NOW - STALE }),
+    );
+    // The LISTING kept it, so the recheck never ran. Skipping early is what
+    // makes the recheck cheap; it is not a second chance to condemn.
+    expect(result.removedPdfs).toEqual([]);
+    expect(fs.existsSync(pdf)).toBe(true);
+  });
+});
+
 describe("reclaiming staged photos", () => {
   it("removes a staged upload older than the grace period", async () => {
     // Nothing ever records one: multer writes it before the route runs and
@@ -350,12 +463,20 @@ describe("reclaiming staged photos", () => {
     expect(fs.existsSync(fresh)).toBe(true);
   });
 
-  it("does not consult the database about staged files", async () => {
-    // If it did, an empty keep set would look like the reason they were removed
-    // and a populated one could protect a file nothing can reach.
+  it("consults NEITHER keep set about a staged file", async () => {
+    // Both, not one. An earlier version populated only the PDF set, so a
+    // staging loop that consulted the SCREENSHOT set would have passed it: the
+    // name claimed one property and the fixture measured another. Nothing ever
+    // records a staged file, so a keep set that could name one would be a keep
+    // set built from the wrong table.
     const staged = makeFile(staging, "ghi789");
-    const keptPdfFiles = vi.fn(async () => new Set([staged]));
-    const result = await sweepOrphanArtifacts(roots(), deps({ keptPdfFiles }));
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        keptPdfFiles: async () => new Set([staged]),
+        keptScreenshotDirs: async () => new Set([staged]),
+      }),
+    );
     expect(result.removedStagedPhotos).toEqual([staged]);
   });
 });
@@ -429,19 +550,91 @@ describe("a pass that must not run", () => {
   });
 });
 
+describe("the rehearsal, which is the production default", () => {
+  it("decides everything and deletes nothing", async () => {
+    const orphanDir = makeDir("report_dead");
+    const orphanPdf = makeFile(pdfs, "report-9-site-readiness.pdf");
+    const staged = makeFile(staging, "abc");
+
+    const result = await sweepOrphanArtifacts(roots(), deps({ dryRun: true }));
+
+    expect(result.wouldRemove.sort()).toEqual(
+      [orphanDir, orphanPdf, staged].sort(),
+    );
+    expect(result.removedScreenshotDirs).toEqual([]);
+    expect(result.removedPdfs).toEqual([]);
+    expect(result.removedStagedPhotos).toEqual([]);
+    expect(fs.existsSync(orphanDir)).toBe(true);
+    expect(fs.existsSync(orphanPdf)).toBe(true);
+    expect(fs.existsSync(staged)).toBe(true);
+  });
+
+  it("never calls a remover at all", async () => {
+    // Stronger than checking the file is still there: a remover that was called
+    // and happened to fail leaves the same filesystem behind and would report
+    // `removal-failed`, so the two outcomes are distinguishable only here.
+    makeDir("report_dead");
+    const removeDirectory = vi.fn();
+    const removeFile = vi.fn();
+    await sweepOrphanArtifacts(
+      roots(),
+      deps({ dryRun: true, removeDirectory, removeFile }),
+    );
+    expect(removeDirectory).not.toHaveBeenCalled();
+    expect(removeFile).not.toHaveBeenCalled();
+  });
+
+  it("applies the SAME keep set, so the list is the real decision", async () => {
+    // The rehearsal exists to be read against the reports an operator knows
+    // exist. A rehearsal that listed everything, or that skipped the predicate,
+    // would be worse than nothing: it would either raise a false alarm or teach
+    // someone to trust a list the armed pass does not produce.
+    const live = makeDir("report_live");
+    const orphan = makeDir("report_dead");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({ dryRun: true, keptScreenshotDirs: async () => new Set([live]) }),
+    );
+    expect(result.wouldRemove).toEqual([orphan]);
+  });
+
+  it("still records what it refused to touch", async () => {
+    const loose = makeFile(screenshots, "stray.jpg");
+    const result = await sweepOrphanArtifacts(roots(), deps({ dryRun: true }));
+    expect(result.refused).toEqual([
+      { path: loose, reason: "not-a-directory" },
+    ]);
+  });
+
+  it("respects the grace period, so it cannot cry wolf about a live write", async () => {
+    makeDir("report_inflight", 5_000);
+    const result = await sweepOrphanArtifacts(roots(), deps({ dryRun: true }));
+    expect(result.wouldRemove).toEqual([]);
+  });
+});
+
 describe("the constants", () => {
-  it("gives an artifact an hour of grace, matching the video sweep", () => {
-    expect(ORPHAN_GRACE_MS).toBe(60 * 60 * 1000);
+  // A test that repeats an initialiser character for character detects an EDIT
+  // and never a wrong value, which is restatement rather than testing. What is
+  // left here is the two facts that have content: a relationship to a constant
+  // declared somewhere else, and an ordering between two thresholds.
+  it("gives an artifact the same grace the video sweep gives an upload", () => {
+    // Stated in the docblock as "matching VIDEO_SWEEP_GRACE_MS", so it is
+    // compared against that constant rather than against a copy of its value.
+    // Either one moving alone is the thing worth catching.
+    expect(ORPHAN_GRACE_MS).toBe(VIDEO_SWEEP_GRACE_MS);
   });
 
-  it("runs every six hours", () => {
-    expect(ORPHAN_SWEEP_INTERVAL_MS).toBe(6 * 60 * 60 * 1000);
+  it("sweeps less often than it grants grace", () => {
+    // Not arithmetic for its own sake. An interval shorter than the grace means
+    // a pass can only ever look at entries a previous pass already declined,
+    // and one longer is what bounds how long an orphan sits.
+    expect(ORPHAN_SWEEP_INTERVAL_MS).toBeGreaterThan(ORPHAN_GRACE_MS);
   });
 
-  it("puts the critical threshold at one walkthrough video", () => {
-    // 500MB is the size the card behind this module is built on: below it the
-    // next upload cannot land at all.
-    expect(DISK_CRITICAL_BYTES).toBe(500 * 1024 * 1024);
+  it("warns before it is too late to accept an upload", () => {
+    // The whole point of two thresholds: the warning has to arrive while there
+    // is still room for the next 500MB walkthrough.
     expect(DISK_LOW_BYTES).toBeGreaterThan(DISK_CRITICAL_BYTES);
   });
 });

@@ -17,10 +17,32 @@ import { db, reportJobsTable } from "@workspace/db";
  * pass has to treat a queue that is merely about to move as busy. This is the
  * same status pair `sweepOrphanedVideos` protects videos with.
  */
-export async function generationInProgress(): Promise<boolean> {
-  const [row] = await db
+export function unfinishedJobCountQuery() {
+  return db
     .select({ n: count() })
     .from(reportJobsTable)
     .where(inArray(reportJobsTable.status, ["queued", "running"]));
-  return Number(row?.n ?? 0) > 0;
+}
+
+/**
+ * Busy means AT LEAST ONE, and the boundary is extracted so it can be tested.
+ *
+ * It looks too small to be worth its own function. It is not: measured by
+ * review, rewriting `> 0` as `> 1` left the entire 1790-test suite green, and
+ * what that mutation means is that one report generating answers "nothing is
+ * generating" and BOTH disk reclaimers proceed to delete out from under a live
+ * pipeline. Every sweep test injects this predicate as a fixture, so the suite
+ * measured the sweeps' reaction to an answer and never the answer.
+ *
+ * `Number(n ?? 0)`, because a Postgres `count()` arrives through drizzle as a
+ * string on some paths and a number on others, and `"1" > 0` is true only by
+ * coercion that a stricter comparison would lose.
+ */
+export function anyUnfinished(n: unknown): boolean {
+  return Number(n ?? 0) > 0;
+}
+
+export async function generationInProgress(): Promise<boolean> {
+  const [row] = await unfinishedJobCountQuery();
+  return anyUnfinished(row?.n);
 }

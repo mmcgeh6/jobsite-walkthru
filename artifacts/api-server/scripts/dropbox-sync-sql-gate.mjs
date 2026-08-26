@@ -690,8 +690,13 @@ section("0. the statements here still match the ones the server runs");
     [
       // Skipping the nulls, so a finding with no screenshot contributes nothing
       // rather than an expression over NULL.
-      "orphan sweep: finding screenshots, nulls excluded",
-      ".selectDistinct({ dir: dirExpr(findingsTable.screenshotPath) }) .from(findingsTable) .where(isNotNull(findingsTable.screenshotPath))",
+      // ALL THREE columns, and NO where. Reading one is what the first version
+      // did; the delete route already treats the three as load-bearing
+      // together, because omitting one reclaims the only file a rotation can be
+      // undone to. The filter had to go with it: a row whose `screenshot_path`
+      // is null can carry a non-null original.
+      "orphan sweep: all three finding path columns, unfiltered",
+      "dir: dirExpr(findingsTable.screenshotPath), originalDir: dirExpr(findingsTable.originalScreenshotPath), unrotatedDir: dirExpr(findingsTable.unrotatedScreenshotPath), }) .from(findingsTable);",
     ],
     [
       // BOTH candidate columns, and NO where clause. Reading only `path`
@@ -2324,9 +2329,31 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
     ),
   );
 
+  // THE DEPTH, which is the seam this section exists to close and the one it
+  // used to leave open. `topLevelDirFor` walks from whatever these statements
+  // return up to the direct child of the screenshots root, and it needs to know
+  // how far that is. An earlier version of this section asserted that a
+  // `SELECT id FROM reports` returned the row it had just inserted, which
+  // measures its own INSERT and nothing about the sweep: deleting the whole
+  // manual-directory source left it green.
+  //
+  // The defect this pins cost the branch its keep set. The JavaScript refused
+  // anything fewer than two segments below the root, and the finding statement
+  // returns exactly one, so every screenshot directory in the database was
+  // unprotected across sixty-eight green tests.
+  const depthBelow = (p) =>
+    p.slice(shots.length).split("/").filter(Boolean).length;
+  const fDirs = await findingDirs();
+  const cDirs = await candidateDirs();
   check(
-    "every surviving report contributes its derivable manual directory",
-    (await q(`SELECT id FROM reports WHERE id = 940`)).rows.length === 1,
+    "a finding's directory is exactly ONE level below the screenshots root",
+    fDirs.length > 0 && fDirs.every((d) => depthBelow(d) === 1),
+    JSON.stringify(fDirs.map((d) => [d, depthBelow(d)])),
+  );
+  check(
+    "an alternate frame's is exactly TWO, so one contract must serve both",
+    cDirs.length > 0 && cDirs.every((r) => depthBelow(r.dir) === 2),
+    JSON.stringify(cDirs.map((r) => [r.dir, depthBelow(r.dir)])),
   );
 
   // THE CASCADE, which is the half nothing under `pnpm test` can observe.
@@ -2340,9 +2367,15 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
       (d) => !d.startsWith(`${shots}/report_alpha`),
     ) && (await candidateDirs()).length === 0,
   );
+  // The previous version asserted the row was gone after `DELETE FROM reports`,
+  // which is a tautology about Postgres. What is worth executing is that the
+  // delete reaches the CANDIDATES two tables away, because that is the cascade
+  // nothing under `pnpm test` can observe and it is what releases a report
+  // directory from the keep set.
   check(
-    "and takes the report id with it, so the manual directory is reclaimable",
-    (await q(`SELECT id FROM reports WHERE id = 940`)).rows.length === 0,
+    "the delete reached the candidates two tables away, through findings",
+    (await q(`SELECT count(*)::int AS n FROM finding_frame_candidates`)).rows[0]
+      .n === 0,
   );
 
   await q(`DELETE FROM projects WHERE id = 940`);

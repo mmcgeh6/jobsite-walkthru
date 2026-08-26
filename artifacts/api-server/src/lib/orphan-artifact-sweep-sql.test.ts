@@ -61,23 +61,24 @@ describe("the directory expression", () => {
     );
   });
 
-  it("is anchored, so it cannot eat a middle segment", () => {
-    // Without the `$` the expression removes the FIRST slash-delimited run it
-    // finds, which for `<root>/report_x/frame_1.jpg` yields `<root>` and puts
-    // the whole screenshots root into the keep set. Nothing would ever be
-    // reclaimed and no counter would say so.
-    const { sql: text } = dialect.sqlToQuery(
-      dirExpr(findingsTable.screenshotPath),
-    );
-    expect(text).toContain("$'");
-  });
+  // "is anchored" had its own test asserting the text contained two characters.
+  // The byte-exact assertions above and below already fail on a dropped anchor,
+  // in five places, so that test measured nothing the suite did not already
+  // catch while reading as if the anchor had dedicated coverage. The anchor's
+  // BEHAVIOUR, which is the part text cannot show, is pinned by the control in
+  // gate section 14 that runs the unanchored spelling against Postgres.
 });
 
 describe("the three sources of the screenshot keep set", () => {
-  it("reads finding screenshots, skipping the nulls", () => {
+  it("reads ALL THREE finding path columns, and filters none of them out", () => {
+    // Three, because the delete route already treats them as load-bearing
+    // together: a guard omitting one would reclaim the only file a rotation can
+    // be undone to. And no WHERE, because with three nullable columns a row
+    // whose `screenshot_path` is null can still carry a non-null original, so
+    // the old `IS NOT NULL` filter would now exclude rows that matter.
     const { sql: text, params } = findingScreenshotDirQuery().toSQL();
     expect(text).toBe(
-      `select distinct regexp_replace("screenshot_path", '/[^/]*$', '') from "findings" where "findings"."screenshot_path" is not null`,
+      `select distinct regexp_replace("screenshot_path", '/[^/]*$', ''), regexp_replace("original_screenshot_path", '/[^/]*$', ''), regexp_replace("unrotated_screenshot_path", '/[^/]*$', '') from "findings"`,
     );
     expect(params).toEqual([]);
   });
@@ -116,13 +117,9 @@ describe("the PDF keep set", () => {
     expect(params).toEqual([]);
   });
 
-  it("reads the stored path, never a path rebuilt from a name", () => {
-    // `pdfStorageFilename` embeds the project slug, so a rebuilt name diverges
-    // the moment a jobsite is renamed. The stored column is the only thing that
-    // stays true, which is the same reason `ensure-fresh-pdf.ts` keeps writing
-    // to the recorded path instead of recomputing it.
-    const { sql: text } = storedPdfPathQuery().toSQL();
-    expect(text).toContain(`"pdf_path"`);
-    expect(text).not.toContain("site-readiness");
-  });
+  // "never a path rebuilt from a name" was asserted here as the rendered text
+  // not containing a project slug. No reachable change to this statement can
+  // put one there, so it could not fail; the risk it describes belongs to
+  // `ensure-fresh-pdf.ts`, which keeps writing to the recorded path rather than
+  // recomputing it, and is pinned by that module's own suite.
 });

@@ -309,7 +309,7 @@ export async function writeHeartbeat(
  * far worse than leaving an orphan until the next restart, and a 500MB upload
  * over jobsite cellular can legitimately take a long time.
  */
-const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
+export const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
 
 /**
  * Shown to the PM in the browser, so it must never carry an exception message,
