@@ -2850,6 +2850,34 @@ describe("the attempt bound", () => {
     expect(bound).toHaveLength(2);
   });
 
+  it("keeps the latch through a tick that yielded to a person", async () => {
+    // The counterpart to the idle case, and it goes the other way on purpose.
+    // A `render-busy` tick observed a person waiting on a render and observed
+    // nothing at all about the queue, so it is not evidence that the state went
+    // away. Clearing on it would turn a busy period into the warning every
+    // other tick, which is the volume the latch exists to prevent. Proposed as
+    // a fix by a review bot; this pins the decision the other way.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    let busy = false;
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+      renderInFlight: () => busy,
+    });
+    fourRaced(h);
+
+    await runDropboxSyncTick(h.deps);
+    busy = true;
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("render-busy");
+    busy = false;
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
   it("says it again once the state has actually been away", async () => {
     // The other half, and the reason the latch is cleared where a tick ends
     // normally rather than only inside its own branch. A latch that never

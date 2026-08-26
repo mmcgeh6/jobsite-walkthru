@@ -642,15 +642,24 @@ export async function runDropboxSyncTick(
   // download, and nothing here is worth a second of that.
   if (deps.isRenderInFlight()) return { kind: "render-busy" };
 
-  // EVERY TICK STARTS THE BOUND LATCH CLEAN, and carries it forward only by
-  // firing again. Clearing it at the return paths instead left it set through
-  // any tick that ended some other way, an idle one above all, so a state that
-  // genuinely went away and came back was reported once per PROCESS rather than
-  // once per transition. Reading it into a local here and re-setting it only in
-  // the warning's own branch makes "consecutive" the thing the latch measures,
-  // which is what once-per-transition means, and puts the whole rule in one
-  // place instead of at four returns. Found by the outside model, and it is the
-  // same defect as the alarm twenty lines down, arriving from the other side.
+  // EVERY TICK THAT LOOKS AT THE QUEUE STARTS THE BOUND LATCH CLEAN, and
+  // carries it forward only by firing again. Clearing it at the return paths
+  // instead left it set through any tick that ended some other way, an idle one
+  // above all, so a state that genuinely went away and came back was reported
+  // once per PROCESS rather than once per transition. Reading it into a local
+  // here and re-setting it only in the warning's own branch makes "consecutive"
+  // the thing the latch measures, and puts the whole rule in one place instead
+  // of at four returns. Found by the outside model, and it is the same defect
+  // as the alarm below, arriving from the other side.
+  //
+  // A `render-busy` TICK IS DELIBERATELY NOT ONE OF THEM. It returns above,
+  // before this line, so it leaves the latch exactly as it found it. A review
+  // bot read that as the same defect and proposed hoisting these two lines
+  // above the yield; it is the opposite. That tick observed a person waiting on
+  // a render and observed NOTHING about the queue, so it is not evidence the
+  // state went away, and treating it as evidence is how a busy period turns
+  // into the warning every other tick. `idle` is different in the way that
+  // matters: it looked, and there was nothing behind.
   const boundAlreadyReported = attemptBoundReported;
   attemptBoundReported = false;
 
