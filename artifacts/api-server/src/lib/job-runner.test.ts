@@ -546,7 +546,16 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     await settle();
 
     expect(orderBys.length).toBeGreaterThan(0);
-    const columns = orderBys[0].map((o) => describeSql(o));
+    // Selected by identity rather than by position, for the reason spelled out
+    // on the held query's own ordering assertion further down. This used to
+    // read `orderBys[0]`, which was safe while a drain asked exactly one
+    // ordered question; it now asks two, so a lagging drain from an earlier
+    // test can put its entry first.
+    const claims = orderBys
+      .map((o) => o.map((c) => describeSql(c)))
+      .filter((o) => o.length > 1);
+    expect(claims).not.toHaveLength(0);
+    const columns = claims[0];
     // THE WHOLE LIST, exactly: position, DIRECTION and the tiebreaker.
     // Measured, because an earlier version of this assertion was
     // `toContain("attempts")` and a mutation to `desc(attempts)` passed all 18
@@ -967,11 +976,10 @@ describe("the wait a requeued job serves", () => {
   /**
    * Asserts the delay from the ROW, never from a clock this test read.
    *
-   * The first version of these assertions compared `not_before` against a
-   * `Date.now()` taken before the kick. It passed when this file ran alone and
-   * failed under the workspace run, where three packages compete for the CPU.
-   * A flaky assertion about a backoff is worse than no assertion: the next
-   * person to see it red reads it as noise.
+   * The first version compared `not_before` against a `Date.now()` taken
+   * before the kick, and asserted a window rather than a value. An exact
+   * difference is strictly better: it owes nothing to when this test happened
+   * to run, and there is no tolerance for anyone to argue about later.
    *
    * Both requeue paths take ONE clock reading and write it to `updated_at`
    * while writing `reading + RETRY_BACKOFF_MS` to `not_before`, so the
@@ -1109,8 +1117,17 @@ describe("waking up for a job that is only waiting on the clock", () => {
     wake.restore();
 
     expect(wake.calls).toHaveLength(1);
-    const orderedByWait = orderBys.at(-1)!.map((o) => describeSql(o));
-    expect(orderedByWait).toEqual(["not_before asc"]);
+    // Selected by WHAT IT IS, not by position. `orderBys` is shared across
+    // every query the runner makes and is filled asynchronously, so reading
+    // the last entry assumes the held query was the last thing to run. It is
+    // not reliably: a drain still in flight appends its own claim after this
+    // one, which made an earlier version of this assertion fail about one run
+    // in three under the workspace suite while passing every time the file ran
+    // alone. Requiring exactly one matching entry keeps the mutation this
+    // exists for failing: a descending sort renders `not_before desc` and
+    // matches nothing.
+    const orderings = orderBys.map((o) => o.map((c) => describeSql(c)).join());
+    expect(orderings.filter((o) => o === "not_before asc")).toHaveLength(1);
   });
 
   it("replaces the pending wake rather than adding to it", async () => {

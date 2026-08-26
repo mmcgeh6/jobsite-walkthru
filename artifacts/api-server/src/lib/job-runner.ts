@@ -607,11 +607,11 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
         //
         // ONE clock reading for both columns, so the row carries the offset
         // exactly rather than approximately. That is not tidiness: it is what
-        // lets a test assert the delay by SUBTRACTING these two values instead
-        // of comparing one of them to a clock it read itself. The comparing
-        // version passed alone and failed under a loaded parallel run, and a
-        // flaky assertion about a backoff is worse than none, because the next
-        // person reads the red as noise.
+        // lets a test assert the delay by SUBTRACTING these two values rather
+        // than comparing one of them against a clock it read for itself. An
+        // exact difference pins the sign and the size together; a window
+        // around a separately-read clock pins neither well and invites the
+        // reader to argue about tolerances.
         notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
         updatedAt: new Date(requeuedAt),
       })
