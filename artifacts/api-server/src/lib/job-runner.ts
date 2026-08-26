@@ -366,6 +366,12 @@ async function claimNextJob(): Promise<ClaimResult> {
       // kind of harmless that turns into a hot loop the moment a filter above
       // is weakened: a `running` row carrying a past instant is exactly what
       // the held query must never return.
+      //
+      // NO TEST KILLS THIS LINE, deliberately. With `heldBack` pinned, the
+      // condition alone is enough and this is defence behind it. It is kept
+      // because the two guards fail independently, and it is written down
+      // because an untested line with no explanation is one somebody deletes
+      // as dead weight.
       notBefore: null,
       // Counted at claim time, not at failure time, because the failure we are
       // counting is a crash, and a crashed process does not get to write a row.
