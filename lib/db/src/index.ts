@@ -140,6 +140,33 @@ const poolMax = Number.parseInt(process.env.DATABASE_POOL_MAX ?? "", 10);
  */
 export const STATEMENT_TIMEOUT_MS = 30_000;
 
+/**
+ * A CLIENT-SIDE `query_timeout` WAS BUILT HERE AND REMOVED, and this is the
+ * third bound to fail the same way, so the pattern is worth stating once.
+ *
+ * It is the only knob `pg` exposes that fires when the server is gone, which
+ * is the one hole `statement_timeout` structurally cannot cover. It was
+ * removed because of what it does to the POOL rather than to the caller. On
+ * timeout `pg` rejects the caller but leaves the socket open and `_queryable`
+ * true, and the server keeps working. `pg-pool` destroys a released client
+ * only when it is handed an error or the client is unqueryable. On a plain
+ * `pool.query` drizzle passes the error through and the client is destroyed
+ * correctly, but inside a transaction drizzle releases with NO argument, so a
+ * client with an abandoned in-flight query and `readyForQuery` still false
+ * goes back to the idle pool. The next borrower's query is queued and never
+ * submitted; under contention that poison spreads across a pool of ten that
+ * serves every request in the product.
+ *
+ * The margin was the second problem. Its timer starts when this process calls
+ * `query`, while the server's starts when the backend begins the statement, so
+ * the gap between them is round trip plus event-loop lag rather than server
+ * time. A synchronous block longer than the margin fires it on a response
+ * already in the socket buffer.
+ *
+ * Ending that wait properly means destroying the client when the timer fires,
+ * which is a change to how transactions release rather than a pool option.
+ */
+
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   statement_timeout: STATEMENT_TIMEOUT_MS,

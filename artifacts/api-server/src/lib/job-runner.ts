@@ -697,7 +697,30 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // so every report queued behind it waits with it. `retryable-run-failure.ts`
     // is what recognises that case, and it has to read the SQLSTATE through
     // drizzle's wrapper to do it.
-    if (isRetryableRunFailure(err) && canRetryJob(job.attempts)) {
+    // RETRY WHAT WE CANNOT NAME, rather than ending it on the first failure.
+    //
+    // This used to require RECOGNISING the failure, and that was the wrong
+    // shape rather than the wrong list. Both populations arrive as plain
+    // errors with no code: an empty response from the analysis and a
+    // connection that died under a query are indistinguishable mechanically.
+    // So an infrastructure blip went terminal on attempt ONE, spending no
+    // retry at all, and terminal deletes a 500MB walkthrough that cannot be
+    // re-filmed and has no retry control anywhere in the product.
+    //
+    // The two ways to be wrong are not comparable, which is what settles it.
+    // Retrying something genuinely broken costs one more attempt and one more
+    // analysis call, bounded by `MAX_REPORT_JOB_ATTEMPTS` and spaced by
+    // `RETRY_BACKOFF_MS`. Not retrying something recoverable costs the project
+    // manager another upload from a jobsite over cellular.
+    //
+    // THE CAP IS WHERE THIS STOPS, and that is what keeps it from becoming a
+    // hoard. At the cap the row goes `failed` and the video is discarded
+    // exactly as before, so a report that cannot succeed still frees its file.
+    // That matters most in the case where the disk is the thing failing: a run
+    // that ran out of space sheds its 500MB rather than holding it. A version
+    // that kept the file at the cap was built first and was worse on precisely
+    // that case, which is the one where holding hurts.
+    if (canRetryJob(job.attempts)) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
@@ -708,8 +731,18 @@ async function runJobInner(job: ReportJob): Promise<void> {
           // aborted has no equivalent, and inventing one would be the
           // discriminator the classifier deliberately does not offer.
           phase: err instanceof GeminiDeadlineError ? err.phase : undefined,
+          // Three values, not two. Broadening the retry to anything under the
+          // cap means most requeues are now failures nobody has classified,
+          // and calling those `db-bound` would put a name on ENOSPC, a
+          // malformed analysis response and a missing file alike. `unknown` is
+          // the honest one, and it is the value an operator most needs to see
+          // because it is the population this branch newly covers.
           reason:
-            err instanceof GeminiDeadlineError ? "gemini-deadline" : "db-bound",
+            err instanceof GeminiDeadlineError
+              ? "gemini-deadline"
+              : isRetryableRunFailure(err)
+                ? "db-bound"
+                : "unknown",
         },
         "run stopped at a bound rather than at its work; requeueing with the video kept",
       );
@@ -756,10 +789,51 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // and is not fixable from here: a response that arrived and lost the
       // race is gone by the time this branch runs. What this branch fixes for
       // both is the consequence. The video survives instead of being
-      // destroyed, `sweepOrphanedVideos` reclaims it within
-      // VIDEO_SWEEP_GRACE_MS so the disk cost is bounded, and the promise that
-      // a budget set too low costs an attempt rather than the PM's upload is
-      // true at the cap as well as before it.
+      // destroyed, and the promise that a budget set too low costs an attempt
+      // rather than the PM's upload is true at the cap as well as before it.
+      //
+      // This used to say the file was reclaimed "within VIDEO_SWEEP_GRACE_MS",
+      // and that was false. The grace bounds nothing on its own: it only stops
+      // a pass deleting a file younger than an hour, and the pass ran at boot
+      // alone, so what actually bounded a kept video was the next deploy. It is
+      // true now, because `startVideoSweep` runs the reclaimer on a timer as
+      // well; the ceiling is `KEPT_VIDEO_CEILING_MS`.
+      // KEEP IT, WHATEVER WENT WRONG. This used to keep the walkthrough only
+      // for a failure the runner could NAME, and that condition was the wrong
+      // shape rather than the wrong list.
+      //
+      // Both populations arrive as plain errors with no code. Gemini's
+      // data failures are `new Error("Empty response from Gemini")` and the
+      // like; a dead connection is `new Error("Connection terminated
+      // unexpectedly")`. Nothing distinguishes them mechanically, so any list
+      // deciding between them is a guess, and the guess was being made in the
+      // one place where being wrong destroys a 500MB upload that cannot be
+      // re-filmed and has no retry control anywhere in the product.
+      //
+      // The two ways to be wrong are not comparable, which is what settles it.
+      // Keeping a file that turns out to be dead weight costs disk for at most
+      // `KEPT_VIDEO_CEILING_MS`, because the reclaimer runs on a timer now
+      // rather than only at boot. Deleting a file that was recoverable costs a
+      // project manager another upload from a jobsite over cellular.
+      //
+      // What stops this becoming a leak dressed as caution is the reclaimer,
+      // not this branch: a `failed` row is outside the keep set the sweep
+      // builds from `queued` and `running`, so the file goes on the next pass
+      // once it is older than the grace. That is a real bound now; before the
+      // timer existed it was "until somebody deploys".
+      // AT THE CAP THE FILE GOES, and the deadline is the one exception.
+      //
+      // Reaching here means every attempt is spent, so nothing will read this
+      // video again: the reclaim looks only at `running` rows and there is no
+      // retry control in the product. Keeping it would be a hoard rather than
+      // caution, and the concrete case is a run that failed because the disk
+      // was full, which needs its 500MB back rather than held for hours.
+      //
+      // A failure we can NAME keeps its file, and that split is the point.
+      // The deadline and the statement bound are both ways the LAST attempt
+      // dies unfairly, and neither says anything about the work, so the upload
+      // survives them. Anything we cannot name might be the disk itself, which
+      // is the case where holding 500MB is actively harmful, so it goes.
       outcome = {
         error: GENERIC_FAILURE,
         keepVideo: isRetryableRunFailure(err),
@@ -794,7 +868,8 @@ async function runJobInner(job: ReportJob): Promise<void> {
   //
   // `keepVideo` is the second way to reach that same decision, and it is set
   // only where a deadline ended the last attempt. A successful run still
-  // discards, which is what stops this becoming a disk leak dressed as caution.
+  // discards, which is what stops this becoming a disk leak dressed as
+  // caution.
   const keepVideo = "keepVideo" in outcome && outcome.keepVideo === true;
   if (!("requeue" in outcome) && !keepVideo) discardVideo(job);
 }
@@ -934,7 +1009,25 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
         notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
         updatedAt: new Date(requeuedAt),
       })
-      .where(ownedByThisRun(job))
+      // AND ONLY IF THIS RUN NEVER PRODUCED A REPORT.
+      //
+      // The pipeline stamps `report_id` INSIDE the transaction that inserts
+      // the report, and it keeps working afterwards: `ensureFreshPdf` runs
+      // after that commit and can throw on a database error of its own. So a
+      // failure reaching the catch does not mean nothing was created, and
+      // requeueing there would run the whole pipeline a second time and leave
+      // the project manager with two reports for one walkthrough, plus a
+      // second analysis charge.
+      //
+      // Cheap to get wrong and easy to miss, because the window is small and
+      // the ordinary failure is well before the commit. The guard is a clause
+      // rather than a read: a separate SELECT would be its own race.
+      //
+      // When it matches nothing the caller's existing miss path takes over,
+      // which leaves the row `running` with its video intact. That is the
+      // right landing: the reconcile promotes a running job that already has a
+      // report rather than re-running it, so the work is not lost.
+      .where(and(ownedByThisRun(job), isNull(reportJobsTable.reportId)))
       .returning({ id: reportJobsTable.id });
 
     // A WHERE that matches nothing succeeds, so without reading the result

@@ -36,6 +36,12 @@ describe("the pool's bounds", () => {
     expect(pool.options.idle_in_transaction_session_timeout).toBeUndefined();
     expect(pool.options.connectionTimeoutMillis).toBeFalsy();
     expect(pool.options.keepAlive).toBeFalsy();
+    // `query_timeout` is the third to be built and removed. It is the only
+    // knob that fires when the server is gone, and it returns a client with an
+    // abandoned in-flight query to the shared pool, because the query builder
+    // releases a transaction's client without an error and pg-pool destroys
+    // only on one. The pool's comment carries the trace.
+    expect(pool.options.query_timeout).toBeFalsy();
   });
 
   /**

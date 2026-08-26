@@ -10,6 +10,7 @@ import {
   sweepOrphanedVideos,
   kickJobRunner,
 } from "./lib/job-runner";
+import { startVideoSweep } from "./lib/video-sweep-boot";
 import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 import { startDropboxSync } from "./lib/dropbox-sync-boot";
 import { startStripSweep } from "./lib/frame-strip-boot";
@@ -133,6 +134,24 @@ app.listen(port, (err) => {
   // Deliberately not awaited and deliberately after listen(): the health check
   // has to start answering immediately or Render fails the deploy, and a
   // database that is slow to come back must not turn into a failed deploy.
+  // ARMED OUTSIDE THE CHAIN, and that placement is the whole point.
+  //
+  // It lived inside the reconcile's `.then()` first, which read as tidy and was
+  // a real defect: a reconcile that REJECTS, or a boot sweep that throws, takes
+  // the `.catch` below and the timer is never started. The process then behaves
+  // exactly as it did before this existed, reclaiming only at boot, and it does
+  // so silently. That matters more than an ordinary missed timer, because
+  // `job-runner.ts` now keeps a walkthrough on every terminal failure and its
+  // entire argument for doing so is that this reclaimer bounds the cost. A boot
+  // failure would disarm the bound and leave the keeping.
+  //
+  // Nothing is lost by hoisting it. `startVideoSweep` deliberately runs no pass
+  // on the way in, and its first tick is an hour out, by which time the
+  // reconcile has long since settled either way. The ordering requirement
+  // belongs to the immediate pass below, which is still strictly after the
+  // reconcile so a requeued job's video is protected before anything sweeps.
+  startVideoSweep();
+
   void reconcileInterruptedJobs()
     .then(({ recovered, requeued, failed }) => {
       if (recovered || requeued || failed) {

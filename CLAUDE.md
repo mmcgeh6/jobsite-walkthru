@@ -762,7 +762,8 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
 
 - **Three things reclaim disk, they run on different triggers, and the newest
   one deletes client media.** `sweepOrphanedVideos` runs at boot after the
-  reconcile; `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
+  reconcile AND hourly after that (`video-sweep-boot.ts`);
+  `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
   (`orphan-artifact-sweep.ts`) runs at boot AND every six hours, and it is the
   one that removes screenshot directories, stored PDFs and staged photos. A
   screenshot cannot be regenerated once its walkthrough video is gone, so
@@ -898,10 +899,15 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   three, and it lives in the api-server because `@workspace/db` is a dependency
   of that package and cannot import the heartbeat's constants to check itself.
 
-  **A statement the database aborts must NOT be terminal.** `failed` deletes the
-  walkthrough and there is no retry control anywhere in the UI, so classifying a
-  bound as an ordinary failure trades a hang for a 500MB re-upload from a
-  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
+  **A statement the database aborts must not be terminal ON THE ATTEMPT IT
+  FIRES, and the cap is still the cap.** Written unqualified first, and a
+  reviewer read it as a promise that such a failure never reaches `failed`,
+  which would mean retrying a persistent database fault for ever. What it means
+  is that the bound must not SKIP the retry: `failed` deletes the walkthrough
+  and there is no retry control anywhere in the UI, so treating a bound as an
+  ordinary failure trades a hang for a 500MB re-upload from a jobsite. At
+  `MAX_REPORT_JOB_ATTEMPTS` it does go terminal, exactly as the Gemini deadline
+  does, and it keeps its file there because it is a failure with a name. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
   deadline through ONE predicate, because the answer is identical for both:
   requeue, keep the video, spend one attempt. It reads the code
   through `cause`, because **drizzle wraps the driver error** and the top-level
@@ -964,6 +970,65 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   variables: a bound the deployment can unset would fail open and say nothing.
   `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
   not affected by any of this, which is what keeps a long migration legal.
+
+- **A failure the runner cannot NAME is now retried rather than ended, and the
+  cap is what bounds it.** The requeue used to require recognising the error,
+  and that was the wrong shape rather than the wrong list: Gemini's data
+  failures are `new Error("Empty response from Gemini")` and a dead connection
+  is `new Error("Connection terminated unexpectedly")`, both plain errors with
+  no code. So a blip went terminal on attempt ONE, spending no retry, and
+  terminal deletes a 500MB walkthrough with no retry control in the product.
+
+  **The requeue refuses a run that already committed a report**, and that
+  clause is what stops the broadening producing duplicates. The pipeline stamps
+  `report_id` inside the transaction that inserts the report and then keeps
+  working: `ensureFreshPdf` runs after that commit and can throw on a database
+  error of its own. Retrying there would build a second report for one
+  walkthrough and charge the analysis twice. It is a clause on the update
+  rather than a read, because a separate SELECT is its own race, and when it
+  matches nothing the existing miss path leaves the row `running` for the
+  reconcile to promote.
+
+  **At the cap the file goes, unless the failure has a name.** A deadline or a
+  statement bound keeps its upload, because both are ways the last attempt dies
+  unfairly. Anything unnamed is discarded, and the case that decides it is a run
+  that failed because the DISK was full: holding its 500MB is exactly wrong
+  then. A version that kept the file at the cap regardless was built first and
+  was worse on that case.
+
+  **The reclaimer runs hourly now, not only at boot** (`video-sweep-boot.ts`),
+  and the claim it replaces was false. A comment promised reclamation "within
+  `VIDEO_SWEEP_GRACE_MS`"; the grace only stops a pass deleting a file younger
+  than an hour, so with the pass running at boot alone what actually bounded a
+  kept video was the next deploy. Read such a bound as interval PLUS grace, and
+  check that something schedules the interval.
+
+  **Its keep set is `queued` + `running`, and both directions are pinned now.**
+  Adding `failed` makes every kept file permanent; dropping `queued` deletes a
+  live upload out from under a waiting job. Measured before the guard existed:
+  each mutation passed all 1876 api-server tests, because the sweep's fixtures
+  feed the recording fake and never look at the WHERE. The rendered SQL is
+  asserted instead.
+
+  **`startVideoSweep` is armed BEFORE the boot chain, and that placement is
+  load-bearing.** Inside the reconcile's `.then()` a rejection took the `.catch`
+  and the timer was never started, silently restoring boot-only reclamation.
+  It is registered in `boot-wiring.test.ts`'s `REQUIRED` list, which is where a
+  new background mechanism belongs.
+
+  **That scan strips comments first, and it did not always.** A commented-out
+  call read identically to a live one, so `// startVideoSweep();` passed all
+  1876 tests and typecheck over a build where the mechanism never started, and
+  a commit in this branch's own history shipped exactly that. Deleting the call
+  outright WAS caught, which is what made the hole hard to notice.
+
+  **Three client-side bounds have now been built and removed here**, each
+  because its failure was worse than the wait: `idle_in_transaction_session_timeout`
+  kills the process, `keepAlive` does not fire on a socket with data
+  outstanding, and `query_timeout` returns a client with an abandoned in-flight
+  query to the shared pool, because the query builder releases a transaction's
+  client without an error and pg-pool destroys only on one. The failover hang
+  is still open, and closing it means changing how a transaction releases.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
