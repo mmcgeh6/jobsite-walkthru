@@ -58,9 +58,12 @@ export interface SweepResult {
    * routine. The directory's name is deliberately not derivable from the report
    * id, and the only pointers to it were the rows the cascade just removed.
    *
-   * Reclaiming those needs a sweep over the whole tree keyed off the database,
-   * the way `sweepOrphanedVideos` reclaims videos. That is its own card; this
-   * flag is what stops the gap being silent until then. Raised by the red team.
+   * `orphan-artifact-sweep.ts` is what reclaims those now, keyed off the
+   * database the way `sweepOrphanedVideos` is. This flag stays, because the two
+   * answer different questions: the sweep runs every six hours and skips
+   * entirely while a report is being generated, so this is still the only thing
+   * that says a particular delete left bytes nothing could reach. Raised by the
+   * red team.
    */
   pipelineDirectoryUnreachable: boolean;
 }

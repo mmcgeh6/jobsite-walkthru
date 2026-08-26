@@ -15,6 +15,7 @@ import { startDropboxSync } from "./lib/dropbox-sync-boot";
 import { startStripSweep } from "./lib/frame-strip-boot";
 import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
 import { startJobWatchdog } from "./lib/job-watchdog-boot";
+import { startOrphanSweep } from "./lib/orphan-artifact-sweep-boot";
 
 const rawPort = process.env["PORT"];
 
@@ -115,6 +116,14 @@ app.listen(port, (err) => {
   // when the database happened to be healthy at boot stops precisely when
   // something is already wrong.
   startJobWatchdog();
+
+  // Reclaims the screenshots, PDFs and staged photos that no row can reach any
+  // more, and reports free space on the volume while it is there. Its own start
+  // for the same reason as the three above, and it must NOT be chained after
+  // the reconcile below even though it looks related: a database blip there
+  // would skip the only thing that reports the disk filling up, on exactly the
+  // deploy where somebody is trying to find out why generation stopped.
+  startOrphanSweep();
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without
