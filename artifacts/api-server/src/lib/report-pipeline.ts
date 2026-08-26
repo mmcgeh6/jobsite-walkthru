@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   db,
   reportsTable,
@@ -48,6 +48,27 @@ export interface PipelineInput {
    * Optional so the pipeline can still be driven directly by a test.
    */
   jobId?: number;
+  /**
+   * Which RUN of that job this is, so the stamp below can refuse to land on
+   * somebody else's.
+   *
+   * The job runner increments `attempts` inside the compare-and-swap that
+   * takes the row, so the value is unique per run and acts as a token. This
+   * stamp is the runner's fifth writer of a job row and was the last one still
+   * matching on the id alone; the guard lives here rather than in the runner
+   * because this is the only write that happens inside the report's own
+   * transaction.
+   *
+   * What it prevents, found by review rather than by a failure: a run whose
+   * heartbeat lapsed is requeued by the watchdog while its pipeline is still
+   * going, and the unguarded stamp then wrote `report_id` onto the now-QUEUED
+   * row. The claim gate filters on status alone, so the job was claimed again
+   * and the entire pipeline re-ran over the same video: a second Gemini bill,
+   * a second report, and the first one orphaned with nothing pointing at it.
+   *
+   * Undefined skips the guard, matching `jobId` being optional for tests.
+   */
+  jobAttempts?: number;
   /** Reports progress so the PM sees something other than a spinner. */
   onStage?: (stage: ReportJobStage) => Promise<void> | void;
 }
@@ -377,10 +398,32 @@ export async function runReportPipeline(
         // exists AND the job points at it, or neither happened. Anything looser
         // reopens the duplicate-report window this exists to close.
         if (input.jobId !== undefined) {
-          await tx
+          const stamped = await tx
             .update(reportJobsTable)
             .set({ reportId: report.id, updatedAt: new Date() })
-            .where(eq(reportJobsTable.id, input.jobId));
+            .where(
+              input.jobAttempts === undefined
+                ? eq(reportJobsTable.id, input.jobId)
+                : and(
+                    eq(reportJobsTable.id, input.jobId),
+                    eq(reportJobsTable.status, "running"),
+                    eq(reportJobsTable.attempts, input.jobAttempts),
+                  ),
+            )
+            .returning({ id: reportJobsTable.id });
+
+          // THROW, do not return. Returning from inside a drizzle transaction
+          // COMMITS it, so a quiet exit here would leave the report and its
+          // findings committed with no job pointing at them: an orphan the PM
+          // can never reach and nothing will ever clean up. Throwing rolls the
+          // whole thing back, which is the correct outcome for a run that has
+          // lost its row: the work is discarded, the job is already queued for
+          // another attempt, and the runner's finalise catch keeps the video.
+          if (stamped.length !== 1) {
+            throw new Error(
+              "this run no longer owns its job row; discarding the report it produced",
+            );
+          }
         }
 
         return { report, projectName: resolvedProjectName };

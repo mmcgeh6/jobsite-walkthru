@@ -237,6 +237,21 @@ const check = (name, ok, detail = "") => {
 };
 const section = (title) => console.log(`\n${title}`);
 
+// COUNT ROWS WITH `.rows.length`, NEVER `.rowCount`.
+//
+// PGlite's result object carries `rows`, `fields` and `affectedRows`. It has
+// never carried `rowCount`, which is node-postgres' spelling, so every check
+// written that way compared `undefined` against a number and could not pass.
+// Seven of them sat red for exactly that reason, and a gate that is always red
+// is a gate nobody reads: the failures were indistinguishable from a real
+// defect in the frame picker's claim. Measured against PGlite 0.3.11 before
+// the change and after it.
+//
+// `.rows.length` is right for both shapes used here, a SELECT and an
+// UPDATE ... RETURNING, which is why it is preferred to `affectedRows`: a
+// statement that stops RETURNING would then go quietly to zero rather than
+// reporting what it actually touched.
+
 // --------------------------------------------------------------- drift check
 section("0. the statements here still match the ones the server runs");
 {
@@ -1847,7 +1862,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
         RETURNING id`,
         [findingId, frameIndex],
       )
-    ).rowCount;
+    ).rows.length;
 
   check(
     "the first claim of a frame stamps exactly one row",
@@ -1900,7 +1915,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   );
   check(
     "a row expiring exactly at the transaction clock is NOT live",
-    live.rowCount === 0,
+    live.rows.length === 0,
   );
   const liveNext = await q(
     `SELECT id FROM finding_frame_candidates
@@ -1909,7 +1924,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   );
   check(
     "and the control: the same row IS matched by >=, so the operator is what decided",
-    liveNext.rowCount === 1,
+    liveNext.rows.length === 1,
   );
   await q("ROLLBACK");
 
@@ -1923,7 +1938,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
       await q(`SELECT id FROM finding_frame_candidates WHERE finding_id = $1`, [
         findingB,
       ])
-    ).rowCount === 0,
+    ).rows.length === 0,
   );
 
   await q(`DELETE FROM reports WHERE id IN ($1, $2)`, [reportA, reportB]);
@@ -2015,6 +2030,127 @@ section("12. turning a screenshot: the two constraints the route relies on");
   }
 
   await q(`DELETE FROM reports WHERE id = $1`, [reportR]);
+}
+
+/**
+ * The one UPDATE in migration 0020, read from the file.
+ *
+ * Refuses rather than guesses. A migration that stopped carrying a backfill,
+ * or one whose statement was reshaped past this reader, must fail the gate
+ * loudly: a section that silently finds nothing to run is a section reporting
+ * green about code it never executed, which is the failure mode this whole
+ * script's exit codes exist to distinguish.
+ */
+function migrationBackfillStatement() {
+  const file = path.join(DRIZZLE, "0020_report_job_heartbeat.sql");
+  const text = fs.readFileSync(file, "utf8");
+  const stripped = text
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n");
+  const match = /UPDATE\s+"report_jobs"[\s\S]*?;/i.exec(stripped);
+  if (!match) {
+    throw new Error(
+      `no backfill UPDATE found in ${file}; section 13 would measure nothing`,
+    );
+  }
+  return match[0];
+}
+
+section("13. the heartbeat backfill's cast, which decides a deploy");
+// Migration 0020 adds `report_jobs.heartbeat_at` and stamps every row that is
+// running at that instant, to buy the old image's in-flight jobs one staleness
+// window while the new image boots. The column is a NAIVE timestamp, every
+// other writer fills it with a JavaScript Date (UTC through drizzle's mapper),
+// and this one statement fills it from SQL.
+//
+// So `AT TIME ZONE 'UTC'` is the whole statement. A bare `now()` renders in the
+// SESSION timezone, and this client is in Houston: the rows would land five or
+// six hours in the past, which is two hundred times past the ninety second
+// cutoff, and the FIRST watchdog pass would reclaim jobs the old image is
+// actively running. That is the defect the statement exists to prevent,
+// arriving through the statement meant to prevent it.
+//
+// Nothing else can test this. The migration is applied once and never re-run,
+// the api-server suite has no Postgres, and a check under UTC alone measures
+// identical for both spellings, which is the same trap section 7 documents.
+// RUN THIS UNDER TZ=America/Chicago as well as the default.
+{
+  const STALE_AFTER_MS = 6 * 15_000;
+  const jobId = 801;
+  await q(
+    `INSERT INTO report_jobs (id, status, video_path, original_filename, mime_type)
+     VALUES ($1, 'running', '/tmp/v.mov', 'walk.mov', 'video/mov')`,
+    [jobId],
+  );
+
+  // THE STATEMENT IS READ OUT OF THE MIGRATION, not copied next to it, and
+  // that is the opposite of what every other section here does. Those copy
+  // because the product's SQL is assembled by drizzle at runtime and there is
+  // no file to read; this one has a file, and copying it measured nothing:
+  // mutating the migration's own clock and cast left this section green,
+  // because the section was executing its own copy. Reading it means a change
+  // to the migration is a change to what this executes.
+  const backfill = migrationBackfillStatement();
+
+  // Read back as an epoch, the way `dropbox-sync-row.ts` does, because a naive
+  // timestamp coming back through a driver is exactly where this repo has been
+  // caught before.
+  const readEpoch = async (id) =>
+    Number(
+      (
+        await q(
+          `SELECT EXTRACT(EPOCH FROM (heartbeat_at AT TIME ZONE 'UTC')) * 1000 AS ms
+             FROM report_jobs WHERE id = $1`,
+          [id],
+        )
+      ).rows[0].ms,
+    );
+
+  const driftOf = async (label, tz) => {
+    await q(`SET TIME ZONE '${tz}'`);
+    await q(backfill);
+    const ms = Math.abs(Date.now() - (await readEpoch(jobId)));
+    await q(`SET TIME ZONE 'UTC'`);
+    void label;
+    return ms;
+  };
+
+  // Under a UTC session first, which is the weak half: every candidate
+  // spelling agrees here, so this catches only a backfill that does not run.
+  const utcDrift = await driftOf("utc", "UTC");
+  check(
+    `the migration's own statement stamps the API's instant on a UTC session (${Math.round(utcDrift)}ms)`,
+    utcDrift < STALE_AFTER_MS,
+    `${Math.round(utcDrift)}ms against a ${STALE_AFTER_MS}ms window`,
+  );
+
+  // AND ON A HOUSTON SESSION, which is the check that decides anything. The
+  // session timezone is set here rather than taken from the environment:
+  // `TZ=America/Chicago` does NOT reach this engine, because PGlite runs
+  // Postgres in WASM and its TimeZone GUC defaults to GMT whatever the host
+  // is, measured. A section that asked to be re-run under a different TZ would
+  // report SKIP for ever while reading like coverage.
+  const houstonDrift = await driftOf("houston", "America/Chicago");
+  check(
+    `and on a Houston session, which is the one that decides (${Math.round(houstonDrift)}ms)`,
+    houstonDrift < STALE_AFTER_MS,
+    `${Math.round(houstonDrift)}ms; a bare now() or a missing UTC cast lands hours out here`,
+  );
+
+  // THE CONTROL, and without it the pair above passes on a column that
+  // accepted anything. This is the spelling the migration must not use.
+  await q(`SET TIME ZONE 'America/Chicago'`);
+  await q(`UPDATE report_jobs SET heartbeat_at = now() WHERE id = $1`, [jobId]);
+  const uncastDrift = Math.abs(Date.now() - (await readEpoch(jobId)));
+  await q(`SET TIME ZONE 'UTC'`);
+  check(
+    `and the control: an uncast now() lands ${Math.round(uncastDrift / 3600_000)}h out, which the window reclaims on sight`,
+    uncastDrift >= STALE_AFTER_MS,
+    `${Math.round(uncastDrift)}ms; below the window this control would prove nothing`,
+  );
+
+  await q(`DELETE FROM report_jobs WHERE id = $1`, [jobId]);
 }
 
 console.log(

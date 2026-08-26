@@ -14,6 +14,7 @@ import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 import { startDropboxSync } from "./lib/dropbox-sync-boot";
 import { startStripSweep } from "./lib/frame-strip-boot";
 import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
+import { startJobWatchdog } from "./lib/job-watchdog-boot";
 
 const rawPort = process.env["PORT"];
 
@@ -108,6 +109,13 @@ app.listen(port, (err) => {
   // wrong. Same shape as startDropboxSync above, and for the same reason.
   startStripSweep();
 
+  // The reclaim that does NOT wait for the next boot. Same reasoning as the two
+  // above for being its own start rather than a link in the chain below: what
+  // it recovers is a PM's frozen progress bar, and a reclaim that only runs
+  // when the database happened to be healthy at boot stops precisely when
+  // something is already wrong.
+  startJobWatchdog();
+
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without
   // this sweep those jobs stay `running` for ever and the PM watches a progress
@@ -145,5 +153,13 @@ app.listen(port, (err) => {
         "could not reconcile interrupted report jobs; any job left running will stay stuck",
       );
       captureJobError(err, "boot_reconcile");
+      // KICK ANYWAY. Rows that were already `queued` before this process
+      // started have nothing to do with the reconcile, and the only thing that
+      // claims them is this call: the watchdog kicks only when its own pass
+      // requeued something, so a queue that was full at boot stays full until
+      // an unrelated upload arrives. Before this, one failed reconcile meant a
+      // PM's queued report waited for the next person to upload. Raised by
+      // cross-model review.
+      kickJobRunner();
     });
 });

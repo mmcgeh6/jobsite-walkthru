@@ -1,0 +1,38 @@
+ALTER TABLE "report_jobs" ADD COLUMN "heartbeat_at" timestamp;--> statement-breakpoint
+-- Grant every row that is running RIGHT NOW one grace period.
+--
+-- Migrations run before the new image goes live, so at this instant the OLD
+-- image is still working on whatever is `running` and it will never write a
+-- heartbeat. Without this line those rows reach the new image's first watchdog
+-- pass as nulls, which this column defines as reclaimable, and the new process
+-- requeues a job the old one is still running: two processes on one video, on
+-- the one deploy that adds the column. One stamp buys them the stale window,
+-- by which time the old image is gone and the reclaim is correct.
+--
+-- `AT TIME ZONE 'UTC'` is load-bearing, not decoration. The column is a naive
+-- `timestamp` and every other write to it is a JavaScript Date, which drizzle
+-- sends as UTC. A bare `now()` is rendered in the SESSION timezone, and this
+-- client is in Houston, so on a session that is not UTC these rows would land
+-- five or six hours in the past and be reclaimed by the first pass instead of
+-- being protected from it. That is the exact defect this statement exists to
+-- prevent, arriving through the statement meant to prevent it.
+--
+-- `clock_timestamp()`, NOT `now()`. `now()` is the TRANSACTION timestamp, and
+-- drizzle runs pending migrations in a transaction, so the value would be
+-- stamped as of when the transaction opened rather than when this statement
+-- runs. The ALTER above takes ACCESS EXCLUSIVE and the old image is still
+-- writing to this table, so it can wait; a wait longer than the staleness
+-- window would make the grace period expire before it was granted, which is
+-- the one way this statement can hand back the exact defect it prevents.
+-- `clock_timestamp()` is the wall clock at execution.
+--
+-- ROLLBACK IS: DO NOTHING. Do NOT drop this column as part of an image
+-- rollback, which is the instruction the two migrations before this one also
+-- spell out. The old image names `heartbeat_at` nowhere, so a database that
+-- still has it is a working system carrying one unread column. Dropping it
+-- while the new image is live breaks every claim (`claimNextJob` sets it),
+-- every beat and every reclaim, so no report is generated again; and because
+-- drizzle picks migrations by journal timestamp and never by hash, the ledger
+-- row survives the drop and this file is never offered for execution a second
+-- time.
+UPDATE "report_jobs" SET "heartbeat_at" = (clock_timestamp() AT TIME ZONE 'UTC') WHERE "status" = 'running';
