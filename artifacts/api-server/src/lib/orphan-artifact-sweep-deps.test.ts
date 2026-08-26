@@ -339,6 +339,34 @@ describe("the production removal primitives", () => {
     await expect(realDeps({}).removeFile(file)).resolves.toBeUndefined();
   });
 
+  it("reads the LINK's own mtime on the recheck, not its target's", async () => {
+    // Unreachable through the sweep today, because an entry only reaches the
+    // recheck after `lstat` reported it a regular file, so a symlink was
+    // already refused. Pinned anyway, and this is the reason: the mutation
+    // survived the whole suite, which means the intent lived only in a comment.
+    // A guard whose correctness rests on a caller two functions away is one
+    // refactor from being wrong, and this one decides whether a live document
+    // is deleted.
+    const target = path.join(root, "target.pdf");
+    fs.writeFileSync(target, "x");
+    const old = new Date(1_600_000_000_000);
+    fs.utimesSync(target, old, old);
+    const link = path.join(root, "link.pdf");
+    fs.symlinkSync(target, link);
+    const linkTime = new Date(1_700_000_000_000);
+    fs.lutimesSync(link, linkTime, linkTime);
+
+    await expect(realDeps({}).freshMtimeMs(link)).resolves.toBe(
+      1_700_000_000_000,
+    );
+  });
+
+  it("answers null for a file that is not there", async () => {
+    await expect(
+      realDeps({}).freshMtimeMs(path.join(root, "absent.pdf")),
+    ).resolves.toBe(null);
+  });
+
   it("removes the LINK rather than its target", async () => {
     const target = path.join(root, "target.pdf");
     fs.writeFileSync(target, "x");
