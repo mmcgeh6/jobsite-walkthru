@@ -1,0 +1,1 @@
+ALTER TABLE "report_jobs" ADD COLUMN "not_before" timestamp;

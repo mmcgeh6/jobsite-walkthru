@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -149,8 +150,14 @@ const priorDataDir = process.env.DATA_DIR;
 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "job-runner-test-"));
 process.env.DATA_DIR = tempDir;
 
-const { kickJobRunner, reconcileInterruptedJobs, sweepOrphanedVideos } =
-  await import("./job-runner");
+const {
+  kickJobRunner,
+  reconcileInterruptedJobs,
+  sweepOrphanedVideos,
+  claimableNow,
+  cancelScheduledWakeForTests,
+  RETRY_BACKOFF_MS,
+} = await import("./job-runner");
 const { MAX_REPORT_JOB_ATTEMPTS } = await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
 const { GeminiDeadlineError } = await import("./gemini");
@@ -215,7 +222,12 @@ beforeEach(() => {
   logger.info.mockReset();
   logger.error.mockReset();
   runReportPipeline.mockResolvedValue({ reportId: 7, projectName: "Perry's" });
+  // A wake left armed by one test would fire a drain into the NEXT test's
+  // fixtures, which is the same cross-test bleed `settleRetries` exists for.
+  cancelScheduledWakeForTests();
 });
+
+afterEach(() => cancelScheduledWakeForTests());
 
 describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // THE CLASS ITSELF, imported, never a hand-built stand-in with the same
@@ -518,7 +530,7 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // loop, ahead of every upload that arrived while it was failing. With
   // concurrency of one, a PM who uploaded a minute into a ten minute deadline
   // would then wait out both of its attempts before their own report started.
-  it("claims work that has not had a run before work that has", async () => {
+  it("claims the oldest job that is allowed to start, and nothing else", async () => {
     selectResults = [[], []];
 
     kickJobRunner();
@@ -527,13 +539,20 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     expect(orderBys.length).toBeGreaterThan(0);
     const columns = orderBys[0].map((o) => describeSql(o));
     // THE WHOLE LIST, exactly: position, DIRECTION and the tiebreaker.
-    // Measured, because the first version of this assertion was
+    // Measured, because an earlier version of this assertion was
     // `toContain("attempts")` and a mutation to `desc(attempts)` passed all 18
-    // tests in this file. That mutant claims the MOST-attempted job first,
-    // which is the starvation this ordering exists to prevent, made worse than
-    // it was before. The id tiebreaker is in the same call and had never been
-    // asserted at all, because the fake used to discard orderBy entirely.
-    expect(columns).toEqual(["attempts asc", "created_at asc", "id asc"]);
+    // tests in this file at the time. The id tiebreaker is in the same call
+    // and had never been asserted at all, because the fake used to discard
+    // orderBy entirely.
+    //
+    // `attempts` has since LEFT this list, and its absence is now half the
+    // assertion. It used to
+    // lead, so a requeued job went behind every fresh upload; that bounded the
+    // retry's wait by nothing except the queue draining. The gate in
+    // `claimableNow` replaced it, and the two must never both be in force:
+    // expressed together they are two scheduling rules that can disagree, and
+    // the loser would do it silently. Putting `attempts` back here fails this.
+    expect(columns).toEqual(["created_at asc", "id asc"]);
   });
 
   // A requeue is the mechanism WORKING. Reporting it to Sentry would mean an
@@ -666,8 +685,13 @@ describe("the runner, waking up", () => {
     // the wake flag the job then sits queued until an unrelated upload happens
     // to wake the runner, or the service restarts. Two PMs uploading together
     // is enough to hit it.
+    //
+    // An idle pass now asks TWO questions, not one: nothing claimable, then
+    // whether anything is merely held back. So the window is two round trips
+    // wide and the fixture spends two empty results on the first pass. The
+    // late job is claimed on the second pass, which is the flag working.
     const late = job({ id: 12 });
-    selectResults = [[], [late], []];
+    selectResults = [[], [], [late], []];
     claimReturns = [{ ...late, status: "running", attempts: 1 }];
 
     let kicked = false;
@@ -829,5 +853,223 @@ describe("the orphaned video sweep", () => {
     // PM's in-flight 500MB upload is not.
     expect(removed).toBe(0);
     expect(fs.existsSync(fresh)).toBe(true);
+  });
+});
+
+
+describe("the gate that decides a job may start yet", () => {
+  // The real dialect, no database. `sqlToQuery` is the same call drizzle makes
+  // on the way to the driver, so this is the condition Postgres would receive.
+  //
+  // THIS FILE'S FAKE CANNOT SEE THIS CONDITION. It records an UPDATE's WHERE
+  // and discards a SELECT's, so every test below that goes through
+  // `kickJobRunner` returns whatever `selectResults` says no matter what the
+  // claim asked for. Measured rather than assumed: deleting the gate from
+  // `claimNextJob` outright leaves the rest of this file green. That is why
+  // the condition is built by an exported function and pinned here instead.
+  const render = (now: Date) =>
+    new PgDialect().sqlToQuery(claimableNow(now)!);
+
+  it("renders the whole condition, operator and null arm included", () => {
+    const now = new Date("2026-02-01T10:00:00Z");
+    const { sql: text, params } = render(now);
+
+    // THE WHOLE STATEMENT, not a fragment of it, and that is a correction
+    // borrowed from `dropbox-sync-sql.test.ts`: `toContain("not_before")`
+    // passes for `>=` as readily as `<=`, and those two differ by claiming
+    // exactly the rows that are still serving their backoff. There is one
+    // correct spelling, so pinning it costs nothing.
+    expect(text).toBe(
+      '("report_jobs"."status" = $1 and ("report_jobs"."not_before" is null' +
+        ' or "report_jobs"."not_before" <= $2))',
+    );
+    // The instant is a bound parameter rather than text, and it is the one the
+    // caller passed rather than one this condition read for itself.
+    // The instant is a bound parameter rather than text, and it arrives as
+    // drizzle's mapping of the COLUMN rather than as a raw Date. That mapping
+    // is the whole reason this column can be compared safely: `not_before` is
+    // a naive `timestamp`, so Postgres reads whatever wall clock it is handed
+    // and `toISOString` makes that wall clock UTC. The two writers of the
+    // column go through the same mapper, so the comparison and the writes
+    // cannot disagree about what time it is. A `now()` on either side would
+    // be read in the SESSION timezone instead, and the client is in Houston.
+    expect(params).toEqual(["queued", now.toISOString()]);
+    expect(String(params[1])).toMatch(/Z$/);
+  });
+
+  it("lets a job that never lost a run through, which is every upload", () => {
+    // The null arm carries the entire normal path: nothing writes
+    // `not_before` at enqueue, so a gate without it would hold every upload
+    // this product receives. Dropping the arm changes the rendered text, which
+    // is what the assertion above would catch; this one says why it matters.
+    const { sql: text } = render(new Date());
+
+    expect(text).toContain('"report_jobs"."not_before" is null or');
+  });
+});
+
+describe("the wait a requeued job serves", () => {
+  it("is a real delay, on the deadline path", async () => {
+    const queued = job({ id: 41 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    runReportPipeline.mockRejectedValue(new GeminiDeadlineError("upload"));
+    const before = Date.now();
+
+    kickJobRunner();
+    await settle();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    const notBefore = requeue!.values.notBefore as Date;
+    expect(notBefore).toBeInstanceOf(Date);
+    // DERIVED from the constant, never restated, so this test cannot disagree
+    // with the runner about what the wait is. The value itself is pinned
+    // separately below, because a derived assertion passes for ANY value and
+    // zero is the one that restores the bug.
+    expect(notBefore.getTime()).toBeGreaterThanOrEqual(
+      before + RETRY_BACKOFF_MS,
+    );
+    expect(notBefore.getTime()).toBeLessThanOrEqual(
+      Date.now() + RETRY_BACKOFF_MS,
+    );
+  });
+
+  it("is a real delay on the boot reconcile too", async () => {
+    const interrupted = job({
+      id: 42,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS - 1,
+    });
+    claimReturns = [];
+    selectResults = [[interrupted]];
+
+    await reconcileInterruptedJobs();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    // The reconcile is not waiting out a stalled transfer, nothing survives
+    // the process that was running it. It waits for a different reason: with
+    // `attempts` no longer ordering the queue this row is the oldest and would
+    // otherwise take the whole drain first, so a video that kills the process
+    // would starve every healthy upload on the next boot as well.
+    expect(requeue!.values.notBefore).toBeInstanceOf(Date);
+  });
+
+  it("is a minute, and this is the assertion that a zero would fail", () => {
+    // The only place the number appears twice on purpose. Everything else
+    // derives from the constant, which means everything else stays green if
+    // someone sets it to 0 and hands every retry back the immediate re-claim
+    // this column exists to remove.
+    expect(RETRY_BACKOFF_MS).toBe(60_000);
+  });
+});
+
+describe("waking up for a job that is only waiting on the clock", () => {
+  /**
+   * Captures the runner's own timers without fake timers.
+   *
+   * Fake timers are not an option here: every test in this file settles on
+   * wall clock through real `setTimeout`, so freezing it deadlocks the drain
+   * rather than advancing it. The wake is identified by its delay, which the
+   * test chooses, and no other timer in the runner shares that value.
+   */
+  function captureWake(delayNear: number) {
+    const calls: Array<{ delay: number; fire: () => void }> = [];
+    const real = globalThis.setTimeout;
+    const spy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: () => void, delay?: number) => {
+        if (
+          typeof delay === "number" &&
+          Math.abs(delay - delayNear) <= 50
+        ) {
+          calls.push({ delay, fire: fn });
+          // A handle that satisfies `.unref()` without ever firing on its own,
+          // so the test decides when the wake happens.
+          return { unref: () => {} } as unknown as ReturnType<
+            typeof setTimeout
+          >;
+        }
+        return real(fn, delay);
+      }) as typeof setTimeout);
+    return { calls, restore: () => spy.mockRestore() };
+  }
+
+  it("schedules a wake when the only queued work is held back", async () => {
+    const heldUntil = new Date(Date.now() + 5_000);
+    // Nothing claimable, then the held row the second query finds.
+    selectResults = [[], [{ notBefore: heldUntil }]];
+    const wake = captureWake(5_000);
+
+    kickJobRunner();
+    await settle();
+    wake.restore();
+
+    // Without this the row sits queued until an unrelated upload happens to
+    // wake the runner or the service restarts, which is the same "progress bar
+    // that never moves" the drain-crash retry already exists to prevent. The
+    // delay is the row's own instant, not a fixed poll.
+    expect(wake.calls).toHaveLength(1);
+    expect(wake.calls[0].delay).toBeGreaterThan(4_000);
+    expect(wake.calls[0].delay).toBeLessThanOrEqual(5_001);
+  });
+
+  it("wakes for the job that becomes claimable FIRST, not the oldest", async () => {
+    // The held query orders by the wait, not by age, and the two disagree
+    // whenever a young job's backoff expires before an old job's. Waking for
+    // the wrong one leaves the ready job waiting for a timer set to somebody
+    // else's clock, which is the original bug with a longer fuse. The fixture
+    // hands back what an ascending order would return; a descending one would
+    // return the far row and schedule five seconds too late.
+    const soon = new Date(Date.now() + 5_000);
+    selectResults = [[], [{ notBefore: soon }, { notBefore: new Date(Date.now() + 10_000) }]];
+    const wake = captureWake(5_000);
+
+    kickJobRunner();
+    await settle();
+    wake.restore();
+
+    expect(wake.calls).toHaveLength(1);
+    const orderedByWait = orderBys.at(-1)!.map((o) => describeSql(o));
+    expect(orderedByWait).toEqual(["not_before asc"]);
+  });
+
+  it("schedules nothing when the queue is simply empty", async () => {
+    // THE CONTROL. Without it the test above passes for a runner that arms a
+    // timer on every idle drain, which is a poll wearing a wake's clothes.
+    selectResults = [[], []];
+    const wake = captureWake(5_000);
+
+    kickJobRunner();
+    await settle();
+    wake.restore();
+
+    expect(wake.calls).toHaveLength(0);
+  });
+
+  it("starts the job when the wake fires", async () => {
+    const heldUntil = new Date(Date.now() + 5_000);
+    const held = job({ id: 43, attempts: 1 });
+    selectResults = [[], [{ notBefore: heldUntil }]];
+    const wake = captureWake(5_000);
+
+    kickJobRunner();
+    await settle();
+    expect(wake.calls).toHaveLength(1);
+
+    // The clock has moved on as far as the runner is concerned: the row is
+    // claimable now, so the next pass finds it.
+    selectResults = [[held], []];
+    selectIndex = 0;
+    updates.length = 0;
+    claimReturns = [{ ...held, status: "running", attempts: 2 }];
+    wake.calls[0].fire();
+    await settle();
+    wake.restore();
+
+    // A wake that does not actually start the work is the same outage with an
+    // extra timer in it.
+    expect(updates.some((u) => u.values.status === "running")).toBe(true);
   });
 });
