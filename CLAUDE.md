@@ -868,10 +868,12 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   saying so out loud is the fix.
 
 - **The pool bounds every statement, and that bound is what stops a report
-  hanging for ever.** `lib/db/src/index.ts` sets `statement_timeout` and
-  `idle_in_transaction_session_timeout` to 30 seconds, and `pg` puts both in the
-  STARTUP packet, so Postgres enforces them for the whole life of every
-  connection rather than a client timer expiring while the server works on.
+  hanging for ever.** `lib/db/src/index.ts` sets `statement_timeout` to 30
+  seconds and nothing else, and `pg` puts it in the STARTUP packet, so Postgres
+  enforces it for the whole life of every connection rather than a client timer
+  expiring while the server works on. It travels in the startup packet, so a
+  connection pooler placed in front of Postgres would have to accept it as a
+  startup parameter or refuse every connection at handshake.
 
   **Why it is load-bearing rather than hygiene.** The report runner's
   concurrency is one, and a process waiting on a query is perfectly able to
@@ -899,10 +901,9 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   **A statement the database aborts must NOT be terminal.** `failed` deletes the
   walkthrough and there is no retry control anywhere in the UI, so classifying a
   bound as an ordinary failure trades a hang for a 500MB re-upload from a
-  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and `25P03`
-  and the Gemini deadline and the Node socket codes through ONE predicate,
-  because the answer is identical
-  for all of them: requeue, keep the video, spend one attempt. It reads the code
+  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
+  deadline through ONE predicate, because the answer is identical for both:
+  requeue, keep the video, spend one attempt. It reads the code
   through `cause`, because **drizzle wraps the driver error** and the top-level
   `code` is undefined; a classifier reading the top level silently deletes the
   video. It walks a bounded depth, since a `cause` chain can be cyclic.
