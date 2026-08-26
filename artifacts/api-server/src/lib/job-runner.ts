@@ -267,10 +267,11 @@ export function claimableNow(now: Date) {
  * upload finish before the first with no explanation.
  */
 async function claimNextJob(): Promise<ClaimResult> {
-  // ONE reading of the clock for both queries, so a row cannot fall between
-  // them: with two readings, a `not_before` that passes in the microseconds
-  // between could be excluded by the first and then reported as still held by
-  // the second, and the wake scheduled for it would already be in the past.
+  // One reading, used by the gate below and by the claim's own `updated_at`,
+  // so the row is stamped with the instant it was actually judged against
+  // rather than one a few microseconds later. Nothing larger rests on it: the
+  // second query further down filters on no time at all, so there is no window
+  // between the two for a row to fall through.
   const now = new Date();
 
   const [candidate] = await db

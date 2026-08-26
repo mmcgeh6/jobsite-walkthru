@@ -1,4 +1,12 @@
-import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  afterAll,
+} from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import fs from "fs";
 import os from "os";
@@ -857,7 +865,6 @@ describe("the orphaned video sweep", () => {
   });
 });
 
-
 describe("the gate that decides a job may start yet", () => {
   // The real dialect, no database. `sqlToQuery` is the same call drizzle makes
   // on the way to the driver, so this is the condition Postgres would receive.
@@ -868,8 +875,7 @@ describe("the gate that decides a job may start yet", () => {
   // claim asked for. Measured rather than assumed: deleting the gate from
   // `claimNextJob` outright leaves the rest of this file green. That is why
   // the condition is built by an exported function and pinned here instead.
-  const render = (now: Date) =>
-    new PgDialect().sqlToQuery(claimableNow(now)!);
+  const render = (now: Date) => new PgDialect().sqlToQuery(claimableNow(now)!);
 
   it("renders the whole condition, operator and null arm included", () => {
     const now = new Date("2026-02-01T10:00:00Z");
@@ -935,9 +941,7 @@ describe("what a not_before survives a round trip as", () => {
     // `mapFromDriverValue` is declared `unknown` on the base column type, so
     // the cast is unavoidable rather than lazy. The assertions below are what
     // check it really is a Date, which is why they call Date methods on it.
-    const fromDriver = column.mapFromDriverValue(
-      "2026-08-26 08:00:00",
-    ) as Date;
+    const fromDriver = column.mapFromDriverValue("2026-08-26 08:00:00") as Date;
     expect(fromDriver).toBeInstanceOf(Date);
     expect(fromDriver.toISOString()).toBe("2026-08-26T08:00:00.000Z");
     expect(fromDriver.getTime()).toBe(written.getTime());
@@ -1034,22 +1038,18 @@ describe("waking up for a job that is only waiting on the clock", () => {
   function captureWake(delayNear: number) {
     const calls: Array<{ delay: number; fire: () => void }> = [];
     const real = globalThis.setTimeout;
-    const spy = vi
-      .spyOn(globalThis, "setTimeout")
-      .mockImplementation(((fn: () => void, delay?: number) => {
-        if (
-          typeof delay === "number" &&
-          Math.abs(delay - delayNear) <= 50
-        ) {
-          calls.push({ delay, fire: fn });
-          // A handle that satisfies `.unref()` without ever firing on its own,
-          // so the test decides when the wake happens.
-          return { unref: () => {} } as unknown as ReturnType<
-            typeof setTimeout
-          >;
-        }
-        return real(fn, delay);
-      }) as typeof setTimeout);
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      delay?: number,
+    ) => {
+      if (typeof delay === "number" && Math.abs(delay - delayNear) <= 50) {
+        calls.push({ delay, fire: fn });
+        // A handle that satisfies `.unref()` without ever firing on its own,
+        // so the test decides when the wake happens.
+        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+      }
+      return real(fn, delay);
+    }) as typeof setTimeout);
     return { calls, restore: () => spy.mockRestore() };
   }
 
@@ -1084,7 +1084,10 @@ describe("waking up for a job that is only waiting on the clock", () => {
     // assertion alone would pass it. The rows are there to make the case
     // concrete for a reader; only the clause can fail.
     const soon = new Date(Date.now() + 5_000);
-    selectResults = [[], [{ notBefore: soon }, { notBefore: new Date(Date.now() + 10_000) }]];
+    selectResults = [
+      [],
+      [{ notBefore: soon }, { notBefore: new Date(Date.now() + 10_000) }],
+    ];
     const wake = captureWake(5_000);
 
     kickJobRunner();
@@ -1103,7 +1106,12 @@ describe("waking up for a job that is only waiting on the clock", () => {
     // arm a burst of redundant drains. Harmless individually, unbounded in
     // aggregate, and invisible without this.
     const heldUntil = new Date(Date.now() + 5_000);
-    selectResults = [[], [{ notBefore: heldUntil }], [], [{ notBefore: heldUntil }]];
+    selectResults = [
+      [],
+      [{ notBefore: heldUntil }],
+      [],
+      [{ notBefore: heldUntil }],
+    ];
     const cleared = vi.spyOn(globalThis, "clearTimeout");
     const wake = captureWake(5_000);
 
