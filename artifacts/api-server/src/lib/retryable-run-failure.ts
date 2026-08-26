@@ -21,6 +21,34 @@ import { GeminiDeadlineError } from "./gemini-errors";
 const RESOURCE_BOUND_SQLSTATES = new Set(["57014", "25P03"]);
 
 /**
+ * The socket-level equivalents, and the reason they belong in the same set.
+ *
+ * Both bounds above are enforced by the Postgres BACKEND, so neither fires
+ * when the backend is not there: a failover or a restart with queries in
+ * flight leaves the connection waiting on a reply nobody will send. The pool's
+ * `keepAlive` is what turns that into an error rather than a wait, and the
+ * error it produces is a Node socket error carrying one of these codes.
+ *
+ * They are a statement about the INFRASTRUCTURE, not about the data, so the
+ * answer is the same as for a statement bound: requeue, keep the video, spend
+ * one attempt. Retrying is also safe rather than merely allowed, because a
+ * connection that dropped mid-write leaves the row `running`, and the reclaim
+ * promotes a running job that already has a report instead of running it
+ * again, so one upload cannot become two reports.
+ *
+ * A Node error code is a machine-readable contract in the same way a SQLSTATE
+ * is, which is the whole reason these can be recognised and the pool's
+ * connection-acquisition timeout cannot: that one carries only prose.
+ */
+const DEAD_CONNECTION_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+]);
+
+/**
  * How far down the `cause` chain to look, and why looking at all is required.
  *
  * DRIZZLE WRAPS THE DRIVER ERROR. A statement aborted by Postgres reaches this
@@ -39,9 +67,27 @@ const RESOURCE_BOUND_SQLSTATES = new Set(["57014", "25P03"]);
  */
 const MAX_CAUSE_DEPTH = 4;
 
-function sqlStateOf(value: unknown): string | null {
-  if (typeof value !== "object" || value === null) return null;
-  const code = (value as { code?: unknown }).code;
+/**
+ * Reads a property without ever throwing.
+ *
+ * This module runs INSIDE `job-runner.ts`'s catch block. A getter that throws,
+ * or a proxy that does, would escape that catch and leave the job row stuck as
+ * `running` with nothing recording an outcome, which is a worse failure than
+ * the one being classified. Nothing attacker-shaped reaches here today, so this
+ * is hardening rather than a fix, and it is cheap enough to be worth having in
+ * a function whose whole job is to behave during a failure.
+ */
+function readProp(value: unknown, key: "code" | "cause"): unknown {
+  if (typeof value !== "object" || value === null) return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function boundCodeOf(value: unknown): string | null {
+  const code = readProp(value, "code");
   return typeof code === "string" ? code : null;
 }
 
@@ -65,10 +111,15 @@ export function isRetryableRunFailure(err: unknown): boolean {
 
   let current: unknown = err;
   for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {
-    const code = sqlStateOf(current);
-    if (code !== null && RESOURCE_BOUND_SQLSTATES.has(code)) return true;
+    const code = boundCodeOf(current);
+    if (
+      code !== null &&
+      (RESOURCE_BOUND_SQLSTATES.has(code) || DEAD_CONNECTION_CODES.has(code))
+    ) {
+      return true;
+    }
     if (typeof current !== "object" || current === null) break;
-    const next: unknown = (current as { cause?: unknown }).cause;
+    const next: unknown = readProp(current, "cause");
     if (next === undefined || next === current) break;
     current = next;
   }
@@ -82,3 +133,5 @@ export function isRetryableRunFailure(err: unknown): boolean {
  */
 export const RESOURCE_BOUND_SQLSTATES_FOR_TESTS: ReadonlySet<string> =
   RESOURCE_BOUND_SQLSTATES;
+export const DEAD_CONNECTION_CODES_FOR_TESTS: ReadonlySet<string> =
+  DEAD_CONNECTION_CODES;

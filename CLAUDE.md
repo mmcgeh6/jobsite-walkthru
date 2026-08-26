@@ -878,15 +878,20 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   write its own heartbeat, so a wedged statement leaves a `running` row that
   looks alive to the watchdog while every report queued behind it waits
   indefinitely. Gemini was already bounded, so before this every remaining
-  stall in a run lived in a statement. `job-runner.ts` documents that hazard
-  twice, in `startHeartbeat` and beside the beat guard, and works around it.
+  stall in a run lived in a statement. Four comments across three files
+  described that hazard and worked around it rather than fixing it, in
+  `job-runner.ts`, `job-watchdog-boot.ts` and `dropbox-sync-runner.ts`. All four
+  are corrected now, and a review pass rather than a grep is what found them,
+  which is worth knowing before the next change to this pool.
 
   **The number is derived, and a test pins the derivation rather than a
   comment.** `HEARTBEAT_STALE_AFTER_MS` is 90 seconds, so 30 leaves at most two
   of the six allowed misses spendable by one statement; the heaviest statement
-  the product issues is the orphan sweep's keep set, measured at 2.84ms against
-  real production data, so the bound is four orders of magnitude above
-  legitimate work; and `FFMPEG_TIMEOUT_MS` answers the same question about a
+  MEASURED is the orphan sweep's candidate keep set, one DISTINCT scan of the
+  largest table, at 3.31ms against real production data, so the bound sits
+  thousands of times above legitimate work (the list endpoints are unpaginated
+  and are what will actually grow, at 0.25ms today; this bound is not a
+  substitute for paginating them); and `FFMPEG_TIMEOUT_MS` answers the same question about a
   subprocess with the same number. `src/lib/database-bounds.test.ts` asserts all
   three, and it lives in the api-server because `@workspace/db` is a dependency
   of that package and cannot import the heartbeat's constants to check itself.
@@ -895,26 +900,41 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   walkthrough and there is no retry control anywhere in the UI, so classifying a
   bound as an ordinary failure trades a hang for a 500MB re-upload from a
   jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and `25P03`
-  and the Gemini deadline through ONE predicate, because the answer is identical
+  and the Gemini deadline and the Node socket codes through ONE predicate,
+  because the answer is identical
   for all of them: requeue, keep the video, spend one attempt. It reads the code
   through `cause`, because **drizzle wraps the driver error** and the top-level
   `code` is undefined; a classifier reading the top level silently deletes the
   video. It walks a bounded depth, since a `cause` chain can be cyclic.
 
-  **`connectionTimeoutMillis` is deliberately NOT set**, and that is a decision
-  rather than an omission. Waiting for a free connection is the other way this
-  pool can block, but pg-pool raises a bare `Error` there carrying a third
-  party's English sentence and no SQLSTATE, so the runner could only recognise
-  it by matching that sentence, and an unrecognised failure is terminal, which
-  deletes the video. With the two bounds above in place no connection can be
-  held indefinitely, so that wait is bounded through them instead.
+  **Both bounds are enforced by the SERVER, so neither fires when the server is
+  gone.** A failover with queries in flight leaves every socket waiting on a
+  reply that will never come, with no statement timer running anywhere, and all
+  ten connections consumed at once. `keepAlive` is the only thing in this
+  configuration that turns that into an error, which is why it is set and why
+  the classifier also accepts Node socket codes: those are machine-readable in
+  the same way a SQLSTATE is.
 
-  **Idle-in-transaction is safe here only because every transaction in this
-  product does database work alone.** The report pipeline opens its transaction
-  after Gemini and ffmpeg have both finished, and the PDF render is deliberately
-  outside one, so the gaps between statements are plain JavaScript. A new
-  transaction that awaits a subprocess, an upload or a filesystem call would be
-  aborted by this bound, and is the thing not to write.
+  **`connectionTimeoutMillis` is deliberately NOT set**, and that is a decision
+  rather than an omission. pg-pool raises a bare `Error` on that path carrying a
+  third party's English sentence and no code at all, so the runner could only
+  recognise it by matching that sentence, and an unrecognised failure is
+  terminal, which deletes the video. Be precise about what the rest buys: the
+  wait for a connection is bounded only TRANSITIVELY, and a transaction holds
+  its connection across several statements, so the ceiling on one hold is a
+  multiple of the statement bound rather than the bound itself.
+
+  **Idle-in-transaction is NOT safe because transactions here avoid IO, and
+  believing that is the trap.** Three routes in `reports.ts` already do
+  filesystem and sharp work between two statements while holding `FOR UPDATE` on
+  the report and the finding: turning a screenshot, restoring the original, and
+  adopting a chosen frame. What makes the bound safe is the measured size of
+  that gap, 15.7ms for a 1080p frame and 78.2ms for a 12MP photo, roughly three
+  hundred and eighty times under it. The rule for a new transaction is therefore
+  about DURATION, not about whether IO appears: work that can take tens of
+  seconds between two statements belongs outside the transaction rather than
+  behind a raised number. This entry claimed the opposite for one review cycle,
+  which is how a false safety argument gets inherited.
 
   Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
   a zero or a NaN is silently not sent and the server keeps its default of no

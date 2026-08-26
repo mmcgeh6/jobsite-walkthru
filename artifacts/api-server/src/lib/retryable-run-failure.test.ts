@@ -3,6 +3,7 @@ import { GeminiDeadlineError } from "./gemini-errors";
 import {
   isRetryableRunFailure,
   RESOURCE_BOUND_SQLSTATES_FOR_TESTS,
+  DEAD_CONNECTION_CODES_FOR_TESTS,
 } from "./retryable-run-failure";
 
 /**
@@ -72,6 +73,69 @@ describe("isRetryableRunFailure", () => {
     ["an ordinary failure with no code at all", new Error("boom")],
   ])("leaves %s terminal", (_label, err) => {
     expect(isRetryableRunFailure(err)).toBe(false);
+  });
+
+  /**
+   * THE DEAD PEER. Both SQLSTATE bounds are enforced by the server, so a
+   * failover with queries in flight produces no SQLSTATE at all: the socket
+   * errors instead. Without these the video is deleted for the one failure
+   * mode a managed database is most likely to actually have.
+   */
+  it("recognises a connection that died under the query", () => {
+    for (const code of DEAD_CONNECTION_CODES_FOR_TESTS) {
+      const sock = Object.assign(new Error("socket hang up"), { code });
+      expect(isRetryableRunFailure(sock), code).toBe(true);
+      // And wrapped, which is how it arrives through the query builder.
+      expect(
+        isRetryableRunFailure(new Error("Failed query", { cause: sock })),
+        code,
+      ).toBe(true);
+    }
+    expect([...DEAD_CONNECTION_CODES_FOR_TESTS].sort()).toEqual([
+      "ECONNREFUSED",
+      "ECONNRESET",
+      "ENOTFOUND",
+      "EPIPE",
+      "ETIMEDOUT",
+    ]);
+  });
+
+  /**
+   * THE CONTROL THAT MATTERS MOST for the set above. ENOENT is also a Node
+   * error code, it is also thrown by the filesystem, and it means the
+   * walkthrough is already gone. Retrying reproduces it exactly, and keeping
+   * the video would be keeping a file that does not exist. "Any Node code is
+   * infrastructure" would pass every assertion in the test above.
+   */
+  it("leaves a missing file terminal even though it carries a code", () => {
+    expect(DEAD_CONNECTION_CODES_FOR_TESTS.has("ENOENT")).toBe(false);
+    expect(
+      isRetryableRunFailure(
+        Object.assign(new Error("no such file"), { code: "ENOENT" }),
+      ),
+    ).toBe(false);
+  });
+
+  /**
+   * A getter that throws must not escape, because this runs inside the
+   * runner's catch block: an exception here leaves the job row stuck as
+   * `running` with no outcome recorded, which is worse than the failure being
+   * classified.
+   */
+  it("survives an error whose properties throw when read", () => {
+    const hostile = {};
+    Object.defineProperty(hostile, "code", {
+      get() {
+        throw new Error("nope");
+      },
+    });
+    Object.defineProperty(hostile, "cause", {
+      get() {
+        throw new Error("nope");
+      },
+    });
+    expect(() => isRetryableRunFailure(hostile)).not.toThrow();
+    expect(isRetryableRunFailure(hostile)).toBe(false);
   });
 
   it("is not fooled by a value that merely looks like an error", () => {

@@ -1986,8 +1986,10 @@ describe("the beat the timer actually fires", () => {
     let releaseBeat!: () => void;
     returningQueue = [];
     claimReturns = [{ id: 44 }];
-    // A write that never settles, which is what an unbounded query looks like
-    // from here: the pool sets no statement timeout, so it holds a connection.
+    // A write that never settles. The pool bounds a real statement now, so in
+    // production this shape is a database slow enough to sit near that bound
+    // rather than one that hangs for ever; from here the two are the same
+    // thing, which is a write whose promise has not resolved.
     const original = returningQueue;
     void original;
     let held = 0;

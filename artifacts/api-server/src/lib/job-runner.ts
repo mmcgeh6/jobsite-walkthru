@@ -147,6 +147,15 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
  * with the job. Six is ninety seconds, against the "until somebody deploys"
  * this replaces.
  */
+/**
+ * THE POOL'S STATEMENT BOUND IS DERIVED FROM THIS WINDOW, so this constant is
+ * no longer free to move on its own. `STATEMENT_TIMEOUT_MS` in `@workspace/db`
+ * is set so that one statement cannot spend more than two of the six misses
+ * this window allows, and `database-bounds.test.ts` asserts that arithmetic.
+ * Lowering the interval or the multiplier here fails a test in a file an
+ * editor of this line has no reason to open, which is the point of saying so
+ * here.
+ */
 export const HEARTBEAT_STALE_AFTER_MS = 6 * HEARTBEAT_INTERVAL_MS;
 
 /**
@@ -222,12 +231,15 @@ function startHeartbeat(job: ReportJob): () => void {
   let reported = false;
   let warned = false;
 
-  // A beat is a round trip, and nothing here bounds a SLOW one: the pool sets
-  // no statement timeout, so a hung query holds its connection. Without this
-  // guard a database that is merely slow turns forty scheduled beats into
-  // forty concurrent queries against a pool of ten that also serves every
-  // request on this instance, which converts a blip into an outage. Skipping
-  // is already the designed behaviour on the other side of the mechanism:
+  // A beat is a round trip, and this guard is what stops a SLOW database
+  // turning the beat timer into a pile-up. The pool now bounds each statement
+  // at `STATEMENT_TIMEOUT_MS`, so the worst case is no longer unbounded: at
+  // 30 seconds against a 15 second interval a single beat can overlap about
+  // two others, not forty. The guard still earns its place, because two
+  // concurrent beats per run against a pool of ten that also serves every
+  // request on this instance is still a pile-up nobody needs, and the bound
+  // is a ceiling rather than a promise about the common case. Skipping is
+  // already the designed behaviour on the other side of the mechanism:
   // `HEARTBEAT_STALE_AFTER_MS` allows six misses. Same shape as the
   // watchdog's own guard next door.
   let beating = false;
@@ -691,7 +703,14 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // the failure the PM actually feels in the field. (ClickUp 86bba0335)
       logger.error({ err, jobId: job.id }, "Report generation failed");
       captureJobError(err, "report_generation", job.id);
-      // KEEP THE VIDEO WHEN WE GAVE UP ON THE CLOCK RATHER THAN ON THE WORK.
+      // KEEP THE VIDEO WHEN WE GAVE UP AT A BOUND RATHER THAN ON THE WORK.
+      //
+      // THREE WAYS TO REACH HERE, not the two the list below enumerates. The
+      // third is a statement Postgres aborted at the pool's own bound, which
+      // spends its last attempt exactly like a deadline does. The two written
+      // out below are the Gemini-specific ones, kept because each names a
+      // distinct unfairness; the database case shares their conclusion and
+      // needs no separate argument.
       //
       // A deadline reaching the attempt cap lands here, and deleting the video
       // at that point is the exact outcome the budget exists to avoid: a 500MB

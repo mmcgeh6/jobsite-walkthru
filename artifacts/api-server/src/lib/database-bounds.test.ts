@@ -3,6 +3,7 @@ import {
   pool,
   STATEMENT_TIMEOUT_MS,
   IDLE_IN_TRANSACTION_TIMEOUT_MS,
+  KEEPALIVE_INITIAL_DELAY_MS,
 } from "@workspace/db";
 import { HEARTBEAT_STALE_AFTER_MS, HEARTBEAT_INTERVAL_MS } from "./job-runner";
 import { FFMPEG_TIMEOUT_MS } from "./frame-extractor";
@@ -70,16 +71,56 @@ describe("the pool's bounds", () => {
   });
 
   /**
-   * The measured ceiling. The heaviest statement this product issues is the
-   * orphan sweep's keep set, and against real production data it executes in
-   * 2.84ms. The bound is not a bound on slow work, and this pins the headroom
-   * so a future edit cannot quietly turn it into one.
+   * The measured ceiling, per STATEMENT rather than per sweep. The heaviest
+   * single statement measured against real production data is the orphan
+   * sweep's candidate keep set, one DISTINCT scan of the largest table, at
+   * 3.31ms. This pins the headroom so a future edit cannot quietly turn a
+   * stopped-detector into a bound on slow work.
    */
   it("leaves the measured worst case orders of magnitude of headroom", () => {
-    const MEASURED_HEAVIEST_STATEMENT_MS = 2.84;
+    const MEASURED_HEAVIEST_STATEMENT_MS = 3.31;
     expect(
       STATEMENT_TIMEOUT_MS / MEASURED_HEAVIEST_STATEMENT_MS,
     ).toBeGreaterThan(1000);
+  });
+
+  /**
+   * The two bounds are meant to be one number and the comment beside them says
+   * so, but every other check here treats them separately, so a second literal
+   * could drift from the first with this file still green. The ffmpeg bound
+   * already gets this treatment for the same reason.
+   */
+  it("keeps the idle bound equal to the statement bound", () => {
+    expect(IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(STATEMENT_TIMEOUT_MS);
+  });
+
+  /**
+   * THE BOUNDS ABOVE ARE ENFORCED BY THE SERVER, so they enforce nothing when
+   * the server is gone. A failover with queries in flight leaves every socket
+   * waiting on a reply that will never arrive, with no statement timer running
+   * anywhere. `keepAlive` is the only thing in this configuration that turns
+   * that into an error, so its absence would reopen the exact hang the
+   * statement bound was added to close, while every other assertion in this
+   * file still passed.
+   */
+  it("probes a dead peer, because a server-side bound cannot", () => {
+    expect(pool.options.keepAlive).toBe(true);
+    expect(pool.options.keepAliveInitialDelayMillis).toBe(
+      KEEPALIVE_INITIAL_DELAY_MS,
+    );
+    // Well under the statement bound: the probes have to start long before
+    // anything else in this configuration would have noticed.
+    expect(KEEPALIVE_INITIAL_DELAY_MS).toBeLessThan(STATEMENT_TIMEOUT_MS);
+  });
+
+  /**
+   * Stated as an assertion so it is a decision rather than an oversight. The
+   * reasoning is in the pool's own comment: pg-pool's acquisition timeout
+   * raises an error with no code, and the runner treats what it cannot
+   * recognise as terminal, which deletes the walkthrough.
+   */
+  it("leaves connection acquisition unbounded, deliberately", () => {
+    expect(pool.options.connectionTimeoutMillis).toBeFalsy();
   });
 
   /**

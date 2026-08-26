@@ -23,9 +23,13 @@ export const WATCHDOG_INTERVAL_MS = HEARTBEAT_INTERVAL_MS;
 /**
  * How long one pass may hold the lane before later ticks stop waiting for it.
  *
- * It does NOT cancel anything, and calling it a timeout would be a lie: the
- * pool sets no statement deadline, so a hung query keeps running and holds its
- * connection whatever this file does. What it bounds is the SUPPRESSION.
+ * It does NOT cancel anything, and calling it a timeout would still be a lie.
+ * The pool does now bound a single statement, at `STATEMENT_TIMEOUT_MS`, but
+ * that is not what this constant is about: a pass is several statements, and
+ * nothing here cancels the pass or the query it is waiting on. What it bounds
+ * is the SUPPRESSION, which is the lane rather than any one query, so the
+ * mechanism below is unchanged by the pool's bound rather than obsoleted by
+ * it.
  *
  * TWO FAILURES, IN OPPOSITE DIRECTIONS, and two reviewers argued for opposite
  * sides of it. Both are real and neither is the answer on its own:
