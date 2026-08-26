@@ -8,9 +8,27 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const captureJobError = vi.hoisted(() => vi.fn());
 vi.mock("./observability", () => ({ captureJobError }));
 
-const { startJobWatchdog, WATCHDOG_INTERVAL_MS } =
+// PARTIALLY mocked, keeping the real constants. The two functions the watchdog
+// falls back on are replaced so the `??` defaults can be observed; everything
+// else, including `HEARTBEAT_INTERVAL_MS` and `HEARTBEAT_STALE_AFTER_MS`, comes
+// from the real module, because the interval assertions below compare against
+// them and a mocked constant would make those agree with themselves.
+const reconcileSpy = vi.hoisted(() => vi.fn());
+const kickSpy = vi.hoisted(() => vi.fn());
+vi.mock("./job-runner", async () => {
+  const actual =
+    await vi.importActual<typeof import("./job-runner")>("./job-runner");
+  return {
+    ...actual,
+    reconcileInterruptedJobs: reconcileSpy,
+    kickJobRunner: kickSpy,
+  };
+});
+
+const { startJobWatchdog, WATCHDOG_INTERVAL_MS, WATCHDOG_PASS_DEADLINE_MS } =
   await import("./job-watchdog-boot");
-const { HEARTBEAT_INTERVAL_MS } = await import("./job-runner");
+const { HEARTBEAT_INTERVAL_MS, HEARTBEAT_STALE_AFTER_MS } =
+  await import("./job-runner");
 
 interface ArmedTimer {
   fn: () => void;
@@ -20,6 +38,7 @@ interface ArmedTimer {
 
 function harness() {
   const armed: ArmedTimer[] = [];
+  const deadlines: ArmedTimer[] = [];
   const log = { warn: vi.fn(), error: vi.fn() };
   const kick = vi.fn();
   const setIntervalFn = ((fn: () => void, ms?: number) => {
@@ -32,7 +51,17 @@ function harness() {
       },
     };
   }) as unknown as typeof setInterval;
-  return { armed, log, kick, setIntervalFn };
+  const setTimeoutFn = ((fn: () => void, ms?: number) => {
+    const t: ArmedTimer = { fn, ms: ms ?? -1, unrefed: false };
+    deadlines.push(t);
+    return {
+      unref() {
+        t.unrefed = true;
+        return this;
+      },
+    };
+  }) as unknown as typeof setTimeout;
+  return { armed, deadlines, log, kick, setIntervalFn, setTimeoutFn };
 }
 
 const nothing = { recovered: 0, requeued: 0, failed: 0 };
@@ -40,6 +69,9 @@ const settle = () => new Promise((r) => setTimeout(r, 5));
 
 beforeEach(() => {
   captureJobError.mockReset();
+  reconcileSpy.mockReset();
+  reconcileSpy.mockResolvedValue(nothing);
+  kickSpy.mockReset();
 });
 
 describe("starting the report job watchdog", () => {
@@ -55,6 +87,9 @@ describe("starting the report job watchdog", () => {
     // between a row going stale and being reclaimed is bounded by one beat
     // and there is no second number to keep in step with the first.
     expect(WATCHDOG_INTERVAL_MS).toBe(HEARTBEAT_INTERVAL_MS);
+    // And the pass deadline is the staleness window: a pass running longer
+    // than the window it decides on has already decided on expired facts.
+    expect(WATCHDOG_PASS_DEADLINE_MS).toBe(HEARTBEAT_STALE_AFTER_MS);
     // A pending pass must never hold a shutdown open, the same as every other
     // timer this service starts.
     expect(h.armed[0].unrefed).toBe(true);
@@ -193,40 +228,103 @@ describe("starting the report job watchdog", () => {
   });
 });
 
+describe("a pass that never finishes", () => {
+  it("gives the lane back so later ticks still run", async () => {
+    const h = harness();
+    const reconcile = vi.fn().mockImplementation(() => new Promise(() => {}));
+    startJobWatchdog({ ...h, reconcile });
+
+    h.armed[0].fn();
+    await settle();
+    // Suppressed while it is in flight, which is the flag working.
+    h.armed[0].fn();
+    await settle();
+    expect(reconcile).toHaveBeenCalledTimes(1);
+
+    // The deadline is armed on the pass, at the staleness window, unref'd.
+    expect(h.deadlines).toHaveLength(1);
+    expect(h.deadlines[0].ms).toBe(WATCHDOG_PASS_DEADLINE_MS);
+    expect(h.deadlines[0].unrefed).toBe(true);
+
+    h.deadlines[0].fn();
+    await settle();
+    // A hung query holds its own connection whatever this file does; what must
+    // not happen is the FLAG being held, because then a watchdog whose job is
+    // noticing that something stopped stops itself, silently, for the life of
+    // the process.
+    expect(h.log.error).toHaveBeenCalled();
+
+    h.armed[0].fn();
+    await settle();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a late pass clear a later pass's lane", async () => {
+    const h = harness();
+    let releaseFirst!: () => void;
+    const reconcile = vi
+      .fn()
+      .mockImplementationOnce(
+        () => new Promise((r) => (releaseFirst = () => r(nothing))),
+      )
+      .mockImplementation(() => new Promise(() => {}));
+    startJobWatchdog({ ...h, reconcile });
+
+    h.armed[0].fn();
+    await settle();
+    h.deadlines[0].fn(); // the first pass is abandoned
+    await settle();
+    h.armed[0].fn(); // a second pass takes the lane
+    await settle();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+
+    releaseFirst(); // the first pass settles LATE
+    await settle();
+
+    // If its `finally` cleared the shared flag, a third tick would run while
+    // the second pass is still going, which is the overlap the flag exists to
+    // prevent, produced by the mechanism that bounds it.
+    h.armed[0].fn();
+    await settle();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("the watchdog's production wiring", () => {
-  it("reclaims through the real reconcile when nothing is injected", async () => {
-    // Every other test in this file injects all four dependencies, so the `??`
-    // defaults never run: measured, replacing the default reconcile with an
-    // inline no-op left all eight green. That is a watchdog wired to nothing
-    // in production with the suite fully clean, which is the shape this
-    // repository has been caught by before.
-    const armed: ArmedTimer[] = [];
-    const setIntervalFn = ((fn: () => void, ms?: number) => {
-      armed.push({ fn, ms: ms ?? -1, unrefed: false });
-      return { unref: () => undefined };
-    }) as unknown as typeof setInterval;
+  it("resolves its reconcile from the module, not from an injected stub", async () => {
+    // The `??` defaults are otherwise never exercised: every other test here
+    // injects all of them, so measured, replacing the default with an inline
+    // no-op left them all green, which is a watchdog wired to nothing in
+    // production with the suite fully clean.
+    //
+    // It asserts the default RESOLVES rather than executing a real pass. An
+    // earlier version fired the real `reconcileInterruptedJobs` and waited a
+    // fixed 20ms for it to reject. Two things wrong with that, both raised by
+    // review: on any machine where `DATABASE_URL` reaches a real database the
+    // test would run the reclaim's UPDATE statements for real, which is silent
+    // damage to job rows; and a connect attempt that honours a DNS or connect
+    // timeout takes longer than the sleep, so it fails intermittently.
+    const h = harness();
+    startJobWatchdog({
+      setIntervalFn: h.setIntervalFn,
+      setTimeoutFn: h.setTimeoutFn,
+      log: h.log,
+    });
 
-    startJobWatchdog({ setIntervalFn });
+    h.armed[0].fn();
+    await vi.waitFor(() => expect(reconcileSpy).toHaveBeenCalledTimes(1));
+  });
 
-    expect(armed).toHaveLength(1);
-    // Firing it reaches the real `reconcileInterruptedJobs`, which reaches the
-    // real `db`. There is no database here, so the call rejects; the assertion
-    // is that it was ATTEMPTED, which is the wiring. A default that pointed at
-    // nothing would resolve quietly instead.
-    let threw = false;
-    const original = console.error;
-    console.error = () => undefined;
-    try {
-      armed[0].fn();
-      await new Promise((r) => setTimeout(r, 20));
-      threw = captureJobError.mock.calls.length > 0;
-    } finally {
-      console.error = original;
-    }
-    expect(threw).toBe(true);
-    expect(captureJobError).toHaveBeenCalledWith(
-      expect.any(Error),
-      "job_watchdog",
-    );
+  it("resolves its kick from the module too", async () => {
+    const h = harness();
+    reconcileSpy.mockResolvedValueOnce({ ...nothing, requeued: 1 });
+    startJobWatchdog({
+      setIntervalFn: h.setIntervalFn,
+      setTimeoutFn: h.setTimeoutFn,
+      log: h.log,
+    });
+
+    h.armed[0].fn();
+    await vi.waitFor(() => expect(kickSpy).toHaveBeenCalledTimes(1));
   });
 });

@@ -1,5 +1,6 @@
 import {
   HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_STALE_AFTER_MS,
   reconcileInterruptedJobs,
   kickJobRunner,
 } from "./job-runner";
@@ -19,10 +20,35 @@ import { captureJobError } from "./observability";
  */
 export const WATCHDOG_INTERVAL_MS = HEARTBEAT_INTERVAL_MS;
 
+/**
+ * How long one pass may hold the lane before later ticks stop waiting for it.
+ *
+ * It does NOT cancel anything, and calling it a timeout would be a lie: the
+ * pool sets no statement deadline, so a hung query keeps running and holds its
+ * connection whatever this file does. What it bounds is the SUPPRESSION. The
+ * in-flight flag below exists so two passes do not both act, and a pass that
+ * never settles would hold it for the life of the process, so a watchdog whose
+ * whole job is noticing that something stopped would itself stop, silently,
+ * with no log after the first line. That is worse than the overlap the flag
+ * prevents.
+ *
+ * Releasing the lane is safe because a reconcile is safe to run twice: every
+ * write in it is a compare-and-swap that reads its own match count, so the
+ * loser writes nothing and counts nothing, and no pass deletes a file. If
+ * either of those changes, this has to change with it.
+ *
+ * The value is `HEARTBEAT_STALE_AFTER_MS` rather than a number of its own: a
+ * pass that has run longer than the window it is deciding on has already
+ * decided on facts that expired while it worked, so its conclusions are no
+ * more current than a fresh pass's would be.
+ */
+export const WATCHDOG_PASS_DEADLINE_MS = HEARTBEAT_STALE_AFTER_MS;
+
 export interface JobWatchdogDeps {
   reconcile?: typeof reconcileInterruptedJobs;
   kick?: typeof kickJobRunner;
   setIntervalFn?: typeof setInterval;
+  setTimeoutFn?: typeof setTimeout;
   log?: Pick<typeof logger, "warn" | "error">;
 }
 
@@ -66,6 +92,7 @@ export function startJobWatchdog(deps: JobWatchdogDeps = {}): void {
   const reconcile = deps.reconcile ?? reconcileInterruptedJobs;
   const kick = deps.kick ?? kickJobRunner;
   const schedule = deps.setIntervalFn ?? setInterval;
+  const delay = deps.setTimeoutFn ?? setTimeout;
   const log = deps.log ?? logger;
 
   // A pass is two round trips and a loop over what it found, so it can outlive
@@ -81,6 +108,27 @@ export function startJobWatchdog(deps: JobWatchdogDeps = {}): void {
       return;
     }
     inFlight = true;
+    // Released by whichever comes first, the pass or the deadline, and only
+    // once. Without the guard a pass settling after its deadline would clear a
+    // flag a LATER pass had set, so two really would run together.
+    let lane = true;
+    const release = (): void => {
+      if (!lane) return;
+      lane = false;
+      inFlight = false;
+    };
+    const abandon = delay(() => {
+      if (!lane) return;
+      log.error(
+        {},
+        "a report job watchdog pass has not finished; letting the next tick run anyway",
+      );
+      release();
+    }, WATCHDOG_PASS_DEADLINE_MS);
+    if (typeof abandon === "object" && abandon !== null && "unref" in abandon) {
+      (abandon as { unref: () => void }).unref();
+    }
+
     void reconcile()
       .then(({ recovered, requeued, failed }) => {
         if (recovered || requeued || failed) {
@@ -102,7 +150,8 @@ export function startJobWatchdog(deps: JobWatchdogDeps = {}): void {
         captureJobError(err, "job_watchdog");
       })
       .finally(() => {
-        inFlight = false;
+        clearTimeout(abandon as ReturnType<typeof setTimeout>);
+        release();
       });
   };
 
