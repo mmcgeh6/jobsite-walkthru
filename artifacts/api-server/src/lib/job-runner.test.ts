@@ -394,7 +394,7 @@ describe("the runner, when the database aborts a statement at its bound", () => 
    * infrastructure one mechanically and the guess was being made where being
    * wrong destroys a walkthrough. The reclaimer bounds the cost instead.
    */
-  it("still refuses to retry when the wrapped code is a data failure", async () => {
+  it("gives up at the cap and frees the file when the code is a data failure", async () => {
     const queued = job({ id: 45, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -415,10 +415,10 @@ describe("the runner, when the database aborts a statement at its bound", () => 
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
-    // since nothing can name a data failure mechanically; the reclaimer bounds
-    // the cost on a timer instead.
-    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    // FREED. At the cap nothing will read this video again, and an error we
+    // cannot name might be the disk itself, which is exactly when holding
+    // 500MB hurts. A failure we CAN name keeps its file (the tests above).
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
   });
 });
 
@@ -550,7 +550,7 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // (see "marks a job succeeded"), plus the reclaimer now running on a timer
   // rather than only at boot. Those two are what bound the disk; this one
   // bounds the retries.
-  it("still refuses to retry when the terminal failure is not a deadline", async () => {
+  it("gives up at the cap and frees the file when it is not a bound", async () => {
     const queued = job({ id: 21, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -567,10 +567,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
-    // since nothing can name a data failure mechanically; the reclaimer bounds
-    // the cost on a timer instead.
-    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    // FREED. At the cap nothing will read this video again, and an error we
+    // cannot name might be the disk itself, which is exactly when holding
+    // 500MB hurts. A failure we CAN name keeps its file (the tests above).
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
   });
 
   // THE COMPARE-AND-SWAP, not just the values. Two mutants survived the first
@@ -711,7 +711,19 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // Only THIS error retries. Everything else here is terminal, and a
   // classifier that widened to any error would turn every genuine failure into
   // two runs of a one-at-a-time queue and leave a video on the disk for ever.
-  it("does not retry any other failure", async () => {
+  /**
+   * THE POLICY INVERTED, and this test is where it is stated.
+   *
+   * It used to assert that a failure the runner could not NAME was terminal at
+   * once, spending no retry. That was the wrong shape: an empty response from
+   * the analysis and a connection that died under a query are both plain
+   * errors with no code, so the condition could not tell a broken report from
+   * a blip, and it resolved every blip by deleting the walkthrough.
+   *
+   * Under the cap the answer is now retry. What bounds it is the cap itself,
+   * which the test below drives.
+   */
+  it("retries a failure it cannot name, rather than ending it at once", async () => {
     const queued = job({ id: 4 });
     const claimed = { ...queued, status: "running", attempts: 1 };
     selectResults = [[queued], []];
@@ -723,12 +735,11 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     kickJobRunner();
     await settle();
 
-    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
-    const terminal = updates.find((u) => u.values.status === "failed");
-    expect(terminal).toBeDefined();
-    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
-    // since nothing can name a data failure mechanically; the reclaimer bounds
-    // the cost on a timer instead.
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // Kept while a retry is actually pending, which is the only state in which
+    // a kept file has a consumer.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
@@ -806,10 +817,14 @@ describe("the runner, finishing a job", () => {
     expect(fs.existsSync(queued.videoPath)).toBe(false);
   });
 
-  it("marks a job failed without leaking the real error, and keeps the video", async () => {
-    const queued = job({ id: 2 });
+  // AT THE CAP, because that is the only way to reach a terminal row now: a
+  // failure under the cap is retried whatever it is.
+  it("marks a job failed without leaking the real error, and frees the video", async () => {
+    const queued = job({ id: 2, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     selectResults = [[queued], []];
-    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    claimReturns = [
+      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS },
+    ];
     runReportPipeline.mockRejectedValue(
       new Error("connect ECONNREFUSED 10.0.0.5:5432 while calling gemini"),
     );
@@ -827,10 +842,7 @@ describe("the runner, finishing a job", () => {
     expect(message).not.toContain("gemini");
     expect(message.length).toBeGreaterThan(0);
 
-    // KEPT. A terminal failure no longer discards, because nothing can tell a
-    // data failure from an infrastructure one mechanically. The success path
-    // above still discards, and that is what keeps this from being a leak.
-    expect(fs.existsSync(queued.videoPath)).toBe(true);
+    expect(fs.existsSync(queued.videoPath)).toBe(false);
   });
 
   it("counts the attempt when it claims the job, not when it finishes", async () => {
@@ -1092,6 +1104,51 @@ describe("the orphaned video sweep", () => {
   beforeEach(() => {
     fs.rmSync(videosDir, { recursive: true, force: true });
     fs.mkdirSync(videosDir, { recursive: true });
+  });
+
+  /**
+   * THE KEEP SET'S OWN CONDITION, pinned as rendered SQL rather than trusted.
+   *
+   * This is the load-bearing half of the argument that a kept walkthrough
+   * costs bounded disk, and it was free to move in BOTH directions. Measured
+   * against the whole api-server suite before this existed: adding "failed" to
+   * the list passed 1876 of 1876, and so did dropping "queued". The first makes
+   * every kept file permanent and collapses the bound entirely; the second
+   * deletes a live upload out from under a job that is waiting to run.
+   *
+   * The fixtures below feed `selectResults` straight into the recording fake,
+   * so they never look at the WHERE at all. Same shape as the reclaim's own
+   * SELECT test above, and for the same reason: pinning the behaviour of a
+   * statement nobody asserts is pinning the fixture.
+   */
+  it("asks for exactly the two statuses whose videos must survive", async () => {
+    selectResults = [[]];
+
+    await sweepOrphanedVideos();
+
+    expect(selectWheres).toHaveLength(1);
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      selectWheres[0] as never,
+    );
+    expect(text).toBe('"report_jobs"."status" in ($1, $2)');
+    expect(params).toEqual(["queued", "running"]);
+  });
+
+  /**
+   * And the outcome that condition exists to produce, which nothing proved
+   * either: a report that has finished failing gets its walkthrough back.
+   * Without this the sweep could be asking the right question and keeping the
+   * answer, and every other test here would still pass.
+   */
+  it("reclaims the video of a job that has finished failing", async () => {
+    const failed = aged("failed-job.mov");
+    // The keep set is what the query RETURNS, and a `failed` row is outside it.
+    selectResults = [[]];
+
+    const removed = await sweepOrphanedVideos();
+
+    expect(fs.existsSync(failed)).toBe(false);
+    expect(removed).toBe(1);
   });
 
   it("removes a video that no unfinished job refers to", async () => {

@@ -697,7 +697,30 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // so every report queued behind it waits with it. `retryable-run-failure.ts`
     // is what recognises that case, and it has to read the SQLSTATE through
     // drizzle's wrapper to do it.
-    if (isRetryableRunFailure(err) && canRetryJob(job.attempts)) {
+    // RETRY WHAT WE CANNOT NAME, rather than ending it on the first failure.
+    //
+    // This used to require RECOGNISING the failure, and that was the wrong
+    // shape rather than the wrong list. Both populations arrive as plain
+    // errors with no code: an empty response from the analysis and a
+    // connection that died under a query are indistinguishable mechanically.
+    // So an infrastructure blip went terminal on attempt ONE, spending no
+    // retry at all, and terminal deletes a 500MB walkthrough that cannot be
+    // re-filmed and has no retry control anywhere in the product.
+    //
+    // The two ways to be wrong are not comparable, which is what settles it.
+    // Retrying something genuinely broken costs one more attempt and one more
+    // analysis call, bounded by `MAX_REPORT_JOB_ATTEMPTS` and spaced by
+    // `RETRY_BACKOFF_MS`. Not retrying something recoverable costs the project
+    // manager another upload from a jobsite over cellular.
+    //
+    // THE CAP IS WHERE THIS STOPS, and that is what keeps it from becoming a
+    // hoard. At the cap the row goes `failed` and the video is discarded
+    // exactly as before, so a report that cannot succeed still frees its file.
+    // That matters most in the case where the disk is the thing failing: a run
+    // that ran out of space sheds its 500MB rather than holding it. A version
+    // that kept the file at the cap was built first and was worse on precisely
+    // that case, which is the one where holding hurts.
+    if (canRetryJob(job.attempts)) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
@@ -788,7 +811,23 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // builds from `queued` and `running`, so the file goes on the next pass
       // once it is older than the grace. That is a real bound now; before the
       // timer existed it was "until somebody deploys".
-      outcome = { error: GENERIC_FAILURE, keepVideo: true };
+      // AT THE CAP THE FILE GOES, and the deadline is the one exception.
+      //
+      // Reaching here means every attempt is spent, so nothing will read this
+      // video again: the reclaim looks only at `running` rows and there is no
+      // retry control in the product. Keeping it would be a hoard rather than
+      // caution, and the concrete case is a run that failed because the disk
+      // was full, which needs its 500MB back rather than held for hours.
+      //
+      // A failure we can NAME keeps its file, and that split is the point.
+      // The deadline and the statement bound are both ways the LAST attempt
+      // dies unfairly, and neither says anything about the work, so the upload
+      // survives them. Anything we cannot name might be the disk itself, which
+      // is the case where holding 500MB is actively harmful, so it goes.
+      outcome = {
+        error: GENERIC_FAILURE,
+        keepVideo: isRetryableRunFailure(err),
+      };
     }
   }
 
@@ -817,11 +856,10 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // requeue path. Keeping the video is the point of that path, so the decision
   // is written where a reader looks for it.
   //
-  // `keepVideo` is the second way to reach that same decision, and it is now
-  // set for EVERY terminal failure, for the reason written at the branch that
-  // sets it. A SUCCESSFUL run still discards, which is the line that stops
-  // this becoming a disk leak: the file is removed the moment it has produced
-  // a report, and only a failure leaves one behind for the sweep.
+  // `keepVideo` is the second way to reach that same decision, and it is set
+  // only where a deadline ended the last attempt. A successful run still
+  // discards, which is what stops this becoming a disk leak dressed as
+  // caution.
   const keepVideo = "keepVideo" in outcome && outcome.keepVideo === true;
   if (!("requeue" in outcome) && !keepVideo) discardVideo(job);
 }

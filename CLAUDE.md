@@ -966,38 +966,54 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
   not affected by any of this, which is what keeps a long migration legal.
 
-- **A terminal report keeps its walkthrough now, and the reclaimer is what
-  makes that safe.** `job-runner.ts` used to keep the uploaded video only for a
-  failure it could NAME, and that condition was the wrong SHAPE rather than the
-  wrong list: Gemini's data failures are `new Error("Empty response from
-Gemini")` and a dead connection is `new Error("Connection terminated
-unexpectedly")`, so nothing distinguishes them mechanically. Any list
-  deciding between them is a guess, made where being wrong destroys a 500MB
-  upload that cannot be re-filmed and has no retry control in the product.
+- **A failure the runner cannot NAME is now retried rather than ended, and the
+  cap is what bounds it.** The requeue used to require recognising the error,
+  and that was the wrong shape rather than the wrong list: Gemini's data
+  failures are `new Error("Empty response from Gemini")` and a dead connection
+  is `new Error("Connection terminated unexpectedly")`, both plain errors with
+  no code. So a blip went terminal on attempt ONE, spending no retry, and
+  terminal deletes a 500MB walkthrough with no retry control in the product.
 
-  **The two errors are not comparable, which is what settles it.** Keeping dead
-  weight costs disk for at most `KEPT_VIDEO_CEILING_MS`. Deleting something
-  recoverable costs a project manager another upload from a jobsite.
+  **At the cap the file goes, unless the failure has a name.** A deadline or a
+  statement bound keeps its upload, because both are ways the last attempt dies
+  unfairly. Anything unnamed is discarded, and the case that decides it is a run
+  that failed because the DISK was full: holding its 500MB is exactly wrong
+  then. A version that kept the file at the cap regardless was built first and
+  was worse on that case.
 
-  **What stops it being a leak is NOT that branch.** It is the success path,
-  which still discards the moment a report exists, plus the reclaimer running on
-  a timer. Both are pinned by tests, and both were mutation-checked: reverting
-  the keep, deleting the success-path discard, and un-scheduling the sweep each
-  go red.
+  **The reclaimer runs hourly now, not only at boot** (`video-sweep-boot.ts`),
+  and the claim it replaces was false. A comment promised reclamation "within
+  `VIDEO_SWEEP_GRACE_MS`"; the grace only stops a pass deleting a file younger
+  than an hour, so with the pass running at boot alone what actually bounded a
+  kept video was the next deploy. Read such a bound as interval PLUS grace, and
+  check that something schedules the interval.
 
-  **The claim that the grace period bounded this was false**, and it sat in a
-  comment for a card and a half. `VIDEO_SWEEP_GRACE_MS` only stops a pass
-  deleting a file younger than an hour; with the pass running at boot alone,
-  what actually bounded a kept video was the next deploy. Read a bound as the
-  interval PLUS the grace, and check that something schedules the interval.
+  **Its keep set is `queued` + `running`, and both directions are pinned now.**
+  Adding `failed` makes every kept file permanent; dropping `queued` deletes a
+  live upload out from under a waiting job. Measured before the guard existed:
+  each mutation passed all 1876 api-server tests, because the sweep's fixtures
+  feed the recording fake and never look at the WHERE. The rendered SQL is
+  asserted instead.
 
-  **`query_timeout` became safe to add at the same moment, and only then.** It
-  is the one bound here that fires when the server is gone, since
-  `statement_timeout` is enforced by a backend that is no longer there. `pg`
-  raises a bare `Error("Query read timeout")` with no code, so the runner cannot
-  name it, and before terminal stopped meaning discarded that would have traded
-  an indefinite hang for deleted client media. It is set ABOVE the server bound
-  so the recognisable SQLSTATE wins whenever an answer is coming at all.
+  **`startVideoSweep` is armed BEFORE the boot chain, and that placement is
+  load-bearing.** Inside the reconcile's `.then()` a rejection took the `.catch`
+  and the timer was never started, silently restoring boot-only reclamation.
+  It is registered in `boot-wiring.test.ts`'s `REQUIRED` list, which is where a
+  new background mechanism belongs.
+
+  **That scan strips comments first, and it did not always.** A commented-out
+  call read identically to a live one, so `// startVideoSweep();` passed all
+  1876 tests and typecheck over a build where the mechanism never started, and
+  a commit in this branch's own history shipped exactly that. Deleting the call
+  outright WAS caught, which is what made the hole hard to notice.
+
+  **Three client-side bounds have now been built and removed here**, each
+  because its failure was worse than the wait: `idle_in_transaction_session_timeout`
+  kills the process, `keepAlive` does not fire on a socket with data
+  outstanding, and `query_timeout` returns a client with an abandoned in-flight
+  query to the shared pool, because the query builder releases a transaction's
+  client without an error and pg-pool destroys only on one. The failover hang
+  is still open, and closing it means changing how a transaction releases.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces

@@ -50,10 +50,36 @@ const REQUIRED = [
   ["reconcileInterruptedJobs", "nothing recovers a job a restart interrupted"],
   ["sweepOrphanedVideos", "an orphaned upload is never freed from the disk"],
   ["kickJobRunner", "a requeued job sits queued with nothing to claim it"],
+  [
+    "startVideoSweep",
+    "a walkthrough kept by a failed job waits for the next deploy to be reclaimed",
+  ],
 ] as const;
 
+/**
+ * Removes comments before anything is matched, and this is not tidiness.
+ *
+ * Every check below is a substring or a regex over source, and a commented-out
+ * call reads identically to a live one. Measured: with the only
+ * `startVideoSweep()` call turned into `// startVideoSweep();`, all 1876 tests
+ * in this package passed, typecheck included, over a build where that
+ * mechanism never started. Deleting the call outright WAS caught, so the scan
+ * was not hollow, only comment-blind, which is the harder version to notice.
+ *
+ * Deliberately crude. It does not need to parse TypeScript, only to stop a
+ * comment satisfying a call check, and the assertion below that the stripped
+ * text is still substantial is what stops a stripper that eats everything from
+ * reporting the same green as one that works.
+ */
+function withoutComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+}
+
 describe("the background work index.ts starts", () => {
-  const source = fs.readFileSync(INDEX, "utf8");
+  const raw = fs.readFileSync(INDEX, "utf8");
+  const source = withoutComments(raw);
 
   it("reads a file with something in it", () => {
     // Fail open. A scan of an empty string finds no violations and reports the
@@ -61,6 +87,32 @@ describe("the background work index.ts starts", () => {
     // guarding after a move or a rename.
     expect(REQUIRED.length).toBeGreaterThan(0);
     expect(source.length).toBeGreaterThan(500);
+    // The stripper has to leave the code behind, not just the comments. One
+    // that ate everything would report the same clean result as one that
+    // worked, which is the failure this whole block exists to refuse.
+    expect(source).toContain("reconcileInterruptedJobs");
+    expect(source.length).toBeLessThan(raw.length);
+  });
+
+  /**
+   * ORDERING, which the list above cannot express and which one of these calls
+   * genuinely depends on.
+   *
+   * `startVideoSweep` must be armed BEFORE the reconcile chain. It sat inside
+   * that chain's success handler first, so a reconcile that rejected took the
+   * catch and the timer was never started, silently restoring the boot-only
+   * reclamation this repository spent a card removing. The immediate pass has
+   * the opposite requirement and must stay after the reconcile, so a job put
+   * back in `queued` has its video protected before anything sweeps.
+   */
+  it("arms the repeating video sweep before the chain that can reject", () => {
+    const armedAt = source.indexOf("startVideoSweep(");
+    const chainAt = source.indexOf("reconcileInterruptedJobs(");
+    const immediatePassAt = source.indexOf("sweepOrphanedVideos(");
+    expect(armedAt).toBeGreaterThan(-1);
+    expect(chainAt).toBeGreaterThan(-1);
+    expect(armedAt).toBeLessThan(chainAt);
+    expect(immediatePassAt).toBeGreaterThan(chainAt);
   });
 
   for (const [fn, cost] of REQUIRED) {

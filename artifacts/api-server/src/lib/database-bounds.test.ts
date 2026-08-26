@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pool, STATEMENT_TIMEOUT_MS, QUERY_TIMEOUT_MS } from "@workspace/db";
+import { pool, STATEMENT_TIMEOUT_MS } from "@workspace/db";
 import { HEARTBEAT_STALE_AFTER_MS, HEARTBEAT_INTERVAL_MS } from "./job-runner";
 import { FFMPEG_TIMEOUT_MS } from "./frame-extractor";
 
@@ -36,18 +36,12 @@ describe("the pool's bounds", () => {
     expect(pool.options.idle_in_transaction_session_timeout).toBeUndefined();
     expect(pool.options.connectionTimeoutMillis).toBeFalsy();
     expect(pool.options.keepAlive).toBeFalsy();
-  });
-
-  /**
-   * THE CLIENT-SIDE COMPANION, and the ORDER is the design rather than a
-   * detail. The server bound answers with a SQLSTATE the runner recognises and
-   * turns into a requeue; this one raises an error with no code. Setting it
-   * BELOW would make the unrecognisable failure the common one, so the whole
-   * value of the pair is in the gap.
-   */
-  it("lets the server answer first, and only fires when none is coming", () => {
-    expect(pool.options.query_timeout).toBe(QUERY_TIMEOUT_MS);
-    expect(QUERY_TIMEOUT_MS).toBeGreaterThan(STATEMENT_TIMEOUT_MS);
+    // `query_timeout` is the third to be built and removed. It is the only
+    // knob that fires when the server is gone, and it returns a client with an
+    // abandoned in-flight query to the shared pool, because the query builder
+    // releases a transaction's client without an error and pg-pool destroys
+    // only on one. The pool's comment carries the trace.
+    expect(pool.options.query_timeout).toBeFalsy();
   });
 
   /**

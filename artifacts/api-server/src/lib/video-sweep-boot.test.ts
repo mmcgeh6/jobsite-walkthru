@@ -4,7 +4,6 @@ import {
   VIDEO_SWEEP_INTERVAL_MS,
   KEPT_VIDEO_CEILING_MS,
 } from "./video-sweep-boot";
-import { VIDEO_SWEEP_GRACE_MS } from "./job-runner";
 
 const log = () => ({ warn: vi.fn(), error: vi.fn() });
 
@@ -136,9 +135,11 @@ describe("the repeating video reclaimer", () => {
    * than restated, so it moves if either does.
    */
   it("bounds a kept walkthrough by the interval plus the grace", () => {
-    expect(KEPT_VIDEO_CEILING_MS).toBe(
-      VIDEO_SWEEP_INTERVAL_MS + VIDEO_SWEEP_GRACE_MS,
-    );
+    // The `toBe(interval + grace)` line that was here restated the constant's
+    // own definition and could not fail for any change to either input. What
+    // carries this test is the absolute bound below, which does kill a raised
+    // interval.
+    //
     // Hours, not days. The number that matters to a 10GB disk holding files of
     // up to 500MB is the order of magnitude, so that is what is pinned.
     expect(KEPT_VIDEO_CEILING_MS).toBeLessThanOrEqual(4 * 60 * 60 * 1000);

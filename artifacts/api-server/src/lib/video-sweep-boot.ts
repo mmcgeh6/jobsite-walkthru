@@ -80,6 +80,15 @@ export function startVideoSweep(deps: VideoSweepBootDeps = {}): void {
   }
 }
 
-/** Exported so a test can compare rather than restate the ceiling. */
+/**
+ * The ceiling on a kept walkthrough, and it has NO production caller.
+ *
+ * It exists so the bound can be asserted somewhere rather than living only in
+ * prose, and it is said out loud because an exported constant nothing reads is
+ * otherwise the kind of thing a later reader deletes as dead. What it bounds
+ * is real: `job-runner.ts` keeps the file for a failure it can name, and this
+ * is how long that file can sit before a pass is guaranteed to have looked
+ * at it.
+ */
 export const KEPT_VIDEO_CEILING_MS =
   VIDEO_SWEEP_INTERVAL_MS + VIDEO_SWEEP_GRACE_MS;
