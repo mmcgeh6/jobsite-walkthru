@@ -1345,6 +1345,25 @@ describe("the heartbeat that says a run is still here", () => {
     expect(logger.error).not.toHaveBeenCalled();
   });
 
+  it("hands the run token to the pipeline, so its own stamp can refuse", async () => {
+    const queued = job({ id: 45 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    // The pipeline's stamp of `report_id` is the fifth writer of a job row and
+    // the only one in another file. Its own suite proves it USES the token;
+    // nothing proved this call site still sends one, and measured, replacing
+    // it with undefined left both files green while the guard fell back to
+    // matching on the id alone. That is the whole defect, restored, with the
+    // test that exists for it still passing.
+    expect(runReportPipeline).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: 45, jobAttempts: 1 }),
+    );
+  });
+
   it("stamps a claimed row so the window between the claim and the first beat belongs to somebody", async () => {
     const queued = job({ id: 20 });
     selectResults = [[queued], []];
