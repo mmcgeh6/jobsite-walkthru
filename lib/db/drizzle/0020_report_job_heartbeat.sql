@@ -1,0 +1,21 @@
+ALTER TABLE "report_jobs" ADD COLUMN "heartbeat_at" timestamp;--> statement-breakpoint
+-- Grant every row that is running RIGHT NOW one grace period.
+--
+-- Migrations run before the new image goes live, so at this instant the OLD
+-- image is still working on whatever is `running` and it will never write a
+-- heartbeat. Without this line those rows reach the new image's first watchdog
+-- pass as nulls, which this column defines as reclaimable, and the new process
+-- requeues a job the old one is still running: two processes on one video, on
+-- the one deploy that adds the column. One stamp buys them the stale window,
+-- by which time the old image is gone and the reclaim is correct.
+--
+-- `AT TIME ZONE 'UTC'` is load-bearing, not decoration. The column is a naive
+-- `timestamp` and every other write to it is a JavaScript Date, which drizzle
+-- sends as UTC. A bare `now()` is rendered in the SESSION timezone, and this
+-- client is in Houston, so on a session that is not UTC these rows would land
+-- five or six hours in the past and be reclaimed by the first pass instead of
+-- being protected from it. That is the exact defect this statement exists to
+-- prevent, arriving through the statement meant to prevent it.
+--
+-- To undo: ALTER TABLE "report_jobs" DROP COLUMN "heartbeat_at";
+UPDATE "report_jobs" SET "heartbeat_at" = (now() AT TIME ZONE 'UTC') WHERE "status" = 'running';

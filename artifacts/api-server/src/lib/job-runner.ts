@@ -119,6 +119,151 @@ export function cancelScheduledWakeForTests(): void {
 }
 
 /**
+ * How often a run says it is still there.
+ *
+ * The only thing this number trades off is how quickly an abandoned row is
+ * noticed against how many writes an ordinary run costs. Concurrency is one,
+ * so at fifteen seconds a report that takes the worst measured 110s spends
+ * seven single-row updates on saying so, which is nothing next to the ffmpeg
+ * and Gemini work happening beside it.
+ */
+export const HEARTBEAT_INTERVAL_MS = 15_000;
+
+/**
+ * How long a `running` row may go unheard from before it is reclaimed.
+ *
+ * DERIVED FROM THE HEARTBEAT, not from how long a stage should take, and that
+ * distinction is the card's second acceptance criterion rather than a
+ * preference. A constant naming a stage's expected duration would have to be
+ * guessed, would be wrong for a 30 second walkthrough and a 300MB one at the
+ * same time, and would abandon work that was progressing perfectly well. Six
+ * consecutive missed beats is a statement about this mechanism, which is
+ * measurable, and it means the same thing for every video.
+ *
+ * Six rather than two or three because a miss is not evidence on its own. The
+ * write is a database round trip on a box that also renders PDFs
+ * synchronously, so one beat can be late for reasons that have nothing to do
+ * with the job. Six is ninety seconds, against the "until somebody deploys"
+ * this replaces.
+ */
+export const HEARTBEAT_STALE_AFTER_MS = 6 * HEARTBEAT_INTERVAL_MS;
+
+/**
+ * The rows a run of THIS job may write: the row, still running, same attempt.
+ *
+ * ONE PREDICATE FOR EVERY WRITER, because the guarantee is one: only the run
+ * that claimed a row may change it. `attempts` is the run token, which it can
+ * be because the claim increments it in the same compare-and-swap that takes
+ * the row, so no two runs of one job ever carry the same value.
+ *
+ * What it defends against is a deploy, which overlaps two processes on
+ * purpose. The old image is inside `runJob` while the new one boots,
+ * reconciles the row and claims it as attempt N+1; the old image then finishes
+ * and writes its outcome. Before this, `writeTerminalState` and `setStage`
+ * matched on the id alone, so the old process would mark the NEW run succeeded
+ * or failed, stamp its own report id over a run that had not produced one yet,
+ * and let `discardVideo` delete a video the new run is reading. `requeueForRetry`
+ * already carried the guard; it was the only writer that did.
+ *
+ * A write that matches nothing is not an error to swallow. It is the report
+ * that this process no longer owns the row, and every caller here treats it
+ * that way.
+ */
+function ownedByThisRun(job: Pick<ReportJob, "id" | "attempts">) {
+  return and(
+    eq(reportJobsTable.id, job.id),
+    eq(reportJobsTable.status, "running"),
+    eq(reportJobsTable.attempts, job.attempts),
+  );
+}
+
+/**
+ * Say, repeatedly, that this run is still here, until it is not.
+ *
+ * The returned function stops the timer and must be called on EVERY exit from
+ * the run, which is why the caller puts it in a `finally`. That is what makes
+ * the column mean what its schema comment says: heartbeat fresh exactly while
+ * some process is inside `runJob` for this row. A timer that outlived a
+ * finished run would keep a dead row looking alive for ever, which is the
+ * failure this whole mechanism exists to end, reintroduced by its own
+ * instrument.
+ *
+ * IT DOES NOT BOUND THE WORK, and reading it as a watchdog over the pipeline
+ * is the mistake to avoid. A hung Gemini call leaves this process perfectly
+ * able to write a heartbeat, so the row stays fresh and nothing reclaims it.
+ * That case is bounded by `ANALYSIS_TIMEOUT_MS` instead, which already ships.
+ * What a heartbeat detects is an OWNERLESS row, and the two ways to get one
+ * are a process that died and a run that returned without writing a terminal
+ * state, the second of which is reachable right here: the finalise catch below
+ * deliberately leaves the row `running` when its outcome could not be
+ * recorded, and before this that row waited for a deploy.
+ *
+ * A failure to write is logged once and the timer carries on. A single missed
+ * beat is not evidence of anything, and `HEARTBEAT_STALE_AFTER_MS` allows six.
+ * A LOST row is different and is reported: it means another process has taken
+ * this job, so this run's own terminal write is going to match nothing too.
+ */
+function startHeartbeat(job: ReportJob): () => void {
+  // Reported once per run, not once per beat: a lost row stays lost, and a
+  // line every fifteen seconds for the rest of a ten minute pipeline is how
+  // the one that matters gets scrolled past.
+  let reported = false;
+
+  const beat = (): void => {
+    void writeHeartbeat(job).then((owned) => {
+      if (owned || reported) return;
+      reported = true;
+      logger.error(
+        { jobId: job.id, attempt: job.attempts },
+        "this job is no longer ours; another process has taken it and our result will be discarded",
+      );
+    });
+  };
+
+  // unref'd for the same reason as every other timer here: a beat pending
+  // during a shutdown must not hold the process open.
+  const timer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
+  timer.unref();
+
+  return () => clearInterval(timer);
+}
+
+/**
+ * One beat. Answers whether this run still owns the row.
+ *
+ * Separate from the timer so both halves can be checked, because they fail
+ * differently and neither failure is visible through the other. A beat with
+ * the wrong WHERE writes a heartbeat onto somebody else's run, which is worse
+ * than not writing one at all; a timer that never fires, or one the run
+ * forgets to stop, leaves the column saying the opposite of what it means. A
+ * test driving only the timer would accept any payload, and one driving only
+ * the payload would accept a timer that never ran.
+ *
+ * `false` is a fact, not an error: the row moved on and this run has lost it.
+ * A thrown database error is a different thing and is swallowed here, because
+ * `HEARTBEAT_STALE_AFTER_MS` already allows six misses and failing the PM's
+ * report over one of them would be the mechanism doing more damage than the
+ * problem it watches for.
+ */
+export async function writeHeartbeat(
+  job: Pick<ReportJob, "id" | "attempts">,
+): Promise<boolean> {
+  try {
+    const rows = await db
+      .update(reportJobsTable)
+      .set({ heartbeatAt: new Date() })
+      .where(ownedByThisRun(job))
+      .returning({ id: reportJobsTable.id });
+    return rows.length > 0;
+  } catch (err) {
+    logger.warn({ err, jobId: job.id }, "could not record a job heartbeat");
+    // Not "we still own it", but the only answer that does not trigger the
+    // caller's lost-row report on a blip. The caller only ever acts on false.
+    return true;
+  }
+}
+
+/**
  * A video younger than this is left alone by the startup sweep.
  *
  * The sweep runs after the server is already listening, so an upload could in
@@ -376,6 +521,16 @@ async function claimNextJob(): Promise<ClaimResult> {
       // Counted at claim time, not at failure time, because the failure we are
       // counting is a crash, and a crashed process does not get to write a row.
       attempts: candidate.attempts + 1,
+      // STAMPED HERE, not left to the first beat. The heartbeat timer does not
+      // fire until `HEARTBEAT_INTERVAL_MS` has passed, so a row claimed with
+      // the value it happened to be carrying is unowned-looking for that whole
+      // window: null for a first run, and for a re-run the stale value written
+      // by the run that was just abandoned. Either one is what
+      // `reclaimableRunning` matches, so a watchdog pass landing in the gap
+      // would requeue a job that had just started, and the two processes on
+      // one video that this column exists to prevent would be produced by the
+      // claim that is meant to prevent them.
+      heartbeatAt: now,
       updatedAt: now,
     })
     .where(
@@ -400,6 +555,20 @@ async function runJob(job: ReportJob): Promise<void> {
     "Starting report generation",
   );
 
+  // Before the first await, and stopped in the `finally` below whatever
+  // happens. Both halves matter: started late, the window between the claim
+  // and the first beat belongs to nobody; stopped anywhere but a `finally`, a
+  // throw on any of the paths below leaves a timer telling the watchdog that
+  // an abandoned row is alive.
+  const stopHeartbeat = startHeartbeat(job);
+  try {
+    await runJobInner(job);
+  } finally {
+    stopHeartbeat();
+  }
+}
+
+async function runJobInner(job: ReportJob): Promise<void> {
   let outcome:
     | { reportId: number }
     | { error: string; keepVideo?: boolean }
@@ -415,7 +584,7 @@ async function runJob(job: ReportJob): Promise<void> {
       // Stamped onto the job inside the report's own transaction, so a restart
       // can never see a committed report next to a job that looks unstarted.
       jobId: job.id,
-      onStage: (stage) => setStage(job.id, stage),
+      onStage: (stage) => setStage(job, stage),
     });
     outcome = { reportId };
   } catch (err) {
@@ -505,7 +674,7 @@ async function runJob(job: ReportJob): Promise<void> {
 
   try {
     if ("requeue" in outcome) await requeueForRetry(job);
-    else await writeTerminalState(job.id, outcome);
+    else await writeTerminalState(job, outcome);
   } catch (err) {
     // The work is done but we could not record it. Leaving the row as `running`
     // is the safe failure: the boot reconcile promotes a running job that has a
@@ -541,9 +710,21 @@ async function runJob(job: ReportJob): Promise<void> {
  * The realistic failure here is a brief database blip, and the consequence of
  * giving up on the first one is a job that reads as in-progress forever to the
  * PM watching it.
+ *
+ * GUARDED ON THE RUN, and this is the writer the card names. Matching on the
+ * id alone meant a run the watchdog or the boot reconcile had already given up
+ * on could still land its outcome on somebody else's attempt: a terminal
+ * status over a run that is mid-pipeline, a report id stamped on a row that
+ * has not produced one, and then `discardVideo` deleting a file the live run
+ * is reading. `requeueForRetry` has carried this guard since it was written;
+ * this one predates it and did not.
+ *
+ * Matching nothing throws, rather than returning quietly. The caller's catch
+ * is already the right place for it: it keeps the video and logs, which is
+ * exactly what a run that has lost its row should do.
  */
 async function writeTerminalState(
-  jobId: number,
+  job: Pick<ReportJob, "id" | "attempts">,
   outcome: { reportId: number } | { error: string },
 ): Promise<void> {
   const values =
@@ -562,9 +743,19 @@ async function writeTerminalState(
           updatedAt: new Date(),
         };
 
-  await withDbRetry(() =>
-    db.update(reportJobsTable).set(values).where(eq(reportJobsTable.id, jobId)),
-  );
+  await withDbRetry(async () => {
+    const rows = await db
+      .update(reportJobsTable)
+      .set(values)
+      .where(ownedByThisRun(job))
+      .returning({ id: reportJobsTable.id });
+    // A WHERE that matches nothing succeeds, so without reading the result
+    // this write could not report its own miss. Same shape, and the same
+    // reason, as the requeue's check below.
+    if (rows.length !== 1) {
+      throw new Error("terminal write matched no running row for this attempt");
+    }
+  });
 }
 
 /** How many times a job-state write is retried, and the base of its backoff. */
@@ -678,15 +869,27 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
 /**
  * Progress only. Nothing branches on stage, so a failure to record it must not
  * fail the job the PM is waiting on.
+ *
+ * Guarded on the run like every other writer, and here the guard is about what
+ * the PM reads rather than about correctness of the state machine. An
+ * abandoned run still walking through its stages would otherwise write
+ * "Extracting screenshots" over a row a new process has already put back in
+ * the queue, so the panel would show a job progressing that nothing is
+ * working on. Silent when it matches nothing, because that is the same
+ * non-event as a failed write: the run has lost its row and the terminal
+ * write is about to say so properly.
  */
-async function setStage(jobId: number, stage: ReportJobStage): Promise<void> {
+async function setStage(
+  job: Pick<ReportJob, "id" | "attempts">,
+  stage: ReportJobStage,
+): Promise<void> {
   try {
     await db
       .update(reportJobsTable)
       .set({ stage, updatedAt: new Date() })
-      .where(eq(reportJobsTable.id, jobId));
+      .where(ownedByThisRun(job));
   } catch (err) {
-    logger.warn({ err, jobId, stage }, "could not record job stage");
+    logger.warn({ err, jobId: job.id, stage }, "could not record job stage");
   }
 }
 
@@ -709,9 +912,55 @@ function discardVideo(job: ReportJob): void {
 }
 
 /**
- * Called once at startup. Nothing else clears jobs left `running` by a process
- * that died, and every deploy kills whatever was in flight, so without this a
- * PM watches a progress bar that will never move again.
+ * The `running` rows nobody is working on any more.
+ *
+ * Exported and pinned as rendered SQL for the reason `claimableNow` and
+ * `heldBack` are: this condition sits in a SELECT and in an UPDATE that the
+ * runner's recording fake reports on differently, and it decides whether work
+ * is taken away from a process that is still doing it. Getting it wrong in one
+ * direction leaves the stuck row this card exists to reclaim, and in the other
+ * puts two processes on one video.
+ *
+ * NULL IS RECLAIMABLE, and it is not an edge case: it is every row left
+ * `running` by an image that predates the column. `isNull` has to be spelled
+ * out because SQL comparison against null is null rather than true, so a bare
+ * `heartbeat_at < cutoff` silently excludes exactly the rows with the
+ * strongest claim to being abandoned. The migration's backfill covers the one
+ * population where a null means the opposite, the rows the OLD image is
+ * running at the instant the column is added, by stamping them once.
+ */
+export function reclaimableRunning(cutoff: Date) {
+  return and(
+    eq(reportJobsTable.status, "running"),
+    or(
+      isNull(reportJobsTable.heartbeatAt),
+      lte(reportJobsTable.heartbeatAt, cutoff),
+    ),
+  );
+}
+
+/**
+ * Clear out jobs left `running` by a run that is not coming back.
+ *
+ * Called at startup AND on a timer. It used to be startup only, and the name
+ * still says "interrupted" because that is what it recovers, but a restart is
+ * no longer the only way to get one. The case that forced the timer is in this
+ * very file: the finalise catch below deliberately leaves a row `running` when
+ * the work finished and the write did not land, and the process carries on
+ * perfectly healthy. Nothing was ever coming for that row. A PM watched a bar
+ * that would move again when somebody happened to deploy.
+ *
+ * WHAT DECIDES IS THE HEARTBEAT, not the age of the row and not the stage it
+ * claims to be in. A row is reclaimable when no process has said it owns it
+ * for `HEARTBEAT_STALE_AFTER_MS`. That is a fact about this mechanism rather
+ * than a guess about how long a video should take, which is what lets the same
+ * number be right for a thirty second walkthrough and a 300MB one.
+ *
+ * IT IS ALSO THE HALF THAT FIXES THE DEPLOY OVERLAP, together with
+ * `ownedByThisRun`. This used to take every `running` row unconditionally, so
+ * the new image's boot reconcile requeued rows the old image was still working
+ * on, every single deploy. Now the old image's beats protect its rows until it
+ * actually stops.
  *
  * Three cases, in order:
  *
@@ -723,21 +972,29 @@ function discardVideo(job: ReportJob): void {
  * 3. At the cap, it fails for good. This is what stops a video that kills the
  *    process from being restarted on every boot forever, which would turn one
  *    bad upload into a production crash loop.
+ *
+ * What it does NOT reach: the Gemini file uploaded by a process that died. The
+ * delete lives in that call's own `finally` and dies with the process, so the
+ * copy on Gemini's side outlives the job and is left to Gemini's own expiry.
+ * Requeueing uploads the video again under a new name, so nothing here can
+ * find the old one to clean up. Stated rather than fixed, because the only
+ * thing that could fix it is recording the remote name before the call and
+ * that belongs to the upload, not to this.
  */
 export async function reconcileInterruptedJobs(): Promise<{
   recovered: number;
   requeued: number;
   failed: number;
 }> {
+  // ONE cutoff for both statements below. Read twice, a row could be fresh for
+  // the first and stale for the second, which would put it in neither set on
+  // the pass that should have caught it and leave it for the next one.
+  const cutoff = new Date(Date.now() - HEARTBEAT_STALE_AFTER_MS);
+
   const recoveredRows = await db
     .update(reportJobsTable)
     .set({ status: "succeeded", stage: null, updatedAt: new Date() })
-    .where(
-      and(
-        eq(reportJobsTable.status, "running"),
-        isNotNull(reportJobsTable.reportId),
-      ),
-    )
+    .where(and(reclaimableRunning(cutoff), isNotNull(reportJobsTable.reportId)))
     // The whole row, not just the id: these jobs are finished, so their videos
     // are now dead weight and this is the only place that will ever free them.
     .returning();
@@ -749,12 +1006,7 @@ export async function reconcileInterruptedJobs(): Promise<{
   const interrupted = await db
     .select()
     .from(reportJobsTable)
-    .where(
-      and(
-        eq(reportJobsTable.status, "running"),
-        isNull(reportJobsTable.reportId),
-      ),
-    );
+    .where(and(reclaimableRunning(cutoff), isNull(reportJobsTable.reportId)));
 
   let requeued = 0;
   let failed = 0;
@@ -763,7 +1015,7 @@ export async function reconcileInterruptedJobs(): Promise<{
     // One reading per row, for the same reason as the runner's own requeue:
     // the two columns below then carry the offset exactly.
     const requeuedAt = Date.now();
-    await db
+    const rows = await db
       .update(reportJobsTable)
       .set(
         exhausted
@@ -797,7 +1049,20 @@ export async function reconcileInterruptedJobs(): Promise<{
               updatedAt: new Date(requeuedAt),
             },
       )
-      .where(eq(reportJobsTable.id, job.id));
+      // The row as it was READ, not merely the row. This runs on a timer now,
+      // so the select above and this write are two statements with a gap
+      // between them, and the gap is exactly long enough for the owner we
+      // decided was gone to come back and write its own outcome. Matching on
+      // the id alone would then overwrite a terminal state with `queued`,
+      // which is the one transition this table's own comment says never
+      // happens, and the row would run a third time.
+      .where(ownedByThisRun(job))
+      .returning({ id: reportJobsTable.id });
+
+    // A miss is the row having moved on under us. Count nothing and, above
+    // all, delete nothing: `discardVideo` on a row somebody else now owns
+    // removes the file that run is reading.
+    if (rows.length !== 1) continue;
 
     if (exhausted) {
       failed++;

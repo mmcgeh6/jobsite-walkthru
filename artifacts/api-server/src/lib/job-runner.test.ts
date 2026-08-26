@@ -165,7 +165,11 @@ const {
   claimableNow,
   heldBack,
   cancelScheduledWakeForTests,
+  reclaimableRunning,
+  writeHeartbeat,
   RETRY_BACKOFF_MS,
+  HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_STALE_AFTER_MS,
 } = await import("./job-runner");
 const { MAX_REPORT_JOB_ATTEMPTS, reportJobsTable } =
   await import("@workspace/db");
@@ -732,11 +736,13 @@ describe("the runner, when the database will not take the result", () => {
   it("keeps the video so the boot reconcile can still act on the job", async () => {
     const queued = job({ id: 13 });
     selectResults = [[queued]];
-    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
-    // Every attempt of writeTerminalState fails. The claim SELECT is index 0, so
-    // the three retries are 1, 2 and 3.
-    thenErrors = [
-      null,
+    // Driven through RETURNING, not through the plain await. The terminal
+    // write is a compare-and-swap now, so it reads its own match count and a
+    // `thenErrors` entry would never reach it: the write would "succeed",
+    // the video would be deleted, and this test would have gone green while
+    // measuring nothing. First entry is the claim, then its three retries.
+    returningQueue = [
+      [{ ...queued, status: "running", attempts: 1 }],
       new Error("blip"),
       new Error("blip"),
       new Error("blip"),
@@ -780,7 +786,9 @@ describe("the boot reconcile", () => {
   });
 
   it("requeues an interrupted job that is under the attempt cap", async () => {
-    claimReturns = [];
+    // The write is a compare-and-swap now, so it reads its own match count.
+    // One row back means it landed on the run this pass decided was gone.
+    claimReturns = [{ id: 10 }];
     const interrupted = job({ id: 10, status: "running", attempts: 1 });
     selectResults = [[interrupted]];
 
@@ -796,7 +804,7 @@ describe("the boot reconcile", () => {
   });
 
   it("fails an interrupted job that has hit the attempt cap, and frees its video", async () => {
-    claimReturns = [];
+    claimReturns = [{ id: 11 }];
     const doomed = job({
       id: 11,
       status: "running",
@@ -1232,5 +1240,335 @@ describe("waking up for a job that is only waiting on the clock", () => {
     // A wake that does not actually start the work is the same outage with an
     // extra timer in it.
     expect(updates.some((u) => u.values.status === "running")).toBe(true);
+  });
+});
+
+describe("the heartbeat that says a run is still here", () => {
+  it("pins its two numbers, because everything else here is derived from them", () => {
+    // A derived assertion passes for any value, including zero. The staleness
+    // window is deliberately expressed as a multiple of the beat, so without
+    // this both could be set to nothing and every relationship between them
+    // would still hold: a zero interval beats continuously, a zero window
+    // reclaims a row the instant it is claimed, and the derived checks below
+    // would agree with both.
+    expect(HEARTBEAT_INTERVAL_MS).toBe(15_000);
+    expect(HEARTBEAT_STALE_AFTER_MS).toBe(90_000);
+    expect(HEARTBEAT_STALE_AFTER_MS).toBe(6 * HEARTBEAT_INTERVAL_MS);
+  });
+
+  it("writes the heartbeat column and nothing else", async () => {
+    claimReturns = [{ id: 5 }];
+
+    await writeHeartbeat({ id: 5, attempts: 2 });
+
+    expect(updates).toHaveLength(1);
+    // ONLY that column. Touching `updated_at` here would be the reuse this
+    // column exists to avoid: "when did this row last change" would start
+    // meaning "when did a timer last tick", and the home page reads that
+    // field to decide which jobs are recent.
+    expect(Object.keys(updates[0].values)).toEqual(["heartbeatAt"]);
+    expect(updates[0].values.heartbeatAt).toBeInstanceOf(Date);
+  });
+
+  it("addresses the run, not the row", async () => {
+    claimReturns = [{ id: 5 }];
+
+    await writeHeartbeat({ id: 5, attempts: 2 });
+
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      updates[0].where as never,
+    );
+    // The whole condition. A heartbeat matching on the id alone would keep a
+    // row looking alive on behalf of a run that no longer owns it, so the
+    // watchdog would never reclaim work the new process had already taken
+    // over and the old one was still walking through.
+    expect(text).toBe(
+      '("report_jobs"."id" = $1 and "report_jobs"."status" = $2' +
+        ' and "report_jobs"."attempts" = $3)',
+    );
+    expect(params).toEqual([5, "running", 2]);
+  });
+
+  it("says the run has lost the row when the write matches nothing", async () => {
+    claimReturns = [];
+
+    expect(await writeHeartbeat({ id: 5, attempts: 2 })).toBe(false);
+  });
+
+  it("does not call a database blip a lost row", async () => {
+    returningQueue = [new Error("blip")];
+
+    // A single failed write is not evidence: the window allows six misses.
+    // Answering false here would report the row lost, and the run would log
+    // that its result is about to be discarded when nothing of the sort
+    // happened.
+    expect(await writeHeartbeat({ id: 5, attempts: 2 })).toBe(true);
+    expect(logger.warn).toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("stamps a claimed row so the window between the claim and the first beat belongs to somebody", async () => {
+    const queued = job({ id: 20 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    const claim = updates.find((u) => u.values.status === "running");
+    expect(claim).toBeDefined();
+    // The same instant as the claim's own `updated_at`, which is how the test
+    // avoids reading a clock of its own. Left unstamped, a first run carries a
+    // null for a full beat and a re-run carries the stale value the abandoned
+    // run left behind, and both are exactly what `reclaimableRunning` matches.
+    expect(claim!.values.heartbeatAt).toBeInstanceOf(Date);
+    expect((claim!.values.heartbeatAt as Date).getTime()).toBe(
+      (claim!.values.updatedAt as Date).getTime(),
+    );
+  });
+});
+
+describe("the heartbeat timer", () => {
+  // Real timers, and no beat ever fires inside a test: the interval is fifteen
+  // seconds. What is asserted is that one is ARMED with the right period and
+  // DISARMED on every exit, which is the half a payload test cannot see. Fake
+  // timers are not used here on purpose; the db fake resolves through a
+  // hand-written `then`, and freezing the loop around it turns a missing beat
+  // and a hung promise into the same red.
+  let armed: Array<{ ms: number; unrefed: boolean; cleared: boolean }>;
+  let setSpy: ReturnType<typeof vi.spyOn>;
+  let clearSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    armed = [];
+    setSpy = vi.spyOn(global, "setInterval").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      void fn;
+      const handle = { ms: ms ?? -1, unrefed: false, cleared: false };
+      armed.push(handle);
+      return {
+        unref() {
+          handle.unrefed = true;
+          return this;
+        },
+        __handle: handle,
+      } as never;
+    }) as never);
+    clearSpy = vi.spyOn(global, "clearInterval").mockImplementation(((t: {
+      __handle?: { cleared: boolean };
+    }) => {
+      if (t?.__handle) t.__handle.cleared = true;
+    }) as never);
+  });
+
+  afterEach(() => {
+    setSpy.mockRestore();
+    clearSpy.mockRestore();
+  });
+
+  it("arms one beat at the interval, unref'd, and stops it when the run ends", async () => {
+    const queued = job({ id: 21 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    expect(armed).toHaveLength(1);
+    expect(armed[0].ms).toBe(HEARTBEAT_INTERVAL_MS);
+    // unref'd like every other timer this file starts, so a pending beat
+    // cannot hold the process open through a shutdown.
+    expect(armed[0].unrefed).toBe(true);
+    // THE HALF THAT MAKES THE COLUMN MEAN ANYTHING. A timer that outlives its
+    // run keeps writing a heartbeat for a row nobody is working on, so the
+    // watchdog never reclaims it: the stuck row this card exists to end,
+    // recreated by the instrument that watches for it.
+    expect(armed[0].cleared).toBe(true);
+  });
+
+  it("stops the beat when the run throws rather than returns", async () => {
+    const queued = job({ id: 22 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    // A failure the runner turns into a terminal state rather than rethrowing
+    // still has to reach the same `finally`. So does one that escapes: this
+    // fixture rejects the terminal write's RETURNING three times, so `runJob`
+    // exits through its own catch.
+    runReportPipeline.mockRejectedValue(new Error("pipeline exploded"));
+    returningQueue = [
+      [{ ...queued, status: "running", attempts: 1 }],
+      new Error("blip"),
+      new Error("blip"),
+      new Error("blip"),
+    ];
+
+    kickJobRunner();
+    await settleRetries();
+
+    expect(armed).toHaveLength(1);
+    expect(armed[0].cleared).toBe(true);
+  });
+});
+
+describe("only the run that claimed a job may write it", () => {
+  it("guards the terminal write on the run, not just the row", async () => {
+    const queued = job({ id: 30 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "succeeded");
+    expect(terminal).toBeDefined();
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      terminal!.where as never,
+    );
+    // A deploy runs two processes at once. Matched on the id alone, the OLD
+    // image's terminal write lands on the NEW image's run: `succeeded` over a
+    // row still mid-pipeline, a report id stamped on a run that has not
+    // produced one, and then the video deleted out from under it.
+    expect(text).toBe(
+      '("report_jobs"."id" = $1 and "report_jobs"."status" = $2' +
+        ' and "report_jobs"."attempts" = $3)',
+    );
+    expect(params).toEqual([30, "running", 1]);
+  });
+
+  it("guards the stage write the same way", async () => {
+    const queued = job({ id: 31 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    runReportPipeline.mockImplementation(
+      async ({ onStage }: { onStage: (s: string) => Promise<void> }) => {
+        await onStage("extracting");
+        return { reportId: 7, projectName: "Perry's" };
+      },
+    );
+
+    kickJobRunner();
+    await settle();
+
+    const stage = updates.find((u) => u.values.stage === "extracting");
+    expect(stage).toBeDefined();
+    const { params } = new PgDialect().sqlToQuery(stage!.where as never);
+    // Cosmetic column, real consequence: an abandoned run still walking its
+    // stages writes "Extracting screenshots" over a row a new process has
+    // already put back in the queue, so the PM watches progress on work
+    // nothing is doing.
+    expect(params).toEqual([31, "running", 1]);
+  });
+
+  it("keeps the video when the terminal write lands on nobody", async () => {
+    const queued = job({ id: 32 });
+    selectResults = [[queued], []];
+    // The claim wins; every terminal attempt then matches NO row, which is
+    // what a run that has lost its job to the watchdog sees. Distinct from
+    // the database blip above: nothing errors, the statement simply applies
+    // to nothing, so a version that did not read its own match count would
+    // sail past and delete the video the new owner is about to read.
+    returningQueue = [
+      [{ ...queued, status: "running", attempts: 1 }],
+      [],
+      [],
+      [],
+    ];
+
+    kickJobRunner();
+    await settleRetries();
+
+    expect(fs.existsSync(queued.videoPath)).toBe(true);
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.any(Error),
+      "job_finalize",
+      32,
+    );
+  });
+});
+
+describe("the rows a watchdog may reclaim", () => {
+  it("renders the whole condition, null arm included", () => {
+    const cutoff = new Date("2026-02-01T10:00:00Z");
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      reclaimableRunning(cutoff)!,
+    );
+
+    // Pinned whole for the reason the claim gate is: this fake reports an
+    // UPDATE's condition and discards a SELECT's, and this condition appears
+    // in one of each. `toContain("heartbeat_at")` would pass for `>=` too,
+    // and that spelling reclaims exactly the rows that ARE reporting in.
+    expect(text).toBe(
+      '("report_jobs"."status" = $1 and ("report_jobs"."heartbeat_at" is null' +
+        ' or "report_jobs"."heartbeat_at" <= $2))',
+    );
+    expect(params).toEqual(["running", cutoff.toISOString()]);
+  });
+
+  it("treats a row that never reported in as reclaimable", () => {
+    // The null arm is not defensive: it is every row left running by an image
+    // that predates the column, and comparison against null in SQL is null
+    // rather than true, so a bare `heartbeat_at <= cutoff` silently excludes
+    // the rows with the strongest claim to being abandoned. Dropping the arm
+    // changes the rendered text above; this says what the change would cost.
+    const text = new PgDialect().sqlToQuery(
+      reclaimableRunning(new Date())!,
+    ).sql;
+    expect(text).toContain('"report_jobs"."heartbeat_at" is null');
+  });
+
+  it("looks back exactly one staleness window, and uses one cutoff for both statements", async () => {
+    claimReturns = [];
+    selectResults = [[]];
+
+    const before = Date.now();
+    await reconcileInterruptedJobs();
+    const after = Date.now();
+
+    // The promote arm is the only UPDATE a fixture with no interrupted rows
+    // produces, and its WHERE carries the cutoff as a parameter.
+    const { params } = new PgDialect().sqlToQuery(updates[0].where as never);
+    const cutoff = new Date(String(params[1])).getTime();
+    // A cutoff of `now` reclaims a row the instant it is claimed. A cutoff
+    // built from the wrong constant is the same class of mistake and reads
+    // identically in the source.
+    expect(before - cutoff).toBeGreaterThanOrEqual(HEARTBEAT_STALE_AFTER_MS);
+    expect(after - cutoff).toBeLessThan(HEARTBEAT_STALE_AFTER_MS + 5_000);
+  });
+
+  it("does not count or free anything when the requeue lands on nobody", async () => {
+    // The pass read this row and decided it was abandoned; by the time it
+    // writes, the owner has come back and finished. Two statements with a gap
+    // between them, which is new: this used to run only at boot, where the
+    // process that owned the row was already dead by construction.
+    claimReturns = [];
+    const contested = job({ id: 33, status: "running", attempts: 1 });
+    selectResults = [[contested]];
+
+    const result = await reconcileInterruptedJobs();
+
+    expect(result.requeued).toBe(0);
+    expect(result.failed).toBe(0);
+    // AND, above all, the video is still there. `discardVideo` on a row
+    // somebody else now owns removes the file that run is reading.
+    expect(fs.existsSync(contested.videoPath)).toBe(true);
+  });
+
+  it("does not free the video of a capped job whose row moved on", async () => {
+    claimReturns = [];
+    const doomed = job({
+      id: 34,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    });
+    selectResults = [[doomed]];
+
+    const result = await reconcileInterruptedJobs();
+
+    expect(result.failed).toBe(0);
+    // The capped arm is the one that deletes, so it is the one where a missed
+    // match costs a file rather than a counter.
+    expect(fs.existsSync(doomed.videoPath)).toBe(true);
   });
 });

@@ -133,6 +133,33 @@ export const reportJobsTable = pgTable(
     // a future comparison grow between them.
     notBefore: timestamp("not_before"),
 
+    // When the process running this job last said it was still there.
+    //
+    // WRITTEN ONLY WHILE A RUN IS IN FLIGHT, on a timer, by the process that
+    // claimed the row, and never by anything else. That is the whole meaning
+    // of the column and it is narrower than "when did this row last change":
+    // a fresh value says a process is INSIDE `runJob` for this row right now,
+    // and a stale one says nobody is. `updated_at` cannot answer that, which
+    // is why this is a second column rather than a reuse. `updated_at` moves
+    // at a claim and at a stage change and then stops, so a row that has been
+    // abandoned and a row that is three minutes into a Gemini analysis look
+    // identical through it.
+    //
+    // NULL MEANS RECLAIMABLE, which is the opposite polarity to `not_before`
+    // above, and the two nulls are worth telling apart because they arrive
+    // the same way. A row reaches this column with a null when no run has
+    // ever been claimed under this protocol: a row still `queued`, or one
+    // left `running` by an image that predates the column. In both cases
+    // nobody is coming back for it, so treating the null as fresh would
+    // restore exactly the stuck row this exists to reclaim.
+    //
+    // WRITTEN AND COMPARED AS A JAVASCRIPT DATE, never `now()`, for the same
+    // reason as `not_before`: this is a naive `timestamp`, a JS Date arrives
+    // as UTC through drizzle's mapper, `now()` is read in the session
+    // timezone, and the client is in Houston. The one exception is the
+    // migration's backfill, which spells the cast out.
+    heartbeatAt: timestamp("heartbeat_at"),
+
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
