@@ -74,6 +74,16 @@ const SQL_HELPERS = path.join(LIB, "dropbox-sync-sql.ts");
  * issuing, and report green about code that is not running.
  */
 const FRAME_CANDIDATES = path.join(LIB, "frame-candidates.ts");
+/**
+ * The orphan sweep's keep set, read by the drift check for the same reason.
+ * Section 14 copies three statements out of it, and those statements decide
+ * which of a client's jobsite pictures the sweep is about to delete, so a copy
+ * that has drifted is a gate reporting green about code that is not running.
+ * Its fragments are searched in THIS FILE ALONE, never in the shared pile: the
+ * regexp expression also appears in `frame-strip-boot.ts`, so a shared haystack
+ * could not tell which module it had found it in.
+ */
+const ORPHAN_SWEEP_BOOT = path.join(LIB, "orphan-artifact-sweep-boot.ts");
 // Not a sweeper file. Section 10 holds a copy of the delete route's
 // "is this artifact still somebody else's" predicate, so it is subject to the
 // same staleness this file's section 0 exists to catch.
@@ -665,6 +675,48 @@ section("0. the statements here still match the ones the server runs");
   ];
   for (const [name, fragment] of pickerFragments) {
     check(name, pickerHaystack.includes(squash(fragment)));
+  }
+
+  const sweepHaystack = squash(fs.readFileSync(ORPHAN_SWEEP_BOOT, "utf8"));
+  const sweepFragments = [
+    [
+      // The anchor is the whole pattern. Without the `$` it strips the FIRST
+      // slash-delimited run instead of the last, every keep-set entry collapses
+      // towards the root, and the next pass reclaims every live report
+      // directory. Section 14 carries the control that proves the difference.
+      "orphan sweep: the directory expression is anchored to the end",
+      "regexp_replace(${column}, '/[^/]*$', '')",
+    ],
+    [
+      // Skipping the nulls, so a finding with no screenshot contributes nothing
+      // rather than an expression over NULL.
+      // ALL THREE columns, and NO where. Reading one is what the first version
+      // did; the delete route already treats the three as load-bearing
+      // together, because omitting one reclaims the only file a rotation can be
+      // undone to. The filter had to go with it: a row whose `screenshot_path`
+      // is null can carry a non-null original.
+      "orphan sweep: all three finding path columns, unfiltered",
+      "dir: dirExpr(findingsTable.screenshotPath), originalDir: dirExpr(findingsTable.originalScreenshotPath), unrotatedDir: dirExpr(findingsTable.unrotatedScreenshotPath), }) .from(findingsTable);",
+    ],
+    [
+      // BOTH candidate columns, and NO where clause. Reading only `path`
+      // assumes the frame and its thumbnail share a directory, which nothing
+      // enforces; filtering on `expires_at` or `reclaimed_at` drops the report
+      // directory of a report whose strips expired but whose screenshots live.
+      "orphan sweep: both candidate columns, unfiltered",
+      "dir: dirExpr(findingFrameCandidatesTable.path), thumbDir: dirExpr(findingFrameCandidatesTable.thumbPath), }) .from(findingFrameCandidatesTable);",
+    ],
+    [
+      // No WHERE at all, deliberately: `report_manual_<id>` is derivable, so it
+      // is held by the report EXISTING. Deleting one finding leaves its picture
+      // behind on purpose, so a live report can own a manual folder nothing
+      // points into, and any filter here deletes a PM's photographs.
+      "orphan sweep: every surviving report id, unconditionally",
+      "db.select({ id: reportsTable.id }).from(reportsTable);",
+    ],
+  ];
+  for (const [name, fragment] of sweepFragments) {
+    check(name, sweepHaystack.includes(squash(fragment)));
   }
 }
 
@@ -2151,6 +2203,209 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
   );
 
   await q(`DELETE FROM report_jobs WHERE id = $1`, [jobId]);
+}
+
+// ---------------------------------------------------------------------------
+section("14. the orphan sweep's keep set, which decides what gets deleted");
+// The three statements `orphan-artifact-sweep-boot.ts` builds its keep set
+// from. `orphan-artifact-sweep-sql.test.ts` pins their TEXT through the real
+// dialect and needs no database; this section runs them, which is a different
+// question. `regexp_replace` is a Postgres function, and a pattern that renders
+// exactly as intended can still return the wrong string.
+//
+// WHY IT IS WORTH A SECTION. The sweep deletes client jobsite media, and a
+// screenshot cannot be regenerated once its walkthrough video is gone. A keep
+// set that comes back one entry short does not error: it removes a live
+// report's pictures and logs the removal as a success. This is also the only
+// place that can watch the CASCADE do its half, since deleting a report is what
+// takes the rows whose paths were the only pointers to a directory.
+{
+  const shots = "/data/uploads/screenshots";
+  // Rendered by drizzle for `findingScreenshotDirQuery`, `candidateDirQuery`
+  // and `survivingReportIdQuery`. COPIED, and the copy is the hazard the drift
+  // check at the top of this file exists for, so the fragments are listed there
+  // too: a statement that changes in the product while this copy does not means
+  // this section goes on measuring code that is no longer running.
+  const dirOf = (col) => `regexp_replace(${col}, '/[^/]*$', '')`;
+  // THREE COLUMNS AND NO WHERE, matching the product. This copy still read one
+  // column and filtered the nulls after the product had stopped doing either,
+  // so the section was executing a shape nothing runs while the drift check
+  // above it passed on the updated fragment. The fragment and the executed copy
+  // are two separate things to keep in step, which is the trap this file's own
+  // notes describe from the other direction. Raised by CodeRabbit.
+  const findingDirs = async () =>
+    (
+      await q(
+        `SELECT DISTINCT ${dirOf("screenshot_path")} AS dir,
+                ${dirOf("original_screenshot_path")} AS original_dir,
+                ${dirOf("unrotated_screenshot_path")} AS unrotated_dir
+           FROM findings`,
+      )
+    ).rows.flatMap((r) =>
+      [r.dir, r.original_dir, r.unrotated_dir].filter((d) => d !== null),
+    );
+  const candidateDirs = async () =>
+    (
+      await q(
+        `SELECT DISTINCT ${dirOf("path")} AS dir, ${dirOf("thumb_path")} AS thumb_dir
+           FROM finding_frame_candidates`,
+      )
+    ).rows;
+
+  await q(
+    `INSERT INTO projects (id, name) VALUES (940, 'orphan sweep') ON CONFLICT DO NOTHING`,
+  );
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES (940, 940, 's', 'NOT READY', '[]'::jsonb)`,
+  );
+  const findingId = (
+    await q(
+      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path, original_screenshot_path)
+       VALUES (940, 1, 't', 'l', 'd', 'NOT READY', $1, $2) RETURNING id`,
+      // A non-null original, so the two columns added to the keep set carry a
+      // value here rather than being selected and never exercised.
+      [
+        `${shots}/report_alpha/frame_1.jpg`,
+        `${shots}/report_alpha/frame_1_original.jpg`,
+      ],
+    )
+  ).rows[0].id;
+
+  check(
+    "a stored screenshot path yields its report directory, not its file",
+    (await findingDirs()).includes(`${shots}/report_alpha`),
+    JSON.stringify(await findingDirs()),
+  );
+
+  // THE ANCHOR, and this is the check that decides the pattern. Without the `$`
+  // the expression strips the FIRST slash-delimited run instead of the last, so
+  // every entry collapses towards the root: the keep set becomes one string
+  // that matches no directory the sweep is looking at, and every live report
+  // directory is reclaimed on the next pass.
+  const unanchored = (
+    await q(
+      `SELECT regexp_replace(screenshot_path, '/[^/]*', '') AS dir
+         FROM findings WHERE id = $1`,
+      [findingId],
+    )
+  ).rows[0].dir;
+  check(
+    "and the control: dropping the anchor strips the WRONG segment",
+    unanchored !== `${shots}/report_alpha`,
+    `unanchored gave ${unanchored}`,
+  );
+
+  await q(
+    `INSERT INTO finding_frame_candidates
+       (finding_id, frame_index, path, thumb_path, offset_ms, expires_at)
+     VALUES ($1, 1, $2, $3, 1000, now() + interval '7 days')`,
+    [
+      findingId,
+      `${shots}/report_alpha/strip_1/frame_3.jpg`,
+      // DELIBERATELY A DIFFERENT DIRECTORY from the full frame above. With both
+      // columns under one directory this pair of checks passes on a statement
+      // that selected `path` twice, which is the hollow shape: the assertion
+      // reads as coverage of the thumbnail column and measures the other one.
+      // Nothing in the product writes them apart today, and that is exactly why
+      // the fixture has to.
+      `${shots}/report_alpha/strip_1/thumbs/thumb_3.jpg`,
+    ],
+  );
+  const cand = await candidateDirs();
+  check(
+    "an alternate frame yields its STRIP directory, one level below the report",
+    cand.some((r) => r.dir === `${shots}/report_alpha/strip_1`),
+    JSON.stringify(cand),
+  );
+  check(
+    "and the thumbnail column is read as well, from its OWN directory",
+    cand.some((r) => r.thumb_dir === `${shots}/report_alpha/strip_1/thumbs`),
+    JSON.stringify(cand),
+  );
+
+  // An EXPIRED, already-reclaimed candidate still contributes. The keep set is
+  // deliberately unfiltered: an expired strip's report directory may still hold
+  // live screenshots, and dropping it here would delete them.
+  await q(
+    `INSERT INTO finding_frame_candidates
+       (finding_id, frame_index, path, thumb_path, offset_ms, expires_at, reclaimed_at)
+     VALUES ($1, 2, $2, $3, 2000, now() - interval '30 days', now() - interval '1 day')`,
+    [
+      findingId,
+      `${shots}/report_beta/strip_9/frame_1.jpg`,
+      `${shots}/report_beta/strip_9/thumb_1.jpg`,
+    ],
+  );
+  check(
+    "an expired and reclaimed candidate still holds its directory",
+    (await candidateDirs()).some(
+      (r) => r.dir === `${shots}/report_beta/strip_9`,
+    ),
+  );
+
+  // THE DEPTH, which is the seam this section exists to close and the one it
+  // used to leave open. `topLevelDirFor` walks from whatever these statements
+  // return up to the direct child of the screenshots root, and it needs to know
+  // how far that is. An earlier version of this section asserted that a
+  // `SELECT id FROM reports` returned the row it had just inserted, which
+  // measures its own INSERT and nothing about the sweep: deleting the whole
+  // manual-directory source left it green.
+  //
+  // The defect this pins cost the branch its keep set. The JavaScript refused
+  // anything fewer than two segments below the root, and the finding statement
+  // returns exactly one, so every screenshot directory in the database was
+  // unprotected across sixty-eight green tests.
+  const depthBelow = (p) =>
+    p.slice(shots.length).split("/").filter(Boolean).length;
+  const fDirs = await findingDirs();
+  const cDirs = await candidateDirs();
+  check(
+    "a finding's directory is exactly ONE level below the screenshots root",
+    fDirs.length > 0 && fDirs.every((d) => depthBelow(d) === 1),
+    JSON.stringify(fDirs.map((d) => [d, depthBelow(d)])),
+  );
+  check(
+    "an alternate frame's is exactly TWO, so one contract must serve both",
+    cDirs.length > 0 && cDirs.every((r) => depthBelow(r.dir) === 2),
+    JSON.stringify(cDirs.map((r) => [r.dir, depthBelow(r.dir)])),
+  );
+  // AND A THUMBNAIL'S CAN BE THREE, which is the mirror image of the defect
+  // this section closes. A contract that refused MORE than two levels would
+  // pass every check above it and drop the directory of any report whose
+  // thumbnails sit in their own subdirectory, so the walk has to be
+  // arbitrary-depth in both directions rather than fixed at two. Raised by
+  // CodeRabbit; the fixture is the reason it is reachable at all.
+  const thumbDepths = cDirs.map((r) => depthBelow(r.thumb_dir));
+  check(
+    "a thumbnail's can be THREE, so the walk cannot be fixed-depth either way",
+    thumbDepths.includes(3),
+    JSON.stringify(cDirs.map((r) => [r.thumb_dir, depthBelow(r.thumb_dir)])),
+  );
+
+  // THE CASCADE, which is the half nothing under `pnpm test` can observe.
+  // Deleting the report takes the findings and, through them, the candidates,
+  // so both directories leave the keep set in one statement and the sweep is
+  // free to reclaim them on its next pass.
+  await q(`DELETE FROM reports WHERE id = 940`);
+  check(
+    "deleting the report empties its directories out of the keep set",
+    (await findingDirs()).every(
+      (d) => !d.startsWith(`${shots}/report_alpha`),
+    ) && (await candidateDirs()).length === 0,
+  );
+  // The previous version asserted the row was gone after `DELETE FROM reports`,
+  // which is a tautology about Postgres. What is worth executing is that the
+  // delete reaches the CANDIDATES two tables away, because that is the cascade
+  // nothing under `pnpm test` can observe and it is what releases a report
+  // directory from the keep set.
+  check(
+    "the delete reached the candidates two tables away, through findings",
+    (await q(`SELECT count(*)::int AS n FROM finding_frame_candidates`)).rows[0]
+      .n === 0,
+  );
+
+  await q(`DELETE FROM projects WHERE id = 940`);
 }
 
 console.log(

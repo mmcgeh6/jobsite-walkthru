@@ -698,10 +698,25 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   isolated. An earlier version of that section claimed to reproduce the race and
   was running a hand-written stand-in to do it.
 
-  **It also carries the two guarantees that have nothing to do with Dropbox**,
-  in sections 10 and 11, and they are here for the same reason everything else
+  **It also carries the guarantees that have nothing to do with Dropbox**, in
+  sections 10, 11 and 14, and they are here for the same reason everything else
   is: this is the only file in the repository that runs SQL against the real
   schema.
+
+  Section 14 is the orphan sweep's keep set, and it is the only thing that runs
+  those three statements against Postgres. `orphan-artifact-sweep-sql.test.ts`
+  pins their TEXT through the real dialect and needs no database, which is where
+  most of that value lives; what only this section can answer is what
+  `regexp_replace` RETURNS, and what the cascade does. Deleting a report is what
+  removes the rows whose paths were the only pointers to a directory, and
+  nothing under `pnpm test` can watch that happen. It carries a control that
+  drops the pattern's `$` anchor, because an unanchored version strips the
+  first path segment instead of the last: every keep-set entry then collapses
+  towards the root, the next pass finds nothing in it, and every live report
+  directory is reclaimed. Its fixture also stores a candidate's thumbnail in a
+  DIFFERENT directory from its full frame, which nothing in the product does;
+  with both under one directory the thumbnail assertion passes on a statement
+  that selected `path` twice.
 
   Section 11 is the frame picker's claim, its row lock and its two stamps. A
   joined multi-table statement with `FOR UPDATE` and a conditional update is the
@@ -744,6 +759,113 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   That section used to be justified by node-postgres parsing a naive
   `timestamp` with the process timezone. True of pg-types in isolation, and not
   what happens on this path: see the `db.execute()` entry below.
+
+- **Three things reclaim disk, they run on different triggers, and the newest
+  one deletes client media.** `sweepOrphanedVideos` runs at boot after the
+  reconcile; `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
+  (`orphan-artifact-sweep.ts`) runs at boot AND every six hours, and it is the
+  one that removes screenshot directories, stored PDFs and staged photos. A
+  screenshot cannot be regenerated once its walkthrough video is gone, so
+  everything below is load-bearing rather than defensive.
+
+  **The keep set spans THREE tables and dropping any one of them deletes live
+  pictures.** `findings.screenshot_path`; `finding_frame_candidates` (both
+  `path` and `thumb_path`), because a live report's alternate frames sit in
+  `strip_<n>` directories INSIDE its report directory, so a keep set built from
+  findings alone loses the report directory of any report whose findings all
+  have a null screenshot; and the derivable `report_manual_<id>` of every
+  surviving report, which is held by the report EXISTING rather than by anything
+  pointing into the folder, because deleting one finding deliberately leaves its
+  picture behind. The candidate query is deliberately unfiltered by `expires_at`
+  and `reclaimed_at`: an expired strip's report directory may still hold live
+  screenshots.
+
+  **Two independent guards keep it off a live pipeline, and neither is
+  redundant.** `generationInProgress` skips the whole pass while any job is
+  `queued` or `running`, which is the same question the strip sweep asks and now
+  the same function (`generation-in-progress.ts`) — a second hand-written copy
+  would drift silently in the dangerous direction. On top of that every entry
+  needs an mtime older than `ORPHAN_GRACE_MS`, one hour, because the busy answer
+  is read once at the top of a pass that then does IO. That hour is separately
+  load-bearing in two more places: the pipeline writes frames into
+  `report_<uuid>` before the transaction that inserts the rows pointing at them,
+  and `ensure-fresh-pdf.ts` renames its temp file onto the target and stamps
+  `pdf_path` in a LATER statement, so between the two a real PDF exists that no
+  row names.
+
+  **Staged photos are decided by age alone, on purpose.** Nothing ever records
+  one: multer writes it before the route runs and every exit from that route
+  unlinks it, so a process death in between is the only way one survives. Do not
+  give that population a database predicate; there is nothing to ask.
+
+  **Free disk space is reported in the LOG, not over the API, and that was a
+  decision.** `/api/healthz` is unauthenticated and has no business publishing
+  capacity numbers, and an authenticated route would be a contract change plus
+  codegen for a number no screen has anywhere to put. The level is the useful
+  part: warn under 1GB, error under 500MB, which is the size of one walkthrough.
+  The reading is taken before anything is removed and is logged even on a pass
+  skipped for generation, which is exactly when the disk is busiest.
+
+  **It is DISARMED by default and rehearses instead.** Without
+  `ORPHAN_SWEEP_DELETE` set to exactly `true` it walks all three roots, applies
+  the real keep set, logs the paths it would take, and removes nothing. Exactly
+  that string, not a truthy test, because `=false` and `=0` both satisfy a
+  truthy test and that is how a variable meant to disarm something becomes the
+  thing that armed it. The rehearsal gets its own log line and that line never
+  says "removed": a line claiming reclamation over bytes still on disk is the
+  lie `frame-strip-boot.ts` records paying for. Arming it is a dashboard change
+  on the API service, deliberately absent from `render.yaml`, which has never
+  synced and would otherwise describe a service it has never configured.
+
+  **THE KEEP SET WAS ONCE COLLAPSED TWICE, and this is the entry that exists so
+  it is not done again.** `dirExpr` strips the filename in SQL; the function it
+  feeds takes a DIRECTORY and walks up to the direct child of the root. An
+  earlier version of that function was written for a full file path and refused
+  anything fewer than two segments below the root, so it answered null for every
+  finding and the keep set protected only directories that happened to hold an
+  alternate frame, which is one level deeper. Sixty-eight tests were green over
+  it: the contract tests passed full file paths, the boot tests stub the keep set
+  entirely, and gate section 14 asserted the SQL produced a directory and then
+  never passed that directory through the contract. Both halves validated their
+  own half. The gate now pins the DEPTH each statement returns, and the walk is
+  arbitrary-depth in BOTH directions rather than fixed: one level for a finding,
+  two for an alternate frame, and three for a thumbnail that sits in its own
+  subdirectory. A contract refusing more than two would be the mirror image of
+  the defect above and would pass every other check.
+
+  **Containment is `containedIn`, imported, never reimplemented, and it cannot
+  refuse anything for this caller.** Be precise about that, because claiming
+  otherwise is how the previous card hid an unguarded writer: every candidate is
+  `path.join` of the root and a name that came from a `readdir` of that root, so
+  it is always a direct child and both sides realpath to the same place. The
+  three guards that DO refuse an escape are the name's provenance, the `lstat`
+  (not `stat`) type check, which reports a symlink as neither file nor
+  directory, and `fs.rm` not following links. The last is a property of the
+  primitive rather than of any check here.
+
+  **Test the production wiring, not the fixture's copy of it.** The filesystem
+  and database deps live in `orphan-artifact-sweep-boot.ts` and are exported for
+  exactly this reason. Measured by review: swapping the real `lstat` for `stat`,
+  and the real `fs.rm` for `fs.rmdir`, both left the whole suite green, because
+  the tests named for those guarantees got their entries from the fixture's own
+  reimplementation. Same for the predicate in `generation-in-progress.ts`:
+  rewriting its comparison so one running report reads as idle survived
+  everything, since every sweep test injects the answer.
+
+  **A file is re-stated immediately before it is removed, a directory is not.**
+  The PDF target path is deterministic and reused, so a stranded file can age
+  past the grace and then be replaced by a real render while the pass is still
+  walking; removing it on the old reading deletes a live document. A directory
+  cannot come back to life that way, because the pipeline mints a fresh
+  `report_<uuid>` per run and never reuses one.
+
+  **A stored path outside the swept root is an ERROR in the log, not a silent
+  absence.** Contributing nothing to the keep set is the same thing as licensing
+  the sweep to delete whatever it finds, and the likely cause is `DATA_DIR`
+  respelled to an alias of the same volume: the rows keep the old prefix while
+  enumeration through the new alias finds the same live files. The keep set is
+  lexical and containment is realpath, so the two cannot be reconciled in code;
+  saying so out loud is the fix.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces

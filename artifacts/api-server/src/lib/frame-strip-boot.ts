@@ -1,11 +1,7 @@
 import fs from "fs/promises";
 import path from "path";
-import { and, count, gte, inArray, isNull, sql } from "drizzle-orm";
-import {
-  db,
-  findingFrameCandidatesTable,
-  reportJobsTable,
-} from "@workspace/db";
+import { and, gte, inArray, isNull, sql } from "drizzle-orm";
+import { db, findingFrameCandidatesTable } from "@workspace/db";
 import { SCREENSHOTS_DIR } from "./storage-paths";
 import { STRIP_DIR_NAME } from "./frame-strip";
 import {
@@ -15,6 +11,7 @@ import {
   type StripSweepDeps,
   type StripSweepResult,
 } from "./frame-strip-retention";
+import { generationInProgress } from "./generation-in-progress";
 import { logger } from "./logger";
 
 /**
@@ -131,13 +128,7 @@ function realDeps(now: Date): StripSweepDeps {
       );
     },
     remove: (dir) => fs.rm(dir, { recursive: true, force: true }),
-    generationInProgress: async () => {
-      const [row] = await db
-        .select({ n: count() })
-        .from(reportJobsTable)
-        .where(inArray(reportJobsTable.status, ["queued", "running"]));
-      return Number(row?.n ?? 0) > 0;
-    },
+    generationInProgress,
     liveStripDirs: () => liveStripDirs(now),
     now: () => now.getTime(),
   };

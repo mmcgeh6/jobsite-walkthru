@@ -42,6 +42,10 @@ const INDEX = path.join(
 const REQUIRED = [
   ["startDropboxSync", "no report ever reaches the client's Dropbox"],
   ["startStripSweep", "alternate frames are never reclaimed from the disk"],
+  [
+    "startOrphanSweep",
+    "no screenshot, PDF or staged photo is ever reclaimed, and nothing reports the disk filling up",
+  ],
   ["startJobWatchdog", "an abandoned report job waits for the next deploy"],
   ["reconcileInterruptedJobs", "nothing recovers a job a restart interrupted"],
   ["sweepOrphanedVideos", "an orphaned upload is never freed from the disk"],
