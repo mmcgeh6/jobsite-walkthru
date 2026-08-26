@@ -25,16 +25,28 @@ export const WATCHDOG_INTERVAL_MS = HEARTBEAT_INTERVAL_MS;
  *
  * It does NOT cancel anything, and calling it a timeout would be a lie: the
  * pool sets no statement deadline, so a hung query keeps running and holds its
- * connection whatever this file does. What it bounds is the SUPPRESSION. The
- * in-flight flag below exists so two passes do not both act, and a pass that
- * never settles would hold it for the life of the process, so a watchdog whose
- * whole job is noticing that something stopped would itself stop, silently,
- * with no log after the first line. That is worse than the overlap the flag
- * prevents.
+ * connection whatever this file does. What it bounds is the SUPPRESSION.
  *
- * Releasing the lane is safe because a reconcile is safe to run twice: every
- * write in it is a compare-and-swap that reads its own match count, so the
- * loser writes nothing and counts nothing, and no pass deletes a file. If
+ * TWO FAILURES, IN OPPOSITE DIRECTIONS, and two reviewers argued for opposite
+ * sides of it. Both are real and neither is the answer on its own:
+ *
+ *   Hold the lane until the pass settles, and a single hung query stops the
+ *   watchdog for the life of the process. A mechanism whose whole job is
+ *   noticing that something stopped would itself stop, silently, with nothing
+ *   after the first log line.
+ *
+ *   Release it unconditionally, and a database that is hung rather than slow
+ *   collects a new pass every window for ever, each holding connections from a
+ *   pool of ten that also serves every request on this instance.
+ *
+ * So the lane is released AND the replacements are capped. One hung pass never
+ * silences the watchdog; a hung database costs at most
+ * `WATCHDOG_MAX_CONCURRENT_PASSES` of them and then the skip log takes over,
+ * which is the state a person should be reading anyway.
+ *
+ * Releasing at all is only safe because a reconcile is safe to run twice:
+ * every write in it is a compare-and-swap that reads its own match count, so
+ * the loser writes nothing and counts nothing, and no pass deletes a file. If
  * either of those changes, this has to change with it.
  *
  * The value is `HEARTBEAT_STALE_AFTER_MS` rather than a number of its own: a
@@ -43,6 +55,16 @@ export const WATCHDOG_INTERVAL_MS = HEARTBEAT_INTERVAL_MS;
  * more current than a fresh pass's would be.
  */
 export const WATCHDOG_PASS_DEADLINE_MS = HEARTBEAT_STALE_AFTER_MS;
+
+/**
+ * How many passes may be outstanding at once before ticks simply skip.
+ *
+ * Two: the one that is stuck, and one replacement. Nothing is gained by a
+ * third, because a second replacement stalling says the same thing the first
+ * one already said, and each costs connections that the health check and every
+ * request are drawing from.
+ */
+export const WATCHDOG_MAX_CONCURRENT_PASSES = 2;
 
 export interface JobWatchdogDeps {
   reconcile?: typeof reconcileInterruptedJobs;
@@ -97,28 +119,45 @@ export function startJobWatchdog(deps: JobWatchdogDeps = {}): void {
 
   // A pass is two round trips and a loop over what it found, so it can outlive
   // its own interval on a slow database. Two overlapping passes would read the
-  // same stale rows and both act, and while `ownedByThisRun` means the second
-  // write matches nothing, the counts would still double and the log would
-  // report work that did not happen.
-  let inFlight = false;
+  // same stale rows and both act, and while the reclaim's compare-and-swaps
+  // mean the second writes nothing, the counts would still double and the log
+  // would report work that did not happen.
+  //
+  // TWO COUNTERS, because they answer different questions. `holdingLane` is
+  // how many passes are still expected to finish, which is what gates an
+  // ordinary tick. `outstanding` is how many have not actually settled,
+  // including ones already given up on, which is what bounds the connections a
+  // hung database can tie up. A single boolean cannot express both, and which
+  // one it would express is exactly what the two reviewers disagreed about.
+  let holdingLane = 0;
+  let outstanding = 0;
 
   const once = (): void => {
-    if (inFlight) {
+    if (holdingLane > 0) {
       log.warn({}, "report job watchdog still running; skipping a tick");
       return;
     }
-    inFlight = true;
-    // Released by whichever comes first, the pass or the deadline, and only
-    // once. Without the guard a pass settling after its deadline would clear a
-    // flag a LATER pass had set, so two really would run together.
-    let lane = true;
+    if (outstanding >= WATCHDOG_MAX_CONCURRENT_PASSES) {
+      log.error(
+        { outstanding },
+        "report job watchdog passes are piling up unfinished; skipping a tick rather than adding another",
+      );
+      return;
+    }
+    holdingLane++;
+    outstanding++;
+    // The lane is given up by whichever comes first, the pass or the deadline,
+    // and only once. Without the guard a pass settling after its deadline
+    // would release a lane a LATER pass had taken, so two really would run
+    // together.
+    let holdsLane = true;
     const release = (): void => {
-      if (!lane) return;
-      lane = false;
-      inFlight = false;
+      if (!holdsLane) return;
+      holdsLane = false;
+      holdingLane--;
     };
     const abandon = delay(() => {
-      if (!lane) return;
+      if (!holdsLane) return;
       log.error(
         {},
         "a report job watchdog pass has not finished; letting the next tick run anyway",
@@ -151,6 +190,10 @@ export function startJobWatchdog(deps: JobWatchdogDeps = {}): void {
       })
       .finally(() => {
         clearTimeout(abandon as ReturnType<typeof setTimeout>);
+        // Always, even for a pass already given up on: this is the count of
+        // what is really still running, and it is what stops replacements
+        // accumulating against a database that never answers.
+        outstanding--;
         release();
       });
   };

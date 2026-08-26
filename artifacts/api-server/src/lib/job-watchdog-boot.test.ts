@@ -25,8 +25,12 @@ vi.mock("./job-runner", async () => {
   };
 });
 
-const { startJobWatchdog, WATCHDOG_INTERVAL_MS, WATCHDOG_PASS_DEADLINE_MS } =
-  await import("./job-watchdog-boot");
+const {
+  startJobWatchdog,
+  WATCHDOG_INTERVAL_MS,
+  WATCHDOG_PASS_DEADLINE_MS,
+  WATCHDOG_MAX_CONCURRENT_PASSES,
+} = await import("./job-watchdog-boot");
 const { HEARTBEAT_INTERVAL_MS, HEARTBEAT_STALE_AFTER_MS } =
   await import("./job-runner");
 
@@ -326,5 +330,65 @@ describe("the watchdog's production wiring", () => {
 
     h.armed[0].fn();
     await vi.waitFor(() => expect(kickSpy).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("a database that never answers", () => {
+  it("stops adding passes once the cap is reached", async () => {
+    // The other half of releasing the lane, and the two are a pair rather than
+    // alternatives. Without the release, one hung query stops the watchdog for
+    // the life of the process. Without the cap, a hung database collects a new
+    // pass every window for ever, each holding connections from a pool of ten
+    // that also serves every request on this instance. Two reviewers argued
+    // for opposite sides of that; this is what makes both of them right.
+    const h = harness();
+    const reconcile = vi.fn().mockImplementation(() => new Promise(() => {}));
+    startJobWatchdog({ ...h, reconcile });
+
+    // Every tick: take the lane, hang, hit the deadline, free the lane.
+    for (let i = 0; i < 6; i++) {
+      h.armed[0].fn();
+      await settle();
+      h.deadlines[i]?.fn();
+      await settle();
+    }
+
+    expect(reconcile).toHaveBeenCalledTimes(WATCHDOG_MAX_CONCURRENT_PASSES);
+    expect(WATCHDOG_MAX_CONCURRENT_PASSES).toBe(2);
+    // And it says so, at error level, rather than going quiet: a watchdog that
+    // has stopped working is the thing a person most needs to be told.
+    expect(h.log.error).toHaveBeenCalledWith(
+      expect.objectContaining({ outstanding: WATCHDOG_MAX_CONCURRENT_PASSES }),
+      expect.stringContaining("piling up"),
+    );
+  });
+
+  it("recovers the moment the passes settle", async () => {
+    const h = harness();
+    const releases: Array<() => void> = [];
+    const reconcile = vi
+      .fn()
+      .mockImplementation(
+        () => new Promise((r) => releases.push(() => r(nothing))),
+      );
+    startJobWatchdog({ ...h, reconcile });
+
+    for (let i = 0; i < 3; i++) {
+      h.armed[0].fn();
+      await settle();
+      h.deadlines[i]?.fn();
+      await settle();
+    }
+    expect(reconcile).toHaveBeenCalledTimes(2);
+
+    // The cap counts what is REALLY outstanding, not what was given up on, so
+    // a database that comes back frees the watchdog rather than leaving it
+    // capped for ever.
+    releases.forEach((r) => r());
+    await settle();
+
+    h.armed[0].fn();
+    await settle();
+    expect(reconcile).toHaveBeenCalledTimes(3);
   });
 });
