@@ -232,9 +232,31 @@ type ClaimResult =
  * tell `<=` from `>=` and the two differ by claiming precisely the rows that
  * are still waiting.
  *
- * The null arm is not defensive. Every job enqueued by an upload has no
- * `not_before` at all, so a gate without it would hold back the entire normal
- * path for ever.
+ * The null arm is not defensive. Nothing writes `not_before` at enqueue, so
+ * every upload this product receives arrives with a null and a gate without
+ * the arm would hold back the entire normal path for ever.
+ *
+ * NULL MEANS "NO DELAY WAS RECORDED", which is not quite the same as "this job
+ * never lost a run", and the difference is a deploy. Migrations run before the
+ * new image goes live, so for a few minutes the OLD code requeues against the
+ * NEW schema and writes no delay; a job requeued in that window, or one
+ * already sitting in the queue when the column was added, reaches this gate as
+ * a null and starts at once. It is also the oldest queued row, since the
+ * `attempts` ordering went away in the same change, so it starts at the head.
+ *
+ * That is accepted rather than patched, and the argument is specific to the
+ * window rather than a shrug. What the delay exists to prevent is a second
+ * transfer of the same file competing with the abandoned first one, and in a
+ * deploy window the process that owned that transfer is the one being
+ * replaced, so the transfer dies with it. What is left is one job taking the
+ * head of the queue once, which is exactly the behaviour this repository
+ * shipped with until now, bounded by `MAX_REPORT_JOB_ATTEMPTS`.
+ *
+ * The alternative was a second condition, treating a null with a non-zero
+ * `attempts` as suspect. That is a permanent second scheduling rule, able to
+ * disagree with the first, bought to cover a few minutes once per deploy. A
+ * backfill in the migration cannot help either: it would stamp an instant that
+ * has already passed by the time the new image reads it.
  */
 export function claimableNow(now: Date) {
   return and(

@@ -902,11 +902,18 @@ describe("the gate that decides a job may start yet", () => {
     expect(String(params[1])).toMatch(/Z$/);
   });
 
-  it("lets a job that never lost a run through, which is every upload", () => {
+  it("lets a row with no recorded delay through, which is every upload", () => {
     // The null arm carries the entire normal path: nothing writes
     // `not_before` at enqueue, so a gate without it would hold every upload
     // this product receives. Dropping the arm changes the rendered text, which
     // is what the assertion above would catch; this one says why it matters.
+    //
+    // Said as "no recorded delay" rather than "never lost a run" on purpose.
+    // They come apart for one deploy: the migration lands before the new
+    // image, so the old code requeues without writing the column and those
+    // rows reach the gate as nulls. `claimableNow` carries the reasoning for
+    // why that is accepted; nothing here can test it, because the row is
+    // written by a build this suite cannot run.
     const { sql: text } = render(new Date());
 
     expect(text).toContain('"report_jobs"."not_before" is null or');
