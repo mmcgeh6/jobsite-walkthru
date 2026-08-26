@@ -10,6 +10,7 @@ import {
   sweepOrphanedVideos,
   kickJobRunner,
 } from "./lib/job-runner";
+import { startVideoSweep } from "./lib/video-sweep-boot";
 import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 import { startDropboxSync } from "./lib/dropbox-sync-boot";
 import { startStripSweep } from "./lib/frame-strip-boot";
@@ -151,6 +152,11 @@ app.listen(port, (err) => {
         if (removed > 0) {
           logger.warn({ removed }, "removed orphaned uploaded videos");
         }
+        // The repeat, armed only once the ordered boot pass above has run.
+        // Starting it earlier would let a tick fire before the reconcile put a
+        // requeued job back in `queued`, and the sweep would then delete a
+        // video that job still needs.
+        startVideoSweep();
       });
     })
     .catch((err) => {

@@ -140,9 +140,37 @@ const poolMax = Number.parseInt(process.env.DATABASE_POOL_MAX ?? "", 10);
  */
 export const STATEMENT_TIMEOUT_MS = 30_000;
 
+/**
+ * The client-side companion, and the ONLY thing here that fires when the
+ * server is not there to fire anything.
+ *
+ * `statement_timeout` is enforced by the backend, so a failover or a restart
+ * with queries in flight bounds nothing: every socket has sent a query and
+ * will never receive a byte back, no timer is running anywhere, and the pool
+ * is consumed. `query_timeout` is a timer in this process, so it ends that
+ * wait regardless of what the far end is doing.
+ *
+ * IT IS SET ABOVE THE SERVER BOUND, deliberately, and the order is the whole
+ * design. When the server is alive it answers first with SQLSTATE `57014`,
+ * which the runner recognises and turns into a requeue that keeps the
+ * walkthrough. This only wins the race when no answer is coming at all, which
+ * is exactly the case it exists for. Setting it below would make the
+ * unrecognisable error the common one.
+ *
+ * IT WAS NOT SAFE TO ADD UNTIL NOW. `pg` raises a bare `Error("Query read
+ * timeout")` with no code, so the runner cannot name it, and an unnamed
+ * failure was terminal AND discarded the walkthrough. It became safe when
+ * terminal stopped meaning discarded: see the branch in `job-runner.ts` that
+ * now keeps the video whatever went wrong. Adding this first would have traded
+ * an indefinite hang for deleted client media, which is the trade this file
+ * refused twice already.
+ */
+export const QUERY_TIMEOUT_MS = STATEMENT_TIMEOUT_MS + 5_000;
+
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   statement_timeout: STATEMENT_TIMEOUT_MS,
+  query_timeout: QUERY_TIMEOUT_MS,
   ...(Number.isInteger(poolMax) && poolMax > 0 ? { max: poolMax } : {}),
 });
 export const db = drizzle(pool, { schema });

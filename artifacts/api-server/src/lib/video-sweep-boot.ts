@@ -1,0 +1,85 @@
+import { logger } from "./logger";
+import { sweepOrphanedVideos, VIDEO_SWEEP_GRACE_MS } from "./job-runner";
+
+/**
+ * How often the uploaded-video reclaimer runs, on top of the boot pass.
+ *
+ * IT USED TO RUN ONLY AT BOOT, and the comment beside the one caller that
+ * keeps a video said the disk cost was "bounded within VIDEO_SWEEP_GRACE_MS".
+ * That was false in a way worth writing down rather than quietly fixing: the
+ * grace bounds nothing on its own, it only stops a single pass deleting a file
+ * younger than an hour. What bounded the cost was the next restart, so a kept
+ * walkthrough survived until somebody deployed, which on this project is a
+ * cadence rather than a guarantee.
+ *
+ * That mattered little while exactly one failure kept a video. It matters now
+ * that every terminal failure does, which is the change this constant exists
+ * to make safe: the ceiling on a kept file is this interval plus the grace,
+ * about two hours, instead of however long until the next deploy.
+ *
+ * An hour rather than the six the artifact sweep uses, because the unit here
+ * is different. A walkthrough is up to 500MB on a 10GB disk, so a handful of
+ * them is a real fraction of the volume, where an orphaned screenshot
+ * directory is kilobytes.
+ */
+export const VIDEO_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+export type VideoSweepBootDeps = {
+  run?: () => Promise<number>;
+  setIntervalFn?: (fn: () => void, ms: number) => unknown;
+  log?: Pick<typeof logger, "warn" | "error">;
+};
+
+/**
+ * Runs the reclaimer now and then on a timer.
+ *
+ * The boot pass is deliberately NOT moved in here. It has an ordering
+ * requirement this timer does not: it must run strictly after the reconcile,
+ * so that a job requeued by the reconcile is back in `queued` before the sweep
+ * decides what nothing needs. `index.ts` still owns that one, and this adds the
+ * repeat.
+ *
+ * The in-flight latch is the same shape as the artifact sweep's, and it is not
+ * decoration: the pass reads a directory and unlinks files, so on a slow volume
+ * two overlapping passes would race on the same entries and each log a warning
+ * about a file the other removed.
+ */
+export function startVideoSweep(deps: VideoSweepBootDeps = {}): void {
+  const run = deps.run ?? sweepOrphanedVideos;
+  const schedule = deps.setIntervalFn ?? setInterval;
+  const log = deps.log ?? logger;
+
+  let inFlight = false;
+
+  const once = (): void => {
+    if (inFlight) {
+      log.warn({}, "video reclamation still running; skipping a tick");
+      return;
+    }
+    inFlight = true;
+    void run()
+      .then((removed) => {
+        if (removed > 0) {
+          log.warn({ removed }, "removed orphaned uploaded videos");
+        }
+      })
+      .catch((err) => {
+        log.error(
+          { err },
+          "could not reclaim orphaned videos; disk will not be freed",
+        );
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  const timer = schedule(once, VIDEO_SWEEP_INTERVAL_MS);
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    (timer as { unref: () => void }).unref();
+  }
+}
+
+/** Exported so a test can compare rather than restate the ceiling. */
+export const KEPT_VIDEO_CEILING_MS =
+  VIDEO_SWEEP_INTERVAL_MS + VIDEO_SWEEP_GRACE_MS;

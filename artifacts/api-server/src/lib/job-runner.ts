@@ -756,14 +756,39 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // and is not fixable from here: a response that arrived and lost the
       // race is gone by the time this branch runs. What this branch fixes for
       // both is the consequence. The video survives instead of being
-      // destroyed, `sweepOrphanedVideos` reclaims it within
-      // VIDEO_SWEEP_GRACE_MS so the disk cost is bounded, and the promise that
-      // a budget set too low costs an attempt rather than the PM's upload is
-      // true at the cap as well as before it.
-      outcome = {
-        error: GENERIC_FAILURE,
-        keepVideo: isRetryableRunFailure(err),
-      };
+      // destroyed, and the promise that a budget set too low costs an attempt
+      // rather than the PM's upload is true at the cap as well as before it.
+      //
+      // This used to say the file was reclaimed "within VIDEO_SWEEP_GRACE_MS",
+      // and that was false. The grace bounds nothing on its own: it only stops
+      // a pass deleting a file younger than an hour, and the pass ran at boot
+      // alone, so what actually bounded a kept video was the next deploy. It is
+      // true now, because `startVideoSweep` runs the reclaimer on a timer as
+      // well; the ceiling is `KEPT_VIDEO_CEILING_MS`.
+      // KEEP IT, WHATEVER WENT WRONG. This used to keep the walkthrough only
+      // for a failure the runner could NAME, and that condition was the wrong
+      // shape rather than the wrong list.
+      //
+      // Both populations arrive as plain errors with no code. Gemini's
+      // data failures are `new Error("Empty response from Gemini")` and the
+      // like; a dead connection is `new Error("Connection terminated
+      // unexpectedly")`. Nothing distinguishes them mechanically, so any list
+      // deciding between them is a guess, and the guess was being made in the
+      // one place where being wrong destroys a 500MB upload that cannot be
+      // re-filmed and has no retry control anywhere in the product.
+      //
+      // The two ways to be wrong are not comparable, which is what settles it.
+      // Keeping a file that turns out to be dead weight costs disk for at most
+      // `KEPT_VIDEO_CEILING_MS`, because the reclaimer runs on a timer now
+      // rather than only at boot. Deleting a file that was recoverable costs a
+      // project manager another upload from a jobsite over cellular.
+      //
+      // What stops this becoming a leak dressed as caution is the reclaimer,
+      // not this branch: a `failed` row is outside the keep set the sweep
+      // builds from `queued` and `running`, so the file goes on the next pass
+      // once it is older than the grace. That is a real bound now; before the
+      // timer existed it was "until somebody deploys".
+      outcome = { error: GENERIC_FAILURE, keepVideo: true };
     }
   }
 
@@ -792,9 +817,11 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // requeue path. Keeping the video is the point of that path, so the decision
   // is written where a reader looks for it.
   //
-  // `keepVideo` is the second way to reach that same decision, and it is set
-  // only where a deadline ended the last attempt. A successful run still
-  // discards, which is what stops this becoming a disk leak dressed as caution.
+  // `keepVideo` is the second way to reach that same decision, and it is now
+  // set for EVERY terminal failure, for the reason written at the branch that
+  // sets it. A SUCCESSFUL run still discards, which is the line that stops
+  // this becoming a disk leak: the file is removed the moment it has produced
+  // a report, and only a failure leaves one behind for the sweep.
   const keepVideo = "keepVideo" in outcome && outcome.keepVideo === true;
   if (!("requeue" in outcome) && !keepVideo) discardVideo(job);
 }

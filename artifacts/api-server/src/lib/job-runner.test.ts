@@ -385,10 +385,16 @@ describe("the runner, when the database aborts a statement at its bound", () => 
   /**
    * A CONTROL WITH THE SAME SHAPE. An error wrapped exactly the same way, one
    * level down, carrying a code that is a statement about the DATA rather than
-   * about a bound. It must stay terminal and its video must go: without this,
-   * "anything wrapped is retryable" passes every test above.
+   * about a bound. It must stay TERMINAL, which is what this proves: without
+   * it, "anything wrapped is retryable" passes every test above.
+   *
+   * It no longer asserts the file is deleted, and that is the change rather
+   * than a weakening. Terminal and discarded used to be the same decision;
+   * they are now separate, because nothing can tell a data failure from an
+   * infrastructure one mechanically and the guess was being made where being
+   * wrong destroys a walkthrough. The reclaimer bounds the cost instead.
    */
-  it("still frees the video when the wrapped code is a data failure", async () => {
+  it("still refuses to retry when the wrapped code is a data failure", async () => {
     const queued = job({ id: 45, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -409,7 +415,10 @@ describe("the runner, when the database aborts a statement at its bound", () => 
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
+    // since nothing can name a data failure mechanically; the reclaimer bounds
+    // the cost on a timer instead.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 });
 
@@ -533,12 +542,15 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
-  // THE OTHER HALF, and the one that stops the rule above becoming "never
-  // delete anything". A failure that is not a deadline is a failure of the
-  // WORK, so retrying it would fail the same way and the video is dead weight.
-  // Without this, widening `keepVideo` to every terminal failure passes every
-  // other assertion in this block while filling a 10GB disk.
-  it("still frees the video when the terminal failure is not a deadline", async () => {
+  // THE OTHER HALF: a failure that is not a bound must not be RETRIED, because
+  // retrying reproduces it and burns the attempt budget and Gemini quota.
+  //
+  // What stops this becoming "never delete anything" is no longer this test.
+  // It is the successful path, which still discards the moment a report exists
+  // (see "marks a job succeeded"), plus the reclaimer now running on a timer
+  // rather than only at boot. Those two are what bound the disk; this one
+  // bounds the retries.
+  it("still refuses to retry when the terminal failure is not a deadline", async () => {
     const queued = job({ id: 21, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -555,7 +567,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
+    // since nothing can name a data failure mechanically; the reclaimer bounds
+    // the cost on a timer instead.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
   // THE COMPARE-AND-SWAP, not just the values. Two mutants survived the first
@@ -711,7 +726,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     expect(updates.some((u) => u.values.status === "queued")).toBe(false);
     const terminal = updates.find((u) => u.values.status === "failed");
     expect(terminal).toBeDefined();
-    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    // KEPT NOW, not deleted. Terminal and discarded are separate decisions
+    // since nothing can name a data failure mechanically; the reclaimer bounds
+    // the cost on a timer instead.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
   // The requeued job is BY CONSTRUCTION the oldest queued row, so an ordering
@@ -788,7 +806,7 @@ describe("the runner, finishing a job", () => {
     expect(fs.existsSync(queued.videoPath)).toBe(false);
   });
 
-  it("marks a job failed without leaking the real error, and still deletes the video", async () => {
+  it("marks a job failed without leaking the real error, and keeps the video", async () => {
     const queued = job({ id: 2 });
     selectResults = [[queued], []];
     claimReturns = [{ ...queued, status: "running", attempts: 1 }];
@@ -809,7 +827,10 @@ describe("the runner, finishing a job", () => {
     expect(message).not.toContain("gemini");
     expect(message.length).toBeGreaterThan(0);
 
-    expect(fs.existsSync(queued.videoPath)).toBe(false);
+    // KEPT. A terminal failure no longer discards, because nothing can tell a
+    // data failure from an infrastructure one mechanically. The success path
+    // above still discards, and that is what keeps this from being a leak.
+    expect(fs.existsSync(queued.videoPath)).toBe(true);
   });
 
   it("counts the attempt when it claims the job, not when it finishes", async () => {

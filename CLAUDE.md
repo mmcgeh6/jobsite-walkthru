@@ -762,7 +762,8 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
 
 - **Three things reclaim disk, they run on different triggers, and the newest
   one deletes client media.** `sweepOrphanedVideos` runs at boot after the
-  reconcile; `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
+  reconcile AND hourly after that (`video-sweep-boot.ts`);
+  `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
   (`orphan-artifact-sweep.ts`) runs at boot AND every six hours, and it is the
   one that removes screenshot directories, stored PDFs and staged photos. A
   screenshot cannot be regenerated once its walkthrough video is gone, so
@@ -964,6 +965,39 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   variables: a bound the deployment can unset would fail open and say nothing.
   `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
   not affected by any of this, which is what keeps a long migration legal.
+
+- **A terminal report keeps its walkthrough now, and the reclaimer is what
+  makes that safe.** `job-runner.ts` used to keep the uploaded video only for a
+  failure it could NAME, and that condition was the wrong SHAPE rather than the
+  wrong list: Gemini's data failures are `new Error("Empty response from
+Gemini")` and a dead connection is `new Error("Connection terminated
+unexpectedly")`, so nothing distinguishes them mechanically. Any list
+  deciding between them is a guess, made where being wrong destroys a 500MB
+  upload that cannot be re-filmed and has no retry control in the product.
+
+  **The two errors are not comparable, which is what settles it.** Keeping dead
+  weight costs disk for at most `KEPT_VIDEO_CEILING_MS`. Deleting something
+  recoverable costs a project manager another upload from a jobsite.
+
+  **What stops it being a leak is NOT that branch.** It is the success path,
+  which still discards the moment a report exists, plus the reclaimer running on
+  a timer. Both are pinned by tests, and both were mutation-checked: reverting
+  the keep, deleting the success-path discard, and un-scheduling the sweep each
+  go red.
+
+  **The claim that the grace period bounded this was false**, and it sat in a
+  comment for a card and a half. `VIDEO_SWEEP_GRACE_MS` only stops a pass
+  deleting a file younger than an hour; with the pass running at boot alone,
+  what actually bounded a kept video was the next deploy. Read a bound as the
+  interval PLUS the grace, and check that something schedules the interval.
+
+  **`query_timeout` became safe to add at the same moment, and only then.** It
+  is the one bound here that fires when the server is gone, since
+  `statement_timeout` is enforced by a backend that is no longer there. `pg`
+  raises a bare `Error("Query read timeout")` with no code, so the runner cannot
+  name it, and before terminal stopped meaning discarded that would have traded
+  an indefinite hang for deleted client media. It is set ABOVE the server bound
+  so the recognisable SQLSTATE wins whenever an answer is coming at all.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
