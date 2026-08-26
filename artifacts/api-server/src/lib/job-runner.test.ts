@@ -158,7 +158,8 @@ const {
   cancelScheduledWakeForTests,
   RETRY_BACKOFF_MS,
 } = await import("./job-runner");
-const { MAX_REPORT_JOB_ATTEMPTS } = await import("@workspace/db");
+const { MAX_REPORT_JOB_ATTEMPTS, reportJobsTable } =
+  await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
 const { GeminiDeadlineError } = await import("./gemini");
 
@@ -883,8 +884,6 @@ describe("the gate that decides a job may start yet", () => {
       '("report_jobs"."status" = $1 and ("report_jobs"."not_before" is null' +
         ' or "report_jobs"."not_before" <= $2))',
     );
-    // The instant is a bound parameter rather than text, and it is the one the
-    // caller passed rather than one this condition read for itself.
     // The instant is a bound parameter rather than text, and it arrives as
     // drizzle's mapping of the COLUMN rather than as a raw Date. That mapping
     // is the whole reason this column can be compared safely: `not_before` is
@@ -905,6 +904,51 @@ describe("the gate that decides a job may start yet", () => {
     const { sql: text } = render(new Date());
 
     expect(text).toContain('"report_jobs"."not_before" is null or');
+  });
+});
+
+describe("what a not_before survives a round trip as", () => {
+  // `heldUntil` is the only value in this feature that is read back out of the
+  // database and then used in ARITHMETIC, against `Date.now()`, so it is the
+  // only one where a wrong instant becomes a wrong delay rather than a wrong
+  // label. `created_at` and `updated_at` have the same type and have never
+  // been exposed this way.
+  //
+  // This suite pins TZ to America/Chicago (see `vitest.config.ts`), which is
+  // what gives the test teeth: under UTC a mapper that parsed the naive text
+  // in LOCAL time would agree with a correct one and this would prove nothing.
+  const column = reportJobsTable.notBefore;
+
+  it("is the same instant going out and coming back, five hours from UTC", () => {
+    const written = new Date("2026-08-26T08:00:00.000Z");
+
+    // Out: drizzle sends the UTC ISO string, so the naive column stores UTC
+    // wall clock. Postgres ignores the offset for a `timestamp`, which is
+    // exactly why the string has to be UTC in the first place.
+    expect(column.mapToDriverValue(written)).toBe("2026-08-26T08:00:00.000Z");
+
+    // Back: `pg` hands a naive timestamp over as TEXT with no zone, because
+    // drizzle replaces the driver's own parser for this type. A bare
+    // `new Date` on that text reads it in the process timezone, which is the
+    // failure this asserts against: it would land five hours out and the wake
+    // would be scheduled for an instant nobody is waiting on.
+    // `mapFromDriverValue` is declared `unknown` on the base column type, so
+    // the cast is unavoidable rather than lazy. The assertions below are what
+    // check it really is a Date, which is why they call Date methods on it.
+    const fromDriver = column.mapFromDriverValue(
+      "2026-08-26 08:00:00",
+    ) as Date;
+    expect(fromDriver).toBeInstanceOf(Date);
+    expect(fromDriver.toISOString()).toBe("2026-08-26T08:00:00.000Z");
+    expect(fromDriver.getTime()).toBe(written.getTime());
+  });
+
+  it("would be five hours out if the text were parsed locally, which proves the above", () => {
+    // The CONTROL. Without it the assertion above passes on any machine whose
+    // clock happens to be UTC, and would say nothing about the hazard.
+    const locallyParsed = new Date("2026-08-26 08:00:00");
+
+    expect(locallyParsed.toISOString()).not.toBe("2026-08-26T08:00:00.000Z");
   });
 });
 
@@ -943,6 +987,7 @@ describe("the wait a requeued job serves", () => {
     });
     claimReturns = [];
     selectResults = [[interrupted]];
+    const before = Date.now();
 
     await reconcileInterruptedJobs();
 
@@ -953,7 +998,19 @@ describe("the wait a requeued job serves", () => {
     // `attempts` no longer ordering the queue this row is the oldest and would
     // otherwise take the whole drain first, so a video that kills the process
     // would starve every healthy upload on the next boot as well.
-    expect(requeue!.values.notBefore).toBeInstanceOf(Date);
+    const notBefore = requeue!.values.notBefore as Date;
+    expect(notBefore).toBeInstanceOf(Date);
+    // IN THE FUTURE, and derived from the constant. Asserting only the type
+    // let a mutation that SUBTRACTED the backoff survive a whole battery: an
+    // instant in the past passes the gate immediately, which is not a shorter
+    // wait but no wait at all, and the reconcile path is precisely where that
+    // hands the queue back to the video that just killed the process.
+    expect(notBefore.getTime()).toBeGreaterThanOrEqual(
+      before + RETRY_BACKOFF_MS,
+    );
+    expect(notBefore.getTime()).toBeLessThanOrEqual(
+      Date.now() + RETRY_BACKOFF_MS,
+    );
   });
 
   it("is a minute, and this is the assertion that a zero would fail", () => {
@@ -1018,10 +1075,14 @@ describe("waking up for a job that is only waiting on the clock", () => {
   it("wakes for the job that becomes claimable FIRST, not the oldest", async () => {
     // The held query orders by the wait, not by age, and the two disagree
     // whenever a young job's backoff expires before an old job's. Waking for
-    // the wrong one leaves the ready job waiting for a timer set to somebody
-    // else's clock, which is the original bug with a longer fuse. The fixture
-    // hands back what an ascending order would return; a descending one would
-    // return the far row and schedule five seconds too late.
+    // the wrong one leaves the ready job waiting on a timer set to somebody
+    // else's clock, which is the original bug with a longer fuse.
+    //
+    // THE RECORDED CLAUSE IS THE ASSERTION, not the two rows. The fake hands
+    // back whatever the fixture says no matter what was ordered, so a
+    // descending sort would still return the near row here and the delay
+    // assertion alone would pass it. The rows are there to make the case
+    // concrete for a reader; only the clause can fail.
     const soon = new Date(Date.now() + 5_000);
     selectResults = [[], [{ notBefore: soon }, { notBefore: new Date(Date.now() + 10_000) }]];
     const wake = captureWake(5_000);
@@ -1033,6 +1094,32 @@ describe("waking up for a job that is only waiting on the clock", () => {
     expect(wake.calls).toHaveLength(1);
     const orderedByWait = orderBys.at(-1)!.map((o) => describeSql(o));
     expect(orderedByWait).toEqual(["not_before asc"]);
+  });
+
+  it("replaces the pending wake rather than adding to it", async () => {
+    // Two idle drains in a row each want a wake for the same row. Without the
+    // replacement every drain that ends idle leaves another live timer behind,
+    // and every one of them kicks: a burst of uploads settling at once would
+    // arm a burst of redundant drains. Harmless individually, unbounded in
+    // aggregate, and invisible without this.
+    const heldUntil = new Date(Date.now() + 5_000);
+    selectResults = [[], [{ notBefore: heldUntil }], [], [{ notBefore: heldUntil }]];
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    const wake = captureWake(5_000);
+
+    kickJobRunner();
+    await settle();
+    kickJobRunner();
+    await settle();
+    wake.restore();
+    const clearCount = cleared.mock.calls.length;
+    cleared.mockRestore();
+
+    expect(wake.calls).toHaveLength(2);
+    // The second scheduling cleared the first. Not "at least one": a runner
+    // that cleared on every pass including the first would also pass a
+    // >= assertion, and that one is a different bug.
+    expect(clearCount).toBe(1);
   });
 
   it("schedules nothing when the queue is simply empty", async () => {

@@ -286,6 +286,16 @@ async function claimNextJob(): Promise<ClaimResult> {
     // them needs a timer. Ordered by the wait itself rather than by age: the
     // job that becomes claimable first is the one to wake for, and it is not
     // necessarily the oldest.
+    //
+    // THE isNotNull FILTER CANNOT BE KILLED BY A TEST HERE, and it is kept
+    // anyway; leaving that unsaid is how an untested line gets deleted later
+    // as dead weight. Reaching this point means no queued row was claimable,
+    // so no queued row has a null `not_before` and the filter cannot change
+    // which row comes back. It is not redundant against the DATABASE though:
+    // without it, correctness would rest on Postgres sorting nulls last under
+    // a plain ascending sort. That is a default rather than something this
+    // code states, and if it moved, the query would answer with a null and the
+    // wake would be dropped in silence.
     const [held] = await db
       .select({ notBefore: reportJobsTable.notBefore })
       .from(reportJobsTable)
