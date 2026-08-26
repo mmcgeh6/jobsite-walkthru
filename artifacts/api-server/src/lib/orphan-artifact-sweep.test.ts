@@ -145,6 +145,16 @@ describe("which top-level directory a path belongs to", () => {
     );
   });
 
+  it("maps a thumbnail directory THREE levels down to the same report", () => {
+    // The mirror image of the shipped defect. A contract that refused MORE than
+    // two levels would pass every other assertion here and drop the directory
+    // of any report whose thumbnails sit in their own subdirectory, which is
+    // the shape the frame picker's fixture already produces.
+    expect(topLevelDirFor("/a/shots", "/a/shots/report_x/strip_2/thumbs")).toBe(
+      path.join(SHOTS, "report_x"),
+    );
+  });
+
   it("refuses the root itself", () => {
     // Nominating the root would put the whole tree into the keep set, or worse
     // into the removal set.
@@ -429,11 +439,12 @@ describe("a file rewritten between the listing and the removal", () => {
     expect(freshMtimeMs).not.toHaveBeenCalled();
   });
 
-  it("still refuses on the RE-READ when the listing was stale the other way", async () => {
-    // The inverse, and the reason the recheck is a comparison rather than a
-    // presence test: a listing can also be stale in the direction that makes an
-    // entry look FRESH. The recheck uses the same cutoff as the listing, so the
-    // two agree about what stale means.
+  it("never reaches the re-read when the LISTING already kept the entry", async () => {
+    // The name used to promise a refusal on the re-read, which this body proves
+    // does not happen: the entry is 5s old, the listing keeps it, and
+    // `removeGuarded` is never called. Skipping early is what makes the recheck
+    // cheap, and it is not a second chance to condemn. Renamed after review
+    // pointed out that the title measured nothing about the re-read.
     const pdf = makeFile(pdfs, "report-4-site-readiness.pdf", 5_000);
     const result = await sweepOrphanArtifacts(
       roots(),
@@ -610,6 +621,98 @@ describe("the rehearsal, which is the production default", () => {
     makeDir("report_inflight", 5_000);
     const result = await sweepOrphanArtifacts(roots(), deps({ dryRun: true }));
     expect(result.wouldRemove).toEqual([]);
+  });
+});
+
+describe("a population that cannot be read", () => {
+  it("SKIPS its own removals rather than running with an empty keep set", async () => {
+    // The half that decides whether media survives. An empty keep set is not a
+    // degraded answer, it is a licence to delete everything in that root, and
+    // the shape that produces one is a transient database error.
+    const orphan = makeDir("report_dead");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        keptScreenshotDirs: async () => {
+          throw new Error("connection terminated");
+        },
+      }),
+    );
+    expect(result.removedScreenshotDirs).toEqual([]);
+    expect(fs.existsSync(orphan)).toBe(true);
+    expect(result.refused).toEqual([
+      {
+        path: path.resolve(screenshots),
+        reason: "population-failed",
+        detail: "connection terminated",
+      },
+    ]);
+  });
+
+  it("keeps going with the OTHER populations", async () => {
+    const orphanPdf = makeFile(pdfs, "report-9-site-readiness.pdf");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        keptScreenshotDirs: async () => {
+          throw new Error("boom");
+        },
+      }),
+    );
+    expect(result.removedPdfs).toEqual([orphanPdf]);
+  });
+
+  it("preserves what an EARLIER population already removed", async () => {
+    // Without this the whole call rejects and the caller is handed nothing but
+    // "could not reclaim", so the log and the disk disagree about what is on
+    // the volume. Same defect as a silent failed removal, one level up.
+    const orphanDir = makeDir("report_dead");
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        keptPdfFiles: async () => {
+          throw new Error("gone");
+        },
+      }),
+    );
+    expect(result.removedScreenshotDirs).toEqual([orphanDir]);
+    expect(result.refused).toEqual([
+      {
+        path: path.resolve(pdfs),
+        reason: "population-failed",
+        detail: "gone",
+      },
+    ]);
+  });
+
+  it("records a failed LISTING the same way", async () => {
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        listStagedEntries: async () => {
+          throw new Error("EACCES");
+        },
+      }),
+    );
+    expect(result.refused).toEqual([
+      {
+        path: path.resolve(staging),
+        reason: "population-failed",
+        detail: "EACCES",
+      },
+    ]);
+  });
+
+  it("still reports the disk, because that is what the pass is for", async () => {
+    const result = await sweepOrphanArtifacts(
+      roots(),
+      deps({
+        keptScreenshotDirs: async () => {
+          throw new Error("boom");
+        },
+      }),
+    );
+    expect(result.disk).toEqual({ totalBytes: 10_000, freeBytes: 9_000 });
   });
 });
 

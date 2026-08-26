@@ -827,8 +827,11 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   it: the contract tests passed full file paths, the boot tests stub the keep set
   entirely, and gate section 14 asserted the SQL produced a directory and then
   never passed that directory through the contract. Both halves validated their
-  own half. The gate now pins the DEPTH each statement returns, one level for a
-  finding and two for a candidate, which is the assertion that closes the seam.
+  own half. The gate now pins the DEPTH each statement returns, and the walk is
+  arbitrary-depth in BOTH directions rather than fixed: one level for a finding,
+  two for an alternate frame, and three for a thumbnail that sits in its own
+  subdirectory. A contract refusing more than two would be the mirror image of
+  the defect above and would pass every other check.
 
   **Containment is `containedIn`, imported, never reimplemented, and it cannot
   refuse anything for this caller.** Be precise about that, because claiming

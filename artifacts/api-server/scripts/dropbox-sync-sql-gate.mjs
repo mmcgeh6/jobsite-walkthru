@@ -2227,13 +2227,23 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
   // too: a statement that changes in the product while this copy does not means
   // this section goes on measuring code that is no longer running.
   const dirOf = (col) => `regexp_replace(${col}, '/[^/]*$', '')`;
+  // THREE COLUMNS AND NO WHERE, matching the product. This copy still read one
+  // column and filtered the nulls after the product had stopped doing either,
+  // so the section was executing a shape nothing runs while the drift check
+  // above it passed on the updated fragment. The fragment and the executed copy
+  // are two separate things to keep in step, which is the trap this file's own
+  // notes describe from the other direction. Raised by CodeRabbit.
   const findingDirs = async () =>
     (
       await q(
-        `SELECT DISTINCT ${dirOf("screenshot_path")} AS dir
-           FROM findings WHERE screenshot_path IS NOT NULL`,
+        `SELECT DISTINCT ${dirOf("screenshot_path")} AS dir,
+                ${dirOf("original_screenshot_path")} AS original_dir,
+                ${dirOf("unrotated_screenshot_path")} AS unrotated_dir
+           FROM findings`,
       )
-    ).rows.map((r) => r.dir);
+    ).rows.flatMap((r) =>
+      [r.dir, r.original_dir, r.unrotated_dir].filter((d) => d !== null),
+    );
   const candidateDirs = async () =>
     (
       await q(
@@ -2251,9 +2261,14 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
   );
   const findingId = (
     await q(
-      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path)
-       VALUES (940, 1, 't', 'l', 'd', 'NOT READY', $1) RETURNING id`,
-      [`${shots}/report_alpha/frame_1.jpg`],
+      `INSERT INTO findings (report_id, finding_order, title, location, description, status, screenshot_path, original_screenshot_path)
+       VALUES (940, 1, 't', 'l', 'd', 'NOT READY', $1, $2) RETURNING id`,
+      // A non-null original, so the two columns added to the keep set carry a
+      // value here rather than being selected and never exercised.
+      [
+        `${shots}/report_alpha/frame_1.jpg`,
+        `${shots}/report_alpha/frame_1_original.jpg`,
+      ],
     )
   ).rows[0].id;
 
@@ -2354,6 +2369,18 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
     "an alternate frame's is exactly TWO, so one contract must serve both",
     cDirs.length > 0 && cDirs.every((r) => depthBelow(r.dir) === 2),
     JSON.stringify(cDirs.map((r) => [r.dir, depthBelow(r.dir)])),
+  );
+  // AND A THUMBNAIL'S CAN BE THREE, which is the mirror image of the defect
+  // this section closes. A contract that refused MORE than two levels would
+  // pass every check above it and drop the directory of any report whose
+  // thumbnails sit in their own subdirectory, so the walk has to be
+  // arbitrary-depth in both directions rather than fixed at two. Raised by
+  // CodeRabbit; the fixture is the reason it is reachable at all.
+  const thumbDepths = cDirs.map((r) => depthBelow(r.thumb_dir));
+  check(
+    "a thumbnail's can be THREE, so the walk cannot be fixed-depth either way",
+    thumbDepths.includes(3),
+    JSON.stringify(cDirs.map((r) => [r.thumb_dir, depthBelow(r.thumb_dir)])),
   );
 
   // THE CASCADE, which is the half nothing under `pnpm test` can observe.

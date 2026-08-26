@@ -111,6 +111,8 @@ export type OrphanRefusal =
   | "not-a-file"
   /** Rewritten between the listing and the removal, so it is live after all. */
   | "touched-since-listing"
+  /** A whole population was skipped: its listing or its keep set failed. */
+  | "population-failed"
   | "removal-failed";
 
 export interface DiskUsage {
@@ -312,45 +314,87 @@ export async function sweepOrphanArtifacts(
   const now = deps.now();
   const cutoff = now - ORPHAN_GRACE_MS;
 
-  const keptDirs = await deps.keptScreenshotDirs();
-  for (const entry of await deps.listScreenshotEntries()) {
-    const full = path.join(path.resolve(roots.screenshots), entry.name);
-    if (keptDirs.has(full)) continue;
-    if (entry.mtimeMs > cutoff) continue;
-    if (!entry.isDirectory) {
-      // A FILE directly in the screenshots root, or a symlink named like a
-      // report directory. Nothing this server writes puts either there, and a
-      // recursive remove is the wrong instrument for both, so it is named in
-      // the log instead of guessed at.
-      result.refused.push({ path: full, reason: "not-a-directory" });
-      continue;
+  // EACH POPULATION IS ITS OWN TRY, and the two reasons are separate.
+  //
+  // One: a failure in a later population must not throw away what an earlier
+  // one already did. Removals have happened by then, and a rejected promise
+  // hands the caller nothing but "could not reclaim", so the log and the disk
+  // disagree about what is on the volume. That is the same defect as a silent
+  // failed removal, one level up. Raised by CodeRabbit.
+  //
+  // Two, and this is the half that decides whether media survives: the keep set
+  // is read INSIDE the try, so a keep set that cannot be read SKIPS its
+  // population rather than proceeding with an empty one. An empty keep set is
+  // not a degraded answer, it is a licence to delete everything, and the shape
+  // that produces it is a transient database error.
+  await population(path.resolve(roots.screenshots), result, async () => {
+    const keptDirs = await deps.keptScreenshotDirs();
+    for (const entry of await deps.listScreenshotEntries()) {
+      const full = path.join(path.resolve(roots.screenshots), entry.name);
+      if (keptDirs.has(full)) continue;
+      if (entry.mtimeMs > cutoff) continue;
+      if (!entry.isDirectory) {
+        // A FILE directly in the screenshots root, or a symlink named like a
+        // report directory. Nothing this server writes puts either there, and a
+        // recursive remove is the wrong instrument for both, so it is named in
+        // the log instead of guessed at.
+        result.refused.push({ path: full, reason: "not-a-directory" });
+        continue;
+      }
+      await removeGuarded(roots.screenshots, full, result, "dir", deps, cutoff);
     }
-    await removeGuarded(roots.screenshots, full, result, "dir", deps, cutoff);
-  }
+  });
 
-  const keptPdfs = await deps.keptPdfFiles();
-  for (const entry of await deps.listPdfEntries()) {
-    const full = path.join(path.resolve(roots.pdfs), entry.name);
-    if (keptPdfs.has(full)) continue;
-    if (entry.mtimeMs > cutoff) continue;
-    if (!entry.isFile) {
-      result.refused.push({ path: full, reason: "not-a-file" });
-      continue;
+  await population(path.resolve(roots.pdfs), result, async () => {
+    const keptPdfs = await deps.keptPdfFiles();
+    for (const entry of await deps.listPdfEntries()) {
+      const full = path.join(path.resolve(roots.pdfs), entry.name);
+      if (keptPdfs.has(full)) continue;
+      if (entry.mtimeMs > cutoff) continue;
+      if (!entry.isFile) {
+        result.refused.push({ path: full, reason: "not-a-file" });
+        continue;
+      }
+      await removeGuarded(roots.pdfs, full, result, "pdf", deps, cutoff);
     }
-    await removeGuarded(roots.pdfs, full, result, "pdf", deps, cutoff);
-  }
+  });
 
-  for (const entry of await deps.listStagedEntries()) {
-    const full = path.join(path.resolve(roots.staging), entry.name);
-    if (entry.mtimeMs > cutoff) continue;
-    if (!entry.isFile) {
-      result.refused.push({ path: full, reason: "not-a-file" });
-      continue;
+  await population(path.resolve(roots.staging), result, async () => {
+    for (const entry of await deps.listStagedEntries()) {
+      const full = path.join(path.resolve(roots.staging), entry.name);
+      if (entry.mtimeMs > cutoff) continue;
+      if (!entry.isFile) {
+        result.refused.push({ path: full, reason: "not-a-file" });
+        continue;
+      }
+      await removeGuarded(roots.staging, full, result, "staged", deps, cutoff);
     }
-    await removeGuarded(roots.staging, full, result, "staged", deps, cutoff);
-  }
+  });
 
   return result;
+}
+
+/**
+ * Run one population, and record rather than propagate a failure.
+ *
+ * See the call sites for why this exists in both directions: it preserves what
+ * earlier populations already did, and it makes an unreadable keep set skip its
+ * population instead of licensing a delete of everything in it.
+ */
+async function population(
+  root: string,
+  result: OrphanSweepResult,
+  body: () => Promise<void>,
+): Promise<void> {
+  try {
+    await body();
+  } catch (err) {
+    result.refused.push({
+      path: root,
+      reason: "population-failed",
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /**
