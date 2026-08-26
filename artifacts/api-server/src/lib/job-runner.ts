@@ -1325,9 +1325,7 @@ export async function reconcileInterruptedJobs(): Promise<{
                 // finishes sees the killer as the oldest claimable row. The cap
                 // is what bounds the damage, at two boots. Raising it buys
                 // another restart AND another round of this.
-                notBefore: new Date(
-                  requeuedAt + retryDelayMs(job.attempts),
-                ),
+                notBefore: new Date(requeuedAt + retryDelayMs(job.attempts)),
                 updatedAt: new Date(requeuedAt),
               },
         )

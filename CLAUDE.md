@@ -989,6 +989,44 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   matches nothing the existing miss path leaves the row `running` for the
   reconcile to promote.
 
+  **The budget is four attempts and the wait between them DOUBLES, and both
+  halves of that are load-bearing.** It was two attempts spaced by one flat
+  minute, so the whole budget spanned about ninety seconds and a report that met
+  a slow database spent all of it inside one incident.
+
+  Be precise about which incident, because the obvious one is not the one that
+  bites and it decides what a test has to drive. A database that is GONE cannot
+  spend this budget at all: `attempts` is incremented by the CLAIM, which is a
+  write, so the claim throws and the row stays `queued`; and the runner's own
+  requeue is a write too, so a failed one leaves the row `running` for the
+  reclaim to collect once the database is back. One clean outage costs one
+  attempt and always did survive. What burns the budget is a database that is UP
+  AND SLOW, where statements reach the pool's 30 second bound and the requeue
+  write succeeds, and recurrence, where two unrelated blips are two attempts.
+
+  The FIRST wait is still exactly `RETRY_BACKOFF_MS`, which is what the
+  abandoned-transfer argument sized, so the analysis-deadline path is untouched.
+  One longer flat wait was rejected for charging that common path for a window
+  only repeated failure needs, and a second delay chosen by what failed was
+  rejected on the same ground as the requeue condition itself: the populations
+  are not mechanically distinguishable, so the branch is a guess.
+
+  **Raising the cap is not free, and the growth is what pays for it.** The
+  reclaim's requeue argues that a video large enough to exhaust the instance
+  gets one process death per attempt, so the cap is also a count of crashes. The
+  boots are now spaced one, two and four minutes apart rather than a flat
+  minute, so each buys more healthy throughput than the old bound relied on. Two
+  costs land elsewhere and are real: a report that cannot succeed takes about
+  seven minutes to say so instead of ninety seconds, and can spend four analyses
+  rather than two.
+
+  **Both requeue sites ask `retryDelayMs` with the ROW's attempt count, and each
+  is pinned separately.** With only a first-attempt case covered, hard-coding a
+  `1` at either site measures green, because the base is exactly what a first
+  attempt is supposed to get. A fixture built out of `MAX_REPORT_JOB_ATTEMPTS`
+  has the same problem in the other direction: it moves with the cap and stops
+  measuring the wait it was written for.
+
   **At the cap the file goes, unless the failure has a name.** A deadline or a
   statement bound keeps its upload, because both are ways the last attempt dies
   unfairly. Anything unnamed is discarded, and the case that decides it is a run
