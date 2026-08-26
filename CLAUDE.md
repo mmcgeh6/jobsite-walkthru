@@ -899,10 +899,15 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   three, and it lives in the api-server because `@workspace/db` is a dependency
   of that package and cannot import the heartbeat's constants to check itself.
 
-  **A statement the database aborts must NOT be terminal.** `failed` deletes the
-  walkthrough and there is no retry control anywhere in the UI, so classifying a
-  bound as an ordinary failure trades a hang for a 500MB re-upload from a
-  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
+  **A statement the database aborts must not be terminal ON THE ATTEMPT IT
+  FIRES, and the cap is still the cap.** Written unqualified first, and a
+  reviewer read it as a promise that such a failure never reaches `failed`,
+  which would mean retrying a persistent database fault for ever. What it means
+  is that the bound must not SKIP the retry: `failed` deletes the walkthrough
+  and there is no retry control anywhere in the UI, so treating a bound as an
+  ordinary failure trades a hang for a 500MB re-upload from a jobsite. At
+  `MAX_REPORT_JOB_ATTEMPTS` it does go terminal, exactly as the Gemini deadline
+  does, and it keeps its file there because it is a failure with a name. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
   deadline through ONE predicate, because the answer is identical for both:
   requeue, keep the video, spend one attempt. It reads the code
   through `cause`, because **drizzle wraps the driver error** and the top-level
