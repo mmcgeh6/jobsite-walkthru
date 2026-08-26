@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { and, asc, eq, inArray, isNull, isNotNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, isNotNull, lte, or } from "drizzle-orm";
 import {
   db,
   reportJobsTable,
@@ -50,6 +50,75 @@ let wakeRequested = false;
 const DRAIN_RETRY_MS = 30_000;
 
 /**
+ * How long a job that lost a run waits before it may be started again.
+ *
+ * This is a CHOSEN number, not a measured one, and saying so is the point:
+ * nothing in the logs can measure it, because the thing it waits out is an
+ * abandoned Gemini transfer and that transfer never reports its own end.
+ * `files.upload` does not read the abort signal in @google/genai 2.6.0, so a
+ * deadline leaves it running with its own chunk retries and the process has no
+ * way to ask whether it has stopped.
+ *
+ * What bounds the choice from both sides. Too short and attempt 2 starts a
+ * second transfer of the same file while the first is still holding the
+ * uplink, which is what makes a retry MORE likely to expire than the run that
+ * provoked it. Too long and it comes out of a PM's afternoon: the job already
+ * spent `ANALYSIS_TIMEOUT_MS` failing, and with two attempts in total this
+ * delay is on the path of the last one there is.
+ *
+ * A minute sits between those. Against the ten minute budget it is 10% of one
+ * attempt, and against the worst complete run measured in production, 110.4s
+ * over 301MB of footage (see `ANALYSIS_TIMEOUT_MS`), it is more than half a
+ * run of uncontended uplink for the abandoned transfer to finish or die in.
+ *
+ * Exported for the tests, which derive their clock from it rather than
+ * restating it. A derived test passes for any value, so `job-runner.test.ts`
+ * pins the value itself separately, the same arrangement `ANALYSIS_TIMEOUT_MS`
+ * uses and for the same reason: without it, setting this to zero restores the
+ * bug with the suite green.
+ */
+export const RETRY_BACKOFF_MS = 60_000;
+
+/**
+ * Wakes the runner when the only work left is waiting on `not_before`.
+ *
+ * A delay is not free here, and this timer is the cost. The drain loop returns
+ * as soon as nothing is CLAIMABLE, and before this column existed that could
+ * only mean the queue was empty, so returning was the end of the story: any
+ * new work arrived with a kick of its own. A held-back job has no kick coming.
+ * Without this it would sit queued until an unrelated upload happened to wake
+ * the runner or the service restarted, which is the failure `wakeRequested`
+ * and the `DRAIN_RETRY_MS` retry above both already exist to prevent, and the
+ * one the PM sees as a progress bar that never moves.
+ *
+ * One timer, replaced rather than added to, so a burst of drains ending at
+ * once cannot pile up. unref'd, so a pending wake can never hold the process
+ * open during a shutdown.
+ */
+let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleWake(at: Date): void {
+  if (wakeTimer) clearTimeout(wakeTimer);
+  // No boundary fudge. An earlier version added a millisecond to stop the
+  // timer firing while `not_before` was still equal to now; the gate is `<=`,
+  // so equality passes, and a wake that fires early re-enters this branch and
+  // reschedules anyway. Node clamps a zero delay to a millisecond regardless,
+  // so the fudge changed nothing except what the comment claimed.
+  const delay = Math.max(0, at.getTime() - Date.now());
+  wakeTimer = setTimeout(() => {
+    wakeTimer = null;
+    kickJobRunner();
+  }, delay);
+  wakeTimer.unref();
+}
+
+/** Test seam: a pending wake would otherwise leak across test files. */
+export function cancelScheduledWakeForTests(): void {
+  if (wakeTimer) clearTimeout(wakeTimer);
+  wakeTimer = null;
+}
+
+/**
  * A video younger than this is left alone by the startup sweep.
  *
  * The sweep runs after the server is already listening, so an upload could in
@@ -81,6 +150,9 @@ let drainCrashReported = false;
 /**
  * Ask the runner to look for work. Safe to call from a request handler: it never
  * throws and never blocks, it just makes sure a drain is in flight.
+ *
+ * Also the callback the `not_before` wake timer fires into, so a held-back job
+ * reaches exactly the same path an upload does.
  */
 export function kickJobRunner(): void {
   if (draining) {
@@ -126,10 +198,14 @@ async function drain(): Promise<void> {
         await runJob(claim.job);
         continue;
       }
-      // Nothing queued. Before giving up, honour any kick that arrived while
-      // the query above was in flight; that job was committed too late for the
-      // query to see and its kick was swallowed by the `draining` guard.
+      // Nothing CLAIMABLE. Before giving up, honour any kick that arrived
+      // while the query above was in flight; that job was committed too late
+      // for the query to see and its kick was swallowed by the `draining`
+      // guard.
       if (wakeRequested) continue;
+      // A job held back by `not_before` is queued with no kick coming. This is
+      // the only thing that will start it. See scheduleWake.
+      if (claim.heldUntil) scheduleWake(claim.heldUntil);
       return;
     }
   } finally {
@@ -139,60 +215,168 @@ async function drain(): Promise<void> {
 
 type ClaimResult =
   | { kind: "claimed"; job: ReportJob }
-  | { kind: "empty" }
+  // `heldUntil` separates the two ways there is nothing to claim: an empty
+  // queue, and a queue whose only rows are waiting out a backoff. They look
+  // identical from here and need opposite responses, one of which is a timer.
+  | { kind: "empty"; heldUntil?: Date }
   | { kind: "raced" };
 
 /**
- * Take the queued job with the fewest starts, oldest first.
+ * The rows a claim may take at `now`: queued, and not held back.
+ *
+ * Extracted so it can be ASSERTED. The runner's tests drive a recording fake
+ * that never executes SQL, and that fake reads an UPDATE's condition but not a
+ * SELECT's, so the gate below is invisible to every test that goes through
+ * `kickJobRunner`: deleting it entirely leaves them green while restoring the
+ * immediate re-claim this column exists to stop. Rendered through the real
+ * dialect it has exactly one correct spelling, and `job-runner.test.ts` pins
+ * the whole statement rather than a fragment of it, because a substring cannot
+ * tell `<=` from `>=` and the two differ by claiming precisely the rows that
+ * are still waiting.
+ *
+ * The null arm is not defensive. Nothing writes `not_before` at enqueue, so
+ * every upload this product receives arrives with a null and a gate without
+ * the arm would hold back the entire normal path for ever.
+ *
+ * NULL MEANS "NO DELAY WAS RECORDED", which is not quite the same as "this job
+ * never lost a run", and the difference is a deploy. Migrations run before the
+ * new image goes live, so for a few minutes the OLD code requeues against the
+ * NEW schema and writes no delay; a job requeued in that window, or one
+ * already sitting in the queue when the column was added, reaches this gate as
+ * a null and starts at once. It is also the oldest queued row, since the
+ * `attempts` ordering went away in the same change, so it starts at the head.
+ *
+ * That is accepted rather than patched, and the argument is specific to the
+ * window rather than a shrug. What the delay exists to prevent is a second
+ * transfer of the same file competing with the abandoned first one, and in a
+ * deploy window the process that owned that transfer is the one being
+ * replaced, so the transfer dies with it. What is left is one job taking the
+ * head of the queue once, which is exactly the behaviour this repository
+ * shipped with until now, bounded by `MAX_REPORT_JOB_ATTEMPTS`.
+ *
+ * The alternative was a second condition, treating a null with a non-zero
+ * `attempts` as suspect. That is a permanent second scheduling rule, able to
+ * disagree with the first, bought to cover a few minutes once per deploy. A
+ * backfill in the migration cannot help either: it would stamp an instant that
+ * has already passed by the time the new image reads it.
+ */
+export function claimableNow(now: Date) {
+  return and(
+    eq(reportJobsTable.status, "queued"),
+    or(isNull(reportJobsTable.notBefore), lte(reportJobsTable.notBefore, now)),
+  );
+}
+
+/**
+ * The rows that are queued and waiting out a delay.
+ *
+ * Exported and pinned for the same reason `claimableNow` is: this condition
+ * sits in a SELECT, and the runner's fake records an UPDATE's WHERE while
+ * discarding a SELECT's, so nothing that goes through `kickJobRunner` can see
+ * it. Both clauses were measured invisible, and they fail differently.
+ *
+ * `isNotNull` cannot change which row comes back. Reaching this query means no
+ * queued row was claimable, so none has a null `not_before`. It is not
+ * redundant against the DATABASE though: without it, correctness would rest on
+ * Postgres sorting nulls last under a plain ascending sort, which is a default
+ * rather than anything this code states. If it moved, the query would answer
+ * with a null and the wake would be dropped in silence.
+ *
+ * THE STATUS CLAUSE IS THE DANGEROUS ONE, and reading the paragraph above and
+ * concluding the whole condition is decorative is the mistake to avoid. A
+ * claimed row keeps the `not_before` it was requeued with, now in the past,
+ * and a row can sit `running` with one indefinitely: `runJob` deliberately
+ * leaves a row `running` for the boot reconcile when its finalising write will
+ * not land. Without `status = 'queued'` this query returns that row, its
+ * instant is already past, `scheduleWake` clamps the delay to a millisecond,
+ * and the timer kicks a drain that finds nothing and asks again. That is an
+ * unbounded loop of two round trips per millisecond, on the single instance
+ * whose concurrency is one specifically so the health check is not starved.
+ */
+export function heldBack() {
+  return and(
+    eq(reportJobsTable.status, "queued"),
+    isNotNull(reportJobsTable.notBefore),
+  );
+}
+
+/**
+ * Take the oldest queued job that is allowed to start yet.
  *
  * The UPDATE is a compare-and-swap on `status = 'queued'`, not a blind write.
  * With one instance and a concurrency of one nothing should be able to race
  * this, but the cost of being correct anyway is a WHERE clause, and the cost of
  * being wrong is a video processed twice and two reports for one upload.
+ *
+ * ONE scheduling rule, in the WHERE clause. This used to sort by `attempts`
+ * first, which put a requeued job behind every fresh upload; the reason was
+ * sound (a bare requeue is the oldest queued row by construction, so the drain
+ * loop re-claimed it on the very next pass, for ever) and the cost was that a
+ * retry's wait was set by how much OTHER work arrived rather than by anything
+ * about the retry. `not_before` answers the same question with a bound the
+ * queue cannot move, so the ordering is plain oldest-first again. Expressing
+ * both would be two rules that can disagree, and the one that lost would do it
+ * silently.
+ *
+ * `createdAt` stays the PM-facing enqueue time rather than a scheduling knob,
+ * and id breaks the tie: two jobs enqueued in the same millisecond would
+ * otherwise come back in an arbitrary order, so a PM could watch the second
+ * upload finish before the first with no explanation.
  */
 async function claimNextJob(): Promise<ClaimResult> {
+  // One reading, used by the gate below and by the claim's own `updated_at`,
+  // so the row is stamped with the instant it was actually judged against
+  // rather than one a few microseconds later. Nothing larger rests on it: the
+  // second query further down filters on no time at all, so there is no window
+  // between the two for a row to fall through.
+  const now = new Date();
+
   const [candidate] = await db
     .select()
     .from(reportJobsTable)
-    .where(eq(reportJobsTable.status, "queued"))
-    // `attempts` FIRST, so a job that has already had a run goes behind work
-    // that has not. Without it a requeued job is by construction the oldest
-    // queued row, so the drain loop re-claims it on the very next pass, ahead
-    // of every upload that arrived while it was failing: a second PM who
-    // uploaded one minute into a ten minute deadline would wait out both
-    // attempts before their own report started. `createdAt` is untouched, so
-    // it stays the PM-facing enqueue time rather than a scheduling knob.
-    //
-    // The cost, stated because this is strict priority and not a tiebreak: a
-    // job that has had a run waits for every fresh upload, so under sustained
-    // load its wait is bounded only by the queue draining, and its video is
-    // held that whole time because the orphan sweep protects a queued row. At
-    // this product's volume the queue is empty most of the time and the wait
-    // is minutes, which is why this ships as is. A `not_before` column would
-    // bound the wait AND give the retry a backoff it currently does not have,
-    // and that is one change rather than two.
-    //
-    // Then id as a tiebreaker: two jobs enqueued in the same millisecond would
-    // otherwise come back in an arbitrary order, so a PM could watch the second
-    // upload finish before the first with no explanation.
-    .orderBy(
-      asc(reportJobsTable.attempts),
-      asc(reportJobsTable.createdAt),
-      asc(reportJobsTable.id),
-    )
+    .where(claimableNow(now))
+    .orderBy(asc(reportJobsTable.createdAt), asc(reportJobsTable.id))
     .limit(1);
 
-  if (!candidate) return { kind: "empty" };
+  if (!candidate) {
+    // Nothing may start now. Ask whether anything may start LATER, because the
+    // caller has to tell an empty queue from a waiting one and only one of
+    // them needs a timer. Ordered by the wait itself rather than by age: the
+    // job that becomes claimable first is the one to wake for, and it is not
+    // necessarily the oldest.
+    //
+    const [held] = await db
+      .select({ notBefore: reportJobsTable.notBefore })
+      .from(reportJobsTable)
+      .where(heldBack())
+      .orderBy(asc(reportJobsTable.notBefore))
+      .limit(1);
+    return held?.notBefore
+      ? { kind: "empty", heldUntil: held.notBefore }
+      : { kind: "empty" };
+  }
 
   const [claimed] = await db
     .update(reportJobsTable)
     .set({
       status: "running",
       stage: "analyzing",
+      // Cleared because it has been served. It is only ever read for a
+      // `queued` row, so leaving it would be harmless in principle and is the
+      // kind of harmless that turns into a hot loop the moment a filter above
+      // is weakened: a `running` row carrying a past instant is exactly what
+      // the held query must never return.
+      //
+      // NO TEST KILLS THIS LINE, deliberately. With `heldBack` pinned, the
+      // condition alone is enough and this is defence behind it. It is kept
+      // because the two guards fail independently, and it is written down
+      // because an untested line with no explanation is one somebody deletes
+      // as dead weight.
+      notBefore: null,
       // Counted at claim time, not at failure time, because the failure we are
       // counting is a crash, and a crashed process does not get to write a row.
       attempts: candidate.attempts + 1,
-      updatedAt: new Date(),
+      updatedAt: now,
     })
     .where(
       and(
@@ -247,9 +431,11 @@ async function runJob(job: ReportJob): Promise<void> {
     // and the next boot requeues it at no cost to them. Trading that for "send
     // us the 500MB again, from a jobsite" is not a bug fix.
     //
-    // The cap is checked HERE rather than left to the claim query, which
-    // filters on status alone: a bare requeue is re-claimed on the very next
-    // pass of the drain loop, for ever, holding the queue the entire time.
+    // The cap is checked HERE rather than left to the claim query. The claim
+    // gate delays a requeued job, it does not stop one: without this check an
+    // uncapped requeue would come back every `RETRY_BACKOFF_MS` for ever
+    // instead of on the very next pass, which is slower to notice and no less
+    // permanent.
     // `attempts` is incremented at claim, so the value on this row already
     // counts the run that just failed.
     //
@@ -290,9 +476,10 @@ async function runJob(job: ReportJob): Promise<void> {
       //
       //   The abandoned upload is not cancellable. `files.upload` never reads
       //   the abort signal in @google/genai 2.6.0, so a deadline there leaves
-      //   the transfer running with its own chunk retries. The requeue is
-      //   immediate, so attempt 2 starts a second transfer of the same file
-      //   competing with the first for one uplink, which makes it MORE likely
+      //   the transfer running with its own chunk retries. That is what
+      //   `RETRY_BACKOFF_MS` waits out; before it existed the requeue was
+      //   immediate, so attempt 2 started a second transfer of the same file
+      //   competing with the first for one uplink, which made it MORE likely
       //   to expire than the attempt that provoked it.
       //
       //   A deadline can beat a response that already arrived. The timer
@@ -301,13 +488,14 @@ async function runJob(job: ReportJob): Promise<void> {
       //   Gemini completed and billed. One tick wide out of ten minutes, and
       //   the only direction in which a success becomes a loss.
       //
-      // Neither is fixed here: the real repair is a requeue delay, which needs
-      // a column this card does not add. What IS fixed is the consequence.
-      // The video survives instead of being destroyed, `sweepOrphanedVideos`
-      // reclaims it within VIDEO_SWEEP_GRACE_MS so the disk cost is bounded,
-      // and the card's own promise, that a budget set too low costs an attempt
-      // rather than the PM's upload, becomes true at the cap as well as before
-      // it.
+      // The first is now waited out by `not_before`. The second is not fixed
+      // and is not fixable from here: a response that arrived and lost the
+      // race is gone by the time this branch runs. What this branch fixes for
+      // both is the consequence. The video survives instead of being
+      // destroyed, `sweepOrphanedVideos` reclaims it within
+      // VIDEO_SWEEP_GRACE_MS so the disk cost is bounded, and the promise that
+      // a budget set too low costs an attempt rather than the PM's upload is
+      // true at the cap as well as before it.
       outcome = {
         error: GENERIC_FAILURE,
         keepVideo: err instanceof GeminiDeadlineError,
@@ -406,7 +594,13 @@ async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
 }
 
 /**
- * Put a running job back in the queue, keeping its video.
+ * Put a running job back in the queue, keeping its video, after a delay.
+ *
+ * The delay is the point of the column and not a detail of it. The run that
+ * just ended was abandoned rather than cancelled, and `RETRY_BACKOFF_MS` says
+ * what that costs; starting again immediately is the least likely moment for
+ * whatever stalled to have cleared, and on the upload phase it is actively
+ * harmful, because the transfer this process gave up on is still running.
  *
  * Separate from `writeTerminalState` because that function reasons about
  * terminal outcomes ("the work is done but we could not record it", and a
@@ -431,9 +625,29 @@ async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
  */
 async function requeueForRetry(job: ReportJob): Promise<void> {
   await withDbRetry(async () => {
+    // Read inside the retry, not outside: a write that lands on the second
+    // attempt should date from when it landed, and the row's wait should start
+    // then too.
+    const requeuedAt = Date.now();
     const rows = await db
       .update(reportJobsTable)
-      .set({ status: "queued", stage: null, updatedAt: new Date() })
+      .set({
+        status: "queued",
+        stage: null,
+        // The delay, and the reason this function can be the only writer of it
+        // on this path: the row goes back to `queued` and the claim gate is
+        // the next thing that reads it.
+        //
+        // ONE clock reading for both columns, so the row carries the offset
+        // exactly rather than approximately. That is not tidiness: it is what
+        // lets a test assert the delay by SUBTRACTING these two values rather
+        // than comparing one of them against a clock it read for itself. An
+        // exact difference pins the sign and the size together; a window
+        // around a separately-read clock pins neither well and invites the
+        // reader to argue about tolerances.
+        notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+        updatedAt: new Date(requeuedAt),
+      })
       .where(
         and(
           eq(reportJobsTable.id, job.id),
@@ -546,6 +760,9 @@ export async function reconcileInterruptedJobs(): Promise<{
   let failed = 0;
   for (const job of interrupted) {
     const exhausted = !canRetryJob(job.attempts);
+    // One reading per row, for the same reason as the runner's own requeue:
+    // the two columns below then carry the offset exactly.
+    const requeuedAt = Date.now();
     await db
       .update(reportJobsTable)
       .set(
@@ -556,7 +773,29 @@ export async function reconcileInterruptedJobs(): Promise<{
               error: INTERRUPTED_FAILURE,
               updatedAt: new Date(),
             }
-          : { status: "queued", stage: null, updatedAt: new Date() },
+          : {
+              status: "queued",
+              stage: null,
+              // SAME delay as the runner's own requeue, and it is worth being
+              // clear that this one is not about a stalled transfer: nothing
+              // survives the process that was doing it. It earns its place a
+              // second way. With `attempts` no longer ordering the queue, a
+              // job requeued here is the oldest queued row and goes first, so
+              // a video that kills the process by exhausting the 2GB plan
+              // would take the next boot's whole drain with it before any
+              // healthy upload got a turn.
+              //
+              // Be exact about what a minute buys, because the loose version
+              // of this sentence is what someone would lean on to raise the
+              // attempt cap. Concurrency is one and a report takes minutes, so
+              // the window lets exactly ONE healthy job be claimed ahead of
+              // the killer, not all of them: the next claim after that job
+              // finishes sees the killer as the oldest claimable row. The cap
+              // is what bounds the damage, at two boots. Raising it buys
+              // another restart AND another round of this.
+              notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+              updatedAt: new Date(requeuedAt),
+            },
       )
       .where(eq(reportJobsTable.id, job.id));
 

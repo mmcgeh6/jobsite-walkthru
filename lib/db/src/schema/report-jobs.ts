@@ -41,6 +41,9 @@ export const reportJobsTable = pgTable(
     // How many times this job has been started. Incremented at CLAIM time, so
     // the value on a running row already counts the run in progress.
     //
+    // It bounds how many runs a job gets. It no longer orders them: see
+    // `not_before` below for what took that over and why.
+    //
     // TWO things spend it, and they share one cap. The boot reconcile requeues
     // a job a restart interrupted, and the runner requeues one whose Gemini
     // poll passed its deadline. So a job that loses a run to a deploy has one
@@ -95,12 +98,50 @@ export const reportJobsTable = pgTable(
       onDelete: "set null",
     }),
 
+    // The earliest this job may be STARTED again, or null for one that has
+    // never had a run taken away from it. Only meaningful on a `queued` row:
+    // the claim reads it, nothing else does, and whichever path requeues the
+    // job overwrites it.
+    //
+    // It replaces an ordering rule rather than joining one. The claim used to
+    // sort by `attempts` first so a requeued job went behind every fresh
+    // upload, because without that it was by construction the oldest queued
+    // row and the drain loop re-claimed it on the very next pass, for ever.
+    // That worked, and it made the retry's wait depend on how much OTHER work
+    // arrived: under a steady stream of uploads a retried report waited for
+    // the queue to drain, and its video sat on the 10GB disk for that whole
+    // time. A time this row may not be started before answers the same
+    // question with a bound the queue cannot move, so the ordering went back
+    // to oldest-first and there is one rule instead of two that can disagree.
+    //
+    // WRITTEN AND COMPARED AS A JAVASCRIPT DATE, never `now()`, and that is
+    // the opposite of the rule the Dropbox sweeper's `retry_after` follows.
+    // Both are right, because what has to be consistent is a single COLUMN's
+    // idea of what time it is. These are naive `timestamp` columns, so a JS
+    // Date arrives as UTC while `now()` is read in the session timezone, and
+    // the client is in Houston. Every write of THIS column and every
+    // comparison against it comes from the same process clock through the same
+    // drizzle mapper, so no database clock enters the question.
+    //
+    // The two columns below are NOT the same story, and an earlier version of
+    // this note claimed they were. Both default to `now()` and the only INSERT
+    // supplies neither, so `created_at` is written by Postgres and never by
+    // JS, and `updated_at` is written by Postgres once and by JS afterwards.
+    // Nothing compares those to this one today. The claim query orders by
+    // `created_at` while gating on `not_before`, which is two clocks in one
+    // statement doing two unrelated jobs; keep it that way rather than letting
+    // a future comparison grow between them.
+    notBefore: timestamp("not_before"),
+
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (table) => [
-    // The runner picks the queued job with the fewest starts, oldest first, and
-    // the boot reconcile sweeps everything left running. Both filter on status.
+    // The runner picks the oldest queued job that is not held back by
+    // `not_before`, and the boot reconcile sweeps everything left running.
+    // Both filter on status first, which is why this index is on status alone:
+    // at this product's volume the queue is empty most of the time, so the
+    // rows this narrows to are a handful and sorting them is free.
     index("report_jobs_status_idx").on(table.status),
     // The home page asks for this PM's active and recently failed jobs.
     index("report_jobs_created_by_idx").on(table.createdBy),
