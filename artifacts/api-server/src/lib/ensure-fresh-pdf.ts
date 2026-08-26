@@ -113,10 +113,23 @@ const MAX_RENDER_ATTEMPTS = 3;
  *
  * The reason it still matters: invalidation is lazy, so a renderer change costs
  * one render per report on that report's next download, spread across whenever
- * people download. There is no caller that renders in a batch. If one ever
- * lands, a "download everything" endpoint or a sweeper doing more than one
- * report per tick, lowering this number will not save the event loop. Moving
- * the render onto a worker thread is what would.
+ * people download.
+ *
+ * THE BATCH CALLER THIS USED TO CALL HYPOTHETICAL HAS LANDED. It said "there is
+ * no caller that renders in a batch. If one ever lands, a 'download everything'
+ * endpoint or a sweeper doing more than one report per tick...", and the second
+ * of those is now `runDropboxSyncTick`, which walks up to
+ * `SYNC_MAX_ATTEMPTS_PER_TICK` reports rather than one. What that comment then
+ * said still holds and is the point: lowering this number would not save the
+ * event loop, because the cost is uninterrupted synchronous blocks and the cap
+ * bounds queue depth rather than block length. Moving the render onto a worker
+ * thread is what would.
+ *
+ * What the sweeper's walk changes is how many of those blocks one tick can
+ * contain, up to three rather than one, at the measured 88 to 184ms each. It
+ * cannot raise CONCURRENCY, because its attempts are awaited one after another,
+ * so this cap is untouched. The figures above were taken against one render per
+ * tick and are the right ones to multiply.
  */
 const MAX_CONCURRENT_RENDERS = 2;
 let activeRenders = 0;
