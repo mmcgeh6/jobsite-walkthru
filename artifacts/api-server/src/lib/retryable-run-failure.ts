@@ -43,6 +43,17 @@ const RESOURCE_BOUND_SQLSTATES = new Set(["57014"]);
 const MAX_CAUSE_DEPTH = 4;
 
 /**
+ * READ THAT NUMBER AS ERRORS INSPECTED, INCLUDING THE TOP-LEVEL ONE, not as
+ * the deepest `cause` index reached. Four means the thrown error plus three
+ * links, so a code four links down is NOT found. A cross-model review read the
+ * name the other way and called that a defect, which is the reason this
+ * paragraph exists rather than a change: the query builder wraps exactly once,
+ * so the product's real shape is one link and this leaves three spare. The
+ * behaviour is pinned by the margin tests rather than by the literal, so
+ * raising it is free if a future wrapper ever nests deeper.
+ */
+
+/**
  * Reads a property without ever throwing.
  *
  * This module runs INSIDE `job-runner.ts`'s catch block. A getter that throws,
