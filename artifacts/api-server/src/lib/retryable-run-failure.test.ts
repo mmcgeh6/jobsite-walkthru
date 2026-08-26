@@ -3,7 +3,7 @@ import { GeminiDeadlineError } from "./gemini-errors";
 import {
   isRetryableRunFailure,
   RESOURCE_BOUND_SQLSTATES_FOR_TESTS,
-  DEAD_CONNECTION_CODES_FOR_TESTS,
+  MAX_CAUSE_DEPTH_FOR_TESTS,
 } from "./retryable-run-failure";
 
 /**
@@ -40,10 +40,6 @@ describe("isRetryableRunFailure", () => {
     expect(isRetryableRunFailure(wrapped)).toBe(true);
   });
 
-  it("recognises a session closed for sitting idle inside a transaction", () => {
-    expect(isRetryableRunFailure(wrappedByDrizzle("25P03"))).toBe(true);
-  });
-
   it("recognises every code it claims to, so the set cannot grow untested", () => {
     for (const code of RESOURCE_BOUND_SQLSTATES_FOR_TESTS) {
       expect(isRetryableRunFailure(wrappedByDrizzle(code)), code).toBe(true);
@@ -51,10 +47,10 @@ describe("isRetryableRunFailure", () => {
     }
     // Pinned, so adding a code to the product without deciding it here fails
     // rather than riding in on the loop above.
-    expect([...RESOURCE_BOUND_SQLSTATES_FOR_TESTS].sort()).toEqual([
-      "25P03",
-      "57014",
-    ]);
+    // The set is deliberately ONE code. Every neighbouring bound considered
+    // for this pool fails with an error carrying no code at all, which is why
+    // none of them ship; the pool's own comment records that reasoning.
+    expect([...RESOURCE_BOUND_SQLSTATES_FOR_TESTS].sort()).toEqual(["57014"]);
   });
 
   /**
@@ -73,47 +69,6 @@ describe("isRetryableRunFailure", () => {
     ["an ordinary failure with no code at all", new Error("boom")],
   ])("leaves %s terminal", (_label, err) => {
     expect(isRetryableRunFailure(err)).toBe(false);
-  });
-
-  /**
-   * THE DEAD PEER. Both SQLSTATE bounds are enforced by the server, so a
-   * failover with queries in flight produces no SQLSTATE at all: the socket
-   * errors instead. Without these the video is deleted for the one failure
-   * mode a managed database is most likely to actually have.
-   */
-  it("recognises a connection that died under the query", () => {
-    for (const code of DEAD_CONNECTION_CODES_FOR_TESTS) {
-      const sock = Object.assign(new Error("socket hang up"), { code });
-      expect(isRetryableRunFailure(sock), code).toBe(true);
-      // And wrapped, which is how it arrives through the query builder.
-      expect(
-        isRetryableRunFailure(new Error("Failed query", { cause: sock })),
-        code,
-      ).toBe(true);
-    }
-    expect([...DEAD_CONNECTION_CODES_FOR_TESTS].sort()).toEqual([
-      "ECONNREFUSED",
-      "ECONNRESET",
-      "ENOTFOUND",
-      "EPIPE",
-      "ETIMEDOUT",
-    ]);
-  });
-
-  /**
-   * THE CONTROL THAT MATTERS MOST for the set above. ENOENT is also a Node
-   * error code, it is also thrown by the filesystem, and it means the
-   * walkthrough is already gone. Retrying reproduces it exactly, and keeping
-   * the video would be keeping a file that does not exist. "Any Node code is
-   * infrastructure" would pass every assertion in the test above.
-   */
-  it("leaves a missing file terminal even though it carries a code", () => {
-    expect(DEAD_CONNECTION_CODES_FOR_TESTS.has("ENOENT")).toBe(false);
-    expect(
-      isRetryableRunFailure(
-        Object.assign(new Error("no such file"), { code: "ENOENT" }),
-      ),
-    ).toBe(false);
   });
 
   /**
@@ -153,11 +108,45 @@ describe("isRetryableRunFailure", () => {
     expect(isRetryableRunFailure(looping)).toBe(false);
   });
 
-  it("gives up rather than walking an unbounded chain", () => {
-    // Deeper than the product ever produces, so this pins the bound rather
-    // than the behaviour: drizzle wraps once.
+  /**
+   * THE DEPTH MARGIN, which is the only property here worth pinning.
+   *
+   * An earlier version of these tests drove the loop off the constant itself,
+   * so both moved together and neither could fail: changing the cap from 4 to
+   * 2 or to 8 left them green. Driving them off a LITERAL is no better, since
+   * it only restates the constant. What actually matters is the margin over
+   * the depth the product really produces, which is one: the query builder
+   * wraps the driver error exactly once. A cap at or below that depth stops
+   * finding the SQLSTATE, and an unrecognised bound deletes the walkthrough.
+   *
+   * So this asserts the margin rather than the number, and the case at the
+   * product's real depth is covered by the wrapper test at the top of this
+   * file. A cap of 2 or 8 is correct and passes; a cap of 1 or 0 is not and
+   * fails.
+   */
+  it("walks deeper than the one level the query builder produces", () => {
+    const DRIZZLE_WRAP_DEPTH = 1;
+    expect(MAX_CAUSE_DEPTH_FOR_TESTS).toBeGreaterThan(DRIZZLE_WRAP_DEPTH);
+    // And exercised at the product's real shape rather than one level past it.
+    // Driving a deeper chain here looked stronger and was wrong: it failed a
+    // cap of 2, which is a perfectly correct cap for a builder that wraps
+    // once. A test that rejects a correct configuration is a test that will be
+    // deleted.
+    let wrapped: Error = driverError("57014");
+    for (let i = 0; i < DRIZZLE_WRAP_DEPTH; i += 1) {
+      wrapped = new Error("wrap", { cause: wrapped });
+    }
+    expect(isRetryableRunFailure(wrapped)).toBe(true);
+  });
+
+  /**
+   * The walk stops somewhere, and that it stops at all is the point rather
+   * than where. A chain longer than any cap this module would plausibly carry
+   * must not be walked for ever inside a failure handler.
+   */
+  it("stops walking an unbounded chain", () => {
     let deep: Error = driverError("57014");
-    for (let i = 0; i < 10; i += 1) deep = new Error("wrap", { cause: deep });
+    for (let i = 0; i < 100; i += 1) deep = new Error("wrap", { cause: deep });
     expect(isRetryableRunFailure(deep)).toBe(false);
   });
 });

@@ -369,6 +369,15 @@ describe("the runner, when the database aborts a statement at its bound", () => 
     // that way; this block reproduced it exactly while being written.
     await settleRetries();
 
+    // THE STALLED JOB'S OWN OUTCOME, first. Measured: without these two the
+    // whole test passes with the classifier stubbed to `return false`, because
+    // both remaining assertions hold when job 43 fails TERMINALLY instead of
+    // requeueing: the pipeline still runs twice and the success still comes
+    // from job 44. It passed identically on the commit before this feature
+    // existed, which is the definition of a test that measures nothing.
+    expect(updates.some((u) => u.values.status === "queued")).toBe(true);
+    expect(fs.existsSync(claimedStalled.videoPath)).toBe(true);
+
     expect(runReportPipeline).toHaveBeenCalledTimes(2);
     expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
   });

@@ -673,6 +673,23 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // does not appear in this test, because a discriminator the runner branches
     // on is a second policy waiting to drift from the first.
     //
+    // WHAT THIS WIDENS, AND THE COST OF IT, said plainly because the card did
+    // not ask for it and a reader should not have to derive it. Before, only a
+    // Gemini deadline spent an attempt this way; now any statement the
+    // database aborts does too. `MAX_REPORT_JOB_ATTEMPTS` is 2 and
+    // `RETRY_BACKOFF_MS` is 60 seconds, so the whole budget fits inside about
+    // ninety seconds, and a managed-database failover or maintenance restart
+    // routinely runs longer than that. A report caught by one therefore
+    // reaches the cap and goes `failed`, and `keepVideo` buys nothing at the
+    // cap because nothing consumes a kept file: the reclaim only looks at
+    // `running` rows and there is no retry control in the product.
+    //
+    // It is still the better trade than what it replaces, which was the run
+    // hanging for ever and holding every queued report behind it. But the two
+    // failures have different natural timescales sharing one constant, and
+    // sizing a database backoff properly is a change to the retry policy
+    // rather than to this bound, so it is a card rather than an edit here.
+    //
     // The reason this matters more than it reads. Gemini was already bounded,
     // so before the pool was, a run could stall inside any statement and stay
     // `running` for ever: the process is alive and writing heartbeats, so the

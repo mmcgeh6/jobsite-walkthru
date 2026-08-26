@@ -1,52 +1,27 @@
 import { GeminiDeadlineError } from "./gemini-errors";
 
 /**
- * The SQLSTATEs Postgres raises when it enforces one of the pool's own bounds.
+ * The SQLSTATE Postgres raises when it enforces the pool's statement bound.
  *
- * `57014` is `query_canceled`, which `statement_timeout` raises. It is also
- * what an operator's `pg_cancel_backend` raises, and nothing else can produce
- * it here: no code in this product cancels a query, and no route exposes one,
- * so on this path it means the statement bound and nothing else.
+ * `57014` is `query_canceled`. Nothing in this product cancels a query and no
+ * route exposes one, so in practice it means this bound. It is deliberately
+ * not stated as a guarantee: an operator's `pg_cancel_backend`, a managed
+ * platform's maintenance tooling, or a pooler in front of Postgres can raise
+ * it too. That costs nothing, because the answer for every one of those is the
+ * answer this module already gives, which is to retry rather than to destroy
+ * the upload.
  *
- * `25P03` is `idle_in_transaction_session_timeout`. Postgres closes the whole
- * session, so it arrives on the next statement of a transaction that sat still
- * too long rather than on the one that was slow.
- *
- * Held as codes rather than as messages. The wording of both is a third
- * party's and changes between server versions; the SQLSTATE is a documented
- * contract. That distinction is the whole reason the pool does not bound the
- * wait for a free connection: see `STATEMENT_TIMEOUT_MS`, whose comment
- * explains why an error with no code cannot be classified here at all.
+ * A SET rather than a comparison because this is the kind of list that grows,
+ * and it is held as a CODE rather than a message: the wording is a third
+ * party's and changes between server versions, while the SQLSTATE is a
+ * documented contract. That distinction is load-bearing rather than stylistic.
+ * It is the reason the pool bounds only the statement: the neighbouring bounds
+ * that were considered all fail with a bare `Error` carrying no code at all,
+ * and a failure this module cannot recognise is treated as terminal, which
+ * deletes a walkthrough that cannot be re-filmed. The pool's own comment
+ * carries that reasoning in full.
  */
-const RESOURCE_BOUND_SQLSTATES = new Set(["57014", "25P03"]);
-
-/**
- * The socket-level equivalents, and the reason they belong in the same set.
- *
- * Both bounds above are enforced by the Postgres BACKEND, so neither fires
- * when the backend is not there: a failover or a restart with queries in
- * flight leaves the connection waiting on a reply nobody will send. The pool's
- * `keepAlive` is what turns that into an error rather than a wait, and the
- * error it produces is a Node socket error carrying one of these codes.
- *
- * They are a statement about the INFRASTRUCTURE, not about the data, so the
- * answer is the same as for a statement bound: requeue, keep the video, spend
- * one attempt. Retrying is also safe rather than merely allowed, because a
- * connection that dropped mid-write leaves the row `running`, and the reclaim
- * promotes a running job that already has a report instead of running it
- * again, so one upload cannot become two reports.
- *
- * A Node error code is a machine-readable contract in the same way a SQLSTATE
- * is, which is the whole reason these can be recognised and the pool's
- * connection-acquisition timeout cannot: that one carries only prose.
- */
-const DEAD_CONNECTION_CODES = new Set([
-  "ECONNRESET",
-  "ETIMEDOUT",
-  "EPIPE",
-  "ECONNREFUSED",
-  "ENOTFOUND",
-]);
+const RESOURCE_BOUND_SQLSTATES = new Set(["57014"]);
 
 /**
  * How far down the `cause` chain to look, and why looking at all is required.
@@ -112,12 +87,7 @@ export function isRetryableRunFailure(err: unknown): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {
     const code = boundCodeOf(current);
-    if (
-      code !== null &&
-      (RESOURCE_BOUND_SQLSTATES.has(code) || DEAD_CONNECTION_CODES.has(code))
-    ) {
-      return true;
-    }
+    if (code !== null && RESOURCE_BOUND_SQLSTATES.has(code)) return true;
     if (typeof current !== "object" || current === null) break;
     const next: unknown = readProp(current, "cause");
     if (next === undefined || next === current) break;
@@ -133,5 +103,12 @@ export function isRetryableRunFailure(err: unknown): boolean {
  */
 export const RESOURCE_BOUND_SQLSTATES_FOR_TESTS: ReadonlySet<string> =
   RESOURCE_BOUND_SQLSTATES;
-export const DEAD_CONNECTION_CODES_FOR_TESTS: ReadonlySet<string> =
-  DEAD_CONNECTION_CODES;
+
+/**
+ * The walk's depth cap, exported so a boundary test can move with it rather
+ * than restate it. A test that hard-codes 4 passes on the day somebody changes
+ * this to 2, which is the drift that matters: drizzle wrapping one level
+ * deeper than the cap allows means a bounded statement goes unrecognised and
+ * the upload is deleted.
+ */
+export const MAX_CAUSE_DEPTH_FOR_TESTS = MAX_CAUSE_DEPTH;

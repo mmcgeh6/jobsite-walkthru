@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  pool,
-  STATEMENT_TIMEOUT_MS,
-  IDLE_IN_TRANSACTION_TIMEOUT_MS,
-  KEEPALIVE_INITIAL_DELAY_MS,
-} from "@workspace/db";
+import { pool, STATEMENT_TIMEOUT_MS } from "@workspace/db";
 import { HEARTBEAT_STALE_AFTER_MS, HEARTBEAT_INTERVAL_MS } from "./job-runner";
 import { FFMPEG_TIMEOUT_MS } from "./frame-extractor";
 
@@ -27,9 +22,20 @@ describe("the pool's bounds", () => {
    */
   it("are on the pool itself, not merely declared", () => {
     expect(pool.options.statement_timeout).toBe(STATEMENT_TIMEOUT_MS);
-    expect(pool.options.idle_in_transaction_session_timeout).toBe(
-      IDLE_IN_TRANSACTION_TIMEOUT_MS,
-    );
+  });
+
+  /**
+   * THE BOUNDS THAT WERE REJECTED, asserted absent so their absence is a
+   * decision rather than an oversight. Each would end a wait with an error
+   * carrying NO code, and this runner treats what it cannot recognise as
+   * terminal, which deletes a walkthrough that cannot be re-filmed. The pool's
+   * own comment carries the measurements and the full reasoning; this is the
+   * check that stops one being added back without reading it.
+   */
+  it("carries no bound whose failure would be unclassifiable", () => {
+    expect(pool.options.idle_in_transaction_session_timeout).toBeUndefined();
+    expect(pool.options.connectionTimeoutMillis).toBeFalsy();
+    expect(pool.options.keepAlive).toBeFalsy();
   });
 
   /**
@@ -38,16 +44,18 @@ describe("the pool's bounds", () => {
    * the server keeps its default of no limit at all. That failure is invisible:
    * the pool works, every query succeeds, and the bound simply is not there.
    */
-  it("are values pg will actually transmit", () => {
-    for (const [name, value] of [
-      ["statement_timeout", STATEMENT_TIMEOUT_MS],
-      ["idle_in_transaction_session_timeout", IDLE_IN_TRANSACTION_TIMEOUT_MS],
-    ] as const) {
-      expect(Number.isInteger(value), name).toBe(true);
-      expect(value, name).toBeGreaterThan(0);
-      // The property pg itself branches on.
-      expect(Boolean(value), name).toBe(true);
-    }
+  /**
+   * `pg` tests the value for TRUTHINESS before putting it in the startup
+   * packet, so a zero, a NaN or an empty string is silently not transmitted
+   * and the server keeps its default of no limit at all. That failure is
+   * invisible: the pool works, every query succeeds, and the bound is simply
+   * not there. Read back off the pool rather than off the constant, so a
+   * future `Number(process.env.X)` resolving to NaN is caught where it lands.
+   */
+  it("is a value pg will actually transmit", () => {
+    const onPool = pool.options.statement_timeout;
+    expect(Number.isInteger(onPool)).toBe(true);
+    expect(onPool).toBeGreaterThan(0);
   });
 
   /**
@@ -60,9 +68,6 @@ describe("the pool's bounds", () => {
    */
   it("cannot outlast the liveness window the runner already defends", () => {
     expect(STATEMENT_TIMEOUT_MS).toBeLessThan(HEARTBEAT_STALE_AFTER_MS);
-    expect(IDLE_IN_TRANSACTION_TIMEOUT_MS).toBeLessThan(
-      HEARTBEAT_STALE_AFTER_MS,
-    );
     // At most two of the six allowed misses can be spent by one statement.
     expect(STATEMENT_TIMEOUT_MS * 3).toBeLessThanOrEqual(
       HEARTBEAT_STALE_AFTER_MS,
@@ -85,51 +90,17 @@ describe("the pool's bounds", () => {
   });
 
   /**
-   * The two bounds are meant to be one number and the comment beside them says
-   * so, but every other check here treats them separately, so a second literal
-   * could drift from the first with this file still green. The ffmpeg bound
-   * already gets this treatment for the same reason.
+   * A CEILING WITH A MECHANISM, not an equality. This began as
+   * `expect(STATEMENT_TIMEOUT_MS).toBe(FFMPEG_TIMEOUT_MS)`, whose own comment
+   * admitted the two are not required to be equal for anything to work.
+   * Review pointed out what that costs: a future card tuning ffmpeg for a
+   * longer walkthrough would fail a test named for the pool, and the cheapest
+   * way to green it would be to edit the database constant, which is the
+   * drift this file exists to prevent, pointed backwards. What is worth
+   * holding is only that a single statement may not outlast the subprocess
+   * bound, so raising ffmpeg alone is free and raising this one is not.
    */
-  it("keeps the idle bound equal to the statement bound", () => {
-    expect(IDLE_IN_TRANSACTION_TIMEOUT_MS).toBe(STATEMENT_TIMEOUT_MS);
-  });
-
-  /**
-   * THE BOUNDS ABOVE ARE ENFORCED BY THE SERVER, so they enforce nothing when
-   * the server is gone. A failover with queries in flight leaves every socket
-   * waiting on a reply that will never arrive, with no statement timer running
-   * anywhere. `keepAlive` is the only thing in this configuration that turns
-   * that into an error, so its absence would reopen the exact hang the
-   * statement bound was added to close, while every other assertion in this
-   * file still passed.
-   */
-  it("probes a dead peer, because a server-side bound cannot", () => {
-    expect(pool.options.keepAlive).toBe(true);
-    expect(pool.options.keepAliveInitialDelayMillis).toBe(
-      KEEPALIVE_INITIAL_DELAY_MS,
-    );
-    // Well under the statement bound: the probes have to start long before
-    // anything else in this configuration would have noticed.
-    expect(KEEPALIVE_INITIAL_DELAY_MS).toBeLessThan(STATEMENT_TIMEOUT_MS);
-  });
-
-  /**
-   * Stated as an assertion so it is a decision rather than an oversight. The
-   * reasoning is in the pool's own comment: pg-pool's acquisition timeout
-   * raises an error with no code, and the runner treats what it cannot
-   * recognise as terminal, which deletes the walkthrough.
-   */
-  it("leaves connection acquisition unbounded, deliberately", () => {
-    expect(pool.options.connectionTimeoutMillis).toBeFalsy();
-  });
-
-  /**
-   * The other per-operation bound in this pipeline answers the same question
-   * about a subprocess. They are not required to be equal for anything to
-   * work; this fails if they diverge so that the divergence is a decision
-   * somebody made rather than one that happened.
-   */
-  it("agrees with the pipeline's other per-operation bound", () => {
-    expect(STATEMENT_TIMEOUT_MS).toBe(FFMPEG_TIMEOUT_MS);
+  it("does not outlast the pipeline's subprocess bound", () => {
+    expect(STATEMENT_TIMEOUT_MS).toBeLessThanOrEqual(FFMPEG_TIMEOUT_MS);
   });
 });

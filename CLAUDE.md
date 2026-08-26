@@ -907,34 +907,55 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   `code` is undefined; a classifier reading the top level silently deletes the
   video. It walks a bounded depth, since a `cause` chain can be cyclic.
 
-  **Both bounds are enforced by the SERVER, so neither fires when the server is
-  gone.** A failover with queries in flight leaves every socket waiting on a
-  reply that will never come, with no statement timer running anywhere, and all
-  ten connections consumed at once. `keepAlive` is the only thing in this
-  configuration that turns that into an error, which is why it is set and why
-  the classifier also accepts Node socket codes: those are machine-readable in
-  the same way a SQLSTATE is.
+  **Two neighbouring bounds were considered and REJECTED, and that is the most
+  useful part of this entry.** A failure this runner cannot RECOGNISE is
+  terminal, and terminal deletes the walkthrough, so a bound whose failure
+  carries no code is worse than the hang it replaces.
 
-  **`connectionTimeoutMillis` is deliberately NOT set**, and that is a decision
-  rather than an omission. pg-pool raises a bare `Error` on that path carrying a
-  third party's English sentence and no code at all, so the runner could only
-  recognise it by matching that sentence, and an unrecognised failure is
-  terminal, which deletes the video. Be precise about what the rest buys: the
-  wait for a connection is bounded only TRANSITIVELY, and a transaction holds
-  its connection across several statements, so the ceiling on one hold is a
-  multiple of the statement bound rather than the bound itself.
+  `idle_in_transaction_session_timeout` would bound the gap between two
+  statements of one transaction. Three routes in `reports.ts` do filesystem and
+  sharp work in that gap while holding `FOR UPDATE`: turning a screenshot,
+  restoring the original, adopting a chosen frame. Measured, that work is
+  15.7ms and 78.2ms, so a 30 second bound has nothing to catch. Against that,
+  when it fires Postgres TERMINATES the session, and a checked-out pool client
+  has no `error` listener attached, so `emit("error")` throws with no
+  `uncaughtException` handler anywhere in the api-server: the process dies,
+  taking every in-flight request with it.
 
-  **Idle-in-transaction is NOT safe because transactions here avoid IO, and
-  believing that is the trap.** Three routes in `reports.ts` already do
-  filesystem and sharp work between two statements while holding `FOR UPDATE` on
-  the report and the finding: turning a screenshot, restoring the original, and
-  adopting a chosen frame. What makes the bound safe is the measured size of
-  that gap, 15.7ms for a 1080p frame and 78.2ms for a 12MP photo, roughly three
-  hundred and eighty times under it. The rule for a new transaction is therefore
-  about DURATION, not about whether IO appears: work that can take tens of
-  seconds between two statements belongs outside the transaction rather than
-  behind a raised number. This entry claimed the opposite for one review cycle,
-  which is how a false safety argument gets inherited.
+  `keepAlive` would turn a peer that died mid-query into an error rather than a
+  wait. `pg` raises a bare `Error("Connection terminated unexpectedly")` with no
+  code there, so the failover becomes an unrecognised failure, which is
+  terminal, which deletes the upload. Today it hangs and the upload survives.
+  Its stated benefit was also wrong: `keepAliveInitialDelayMillis` maps to
+  `TCP_KEEPIDLE` alone, and probes do not run while data is unacknowledged,
+  which is exactly that state.
+
+  **The failover hang is therefore still open, deliberately.** Closing it means
+  making the terminal path keep the video rather than making the connection
+  fail faster, which is a separate change to a behaviour this file does not own.
+
+  **Why `57014` alone is safe, and the reason is specific.** A statement
+  timeout aborts the STATEMENT and leaves the session ALIVE. That matters
+  because the query builder's `transaction` runs an unguarded `ROLLBACK` in its
+  catch: on a dead session that rollback fails and REPLACES the original error
+  with a code-less one, destroying the classification and deleting the video.
+  With the session alive the rollback succeeds and the SQLSTATE survives.
+
+  **`connectionTimeoutMillis` is deliberately NOT set** for the same reason:
+  pg-pool raises a bare `Error` with no code. Note what the rest does not buy:
+  the wait for a connection is bounded only TRANSITIVELY, a transaction holds
+  its connection across several statements, and `withDbRetry` chains three
+  attempts, so a write that hits the bound every time outlives the 90 second
+  heartbeat window on its own. That outcome is safe (the row stays `running`
+  and the reclaim keeps the video), but the derivation is per statement and is
+  not a promise about a chain.
+
+  **PGlite cannot verify any of this.** Connected through the real `pg` driver
+  with the bound set, PGlite's socket server accepts the startup parameter and
+  then reports `current_setting` as `0`. A gate built on it would call the
+  bound absent on correct code, which is a false instrument rather than a
+  check. Verify against the running service instead, by reading `pg_settings`
+  on the app's own backends.
 
   Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
   a zero or a NaN is silently not sent and the server keeps its default of no
