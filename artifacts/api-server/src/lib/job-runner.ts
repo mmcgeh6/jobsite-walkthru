@@ -10,6 +10,7 @@ import {
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
 import { GeminiDeadlineError } from "./gemini-errors";
+import { isRetryableRunFailure } from "./retryable-run-failure";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -652,19 +653,36 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // NOTE this spends the same `attempts` budget as the reclaim, so a
     // job interrupted by a deploy gets one deadline retry rather than two. The
     // argument for sharing one column lives on that column.
-    // ONE condition for all three analysis phases, not three. The error is
-    // raised the same way whether the upload, the wait for ACTIVE or the
-    // analysis call ran out of the shared budget, and the right answer is
-    // identical in each case: requeue, keep the video, spend one attempt. The
-    // phase rides along on the error for the log line below and deliberately
+    // ONE condition for every bound, not one per bound. It began as the three
+    // analysis phases sharing a budget; it now also covers a statement the
+    // database aborted, because the pool bounds those too. The right answer is
+    // identical in all of them: requeue, keep the video, spend one attempt.
+    // Which bound fired rides along on the log line below and deliberately
     // does not appear in this test, because a discriminator the runner branches
     // on is a second policy waiting to drift from the first.
-    if (err instanceof GeminiDeadlineError && canRetryJob(job.attempts)) {
+    //
+    // The reason this matters more than it reads. Gemini was already bounded,
+    // so before the pool was, a run could stall inside any statement and stay
+    // `running` for ever: the process is alive and writing heartbeats, so the
+    // watchdog sees an owned row and leaves it alone, and concurrency is one,
+    // so every report queued behind it waits with it. `retryable-run-failure.ts`
+    // is what recognises that case, and it has to read the SQLSTATE through
+    // drizzle's wrapper to do it.
+    if (isRetryableRunFailure(err) && canRetryJob(job.attempts)) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
-        { jobId: job.id, attempt: job.attempts, phase: err.phase },
-        "Gemini analysis passed its deadline; requeueing with the video kept",
+        {
+          jobId: job.id,
+          attempt: job.attempts,
+          // Only the Gemini deadline carries a phase. A statement the database
+          // aborted has no equivalent, and inventing one would be the
+          // discriminator the classifier deliberately does not offer.
+          phase: err instanceof GeminiDeadlineError ? err.phase : undefined,
+          reason:
+            err instanceof GeminiDeadlineError ? "gemini-deadline" : "db-bound",
+        },
+        "run stopped at a bound rather than at its work; requeueing with the video kept",
       );
       outcome = { requeue: true };
     } else {
@@ -708,7 +726,7 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // true at the cap as well as before it.
       outcome = {
         error: GENERIC_FAILURE,
-        keepVideo: err instanceof GeminiDeadlineError,
+        keepVideo: isRetryableRunFailure(err),
       };
     }
   }

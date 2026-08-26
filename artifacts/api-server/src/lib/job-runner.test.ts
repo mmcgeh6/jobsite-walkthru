@@ -255,6 +255,155 @@ beforeEach(() => {
 
 afterEach(() => cancelScheduledWakeForTests());
 
+/**
+ * THE OTHER WAY A RUN STOPS WITHOUT DYING, and the one nothing could see.
+ *
+ * Gemini was bounded first, so every remaining stall lived in a statement. A
+ * process waiting on one is alive and writing heartbeats, so the watchdog reads
+ * an owned row and leaves it; concurrency is one, so every report queued behind
+ * it waits with it, indefinitely. The pool's `statement_timeout` is what ends
+ * that, and these are the tests that the runner then does the right thing with
+ * the error rather than treating it as the walkthrough's fault.
+ *
+ * The error is built in the shape production produces, WRAPPED, because that is
+ * where the whole thing can silently fail: drizzle puts the driver's SQLSTATE
+ * on `cause` and leaves the top-level `code` undefined, so a classifier reading
+ * the top level finds nothing, calls a bounded statement an ordinary failure,
+ * and deletes the video.
+ */
+describe("the runner, when the database aborts a statement at its bound", () => {
+  const abortedByPostgres = () => {
+    const driver = new Error(
+      "canceling statement due to statement timeout",
+    ) as Error & { code: string };
+    driver.code = "57014";
+    return new Error("Failed query: update report_jobs", { cause: driver });
+  };
+
+  it("puts the job back in the queue and KEEPS the video, under the cap", async () => {
+    const queued = job({ id: 41 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(abortedByPostgres());
+
+    kickJobRunner();
+    await settle();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    expect(requeue!.values.stage).toBeNull();
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // The whole point. A statement bound that deletes the PM's upload has
+    // traded a hang for a worse outcome than the hang.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+
+    // THE LOG, because the outcome cannot tell the two bounds apart. A Gemini
+    // deadline and an aborted statement produce an identical requeue, so
+    // without this the line could name the wrong one, or name nothing, and
+    // every assertion above would still pass. This is the only thing that says
+    // which bound fired to whoever is reading production at 6am.
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "db-bound", phase: undefined }),
+      expect.stringContaining("requeueing with the video kept"),
+    );
+  });
+
+  it("fails it for good at the cap, and KEEPS the video then", async () => {
+    const queued = job({ id: 42, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(abortedByPostgres());
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    expect(updates.some((u) => u.values.status === "queued")).toBe(false);
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+  });
+
+  /**
+   * THE QUEUE MOVES ON, which is the acceptance criterion in its own words and
+   * is not implied by either test above: both assert what happened to ONE job.
+   * This drives a first job into the bound and a second, healthy job behind it,
+   * and fails if the second never runs. A runner that requeues correctly and
+   * still never picks up the next job passes everything else in this block.
+   */
+  it("lets the report queued behind it run", async () => {
+    const stalled = job({ id: 43 });
+    const behind = job({ id: 44 });
+    const claimedStalled = { ...stalled, status: "running", attempts: 1 };
+    const claimedBehind = { ...behind, status: "running", attempts: 1 };
+    // Fed through `returningQueue` rather than `claimReturns`, and that is not
+    // a style choice. With `returningQueue` empty every `.returning()` resolves
+    // to the WHOLE of `claimReturns`, so the second claim would hand back the
+    // first job again and this test would measure one job running twice.
+    // Measured while writing it.
+    // One entry per drain iteration. A SUCCESSFUL claim consumes exactly one:
+    // the candidate select. The trailing pair is the final iteration, which
+    // finds no candidate and then asks the held-back question, and that is the
+    // only iteration that consumes two.
+    selectResults = [[stalled], [behind], [], []];
+    claimReturns = [];
+    returningQueue = [
+      [claimedStalled], // the first claim
+      [claimedStalled], // its requeue, which has to land or the retry loop runs
+      [claimedBehind], // the second claim
+      [claimedBehind], // its terminal write
+    ];
+    runReportPipeline
+      .mockRejectedValueOnce(abortedByPostgres())
+      .mockResolvedValueOnce({ reportId: 99, projectName: "p" });
+
+    kickJobRunner();
+    // The LONG settle, not the short one. The requeue goes through the db-write
+    // retry loop, which backs off 250ms then 500ms, so a 20ms wait returns with
+    // the drain still running and its next claim landing inside the following
+    // test. The harness comment on `settleRetries` records eight tests failing
+    // that way; this block reproduced it exactly while being written.
+    await settleRetries();
+
+    expect(runReportPipeline).toHaveBeenCalledTimes(2);
+    expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
+  });
+
+  /**
+   * A CONTROL WITH THE SAME SHAPE. An error wrapped exactly the same way, one
+   * level down, carrying a code that is a statement about the DATA rather than
+   * about a bound. It must stay terminal and its video must go: without this,
+   * "anything wrapped is retryable" passes every test above.
+   */
+  it("still frees the video when the wrapped code is a data failure", async () => {
+    const queued = job({ id: 45, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    const driver = new Error("violates foreign key") as Error & {
+      code: string;
+    };
+    driver.code = "23503";
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(
+      new Error("Failed query: insert into findings", { cause: driver }),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+});
+
 describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // THE CLASS ITSELF, imported, never a hand-built stand-in with the same
   // name or message. The two halves of this feature live in different files
@@ -321,8 +470,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
       // A deadline that names the wrong call is the difference between "the
       // upload is slow" and "Gemini is slow", and this is where somebody looks.
       expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ phase }),
-        expect.stringContaining("deadline"),
+        // The phase, and the bound that fired. The line is shared with the
+        // database bound now, so the sentence alone no longer says which of
+        // them this was; `reason` is what carries that and it is asserted here
+        // rather than left to the prose.
+        expect.objectContaining({ phase, reason: "gemini-deadline" }),
+        expect.stringContaining("requeueing with the video kept"),
       );
     },
   );
@@ -344,8 +497,9 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   //
   // Bounded, not hoarded: the row is `failed`, so `sweepOrphanedVideos` stops
   // protecting it and reclaims it within VIDEO_SWEEP_GRACE_MS. And it is
-  // narrow: only a GeminiDeadlineError sets `keepVideo`, so an ordinary
-  // terminal failure still frees the file immediately (the test below).
+  // narrow: `keepVideo` is set only for a run cut short by a BOUND, the Gemini
+  // deadline or a statement the database aborted, so an ordinary terminal
+  // failure still frees the file immediately (the test below).
   it("fails it for good at the cap, and KEEPS the video then", async () => {
     const queued = job({ id: 2, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {

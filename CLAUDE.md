@@ -867,6 +867,62 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   lexical and containment is realpath, so the two cannot be reconciled in code;
   saying so out loud is the fix.
 
+- **The pool bounds every statement, and that bound is what stops a report
+  hanging for ever.** `lib/db/src/index.ts` sets `statement_timeout` and
+  `idle_in_transaction_session_timeout` to 30 seconds, and `pg` puts both in the
+  STARTUP packet, so Postgres enforces them for the whole life of every
+  connection rather than a client timer expiring while the server works on.
+
+  **Why it is load-bearing rather than hygiene.** The report runner's
+  concurrency is one, and a process waiting on a query is perfectly able to
+  write its own heartbeat, so a wedged statement leaves a `running` row that
+  looks alive to the watchdog while every report queued behind it waits
+  indefinitely. Gemini was already bounded, so before this every remaining
+  stall in a run lived in a statement. `job-runner.ts` documents that hazard
+  twice, in `startHeartbeat` and beside the beat guard, and works around it.
+
+  **The number is derived, and a test pins the derivation rather than a
+  comment.** `HEARTBEAT_STALE_AFTER_MS` is 90 seconds, so 30 leaves at most two
+  of the six allowed misses spendable by one statement; the heaviest statement
+  the product issues is the orphan sweep's keep set, measured at 2.84ms against
+  real production data, so the bound is four orders of magnitude above
+  legitimate work; and `FFMPEG_TIMEOUT_MS` answers the same question about a
+  subprocess with the same number. `src/lib/database-bounds.test.ts` asserts all
+  three, and it lives in the api-server because `@workspace/db` is a dependency
+  of that package and cannot import the heartbeat's constants to check itself.
+
+  **A statement the database aborts must NOT be terminal.** `failed` deletes the
+  walkthrough and there is no retry control anywhere in the UI, so classifying a
+  bound as an ordinary failure trades a hang for a 500MB re-upload from a
+  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and `25P03`
+  and the Gemini deadline through ONE predicate, because the answer is identical
+  for all of them: requeue, keep the video, spend one attempt. It reads the code
+  through `cause`, because **drizzle wraps the driver error** and the top-level
+  `code` is undefined; a classifier reading the top level silently deletes the
+  video. It walks a bounded depth, since a `cause` chain can be cyclic.
+
+  **`connectionTimeoutMillis` is deliberately NOT set**, and that is a decision
+  rather than an omission. Waiting for a free connection is the other way this
+  pool can block, but pg-pool raises a bare `Error` there carrying a third
+  party's English sentence and no SQLSTATE, so the runner could only recognise
+  it by matching that sentence, and an unrecognised failure is terminal, which
+  deletes the video. With the two bounds above in place no connection can be
+  held indefinitely, so that wait is bounded through them instead.
+
+  **Idle-in-transaction is safe here only because every transaction in this
+  product does database work alone.** The report pipeline opens its transaction
+  after Gemini and ffmpeg have both finished, and the PDF render is deliberately
+  outside one, so the gaps between statements are plain JavaScript. A new
+  transaction that awaits a subprocess, an upload or a filesystem call would be
+  aborted by this bound, and is the thing not to write.
+
+  Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
+  a zero or a NaN is silently not sent and the server keeps its default of no
+  limit at all. That is why these are constants rather than environment
+  variables: a bound the deployment can unset would fail open and say nothing.
+  `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
+  not affected by any of this, which is what keeps a long migration legal.
+
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
   `types.getTypeParser` on the config it hands to `pg`, and for `date`,
