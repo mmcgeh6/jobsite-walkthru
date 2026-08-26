@@ -592,6 +592,10 @@ async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
  */
 async function requeueForRetry(job: ReportJob): Promise<void> {
   await withDbRetry(async () => {
+    // Read inside the retry, not outside: a write that lands on the second
+    // attempt should date from when it landed, and the row's wait should start
+    // then too.
+    const requeuedAt = Date.now();
     const rows = await db
       .update(reportJobsTable)
       .set({
@@ -600,8 +604,16 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
         // The delay, and the reason this function can be the only writer of it
         // on this path: the row goes back to `queued` and the claim gate is
         // the next thing that reads it.
-        notBefore: new Date(Date.now() + RETRY_BACKOFF_MS),
-        updatedAt: new Date(),
+        //
+        // ONE clock reading for both columns, so the row carries the offset
+        // exactly rather than approximately. That is not tidiness: it is what
+        // lets a test assert the delay by SUBTRACTING these two values instead
+        // of comparing one of them to a clock it read itself. The comparing
+        // version passed alone and failed under a loaded parallel run, and a
+        // flaky assertion about a backoff is worse than none, because the next
+        // person reads the red as noise.
+        notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+        updatedAt: new Date(requeuedAt),
       })
       .where(
         and(
@@ -715,6 +727,9 @@ export async function reconcileInterruptedJobs(): Promise<{
   let failed = 0;
   for (const job of interrupted) {
     const exhausted = !canRetryJob(job.attempts);
+    // One reading per row, for the same reason as the runner's own requeue:
+    // the two columns below then carry the offset exactly.
+    const requeuedAt = Date.now();
     await db
       .update(reportJobsTable)
       .set(
@@ -739,8 +754,8 @@ export async function reconcileInterruptedJobs(): Promise<{
               // work to claim ahead of it, and the attempt cap still stops the
               // crash loop; this only decides who waits for whom in the
               // meantime.
-              notBefore: new Date(Date.now() + RETRY_BACKOFF_MS),
-              updatedAt: new Date(),
+              notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+              updatedAt: new Date(requeuedAt),
             },
       )
       .where(eq(reportJobsTable.id, job.id));

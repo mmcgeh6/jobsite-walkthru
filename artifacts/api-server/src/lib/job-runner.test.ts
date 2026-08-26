@@ -964,30 +964,52 @@ describe("what a not_before survives a round trip as", () => {
 });
 
 describe("the wait a requeued job serves", () => {
+  /**
+   * Asserts the delay from the ROW, never from a clock this test read.
+   *
+   * The first version of these assertions compared `not_before` against a
+   * `Date.now()` taken before the kick. It passed when this file ran alone and
+   * failed under the workspace run, where three packages compete for the CPU.
+   * A flaky assertion about a backoff is worse than no assertion: the next
+   * person to see it red reads it as noise.
+   *
+   * Both requeue paths take ONE clock reading and write it to `updated_at`
+   * while writing `reading + RETRY_BACKOFF_MS` to `not_before`, so the
+   * difference between the two columns is exact and owes nothing to when this
+   * test happened to run. It is also a stronger claim than the window it
+   * replaced: it pins the sign and the size together, which is what a
+   * mutation flipping `+` to `-` was getting past.
+   */
+  function expectRequeueDelay() {
+    const requeues = updates.filter((u) => u.values.status === "queued");
+    // EXACTLY one. A stale write bleeding in from another test would otherwise
+    // be picked up by `find` and silently become the thing measured below,
+    // which is how the flaky version stayed confusing for as long as it did.
+    expect(requeues).toHaveLength(1);
+
+    const { notBefore, updatedAt } = requeues[0].values as {
+      notBefore: Date;
+      updatedAt: Date;
+    };
+    expect(notBefore).toBeInstanceOf(Date);
+    expect(updatedAt).toBeInstanceOf(Date);
+    // Derived from the constant, never restated, so this cannot disagree with
+    // the runner about the size of the wait. The value itself is pinned
+    // separately, because a derived assertion passes for ANY value and zero is
+    // the one that hands back the immediate re-claim.
+    expect(notBefore.getTime() - updatedAt.getTime()).toBe(RETRY_BACKOFF_MS);
+  }
+
   it("is a real delay, on the deadline path", async () => {
     const queued = job({ id: 41 });
     selectResults = [[queued], []];
     claimReturns = [{ ...queued, status: "running", attempts: 1 }];
     runReportPipeline.mockRejectedValue(new GeminiDeadlineError("upload"));
-    const before = Date.now();
 
     kickJobRunner();
     await settle();
 
-    const requeue = updates.find((u) => u.values.status === "queued");
-    expect(requeue).toBeDefined();
-    const notBefore = requeue!.values.notBefore as Date;
-    expect(notBefore).toBeInstanceOf(Date);
-    // DERIVED from the constant, never restated, so this test cannot disagree
-    // with the runner about what the wait is. The value itself is pinned
-    // separately below, because a derived assertion passes for ANY value and
-    // zero is the one that restores the bug.
-    expect(notBefore.getTime()).toBeGreaterThanOrEqual(
-      before + RETRY_BACKOFF_MS,
-    );
-    expect(notBefore.getTime()).toBeLessThanOrEqual(
-      Date.now() + RETRY_BACKOFF_MS,
-    );
+    expectRequeueDelay();
   });
 
   it("is a real delay on the boot reconcile too", async () => {
@@ -998,30 +1020,15 @@ describe("the wait a requeued job serves", () => {
     });
     claimReturns = [];
     selectResults = [[interrupted]];
-    const before = Date.now();
 
     await reconcileInterruptedJobs();
 
-    const requeue = updates.find((u) => u.values.status === "queued");
-    expect(requeue).toBeDefined();
     // The reconcile is not waiting out a stalled transfer, nothing survives
     // the process that was running it. It waits for a different reason: with
     // `attempts` no longer ordering the queue this row is the oldest and would
     // otherwise take the whole drain first, so a video that kills the process
     // would starve every healthy upload on the next boot as well.
-    const notBefore = requeue!.values.notBefore as Date;
-    expect(notBefore).toBeInstanceOf(Date);
-    // IN THE FUTURE, and derived from the constant. Asserting only the type
-    // let a mutation that SUBTRACTED the backoff survive a whole battery: an
-    // instant in the past passes the gate immediately, which is not a shorter
-    // wait but no wait at all, and the reconcile path is precisely where that
-    // hands the queue back to the video that just killed the process.
-    expect(notBefore.getTime()).toBeGreaterThanOrEqual(
-      before + RETRY_BACKOFF_MS,
-    );
-    expect(notBefore.getTime()).toBeLessThanOrEqual(
-      Date.now() + RETRY_BACKOFF_MS,
-    );
+    expectRequeueDelay();
   });
 
   it("is a minute, and this is the assertion that a zero would fail", () => {
