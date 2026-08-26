@@ -10,6 +10,7 @@ import {
 } from "@workspace/db";
 import { runReportPipeline } from "./report-pipeline";
 import { GeminiDeadlineError } from "./gemini-errors";
+import { isRetryableRunFailure } from "./retryable-run-failure";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -146,6 +147,15 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
  * with the job. Six is ninety seconds, against the "until somebody deploys"
  * this replaces.
  */
+/**
+ * THE POOL'S STATEMENT BOUND IS DERIVED FROM THIS WINDOW, so this constant is
+ * no longer free to move on its own. `STATEMENT_TIMEOUT_MS` in `@workspace/db`
+ * is set so that one statement cannot spend more than two of the six misses
+ * this window allows, and `database-bounds.test.ts` asserts that arithmetic.
+ * Lowering the interval or the multiplier here fails a test in a file an
+ * editor of this line has no reason to open, which is the point of saying so
+ * here.
+ */
 export const HEARTBEAT_STALE_AFTER_MS = 6 * HEARTBEAT_INTERVAL_MS;
 
 /**
@@ -221,12 +231,15 @@ function startHeartbeat(job: ReportJob): () => void {
   let reported = false;
   let warned = false;
 
-  // A beat is a round trip, and nothing here bounds a SLOW one: the pool sets
-  // no statement timeout, so a hung query holds its connection. Without this
-  // guard a database that is merely slow turns forty scheduled beats into
-  // forty concurrent queries against a pool of ten that also serves every
-  // request on this instance, which converts a blip into an outage. Skipping
-  // is already the designed behaviour on the other side of the mechanism:
+  // A beat is a round trip, and this guard is what stops a SLOW database
+  // turning the beat timer into a pile-up. The pool now bounds each statement
+  // at `STATEMENT_TIMEOUT_MS`, so the worst case is no longer unbounded: at
+  // 30 seconds against a 15 second interval a single beat can overlap about
+  // two others, not forty. The guard still earns its place, because two
+  // concurrent beats per run against a pool of ten that also serves every
+  // request on this instance is still a pile-up nobody needs, and the bound
+  // is a ceiling rather than a promise about the common case. Skipping is
+  // already the designed behaviour on the other side of the mechanism:
   // `HEARTBEAT_STALE_AFTER_MS` allows six misses. Same shape as the
   // watchdog's own guard next door.
   let beating = false;
@@ -652,19 +665,53 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // NOTE this spends the same `attempts` budget as the reclaim, so a
     // job interrupted by a deploy gets one deadline retry rather than two. The
     // argument for sharing one column lives on that column.
-    // ONE condition for all three analysis phases, not three. The error is
-    // raised the same way whether the upload, the wait for ACTIVE or the
-    // analysis call ran out of the shared budget, and the right answer is
-    // identical in each case: requeue, keep the video, spend one attempt. The
-    // phase rides along on the error for the log line below and deliberately
+    // ONE condition for every bound, not one per bound. It began as the three
+    // analysis phases sharing a budget; it now also covers a statement the
+    // database aborted, because the pool bounds those too. The right answer is
+    // identical in all of them: requeue, keep the video, spend one attempt.
+    // Which bound fired rides along on the log line below and deliberately
     // does not appear in this test, because a discriminator the runner branches
     // on is a second policy waiting to drift from the first.
-    if (err instanceof GeminiDeadlineError && canRetryJob(job.attempts)) {
+    //
+    // WHAT THIS WIDENS, AND THE COST OF IT, said plainly because the card did
+    // not ask for it and a reader should not have to derive it. Before, only a
+    // Gemini deadline spent an attempt this way; now any statement the
+    // database aborts does too. `MAX_REPORT_JOB_ATTEMPTS` is 2 and
+    // `RETRY_BACKOFF_MS` is 60 seconds, so the whole budget fits inside about
+    // ninety seconds, and a managed-database failover or maintenance restart
+    // routinely runs longer than that. A report caught by one therefore
+    // reaches the cap and goes `failed`, and `keepVideo` buys nothing at the
+    // cap because nothing consumes a kept file: the reclaim only looks at
+    // `running` rows and there is no retry control in the product.
+    //
+    // It is still the better trade than what it replaces, which was the run
+    // hanging for ever and holding every queued report behind it. But the two
+    // failures have different natural timescales sharing one constant, and
+    // sizing a database backoff properly is a change to the retry policy
+    // rather than to this bound, so it is a card rather than an edit here.
+    //
+    // The reason this matters more than it reads. Gemini was already bounded,
+    // so before the pool was, a run could stall inside any statement and stay
+    // `running` for ever: the process is alive and writing heartbeats, so the
+    // watchdog sees an owned row and leaves it alone, and concurrency is one,
+    // so every report queued behind it waits with it. `retryable-run-failure.ts`
+    // is what recognises that case, and it has to read the SQLSTATE through
+    // drizzle's wrapper to do it.
+    if (isRetryableRunFailure(err) && canRetryJob(job.attempts)) {
       // No Sentry event: this is an expected, handled retry, and the runner
       // would otherwise report an error every time the mechanism WORKED.
       logger.warn(
-        { jobId: job.id, attempt: job.attempts, phase: err.phase },
-        "Gemini analysis passed its deadline; requeueing with the video kept",
+        {
+          jobId: job.id,
+          attempt: job.attempts,
+          // Only the Gemini deadline carries a phase. A statement the database
+          // aborted has no equivalent, and inventing one would be the
+          // discriminator the classifier deliberately does not offer.
+          phase: err instanceof GeminiDeadlineError ? err.phase : undefined,
+          reason:
+            err instanceof GeminiDeadlineError ? "gemini-deadline" : "db-bound",
+        },
+        "run stopped at a bound rather than at its work; requeueing with the video kept",
       );
       outcome = { requeue: true };
     } else {
@@ -673,7 +720,14 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // the failure the PM actually feels in the field. (ClickUp 86bba0335)
       logger.error({ err, jobId: job.id }, "Report generation failed");
       captureJobError(err, "report_generation", job.id);
-      // KEEP THE VIDEO WHEN WE GAVE UP ON THE CLOCK RATHER THAN ON THE WORK.
+      // KEEP THE VIDEO WHEN WE GAVE UP AT A BOUND RATHER THAN ON THE WORK.
+      //
+      // THREE WAYS TO REACH HERE, not the two the list below enumerates. The
+      // third is a statement Postgres aborted at the pool's own bound, which
+      // spends its last attempt exactly like a deadline does. The two written
+      // out below are the Gemini-specific ones, kept because each names a
+      // distinct unfairness; the database case shares their conclusion and
+      // needs no separate argument.
       //
       // A deadline reaching the attempt cap lands here, and deleting the video
       // at that point is the exact outcome the budget exists to avoid: a 500MB
@@ -708,7 +762,7 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // true at the cap as well as before it.
       outcome = {
         error: GENERIC_FAILURE,
-        keepVideo: err instanceof GeminiDeadlineError,
+        keepVideo: isRetryableRunFailure(err),
       };
     }
   }

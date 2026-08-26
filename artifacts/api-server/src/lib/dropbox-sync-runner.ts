@@ -1813,12 +1813,13 @@ export function startDropboxSyncPoller(
       // keeps serving requests normally and nothing throws, nothing logs, and
       // the only symptom is the client saying the reports stopped arriving.
       //
-      // The upload deadline closes the path this feature owns. The remaining
-      // one is the database: `lib/db/src/index.ts` builds its Pool with no
-      // `connectionTimeoutMillis` and no `statement_timeout`, so pg's default
-      // of zero means a saturated pool waits for ever. That is a repo-wide
-      // concern rather than this card's, so the honest thing here is to make
-      // the stall loud rather than to pretend it cannot happen.
+      // The upload deadline closes the path this feature owns. The database
+      // used to be the other one, and is now mostly closed too:
+      // `lib/db/src/index.ts` builds its Pool with a `statement_timeout`, so a
+      // single statement can no longer run for ever. `connectionTimeoutMillis`
+      // is still deliberately unset, and that file's comment explains why, so
+      // the wait for a free connection is bounded only through the statements
+      // holding them. The stall stays loud rather than being pretended away.
       const stalledFor = Date.now() - tickStartedAt;
       if (!stallReported && stalledFor > 10 * intervalMs) {
         stallReported = true;

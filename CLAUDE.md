@@ -867,6 +867,104 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   lexical and containment is realpath, so the two cannot be reconciled in code;
   saying so out loud is the fix.
 
+- **The pool bounds every statement, and that bound is what stops a report
+  hanging for ever.** `lib/db/src/index.ts` sets `statement_timeout` to 30
+  seconds and nothing else, and `pg` puts it in the STARTUP packet, so Postgres
+  enforces it for the whole life of every connection rather than a client timer
+  expiring while the server works on. It travels in the startup packet, so a
+  connection pooler placed in front of Postgres would have to accept it as a
+  startup parameter or refuse every connection at handshake.
+
+  **Why it is load-bearing rather than hygiene.** The report runner's
+  concurrency is one, and a process waiting on a query is perfectly able to
+  write its own heartbeat, so a wedged statement leaves a `running` row that
+  looks alive to the watchdog while every report queued behind it waits
+  indefinitely. Gemini was already bounded, so before this every remaining
+  stall in a run lived in a statement. Four comments across three files
+  described that hazard and worked around it rather than fixing it, in
+  `job-runner.ts`, `job-watchdog-boot.ts` and `dropbox-sync-runner.ts`. All four
+  are corrected now, and a review pass rather than a grep is what found them,
+  which is worth knowing before the next change to this pool.
+
+  **The number is derived, and a test pins the derivation rather than a
+  comment.** `HEARTBEAT_STALE_AFTER_MS` is 90 seconds, so 30 leaves at most two
+  of the six allowed misses spendable by one statement; the heaviest statement
+  MEASURED is the orphan sweep's candidate keep set, one DISTINCT scan of the
+  largest table, at 3.31ms against real production data, so the bound sits
+  thousands of times above legitimate work (the list endpoints are unpaginated
+  and are what will actually grow, at 0.25ms today; this bound is not a
+  substitute for paginating them); and `FFMPEG_TIMEOUT_MS` answers the same question about a
+  subprocess with the same number. `src/lib/database-bounds.test.ts` asserts all
+  three, and it lives in the api-server because `@workspace/db` is a dependency
+  of that package and cannot import the heartbeat's constants to check itself.
+
+  **A statement the database aborts must NOT be terminal.** `failed` deletes the
+  walkthrough and there is no retry control anywhere in the UI, so classifying a
+  bound as an ordinary failure trades a hang for a 500MB re-upload from a
+  jobsite. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
+  deadline through ONE predicate, because the answer is identical for both:
+  requeue, keep the video, spend one attempt. It reads the code
+  through `cause`, because **drizzle wraps the driver error** and the top-level
+  `code` is undefined; a classifier reading the top level silently deletes the
+  video. It walks a bounded depth, since a `cause` chain can be cyclic.
+
+  **Two neighbouring bounds were considered and REJECTED, and that is the most
+  useful part of this entry.** A failure this runner cannot RECOGNISE is
+  terminal, and terminal deletes the walkthrough, so a bound whose failure
+  carries no code is worse than the hang it replaces.
+
+  `idle_in_transaction_session_timeout` would bound the gap between two
+  statements of one transaction. Three routes in `reports.ts` do filesystem and
+  sharp work in that gap while holding `FOR UPDATE`: turning a screenshot,
+  restoring the original, adopting a chosen frame. Measured, that work is
+  15.7ms and 78.2ms, so a 30 second bound has nothing to catch. Against that,
+  when it fires Postgres TERMINATES the session, and a checked-out pool client
+  has no `error` listener attached, so `emit("error")` throws with no
+  `uncaughtException` handler anywhere in the api-server: the process dies,
+  taking every in-flight request with it.
+
+  `keepAlive` would turn a peer that died mid-query into an error rather than a
+  wait. `pg` raises a bare `Error("Connection terminated unexpectedly")` with no
+  code there, so the failover becomes an unrecognised failure, which is
+  terminal, which deletes the upload. Today it hangs and the upload survives.
+  Its stated benefit was also wrong: `keepAliveInitialDelayMillis` maps to
+  `TCP_KEEPIDLE` alone, and probes do not run while data is unacknowledged,
+  which is exactly that state.
+
+  **The failover hang is therefore still open, deliberately.** Closing it means
+  making the terminal path keep the video rather than making the connection
+  fail faster, which is a separate change to a behaviour this file does not own.
+
+  **Why `57014` alone is safe, and the reason is specific.** A statement
+  timeout aborts the STATEMENT and leaves the session ALIVE. That matters
+  because the query builder's `transaction` runs an unguarded `ROLLBACK` in its
+  catch: on a dead session that rollback fails and REPLACES the original error
+  with a code-less one, destroying the classification and deleting the video.
+  With the session alive the rollback succeeds and the SQLSTATE survives.
+
+  **`connectionTimeoutMillis` is deliberately NOT set** for the same reason:
+  pg-pool raises a bare `Error` with no code. Note what the rest does not buy:
+  the wait for a connection is bounded only TRANSITIVELY, a transaction holds
+  its connection across several statements, and `withDbRetry` chains three
+  attempts, so a write that hits the bound every time outlives the 90 second
+  heartbeat window on its own. That outcome is safe (the row stays `running`
+  and the reclaim keeps the video), but the derivation is per statement and is
+  not a promise about a chain.
+
+  **PGlite cannot verify any of this.** Connected through the real `pg` driver
+  with the bound set, PGlite's socket server accepts the startup parameter and
+  then reports `current_setting` as `0`. A gate built on it would call the
+  bound absent on correct code, which is a false instrument rather than a
+  check. Verify against the running service instead, by reading `pg_settings`
+  on the app's own backends.
+
+  Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
+  a zero or a NaN is silently not sent and the server keeps its default of no
+  limit at all. That is why these are constants rather than environment
+  variables: a bound the deployment can unset would fail open and say nothing.
+  `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
+  not affected by any of this, which is what keeps a long migration legal.
+
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
   and a cast will not save you.** drizzle's node-postgres driver replaces
   `types.getTypeParser` on the config it hands to `pg`, and for `date`,
