@@ -17,5 +17,22 @@ ALTER TABLE "report_jobs" ADD COLUMN "heartbeat_at" timestamp;--> statement-brea
 -- being protected from it. That is the exact defect this statement exists to
 -- prevent, arriving through the statement meant to prevent it.
 --
--- To undo: ALTER TABLE "report_jobs" DROP COLUMN "heartbeat_at";
-UPDATE "report_jobs" SET "heartbeat_at" = (now() AT TIME ZONE 'UTC') WHERE "status" = 'running';
+-- `clock_timestamp()`, NOT `now()`. `now()` is the TRANSACTION timestamp, and
+-- drizzle runs pending migrations in a transaction, so the value would be
+-- stamped as of when the transaction opened rather than when this statement
+-- runs. The ALTER above takes ACCESS EXCLUSIVE and the old image is still
+-- writing to this table, so it can wait; a wait longer than the staleness
+-- window would make the grace period expire before it was granted, which is
+-- the one way this statement can hand back the exact defect it prevents.
+-- `clock_timestamp()` is the wall clock at execution.
+--
+-- ROLLBACK IS: DO NOTHING. Do NOT drop this column as part of an image
+-- rollback, which is the instruction the two migrations before this one also
+-- spell out. The old image names `heartbeat_at` nowhere, so a database that
+-- still has it is a working system carrying one unread column. Dropping it
+-- while the new image is live breaks every claim (`claimNextJob` sets it),
+-- every beat and every reclaim, so no report is generated again; and because
+-- drizzle picks migrations by journal timestamp and never by hash, the ledger
+-- row survives the drop and this file is never offered for execution a second
+-- time.
+UPDATE "report_jobs" SET "heartbeat_at" = (clock_timestamp() AT TIME ZONE 'UTC') WHERE "status" = 'running';

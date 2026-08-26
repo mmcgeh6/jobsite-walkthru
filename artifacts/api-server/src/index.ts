@@ -153,5 +153,13 @@ app.listen(port, (err) => {
         "could not reconcile interrupted report jobs; any job left running will stay stuck",
       );
       captureJobError(err, "boot_reconcile");
+      // KICK ANYWAY. Rows that were already `queued` before this process
+      // started have nothing to do with the reconcile, and the only thing that
+      // claims them is this call: the watchdog kicks only when its own pass
+      // requeued something, so a queue that was full at boot stays full until
+      // an unrelated upload arrives. Before this, one failed reconcile meant a
+      // PM's queued report waited for the next person to upload. Raised by
+      // cross-model review.
+      kickJobRunner();
     });
 });

@@ -2064,7 +2064,7 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
   // hazard: if the migration is ever edited this drifts. It cannot be, in
   // practice, because an applied migration is immutable and CI enforces it.
   await q(
-    `UPDATE report_jobs SET heartbeat_at = (now() AT TIME ZONE 'UTC') WHERE status = 'running'`,
+    `UPDATE report_jobs SET heartbeat_at = (clock_timestamp() AT TIME ZONE 'UTC') WHERE status = 'running'`,
   );
 
   // Read back as an epoch, the way `dropbox-sync-row.ts` does, because a naive
@@ -2099,7 +2099,10 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
   // Without this half, the check above passes on both spellings and proves
   // nothing: under a UTC session they are identical by construction.
   await q(`SET TIME ZONE 'America/Chicago'`);
-  await q(`UPDATE report_jobs SET heartbeat_at = now() WHERE id = $1`, [jobId]);
+  await q(
+    `UPDATE report_jobs SET heartbeat_at = clock_timestamp() WHERE id = $1`,
+    [jobId],
+  );
   const uncast = await readEpoch(jobId);
   const uncastDrift = Math.abs(Date.now() - uncast);
   check(
@@ -2111,7 +2114,7 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
   // And the cast again, on that SAME Houston session, because the check at the
   // top of this section ran under UTC where both spellings agree.
   await q(
-    `UPDATE report_jobs SET heartbeat_at = (now() AT TIME ZONE 'UTC') WHERE id = $1`,
+    `UPDATE report_jobs SET heartbeat_at = (clock_timestamp() AT TIME ZONE 'UTC') WHERE id = $1`,
     [jobId],
   );
   const castInHouston = await readEpoch(jobId);

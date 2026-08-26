@@ -976,6 +976,22 @@ function discardVideo(job: ReportJob): void {
  * The backfill stays, as the belt to this brace: it covers the rows already
  * running when the migration lands, which is the population whose `updated_at`
  * may be the oldest.
+ *
+ * WHAT IS STILL OPEN ON THE TRANSITIONAL DEPLOY, said plainly rather than
+ * implied. `updated_at` moves at a claim and at a stage change, and a Gemini
+ * analysis can sit in one stage for minutes, so an old-image run in that state
+ * reaches this gate with a null heartbeat and an `updated_at` past the cutoff
+ * and IS reclaimed while it is running. That is not a regression: the version
+ * this replaces reclaimed EVERY running row unconditionally, so it did the
+ * same thing on every deploy that landed mid-generation, and did it to rows
+ * this one now protects. One deploy is exposed to a shrinking version of an
+ * existing hazard, and from the second deploy onward every running row carries
+ * a heartbeat and the null arm is unreachable in production.
+ *
+ * A beat is also not MONOTONIC: each writes the clock it read before its round
+ * trip, so a delayed one can land after a newer one and move the column
+ * backwards by up to an interval. Six of them is the window precisely so one
+ * misordered write cannot decide anything.
  */
 export function reclaimableRunning(cutoff: Date) {
   return and(
@@ -1074,49 +1090,84 @@ export async function reconcileInterruptedJobs(): Promise<{
     // One reading per row, for the same reason as the runner's own requeue:
     // the two columns below then carry the offset exactly.
     const requeuedAt = Date.now();
-    const rows = await db
-      .update(reportJobsTable)
-      .set(
-        exhausted
-          ? {
-              status: "failed",
-              stage: null,
-              error: INTERRUPTED_FAILURE,
-              updatedAt: new Date(),
-            }
-          : {
-              status: "queued",
-              stage: null,
-              // SAME delay as the runner's own requeue, and it is worth being
-              // clear that this one is not about a stalled transfer: nothing
-              // survives the process that was doing it. It earns its place a
-              // second way. With `attempts` no longer ordering the queue, a
-              // job requeued here is the oldest queued row and goes first, so
-              // a video that kills the process by exhausting the 2GB plan
-              // would take the next boot's whole drain with it before any
-              // healthy upload got a turn.
-              //
-              // Be exact about what a minute buys, because the loose version
-              // of this sentence is what someone would lean on to raise the
-              // attempt cap. Concurrency is one and a report takes minutes, so
-              // the window lets exactly ONE healthy job be claimed ahead of
-              // the killer, not all of them: the next claim after that job
-              // finishes sees the killer as the oldest claimable row. The cap
-              // is what bounds the damage, at two boots. Raising it buys
-              // another restart AND another round of this.
-              notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
-              updatedAt: new Date(requeuedAt),
-            },
-      )
-      // The row as it was READ, not merely the row. This runs on a timer now,
-      // so the select above and this write are two statements with a gap
-      // between them, and the gap is exactly long enough for the owner we
-      // decided was gone to come back and write its own outcome. Matching on
-      // the id alone would then overwrite a terminal state with `queued`,
-      // which is the one transition this table's own comment says never
-      // happens, and the row would run a third time.
-      .where(ownedByThisRun(job))
-      .returning({ id: reportJobsTable.id });
+    // PER ROW, because the counts this returns are what makes the caller kick
+    // the runner. A single row's write throwing used to reject the whole pass,
+    // so rows already requeued earlier in this loop were left `queued` with
+    // nobody told to claim them: the stuck row this function exists to end,
+    // produced by the function itself. The next pass cannot recover them
+    // either, since they are no longer `running`.
+    let rows: { id: number }[];
+    try {
+      rows = await db
+        .update(reportJobsTable)
+        .set(
+          exhausted
+            ? {
+                status: "failed",
+                stage: null,
+                error: INTERRUPTED_FAILURE,
+                updatedAt: new Date(),
+              }
+            : {
+                status: "queued",
+                stage: null,
+                // SAME delay as the runner's own requeue, and it is worth being
+                // clear that this one is not about a stalled transfer: nothing
+                // survives the process that was doing it. It earns its place a
+                // second way. With `attempts` no longer ordering the queue, a
+                // job requeued here is the oldest queued row and goes first, so
+                // a video that kills the process by exhausting the 2GB plan
+                // would take the next boot's whole drain with it before any
+                // healthy upload got a turn.
+                //
+                // Be exact about what a minute buys, because the loose version
+                // of this sentence is what someone would lean on to raise the
+                // attempt cap. Concurrency is one and a report takes minutes, so
+                // the window lets exactly ONE healthy job be claimed ahead of
+                // the killer, not all of them: the next claim after that job
+                // finishes sees the killer as the oldest claimable row. The cap
+                // is what bounds the damage, at two boots. Raising it buys
+                // another restart AND another round of this.
+                notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+                updatedAt: new Date(requeuedAt),
+              },
+        )
+        // THE ROW AS IT WAS READ, which is more than the run token. This runs
+        // on a timer now, so the select above and this write are two
+        // statements with a gap between them, and the gap is exactly long
+        // enough for the owner we decided was gone to come back. Three facts
+        // decided this row was abandoned, and all three are rechecked here:
+        //
+        //   the run token, so a replacement attempt is never written by us
+        //   and a terminal state is never reopened;
+        //
+        //   `reclaimableRunning`, so a heartbeat landing in the gap saves its
+        //   own run. That is what makes a database blip recoverable rather
+        //   than fatal: the beats fail, the row goes stale, and the first
+        //   beat to land after recovery beats this write to the row;
+        //
+        //   `report_id IS NULL`, so a pipeline that committed in the gap is
+        //   promoted by the next pass instead of being requeued into a second
+        //   report over the same video.
+        //
+        // The token alone cannot see either of the last two, because neither
+        // changes `attempts`. Found by cross-model review; the first version
+        // of this write carried the token only.
+        .where(
+          and(
+            ownedByThisRun(job),
+            reclaimableRunning(cutoff),
+            isNull(reportJobsTable.reportId),
+          ),
+        )
+        .returning({ id: reportJobsTable.id });
+    } catch (err) {
+      logger.error(
+        { err, jobId: job.id },
+        "could not reclaim an abandoned report job; leaving it for the next pass",
+      );
+      continue;
+    }
 
     // A miss is the row having moved on under us. Count nothing and, above
     // all, delete nothing: `discardVideo` on a row somebody else now owns

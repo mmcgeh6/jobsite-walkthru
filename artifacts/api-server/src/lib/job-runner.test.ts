@@ -821,8 +821,22 @@ describe("the boot reconcile", () => {
     // reclaim moves a `succeeded` row back to `queued` and it runs a third
     // time. Measured: with the guard replaced by an id match, every other test
     // in this file stayed green.
-    const { params } = new PgDialect().sqlToQuery(requeue!.where as never);
-    expect(params).toEqual([10, "running", 1]);
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      requeue!.where as never,
+    );
+    // THREE facts rechecked, not one. The run token cannot see a heartbeat
+    // landing in the gap or a report committing in it, because neither moves
+    // `attempts`: without the other two a recovered beat does not save its own
+    // run, and a pipeline that committed gets requeued into a second report
+    // over the same video.
+    // The last two carry the cutoff, a live clock, so the SHAPE is pinned
+    // rather than the instant: four literals, then one cutoff spent twice by
+    // the two arms of `reclaimableRunning`.
+    expect(params.slice(0, 4)).toEqual([10, "running", 1, "running"]);
+    expect(params).toHaveLength(6);
+    expect(params[4]).toBe(params[5]);
+    expect(text).toContain('"report_jobs"."heartbeat_at" is null');
+    expect(text).toContain('"report_jobs"."report_id" is null');
     // The video is what makes the retry free for the PM: they do not upload the
     // 174MB again.
     expect(fs.existsSync(interrupted.videoPath)).toBe(true);
@@ -853,7 +867,12 @@ describe("the boot reconcile", () => {
     // Guarded on the run here too, and this is the arm where a miss used to
     // cost a file rather than a counter.
     const { params } = new PgDialect().sqlToQuery(failure!.where as never);
-    expect(params).toEqual([11, "running", MAX_REPORT_JOB_ATTEMPTS]);
+    expect(params.slice(0, 4)).toEqual([
+      11,
+      "running",
+      MAX_REPORT_JOB_ATTEMPTS,
+      "running",
+    ]);
 
     // Without the cap, a video that kills the process is restarted on every
     // boot for ever: one bad upload becomes a production crash loop. The cap
@@ -1837,5 +1856,26 @@ describe("the beat the timer actually fires", () => {
     releaseBeat();
     await settle();
     await finish();
+  });
+});
+
+describe("a reclaim pass that hits trouble on one row", () => {
+  it("carries on, and still reports what it did", async () => {
+    // The counts are what make the caller kick the runner. A single row's
+    // write rejecting used to reject the whole pass, so rows requeued earlier
+    // in the loop were left `queued` with nobody told to claim them, and the
+    // next pass could not find them again because they are no longer
+    // `running`. That is this function producing the stuck row it exists to
+    // end.
+    const bad = job({ id: 50, status: "running", attempts: 1 });
+    const good = job({ id: 51, status: "running", attempts: 1 });
+    // The promote arm's RETURNING comes first, then one entry per row.
+    returningQueue = [[], new Error("blip"), [{ id: 51 }]];
+    selectResults = [[bad, good]];
+
+    const result = await reconcileInterruptedJobs();
+
+    expect(result.requeued).toBe(1);
+    expect(logger.error).toHaveBeenCalled();
   });
 });
