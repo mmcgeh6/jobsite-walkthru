@@ -208,11 +208,30 @@ export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
 
 /**
  * How many times one video may be STARTED before it is failed for good, counting
- * every reason a run can end early: a restart that interrupted it, and a Gemini
- * poll that passed its deadline. Two starts means one re-run, not two. See the
- * note on `attempts`.
+ * every reason a run can end early: a restart that interrupted it, an analysis
+ * poll that passed its deadline, a statement the database aborted, and anything
+ * else the runner could not name. See the note on `attempts`.
+ *
+ * WHY IT IS NOT TWO ANY MORE. Two starts spaced by one flat minute gave the
+ * whole budget a span of about ninety seconds, so a report that ran into a
+ * database slow enough to trip the pool's 30 second bound spent both attempts
+ * inside the same incident and went `failed` having never had a try outside it.
+ * The budget has to outlive the kind of trouble it exists to absorb.
+ *
+ * Four is not a free number. It is bounded from the other side by the case the
+ * reclaim's requeue argues about: a video large enough to exhaust the instance
+ * gets one process death per attempt, so this is also the count of crashes such
+ * a video can cause. That objection is what `retryDelayMs` answers rather than
+ * this constant. The waits between those starts are 60s, 120s and 240s now
+ * instead of a flat minute, so each extra boot is bought at a wider spacing and
+ * lets MORE healthy work through than the minute the old bound relied on.
+ *
+ * The two costs to state plainly, because both are paid by someone. A report
+ * that genuinely cannot succeed now takes about seven minutes to say so instead
+ * of ninety seconds, and it can spend up to four analyses doing it rather than
+ * two.
  */
-export const MAX_REPORT_JOB_ATTEMPTS = 2;
+export const MAX_REPORT_JOB_ATTEMPTS = 4;
 
 /**
  * Whether a job that has just finished a run may have another.

@@ -81,6 +81,56 @@ const DRAIN_RETRY_MS = 30_000;
 export const RETRY_BACKOFF_MS = 60_000;
 
 /**
+ * How long a job requeued after its Nth run must wait before the next one.
+ *
+ * WHY THIS IS A CURVE AND NOT A CONSTANT. `RETRY_BACKOFF_MS` alone gave the
+ * whole retry budget a span of one wait, because the cap was two: fail, wait a
+ * minute, fail, done. Ninety seconds is shorter than a database incident, so a
+ * report caught by one reached the cap and went `failed` having never had an
+ * attempt outside the incident that killed it.
+ *
+ * BE PRECISE ABOUT WHICH INCIDENT, because the obvious one is not the one that
+ * bites and the difference decides what a test has to drive. A database that is
+ * GONE cannot spend this budget at all: `attempts` is incremented by the claim,
+ * which is a write, so the claim throws and the row stays `queued`; and the
+ * runner's own requeue is a write too, so when it fails the row stays `running`
+ * and the reclaim collects it once the database is back. One clean outage
+ * therefore costs one attempt, and always did survive.
+ *
+ * What burns the budget is a database that is UP AND SLOW. Statements reach the
+ * pool's 30 second bound and raise `57014`, the requeue write succeeds, and two
+ * of those fit inside ninety seconds. Recurrence does it too: two unrelated
+ * blips in one report's life are two attempts.
+ *
+ * WHY DOUBLING, AND WHY THE FIRST WAIT IS UNTOUCHED. The first wait is still
+ * exactly `RETRY_BACKOFF_MS`, which is the one the abandoned-upload argument
+ * sized: a deadline leaves `files.upload` transferring with its own chunk
+ * retries, and starting attempt 2 into that transfer is what made a retry more
+ * likely to expire than the run that provoked it. Nothing about that path
+ * changes. Only the waits a report reaches by failing REPEATEDLY grow, and by
+ * then an abandoned transfer is not what is being waited on any more.
+ *
+ * The alternative was one longer flat wait, and it is worse where this product
+ * is felt: it charges the analysis-deadline path, which is the common one, for
+ * a window only the rare repeated failure needs.
+ *
+ * The other alternative was a second delay chosen by what failed. That is
+ * rejected on the same ground as the requeue condition below: the two
+ * populations are not mechanically distinguishable, so the branch would be a
+ * guess, and a second policy drifts from the first.
+ *
+ * `attempts` on a row being requeued already counts the run that just ended, so
+ * the first requeue asks with 1. Guarded at 1 rather than trusting the caller:
+ * a 0 or a negative would otherwise produce a fractional multiplier and hand
+ * back a wait SHORTER than the constant, which is the one direction that
+ * restores the immediate re-claim `not_before` exists to remove.
+ */
+export function retryDelayMs(attempts: number): number {
+  const completed = Math.max(1, Math.floor(attempts));
+  return RETRY_BACKOFF_MS * 2 ** (completed - 1);
+}
+
+/**
  * Wakes the runner when the only work left is waiting on `not_before`.
  *
  * A delay is not free here, and this timer is the cost. The drain loop returns
@@ -1006,7 +1056,7 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
         // exact difference pins the sign and the size together; a window
         // around a separately-read clock pins neither well and invites the
         // reader to argue about tolerances.
-        notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+        notBefore: new Date(requeuedAt + retryDelayMs(job.attempts)),
         updatedAt: new Date(requeuedAt),
       })
       // AND ONLY IF THIS RUN NEVER PRODUCED A REPORT.
@@ -1275,7 +1325,9 @@ export async function reconcileInterruptedJobs(): Promise<{
                 // finishes sees the killer as the oldest claimable row. The cap
                 // is what bounds the damage, at two boots. Raising it buys
                 // another restart AND another round of this.
-                notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
+                notBefore: new Date(
+                  requeuedAt + retryDelayMs(job.attempts),
+                ),
                 updatedAt: new Date(requeuedAt),
               },
         )
