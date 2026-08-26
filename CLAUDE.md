@@ -974,6 +974,16 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   no code. So a blip went terminal on attempt ONE, spending no retry, and
   terminal deletes a 500MB walkthrough with no retry control in the product.
 
+  **The requeue refuses a run that already committed a report**, and that
+  clause is what stops the broadening producing duplicates. The pipeline stamps
+  `report_id` inside the transaction that inserts the report and then keeps
+  working: `ensureFreshPdf` runs after that commit and can throw on a database
+  error of its own. Retrying there would build a second report for one
+  walkthrough and charge the analysis twice. It is a clause on the update
+  rather than a read, because a separate SELECT is its own race, and when it
+  matches nothing the existing miss path leaves the row `running` for the
+  reconcile to promote.
+
   **At the cap the file goes, unless the failure has a name.** A deadline or a
   statement bound keeps its upload, because both are ways the last attempt dies
   unfairly. Anything unnamed is discarded, and the case that decides it is a run

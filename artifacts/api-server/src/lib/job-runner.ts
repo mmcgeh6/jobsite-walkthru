@@ -731,8 +731,18 @@ async function runJobInner(job: ReportJob): Promise<void> {
           // aborted has no equivalent, and inventing one would be the
           // discriminator the classifier deliberately does not offer.
           phase: err instanceof GeminiDeadlineError ? err.phase : undefined,
+          // Three values, not two. Broadening the retry to anything under the
+          // cap means most requeues are now failures nobody has classified,
+          // and calling those `db-bound` would put a name on ENOSPC, a
+          // malformed analysis response and a missing file alike. `unknown` is
+          // the honest one, and it is the value an operator most needs to see
+          // because it is the population this branch newly covers.
           reason:
-            err instanceof GeminiDeadlineError ? "gemini-deadline" : "db-bound",
+            err instanceof GeminiDeadlineError
+              ? "gemini-deadline"
+              : isRetryableRunFailure(err)
+                ? "db-bound"
+                : "unknown",
         },
         "run stopped at a bound rather than at its work; requeueing with the video kept",
       );
@@ -999,7 +1009,25 @@ async function requeueForRetry(job: ReportJob): Promise<void> {
         notBefore: new Date(requeuedAt + RETRY_BACKOFF_MS),
         updatedAt: new Date(requeuedAt),
       })
-      .where(ownedByThisRun(job))
+      // AND ONLY IF THIS RUN NEVER PRODUCED A REPORT.
+      //
+      // The pipeline stamps `report_id` INSIDE the transaction that inserts
+      // the report, and it keeps working afterwards: `ensureFreshPdf` runs
+      // after that commit and can throw on a database error of its own. So a
+      // failure reaching the catch does not mean nothing was created, and
+      // requeueing there would run the whole pipeline a second time and leave
+      // the project manager with two reports for one walkthrough, plus a
+      // second analysis charge.
+      //
+      // Cheap to get wrong and easy to miss, because the window is small and
+      // the ordinary failure is well before the commit. The guard is a clause
+      // rather than a read: a separate SELECT would be its own race.
+      //
+      // When it matches nothing the caller's existing miss path takes over,
+      // which leaves the row `running` with its video intact. That is the
+      // right landing: the reconcile promotes a running job that already has a
+      // report rather than re-running it, so the work is not lost.
+      .where(and(ownedByThisRun(job), isNull(reportJobsTable.reportId)))
       .returning({ id: reportJobsTable.id });
 
     // A WHERE that matches nothing succeeds, so without reading the result

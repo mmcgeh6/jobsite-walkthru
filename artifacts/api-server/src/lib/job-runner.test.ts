@@ -712,6 +712,36 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   // classifier that widened to any error would turn every genuine failure into
   // two runs of a one-at-a-time queue and leave a video on the disk for ever.
   /**
+   * THE DUPLICATE THAT BROADENING THE RETRY MAKES REACHABLE.
+   *
+   * The pipeline stamps `report_id` inside the transaction that inserts the
+   * report, and then keeps working: `ensureFreshPdf` runs after that commit
+   * and can throw on a database error of its own. Retrying there runs the
+   * whole pipeline again, so the project manager gets two reports for one
+   * walkthrough and the analysis is charged twice.
+   *
+   * The guard is a clause on the requeue rather than a read, so what this
+   * asserts is the rendered statement. Driving the race itself is not possible
+   * against a recording fake, and asserting the outcome would pass on a
+   * version that read `report_id` in a separate query, which is its own race.
+   */
+  it("will not requeue a run that already committed a report", async () => {
+    const queued = job({ id: 46 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    runReportPipeline.mockRejectedValue(new Error("pdf write failed"));
+
+    kickJobRunner();
+    await settle();
+
+    const requeue = updates.find((u) => u.values.status === "queued");
+    expect(requeue).toBeDefined();
+    const { sql: text } = new PgDialect().sqlToQuery(requeue!.where as never);
+    expect(text).toContain('"report_jobs"."report_id" is null');
+  });
+
+  /**
    * THE POLICY INVERTED, and this test is where it is stated.
    *
    * It used to assert that a failure the runner could not NAME was terminal at
@@ -741,6 +771,16 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     // Kept while a retry is actually pending, which is the only state in which
     // a kept file has a consumer.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
+
+    // AND THE LOG SAYS IT WAS UNCLASSIFIED. Broadening the retry made most
+    // requeues failures nobody has named, and the line reported them all as
+    // `db-bound`, which puts a name on ENOSPC and a malformed analysis
+    // response alike. This is the population the branch newly covers, so it is
+    // the one an operator most needs to be able to see.
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "unknown" }),
+      expect.stringContaining("requeueing with the video kept"),
+    );
   });
 
   // The requeued job is BY CONSTRUCTION the oldest queued row, so an ordering
