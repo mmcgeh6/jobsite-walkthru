@@ -237,6 +237,21 @@ const check = (name, ok, detail = "") => {
 };
 const section = (title) => console.log(`\n${title}`);
 
+// COUNT ROWS WITH `.rows.length`, NEVER `.rowCount`.
+//
+// PGlite's result object carries `rows`, `fields` and `affectedRows`. It has
+// never carried `rowCount`, which is node-postgres' spelling, so every check
+// written that way compared `undefined` against a number and could not pass.
+// Seven of them sat red for exactly that reason, and a gate that is always red
+// is a gate nobody reads: the failures were indistinguishable from a real
+// defect in the frame picker's claim. Measured against PGlite 0.3.11 before
+// the change and after it.
+//
+// `.rows.length` is right for both shapes used here, a SELECT and an
+// UPDATE ... RETURNING, which is why it is preferred to `affectedRows`: a
+// statement that stops RETURNING would then go quietly to zero rather than
+// reporting what it actually touched.
+
 // --------------------------------------------------------------- drift check
 section("0. the statements here still match the ones the server runs");
 {
@@ -1847,7 +1862,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
         RETURNING id`,
         [findingId, frameIndex],
       )
-    ).rowCount;
+    ).rows.length;
 
   check(
     "the first claim of a frame stamps exactly one row",
@@ -1900,7 +1915,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   );
   check(
     "a row expiring exactly at the transaction clock is NOT live",
-    live.rowCount === 0,
+    live.rows.length === 0,
   );
   const liveNext = await q(
     `SELECT id FROM finding_frame_candidates
@@ -1909,7 +1924,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
   );
   check(
     "and the control: the same row IS matched by >=, so the operator is what decided",
-    liveNext.rowCount === 1,
+    liveNext.rows.length === 1,
   );
   await q("ROLLBACK");
 
@@ -1923,7 +1938,7 @@ section("11. adopting a frame: the claim, the lock and the two stamps");
       await q(`SELECT id FROM finding_frame_candidates WHERE finding_id = $1`, [
         findingB,
       ])
-    ).rowCount === 0,
+    ).rows.length === 0,
   );
 
   await q(`DELETE FROM reports WHERE id IN ($1, $2)`, [reportA, reportB]);
@@ -2071,25 +2086,40 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
   check(
     `the cast stamps the same instant the API's own clock would (drift ${Math.round(drift)}ms)`,
     drift < STALE_AFTER_MS,
-    `drift was ${Math.round(drift)}ms, which is past the ${STALE_AFTER_MS}ms staleness window`,
+    `${Math.round(drift)}ms against a ${STALE_AFTER_MS}ms window`,
   );
 
-  // The control, and the only thing that makes the check above mean anything.
-  // Under TZ=UTC the two spellings are identical and this reports that; under
-  // a Houston session the bare one is hours out, which is the whole point.
+  // THE CONTROL, and it sets the session timezone itself rather than trusting
+  // the process environment. `TZ=America/Chicago` does NOT reach this engine:
+  // PGlite runs Postgres in WASM and its TimeZone GUC defaults to GMT whatever
+  // the host is set to, measured. So an instruction to re-run the script under
+  // a different TZ buys nothing here, and a control that depends on one
+  // reports SKIP for ever while reading like coverage.
+  //
+  // Without this half, the check above passes on both spellings and proves
+  // nothing: under a UTC session they are identical by construction.
+  await q(`SET TIME ZONE 'America/Chicago'`);
   await q(`UPDATE report_jobs SET heartbeat_at = now() WHERE id = $1`, [jobId]);
   const uncast = await readEpoch(jobId);
   const uncastDrift = Math.abs(Date.now() - uncast);
-  if (uncastDrift < STALE_AFTER_MS) {
-    console.log(
-      `  SKIP: the session timezone is UTC, so a bare now() measures identical (${Math.round(uncastDrift)}ms). Re-run under TZ=America/Chicago.`,
-    );
-  } else {
-    check(
-      `and the control: a bare now() lands ${Math.round(uncastDrift / 1000)}s out, which the window would reclaim`,
-      uncastDrift >= STALE_AFTER_MS,
-    );
-  }
+  check(
+    `and the control: on a Houston session a bare now() lands ${Math.round(uncastDrift / 3600_000)}h out, which the window reclaims on sight`,
+    uncastDrift >= STALE_AFTER_MS,
+    `${Math.round(uncastDrift)}ms; below the window this control would prove nothing`,
+  );
+
+  // And the cast again, on that SAME Houston session, because the check at the
+  // top of this section ran under UTC where both spellings agree.
+  await q(
+    `UPDATE report_jobs SET heartbeat_at = (now() AT TIME ZONE 'UTC') WHERE id = $1`,
+    [jobId],
+  );
+  const castInHouston = await readEpoch(jobId);
+  await q(`SET TIME ZONE 'UTC'`);
+  check(
+    "and the cast holds on that same session, which is the pair that matters",
+    Math.abs(Date.now() - castInHouston) < STALE_AFTER_MS,
+  );
 
   await q(`DELETE FROM report_jobs WHERE id = $1`, [jobId]);
 }
