@@ -2032,6 +2032,31 @@ section("12. turning a screenshot: the two constraints the route relies on");
   await q(`DELETE FROM reports WHERE id = $1`, [reportR]);
 }
 
+/**
+ * The one UPDATE in migration 0020, read from the file.
+ *
+ * Refuses rather than guesses. A migration that stopped carrying a backfill,
+ * or one whose statement was reshaped past this reader, must fail the gate
+ * loudly: a section that silently finds nothing to run is a section reporting
+ * green about code it never executed, which is the failure mode this whole
+ * script's exit codes exist to distinguish.
+ */
+function migrationBackfillStatement() {
+  const file = path.join(DRIZZLE, "0020_report_job_heartbeat.sql");
+  const text = fs.readFileSync(file, "utf8");
+  const stripped = text
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n");
+  const match = /UPDATE\s+"report_jobs"[\s\S]*?;/i.exec(stripped);
+  if (!match) {
+    throw new Error(
+      `no backfill UPDATE found in ${file}; section 13 would measure nothing`,
+    );
+  }
+  return match[0];
+}
+
 section("13. the heartbeat backfill's cast, which decides a deploy");
 // Migration 0020 adds `report_jobs.heartbeat_at` and stamps every row that is
 // running at that instant, to buy the old image's in-flight jobs one staleness
@@ -2059,13 +2084,14 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
     [jobId],
   );
 
-  // The statement, copied verbatim from the migration. Copied rather than read
-  // for the same reason every other section copies its SQL, and with the same
-  // hazard: if the migration is ever edited this drifts. It cannot be, in
-  // practice, because an applied migration is immutable and CI enforces it.
-  await q(
-    `UPDATE report_jobs SET heartbeat_at = (clock_timestamp() AT TIME ZONE 'UTC') WHERE status = 'running'`,
-  );
+  // THE STATEMENT IS READ OUT OF THE MIGRATION, not copied next to it, and
+  // that is the opposite of what every other section here does. Those copy
+  // because the product's SQL is assembled by drizzle at runtime and there is
+  // no file to read; this one has a file, and copying it measured nothing:
+  // mutating the migration's own clock and cast left this section green,
+  // because the section was executing its own copy. Reading it means a change
+  // to the migration is a change to what this executes.
+  const backfill = migrationBackfillStatement();
 
   // Read back as an epoch, the way `dropbox-sync-row.ts` does, because a naive
   // timestamp coming back through a driver is exactly where this repo has been
@@ -2081,47 +2107,47 @@ section("13. the heartbeat backfill's cast, which decides a deploy");
       ).rows[0].ms,
     );
 
-  const stamped = await readEpoch(jobId);
-  const drift = Math.abs(Date.now() - stamped);
+  const driftOf = async (label, tz) => {
+    await q(`SET TIME ZONE '${tz}'`);
+    await q(backfill);
+    const ms = Math.abs(Date.now() - (await readEpoch(jobId)));
+    await q(`SET TIME ZONE 'UTC'`);
+    void label;
+    return ms;
+  };
+
+  // Under a UTC session first, which is the weak half: every candidate
+  // spelling agrees here, so this catches only a backfill that does not run.
+  const utcDrift = await driftOf("utc", "UTC");
   check(
-    `the cast stamps the same instant the API's own clock would (drift ${Math.round(drift)}ms)`,
-    drift < STALE_AFTER_MS,
-    `${Math.round(drift)}ms against a ${STALE_AFTER_MS}ms window`,
+    `the migration's own statement stamps the API's instant on a UTC session (${Math.round(utcDrift)}ms)`,
+    utcDrift < STALE_AFTER_MS,
+    `${Math.round(utcDrift)}ms against a ${STALE_AFTER_MS}ms window`,
   );
 
-  // THE CONTROL, and it sets the session timezone itself rather than trusting
-  // the process environment. `TZ=America/Chicago` does NOT reach this engine:
-  // PGlite runs Postgres in WASM and its TimeZone GUC defaults to GMT whatever
-  // the host is set to, measured. So an instruction to re-run the script under
-  // a different TZ buys nothing here, and a control that depends on one
-  // reports SKIP for ever while reading like coverage.
-  //
-  // Without this half, the check above passes on both spellings and proves
-  // nothing: under a UTC session they are identical by construction.
+  // AND ON A HOUSTON SESSION, which is the check that decides anything. The
+  // session timezone is set here rather than taken from the environment:
+  // `TZ=America/Chicago` does NOT reach this engine, because PGlite runs
+  // Postgres in WASM and its TimeZone GUC defaults to GMT whatever the host
+  // is, measured. A section that asked to be re-run under a different TZ would
+  // report SKIP for ever while reading like coverage.
+  const houstonDrift = await driftOf("houston", "America/Chicago");
+  check(
+    `and on a Houston session, which is the one that decides (${Math.round(houstonDrift)}ms)`,
+    houstonDrift < STALE_AFTER_MS,
+    `${Math.round(houstonDrift)}ms; a bare now() or a missing UTC cast lands hours out here`,
+  );
+
+  // THE CONTROL, and without it the pair above passes on a column that
+  // accepted anything. This is the spelling the migration must not use.
   await q(`SET TIME ZONE 'America/Chicago'`);
-  await q(
-    `UPDATE report_jobs SET heartbeat_at = clock_timestamp() WHERE id = $1`,
-    [jobId],
-  );
-  const uncast = await readEpoch(jobId);
-  const uncastDrift = Math.abs(Date.now() - uncast);
-  check(
-    `and the control: on a Houston session a bare now() lands ${Math.round(uncastDrift / 3600_000)}h out, which the window reclaims on sight`,
-    uncastDrift >= STALE_AFTER_MS,
-    `${Math.round(uncastDrift)}ms; below the window this control would prove nothing`,
-  );
-
-  // And the cast again, on that SAME Houston session, because the check at the
-  // top of this section ran under UTC where both spellings agree.
-  await q(
-    `UPDATE report_jobs SET heartbeat_at = (clock_timestamp() AT TIME ZONE 'UTC') WHERE id = $1`,
-    [jobId],
-  );
-  const castInHouston = await readEpoch(jobId);
+  await q(`UPDATE report_jobs SET heartbeat_at = now() WHERE id = $1`, [jobId]);
+  const uncastDrift = Math.abs(Date.now() - (await readEpoch(jobId)));
   await q(`SET TIME ZONE 'UTC'`);
   check(
-    "and the cast holds on that same session, which is the pair that matters",
-    Math.abs(Date.now() - castInHouston) < STALE_AFTER_MS,
+    `and the control: an uncast now() lands ${Math.round(uncastDrift / 3600_000)}h out, which the window reclaims on sight`,
+    uncastDrift >= STALE_AFTER_MS,
+    `${Math.round(uncastDrift)}ms; below the window this control would prove nothing`,
   );
 
   await q(`DELETE FROM report_jobs WHERE id = $1`, [jobId]);
