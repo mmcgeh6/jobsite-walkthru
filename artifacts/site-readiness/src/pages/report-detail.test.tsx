@@ -113,8 +113,7 @@ beforeEach(() => {
   // keeps sessionStorage for the whole FILE, and the draft stash lives there.
   // A draft left by an earlier test renders a second role="status" ("Unsaved
   // changes"), which turns the single-match findByRole queries below into an
-  // ambiguity failure that has nothing to do with what they test. Raised by
-  // the CodeRabbit CLI.
+  // ambiguity failure that has nothing to do with what they test.
   window.sessionStorage.clear();
 });
 

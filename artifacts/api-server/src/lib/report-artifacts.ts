@@ -244,8 +244,8 @@ export async function containedIn(
   //     while the route answers 204.
   //
   // Containment is already established here, so the two spellings name the same
-  // bytes and unlink reaches the same file either way. Both raised by the
-  // CodeRabbit CLI; the suite runs with a symlinked root so they stay caught.
+  // bytes and unlink reaches the same file either way. The suite runs with a
+  // symlinked root so both spellings stay caught.
   return { kind: "inside", path: resolved };
 }
 

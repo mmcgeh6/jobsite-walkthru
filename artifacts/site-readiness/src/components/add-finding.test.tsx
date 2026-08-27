@@ -889,7 +889,7 @@ describe("AddFindingSection", () => {
   // `Invalid report ID` on this route, or a multer failure surfacing
   // `err.message` as raw library prose. Gating on "the request had a photo"
   // would render that message and send the PM off to replace a photo that was
-  // never the problem. Raised by CodeRabbit on PR #45.
+  // never the problem. Raised in review on PR #45.
   it("keeps plain English for a 400 that is not flagged as a photo rejection", async () => {
     arrange(() => jsonResponse({ error: "Unexpected field" }, { status: 400 }));
     const user = await openForm();

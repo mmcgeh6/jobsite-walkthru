@@ -29,8 +29,8 @@ describe("formatCalendarDay", () => {
     // The bound used to be `dayOfMonth > 31`, which accepts these. This
     // function does not throw, so the finding card would simply have shown
     // "February 31, 2026" and read as bad data in the report rather than as a
-    // bug here. Found by CodeRabbit, after codex found the identical hole on
-    // the server: same defect, two surfaces.
+    // bug here. The identical hole existed on the server: same defect, two
+    // surfaces.
     expect(formatCalendarDay("2026-02-31")).toBeNull();
     expect(formatCalendarDay("2026-04-31")).toBeNull();
     expect(formatCalendarDay("2026-02-30")).toBeNull();

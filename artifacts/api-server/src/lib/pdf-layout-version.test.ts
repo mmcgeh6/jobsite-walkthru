@@ -148,8 +148,8 @@ function digestOf(files: Map<string, string>, pdfkitVersion: string): string {
 /**
  * The pdfkit that is actually installed, not the range in package.json.
  *
- * The range was the first version of this and it left a real hole, raised by
- * the cross-model review: `^0.18.0` covers 0.18.1, so a lockfile-only bump
+ * The range was the first version of this and it left a real hole:
+ * `^0.18.0` covers 0.18.1, so a lockfile-only bump
  * could change how a page is drawn while the digest stood still. That is not
  * caught downstream either, because `.coderabbit.yaml` excludes the lockfile
  * from review.

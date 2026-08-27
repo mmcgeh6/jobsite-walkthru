@@ -39,7 +39,6 @@ declare const __SENTRY_RELEASE__: string | undefined;
 // like [a-zA-Z][a-zA-Z0-9+.-]*:// re-tries the run at every letter of a long
 // alphanumeric blob and goes quadratic (measured 17s on a 100k-char token
 // run NEXT TO a URL, through untruncated console breadcrumbs).
-// (performance specialist + red team)
 const SCHEME_CHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-".split(""),
 );
@@ -60,7 +59,6 @@ const RELATIVE_REQUEST_IN_DESCRIPTION = /^((?:[A-Za-z]+ )?\/[^\s?#]*)[?#]\S*/;
 // Protocol-relative refs ("//host.tld/path?sig=…") carry signed queries too;
 // host must contain a dot so "// comment" prose is never eaten. Anchored at
 // start-of-string/whitespace, so it cannot backtrack across long runs.
-// (security specialist)
 const PROTOCOL_RELATIVE_IN_TEXT =
   /(^|\s)(\/\/[^\s?#/]+\.[^\s?#/]+[^\s?#]*)[?#]\S*/g;
 const PROSE_PUNCT = new Set([
@@ -183,7 +181,7 @@ const DATA_QUERY_KEYS = [
 
 // Header and body attributes are deleted wholesale — the requestdata
 // integration writes serialized request BODIES to http.request.body.* the
-// moment tracing is enabled. (security specialist)
+// moment tracing is enabled.
 const DATA_DROP_PREFIXES = [
   "http.request.header.",
   "http.response.header.",
@@ -367,7 +365,7 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
     (event) => {
       if (event.extra && typeof event.extra === "object") {
         // Non-Error captures land their fully-serialized payload here as a
-        // NESTED object the string pass would skip. (security specialist)
+        // NESTED object the string pass would skip.
         delete event.extra["__serialized__"];
         scrubStringsDeep(event.extra, 0);
       }

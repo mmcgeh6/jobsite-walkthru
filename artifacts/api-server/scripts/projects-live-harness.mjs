@@ -93,8 +93,7 @@ const DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:${PORT}/postgres`;
  *
  * `process.exit` from inside the try skips cleanup entirely: the PGlite child
  * is orphaned holding its port, and the temporary data directory is left on
- * disk. The next run then fails to bind and reads as a broken gate. Raised by
- * CodeRabbit.
+ * disk. The next run then fails to bind and reads as a broken gate.
  */
 class GateUnavailable extends Error {}
 

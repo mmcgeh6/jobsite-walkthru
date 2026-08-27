@@ -1628,8 +1628,8 @@ section("10. deleting a report takes everything that hangs off it");
   );
   // The job that produced it. Its report_id is CASCADE, and if a future
   // migration made it RESTRICT the delete route would answer 500 on every
-  // attempt with nothing in the suite noticing. Raised by the CodeRabbit CLI
-  // against a version of this section that counted only two of the three.
+  // attempt with nothing in the suite noticing. An earlier version of this
+  // section counted only two of the three.
   await q(
     `INSERT INTO report_jobs (status, project_id, video_path, original_filename, mime_type, report_id)
      VALUES ('succeeded', 1, '/data/uploads/videos/v.mov', 'v.mov', 'video/quicktime', $1)`,
@@ -2374,8 +2374,8 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
   // this section closes. A contract that refused MORE than two levels would
   // pass every check above it and drop the directory of any report whose
   // thumbnails sit in their own subdirectory, so the walk has to be
-  // arbitrary-depth in both directions rather than fixed at two. Raised by
-  // CodeRabbit; the fixture is the reason it is reachable at all.
+  // arbitrary-depth in both directions rather than fixed at two. The fixture is
+  // the reason it is reachable at all.
   const thumbDepths = cDirs.map((r) => depthBelow(r.thumb_dir));
   check(
     "a thumbnail's can be THREE, so the walk cannot be fixed-depth either way",

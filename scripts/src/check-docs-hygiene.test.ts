@@ -1195,7 +1195,15 @@ describe("the gate as a process", () => {
 
     expect(count(fromRoot.stdout)).toBeGreaterThan(300);
     expect(count(fromSub.stdout)).toBe(count(fromRoot.stdout));
-  });
+    // AN EXPLICIT TIMEOUT, because this test does more than any other here: two
+    // full subprocess runs of the gate over every tracked file, each paying tsx
+    // compilation on top. It was inside the 5s default only by margin, and adding
+    // rules to the table pushed it out — measured, the scan itself went 0.51s to
+    // 0.78s per run, so the failure was the budget rather than a regression. A CI
+    // runner is slower than a workstation, so the number is generous on purpose:
+    // this test should fail because the counts disagree, never because the clock
+    // ran out.
+  }, 30_000);
 });
 
 describe("windows-machine-path: the same fault in the other spelling", () => {
@@ -1379,6 +1387,119 @@ describe("our-tooling-name: a stack nobody inheriting this repository has", () =
     ]) {
       expect(violationsIn(file, line), file).toEqual([]);
     }
+  });
+});
+
+describe("reviewer-credit: a credit standing alone in brackets", () => {
+  it("catches a credit appended to a line that carries the finding", () => {
+    for (const line of [
+      "// the pinned text sits there unchanged. (review: codex)",
+      " * closes that. (review: adversarial pass)",
+      "// moment tracing is enabled. (security specialist)",
+      "// case-sensitive pattern reports clean. (review: CodeRabbit)",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toContain(
+        "reviewer-credit",
+      );
+    }
+  });
+
+  it("catches a comment line that is only the credit", () => {
+    for (const line of [
+      "// (performance specialist + red team)",
+      "// (review: codex, security)",
+      " * (review)",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toContain(
+        "reviewer-credit",
+      );
+    }
+  });
+
+  // THE NEGATIVE HALF, AND IT IS THE LARGER ONE. This rule is the only one reading
+  // source at volume, so a false positive here blocks every open pull request and
+  // then the rule gets deleted. Each line below is a shape this repository really
+  // contains.
+  it("allows a parenthetical that carries a fact rather than a credit", () => {
+    for (const line of [
+      "// blob and goes quadratic (measured 17s on a 100k-char token run)",
+      "// the walk is arbitrary-depth (both directions, not fixed at two)",
+      "// answers 204 (succeeded, nothing to send) rather than a bodyless 200",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+
+  it("allows a parenthesised expression, which is what a credit looks like in code", () => {
+    // `const x = (review)` has every property the pattern looks for: whitespace
+    // before the paren, all-credit content, line-final. The context gate is what
+    // separates an annotation from an expression.
+    for (const line of [
+      "const handler = (review) => review.id;",
+      "return (codex);",
+      "await transform(review);",
+      "if (review) {",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+
+  it("allows the ordinary activity named in ordinary prose", () => {
+    for (const line of [
+      "// we meet Tuesday (design review) at 3pm and ship after",
+      "// the review found the guard was passing vacuously",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+});
+
+describe("review-tool-attribution: the credit written into a sentence", () => {
+  it("catches what the bracket rule structurally cannot see", () => {
+    // The rule above requires the credit to stand ALONE inside brackets, so every
+    // line here sails past it. That is why both rules exist rather than one.
+    for (const line of [
+      "// a camera clock slightly fast would lose its date. Found by CodeRabbit.",
+      "// Raised by the CodeRabbit CLI against the first version.",
+      " * Two gaps greptile found on the promotion diff, both the same shape.",
+      "Closes ten CodeRabbit findings raised on an earlier pull request",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toContain(
+        "review-tool-attribution",
+      );
+    }
+  });
+
+  it("allows a reference to the committed configuration file", () => {
+    // The negative lookahead on the extension. A filename ending in the tool's
+    // name is a pointer at a file this repository carries, not a credit for a
+    // finding, so the config can be discussed anywhere.
+    for (const line of [
+      "// the gate is configured in .coderabbit.yaml",
+      "// `.coderabbit.yaml` excludes the lockfile from review",
+      '      - ".coderabbit.yaml"',
+      "// tuning lives in .coderabbit.yml and nowhere else",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+
+  it("allows the rewrite this rule is asking for", () => {
+    // What the cleanup produced. The timing survives, which is the fact worth
+    // keeping: the defect was caught before release rather than in production.
+    for (const line of [
+      "// a camera clock slightly fast would lose its date. Found in review.",
+      "// Raised in review on PR #45.",
+      "// The first version used a bodyless 200.",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+
+  it("never fires in the file whose job is to name its own tool", () => {
+    const line = "# keep CodeRabbit scoped to review findings";
+    expect(patternRulesFor("a.md", line)).toContain("review-tool-attribution");
+    expect(violationsIn(".coderabbit.yaml", line)).toEqual([]);
   });
 });
 

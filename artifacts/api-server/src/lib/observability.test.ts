@@ -271,7 +271,7 @@ describe("initSentry", () => {
     // The real assertion lives below, under a stubbed commit, where the two
     // sides cannot be equal by default.
     // "strict" preserves crash-on-unhandled-rejection, which the restart →
-    // boot-reconcile job recovery depends on. (red team)
+    // boot-reconcile job recovery depends on.
     expect(sentryMock.onUnhandledRejectionIntegration).toHaveBeenCalledWith({
       mode: "strict",
     });

@@ -434,8 +434,8 @@ export function ReportDetail() {
   // finding the PM adds by hand then lands in a list filtered by something they
   // can no longer see, and it simply does not appear. Rendering-phase state
   // update rather than an effect: React re-renders immediately with the new
-  // value and nothing intermediate is painted. Raised by the CodeRabbit CLI and
-  // by the review's testing specialist independently.
+  // value and nothing intermediate is painted. Raised twice in review,
+  // independently.
   if (report.findings.length === 0 && statusFilter !== "ALL") {
     setStatusFilter("ALL");
   }

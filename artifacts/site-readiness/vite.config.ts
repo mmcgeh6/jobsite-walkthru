@@ -74,7 +74,7 @@ export default defineConfig({
     // Maps exist ONLY when the Sentry upload will consume (and then delete)
     // them. "hidden" alone is not enough: with the plugin disabled (no
     // token), filesToDeleteAfterUpload never runs and a static deploy would
-    // serve the .map files. (codex)
+    // serve the .map files.
     sourcemap: process.env.SENTRY_AUTH_TOKEN ? "hidden" : false,
   },
   server: {

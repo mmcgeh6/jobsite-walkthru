@@ -112,10 +112,10 @@ trimmed: a record that quietly drops commits is worth less than no record.
 - Add CLAUDE.md/AGENTS.md and correct stale replit.md facts (#22)
 - Enforce Conventional Commits via commitlint, husky and PR-title CI (#23)
 - Prove the auth gate lets a logged-in user reach screenshots (#25)
-- Configure CodeRabbit, skip docs-only deploys, untrack plans (#32)
+- Configure CodeRabbit, skip docs-only deploys, untrack plans (#32) <!-- docs-hygiene-ignore: names the committed .coderabbit.yaml this repo carries, not a finding -->
 - Gate the two generated artifacts CI never checked (#34)
 - Give the frontend a vitest runner and cover the project picker (#35)
-- Tune CodeRabbit — quiet profile, local knowledge base (#44)
+- Tune CodeRabbit — quiet profile, local knowledge base (#44) <!-- docs-hygiene-ignore: names the committed .coderabbit.yaml this repo carries, not a finding -->
 - Exempt generated files from prettier and sweep the drift (#58)
 - Run format:check inside verify, and keep it a gate (#59)
 - Auto-sync is off now, so say that instead (#62)

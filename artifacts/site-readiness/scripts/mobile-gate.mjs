@@ -1062,8 +1062,7 @@ const deliberateFailurePattern = (statuses) =>
  * asynchronously, so a message caused inside a window can arrive after the flag
  * that opened it has been cleared, and the check then fails for a failure the
  * gate itself asked for. The latch closes a beat late, which is what covers
- * that gap. Raised by the testing specialist, then by CodeRabbit, which is the
- * half that spotted the race.
+ * that gap. The race was the half of it that took a second pass to see.
  */
 let deliberateWindow = null;
 const openDeliberateWindow = (...statuses) => {
