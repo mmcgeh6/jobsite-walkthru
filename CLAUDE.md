@@ -979,15 +979,70 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   no code. So a blip went terminal on attempt ONE, spending no retry, and
   terminal deletes a 500MB walkthrough with no retry control in the product.
 
-  **The requeue refuses a run that already committed a report**, and that
-  clause is what stops the broadening producing duplicates. The pipeline stamps
-  `report_id` inside the transaction that inserts the report and then keeps
-  working: `ensureFreshPdf` runs after that commit and can throw on a database
-  error of its own. Retrying there would build a second report for one
-  walkthrough and charge the analysis twice. It is a clause on the update
-  rather than a read, because a separate SELECT is its own race, and when it
-  matches nothing the existing miss path leaves the row `running` for the
-  reconcile to promote.
+  **NEITHER TERMINAL WRITER OVERWRITES A RUN THAT ALREADY COMMITTED A REPORT**,
+  and that clause is what stops the broadening producing duplicates. The
+  pipeline stamps `report_id` inside the transaction that inserts the report and
+  then keeps working, and a database error after that commit reaches the
+  runner's catch with a complete report already on the row. `renderOnce`
+  catches everything from the render itself and falls back to the stored file,
+  so what is left uncaught is a failed SELECT in `readPdfState`: a narrow
+  population, with a consequence that is not. Retrying there would build a
+  second report for one walkthrough and charge the analysis twice. It is a
+  clause on the update rather than a read, because a separate SELECT is its own
+  race.
+
+  Under the cap the requeue refuses the row and the existing miss path leaves it
+  `running` for the reconcile to promote. **At the cap there is no requeue, and
+  the failure write refuses it too** — but it does NOT leave the row `running`,
+  and that difference is the load-bearing part. It writes `succeeded` itself, in
+  the same statement pair, because the guard's refusal IS the knowledge that a
+  report exists. This is the reconcile's own policy applied about 105 seconds
+  earlier by the one process that cannot be wrong about it.
+
+  **Leaving it `running` was built first and was worse, measured rather than
+  argued.** `generationInProgress` counts `queued` and `running` and both disk
+  reclaimers gate on it, so a stuck row disarms the orphan sweep and the strip
+  sweep rather than delaying them; `sweepOrphanedVideos` keeps the same status
+  pair, so the row protects its own 500MB walkthrough and
+  `KEPT_VIDEO_CEILING_MS` does not bound that case, because that ceiling assumes
+  the row has LEFT `queued` and `running`; `ACTIVE_JOB_STATUSES` refuses to
+  delete the jobsite; and `DELETE /api/jobs/:jobId` takes only a `failed` row,
+  so the PM gets a frozen card they cannot dismiss. The watchdog logs a failed
+  pass and does not retry it, so a promotion that never lands makes every one of
+  those permanent. One promotion statement answers both ways a failure write can
+  miss, because promoting requires the row to be ours AND to carry a report, so
+  a run that lost its row falls through to the throw and keeps its walkthrough.
+
+  It is logged at **warn with no Sentry event**, matching the requeue branch
+  rather than the finalize catch: the mechanism worked, and an alert firing on
+  correct behaviour is how the real `job_finalize` case stops being read.
+
+  **Both terminal WHEREs are pinned WHOLE, through the real dialect, and that is
+  a correction rather than a preference.** Three mutations passed a `toMatch`
+  pair asserting the null test's presence and direction: `or` in place of `and`,
+  which stamps `failed` over every row in the table whose report id is null
+  including other PMs' queued uploads; dropping the run guard outright, which
+  reopens the deploy race; and collapsing the thrown message. The hole opened
+  because both arms once shared ONE `ownedByThisRun(job)` expression, so the
+  success write's full-text assertion transitively covered the failure write
+  too. Splitting that expression to add one clause left the failure arm pinned
+  by nothing. **A shared expression carries its assertions with it; a copy does
+  not.**
+
+  **No CHECK constraint enforces the invariant**, so it holds because two
+  writers agree rather than because the database refuses. That is a follow-up
+  and the sequencing is the reason: a constraint landing before the new image is
+  serving would make an old-image write raise instead of succeed, which is the
+  migration window under Deploys.
+
+  **The legacy population is EMPTY, measured rather than assumed.** Rows written
+  before this guard could carry `failed` beside a real report id, so the obvious
+  reading is that a repair has to precede the constraint. Counted against
+  production on 2026-08-27: zero such rows, out of seven job rows in total,
+  because deleting a report cascades its job row and the QA reports are deleted
+  every time. So that follow-up is the constraint alone. Re-count before
+  writing the migration rather than trusting this line: it is a dated snapshot,
+  and one such row appearing turns one card back into two.
 
   **The budget is four attempts and the wait between them DOUBLES, and both
   halves of that are load-bearing.** It was two attempts spaced by one flat
@@ -1041,6 +1096,12 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   that failed because the DISK was full: holding its 500MB is exactly wrong
   then. A version that kept the file at the cap regardless was built first and
   was worse on that case.
+
+  That is a claim about this DECISION, not about the file's fate, and there is a
+  third outcome the dichotomy does not cover: a run that already committed a
+  report is not recorded as failed at the cap at all. Its failure write is
+  refused, the promotion above records `succeeded`, and the discard decision is
+  reached with the outcome the run actually had.
 
   **The reclaimer runs hourly now, not only at boot** (`video-sweep-boot.ts`),
   and the claim it replaces was false. A comment promised reclamation "within
