@@ -8,6 +8,7 @@
     "check:migrations": "tsx ./src/check-migrations.ts",
     "check:render-config": "tsx ./src/check-render-config.ts",
     "check:docs-hygiene": "tsx ./src/check-docs-hygiene.ts",
+    "check:pr-hygiene": "tsx ./src/check-pr-hygiene.ts",
     "check:deploy-workflow": "tsx ./src/check-deploy-workflow.ts",
     "check:env-example": "tsx ./src/check-env-example.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",

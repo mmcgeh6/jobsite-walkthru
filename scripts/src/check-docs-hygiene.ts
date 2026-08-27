@@ -24,10 +24,11 @@
  * non-atomic" and the reader has lost nothing.
  *
  * WHAT THIS CANNOT DO, so it is still worth reading your own diff. It sees
- * files, and a repository has two other surfaces that outlive them: the commit
- * message and the pull request body. Those are not reachable from here, and
- * they are the expensive ones, because a file is fixed with a commit and
- * history is fixed only by rewriting history. It also cannot recognise the
+ * files, and a repository has three other surfaces that outlive them: the commit
+ * message, the pull request body and the branch name. Those are not reachable from
+ * here, and they are the expensive ones, because a file is fixed with a commit and
+ * history is fixed only by rewriting history. `check-pr-hygiene.ts` reads all three,
+ * from the same rule table rather than a copy. It also cannot recognise the
  * NAME of whichever tool wrote a document. Those names are not enumerable
  * without pinning today's toolchain into a file that will outlive it, so a
  * document that says "ran <some tool> at this step" passes here and is still
@@ -81,6 +82,11 @@ export const SELF = "scripts/src/check-docs-hygiene.ts";
 const SKIP: ReadonlySet<string> = new Set([
   SELF,
   SELF.replace(/\.ts$/, ".test.ts"),
+  // The sibling gate for the surfaces this one cannot see, and its test. Both are
+  // skipped for the same reason as the two above: a rule table and a fixture set are
+  // made of quotations of what the rules forbid. Nothing else belongs in this set.
+  "scripts/src/check-pr-hygiene.ts",
+  "scripts/src/check-pr-hygiene.test.ts",
 ]);
 
 /** Anything that is not readable as UTF-8 text, plus assets that are never prose. */
@@ -308,10 +314,23 @@ export const RULES: readonly Rule[] = [
     // an estimate. Deliberately absent from the gate: "card", which is a UI
     // component in this codebase, and "confidence", which this repo uses for
     // contrast ratios.
+    //
+    // THE SELF-SATISFYING SET GREW, following the convention above rather than
+    // replacing it. `8 SP`, `SP=3`, `5 pts` and `a 3-pointer` mean an effort
+    // estimate and nothing else in any domain, so they belong in the gate as
+    // well as the pattern for the same reason "story points" does. Before this
+    // they were in the pattern only, so `adds 8 SP of work` passed whenever the
+    // line carried no separate planning word, which is most of the time.
+    // Measured over every tracked file, promoting them reports zero new lines,
+    // so it cost no cleanup. `SP=3` and `3-pointer` are new to the pattern too.
+    //
+    // `re-point` deliberately stays OUT of the gate: it is ordinary English
+    // ("re-point the client at the new folder") and also how a backlog item gets
+    // re-estimated, so it needs the separate planning word to tell them apart.
     pattern:
-      /(?:\bstory points?\b|\bfibonacci\b|\bt-shirt siz|\b\d+\s*(?:SP|pts)\b|\b\d+[-\s]points?\b(?!\s+of\b)|\bre-point\b)/i,
+      /(?:\bstory points?\b|\bfibonacci\b|\bt-shirt siz|\b\d+\s*(?:SP|pts)\b|\bSP\s?=\s?\d+|\b\d+-pointer\b|\b\d+[-\s]points?\b(?!\s+of\b)|\bre-point\b)/i,
     context:
-      /(?:\bepic\b|\bsiz(?:e|ed|ing)\b|\bscored?\b|\bestimat|\bstory\b|\bfibonacci\b|\bt-shirt\b|\bvelocity\b|\bsprint\b|\bbacklog\b)/i,
+      /(?:\bepic\b|\bsiz(?:e|ed|ing)\b|\bscored?\b|\bestimat|\bstory\b|\bfibonacci\b|\bt-shirt\b|\bvelocity\b|\bsprint\b|\bbacklog\b|\b\d+\s*(?:SP|pts)\b|\bSP\s?=\s?\d+|\b\d+-pointer\b)/i,
     message: "planning estimate; it belongs in the planning tool, not the repo",
   },
 ];
@@ -708,8 +727,8 @@ export function report(
   if (violations.length === 0) {
     out.log(
       `check-docs-hygiene: clean (${scanned} files read).\n` +
-        "  This checked FILES only. Commit messages and pull request bodies are not\n" +
-        "  reachable from here and are still worth reading before you open a PR.",
+        "  This checked FILES only. The commit messages, the pull request body and\n" +
+        "  the branch name are read by check-pr-hygiene, which runs beside this one.",
     );
     return 0;
   }

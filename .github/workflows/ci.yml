@@ -159,9 +159,33 @@ jobs:
       # reason: one bad match here blocks every open pull request at once.
       #
       # It cannot see commit messages or pull request bodies, which are the two
-      # surfaces that outlive a file. Those stay a reading job.
+      # surfaces that outlive a file. The step below closes that, and names the
+      # third one it did not: the branch name, which the merge commit records.
       - name: Committed docs are readable off this machine
         run: pnpm --filter @workspace/scripts run check:docs-hygiene
+
+      # The surfaces a file scan structurally cannot reach. A file is fixed with a
+      # commit; a commit message, a squash-merged pull request body and a branch
+      # name are only fixed by rewriting history, so the only useful moment is
+      # before the merge. It reads the SAME rule table as the step above rather
+      # than a copy, so the two cannot drift apart on the next edit.
+      #
+      # THE EVENT GUARD IS LOAD BEARING HERE, not decorative: this workflow runs on
+      # `push` as well as `pull_request`, and on a push `github.base_ref` is empty,
+      # which would make PR_BASE the malformed ref `origin/` and fail the step for
+      # a reason that has nothing to do with hygiene.
+      #
+      # A step in `verify`, not a job of its own: Actions bills per job rounded up
+      # to the whole minute, so a one-second job costs a full minute. This job
+      # already runs and already checks out full history, so this costs nothing.
+      - name: Surfaces that outlive a file
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: origin/${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: pnpm --filter @workspace/scripts run check:pr-hygiene
 
       # The deploy workflow now carries a security property that lives entirely
       # in YAML: the job holding a key with full access to the hosting account
