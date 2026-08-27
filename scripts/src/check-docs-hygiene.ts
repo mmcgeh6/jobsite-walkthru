@@ -233,6 +233,13 @@ export interface Rule {
   allow?: RegExp;
   /** When present, must ALSO match the line. For patterns whose words mean something else here. */
   context?: RegExp;
+  /**
+   * Whole files this rule may never fire in. NOT a softer per-line ignore: it is for
+   * the handful of files whose entire purpose is to carry the thing a rule forbids,
+   * where a per-line ignore on each line would be noise hiding the one line worth
+   * reading. A file belongs here only when the rule's subject is the file's job.
+   */
+  exceptIn?: readonly string[];
   message: string;
 }
 
@@ -262,6 +269,97 @@ export const RULES: readonly Rule[] = [
     stripUrls: true,
     allow: new RegExp(`${SHARED_HOMES.source}|${PORTABLE_DOTDIRS.source}`),
     message: "path into a specific machine or user account",
+  },
+  {
+    id: "windows-machine-path",
+    docsOnly: false,
+    // THE SAME FAULT IN THE OTHER OPERATING SYSTEM'S SPELLING, which the unix
+    // pattern above structurally cannot see: it looks for `/home/` and `/Users/`
+    // with forward slashes and a Windows path has neither. Measured before this
+    // rule existed: `C:\Users\someone\Downloads\file.xlsx` passed the gate
+    // clean, and that exact shape was found committed in a sibling repository,
+    // naming a person and a folder nobody else has.
+    //
+    // A drive letter plus a user directory names a machine exactly as
+    // `/home/<user>/` does. `C:\Program Files\` does not and is left alone,
+    // because that is a location every Windows machine shares.
+    pattern: /\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"']+/,
+    stripUrls: true,
+    message:
+      "path into a specific machine's user directory, in the Windows spelling",
+  },
+  {
+    id: "review-phase-heading",
+    docsOnly: true,
+    // ONLY the phase labels that mean nothing outside our own pipeline.
+    // `## Design review` and `## Engineering review` stay legal on purpose: any
+    // team writes those meaning the ordinary activity, and a rule that reported
+    // them would be turned off inside a week.
+    pattern: /^#{1,6}\s.*\b(?:ceo|dx)[-\s]review\b/i,
+    message: "a review-phase label from our pipeline in a heading",
+  },
+  {
+    id: "autonomous-marker",
+    docsOnly: true,
+    // A marker an authoring tool writes to talk to itself. It says nothing about
+    // this application and nobody reading this repository can act on it.
+    pattern: /<!--\s*autonomous decision/i,
+    message: "a marker written by an authoring tool to talk to itself",
+  },
+  {
+    id: "pipeline-field",
+    docsOnly: true,
+    // THE BOLD MARKERS ARE THE TEMPLATE FIELD'S REAL SHAPE. Without them this
+    // reads `- pipeline: build` in any embedded YAML snippet, and this repository
+    // has several.
+    pattern: /^\s*[-*]\s*\*\*(?:stage in )?pipeline:?\*\*\s*:?/i,
+    message:
+      "a template field describing how the document was produced, not what it decided",
+  },
+  {
+    id: "pipeline-command",
+    docsOnly: false,
+    // A command from our authoring pipeline, named as a step of the method.
+    //
+    // THE BACKTICKS ARE THE WHOLE RULE, and without them it is a disaster here.
+    // `/review` is also a REST path in this application: the post-visit review
+    // route, its handler file and their tests all carry it legitimately. What
+    // separates the two is that a path always has a segment before the slash, so
+    // a backtick sitting immediately against it is the command sense and nothing
+    // else. The sibling gate for pull request bodies keeps the LOOSE version of
+    // this pattern on purpose, because on that surface there are no routes.
+    pattern:
+      /`\/(?:review|codex|qa|autoplan|learn|ship|card-estimate|office-hours|investigate|context-save|document-release)`/i,
+    message:
+      "a command from our authoring pipeline named as a step of the method",
+  },
+  {
+    id: "our-tooling-name",
+    docsOnly: false,
+    // The name of OUR authoring stack, unconditionally. It is not installed here,
+    // not run here, and not available to anybody who inherits this repository, so
+    // every appearance describes how we work rather than how this application
+    // does. There is no finding word to gate on either: naming the pipeline as
+    // the method carries no verb at all.
+    pattern: /\b(?:gstack|superpowers)\b/i,
+    // Three files, and every one of them is the fix rather than the leak:
+    //
+    //   - `.gitignore` names the directory local tooling writes scratch state
+    //     into. That line is LOAD BEARING: delete it and the scaffolding is
+    //     committed on the next run, so a rule that flagged it would remove the
+    //     guard and keep the problem.
+    //   - `cliff.toml` carries the replacement that scrubs the word out of the
+    //     generated changelog, so the word has to appear as the search pattern.
+    //   - `changelog-gate.test.ts` is what proves that replacement works, and a
+    //     fixture set is made of quotations of what is forbidden, exactly like
+    //     this file's own test.
+    exceptIn: [
+      ".gitignore",
+      "cliff.toml",
+      "scripts/src/changelog-gate.test.ts",
+    ],
+    message:
+      "the name of our authoring stack, which nobody inheriting this repository has",
   },
   {
     id: "review-report-heading",
@@ -551,6 +649,7 @@ export function violationsIn(
 
     for (const rule of RULES) {
       if (rule.docsOnly && !isDoc) continue;
+      if (rule.exceptIn?.includes(file)) continue;
       const subject = rule.stripUrls ? line.replace(URLS, " ") : line;
 
       // EVERY match on the line, not the first one. `String.match` without the

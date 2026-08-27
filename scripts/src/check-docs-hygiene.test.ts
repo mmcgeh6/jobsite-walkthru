@@ -1198,6 +1198,190 @@ describe("the gate as a process", () => {
   });
 });
 
+describe("windows-machine-path: the same fault in the other spelling", () => {
+  // This rule exists because the shape was MEASURED passing. Before it, the line
+  // below reported nothing at all, and that exact shape was found committed in a
+  // sibling repository, naming a person and a folder nobody else has.
+  it("catches a drive letter plus a user directory", () => {
+    expect(
+      patternRulesFor(
+        "a.md",
+        "the file is at C:\\Users\\someone\\Downloads\\x.xlsx",
+      ),
+    ).toContain("windows-machine-path");
+  });
+
+  it("catches the forward-slash spelling of the same path", () => {
+    expect(
+      patternRulesFor("a.md", "open C:/Users/someone/Desktop/report"),
+    ).toContain("windows-machine-path");
+  });
+
+  it("runs on code as well as prose", () => {
+    expect(
+      patternRulesFor("src/x.ts", "// example: D:\\Users\\bob\\input.csv"),
+    ).toContain("windows-machine-path");
+  });
+
+  // The negative half. A shared location is not a machine.
+  it("allows a directory every Windows machine has", () => {
+    expect(
+      patternRulesFor("a.md", "installed under C:\\Program Files\\Node"),
+    ).toEqual([]);
+  });
+
+  it("allows a drive root with no user directory", () => {
+    expect(
+      patternRulesFor("a.md", "the volume is mounted at C:\\ on the host"),
+    ).toEqual([]);
+  });
+
+  it("allows a URL whose path merely contains the word", () => {
+    expect(
+      patternRulesFor(
+        "a.md",
+        "see https://example.invalid/Users/guide for the setup",
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("review-phase-heading: a phase label from our pipeline", () => {
+  it("catches the phase labels that mean nothing outside our pipeline", () => {
+    for (const line of ["### CEO review findings", "## DX-review notes"]) {
+      expect(patternRulesFor("a.md", line), line).toContain(
+        "review-phase-heading",
+      );
+    }
+  });
+
+  // THE NEGATIVE HALF IS THE DESIGN. Any team writes these meaning the ordinary
+  // activity, and a rule that reported them would be switched off inside a week.
+  it("allows the review headings any team writes", () => {
+    for (const line of [
+      "## Design review",
+      "## Engineering review",
+      "## Code review checklist",
+      "### Review",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toEqual([]);
+    }
+  });
+
+  it("leaves the label alone outside a heading", () => {
+    expect(
+      patternRulesFor("a.md", "the CEO review pass came back clean"),
+    ).toEqual([]);
+  });
+});
+
+describe("autonomous-marker: a tool talking to itself", () => {
+  it("catches the marker", () => {
+    expect(
+      patternRulesFor("a.md", "<!-- autonomous decision: kept the guard -->"),
+    ).toContain("autonomous-marker");
+  });
+
+  it("allows the words in ordinary prose", () => {
+    expect(
+      patternRulesFor("a.md", "the crew makes an autonomous decision on site"),
+    ).toEqual([]);
+  });
+});
+
+describe("pipeline-field: a template field about how a document was made", () => {
+  it("catches the field", () => {
+    for (const line of [
+      "- **Pipeline:** build",
+      "* **Stage in pipeline:** review",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toContain("pipeline-field");
+    }
+  });
+
+  // THE BOLD MARKERS ARE THE FIELD'S REAL SHAPE. Without them this reads a line
+  // of embedded YAML, and this repository has several.
+  it("allows a YAML key of the same name", () => {
+    for (const line of ["- pipeline: build", "  pipeline: deploy"]) {
+      expect(patternRulesFor("a.md", line), line).toEqual([]);
+    }
+  });
+});
+
+describe("pipeline-command: our command named as a step", () => {
+  it("catches a quoted command", () => {
+    for (const line of [
+      "run `/review` on the diff",
+      "the `/qa` step runs on staging",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toContain("pipeline-command");
+    }
+  });
+
+  // THE BACKTICKS ARE THE WHOLE RULE, and this block is why. Every line here is
+  // real content in this repository: the post-visit review route, its handler and
+  // their tests. A rule that reported them would fire on ordinary source inside
+  // the required job, which is the failure the header calls the worse one.
+  it("allows this application's own review route in every form it is written", () => {
+    for (const line of [
+      "POST /api/visits/{id}/review returns the packet",
+      "the path is /visits/:id/review",
+      "see artifacts/api-server/src/routes/review.ts",
+      "GET /qa is not a route we serve",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+
+  it("allows the plain word in prose about the activity", () => {
+    expect(
+      patternRulesFor("a.md", "the review found the guard was vacuous"),
+    ).toEqual([]);
+  });
+});
+
+describe("our-tooling-name: a stack nobody inheriting this repository has", () => {
+  it("catches the name, with no finding word needed", () => {
+    // Gating this on a finding word was a defect in an earlier version: naming
+    // the pipeline as the method carries no verb at all, which is the plainest
+    // instance there is.
+    for (const line of [
+      "**Process:** gstack sprint (Think -> Plan -> Build)",
+      "## GSTACK REVIEW REPORT",
+      "superpowers is not used here",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toContain("our-tooling-name");
+    }
+  });
+
+  it("allows words that merely contain or resemble it", () => {
+    for (const line of [
+      "the ledger is a general stack of pending rows",
+      "a full-stack change touches both packages",
+      "this gives the reader superpower over the layout",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toEqual([]);
+    }
+  });
+
+  it("never fires in the three files whose job is to carry the word", () => {
+    // `exceptIn`, not a per-line ignore, because the reason is a property of the
+    // file. Every one of the three is the fix rather than the leak: the ignore
+    // entry is what keeps the scratch directory out of the repository, the
+    // changelog replacement is what scrubs the word from the generated document,
+    // and the test is what proves that replacement works.
+    const line = "ignore the local gstack working directory";
+    expect(patternRulesFor("a.md", line)).toContain("our-tooling-name");
+    for (const file of [
+      ".gitignore",
+      "cliff.toml",
+      "scripts/src/changelog-gate.test.ts",
+    ]) {
+      expect(violationsIn(file, line), file).toEqual([]);
+    }
+  });
+});
+
 describe("the rule set itself", () => {
   it("gives every rule a distinct id and its own message", () => {
     // A report says which rule fired. Two rules sharing an id or a message make
@@ -1206,6 +1390,32 @@ describe("the rule set itself", () => {
     expect(new Set(ids).size).toBe(ids.length);
     const messages = RULES.map((r) => r.message);
     expect(new Set(messages).size).toBe(messages.length);
+  });
+
+  it("names every rule it ships somewhere in this file", () => {
+    // THE GUARD THAT WAS MISSING. Six rules were added at once and the whole suite
+    // stayed green while none of them was pinned, because nothing here compared the
+    // rule set against the tests. A rule nothing names can be neutered to match
+    // nothing and no run goes red.
+    //
+    // IT MATCHES THE QUOTED ID, not a `describe` title, and the reason is this
+    // file's real shape: five rules are pinned inside one grouped block rather than
+    // in a section of their own, and a guard that demanded a section per rule failed
+    // against tests that exist. Measured, after writing the stricter version first.
+    //
+    // WHAT IT PROVES AND WHAT IT DOES NOT. It proves no rule ships unnamed by any
+    // test. It cannot prove the assertions pin BOTH directions, because that lives
+    // in the assertions and not in the id. The convention every block here follows
+    // is a line the rule must catch and a line it must leave alone, and the second
+    // half is what keeps the gate switched on rather than deleted.
+    const source = readFileSync(
+      new URL("./check-docs-hygiene.test.ts", import.meta.url),
+      "utf8",
+    );
+    const unnamed = RULES.map((r) => r.id).filter(
+      (id) => !source.includes(`"${id}"`),
+    );
+    expect(unnamed, "rules no test names").toEqual([]);
   });
 
   it("keeps every rule anchored to a line rather than the whole file", () => {
