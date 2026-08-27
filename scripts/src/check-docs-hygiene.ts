@@ -256,6 +256,41 @@ export interface Rule {
  * The dead-link rule is not here: it needs the set of tracked files to decide,
  * which is not a property of a single line, so it lives in `deadLinksIn`.
  */
+/**
+ * Files that must stay small, and why smallness is a property worth gating.
+ *
+ * `CLAUDE.md` is read IN FULL at the start of every working session, so what earns a
+ * place in it is what a reader needs BEFORE touching the code. A file like that does
+ * not fail loudly when it grows: it just quietly costs every session more, and the
+ * rules a reader actually needed get buried among the essays.
+ *
+ * THE NUMBER IS EVIDENCE, NOT TASTE. This file was 96,553 characters when the ceiling
+ * went in, and eleven long entries under one heading were 65% of it. Moving those to
+ * `docs/GOTCHAS.md`, verbatim, left 44,661. The ceiling sits above that with room to
+ * write, and well below where it was.
+ *
+ * A sibling repository learned the other half: it was measured clean, shipped without
+ * a ceiling, and was back to 21 violations eight days later. A limit nobody enforces
+ * is a preference.
+ *
+ * RAISING A CEILING IS LEGITIMATE. Do it in a commit that says what grew and why it
+ * has to live in a file that is read in full.
+ */
+export const SIZE_CEILINGS: ReadonlyMap<
+  string,
+  { maxChars: number; remedy: string }
+> = new Map([
+  [
+    "CLAUDE.md",
+    {
+      maxChars: 60_000,
+      remedy:
+        "This file is read in full at the start of every session. Move the long " +
+        "entry to docs/GOTCHAS.md and leave the rule here, one line, linking to it.",
+    },
+  ],
+]);
+
 export const RULES: readonly Rule[] = [
   {
     id: "local-path",
@@ -818,6 +853,8 @@ export function scan(
   const violations: Violation[] = [];
   const readPaths: string[] = [];
   const missing: string[] = [];
+  /** Ceilinged files this run actually read, so an unmeasured one can be reported. */
+  const measured = new Set<string>();
 
   for (const file of files) {
     if (!shouldScan(file)) continue;
@@ -847,7 +884,51 @@ export function scan(
     if (text.includes("\0")) continue; // binary that slipped past the extension list
 
     readPaths.push(file);
+
+    // A CEILING IS REPORTED THROUGH THE SAME LIST AS EVERY OTHER FINDING, and
+    // deliberately not one of its own. A separate list needs its own term in the exit
+    // condition, and a sibling repository measured a mutation that deleted that term:
+    // it printed the finding and then reported the run clean. One list means there is
+    // no term to forget.
+    const ceiling = SIZE_CEILINGS.get(file);
+    if (ceiling) {
+      measured.add(file);
+      if (text.length > ceiling.maxChars) {
+        const over = Math.round(
+          ((text.length - ceiling.maxChars) / ceiling.maxChars) * 100,
+        );
+        violations.push({
+          file,
+          line: 1,
+          rule: "size-ceiling",
+          message: ceiling.remedy,
+          excerpt:
+            `${text.length.toLocaleString("en-US")} chars against a ceiling of ` +
+            `${ceiling.maxChars.toLocaleString("en-US")} (${over}% over)`,
+        });
+      }
+    }
+
     violations.push(...violationsIn(file, text, tracked));
+  }
+
+  // AND IT FAILS IF IT NEVER LOOKED. A file with a ceiling that the scan did not read
+  // is the case the ceiling exists for: the likeliest reason a tracked file is skipped
+  // is that it grew past the byte cap. Reporting clean there would be the gate deleting
+  // its own most useful finding.
+  for (const file of SIZE_CEILINGS.keys()) {
+    if (tracked.has(file) && !measured.has(file)) {
+      violations.push({
+        file,
+        line: 0,
+        rule: "size-ceiling-unmeasured",
+        message:
+          "has a size ceiling but this scan never read it, so the ceiling was not " +
+          "applied. It is tracked, so it was skipped: most likely it grew past the " +
+          "byte cap, which is the very case the ceiling exists for.",
+        excerpt: "",
+      });
+    }
   }
 
   violations.sort(
