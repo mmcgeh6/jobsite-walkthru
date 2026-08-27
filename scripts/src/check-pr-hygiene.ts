@@ -7,9 +7,18 @@
  * name: the branch name, which the merge commit records.
  *
  *   - a COMMIT MESSAGE is in every clone the moment it is pushed,
- *   - a PULL REQUEST BODY is copied into the commit message by a squash merge, and the
- *     pull request page keeps it for good,
+ *   - a PULL REQUEST BODY, which the pull request page keeps for good,
  *   - a BRANCH NAME is recorded by the merge commit.
+ *
+ * WHAT A SQUASH MERGE ACTUALLY KEEPS, measured rather than assumed. This repository
+ * sets `squash_merge_commit_message = COMMIT_MESSAGES`, so the squash body is built
+ * from the branch's COMMIT MESSAGES and the pull request body is NOT copied into it.
+ * The usual claim that a squash merge copies the body describes GitHub's `PR_BODY`
+ * setting, which is the default and is not what is configured here. The body is
+ * still read, for the reason above and because that setting is one click from
+ * changing; but the commit messages are the surface that lands in history, so they
+ * are the expensive one. The same wrong sentence stood in all three of our
+ * repositories until the settings were read.
  *
  * A file is fixed with a commit. These are fixed by rewriting history, which in a
  * repository with automatic deployment is a one-way door and not something this gate
@@ -105,7 +114,7 @@ export const PROSE_ONLY_RULES: readonly SurfaceRule[] = [
       /(?<=^|\s)\/(?:review|codex|qa|autoplan|learn|ship|card-estimate|office-hours|investigate)\b(?![\w/-])/i,
     message:
       "a command from our authoring pipeline. Say what was checked and what it found; " +
-      "a squash merge copies this body into the commit message, where it is permanent.",
+      "the pull request page keeps this body for good.",
   },
 ];
 
@@ -272,8 +281,8 @@ function main(): number {
   }
   console.error(
     "These surfaces are not fixed by a later commit. A commit message and a branch\n" +
-      "name are only editable before the merge, and a squash merge copies the pull\n" +
-      "request body into the commit message. Reword now.\n" +
+      "name are only editable before the merge, the squash commit is built from the\n" +
+      "commit messages, and the pull request page keeps its body for good. Reword now.\n" +
       "\n" +
       "A genuine false positive takes the same escape as a file, on that line:\n" +
       "  docs-hygiene-ignore: <why this has to stay>",
