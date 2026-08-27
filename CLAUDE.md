@@ -242,41 +242,22 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 
 ## Gotchas
 
+The short entries are here in full. The eleven that run long are one line each,
+linking to the full entry in [`docs/GOTCHAS.md`](docs/GOTCHAS.md): same words, moved
+rather than cut, because this file is read in full at the start of every session and
+those eleven were 65% of it.
+
 - **`ffmpeg` / `ffprobe` may be missing locally.** Without `ffmpeg`, reports still
   generate but every finding comes out with no screenshot. Missing _only_ `ffprobe`
   still extracts frames — it just skips the timestamp bounds check. A startup
   preflight logs loudly (`frame-extractor.ts`). The Render image installs both.
+
 - **Schema changes go through migrations now.** Edit `lib/db/src/schema`, run
   `db generate` to produce a `.sql` file under `lib/db/drizzle/`, and `db migrate`
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast
   local iteration only, not the versioned path.
-- **Drizzle picks migrations by timestamp, never by hash.** It applies a file only
-  when that file's `when` is above the newest `when` already applied, and the
-  `hash` column in `__drizzle_migrations` is written but never compared. Two
-  consequences, both silent — no error, no ledger row, no warning:
-  - A migration landing with a `when` _below_ one already applied is skipped for
-    ever. The column simply never exists and the app fails at runtime.
-  - Editing an already-applied `.sql` does nothing on the next deploy. The edit
-    reaches only databases that have never run it.
 
-  A third way, loud rather than silent: raising an already-applied entry's `when`
-  makes drizzle offer that `.sql` for execution a second time, which fails the
-  deploy on anything not idempotent. A journal timestamp is a record, not a
-  value to edit.
-
-  **A rebase that reorders migrations needs the `when` values regenerated** —
-  delete the migration and re-run `db generate` after rebasing. Renumbering the
-  files or hand-merging the journal into ascending order looks correct and is
-  not: if the other branch's higher timestamp already merged, yours is now below
-  the high-water mark and will never run. `pnpm --filter @workspace/scripts run
-check:migrations` catches all of this and runs in CI.
-
-  **The CI gate compares against the base branch as it was when the check ran**,
-  so a stale green would let two PRs that each add a migration land out of order.
-  What stops that is a branch protection setting rather than anything in this
-  repo: `main` requires branches to be up to date before merging (`strict`), so
-  the second PR has to rebase and CI re-runs against the new `main`. If someone
-  turns that off, this gate quietly goes back to being advisory.
+- **Drizzle picks migrations by timestamp, never by hash.** [Full entry](docs/GOTCHAS.md#drizzle-picks-migrations-by-timestamp)
 
 - **The frontend has its own `vitest.config.ts`, and that split is load-bearing.**
   `artifacts/site-readiness/vite.config.ts` throws at module load without `PORT`
@@ -286,6 +267,7 @@ check:migrations` catches all of this and runs in CI.
   `pnpm run test` require a populated `.env` for everyone and fail in CI, where
   neither variable is set. The cost is that the `@` alias and the React plugin
   are declared twice; add to both.
+
 - **Frontend components are tested against a stubbed `fetch`, not a mocked
   client.** `artifacts/site-readiness/src/test/utils.tsx` is the harness to copy:
   `renderWithClient` plus `stubFetch`. Do not `vi.mock` the generated
@@ -294,6 +276,7 @@ check:migrations` catches all of this and runs in CI.
   and success into props you set rather than states the component reaches, and a
   "Retry refetches" assertion against a mocked hook only proves a stub was
   called. Stubbing fetch keeps it honest: a real second request has to arrive.
+
 - **Anything that renders a report editor uses the signed-in render helper, not
   the bare one.** The draft stash keys on the signed-in person, and these
   components are rendered without the auth gate above them, so with no session
@@ -318,58 +301,7 @@ check:migrations` catches all of this and runs in CI.
   a control, because the first probe of it reported that NEITHER callback fired.
   A callback that only paints the form it lives in is fine on the call.
 
-- **Every test file is typechecked now, in all three packages, and one guard
-  keeps it that way.** This entry used to say the opposite, at length, and the
-  reason it is written out again rather than deleted is that the hole was
-  reopenable from two different directions and neither is obvious.
-
-  The api-server was always covered: `artifacts/api-server/tsconfig.json` has
-  no `exclude` at all and its `include: ["src"]` pulls in every `.test.ts`.
-  Both front-end packages used to list `**/*.test.ts` in `exclude`; that
-  pattern does not match `.test.tsx`, so component tests were checked and
-  library tests were not. `artifacts/site-readiness` was also holed a second
-  way, through an `include` covering `src` alone while two test files sit in
-  `scripts/`.
-
-  **What that cost, measured rather than argued.** Closing it surfaced 23
-  errors across six files. One was a fixture annotated as the generated
-  `Finding` type and three required fields short: it had drifted across at
-  least seven tagged releases and no instrument could see it. Six more were
-  real call-signature mismatches in the font snapshot's tests. One was a
-  suppression whose own comment named this gap as the reason it was needed.
-
-  **`scripts/src/frontend-typecheck-coverage.test.ts` is the guard**, and it
-  asks the compiler rather than reading the config: a narrowed `include`, a new
-  pattern, a moved directory or a renamed extension all reopen this with the
-  old text still in place. It asserts two separate things, because they are
-  separate: that no test file is outside its project's resolved program, and
-  that no test file exempts itself once inside. Membership is not checking, and
-  the first version of that guard conflated them: `@ts-nocheck` on one line
-  leaves `typecheck` green over a deliberate type error while the file is still
-  listed in the program.
-
-  **`allowJs` is on in site-readiness, and it reaches further than the two
-  files it was added for.** Those two are `scripts/font-snapshot.mjs` and
-  `scripts/serve-dist.mjs`, which the tests beside them import; inferring them
-  beats hand-written declarations, which is not a preference but a measurement,
-  since inference is what caught the six mismatches above. `checkJs` is off, so
-  nothing compares those files' JSDoc to their own bodies and an unannotated
-  parameter is inferred `any` with `noImplicitAny` silent at the call site.
-  Both carry annotations for that reason. It also means a `.js`, `.mjs` or
-  `.cjs` file placed under `src/` joins the program unchecked.
-
-  **Do not import `mobile-gate.mjs` from anything typechecked.** The scripts
-  include is extension-qualified (`scripts/**/*.ts`) deliberately: widening it
-  to `scripts/**/*` globs all five `.mjs` at once. Measured, a single
-  typechecked file importing the gate takes the program from 780 to 6,462 lines
-  of JavaScript and check time from 7.3s to 11.2s, and `typecheck` is inside
-  the required CI check. Import an extracted pure module instead, which is what
-  `serve-dist.mjs` and `font-snapshot.mjs` already are.
-
-  A consequence that is specific to site-readiness: jest-dom must be imported as
-  `@testing-library/jest-dom/vitest`, not `/matchers` plus a manual
-  `expect.extend`, because only the former ships the type augmentation. With the
-  wrong one the suite passes and typecheck fails on every matcher.
+- **Every test file is typechecked now, in all three packages, and one guard keeps it that way.** [Full entry](docs/GOTCHAS.md#every-test-file-is-typechecked)
 
 - **jsdom shims live in `src/test/setup.ts`, and only proven ones belong there.**
   Currently four: `ResizeObserver` (Radix Popover throws without it),
@@ -377,6 +309,7 @@ check:migrations` catches all of this and runs in CI.
   `hasPointerCapture`/`releasePointerCapture` (Radix Select throws the moment
   its trigger is clicked). Each carries the error it fixes. A speculative shim
   papers over the next real incompatibility instead of surfacing it.
+
 - **Both test packages set `testTimeout` and `hookTimeout` to 20000, and 20s
   means hung rather than slow.** Vitest's 5s/10s defaults assume a test does
   almost nothing; these do not, and the symptom was a _different_ test timing
@@ -400,6 +333,7 @@ check:migrations` catches all of this and runs in CI.
   re-renders and the test times out. Use real timers plus `waitFor`, and assert
   `toHaveBeenCalledTimes(1)` so a per-keystroke implementation that lands on the
   right final value still fails.
+
 - **Query parameters are validated against the generated zod, and three traps
   come with it** (`artifacts/api-server/src/middlewares/validate-query.ts`).
   One: you cannot write the parsed result back to `req.query`. Express 5
@@ -414,193 +348,13 @@ check:migrations` catches all of this and runs in CI.
   `integerParams` option requires those keys to be plain decimals, and
   `validate-query.test.ts` asserts the list has not drifted from the schema.
 
-- **`artifacts/site-readiness/scripts/mobile-gate.mjs` is the real-browser
-  check, and it is manual on purpose.** jsdom implements no layout, so the
-  vitest suite can prove a class is present but never that a control is 44px or
-  fits on screen. Build first, then `node
-artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
-  the same assertions at the deployed bundle. It is not in `pnpm test` and not
-  in CI because playwright is not a repo dependency; point
-  `PLAYWRIGHT_PACKAGE_ROOT` at a directory whose `package.json` can resolve one,
-  and the gate skips loudly when it finds none. Let playwright choose its own
-  browser via `chromium.executablePath()` rather than globbing the cache: this
-  machine holds several builds and launching a mismatched one segfaults.
+- **`artifacts/site-readiness/scripts/mobile-gate.mjs` is the real-browser check, and it is manual on purpose.** [Full entry](docs/GOTCHAS.md#the-mobile-gate-is-manual)
 
-  **It measures glyphs, so it needs the app's own typeface, and it gets it from
-  a snapshot resolved from `MOBILE_GATE_FONT_ROOT`.** `src/index.css` line 1
-  imports two families from a third party and Vite keeps that import in the
-  built stylesheet, so every glyph measurement used to depend on somebody
-  else's font server. The flake measurement is recorded in the gate itself, next
-  to the asset collector, and is deliberately not restated here: two copies of
-  one count is how they end up disagreeing. Capture a snapshot with
-  `capture-font-snapshot.mjs`, into a directory OUTSIDE this repository, and the
-  gate exits `2` without one.
+- **The hover/press feedback on `Button` is a `@utility` in `src/index.css`, and four things about it are load-bearing.** [Full entry](docs/GOTCHAS.md#button-feedback-is-a-utility)
 
-  Five things about that arrangement are load-bearing, each measured rather than
-  reasoned:
-  - **Blocking the request and measuring the fallback is not an option.** With
-    the face absent, `destructive` pressed-label contrast falls 4.954 to 3.155
-    and `secondary` 10.564 to 4.327, both through the 4.5 floor, while all ten
-    press and hover tint numbers are byte identical because those sample the
-    button fill rather than the glyph. This gate asserts absolute floors, not a
-    golden image, so a floor measured against a face nobody is served is a floor
-    that has quietly changed meaning.
-  - **The faces are not committed, and the argument for committing is already
-    false.** The set is 18 files and 215.6 KB, both families are OFL 1.1 so the
-    licence text has to travel with them, and this repository is a deliverable.
-    The one thing committing would buy is "the gate runs on a fresh clone",
-    which it does not: it needs a machine-resolved playwright either way. What
-    IS committed is `font-snapshot.trusted.json`, the digest of the snapshot
-    manifest's CONTENT, because hashes stored inside the snapshot only prove it
-    agrees with itself. It is REQUIRED, not optional: an earlier version skipped
-    the comparison when the file was absent, so deleting one tracked file
-    disarmed the only external check while every other validation still passed.
-    The digest deliberately excludes `capturedAt` and the chromium version,
-    because hashing a timestamp would pin a capture instant rather than a set of
-    bytes, so a re-capture of identical fonts would churn a committed file and a
-    fresh checkout would be told its own snapshot is wrong. It pins
-    reproducibility, not authenticity.
-  - **The capture must launch the browser exactly as the gate does.** The
-    stylesheet response is User-Agent negotiated behind a byte-identical url:
-    this Chromium's UA gets 18 woff2 files split by unicode-range at 215.6 KB, a
-    bare fetch with no UA override gets 9 TTF files with no subsetting at
-    844.9 KB. And passing `executablePath` to `chromium.launch` CHANGES the
-    reported User-Agent on the same binary. Both scripts go through
-    `resolve-playwright.mjs` for that reason, and the gate refuses a snapshot
-    captured with a different UA.
-  - **Both harnesses take the stylesheet inline, not through a `<link>`.** With
-    a link, the harness request never reached the route at all: thirteen
-    requests were intercepted and rewritten on that page, none from the harness
-    document, and the harness ended up with the original stylesheet from the
-    browser's own cache, asked a third party for the typeface, and painted the
-    fallback while every counter still read clean. The inline copy is the same
-    prepared body the route serves, so it is still the shipped bytes.
-  - **The painted face is asserted per node, and `document.fonts.check` cannot
-    do it.** That API was measured returning `true` with the typeface entirely
-    absent. The gate reads Chromium's platform-font report instead, and requires
-    EVERY record on a sampled node to be a custom face in an expected family:
-    probed, a complete face reports one custom record, no face reports one
-    fallback record, and an INCOMPLETE face reports two, so `.some(isCustomFont)`
-    passes the case a partial snapshot produces. Weight is deliberately not
-    asserted, because Chivo arrives as one variable file and a 400 node and a
-    700 node both report "Chivo Medium". A dropped weight is covered by the
-    committed manifest digest, not by any check inside the gate, and an earlier
-    version of this bullet credited a face-count validation that does not
-    exist.
+- **The 44px touch floor lives on the shared primitives, and five things about it are load-bearing.** [Full entry](docs/GOTCHAS.md#the-44px-touch-floor)
 
-  **Everything off-origin is blocked AND fails the run, unless its host is named
-  in `MOBILE_GATE_ALLOWED_OFF_ORIGIN`.** Closed by default. An earlier version
-  decided by playwright's resource type, failing only a `font` or a `stylesheet`,
-  which is a claim about the transport rather than about what the bytes become: a
-  face fetched with `fetch` and installed through `FontFace` reports as `fetch`.
-  The escape hatch exists because `TARGET_BASE` points these assertions at the
-  deployed bundle, which initialises error monitoring when its DSN is configured,
-  and `render.yaml` does set `VITE_SENTRY_DSN` on the static site. Naming that
-  host is a visible act; a category the code picks for itself is not.
-
-  The pure parts live in `scripts/font-snapshot.mjs` so vitest can reach them,
-  the same reason `serve-dist.mjs` sits next door. What vitest cannot reach is
-  whether the mechanism was actually installed on every context, so the gate
-  counts stylesheets rewritten against stylesheets the browser saw, from two
-  independent recorders, and carries a live negative control node in a family
-  that does not exist.
-
-  Its interaction-feedback section reads **pixels**, not computed styles, and
-  that is the point: the rejected first design for that feature changed the
-  computed style by two steps in 255, which a `!==` assertion calls a pass and
-  no human can see. It decodes a 1x1 PNG with `zlib` rather than adding an image
-  library. It also runs a **second, non-mobile context**, because "hover does
-  nothing on a touch screen" passes identically when the styles were never
-  written; the desktop context asserting hover _is_ there is what gives the
-  mobile assertion meaning.
-
-- **The hover/press feedback on `Button` is a `@utility` in `src/index.css`, and
-  four things about it are load-bearing.** `src/components/interaction-feedback.test.ts`
-  compiles the real stylesheet in process and fails if any of them is undone.
-  - `--elevate-1`/`--elevate-2` are **opacities, not colours**, despite arriving
-    from Replit's fork as `rgba()`. Fed to `opacity` a colour is invalid and the
-    overlay silently stays at zero. Their values are pinned by measurement, not
-    taste: `destructive` is the weakest case on two floors at once (the press
-    must reach 1.20 contrast, the label must stay above 4.50), and the gate
-    prints both. Changing either number without re-running the gate is how one
-    of those floors gets crossed quietly.
-  - The tint is `currentColor`, so it lightens a dark control and darkens a
-    light one with no per-variant colours. A fixed colour cannot work here: this
-    theme's primary button is near-black **in the light theme**, and black at
-    any opacity is invisible on it.
-  - **Do not write it as `color-mix(in srgb, currentColor …)`.** That cannot be
-    resolved at build time, so the CSS pipeline emits a runtime fallback, and
-    the fallback it generates is `linear-gradient(currentColor, currentColor)`
-    at full opacity: a browser without `color-mix` paints the whole button in
-    its own text colour and the label vanishes. Declaring a safe fallback first
-    does not help, it gets replaced. Invisible in source, only present after a
-    build, and asserted against in both directions.
-  - **Tailwind sorts custom utilities alphabetically**, so `active-elevate-2` is
-    emitted before `hover-elevate`. Both write the same property on the same
-    pseudo-element at the same specificity, and a mouse press matches `:hover`
-    and `:active` at once, so hover wins a press unless it carries
-    `:not(:active)`. Any probe that hand-writes the two rules will order them
-    the way its author thought of them and miss this.
-
-- **The 44px touch floor lives on the shared primitives, and five things about
-  it are load-bearing.** Every `Button` size plus `Input`, `SelectTrigger`,
-  `SelectItem`, `CommandInput`, `CommandItem` and the select scroll buttons
-  carry it. This is written here rather than only in the components because
-  `components/ui` is a vendored shadcn fork and a re-vendor resets every comment
-  in it.
-  - **It is `min-h-11` / `min-w-11`, never `h-11` or `size-11`.** `cn` is
-    `twMerge`, which resolves same-group conflicts before the cascade ever sees
-    them, and heights and minimums are different groups. A minimum survives a
-    call site's own height; a fixed height loses to it silently, and a fixed
-    square makes the documented opt-out inert. `interaction-feedback.test.ts`
-    fails on any size that pins a fixed box.
-  - **The width floor is not symmetry.** An icon-only `sm` is padding around a
-    16px glyph, so 40px wide, and a call site carrying `p-0` removes that
-    padding entirely and leaves the control the width of its icon. Both shapes
-    exist in this app.
-  - **To opt out, a call site adds `min-h-0 min-w-0`.** Nothing does today; it
-    is the protocol, not an exercised precedent.
-  - **Roughly 35 call sites still carry a redundant `min-h-11`. That is
-    deliberate.** The primitives are vendored, so those lines are what holds the
-    floor the day someone re-vendors. Do not sweep them.
-  - **Height alone does not stop an adjacent mis-tap, pitch does.** Dropdown
-    rows get 8px of separation, on the container and targeted at a row that
-    follows a row. A direct-child rule looks equivalent and is not: a group
-    wrapper sits between the container and its rows, so it spaces the groups and
-    leaves the rows touching. Every select in this product is ungrouped, so that
-    version measures green on every screen while the exported primitive is
-    wrong.
-
-  Two instrument notes, both measured, both easy to get backwards. **A
-  synthesised tap cannot measure a touch target**: Chromium snaps one onto a
-  16x16 control from 24px away, so a tap-based assertion passes on a control a
-  third of the required size. Assert geometry. And **Tailwind v4 scans source
-  files as plain text, comments included**, so a class name quoted in a comment
-  becomes a real rule in the shipped stylesheet. Describe class names in prose
-  rather than quoting them, or a rejected rule ships.
-
-- **An arbitrary Tailwind value that names a custom property must wrap it, and
-  getting this wrong is completely silent.** Tailwind v3.3 accepted a bare
-  custom property inside square brackets as shorthand for a `var()` reference.
-  v4, which this project is on, removed that shorthand in favour of a
-  parenthesised form, and the old spelling did not become an error: it compiles
-  to a declaration whose value is the bare property name. That is not a value,
-  so the browser drops the declaration and the rule does nothing. No build
-  error, no warning, and the class is still in the markup.
-
-  Twenty-three of them were sitting in the vendored components, across nine
-  files, and only one had ever been noticed: a popover with no height cap that
-  could grow off the bottom of a phone. **A re-vendor of `components/ui` brings
-  every one of them back at once**, which is why the guard is a source scan
-  rather than a note. `src/components/custom-property-syntax.test.ts` fails on
-  any occurrence in a `.ts`, `.tsx` or `.css` file under `src/`, names the file
-  and line, and also compiles both spellings with the real Tailwind so the scan
-  cannot outlive the reason for it. That extension list is narrower than what
-  Tailwind itself scans, which is every non-ignored file in the package, so a
-  `.js`, `.mjs` or `.html` file added under `src/` would ship the broken form
-  unseen. Widen the walker if one ever appears. Writing the broken form as a plain string literal anywhere under `src/`
-  would emit it into the shipped stylesheet, so that file assembles its
-  examples at run time; keep it that way.
+- **An arbitrary Tailwind value that names a custom property must wrap it, and getting this wrong is completely silent.** [Full entry](docs/GOTCHAS.md#tailwind-values-naming-a-custom-property)
 
 - **The toast dismiss control and the toast's right padding are one decision in
   two files.** `ToastClose` is absolutely positioned 8px from the right edge and
@@ -617,554 +371,19 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   absent one. Making it hover-only again is a decision to re-open, not a
   cleanup.
 
-- **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing
-  that executes the Dropbox sweeper's SQL, and it is manual for the same reason
-  the mobile gate is.** `pnpm test` has no Postgres, so not one line of
-  `dropbox-sync-store.ts` is reachable by the suite; the sweeper's rules were
-  deliberately put in `dropbox-sync-runner.ts` behind injected dependencies
-  precisely because of that. What is left in SQL is still real: the eligibility
-  predicate that decides what reaches the general contractor, the marking
-  statement's anchor, the epoch filter, the claim's exclusion, the ordering. The
-  gate applies every committed migration to PGlite and then runs those
-  statements. It also greps **both** `dropbox-sync-store.ts` and
-  `dropbox-sync-sql.ts` for the load-bearing fragments of the statements it
-  copied, so lowering the failure cap, dropping the `LIMIT` or deleting the
-  `ON CONFLICT` guard fails the gate instead of silently testing a stale copy.
-  Fragments, not whole statements: a clause outside that list can still drift,
-  which is why the list is long and why adding a clause to **either** file means
-  adding a fragment to the gate.
+- **`artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs` is the only thing that executes the Dropbox sweeper's SQL, and it is manual for the same reason the mobile gate is.** [Full entry](docs/GOTCHAS.md#the-dropbox-sweeper-sql-gate)
 
-  **That drift scan will MASK a hole in the executed checks, and it did.** The
-  two halves are in one script, so a mutation of the predicate fails the
-  fragment comparison first and the run goes red for a reason that says nothing
-  about whether anything below actually exercised the change. Two of five
-  mutations of the rename clause were killed only by the fragment. To measure
-  the executed checks, mutate the product AND the gate's copied fragment in
-  lockstep, then read which check fires. Doing that found `IS DISTINCT FROM`
-  rewritten as `<>` surviving all 149 other checks, which is the entire
-  already-delivered population on the deploy that adds a nullable column.
+- **Three things reclaim disk, they run on different triggers, and the newest one deletes client media.** [Full entry](docs/GOTCHAS.md#three-things-reclaim-disk)
 
-  **`retry_after` is written by four different mechanisms, and nothing in the
-  row says which one wrote it.** The transient backoff, the permanent backoff,
-  the render-race nudge, and `claim`, which stores the LEASE there. Their ranges
-  overlap: measured against a real Postgres, a 300 second transient backoff and
-  a 300 second lease came back 299.998s and 299.999s out. `claim` also does not
-  reset `transient_failures`, so a row under a live lease can carry a non-zero
-  counter, which rules out the obvious discriminator too. Any statement that
-  wants to act on "rows in backoff" therefore has to separate them
-  arithmetically: a lease is written as `now + leaseSeconds` and only gets
-  closer, so anything strictly further out cannot be one.
-  `clearDeepTransientBackoff` is the only such statement today and section 9 of
-  the gate is the only thing that executes it. **Test that boundary inside one
-  transaction.** `now()` is the transaction timestamp, so a fixture seeded in
-  one call and cleared in the next is already past the boundary by the time it
-  is compared, and relaxing the `>` to `>=` measures green: the check passes on
-  elapsed time rather than on the operator. That mutation survived until the
-  seed and the statement were put in the same `BEGIN`.
+- **The pool bounds every statement, and that bound is what stops a report hanging for ever.** [Full entry](docs/GOTCHAS.md#the-statement-timeout-and-the-pool)
 
-  **Anything that needs no database belongs in vitest instead, and several
-  guards now live there.** `dropbox-sync-sql.ts` holds the SQL fragments the suite
-  has to be able to render: every expression about time (`DB_NOW_NAIVE`,
-  `DB_NOW_EPOCH_MS`, `epochMs`, `retryAfterFromDbNow`) and `reportIsBehind`,
-  which is not a time expression but is the one predicate deciding what reaches
-  the client and appears in three statements; `dropbox-sync-sql.test.ts` renders each one
-  through drizzle's real `PgDialect` and pins the exact statement text and
-  parameters. `dropbox-sync-store-sql-shape.test.ts` is a source scan proving
-  the store never assigns `retry_after` from a value this process computed, in
-  object-literal form or in raw SQL. That second one exists because the hole is
-  real and was measured: restoring `retryAfter: new Date(Date.now() + ms)` in
-  the store passes `typecheck` and the entire api-server suite, and only the
-  manual gate caught it.
+- **A failure the runner cannot NAME is now retried rather than ended, and the cap is what bounds it.** [Full entry](docs/GOTCHAS.md#an-unnamed-runner-failure-is-retried)
 
-  **One writer of `retry_after` deliberately stays hand-rolled.**
-  `recordPermanentFailure` spaces its retries by a multiple of a column
-  (`5 * (permanent_failures + 1)` minutes), so there is no JS number for
-  `retryAfterFromDbNow` to take. It uses `DB_NOW_NAIVE` inline, which is the
-  same anchor, and both the gate and the source scan accept that spelling on
-  purpose. Do not "fix" it into the helper.
-
-  **It cannot see the driver, and that is where the sweeper actually broke.**
-  The gate talks to PGlite through PGlite's own client, so it measures what
-  Postgres computes and never what `pg` under drizzle hands back. Its section 7
-  is titled "the timezone boundary, which is where the driver bites" and still
-  passed throughout the day production delivered nothing. That layer is covered
-  by `src/lib/drizzle-raw-sql-types.test.ts` in the normal suite instead. When
-  adding a guarantee here, ask first whether it needs a database at all: a check
-  that does not is worth far more in vitest than in a gate nobody runs.
-
-  **Its section 3 does not prove the concurrency case**, and says so in its own
-  comment. PGlite is a single embedded backend, so the interleaving that the
-  `ON CONFLICT` guard defends against is out of reach; only the clause is
-  isolated. An earlier version of that section claimed to reproduce the race and
-  was running a hand-written stand-in to do it.
-
-  **It also carries the guarantees that have nothing to do with Dropbox**, in
-  sections 10, 11 and 14, and they are here for the same reason everything else
-  is: this is the only file in the repository that runs SQL against the real
-  schema.
-
-  Section 14 is the orphan sweep's keep set, and it is the only thing that runs
-  those three statements against Postgres. `orphan-artifact-sweep-sql.test.ts`
-  pins their TEXT through the real dialect and needs no database, which is where
-  most of that value lives; what only this section can answer is what
-  `regexp_replace` RETURNS, and what the cascade does. Deleting a report is what
-  removes the rows whose paths were the only pointers to a directory, and
-  nothing under `pnpm test` can watch that happen. It carries a control that
-  drops the pattern's `$` anchor, because an unanchored version strips the
-  first path segment instead of the last: every keep-set entry then collapses
-  towards the root, the next pass finds nothing in it, and every live report
-  directory is reclaimed. Its fixture also stores a candidate's thumbnail in a
-  DIFFERENT directory from its full frame, which nothing in the product does;
-  with both under one directory the thumbnail assertion passes on a statement
-  that selected `path` twice.
-
-  Section 11 is the frame picker's claim, its row lock and its two stamps. A
-  joined multi-table statement with `FOR UPDATE` and a conditional update is the
-  exact shape that has gone wrong here three times through a green suite, and a
-  recording fake can only ever say which statement was asked for. Its drift
-  fragments are searched in `frame-candidates.ts` ALONE rather than in the
-  shared haystack the Dropbox fragments use, and that is not tidiness: the
-  report-scope expression it checks also appears six times in `reports.ts`,
-  so against the shared pile, deleting the scope clause that carries the
-  picker's whole authorization left the section green. Deleting a
-  report removes its findings, its job row and its Dropbox tracking row entirely
-  through foreign keys, so `DELETE /reports/:id` issues one DELETE and that
-  statement names only `reports`. It reads `findings` separately beforehand, for
-  the screenshot paths, and never names `report_jobs` or `report_dropbox_syncs`
-  at all. Nothing under `pnpm test` can observe the cascade. The
-  same section pins the opposite rule in the other direction: `reports.project_id`
-  is RESTRICT, so deleting a PROJECT that still has reports is refused rather
-  than cascaded, and the check reads the constraint NAME out of the error,
-  because `report_jobs.project_id` is RESTRICT too and a refusal from that one
-  would look identical.
-
-  PGlite is deliberately not a repo dependency, because `pnpm add` rewrites
-  `pnpm-workspace.yaml` wholesale. **Do not `npm install` it here** either: the
-  root `preinstall` hook blocks npm and deletes lockfiles first. Install it
-  somewhere else on the machine and point the gate at it:
-
-  ```
-  PGLITE_PATH=/path/to/node_modules/@electric-sql/pglite/dist/index.js \
-    node artifacts/api-server/scripts/dropbox-sync-sql-gate.mjs
-  ```
-
-  It exits 2 with a loud message when it cannot find one. Run it under
-  `TZ=America/Chicago` as well as the default: the client is in Houston, and
-  section 7 exercises the hazard that survives, which is a SQL-side one.
-  `EXTRACT(EPOCH FROM ...)` on a naive `timestamp` reads it in the SESSION
-  timezone, so the `AT TIME ZONE 'UTC'` cast inside the extraction is what
-  makes the number an instant rather than a wall clock reading. Under UTC the
-  uncast version measures identical and the section says so and skips.
-
-  That section used to be justified by node-postgres parsing a naive
-  `timestamp` with the process timezone. True of pg-types in isolation, and not
-  what happens on this path: see the `db.execute()` entry below.
-
-- **Three things reclaim disk, they run on different triggers, and the newest
-  one deletes client media.** `sweepOrphanedVideos` runs at boot after the
-  reconcile AND hourly after that (`video-sweep-boot.ts`);
-  `sweepStripDirectories` runs hourly; `sweepOrphanArtifacts`
-  (`orphan-artifact-sweep.ts`) runs at boot AND every six hours, and it is the
-  one that removes screenshot directories, stored PDFs and staged photos. A
-  screenshot cannot be regenerated once its walkthrough video is gone, so
-  everything below is load-bearing rather than defensive.
-
-  **The keep set spans THREE tables and dropping any one of them deletes live
-  pictures.** `findings.screenshot_path`; `finding_frame_candidates` (both
-  `path` and `thumb_path`), because a live report's alternate frames sit in
-  `strip_<n>` directories INSIDE its report directory, so a keep set built from
-  findings alone loses the report directory of any report whose findings all
-  have a null screenshot; and the derivable `report_manual_<id>` of every
-  surviving report, which is held by the report EXISTING rather than by anything
-  pointing into the folder, because deleting one finding deliberately leaves its
-  picture behind. The candidate query is deliberately unfiltered by `expires_at`
-  and `reclaimed_at`: an expired strip's report directory may still hold live
-  screenshots.
-
-  **Two independent guards keep it off a live pipeline, and neither is
-  redundant.** `generationInProgress` skips the whole pass while any job is
-  `queued` or `running`, which is the same question the strip sweep asks and now
-  the same function (`generation-in-progress.ts`) — a second hand-written copy
-  would drift silently in the dangerous direction. On top of that every entry
-  needs an mtime older than `ORPHAN_GRACE_MS`, one hour, because the busy answer
-  is read once at the top of a pass that then does IO. That hour is separately
-  load-bearing in two more places: the pipeline writes frames into
-  `report_<uuid>` before the transaction that inserts the rows pointing at them,
-  and `ensure-fresh-pdf.ts` renames its temp file onto the target and stamps
-  `pdf_path` in a LATER statement, so between the two a real PDF exists that no
-  row names.
-
-  **Staged photos are decided by age alone, on purpose.** Nothing ever records
-  one: multer writes it before the route runs and every exit from that route
-  unlinks it, so a process death in between is the only way one survives. Do not
-  give that population a database predicate; there is nothing to ask.
-
-  **Free disk space is reported in the LOG, not over the API, and that was a
-  decision.** `/api/healthz` is unauthenticated and has no business publishing
-  capacity numbers, and an authenticated route would be a contract change plus
-  codegen for a number no screen has anywhere to put. The level is the useful
-  part: warn under 1GB, error under 500MB, which is the size of one walkthrough.
-  The reading is taken before anything is removed and is logged even on a pass
-  skipped for generation, which is exactly when the disk is busiest.
-
-  **It is DISARMED by default and rehearses instead.** Without
-  `ORPHAN_SWEEP_DELETE` set to exactly `true` it walks all three roots, applies
-  the real keep set, logs the paths it would take, and removes nothing. Exactly
-  that string, not a truthy test, because `=false` and `=0` both satisfy a
-  truthy test and that is how a variable meant to disarm something becomes the
-  thing that armed it. The rehearsal gets its own log line and that line never
-  says "removed": a line claiming reclamation over bytes still on disk is the
-  lie `frame-strip-boot.ts` records paying for. Arming it is a dashboard change
-  on the API service, deliberately absent from `render.yaml`, which has never
-  synced and would otherwise describe a service it has never configured.
-
-  **THE KEEP SET WAS ONCE COLLAPSED TWICE, and this is the entry that exists so
-  it is not done again.** `dirExpr` strips the filename in SQL; the function it
-  feeds takes a DIRECTORY and walks up to the direct child of the root. An
-  earlier version of that function was written for a full file path and refused
-  anything fewer than two segments below the root, so it answered null for every
-  finding and the keep set protected only directories that happened to hold an
-  alternate frame, which is one level deeper. Sixty-eight tests were green over
-  it: the contract tests passed full file paths, the boot tests stub the keep set
-  entirely, and gate section 14 asserted the SQL produced a directory and then
-  never passed that directory through the contract. Both halves validated their
-  own half. The gate now pins the DEPTH each statement returns, and the walk is
-  arbitrary-depth in BOTH directions rather than fixed: one level for a finding,
-  two for an alternate frame, and three for a thumbnail that sits in its own
-  subdirectory. A contract refusing more than two would be the mirror image of
-  the defect above and would pass every other check.
-
-  **Containment is `containedIn`, imported, never reimplemented, and it cannot
-  refuse anything for this caller.** Be precise about that, because claiming
-  otherwise is how the previous card hid an unguarded writer: every candidate is
-  `path.join` of the root and a name that came from a `readdir` of that root, so
-  it is always a direct child and both sides realpath to the same place. The
-  three guards that DO refuse an escape are the name's provenance, the `lstat`
-  (not `stat`) type check, which reports a symlink as neither file nor
-  directory, and `fs.rm` not following links. The last is a property of the
-  primitive rather than of any check here.
-
-  **Test the production wiring, not the fixture's copy of it.** The filesystem
-  and database deps live in `orphan-artifact-sweep-boot.ts` and are exported for
-  exactly this reason. Measured by review: swapping the real `lstat` for `stat`,
-  and the real `fs.rm` for `fs.rmdir`, both left the whole suite green, because
-  the tests named for those guarantees got their entries from the fixture's own
-  reimplementation. Same for the predicate in `generation-in-progress.ts`:
-  rewriting its comparison so one running report reads as idle survived
-  everything, since every sweep test injects the answer.
-
-  **A file is re-stated immediately before it is removed, a directory is not.**
-  The PDF target path is deterministic and reused, so a stranded file can age
-  past the grace and then be replaced by a real render while the pass is still
-  walking; removing it on the old reading deletes a live document. A directory
-  cannot come back to life that way, because the pipeline mints a fresh
-  `report_<uuid>` per run and never reuses one.
-
-  **A stored path outside the swept root is an ERROR in the log, not a silent
-  absence.** Contributing nothing to the keep set is the same thing as licensing
-  the sweep to delete whatever it finds, and the likely cause is `DATA_DIR`
-  respelled to an alias of the same volume: the rows keep the old prefix while
-  enumeration through the new alias finds the same live files. The keep set is
-  lexical and containment is realpath, so the two cannot be reconciled in code;
-  saying so out loud is the fix.
-
-- **The pool bounds every statement, and that bound is what stops a report
-  hanging for ever.** `lib/db/src/index.ts` sets `statement_timeout` to 30
-  seconds and nothing else, and `pg` puts it in the STARTUP packet, so Postgres
-  enforces it for the whole life of every connection rather than a client timer
-  expiring while the server works on. It travels in the startup packet, so a
-  connection pooler placed in front of Postgres would have to accept it as a
-  startup parameter or refuse every connection at handshake.
-
-  **Why it is load-bearing rather than hygiene.** The report runner's
-  concurrency is one, and a process waiting on a query is perfectly able to
-  write its own heartbeat, so a wedged statement leaves a `running` row that
-  looks alive to the watchdog while every report queued behind it waits
-  indefinitely. Gemini was already bounded, so before this every remaining
-  stall in a run lived in a statement. Four comments across three files
-  described that hazard and worked around it rather than fixing it, in
-  `job-runner.ts`, `job-watchdog-boot.ts` and `dropbox-sync-runner.ts`. All four
-  are corrected now, and a review pass rather than a grep is what found them,
-  which is worth knowing before the next change to this pool.
-
-  **The number is derived, and a test pins the derivation rather than a
-  comment.** `HEARTBEAT_STALE_AFTER_MS` is 90 seconds, so 30 leaves at most two
-  of the six allowed misses spendable by one statement; the heaviest statement
-  MEASURED is the orphan sweep's candidate keep set, one DISTINCT scan of the
-  largest table, at 3.31ms against real production data, so the bound sits
-  thousands of times above legitimate work (the list endpoints are unpaginated
-  and are what will actually grow, at 0.25ms today; this bound is not a
-  substitute for paginating them); and `FFMPEG_TIMEOUT_MS` answers the same question about a
-  subprocess with the same number. `src/lib/database-bounds.test.ts` asserts all
-  three, and it lives in the api-server because `@workspace/db` is a dependency
-  of that package and cannot import the heartbeat's constants to check itself.
-
-  **A statement the database aborts must not be terminal ON THE ATTEMPT IT
-  FIRES, and the cap is still the cap.** Written unqualified first, and a
-  reviewer read it as a promise that such a failure never reaches `failed`,
-  which would mean retrying a persistent database fault for ever. What it means
-  is that the bound must not SKIP the retry: `failed` deletes the walkthrough
-  and there is no retry control anywhere in the UI, so treating a bound as an
-  ordinary failure trades a hang for a 500MB re-upload from a jobsite. At
-  `MAX_REPORT_JOB_ATTEMPTS` it does go terminal, exactly as the Gemini deadline
-  does, and it keeps its file there because it is a failure with a name. `retryable-run-failure.ts` recognises SQLSTATE `57014` and the Gemini
-  deadline through ONE predicate, because the answer is identical for both:
-  requeue, keep the video, spend one attempt. It reads the code
-  through `cause`, because **drizzle wraps the driver error** and the top-level
-  `code` is undefined; a classifier reading the top level silently deletes the
-  video. It walks a bounded depth, since a `cause` chain can be cyclic.
-
-  **Two neighbouring bounds were considered and REJECTED, and that is the most
-  useful part of this entry.** A failure this runner cannot RECOGNISE is
-  terminal, and terminal deletes the walkthrough, so a bound whose failure
-  carries no code is worse than the hang it replaces.
-
-  `idle_in_transaction_session_timeout` would bound the gap between two
-  statements of one transaction. Three routes in `reports.ts` do filesystem and
-  sharp work in that gap while holding `FOR UPDATE`: turning a screenshot,
-  restoring the original, adopting a chosen frame. Measured, that work is
-  15.7ms and 78.2ms, so a 30 second bound has nothing to catch. Against that,
-  when it fires Postgres TERMINATES the session, and a checked-out pool client
-  has no `error` listener attached, so `emit("error")` throws with no
-  `uncaughtException` handler anywhere in the api-server: the process dies,
-  taking every in-flight request with it.
-
-  `keepAlive` would turn a peer that died mid-query into an error rather than a
-  wait. `pg` raises a bare `Error("Connection terminated unexpectedly")` with no
-  code there, so the failover becomes an unrecognised failure, which is
-  terminal, which deletes the upload. Today it hangs and the upload survives.
-  Its stated benefit was also wrong: `keepAliveInitialDelayMillis` maps to
-  `TCP_KEEPIDLE` alone, and probes do not run while data is unacknowledged,
-  which is exactly that state.
-
-  **The failover hang is therefore still open, deliberately.** Closing it means
-  making the terminal path keep the video rather than making the connection
-  fail faster, which is a separate change to a behaviour this file does not own.
-
-  **Why `57014` alone is safe, and the reason is specific.** A statement
-  timeout aborts the STATEMENT and leaves the session ALIVE. That matters
-  because the query builder's `transaction` runs an unguarded `ROLLBACK` in its
-  catch: on a dead session that rollback fails and REPLACES the original error
-  with a code-less one, destroying the classification and deleting the video.
-  With the session alive the rollback succeeds and the SQLSTATE survives.
-
-  **`connectionTimeoutMillis` is deliberately NOT set** for the same reason:
-  pg-pool raises a bare `Error` with no code. Note what the rest does not buy:
-  the wait for a connection is bounded only TRANSITIVELY, a transaction holds
-  its connection across several statements, and `withDbRetry` chains three
-  attempts, so a write that hits the bound every time outlives the 90 second
-  heartbeat window on its own. That outcome is safe (the row stays `running`
-  and the reclaim keeps the video), but the derivation is per statement and is
-  not a promise about a chain.
-
-  **PGlite cannot verify any of this.** Connected through the real `pg` driver
-  with the bound set, PGlite's socket server accepts the startup parameter and
-  then reports `current_setting` as `0`. A gate built on it would call the
-  bound absent on correct code, which is a false instrument rather than a
-  check. Verify against the running service instead, by reading `pg_settings`
-  on the app's own backends.
-
-  Note also that `pg` tests each value for TRUTHINESS before transmitting it, so
-  a zero or a NaN is silently not sent and the server keeps its default of no
-  limit at all. That is why these are constants rather than environment
-  variables: a bound the deployment can unset would fail open and say nothing.
-  `drizzle-kit migrate` uses its own connection from `drizzle.config.ts` and is
-  not affected by any of this, which is what keeps a long migration legal.
-
-- **A failure the runner cannot NAME is now retried rather than ended, and the
-  cap is what bounds it.** The requeue used to require recognising the error,
-  and that was the wrong shape rather than the wrong list: Gemini's data
-  failures are `new Error("Empty response from Gemini")` and a dead connection
-  is `new Error("Connection terminated unexpectedly")`, both plain errors with
-  no code. So a blip went terminal on attempt ONE, spending no retry, and
-  terminal deletes a 500MB walkthrough with no retry control in the product.
-
-  **NEITHER TERMINAL WRITER OVERWRITES A RUN THAT ALREADY COMMITTED A REPORT**,
-  and that clause is what stops the broadening producing duplicates. The
-  pipeline stamps `report_id` inside the transaction that inserts the report and
-  then keeps working, and a database error after that commit reaches the
-  runner's catch with a complete report already on the row. `renderOnce`
-  catches everything from the render itself and falls back to the stored file,
-  so what is left uncaught is a failed SELECT in `readPdfState`: a narrow
-  population, with a consequence that is not. Retrying there would build a
-  second report for one walkthrough and charge the analysis twice. It is a
-  clause on the update rather than a read, because a separate SELECT is its own
-  race.
-
-  Under the cap the requeue refuses the row and the existing miss path leaves it
-  `running` for the reconcile to promote. **At the cap there is no requeue, and
-  the failure write refuses it too** — but it does NOT leave the row `running`,
-  and that difference is the load-bearing part. It writes `succeeded` itself, in
-  the same statement pair, because the guard's refusal IS the knowledge that a
-  report exists. This is the reconcile's own policy applied about 105 seconds
-  earlier by the one process that cannot be wrong about it.
-
-  **Leaving it `running` was built first and was worse, measured rather than
-  argued.** `generationInProgress` counts `queued` and `running` and both disk
-  reclaimers gate on it, so a stuck row disarms the orphan sweep and the strip
-  sweep rather than delaying them; `sweepOrphanedVideos` keeps the same status
-  pair, so the row protects its own 500MB walkthrough and
-  `KEPT_VIDEO_CEILING_MS` does not bound that case, because that ceiling assumes
-  the row has LEFT `queued` and `running`; `ACTIVE_JOB_STATUSES` refuses to
-  delete the jobsite; and `DELETE /api/jobs/:jobId` takes only a `failed` row,
-  so the PM gets a frozen card they cannot dismiss. The watchdog logs a failed
-  pass and does not retry it, so a promotion that never lands makes every one of
-  those permanent. One promotion statement answers both ways a failure write can
-  miss, because promoting requires the row to be ours AND to carry a report, so
-  a run that lost its row falls through to the throw and keeps its walkthrough.
-
-  It is logged at **warn with no Sentry event**, matching the requeue branch
-  rather than the finalize catch: the mechanism worked, and an alert firing on
-  correct behaviour is how the real `job_finalize` case stops being read.
-
-  **Both terminal WHEREs are pinned WHOLE, through the real dialect, and that is
-  a correction rather than a preference.** Three mutations passed a `toMatch`
-  pair asserting the null test's presence and direction: `or` in place of `and`,
-  which stamps `failed` over every row in the table whose report id is null
-  including other PMs' queued uploads; dropping the run guard outright, which
-  reopens the deploy race; and collapsing the thrown message. The hole opened
-  because both arms once shared ONE `ownedByThisRun(job)` expression, so the
-  success write's full-text assertion transitively covered the failure write
-  too. Splitting that expression to add one clause left the failure arm pinned
-  by nothing. **A shared expression carries its assertions with it; a copy does
-  not.**
-
-  **No CHECK constraint enforces the invariant**, so it holds because two
-  writers agree rather than because the database refuses. That is a follow-up
-  and the sequencing is the reason: a constraint landing before the new image is
-  serving would make an old-image write raise instead of succeed, which is the
-  migration window under Deploys.
-
-  **The legacy population is EMPTY, measured rather than assumed.** Rows written
-  before this guard could carry `failed` beside a real report id, so the obvious
-  reading is that a repair has to precede the constraint. Counted against
-  production on 2026-08-27: zero such rows, out of seven job rows in total,
-  because deleting a report cascades its job row and the QA reports are deleted
-  every time. So that follow-up is the constraint alone. Re-count before
-  writing the migration rather than trusting this line: it is a dated snapshot,
-  and one such row appearing turns one card back into two.
-
-  **The budget is four attempts and the wait between them DOUBLES, and both
-  halves of that are load-bearing.** It was two attempts spaced by one flat
-  minute, so the whole budget spanned about ninety seconds and a report that met
-  a slow database spent all of it inside one incident.
-
-  Be precise about which incident, because the obvious one is not the one that
-  bites and it decides what a test has to drive. A database that is GONE cannot
-  spend this budget at all: `attempts` is incremented by the CLAIM, which is a
-  write, so the claim throws and the row stays `queued`; and the runner's own
-  requeue is a write too, so a failed one leaves the row `running` for the
-  reclaim to collect once the database is back. One clean outage costs one
-  attempt and always did survive. What burns the budget is a database that is UP
-  AND SLOW, where statements reach the pool's 30 second bound and the requeue
-  write succeeds, and recurrence, where two unrelated blips are two attempts.
-
-  The FIRST wait is still exactly `RETRY_BACKOFF_MS`, which is what the
-  abandoned-transfer argument sized, so the analysis-deadline path is untouched.
-  One longer flat wait was rejected for charging that common path for a window
-  only repeated failure needs, and a second delay chosen by what failed was
-  rejected on the same ground as the requeue condition itself: the populations
-  are not mechanically distinguishable, so the branch is a guess.
-
-  **Raising the cap is not free, and the growth is what pays for it.** The
-  reclaim's requeue argues that a video large enough to exhaust the instance
-  gets one process death per attempt, so the cap is also a count of crashes. The
-  boots are now spaced one, two and four minutes apart rather than a flat
-  minute, so each buys more healthy throughput than the old bound relied on. Three
-  costs land elsewhere and are real, and the first two belong on the same clock.
-  The WAITS total about seven minutes rather than one, which is NOT the time to
-  failure: each start can also burn `ANALYSIS_TIMEOUT_MS`, so a report failing on
-  the analysis-deadline path every time takes roughly forty seven minutes to say
-  so where it took about twenty one, and up to forty of those minutes occupy the
-  single worker rather than releasing it. It can spend four analyses rather than
-  two, and each abandoned attempt is still billed. Third, an expired upload keeps
-  transferring, so four starts can hold four abandoned transfers instead of two;
-  [docs/adr/0001-deployment-architecture.md](./docs/adr/0001-deployment-architecture.md)
-  carries the measured bound and why the growth makes each individual overlap
-  less likely even as the possible count rises.
-
-  **Both requeue sites ask `retryDelayMs` with the ROW's attempt count, and each
-  is pinned separately.** With only a first-attempt case covered, hard-coding a
-  `1` at either site measures green, because the base is exactly what a first
-  attempt is supposed to get. A fixture built out of `MAX_REPORT_JOB_ATTEMPTS`
-  has the same problem in the other direction: it moves with the cap and stops
-  measuring the wait it was written for.
-
-  **At the cap the file goes, unless the failure has a name.** A deadline or a
-  statement bound keeps its upload, because both are ways the last attempt dies
-  unfairly. Anything unnamed is discarded, and the case that decides it is a run
-  that failed because the DISK was full: holding its 500MB is exactly wrong
-  then. A version that kept the file at the cap regardless was built first and
-  was worse on that case.
-
-  That is a claim about this DECISION, not about the file's fate, and there is a
-  third outcome the dichotomy does not cover: a run that already committed a
-  report is not recorded as failed at the cap at all. Its failure write is
-  refused, the promotion above records `succeeded`, and the discard decision is
-  reached with the outcome the run actually had.
-
-  **The reclaimer runs hourly now, not only at boot** (`video-sweep-boot.ts`),
-  and the claim it replaces was false. A comment promised reclamation "within
-  `VIDEO_SWEEP_GRACE_MS`"; the grace only stops a pass deleting a file younger
-  than an hour, so with the pass running at boot alone what actually bounded a
-  kept video was the next deploy. Read such a bound as interval PLUS grace, and
-  check that something schedules the interval.
-
-  **Its keep set is `queued` + `running`, and both directions are pinned now.**
-  Adding `failed` makes every kept file permanent; dropping `queued` deletes a
-  live upload out from under a waiting job. Measured before the guard existed:
-  each mutation passed all 1876 api-server tests, because the sweep's fixtures
-  feed the recording fake and never look at the WHERE. The rendered SQL is
-  asserted instead.
-
-  **`startVideoSweep` is armed BEFORE the boot chain, and that placement is
-  load-bearing.** Inside the reconcile's `.then()` a rejection took the `.catch`
-  and the timer was never started, silently restoring boot-only reclamation.
-  It is registered in `boot-wiring.test.ts`'s `REQUIRED` list, which is where a
-  new background mechanism belongs.
-
-  **That scan strips comments first, and it did not always.** A commented-out
-  call read identically to a live one, so `// startVideoSweep();` passed all
-  1876 tests and typecheck over a build where the mechanism never started, and
-  a commit in this branch's own history shipped exactly that. Deleting the call
-  outright WAS caught, which is what made the hole hard to notice.
-
-  **Three client-side bounds have now been built and removed here**, each
-  because its failure was worse than the wait: `idle_in_transaction_session_timeout`
-  kills the process, `keepAlive` does not fire on a socket with data
-  outstanding, and `query_timeout` returns a client with an abandoned in-flight
-  query to the shared pool, because the query builder releases a transaction's
-  client without an error and pg-pool destroys only on one. The failover hang
-  is still open, and closing it means changing how a transaction releases.
-
-- **`db.execute()` returns every date and timestamp as a STRING, not a `Date`,
-  and a cast will not save you.** drizzle's node-postgres driver replaces
-  `types.getTypeParser` on the config it hands to `pg`, and for `date`,
-  `timestamp`, `timestamptz` and `interval` its replacement returns the raw
-  text; drizzle's own column mappers convert afterwards, and raw SQL has no
-  column mappers. So `row["updated_at"] as Date` compiles, ships, and throws
-  `getTime is not a function` on first use. It did: the Dropbox sweeper crashed
-  on every tick for a day and delivered nothing, while the type checker, the
-  full suite and the PGlite gate were all green, because the failure is in a
-  layer none of them touch.
-
-  Two consequences worth carrying:
-  - **Send numbers across, not instants.** The sweeper's statements select
-    `EXTRACT(EPOCH FROM (col AT TIME ZONE 'UTC')) * 1000` and convert through
-    `dropbox-sync-row.ts`, which throws rather than yielding an Invalid Date.
-    An Invalid Date is the dangerous outcome here: it answers `getTime()` with
-    NaN, every comparison against NaN is false, and the sweeper would then find
-    nothing eligible for ever with no error at all. The `AT TIME ZONE 'UTC'`
-    inside is still load-bearing, because `EXTRACT` on a naive `timestamp`
-    reads it in the session timezone.
-  - **Anything a raw statement maps belongs in a module the suite can import.**
-    Nothing under `pnpm run test` imports `dropbox-sync-store.ts`, so while the
-    mapping lived inside it, restoring the cast left all 900 api-server tests
-    green. `src/lib/drizzle-raw-sql-types.test.ts` pins the driver behaviour
-    itself against a stub client, so a drizzle bump that changes it goes red.
+- **`db.execute()` returns every date and timestamp as a STRING, not a `Date`, and a cast will not save you.** [Full entry](docs/GOTCHAS.md#db-execute-returns-strings)
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
+
 - **The video upload is bounded only by the SDK, and nothing in CI checks that.**
   `gemini.ts` hands `ai.files.upload` the file _path_ rather than bytes, because
   `@google/genai` 2.6.0 chunk-reads a string path (`fs.open` + 8MB
@@ -1179,6 +398,7 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   clear a red suite, without that read, throws the guarantee away. Passing `mimeType` explicitly is also
   required, not defensive: multer's `dest:` writes extensionless filenames, so
   the SDK's inference returns undefined and the upload throws.
+
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.
 

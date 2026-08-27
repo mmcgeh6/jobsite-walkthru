@@ -39,6 +39,7 @@ import {
   listTracked,
   report,
   RULES,
+  SIZE_CEILINGS,
   scan,
   SELF,
   shouldScan,
@@ -1500,6 +1501,60 @@ describe("review-tool-attribution: the credit written into a sentence", () => {
     const line = "# keep CodeRabbit scoped to review findings";
     expect(patternRulesFor("a.md", line)).toContain("review-tool-attribution");
     expect(violationsIn(".coderabbit.yaml", line)).toEqual([]);
+  });
+});
+
+describe("size-ceiling: a file that is read in full must stay small", () => {
+  it("ships a ceiling for the file every session reads", () => {
+    // If this entry ever disappears, the file it protects can grow without limit
+    // again and nothing goes red. A sibling repository was measured clean, shipped
+    // without a ceiling, and was back to 21 violations eight days later.
+    expect(SIZE_CEILINGS.has("CLAUDE.md")).toBe(true);
+  });
+
+  it("reports the file when it is over, with the numbers in the message", () => {
+    const ceiling = SIZE_CEILINGS.get("CLAUDE.md")!;
+    const over = "x".repeat(ceiling.maxChars + 1);
+    const result = scan(["CLAUDE.md"], () => over);
+    const found = result.violations.filter((v) => v.rule === "size-ceiling");
+    expect(found).toHaveLength(1);
+    // The excerpt has to carry both numbers. A finding that says only "too long"
+    // cannot be acted on without going and measuring the file by hand.
+    expect(found[0].excerpt).toMatch(/chars against a ceiling of/);
+    expect(found[0].message).toMatch(/read in full/);
+  });
+
+  it("leaves the file alone when it is under", () => {
+    const ceiling = SIZE_CEILINGS.get("CLAUDE.md")!;
+    const result = scan(["CLAUDE.md"], () => "x".repeat(ceiling.maxChars - 1));
+    expect(result.violations.filter((v) => v.rule === "size-ceiling")).toEqual(
+      [],
+    );
+  });
+
+  it("FAILS when a ceilinged file is tracked but never read", () => {
+    // The half that matters. The likeliest reason a tracked file is skipped is that
+    // it grew past the byte cap, which is exactly what the ceiling is for, so a run
+    // that reports clean there would be deleting its own most useful finding.
+    const result = scan(["CLAUDE.md"], () => {
+      const err = new Error("gone") as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    });
+    const found = result.violations.filter(
+      (v) => v.rule === "size-ceiling-unmeasured",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].message).toMatch(/never read it/);
+  });
+
+  it("reports a ceiling through the same list as every other finding", () => {
+    // Not a list of its own. A separate list needs its own term in the exit
+    // condition, and a mutation deleting that term printed the finding and then
+    // reported the run clean. One list means there is no term to forget.
+    const ceiling = SIZE_CEILINGS.get("CLAUDE.md")!;
+    const result = scan(["CLAUDE.md"], () => "x".repeat(ceiling.maxChars + 1));
+    expect(result.violations.some((v) => v.rule === "size-ceiling")).toBe(true);
   });
 });
 
