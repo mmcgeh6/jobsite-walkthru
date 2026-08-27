@@ -135,13 +135,20 @@ export const RETRY_BACKOFF_MS = 60_000;
  * `attempts` of 40 asks for 2^39 minutes, which lands `not_before` past the
  * year 3000 and strands the row `queued` for ever.
  *
- * ONLY `NaN` needs naming, and an earlier version of this comment claimed more.
- * With the clamp on the OUTPUT, `Infinity` never reaches `new Date`: it comes
- * out of `Math.min` as the ceiling, which is the right answer for it. `NaN` is
- * the one value arithmetic carries all the way through, so it is the one caught
- * by name. Catching both together was worse than wrong, it was backwards: it
- * sent `Infinity` to the FLOOR, so the largest input asked for the shortest
- * wait while `1e308` asked for the longest.
+ * ANYTHING THAT IS NOT A USABLE FINITE NUMBER TAKES THE BASE. `NaN`, but also
+ * `undefined`, `null`, a string and a bigint, because the signature says
+ * `number` and the reason this guard exists at all is a caller that has not
+ * read the signature. `Number.isFinite` is the test rather than
+ * `Number.isNaN`, and the difference is the whole finding: `Number.isNaN` is
+ * true only for `NaN` itself, so `undefined` walks past it into `Math.floor`
+ * and comes out `NaN` anyway. That version was measured and it was a
+ * regression, not a tightening.
+ *
+ * `+Infinity` is the one exception and it is answered FIRST, before any
+ * arithmetic. It takes the ceiling, because it is the only invalid input where
+ * the base would read as a bug: the largest input asking for the shortest wait,
+ * while a merely enormous `1e308` asks for the longest. Answering it before the
+ * arithmetic is also what keeps a bigint from throwing on its way through.
  *
  * THE UPPER CLAMP IS ON THE WAIT, NOT ON THE ATTEMPT, and that distinction is
  * the whole value of it. Bounding the input by `MAX_REPORT_JOB_ATTEMPTS` reads
@@ -173,9 +180,10 @@ export const RETRY_BACKOFF_MS = 60_000;
 export const MAX_RETRY_DELAY_MS = 240_000;
 
 export function retryDelayMs(attempts: number): number {
-  const completed = Number.isNaN(attempts)
-    ? 1
-    : Math.max(1, Math.floor(attempts));
+  if (attempts === Infinity) return MAX_RETRY_DELAY_MS;
+  const completed = Number.isFinite(attempts)
+    ? Math.max(1, Math.floor(attempts))
+    : 1;
   return Math.min(MAX_RETRY_DELAY_MS, RETRY_BACKOFF_MS * 2 ** (completed - 1));
 }
 

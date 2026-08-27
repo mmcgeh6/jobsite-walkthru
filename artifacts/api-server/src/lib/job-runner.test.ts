@@ -1519,6 +1519,17 @@ describe("the wait a requeued job serves", () => {
     expect(retryDelayMs(Infinity)).toBe(MAX_RETRY_DELAY_MS);
     expect(retryDelayMs(-Infinity)).toBe(RETRY_BACKOFF_MS);
     expect(retryDelayMs(NaN)).toBe(RETRY_BACKOFF_MS);
+
+    // NOT A NUMBER AT ALL, which is what the signature cannot enforce on a
+    // caller that ignores it. An earlier guard used `Number.isNaN`, which is
+    // true only for `NaN` itself, so `undefined` walked past it into the
+    // arithmetic and came out `NaN` regardless. A bigint is here because it
+    // would THROW inside `Math.floor` rather than returning anything.
+    for (const notANumber of [undefined, null, "3", {}, [], 3n]) {
+      expect(retryDelayMs(notANumber as unknown as number)).toBe(
+        RETRY_BACKOFF_MS,
+      );
+    }
   });
 
   /**
