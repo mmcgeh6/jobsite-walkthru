@@ -57,7 +57,7 @@ describe("isClientFaultError", () => {
 
 /** Response contract of the handler itself, at the seam this card wired
  * Sentry into: 400s for client faults, a fixed generic 500 for the rest,
- * and the headersSent hand-off untouched. (coderabbit) */
+ * and the headersSent hand-off untouched. */
 describe("errorHandler responses", () => {
   it("answers an oversized video with a 400, not a 500", () => {
     const { req, res, resSpies, next } = fakeReqRes();

@@ -212,7 +212,7 @@ vi.mock("@workspace/db", () => {
   // Echoed back from what the route actually inserted, never hardcoded. Postgres
   // returns the row it wrote, so a fixed value here would let the unowned case
   // answer created_by: 3 with created_by_name: null and no test would notice the
-  // response contradicting itself. (CodeRabbit, PR #28.)
+  // response contradicting itself.
   //
   // Two insert shapes reach this: a project (name only) and a report (has
   // summary). createdAt is real, because the response mapper calls

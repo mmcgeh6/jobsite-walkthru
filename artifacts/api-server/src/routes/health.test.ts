@@ -14,7 +14,7 @@ vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 // where requireAuth is applied, so moving health behind it would leave a
 // direct-mount test green while /api/version started answering 401 in
 // production. The property under test is "reachable without a session", and
-// only the real mount can show that. (review: codex)
+// only the real mount can show that.
 const { default: apiRouter } = await import("./index");
 const app = express();
 app.use("/api", apiRouter);
@@ -67,7 +67,7 @@ describe("GET /version", () => {
   // real leak puts `postgres://user:pass@host` in the body, not the name of the
   // variable it came from. Two reviewers reached that independently, one adding
   // that the assertion had no reachable input at all once the key set was
-  // pinned. (review: testing + maintainability specialists)
+  // pinned.
   it("echoes no environment VALUE, not merely no variable name", async () => {
     const canary = "postgres://u:p@canary-host:5432/db";
     vi.stubEnv("DATABASE_URL", canary);
@@ -88,7 +88,7 @@ describe("GET /version", () => {
 // is unset there and the value is always "unknown"; and nothing at the route
 // level covered the module's central property, that the start time resolves
 // ONCE at import. A per-request clock, which the module comment explicitly
-// calls wrong, passed. (review: testing specialist, proven by mutation)
+// calls wrong, passed.
 describe("GET /api/version serves the shared, once-resolved stamp", () => {
   afterEach(() => {
     vi.unstubAllEnvs();

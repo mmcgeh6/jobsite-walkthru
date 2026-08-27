@@ -342,7 +342,7 @@ describe("a condition cannot be nullified either", () => {
   // text as a SUBSTRING still accepted
   // `github.ref == 'refs/heads/main' || true`, which contains it and is always
   // true. Three review passes landed on this one rule and the first two fixes
-  // were both too weak. The whole expression has to match. (review: codex)
+  // were both too weak. The whole expression has to match.
   it.each([[" || true"], [" || github.event_name == 'workflow_dispatch'"]])(
     "refuses the deploy guard with%s appended",
     (suffix) => {
@@ -384,7 +384,7 @@ describe("a secret declared workflow-wide reaches every job", () => {
   // The same bypass as the job-level one, ONE LEVEL FURTHER UP. Workflow-level
   // `env` is inherited by every job and lives outside every job object, so
   // scanning jobs alone could not see it, and one block at the top would hand
-  // the hosting key to the job that can write here. (review: codex)
+  // the hosting key to the job that can write here.
   it("refuses the hosting key declared at workflow level", () => {
     const broken = mutate(
       "permissions:\n  contents: read\njobs:",
@@ -470,7 +470,6 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
   // `refs/heads/main`, and `needs.deploy.result == 'skipped'` contains
   // `skipped`. The branch guard is the worse one, because it is the only thing
   // between a manual run on a feature branch and a production release.
-  // (review: adversarial pass)
   it("refuses an INVERTED branch guard on the deploy job", () => {
     const broken = mutate(
       "github.ref == 'refs/heads/main'\n    permissions:\n      contents: read",
@@ -501,7 +500,7 @@ describe("a condition cannot satisfy the rule by inverting it", () => {
       "needs.deploy.result   !=   'skipped'",
     );
     // A no-op replace would make this pass vacuously, which is the same trap
-    // already guarded against in the fixtures above. (review: CodeRabbit)
+    // already guarded against in the fixtures above.
     expect(respaced).not.toBe(SOUND);
     expect(rules(respaced)).not.toContain(
       "the tag job runs only after a real deploy on the default branch",
@@ -747,7 +746,6 @@ describe("the step that refuses a superseded commit", () => {
   // `!== undefined` rather than `=== true`, and nothing proved that was
   // deliberate: tightening either one to a literal comparison left the whole
   // suite green, while `continue-on-error: ${{ ... }}` would then walk past it.
-  // (review: testing, by mutation)
   it.each([
     ["continue-on-error", "nothing makes a required step optional"],
     ["if", "nothing makes a required step optional"],

@@ -111,7 +111,7 @@ function strings(value: unknown, out: string[] = []): string[] {
  * `refs/heads/main`, so the check that exists to require the guard was
  * satisfied by the expression that INVERTS it. Same for the skipped guard.
  * Comparing normalised text against the exact expected expression is what
- * closes that. (review: adversarial pass)
+ * closes that.
  */
 function tight(expression: unknown): string {
   return String(expression ?? "").replace(/\s+/g, "");
@@ -124,13 +124,13 @@ function tight(expression: unknown): string {
  * the two spellings an earlier version knew, and `${{ toJSON(secrets) }}`
  * evaluates to every secret at once while matching neither. Requiring the
  * expression delimiter alongside the word is what keeps the looser match from
- * firing on prose that merely contains it. (review: codex)
+ * firing on prose that merely contains it.
  */
 function referencesSecrets(text: string): boolean {
   // CASE-INSENSITIVE. Actions context names, expression functions and string
   // comparisons are all case-insensitive, so `${{ toJSON(SECRETS) }}` and
   // `${{ Secrets.X }}` evaluate exactly like the lower-case spellings while a
-  // case-sensitive pattern reports clean. (review: CodeRabbit)
+  // case-sensitive pattern reports clean.
   return text.includes("${{") && /\bsecrets\b/i.test(text);
 }
 
@@ -183,7 +183,7 @@ export function checkWorkflow(source: string): {
   // job object, so scanning jobs alone missed it entirely. One `env:` block at
   // the top would hand the hosting key to the job that can write here, with
   // the gate reporting nothing. This is the same bypass as the job-level one
-  // found a commit earlier, one level further up. (review: codex)
+  // found a commit earlier, one level further up.
   const workflowEnv = (parsed as { env?: unknown } | null)?.env;
   if (strings(workflowEnv).some((text) => text.includes(HOSTING_SECRET))) {
     add(
@@ -211,7 +211,7 @@ export function checkWorkflow(source: string): {
     // `steps`, so a scan of `steps` alone accepted the exact arrangement this
     // file exists to refuse. Proven before it was fixed: a workflow with the
     // hosting key in `jobs.tag.env` and `contents: write` on that same job
-    // returned zero failures. (review: CodeRabbit)
+    // returned zero failures.
     const holdsHostingKey = strings(job).some((text) =>
       text.includes(HOSTING_SECRET),
     );
@@ -233,7 +233,7 @@ export function checkWorkflow(source: string): {
     // run and the build. The deploy job's own comment scopes the hosting key to
     // the deploy steps for exactly that reason, and the workflow-level scan
     // above refuses the same thing one level up, but nothing refused it at job
-    // level for any secret other than the hosting key. (review: security)
+    // level for any secret other than the hosting key.
     const jobEnv = (job as { env?: unknown })?.env;
     if (strings(jobEnv).some(referencesSecrets)) {
       add(
@@ -273,7 +273,7 @@ export function checkWorkflow(source: string): {
     // deploy pins the host to that ref's commit, so without this the "Run
     // workflow" button is a one-click production release of whatever branch is
     // selected. It lives in the same file as the permission split and is just
-    // as invisible to every other check. (review: CodeRabbit)
+    // as invisible to every other check.
     // EQUALS, not contains. Three passes of review landed on this same rule and
     // the first two fixes were both too weak: a substring check accepted the
     // INVERSION (`!=`), and requiring the exact text as a SUBSTRING still
@@ -343,7 +343,7 @@ export function checkWorkflow(source: string): {
     // third call pinning something else, which redeploys or re-migrates a
     // commit this guard never validated. The tag job below already refuses
     // stray commands for the same reason; leaving the two jobs asymmetric here
-    // was an omission rather than a decision. (review: codex, maintainability)
+    // was an omission rather than a decision.
     const sameDeploys =
       deployCommands.length === EXPECTED_DEPLOYS.length &&
       deployCommands.every((found, index) => found === EXPECTED_DEPLOYS[index]);
@@ -379,7 +379,6 @@ export function checkWorkflow(source: string): {
     // enough: the credential preflight held the key at step 1 while this check
     // reported at step 8, so a tampered preflight ran with the credential in
     // scope and the check that would have caught it had not happened yet.
-    // (review: CodeRabbit)
     if (selfCheckAt >= 0) {
       const early = deploySteps
         .map((step, index) =>
@@ -422,7 +421,7 @@ export function checkWorkflow(source: string): {
       // The preflight holds the hosting key and is allowed to only because its
       // command is pinned. A shell override that ignores `{0}` runs something
       // else entirely with that key in scope, before the guard, while the
-      // pinned text sits there unchanged. (review: codex)
+      // pinned text sits there unchanged.
       ["the credential preflight", preflightAt >= 0 ? [preflightAt] : []],
     ];
     for (const [what, indexes] of mustRun) {
@@ -450,7 +449,7 @@ export function checkWorkflow(source: string): {
       // reordering. Adjacency is the one the window depends on: any step
       // inserted between the answer and the deploy widens the gap in which the
       // branch can advance, and this file and CLAUDE.md both promise it is
-      // seconds. (review: codex)
+      // seconds.
       const guardAt = guardIndexes[0] as number;
       const firstDeploy = Math.min(...deployIndexes);
       if (firstDeploy !== guardAt + 1) {
@@ -481,7 +480,6 @@ export function checkWorkflow(source: string): {
       // token satisfied it with the env block deleted. The guard then gets no
       // token, answers 404 on a private repository, and exits 2 on every
       // re-run and dispatch: every deploy blocked, by a gate that was green.
-      // (review: codex, security)
       const stepEnv =
         step["env"] !== null && typeof step["env"] === "object"
           ? (step["env"] as Record<string, unknown>)
@@ -490,7 +488,7 @@ export function checkWorkflow(source: string): {
       // `github.token`, which is fine in an `if:` and is literal text in an
       // `env:` block: the guard would send `Bearer github.token`, answer 401 or
       // 404 on every run, block every re-run and send every merge down the
-      // fail-open path. (review: codex)
+      // fail-open path.
       const tokenValue = tight(stepEnv["GITHUB_TOKEN"]);
       if (tokenValue !== "${{github.token}}") {
         add(
@@ -523,13 +521,12 @@ export function checkWorkflow(source: string): {
       // `jobs.deploy.env` passed the rule above while making every comparison
       // abort. First-attempt pushes then deploy unchecked and every re-run is
       // blocked, which is the guard defeated from a scope it never read.
-      // (review: codex)
       const container = (deploy as { container?: unknown }).container;
       const inherited = [
         ["workflow", workflowEnv],
         ["the deploy job", (deploy as { env?: unknown }).env],
         // A job container's env reaches its run steps too, and is a third
-        // place none of the above reads. (review: codex)
+        // place none of the above reads.
         [
           "the deploy job's container",
           container !== null && typeof container === "object"
@@ -600,7 +597,7 @@ export function checkWorkflow(source: string): {
   // `secrets: inherit` HANDS OVER EVERY SECRET while the literal name appears
   // nowhere: a reusable-workflow job carrying it receives the hosting key and
   // can deploy with no guard in front of it, and a name search saw only the
-  // word "inherit". (review: codex)
+  // word "inherit".
   const inheritsSecrets = (job: Job): boolean => {
     const secrets = (job as { secrets?: unknown })?.secrets;
     if (secrets === "inherit") return true;
@@ -625,7 +622,7 @@ export function checkWorkflow(source: string): {
     // BY NAME OR BY THE WHOLE CONTEXT. `ALL: ${{ toJSON(secrets) }}` hands the
     // step the hosting key without the key's name appearing anywhere in it, so
     // a literal search excluded the step and it could reach the host before the
-    // guard. (review: codex)
+    // guard.
     const holders = steps
       .map((step, index) =>
         strings(step).some(
@@ -681,7 +678,6 @@ export function checkWorkflow(source: string): {
     // it. The allowance for GITHUB_TOKEN went with it: this job takes the
     // workflow token from `github.token`, which is not the secrets context at
     // all, so the correct rule is that it reaches for no secret whatsoever.
-    // (review: codex)
     if (strings(tag).some(referencesSecrets)) {
       add(
         "the tag job holds no secret at all",
@@ -691,7 +687,7 @@ export function checkWorkflow(source: string): {
     const secretRefs = strings(tag).flatMap((text) => [
       ...text.matchAll(
         // The `i` is load-bearing: `${{ SECRETS.FOO }}` evaluates, because
-        // context names are case-insensitive. (review: CodeRabbit)
+        // context names are case-insensitive.
         /secrets\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*['"]([^'"]+)['"]\s*\])/gi,
       ),
     ]);

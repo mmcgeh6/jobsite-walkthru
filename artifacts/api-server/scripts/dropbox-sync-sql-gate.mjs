@@ -1322,7 +1322,7 @@ section("8. the retry is anchored on the write, not on the caller's clock");
   // the check fails with a message about anchoring when the real cause is a
   // constant that moved. Both numbers are copies of runner constants with no
   // fragment guarding them, so say this out loud rather than letting the
-  // section quietly stop testing what it claims. (CodeRabbit)
+  // section quietly stop testing what it claims.
   check(
     "the defect arm is still meaningful: one backoff step is shorter than one attempt",
     FIRST_BACKOFF_SECONDS < ATTEMPT_SECONDS,
@@ -2232,7 +2232,7 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
   // so the section was executing a shape nothing runs while the drift check
   // above it passed on the updated fragment. The fragment and the executed copy
   // are two separate things to keep in step, which is the trap this file's own
-  // notes describe from the other direction. Raised by CodeRabbit.
+  // notes describe from the other direction.
   const findingDirs = async () =>
     (
       await q(

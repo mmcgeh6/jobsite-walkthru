@@ -36,7 +36,6 @@ export const UNKNOWN_COMMIT = "unknown";
  * variable. Since the value is served without a session, "looks vaguely like a
  * commit" is not a good enough reason to echo it. The host sets a full SHA; a
  * hand-set stub while debugging reports `unknown`, which is accurate.
- * (review: codex)
  */
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 

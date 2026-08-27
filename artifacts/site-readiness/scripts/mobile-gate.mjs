@@ -1119,7 +1119,7 @@ page.on("response", (r) => {
 // precisely the shape this gate is exposed to, since the stylesheet fetches a
 // webfont from a third party, so the collector that exists to catch the font
 // would have been blind to the font being unreachable rather than answering
-// 404. Raised by CodeRabbit.
+// 404.
 page.on("requestfailed", (req) => {
   const url = req.url();
   if (url.includes("/api/")) return;

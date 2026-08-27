@@ -712,7 +712,7 @@ describe("never writing onto the file someone might be downloading", () => {
     // would re-render the first time anybody downloads such a report, dropping
     // images the stored file still has, to correct a name that may never have
     // changed. `isFresh` still refuses the file, so it rebuilds properly once
-    // the frames are back. Raised by CodeRabbit.
+    // the frames are back.
     fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
     store = {
       pdfPath: storedPath,

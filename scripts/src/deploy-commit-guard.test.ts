@@ -192,7 +192,7 @@ async function run(
     DEPLOY_GUARD_DELAY_MS: "0",
     // Long enough to prove a deadline fires, short enough that the waiting
     // tests do not eat this package's deliberate 5s budget. At 2000 two of
-    // them measured over 2s each, which is 41% of it. (review: testing)
+    // them measured over 2s each, which is 41% of it.
     DEPLOY_GUARD_TIMEOUT_MS: "300",
   };
   for (const [key, value] of Object.entries(overrides)) {
@@ -306,7 +306,7 @@ describe("the branch does not contain the commit", () => {
   // still serving the previous head, or the branch reset back to an ancestor.
   // The second is a rollback in progress, and deploying over it re-ships what
   // was removed along with its migration, so both are refused. An earlier
-  // version deployed on `ahead` reasoning only about the first. (review: codex)
+  // version deployed on `ahead` reasoning only about the first.
   beforeEach(() => {
     fixture.state = "ahead";
     fixture.tip = TIP;
@@ -429,7 +429,7 @@ describe("telling a broken guard apart from a passing blip", () => {
   // A 403 carrying rate-limit headers with a NON-zero remaining count is a
   // permission failure, not a rate limit. Without this the `=== "0"` comparison
   // is unfalsifiable: relaxing it to `!== null` retried a plain permission 403
-  // three times and reported it as transient. (review: testing, by mutation)
+  // three times and reported it as transient.
   it("does not mistake a permission 403 for a rate limit", async () => {
     fixture.status = 403;
     fixture.headers = { "x-ratelimit-remaining": "4999" };
@@ -445,7 +445,7 @@ describe("a branch rewritten onto unrelated history", () => {
   // which every other 404 here is treated as unreadable, so a first attempt of
   // a push fell through to the fail-open path and deployed the orphaned commit.
   // That is the one verdict this guard refuses unconditionally, reached through
-  // the door meant for API failures. (review: codex)
+  // the door meant for API failures.
   beforeEach(() => {
     fixture.status = 404;
     fixture.message =
@@ -500,7 +500,7 @@ describe("bounded retries", () => {
   // The retry inside the CATCH, which is a different branch from an HTTP
   // status. Every earlier retry test drove statuses, and the two that reached
   // the catch ran with one attempt, so deleting this branch entirely left the
-  // whole suite green. (review: testing, by mutation)
+  // whole suite green.
   it("retries a request that never answered", async () => {
     fixture.hangsFirst = 1;
     const result = await run({ ...RERUN, DEPLOY_GUARD_ATTEMPTS: "2" });
@@ -714,7 +714,7 @@ describe("containment and authentication", () => {
   // `req.url` from a node server is origin-form for everything undici sends, so
   // "every recorded url is relative" was true no matter what, and it could only
   // ever inspect requests that ARRIVED: a mutant making one loopback call and
-  // one call to the real API passed it. (review: testing)
+  // one call to the real API passed it.
   it("contains no absolute url at all, so there is no host to fall back to", () => {
     const source = readFileSync(SCRIPT, "utf8");
     const withoutComments = source

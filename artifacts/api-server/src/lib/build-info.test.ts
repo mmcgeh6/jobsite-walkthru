@@ -65,7 +65,7 @@ describe("the build stamp", () => {
   // Two immediate calls can land in the same millisecond, so comparing them
   // proves nothing: a per-request `new Date()` would pass. Waiting first is
   // what separates "resolved once at import" from "resolved whenever asked",
-  // which is the whole claim the field name makes. (review: codex)
+  // which is the whole claim the field name makes.
   it("does not move while the process runs, even after time passes", async () => {
     const first = buildInfo().started_at;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -117,7 +117,7 @@ describe("observability.ts does not read the commit for itself", () => {
   // for /`tme-api@\$\{/ only, so `"tme-api@" + COMMIT` and the bare literal
   // "tme-api@unknown" both slipped through while the test name promised they
   // could not. build-info.ts owns that prefix now, so this file should not
-  // contain it at all. (review: maintainability specialist)
+  // contain it at all.
   it("never rebuilds the release string by hand, in any spelling", () => {
     expect(code).not.toContain("tme-api@");
   });
@@ -131,7 +131,7 @@ describe("observability.ts does not read the commit for itself", () => {
 // health.test.ts and observability.test.ts green EVEN WITH the variable exported
 // to a real SHA. Production would then report `unknown` for every build and every
 // error-tracker release, which is precisely the failure this endpoint exists to
-// detect. (review: testing specialist, proven by mutation)
+// detect.
 //
 // It needs a fresh module because the constants resolve once at import, so the
 // value has to be in the environment BEFORE the import happens.

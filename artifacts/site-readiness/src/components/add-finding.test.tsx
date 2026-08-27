@@ -1680,7 +1680,7 @@ describe("AddFindingSection, a photo the server refuses", () => {
     // photo goes, replaced by the file input, so without somewhere to send it
     // focus falls to <body> and a keyboard or screen reader user is dropped at
     // the top of the document having just followed the instruction they were
-    // given. Raised by CodeRabbit.
+    // given.
     expect(document.activeElement).not.toBe(document.body);
     expect(screen.getByLabelText(/photo/i)).toHaveFocus();
     // and the stale description goes with it, rather than pointing at a box

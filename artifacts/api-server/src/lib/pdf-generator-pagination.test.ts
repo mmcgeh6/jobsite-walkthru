@@ -943,7 +943,6 @@ describe("generatePdf finding headings that wrap", () => {
 
       // BOTH edges. Checking only the bottom passes a heading drawn entirely
       // ABOVE its bar, which is the same defect mirrored and just as invisible.
-      // Raised by the CodeRabbit CLI.
       const lastLine = lines[lines.length - 1];
       expect(
         lines[0],

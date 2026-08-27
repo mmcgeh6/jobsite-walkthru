@@ -302,7 +302,7 @@ export function ReportDetail() {
    * The same sentence set twice is silence the second time, and a second
    * recovery is exactly what a PM on a bad connection reaches. The
    * finding-deleted region beside this one carries the same counter for the
-   * same reason. Raised by CodeRabbit.
+   * same reason.
    */
   const refreshedCount = useRef(0);
 

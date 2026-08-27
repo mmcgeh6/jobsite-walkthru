@@ -50,7 +50,7 @@ const SCHEME_CHARS = new Set(
 const IS_LETTER = /[a-zA-Z]/;
 // Anchored to the scheme separator so a later "//…@" inside a PATH can never
 // be mistaken for credentials; greedy across "@" so a raw "@" inside a
-// password cannot leak its remainder. (coderabbit + security specialist)
+// password cannot leak its remainder.
 const USERINFO = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^/\s]*@/;
 // Relative request shapes in free text need an HTTP verb to be safely
 // distinguishable from prose ("what /then?" is prose; "GET /jobs?t=1" is a
@@ -59,7 +59,7 @@ const RELATIVE_REQUEST_IN_TEXT =
   /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\/[^\s?#]*)[?#]\S*/gi;
 // Span descriptions get a looser start-anchored variant: no verb required,
 // but the path must open the string, so a SQL description with a bare "?"
-// placeholder never matches. (coderabbit + maintainability)
+// placeholder never matches.
 const RELATIVE_REQUEST_IN_DESCRIPTION = /^((?:[A-Za-z]+ )?\/[^\s?#]*)[?#]\S*/;
 // Protocol-relative refs ("//host.tld/path?sig=…") carry signed queries too;
 // host must contain a dot so "// comment" prose is never eaten. Anchored at
@@ -160,7 +160,6 @@ export function stripUrlsInText(text: string): string {
     );
   }
   // "GET /jobs?token=abc" carries the query with no absolute URL in sight.
-  // (coderabbit)
   if (out.includes("/")) {
     out = out.replace(RELATIVE_REQUEST_IN_TEXT, "$1 $2");
   }
@@ -216,7 +215,7 @@ function scrubUrlData(data: Record<string, unknown> | undefined): void {
 }
 
 // Bounded deep walk for extra: captureException(err, { extra }) nests
-// objects/arrays the top-level string pass would skip. (coderabbit)
+// objects/arrays the top-level string pass would skip.
 function scrubStringsDeep(value: unknown, depth: number): void {
   if (depth > 4 || !value || typeof value !== "object") return;
   if (Array.isArray(value)) {
@@ -314,7 +313,6 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
       // sendDefaultPii keeps the SDK from adding this, but an explicit
       // setUser call would bypass that — ALLOWLIST: keep only the opaque
       // id, so unknown PII keys (name, geo, custom fields) die too.
-      // (coderabbit + maintainability)
       if (event.user && typeof event.user === "object") {
         event.user = "id" in event.user ? { id: event.user.id } : {};
       }

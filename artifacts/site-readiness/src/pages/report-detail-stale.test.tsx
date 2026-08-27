@@ -313,7 +313,7 @@ describe("a refresh that fails, with a report already on screen", () => {
     // A live region only speaks when its content changes. Setting the same
     // string twice is silence the second time, which is the recovery a PM on a
     // bad connection is most likely to reach. The finding-deleted region beside
-    // it already solves this with a counter. Raised by CodeRabbit.
+    // it already solves this with a counter.
     const user = userEvent.setup();
     const { fail, succeed, refetch } = await renderLoadedReport();
 

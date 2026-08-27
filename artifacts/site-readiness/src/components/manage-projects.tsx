@@ -270,7 +270,7 @@ function ProjectRow({
         // removed" is worse than saying nothing. A 409 means something was
         // filed under it since this list was fetched, so the counts on screen
         // are stale and the control would stay enabled on a jobsite that will
-        // refuse again. The 409 half was raised by CodeRabbit.
+        // refuse again. The 409 half was
         if (isNotFound(err) || isConflict(err)) {
           queryClient.invalidateQueries({
             queryKey: getListProjectsQueryKey(),

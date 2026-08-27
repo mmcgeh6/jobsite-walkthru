@@ -47,7 +47,7 @@ export default defineConfig({
         : undefined,
       sourcemaps: {
         // Rooted on this file's dir, not process.cwd(): the build is invoked
-        // via pnpm --filter from the repo root on Render. (coderabbit)
+        // via pnpm --filter from the repo root on Render.
         filesToDeleteAfterUpload: [
           path.resolve(import.meta.dirname, "dist/public/**/*.map"),
         ],
@@ -57,7 +57,7 @@ export default defineConfig({
   // The deploy commit, embedded so runtime events carry the same release the
   // uploaded source maps were registered under. When Render's var is absent
   // (local/dev builds) this inlines the literal `undefined`, and the typeof
-  // guard in lib/observability.ts falls back to "dev". (review)
+  // guard in lib/observability.ts falls back to "dev".
   define: {
     __SENTRY_RELEASE__: JSON.stringify(process.env.RENDER_GIT_COMMIT),
   },

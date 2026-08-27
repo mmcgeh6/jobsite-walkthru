@@ -395,7 +395,7 @@ describe("every bare-node command in scripts/", () => {
   // the subscript form, so `process.argv.at(1)` was a hand-rolled guard it
   // could not see. Stripping comments is not a parser and does not pretend to
   // be one; it removes the half of the problem that a parser would, at the cost
-  // of a regex. (review: CodeRabbit)
+  // of a regex.
   const code = (name: string): string =>
     read(name)
       .replace(/\/\*[\s\S]*?\*\//g, "")

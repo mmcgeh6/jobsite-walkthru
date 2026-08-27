@@ -439,7 +439,7 @@ async function regenerate(
   // changed. That is exactly the loss migration 0007 refused to take and this
   // branch exists to prevent, arriving through a new door. The stored file is
   // kept, the row stays stale, and it rebuilds the moment the frames come back
-  // or a PM edits it. Raised by CodeRabbit.
+  // or a PM edits it.
   const nameDefinitelyChanged =
     state.pdfProjectName !== null && state.pdfProjectName !== state.projectName;
   const contentUnchanged =

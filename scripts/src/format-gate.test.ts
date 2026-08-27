@@ -252,7 +252,6 @@ describe("the formatting gate is pinned to this repository", () => {
       // .prettierignore line stays green until somebody regenerates the
       // changelog and CI goes red on format:check for a file they never
       // opened, which is the failure this whole section exists to prevent.
-      // (review: maintainability specialist)
       "CHANGELOG.md",
     ]) {
       expect({ target, ...fileInfo(target) }).toMatchObject({ ignored: true });

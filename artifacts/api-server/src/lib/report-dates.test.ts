@@ -155,7 +155,7 @@ describe("isPlausibleCaptureDay", () => {
     // The tolerance used to be 24 hours of ELAPSED TIME, which at 05:30Z still
     // lands on 2026-11-01 in Chicago, so 2026-11-02 was rejected even though it
     // is genuinely one calendar day ahead. Once a year a camera clock running
-    // slightly fast would silently lose its date. Found by CodeRabbit.
+    // slightly fast would silently lose its date.
     const fallBack = new Date("2026-11-01T05:30:00Z");
     expect(calendarDayAt(fallBack)).toBe("2026-11-01");
     expect(isPlausibleCaptureDay("2026-11-02", fallBack)).toBe(true);

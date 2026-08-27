@@ -175,7 +175,7 @@ app.listen(port, (err) => {
     .catch((err) => {
       // The exact "job stuck forever, PM watches a frozen bar" scenario the
       // job captures exist for — just at boot. pino never forwards it, and a
-      // handled rejection never reaches Sentry's global handlers. (review)
+      // handled rejection never reaches Sentry's global handlers.
       logger.error(
         { err },
         "could not reconcile interrupted report jobs; any job left running will stay stuck",

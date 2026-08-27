@@ -15,7 +15,7 @@ const NON_VIDEO_REJECTION_MESSAGE = "Only video files are accepted";
  * incident, and capturing each one would drown real errors and burn quota
  * (the failure mode measured on FEP). Keep this and the branches below in
  * lockstep: a case added there without updating this predicate starts
- * alerting on user mistakes again. (review)
+ * alerting on user mistakes again.
  */
 export function isClientFaultError(err: unknown): boolean {
   return (

@@ -339,7 +339,7 @@ export const findingsTable = pgTable(
   },
   (table) => [
     // Findings are always queried and grouped by report_id (see reports.ts routes),
-    // and the FK cascade deletes on it — index it. (CodeRabbit review, PR #9.)
+    // and the FK cascade deletes on it — index it.
     //
     // Strictly subsumed by the unique index below, whose leading column is the
     // same. Left in place deliberately rather than dropped in the same migration
