@@ -319,7 +319,7 @@ describe("the on-site date the pipeline persists", () => {
     // Both sources present and DIFFERENT, which is what makes this a
     // precedence test. This file's shared Gemini mock narrates null, so
     // without overriding it the assertion only proved the file's date
-    // persists, not that it wins. Found by CodeRabbit.
+    // persists, not that it wins.
     //
     // The formatted display form is what gets stored, because the column is
     // free text printed verbatim onto the PDF.

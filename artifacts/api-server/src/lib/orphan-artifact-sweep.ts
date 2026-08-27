@@ -320,7 +320,7 @@ export async function sweepOrphanArtifacts(
   // one already did. Removals have happened by then, and a rejected promise
   // hands the caller nothing but "could not reclaim", so the log and the disk
   // disagree about what is on the volume. That is the same defect as a silent
-  // failed removal, one level up. Raised by CodeRabbit.
+  // failed removal, one level up.
   //
   // Two, and this is the half that decides whether media survives: the keep set
   // is read INSIDE the try, so a keep set that cannot be read SKIPS its

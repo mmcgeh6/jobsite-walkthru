@@ -889,7 +889,7 @@ describe("AddFindingSection", () => {
   // `Invalid report ID` on this route, or a multer failure surfacing
   // `err.message` as raw library prose. Gating on "the request had a photo"
   // would render that message and send the PM off to replace a photo that was
-  // never the problem. Raised by CodeRabbit on PR #45.
+  // never the problem. Raised in review on PR #45.
   it("keeps plain English for a 400 that is not flagged as a photo rejection", async () => {
     arrange(() => jsonResponse({ error: "Unexpected field" }, { status: 400 }));
     const user = await openForm();
@@ -1680,7 +1680,7 @@ describe("AddFindingSection, a photo the server refuses", () => {
     // photo goes, replaced by the file input, so without somewhere to send it
     // focus falls to <body> and a keyboard or screen reader user is dropped at
     // the top of the document having just followed the instruction they were
-    // given. Raised by CodeRabbit.
+    // given.
     expect(document.activeElement).not.toBe(document.body);
     expect(screen.getByLabelText(/photo/i)).toHaveFocus();
     // and the stale description goes with it, rather than pointing at a box

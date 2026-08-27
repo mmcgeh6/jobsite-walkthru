@@ -1848,8 +1848,8 @@ router.delete(
         // succeeded, which is what the status has to say, and 204 says
         // "succeeded, nothing to send" in the language of the protocol rather
         // than leaving a client to discover an absent body. Answering 500 here
-        // would be a lie about a destructive write. Raised by the CodeRabbit
-        // CLI against the first version, which used a bodyless 200.
+        // would be a lie about a destructive write. The first version used a
+        // bodyless 200.
         res.status(204).end();
         return;
       }

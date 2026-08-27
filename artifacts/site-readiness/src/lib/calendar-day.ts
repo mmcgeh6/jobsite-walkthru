@@ -102,8 +102,8 @@ export function formatCalendarDay(
   //
   // `Date.UTC` and the UTC getters: a local-time constructor would be affected
   // by the viewer's timezone, which is the whole class of bug this file exists
-  // to avoid. Found by CodeRabbit, after the identical hole had already been
-  // found and fixed on the server side by codex. Same defect, two surfaces.
+  // to avoid. The identical hole had already been found and fixed on the server
+  // side. Same defect, two surfaces.
   const probe = new Date(Date.UTC(year, month - 1, dayOfMonth));
   if (
     probe.getUTCFullYear() !== year ||

@@ -82,7 +82,6 @@ describe("cliff.toml never silently drops a commit", () => {
   // here green, because the card-id check below runs against the ALREADY
   // committed artifact: the leak would only appear on the next regeneration, by
   // which point this gate had already called the config fine.
-  // (review: testing specialist, proven by mutation)
   it("keeps a non-empty preprocessor list", () => {
     const block = SETTINGS.match(/commit_preprocessors\s*=\s*\[([\s\S]*?)\]/);
     expect(block).not.toBeNull();
@@ -194,7 +193,6 @@ describe("cliff.toml groups a commit the way git-cliff would", () => {
   // scope match and left sitting below `^fix`, so `fix(security): ...` still
   // matched `^fix` first and the Security group stayed exactly as unreachable
   // as before. Measured against the real git-cliff, not reasoned about.
-  // (review: CodeRabbit)
   it("puts a scoped security fix under Security, not Fixed", () => {
     expect(groupFor("fix(security): pin the token check")).toContain(
       "Security",
@@ -284,7 +282,7 @@ describe("cliff.toml's preprocessors actually strip what they claim to", () => {
   // matches nothing would pass that happily, because the card-id assertion
   // further up reads the ALREADY committed artifact: the leak would appear only
   // on the next regeneration, by which point this gate had called the config
-  // fine. Running the patterns is the difference. (review: CodeRabbit)
+  // fine. Running the patterns is the difference.
   it("removes a bracketed card id and keeps the sentence", () => {
     expect(preprocess("fix(ui): stop a jump [86bb8wxjp]")).toBe(
       "fix(ui): stop a jump",

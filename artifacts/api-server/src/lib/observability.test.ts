@@ -245,7 +245,6 @@ describe("initSentry", () => {
   it("wires the scrubbers and the quiet defaults into init", () => {
     // The contract that actually ships: removing beforeSend from init would
     // keep every pure-function test green while the scrub stops applying.
-    // (review)
     vi.stubEnv("SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
     vi.stubEnv("SENTRY_ENVIRONMENT", "test-env");
     sentryMock.init.mockReset();
@@ -267,12 +266,12 @@ describe("initSentry", () => {
     // "unknown" passed, while leaving the import in place so the source scans
     // in build-info.test.ts passed too. It also made the suite's coverage
     // depend on an ambient host variable, so a laptop and CI measured
-    // different things. (review: testing specialist, proven by mutation)
+    // different things.
     //
     // The real assertion lives below, under a stubbed commit, where the two
     // sides cannot be equal by default.
     // "strict" preserves crash-on-unhandled-rejection, which the restart →
-    // boot-reconcile job recovery depends on. (red team)
+    // boot-reconcile job recovery depends on.
     expect(sentryMock.onUnhandledRejectionIntegration).toHaveBeenCalledWith({
       mode: "strict",
     });

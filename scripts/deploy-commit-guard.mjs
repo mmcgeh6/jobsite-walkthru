@@ -102,7 +102,7 @@ const SHA = /^[0-9a-f]{40}$/i;
  *
  * The second pattern is not redundant: dots are legal inside a repository name,
  * so the first one accepts `..`, which is a path segment rather than a name and
- * is exactly the value that would reshape the request. (review: testing)
+ * is exactly the value that would reshape the request.
  */
 const NAME_PART = /^[A-Za-z0-9._-]+$/;
 const ALL_DOTS = /^\.+$/;
@@ -214,7 +214,7 @@ export function readEnv(env) {
   // containing `/`, `..`, `?` or `#`, and `fetch` normalises dot segments, so a
   // repository of `o/n/../../x` reshaped a token-bearing request into a
   // different endpoint. Every reachable outcome of that landed on a refusal
-  // rather than a false pass, but it should not rest on that. (review: security)
+  // rather than a false pass, but it should not rest on that.
   const [owner, repo, ...rest] = repository.split("/");
   const named = (part) =>
     NAME_PART.test(part ?? "") && !ALL_DOTS.test(part ?? "");
@@ -238,7 +238,6 @@ export function readEnv(env) {
   // name lands in the runner environment too, and a one millisecond timeout
   // would abort every read. Nothing there can force a false pass, so the risk
   // is availability rather than integrity, and this closes it either way.
-  // (review: security, adversarial)
   const testing = (env["DEPLOY_GUARD_TEST"] ?? "") === "1";
   const tunable = (name) => (testing ? env[name] : undefined);
   return {
@@ -317,7 +316,7 @@ function isTransient(status, headers, body) {
   // and the primary quota untouched. Classified from the body, because the
   // alternative is telling the operator that a temporary refusal will fail on
   // every future run. If the wording ever changes this falls back to the
-  // previous behaviour rather than to something worse. (review: codex)
+  // previous behaviour rather than to something worse.
   return /secondary[ -]rate[ -]limit/i.test(body);
 }
 
@@ -364,7 +363,7 @@ async function compare(cfg, log, sleep) {
     } catch (err) {
       // Scrubbed: undici embeds an offending header value in its own error
       // message, so a token carrying a stray control character would otherwise
-      // be printed. (review: security)
+      // be printed.
       last = scrub(
         `request failed: ${err instanceof Error ? err.message : String(err)}`,
         cfg.token,
@@ -439,7 +438,7 @@ async function compare(cfg, log, sleep) {
     //
     // Matched on the message, which is the only signal the response carries. If
     // the wording ever changes this returns to being an unreadable 404, which
-    // is where it was before, rather than to anything worse. (review: codex)
+    // is where it was before, rather than to anything worse.
     if (status === 404 && /common ancestor/i.test(body)) {
       throw new Fatal(
         `${cfg.sha} and ${cfg.branch} have no common ancestor: the branch has ` +
@@ -548,7 +547,7 @@ export async function run(env, log, errorLog, sleep = realSleep) {
     // Refusing both is the safe reading. The lag case is implausible by the
     // time this step runs, minutes of install and build after the push, and if
     // it ever happens the cost is one re-dispatch. Getting the reset case wrong
-    // costs a production rollback that nothing will correct. (review: codex)
+    // costs a production rollback that nothing will correct.
     errorLog(
       `${NAME}: REFUSED. This run is for ${cfg.sha}, which is AHEAD of ` +
         `${cfg.branch} (now ${tip}): the branch does not contain it. ` +

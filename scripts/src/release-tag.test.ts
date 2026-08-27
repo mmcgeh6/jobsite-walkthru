@@ -661,7 +661,7 @@ describe("an unusable instant is undecidable, not a failure", () => {
   // Pinned to TODAY, not merely to a date SHAPE. The shape-only version passed
   // for `v1970.01.01`, so returning 0 instead of `Date.now()` survived it: the
   // one test that omits the injected instant proved only that the output looked
-  // like a date. (review: codex)
+  // like a date.
   it("falls back to the real clock when it is absent", async () => {
     fixture.tags = [];
     const before = new Date().toISOString().slice(0, 10).replace(/-/g, ".");
@@ -677,7 +677,7 @@ describe("an unusable instant is undecidable, not a failure", () => {
 describe("only a release name counts as already tagged", () => {
   // ANY tag used to. So a `ci-canary` or a `v1.0.0` left on the deployed
   // commit made this log "already tagged" and exit 0 without ever creating the
-  // release name, which is the one thing the job exists to do. (review: codex)
+  // release name, which is the one thing the job exists to do.
   it.each([["ci-canary"], ["v1.0.0"], ["release"], ["v2026.08.19-rc1"]])(
     "still creates the release name when the commit carries %s",
     async (unrelated) => {
@@ -717,7 +717,7 @@ describe("a build stamp that is briefly broken", () => {
   // Breaking out of the retry loop on the STATUS alone spent one attempt on a
   // 200 whose body was unusable and then gave up with attempts still
   // available, which is what a service still starting up most plausibly
-  // produces. (review: codex)
+  // produces.
   it("retries a 200 that carries no usable commit", async () => {
     fixture.tags = [];
     fixture.versionGarbageFirst = 2;
@@ -777,7 +777,7 @@ describe("a hung request does not hang the job", () => {
   // so this rejects at a DIFFERENT await from the one above, and an earlier
   // version of the wrapper did not cover it: the message came back as the raw
   // "The operation was aborted" with no method and no path, which is the exact
-  // thing the wrapper was added to prevent. (review: CodeRabbit)
+  // thing the wrapper was added to prevent.
   it("names the call when the body stalls after the headers", async () => {
     fixture.listStallsBody = true;
     const result = await run({ RELEASE_TAG_API_TIMEOUT_MS: "300" });
@@ -817,7 +817,7 @@ describe("it does nothing at all when it is merely imported", () => {
   // that registry protects: in its own words about the hole it exists to close,
   // it is "neither classified nor scanned nor spawned, and nothing would say
   // so". Deleting the guard around the entry block was invisible to every test
-  // in this repository. (review: adversarial pass)
+  // in this repository.
   it("makes no request and writes nothing when imported", async () => {
     const importer = path.join(HERE, "../.release-tag-import-probe.mjs");
     writeFileSync(
@@ -875,7 +875,7 @@ describe("it does not reach the real network", () => {
   // This asserted only that the token stayed out of the output, which is a
   // redaction check wearing the name of an authentication one. Deleting the
   // authorization header from the client entirely left all 41 tests green,
-  // because the harness recorded no headers at all. (review: adversarial pass)
+  // because the harness recorded no headers at all.
   it("authenticates every call to the repository", async () => {
     fixture.tags = [];
     const result = await run({ GITHUB_TOKEN: "canary-token" });

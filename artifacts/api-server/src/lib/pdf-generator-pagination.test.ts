@@ -943,7 +943,6 @@ describe("generatePdf finding headings that wrap", () => {
 
       // BOTH edges. Checking only the bottom passes a heading drawn entirely
       // ABOVE its bar, which is the same defect mirrored and just as invisible.
-      // Raised by the CodeRabbit CLI.
       const lastLine = lines[lines.length - 1];
       expect(
         lines[0],
@@ -1097,8 +1096,7 @@ describe("generatePdf finding headings that wrap", () => {
 
     // The line count alone is not the guarantee: a renderer that ellipsized at
     // fifteen lines would satisfy it while still dropping the client's text.
-    // Read the heading back and require every character of it. Raised by the
-    // CodeRabbit CLI.
+    // Read the heading back and require every character of it.
     const printed = textItems(pdf)
       .filter((item) => item.x === FINDING_HEADING_X)
       .map((item) => item.text)
@@ -1106,9 +1104,9 @@ describe("generatePdf finding headings that wrap", () => {
     expect(printed).toContain("FFL".repeat(200));
     // The truncation marker is NOT "...". pdfkit's `ellipsis: true` emits
     // U+2026, whose WinAnsi byte is 0x85, which the latin1 reader above decodes
-    // as U+0085. Asserting on three periods could never fire. Raised by
-    // CodeRabbit, and confirmed by rendering a title past the ceiling and
-    // reading the last code point back: U+0085. The companion assertion in the
+    // as U+0085. Asserting on three periods could never fire. Confirmed by
+    // rendering a title past the ceiling and reading the last code point back:
+    // U+0085. The companion assertion in the
     // ceiling test proves this marker is detectable when truncation DOES
     // happen, so this one is not a check that can only ever pass.
     expect(printed).not.toContain(TRUNCATION_MARKER);

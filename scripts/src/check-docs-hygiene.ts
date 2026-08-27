@@ -362,6 +362,88 @@ export const RULES: readonly Rule[] = [
       "the name of our authoring stack, which nobody inheriting this repository has",
   },
   {
+    id: "reviewer-credit",
+    docsOnly: false,
+    // THE HIGHEST-VALUE RULE HERE AND THE ONE THAT HAD TO BE NARROWEST, because it
+    // is the only one reading source at this volume. Measured when it was ported:
+    // 88 lines were this shape, and 23 of the 43 affected files were production
+    // source. Almost all of it was CODE COMMENTS rather than documents, which is
+    // the surface nobody re-reads, so nothing else was ever going to catch them.
+    //
+    // THE LOOKAHEAD IS THE WHOLE DESIGN. `codex` is a real word, this repository
+    // genuinely runs a review tool and names it in configuration, and "design
+    // review" is something any team does. Matching those loosely reports all of
+    // it. What is never ordinary prose is a credit standing ALONE inside brackets,
+    // so the rule requires a real credit to be present AND the whole parenthetical
+    // to be nothing but credits and connectives.
+    //
+    // A parenthetical that also carries a FACT is left alone deliberately:
+    // `(measured 17s on a 100k-char token)` says what happened, and it stays.
+    //
+    // ONE LIMIT, STATED RATHER THAN PAPERED OVER: the scan is line by line, so a
+    // credit the formatter wrapped across two lines escapes it. Sixteen of those
+    // existed when this shipped and came out by hand. Making the scan multi-line
+    // would mean re-deciding every other rule's line semantics.
+    pattern:
+      /(?<=^|[\s*/#-])\((?=[^()]*\b(?:codex|coderabbit|greptile|red\s+team|adversarial|specialists?|design\s+review|eng(?:ineering)?\s+review|ceo\s+review|dx\s+review|web\s+interface\s+guidelines|reviews?|api-contract|data-migration)\b)(?:\s*(?:reviewed|reviews?|found|caught|flagged|corrected|accepted|rejected|by|per|the|a|an|then|and|plus|independently|pass|round|twice|release|on|in|plan|diff|release-train|all|mutation|codex|coderabbit|CLI|greptile|red|team|adversarial|[a-z-]*specialists?|design|eng|engineering|ceo|dx|web|interface|guidelines|testing|security|maintainability|performance|api-contract|data-migration|P\d)\s*[,;:+]?\s*)+\)(?=\s*(?:\*\/\}|\*\/|["']{3}|\}|$))/i,
+    // AND THE LINE MUST NOT BE CODE. `const x = (review)` and `return (codex)` are
+    // valid parenthesised expressions with all three properties above. Prettier
+    // would normally strip those parens and none exist here today, but "unlikely"
+    // is not the standard for a rule that blocks every open pull request when it
+    // is wrong. Two branches, because a docstring body line carries no marker.
+    context:
+      /(?:^\s*(?:\*|\/\/|--|#)|\/\*|\*\/|["']{3})|^(?=[^=;{}]*$)(?!.*\b(?:return|const|let|var|await|yield|throw|new|typeof|case|if|while|for|switch|delete|void)\s*\()/,
+    message:
+      "credits who or what found this; state the finding, not the reviewer",
+  },
+  {
+    id: "review-tool-attribution",
+    docsOnly: false,
+    // Crediting a review tool IN PROSE, which is the half the rule above cannot
+    // see: that one requires the credit to stand alone inside brackets, so
+    // `Raised by <tool> on this pull request` sails straight past it. Fifty-one of
+    // these were here, and twenty-seven shared a line with the bracketed form.
+    //
+    // What is removed is only the attribution. `Raised in review on PR #45` keeps
+    // the fact worth keeping, which is that the defect was caught before release
+    // rather than in production; which tool noticed is our process, and it dates
+    // the moment the tooling changes.
+    //
+    // THE NEGATIVE LOOKAHEAD IS WHAT KEEPS THIS OFF CONFIGURATION. A filename
+    // ending in the tool's name is a reference to a committed file rather than a
+    // credit, so `.coderabbit.yaml` can be discussed anywhere in the repository;
+    // and the file itself is exempt, because naming its own tool is that file's
+    // job. Two changelog entries describe configuring it and take a per-line
+    // ignore instead, because there the reason is a property of the line.
+    pattern: /\b(?:coderabbit|greptile)\b(?!\s*\.(?:ya?ml|json))/i,
+    // Three files, and the last two are the interesting ones.
+    //
+    // `.coderabbit.yaml` names its own tool, which is that file's job.
+    //
+    // THE TWO RENDERER FILES CANNOT BE CLEANED AT ANY PRICE WORTH PAYING, and a
+    // per-line ignore does not help either. `PDF_LAYOUT_VERSION` is a digest of
+    // the renderer's own BYTES, comments included, and `pdf-layout-version.test.ts`
+    // fails until the constant matches. So rewording an attribution in the
+    // renderer closure forces that version to move, which marks every PDF already
+    // on disk as built by an older renderer and makes each one rebuild on the
+    // client's next download. Measured while trying: taking four words out moved
+    // the digest to a24bbad74ecda48c, and adding the ignore comment instead moved
+    // it somewhere else again, because the ignore is bytes too.
+    //
+    // So the exemption is a property of the file, which is exactly what this dial
+    // is for. It is NOT the whole eight-file closure on purpose: anybody editing
+    // one of those files for a real reason is already moving the digest and can
+    // clean the attribution for free in the same change. Only these two carry one
+    // today, and only a cleanup-only edit pays the rebuild for nothing.
+    exceptIn: [
+      ".coderabbit.yaml",
+      "artifacts/api-server/src/lib/pdf-generator.ts",
+      "artifacts/api-server/src/lib/report-dates.ts",
+    ],
+    message:
+      "credits a review tool with a finding; keep what was wrong and how it is fixed",
+  },
+  {
     id: "review-report-heading",
     docsOnly: true,
     pattern: /^#{1,6}\s.*\breview report\b/i,

@@ -302,7 +302,7 @@ export function ReportDetail() {
    * The same sentence set twice is silence the second time, and a second
    * recovery is exactly what a PM on a bad connection reaches. The
    * finding-deleted region beside this one carries the same counter for the
-   * same reason. Raised by CodeRabbit.
+   * same reason.
    */
   const refreshedCount = useRef(0);
 
@@ -434,8 +434,8 @@ export function ReportDetail() {
   // finding the PM adds by hand then lands in a list filtered by something they
   // can no longer see, and it simply does not appear. Rendering-phase state
   // update rather than an effect: React re-renders immediately with the new
-  // value and nothing intermediate is painted. Raised by the CodeRabbit CLI and
-  // by the review's testing specialist independently.
+  // value and nothing intermediate is painted. Raised twice in review,
+  // independently.
   if (report.findings.length === 0 && statusFilter !== "ALL") {
     setStatusFilter("ALL");
   }

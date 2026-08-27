@@ -192,7 +192,7 @@ describe("what the API is told about the running sweeper", () => {
   });
 
   it("forgets a stopped poller's cutoff while another is still running", () => {
-    // The order CodeRabbit named: start A, start B, stop B. A single slot holds
+    // The order that breaks it: start A, start B, stop B. A single slot holds
     // the most recently STARTED config, so the API would go on classifying
     // reports against B's cutoff while A is the sweeper doing the work.
     //

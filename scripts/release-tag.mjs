@@ -79,7 +79,7 @@ export function readEnv(env) {
     // Exit 2 rather than sliding into "production is serving something else".
     // A short or non-hex value passed here, then differed from the valid
     // 40-hex build stamp, and the run reported that the deploy had not reached
-    // production, which is a plausible-sounding lie. (review: codex)
+    // production, which is a plausible-sounding lie.
     throw new Fatal(
       `nothing to decide with: GITHUB_SHA is not a 40 character commit`,
       2,
@@ -220,7 +220,7 @@ async function api(cfg, method, path, body) {
   // no default timeout, so a hung connection here would sit until the job's own
   // limit and report as a timeout of the whole job rather than as a stuck
   // request. The probe got one first because it was the obvious network
-  // dependency; these are the same risk. (review: CodeRabbit)
+  // dependency; these are the same risk.
   // The abort and the network error are both wrapped, because the raw ones say
   // "The operation was aborted" and nothing about WHICH call. A build engineer
   // reading a red job needs the method and the path, not the fact that a
@@ -346,7 +346,7 @@ async function servedCommit(cfg, sleep) {
       // PARSED AND VALIDATED INSIDE THE LOOP. Breaking on the status alone
       // spent one attempt on a 200 whose body was unusable and then gave up
       // with attempts still available, which is the case a restarting service
-      // most plausibly produces. (review: codex)
+      // most plausibly produces.
       const parsed = await readCommit(response);
       if (parsed !== null) return parsed;
       lastError = "answered 200 with no usable commit";
@@ -454,7 +454,6 @@ export async function run(env, log, errorLog, sleep = realSleep) {
     // so a `ci-canary` or a `v1.0.0` sitting on the deployed commit made this
     // log "already tagged" and exit 0 without ever creating the release name.
     // The release grammar is the only thing this job is responsible for.
-    // (review: codex)
     const already = tags.find(
       (tag) => isReleaseName(tag.name) && sameCommit(tag.commit, cfg.sha),
     );

@@ -81,7 +81,7 @@ describe("scrubBreadcrumb", () => {
 describe("initSentry", () => {
   it("is a no-op without VITE_SENTRY_DSN", () => {
     // Stubbed, not ambient: a dev with the var exported locally must not
-    // turn this into a real init. (coderabbit)
+    // turn this into a real init.
     vi.stubEnv("VITE_SENTRY_DSN", "");
     expect(initSentry()).toBe(false);
     expect(sentryMock.init).not.toHaveBeenCalled();
@@ -89,7 +89,7 @@ describe("initSentry", () => {
 
   it("wires the scrubbers and the quiet defaults into init", () => {
     // The contract that actually ships: removing beforeSend from init keeps
-    // every pure-function test green while the scrub stops applying. (review)
+    // every pure-function test green while the scrub stops applying.
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@o0.ingest.sentry.io/0");
     vi.stubEnv("VITE_SENTRY_ENVIRONMENT", "test-env");
     expect(initSentry()).toBe(true);

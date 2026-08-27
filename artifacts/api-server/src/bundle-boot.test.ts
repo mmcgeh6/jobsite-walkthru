@@ -24,7 +24,7 @@ const artifactDir = path.resolve(
 
 /** Reserve an ephemeral port the OS says is free, then release it for the
  * child. A blind random pick can collide with a listener already on the
- * machine, which would make the probe below a FALSE PASS. (coderabbit) */
+ * machine, which would make the probe below a FALSE PASS. */
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -51,7 +51,7 @@ function waitForPort(
     const attempt = () => {
       // No further probes once the child died — the race below already
       // rejected, and a retry loop outliving it could hit an unrelated
-      // process that grabbed the port. (coderabbit)
+      // process that grabbed the port.
       if (stopped.value) return;
       const socket = net.connect({ port, host: "127.0.0.1" }, () => {
         socket.end();

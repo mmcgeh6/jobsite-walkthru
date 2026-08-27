@@ -469,7 +469,7 @@ export function kickJobRunner(): void {
       // A clean drain re-arms the capture below, so a NEW outage reports
       // again while a sustained one doesn't emit an event every 30s retry
       // (quota discipline; the events would group into one issue but each
-      // still counts). (review)
+      // still counts).
       drainCrashReported = false;
     })
     .catch((err) => {

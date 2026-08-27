@@ -2968,7 +2968,7 @@ export function AddFindingSection({ report }: { report: Report }) {
    * top of the document at the exact moment they followed the instruction they
    * were given. A ref rather than state because nothing renders from it; it
    * only tells the effect below that this particular unmount was the remedy
-   * rather than any other re-render. Raised by CodeRabbit.
+   * rather than any other re-render.
    */
   const returnFocusToPhotoInput = useRef(false);
   const staleNoticeRef = useRef<HTMLDivElement | null>(null);

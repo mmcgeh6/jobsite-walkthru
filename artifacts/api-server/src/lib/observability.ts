@@ -43,14 +43,13 @@ import { sentryRelease } from "./build-info";
 // like [a-zA-Z][a-zA-Z0-9+.-]*:// re-tries the run at every letter of a long
 // alphanumeric blob and goes quadratic (measured 17s on a 100k-char token
 // run NEXT TO a URL, through untruncated console breadcrumbs).
-// (performance specialist + red team)
 const SCHEME_CHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-".split(""),
 );
 const IS_LETTER = /[a-zA-Z]/;
 // Anchored to the scheme separator so a later "//…@" inside a PATH can never
 // be mistaken for credentials; greedy across "@" so a raw "@" inside a
-// password cannot leak its remainder. (coderabbit + security specialist)
+// password cannot leak its remainder.
 const USERINFO = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^/\s]*@/;
 // Relative request shapes in free text need an HTTP verb to be safely
 // distinguishable from prose ("what /then?" is prose; "GET /jobs?t=1" is a
@@ -59,12 +58,11 @@ const RELATIVE_REQUEST_IN_TEXT =
   /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\/[^\s?#]*)[?#]\S*/gi;
 // Span descriptions get a looser start-anchored variant: no verb required,
 // but the path must open the string, so a SQL description with a bare "?"
-// placeholder never matches. (coderabbit + maintainability)
+// placeholder never matches.
 const RELATIVE_REQUEST_IN_DESCRIPTION = /^((?:[A-Za-z]+ )?\/[^\s?#]*)[?#]\S*/;
 // Protocol-relative refs ("//host.tld/path?sig=…") carry signed queries too;
 // host must contain a dot so "// comment" prose is never eaten. Anchored at
 // start-of-string/whitespace, so it cannot backtrack across long runs.
-// (security specialist)
 const PROTOCOL_RELATIVE_IN_TEXT =
   /(^|\s)(\/\/[^\s?#/]+\.[^\s?#/]+[^\s?#]*)[?#]\S*/g;
 const PROSE_PUNCT = new Set([
@@ -160,7 +158,6 @@ export function stripUrlsInText(text: string): string {
     );
   }
   // "GET /jobs?token=abc" carries the query with no absolute URL in sight.
-  // (coderabbit)
   if (out.includes("/")) {
     out = out.replace(RELATIVE_REQUEST_IN_TEXT, "$1 $2");
   }
@@ -187,7 +184,7 @@ const DATA_QUERY_KEYS = [
 
 // Header and body attributes are deleted wholesale — the requestdata
 // integration writes serialized request BODIES to http.request.body.* the
-// moment tracing is enabled. (security specialist)
+// moment tracing is enabled.
 const DATA_DROP_PREFIXES = [
   "http.request.header.",
   "http.response.header.",
@@ -216,7 +213,7 @@ function scrubUrlData(data: Record<string, unknown> | undefined): void {
 }
 
 // Bounded deep walk for extra: captureException(err, { extra }) nests
-// objects/arrays the top-level string pass would skip. (coderabbit)
+// objects/arrays the top-level string pass would skip.
 function scrubStringsDeep(value: unknown, depth: number): void {
   if (depth > 4 || !value || typeof value !== "object") return;
   if (Array.isArray(value)) {
@@ -314,7 +311,6 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
       // sendDefaultPii keeps the SDK from adding this, but an explicit
       // setUser call would bypass that — ALLOWLIST: keep only the opaque
       // id, so unknown PII keys (name, geo, custom fields) die too.
-      // (coderabbit + maintainability)
       if (event.user && typeof event.user === "object") {
         event.user = "id" in event.user ? { id: event.user.id } : {};
       }
@@ -372,7 +368,7 @@ const EVENT_SCRUB_STEPS: ScrubStep[] = [
     (event) => {
       if (event.extra && typeof event.extra === "object") {
         // Non-Error captures land their fully-serialized payload here as a
-        // NESTED object the string pass would skip. (security specialist)
+        // NESTED object the string pass would skip.
         delete event.extra["__serialized__"];
         scrubStringsDeep(event.extra, 0);
       }
