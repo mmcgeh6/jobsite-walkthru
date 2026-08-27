@@ -939,9 +939,12 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // A failure we can NAME keeps its file, and that split is the point.
       //
       // AND THIS DECIDES THE DECISION, not the file's fate. A run that already
-      // committed a report never reaches the discard at all: its failure write
-      // is refused by the guard in `writeTerminalState`, which throws, and the
-      // catch below returns before `discardVideo` is called.
+      // committed a report reaches the discard with the outcome it actually
+      // had: its failure write is refused by the guard in `writeTerminalState`,
+      // the promotion there records `succeeded`, and this branch then frees the
+      // walkthrough a committed report no longer needs. An earlier version of
+      // this comment said such a run never reached the discard, which was true
+      // of the shape where the refusal threw and left the row `running`.
       // The deadline and the statement bound are both ways the LAST attempt
       // dies unfairly, and neither says anything about the work, so the upload
       // survives them. Anything we cannot name might be the disk itself, which

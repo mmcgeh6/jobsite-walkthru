@@ -685,6 +685,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     expect(promotion!.values.error).toBeNull();
     expect(promotion!.values.stage).toBeNull();
 
+    // AND THE WALKTHROUGH IS FREED, which is the consequence a comment in the
+    // source drifted away from once already. The promotion resolves rather
+    // than throwing, so the run reaches the discard decision with the outcome
+    // it really had, and a committed report has no further use for its 500MB.
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+
     // NOT LEFT `running`, which is the whole reason the promotion is here
     // rather than left to the reconcile: a `running` row disarms both disk
     // reclaimers through `generationInProgress`, protects its own walkthrough
