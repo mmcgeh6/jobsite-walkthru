@@ -22,6 +22,120 @@ const t = (ms: number) => new Date(ms);
 const BASE = 1_000_000_000_000;
 
 describe("decideSyncEligibility", () => {
+  /**
+   * The only place in the repository that can see what these two numbers ARE.
+   *
+   * Every other assertion about them, here and in the runner's own suite,
+   * reaches for the exported constant rather than a literal. That is the right
+   * way to write those tests, and it has one consequence worth stating out
+   * loud: none of them pins the VALUE. Measured, not assumed, because the
+   * first version of this comment claimed more than that and was wrong.
+   * Putting the quiet period back to its old two minutes breaks exactly one
+   * test in the repository, the literal pin below. DEGENERATE values are a
+   * different story and do break other things, seven or more in the runner's
+   * suite at a zero quiet period, so the claim to make here is the narrow one:
+   * a plausible wrong number is invisible everywhere except this block.
+   */
+  describe("the two windows themselves", () => {
+    it("settles a report for five minutes, and delivers within ten", () => {
+      // How long a run of small corrections coalesces before the contractor is
+      // sent anything. A preference about churn, and the number that moved.
+      expect(SYNC_QUIET_PERIOD_MS).toBe(5 * 60 * 1000);
+      // A promise rather than a preference, which is why it did NOT move with
+      // the number above. `dropbox-sync-store.ts` states it as a report under
+      // continuous edit being delivered at least every ten minutes. Scaling
+      // this to keep some ratio with the quiet period would renegotiate that
+      // promise for the reports a contractor is most waiting on.
+      expect(SYNC_CEILING_MS).toBe(10 * 60 * 1000);
+    });
+
+    /**
+     * The relationship that has to hold whatever the two values are.
+     *
+     * A ceiling at or below the quiet period is not a stricter setting, it is
+     * a broken one: nothing is ever held back, so the coalescing this module
+     * exists for is off while both constants still look plausible.
+     *
+     * The driven case has to SEPARATE the two rules, and getting that wrong is
+     * easy. An earlier version of this test stopped the PM at `BASE` and
+     * checked one millisecond past the quiet period, which passes for any
+     * ceiling whatsoever, because `decideSyncEligibility` tests the quiet
+     * period FIRST and returns before the ceiling is read. Measured: with the
+     * numeric comparison below deleted and the ceiling set equal to the quiet
+     * period, that version still passed. It was also a duplicate of a test
+     * further down this file. The case here is one where the quiet period
+     * CANNOT answer, so the ceiling is what decides, and a ceiling set too low
+     * flips the answer.
+     */
+    it("still lets the settling window answer when a PM stops early", () => {
+      expect(SYNC_QUIET_PERIOD_MS).toBeLessThan(SYNC_CEILING_MS);
+
+      const decision = decideSyncEligibility({
+        // Two milliseconds of editing after going behind, so at the moment
+        // checked the report is one millisecond short of settled and the quiet
+        // period must defer. Whether it stays deferred is the ceiling's call.
+        updatedAt: t(BASE + 2),
+        behindSince: t(BASE),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      });
+
+      expect(decision).toEqual({ eligible: false, reason: "quiet-period" });
+    });
+
+    /**
+     * The other direction, and the one lengthening the quiet period actually
+     * changed: the ceiling answers more often now. A PM who edits once late
+     * and stops is delivered by the promise rather than by the settling
+     * window, and that is the promise working.
+     */
+    it("delivers on the ten minute promise even when the PM stopped recently", () => {
+      const oneEditLate = SYNC_CEILING_MS - 60_000;
+      // The edit has to sit inside the settling window at the moment of the
+      // check, or the quiet period answers and this asserts the wrong rule.
+      expect(SYNC_CEILING_MS + 1 - oneEditLate).toBeLessThan(
+        SYNC_QUIET_PERIOD_MS,
+      );
+
+      const decision = decideSyncEligibility({
+        updatedAt: t(BASE + oneEditLate),
+        behindSince: t(BASE),
+        now: t(BASE + SYNC_CEILING_MS + 1),
+      });
+
+      expect(decision).toEqual({ eligible: true, reason: "ceiling-reached" });
+    });
+
+    /**
+     * The constraint the two pins above cannot provide, and the reason this
+     * assertion is not redundant with them.
+     *
+     * A pin is a PROMPT, not a constraint. Whoever changes a constant changes
+     * the literal beside it in the same edit, which is exactly what the pin is
+     * for, and nothing then objects. Measured, on the full api-server suite:
+     * lowering the ceiling from ten minutes to six minutes twenty, with the
+     * pin updated to match, passes 1888 of 1888. So does raising the quiet
+     * period to eight minutes with its pin updated. Halving the general
+     * contractor's delivery bound was a two-line edit that no test in this
+     * repository could see.
+     *
+     * A RELATIONSHIP survives that, because no single literal satisfies it.
+     * The property: the quiet period must fit at least twice inside the
+     * ceiling. `SYNC_CEILING_MS - SYNC_QUIET_PERIOD_MS` is the span of a
+     * report's behind-life in which a last edit can still be answered by the
+     * settling window; shrink it below one whole window and the backstop
+     * becomes the only way anything is ever delivered, which is the coalescing
+     * feature switched off while both constants still look plausible.
+     *
+     * It holds today with ZERO margin, five minutes twice being exactly ten,
+     * and that is worth knowing rather than padding: the quiet period cannot
+     * be lengthened again without lowering the ceiling, and lowering the
+     * ceiling is a change to what the contractor is promised.
+     */
+    it("keeps the settling window able to answer, whatever the two values are", () => {
+      expect(SYNC_QUIET_PERIOD_MS * 2).toBeLessThanOrEqual(SYNC_CEILING_MS);
+    });
+  });
+
   describe("the quiet period, which is what collapses an edit burst", () => {
     it("says wait while the PM is still typing", () => {
       const decision = decideSyncEligibility({
@@ -57,7 +171,7 @@ describe("decideSyncEligibility", () => {
      * pick the report up between two corrections.
      */
     it("never becomes eligible part-way through a burst of five edits", () => {
-      // Five edits, 20 seconds apart, all well inside the 2 minute quiet period.
+      // Five edits, 20 seconds apart, all well inside the quiet period.
       const editTimes = [0, 20_000, 40_000, 60_000, 80_000].map(
         (offset) => BASE + offset,
       );

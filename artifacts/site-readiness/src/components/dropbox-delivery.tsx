@@ -72,8 +72,8 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
     label: "Queued",
     detail: (sync) =>
       sync.has_stale_copy
-        ? "Dropbox still has the previous version. This one is queued to be sent."
-        : "Queued to be sent to Dropbox.",
+        ? "Dropbox still has the previous version. The new one goes over a few minutes after your last edit."
+        : "Queued. Goes to Dropbox a few minutes after your last edit.",
     Icon: Clock,
     tone: "text-muted-foreground",
   },
@@ -105,7 +105,12 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
  * the write lands.
  */
 const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
-  pending: "Queued. It will be sent on the next pass.",
+  // "on the next pass" named the 30 second sweeper tick and was already
+  // loose; the settling window is minutes, so it became a straight
+  // misstatement to the one person who can act on it. Says what a PM can
+  // actually do something about, and carries no figure to go stale the next
+  // time the window moves.
+  pending: "Queued. Goes to Dropbox a few minutes after your last edit.",
   excluded: "Recorded, but this report is older than the delivery cutoff.",
   retrying: "Queued. It will be tried again shortly.",
   // Reachable: the sweeper can deliver the report between the press and the

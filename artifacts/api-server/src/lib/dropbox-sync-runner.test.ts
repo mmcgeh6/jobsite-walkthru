@@ -486,16 +486,20 @@ describe("runDropboxSyncTick", () => {
    * still editing stays the oldest-behind for as long as they keep working.
    */
   it("takes the first ELIGIBLE candidate, and does all its work for THAT report", async () => {
-    const now = t(BASE + 200_000);
+    // Both offsets are relative to the quiet period rather than absolute, so
+    // this reads as "one settled, one mid-edit" whatever that window is set
+    // to. Written as literal seconds it silently became "both mid-edit" the
+    // first time the window was lengthened.
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
     const stillBeingEdited = makeCandidate({
       reportId: 1,
       behindSince: t(BASE), // oldest, so it sorts first
-      reportUpdatedAt: t(BASE + 190_000), // edited 10 seconds ago
+      reportUpdatedAt: t(BASE + SYNC_QUIET_PERIOD_MS - 9_999), // edited 10 seconds ago
     });
     const settled = makeCandidate({
       reportId: 2,
       behindSince: t(BASE + 1_000),
-      reportUpdatedAt: t(BASE), // untouched for 200 seconds
+      reportUpdatedAt: t(BASE), // untouched for the whole quiet period
     });
     const h = makeHarness({ candidates: [stillBeingEdited, settled], now });
 
@@ -522,7 +526,7 @@ describe("runDropboxSyncTick", () => {
     // The header of the module states this as a rule. MAX_CONCURRENT_RENDERS is
     // 2 and global, so a tick that queued 25 renders would put every PM's
     // download behind them on the same event loop.
-    const now = t(BASE + 200_000);
+    const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
     const h = makeHarness({
       candidates: [
         makeCandidate({ reportId: 1, reportUpdatedAt: t(BASE) }),
@@ -1559,7 +1563,7 @@ describe("runDropboxSyncTick", () => {
 
   it("measures the quiet period against the database clock, not the process clock", async () => {
     // Every timestamp in play was written by Postgres. Measuring them against
-    // Date.now() folds container skew into a two minute window.
+    // Date.now() folds container skew into the quiet period.
     const dbNow = t(BASE + 30_000);
     const h = makeHarness({
       now: dbNow,
