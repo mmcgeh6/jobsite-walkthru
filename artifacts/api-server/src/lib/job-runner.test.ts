@@ -1481,9 +1481,16 @@ describe("the wait a requeued job serves", () => {
    * that because 60s is a curve member too.
    *
    * Membership alone cannot pin the ROUNDING either, which is why the exact
-   * cases below exist. Measured: swapping `Math.floor` for `round`, `ceil` or
-   * `trunc` survives every range and membership assertion in this file, because
-   * both 60s and 120s are on the curve. Only naming the value catches it.
+   * cases below exist. Measured: swapping `Math.floor` for `round` or `ceil`
+   * survived every range and membership assertion in this file, because both
+   * 60s and 120s are on the curve. Naming the value catches both.
+   *
+   * `trunc` still survives, and that one is not a gap. It differs from `floor`
+   * only on negatives, and the `Math.max(1, ...)` beside it sends every
+   * negative to 1 regardless, so no input can tell them apart. An equivalent
+   * mutant is worth writing down rather than chasing, so the next person
+   * measuring this file does not go looking for the assertion that would kill
+   * it.
    */
   it("stays on the policy's own curve, whatever it is handed", () => {
     // MEMBERSHIP, not just range, and that is what pins the rounding. A range

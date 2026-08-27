@@ -125,7 +125,8 @@ reliability hardening are different amounts of work:
   cost is bounded and small on the axis that sounds alarming: the SDK
   chunk-reads from a path at an 8MB `MAX_CHUNK_SIZE` and copies each chunk into
   a Blob, so a transfer is ~16MB of live buffers, and four is ~64 to 96MB on a
-  2GB instance, 3 to 5% of RAM, rather than four copies of a 500MB file. The
+  2GB instance, 3 to 5% of RAM, rather than four copies of a 500MB file. Three
+  is the reachable maximum rather than four, per the arithmetic below. The
   increment this change actually buys is ~32 to 48MB, four file descriptors and
   four sockets.
 
@@ -133,7 +134,9 @@ reliability hardening are different amounts of work:
   than it measures. Each chunk POST carries no signal and no timeout, so an
   abandoned transfer dies at undici's 300s default times three retries, roughly
   fifteen minutes. For a first transfer to still be live when a fourth start
-  begins it would have to survive about 1560s. And because the waits GROW, each
+  begins it would have to survive about 1620s, counting the runs as well as the
+  waits. It cannot, so four at once is not actually reachable: the most that
+  can overlap is three, and only briefly. And because the waits GROW, each
   successive retry gives the previous abandoned transfer more time to die than
   the flat minute did. Per-retry overlap is strictly less likely after this
   change; only the number of overlaps that are possible at all went up.
