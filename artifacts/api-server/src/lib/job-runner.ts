@@ -999,38 +999,67 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * Matching nothing throws, rather than returning quietly. The caller's catch
  * is already the right place for it: it keeps the video and logs, which is
  * exactly what a run that has lost its row should do.
+ *
+ * AND THE FAILURE ARM WILL NOT OVERWRITE A ROW THAT HAS A REPORT. Same clause
+ * as the requeue's, for the same reason, on the other terminal path: the
+ * pipeline stamps `report_id` inside the transaction that inserts the report
+ * and keeps working, so `ensureFreshPdf` can throw after that commit. Under
+ * the cap the requeue refuses such a row and the reconcile promotes it; at the
+ * cap there is no requeue, and without this clause the row went `failed` while
+ * carrying a real report id. Nothing corrected it afterwards, because the
+ * reconcile only ever reads `running` rows, so a project manager was left with
+ * a finished report labelled a failure and the obvious response is to upload
+ * the walkthrough a second time.
+ *
+ * ONLY the failure arm. The success arm SETS `report_id` on a row the pipeline
+ * has already stamped, so the same clause there would refuse every successful
+ * run: the write would match nothing, throw, and the caller would keep a video
+ * it should have discarded. Both directions are pinned in the tests.
  */
 async function writeTerminalState(
   job: Pick<ReportJob, "id" | "attempts">,
   outcome: { reportId: number } | { error: string },
 ): Promise<void> {
-  const values =
-    "reportId" in outcome
-      ? {
-          status: "succeeded",
-          stage: null,
-          reportId: outcome.reportId,
-          error: null,
-          updatedAt: new Date(),
-        }
-      : {
-          status: "failed",
-          stage: null,
-          error: outcome.error,
-          updatedAt: new Date(),
-        };
+  const succeeding = "reportId" in outcome;
+  const values = succeeding
+    ? {
+        status: "succeeded",
+        stage: null,
+        reportId: outcome.reportId,
+        error: null,
+        updatedAt: new Date(),
+      }
+    : {
+        status: "failed",
+        stage: null,
+        error: outcome.error,
+        updatedAt: new Date(),
+      };
+  const where = succeeding
+    ? ownedByThisRun(job)
+    : and(ownedByThisRun(job), isNull(reportJobsTable.reportId));
 
   await withDbRetry(async () => {
     const rows = await db
       .update(reportJobsTable)
       .set(values)
-      .where(ownedByThisRun(job))
+      .where(where)
       .returning({ id: reportJobsTable.id });
     // A WHERE that matches nothing succeeds, so without reading the result
     // this write could not report its own miss. Same shape, and the same
     // reason, as the requeue's check below.
+    //
+    // The message names BOTH reasons a failure write can miss, because the
+    // second one is the guard above WORKING rather than an anomaly, and the
+    // caller's log line is the only place the difference is visible. Not
+    // separated into two errors: telling them apart needs a second read of the
+    // row, which is its own race, and the landing is identical either way.
     if (rows.length !== 1) {
-      throw new Error("terminal write matched no running row for this attempt");
+      throw new Error(
+        succeeding
+          ? "terminal write matched no running row for this attempt"
+          : "terminal write matched no running row for this attempt, or the run had already committed a report",
+      );
     }
   });
 }

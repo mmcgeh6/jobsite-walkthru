@@ -575,6 +575,76 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     expect(fs.existsSync(claimed.videoPath)).toBe(false);
   });
 
+  /**
+   * A RUN THAT ALREADY BUILT ITS REPORT IS NEVER RECORDED AS FAILED.
+   *
+   * The pipeline stamps `report_id` INSIDE the transaction that inserts the
+   * report and then keeps working, so `ensureFreshPdf` can throw after that
+   * commit. Under the cap the requeue's own `report_id IS NULL` clause already
+   * refuses such a row and the reconcile promotes it. At the cap there is no
+   * requeue, and this write used to stamp `failed` over a row carrying a real
+   * report id. Nothing corrects it afterwards, because the reconcile only ever
+   * reads `running` rows, so the PM is left with a finished report labelled a
+   * failure and the obvious response is to upload the walkthrough again.
+   *
+   * THE WHERE IS THE ASSERTION, and that is a limitation of the harness rather
+   * than a preference: the fake records statements and does not evaluate a
+   * predicate, so no fixture can make the guard itself refuse. Rendered
+   * through the real dialect rather than read with `describeSql`, because the
+   * mutation that matters most here is `isNotNull`, and a column-name scan
+   * cannot see the direction of a null test.
+   */
+  it("never records a run that already produced a report as failed", async () => {
+    const queued = job({ id: 22, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    // The shape this card is about: the report committed, and the step after
+    // it threw. An unnamed error, so the outcome is terminal at the cap.
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "failed");
+    expect(terminal).toBeDefined();
+    const { sql: text } = new PgDialect().sqlToQuery(terminal!.where as never);
+    // The DIRECTION, pinned. `is not null` would fail every ordinary failure's
+    // write instead, which the sibling tests above would catch, but only
+    // because they assert the row landed; asserting the clause exists would
+    // pass on the inversion.
+    expect(text).toMatch(/"report_id" is null/);
+    expect(text).not.toMatch(/is not null/);
+  });
+
+  /**
+   * THE OTHER DIRECTION, and it is not the same test twice.
+   *
+   * The success write sets `report_id` on a row the pipeline has ALREADY
+   * stamped, so the same clause on that statement would refuse every
+   * successful run. The existing success test catches that by asserting the
+   * video is deleted, which only happens when the write lands; this pins the
+   * statement itself, so the guard cannot be hoisted onto the shared builder
+   * and left to a behavioural test three hundred lines away to notice.
+   */
+  it("does not guard the success write on the same column", async () => {
+    const queued = job({ id: 23 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    const terminal = updates.find((u) => u.values.status === "succeeded");
+    expect(terminal).toBeDefined();
+    const { sql: text } = new PgDialect().sqlToQuery(terminal!.where as never);
+    expect(text).not.toMatch(/report_id/);
+  });
+
   // THE COMPARE-AND-SWAP, not just the values. Two mutants survived the first
   // version of this block: dropping the status guard so the requeue stomps a
   // row in any state, and dropping the attempts guard so the outgoing process
