@@ -133,10 +133,15 @@ export const RETRY_BACKOFF_MS = 60_000;
  * negative gives a wait SHORTER than the base, which restores the immediate
  * re-claim this column exists to remove. Above, the exponent runs away: an
  * `attempts` of 40 asks for 2^39 minutes, which lands `not_before` past the
- * year 3000 and strands the row `queued` for ever. A non-finite input is the
- * same failure wearing a different hat, since `NaN` and `Infinity` both reach
- * `new Date` and become an Invalid Date rather than an error, so they take the
- * floor with the rest.
+ * year 3000 and strands the row `queued` for ever.
+ *
+ * ONLY `NaN` needs naming, and an earlier version of this comment claimed more.
+ * With the clamp on the OUTPUT, `Infinity` never reaches `new Date`: it comes
+ * out of `Math.min` as the ceiling, which is the right answer for it. `NaN` is
+ * the one value arithmetic carries all the way through, so it is the one caught
+ * by name. Catching both together was worse than wrong, it was backwards: it
+ * sent `Infinity` to the FLOOR, so the largest input asked for the shortest
+ * wait while `1e308` asked for the longest.
  *
  * THE UPPER CLAMP IS ON THE WAIT, NOT ON THE ATTEMPT, and that distinction is
  * the whole value of it. Bounding the input by `MAX_REPORT_JOB_ATTEMPTS` reads
@@ -150,8 +155,15 @@ export const RETRY_BACKOFF_MS = 60_000;
  * worst COMPLETE run measured in production is 110.4s over 301MB of footage,
  * so this is already more than double a full run, and past it a project
  * manager watching a row that says "Waiting to start" is right to think it
- * died. It binds exactly at the last retryable attempt under today's cap,
- * which is what makes the flattening visible rather than theoretical.
+ * died.
+ *
+ * Be exact about when it BINDS, because an earlier version of this line said it
+ * already does. Under today's cap the last retryable attempt asks for exactly
+ * this number, so `Math.min` is a tie and truncates nothing: no wait in
+ * production is currently shortened by it. It starts binding at a cap of 5.
+ * That is the point of writing it as an absolute rather than deriving it, but
+ * it does mean the flattening is a promise about the next cap rather than a
+ * description of this one.
  *
  * Neither end is reachable from the two callers in this file: both gate on
  * `canRetryJob` first and `attempts` is a NOT NULL integer. The clamp is here
@@ -161,9 +173,9 @@ export const RETRY_BACKOFF_MS = 60_000;
 export const MAX_RETRY_DELAY_MS = 240_000;
 
 export function retryDelayMs(attempts: number): number {
-  const completed = Number.isFinite(attempts)
-    ? Math.max(1, Math.floor(attempts))
-    : 1;
+  const completed = Number.isNaN(attempts)
+    ? 1
+    : Math.max(1, Math.floor(attempts));
   return Math.min(MAX_RETRY_DELAY_MS, RETRY_BACKOFF_MS * 2 ** (completed - 1));
 }
 
