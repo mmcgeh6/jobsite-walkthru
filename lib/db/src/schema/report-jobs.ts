@@ -262,6 +262,10 @@ export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
  * exists for, so treat a rollback across a cap change as something that can end
  * in-flight retries early rather than as a neutral undo.
  *
+ * One more thing a project manager can actually see: deleting a project is
+ * refused while any of its jobs is `queued` or `running`, so a jobsite stays
+ * undeletable for the whole budget rather than half of it.
+ *
  * Nobody is watching a progress bar for either number. What the project
  * manager sees is a report that eventually arrives instead of one that failed
  * during a database blip, and the panel already renders a requeued row as

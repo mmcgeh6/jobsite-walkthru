@@ -1431,13 +1431,17 @@ describe("the wait a requeued job serves", () => {
    * gets through between them than the flat minute allowed.
    */
   it("waits longer on the reconcile when the row has failed before", async () => {
-    const interrupted = job({ id: 46, status: "running", attempts: 3 });
+    // ON THE SLOPE, NOT THE FLAT. An `attempts: 3` fixture asks for the widest
+    // wait, and the widest wait is also the ceiling, so it passes for ANY
+    // argument at or above 3 and cannot see an off-by-one. Two is the deepest
+    // attempt whose delay is still unique.
+    const interrupted = job({ id: 46, status: "running", attempts: 2 });
     claimReturns = [];
     selectResults = [[interrupted]];
 
     await reconcileInterruptedJobs();
 
-    expectRequeueDelay(RETRY_BACKOFF_MS * 4);
+    expectRequeueDelay(RETRY_BACKOFF_MS * 2);
   });
 
   it("is a minute, and this is the assertion that a zero would fail", () => {
@@ -1469,10 +1473,24 @@ describe("the wait a requeued job serves", () => {
    * Above: the exponent runs away, so a large `attempts` writes a `not_before`
    * decades out and strands the row `queued` for ever.
    *
-   * `NaN` and `Infinity` are in the list on purpose. Both survive arithmetic
-   * silently and reach `new Date`, where they become an Invalid Date rather
-   * than an error, and an earlier version of this guard let both straight
-   * through while this test's title claimed otherwise.
+   * `NaN` is in the list because it is the one value arithmetic carries all the
+   * way through to `new Date`, where it becomes an Invalid Date rather than an
+   * error. `Infinity` is there for the opposite reason: it must come out as the
+   * CEILING. A guard that caught both by name sent it to the floor instead, so
+   * the largest input asked for the shortest wait, and nothing here could see
+   * that because 60s is a curve member too.
+   *
+   * Membership alone cannot pin the ROUNDING either, which is why the exact
+   * cases below exist. Measured: swapping `Math.floor` for `round` or `ceil`
+   * survived every range and membership assertion in this file, because both
+   * 60s and 120s are on the curve. Naming the value catches both.
+   *
+   * `trunc` still survives, and that one is not a gap. It differs from `floor`
+   * only on negatives, and the `Math.max(1, ...)` beside it sends every
+   * negative to 1 regardless, so no input can tell them apart. An equivalent
+   * mutant is worth writing down rather than chasing, so the next person
+   * measuring this file does not go looking for the assertion that would kill
+   * it.
    */
   it("stays on the policy's own curve, whatever it is handed", () => {
     // MEMBERSHIP, not just range, and that is what pins the rounding. A range
@@ -1493,6 +1511,24 @@ describe("the wait a requeued job serves", () => {
       // The value a caller would actually write. An Invalid Date stringifies
       // rather than throwing, so assert the instant is real.
       expect(Number.isNaN(new Date(Date.now() + delay).getTime())).toBe(false);
+    }
+
+    // The exact cases, because the loop above passes for the wrong reasons.
+    expect(retryDelayMs(1.9)).toBe(RETRY_BACKOFF_MS);
+    expect(retryDelayMs(2.9)).toBe(RETRY_BACKOFF_MS * 2);
+    expect(retryDelayMs(Infinity)).toBe(MAX_RETRY_DELAY_MS);
+    expect(retryDelayMs(-Infinity)).toBe(RETRY_BACKOFF_MS);
+    expect(retryDelayMs(NaN)).toBe(RETRY_BACKOFF_MS);
+
+    // NOT A NUMBER AT ALL, which is what the signature cannot enforce on a
+    // caller that ignores it. An earlier guard used `Number.isNaN`, which is
+    // true only for `NaN` itself, so `undefined` walked past it into the
+    // arithmetic and came out `NaN` regardless. A bigint is here because it
+    // would THROW inside `Math.floor` rather than returning anything.
+    for (const notANumber of [undefined, null, "3", {}, [], 3n]) {
+      expect(retryDelayMs(notANumber as unknown as number)).toBe(
+        RETRY_BACKOFF_MS,
+      );
     }
   });
 
@@ -1550,6 +1586,11 @@ describe("the wait a requeued job serves", () => {
   it("never waits longer than the ceiling, whatever the cap becomes", () => {
     expect(MAX_RETRY_DELAY_MS).toBe(240_000);
     expect(retryDelayMs(50)).toBe(MAX_RETRY_DELAY_MS);
+    // The first attempt PAST the cap. Under today's numbers the curve is
+    // already flat from attempt 3, so every fixture at 3 asserts on the flat
+    // part and passes for any argument at or above it. This is what makes an
+    // off-by-one at the deep end visible.
+    expect(retryDelayMs(4)).toBe(MAX_RETRY_DELAY_MS);
   });
 
   /**
@@ -1597,6 +1638,11 @@ describe("the wait a requeued job serves", () => {
     // terminal row.
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
     expectRequeueDelay(RETRY_BACKOFF_MS * 4);
+    // The literal above is only the last retryable attempt while the cap is 4.
+    // A cap LOWER is caught twice already; a cap RAISE would leave this test
+    // passing three attempts inside the edge, covering nothing, and would let
+    // back in the very mutation this test was written to kill.
+    expect(MAX_REPORT_JOB_ATTEMPTS - 1).toBe(3);
   });
 
   it("writes the longer wait when the row has already failed once", async () => {
@@ -1675,8 +1721,10 @@ describe("waking up for a job that is only waiting on the clock", () => {
     expect(wake.calls[0].delay).toBeGreaterThan(4_000);
     expect(wake.calls[0].delay).toBeLessThanOrEqual(5_000);
     // Unref'd, which the runner states as a guarantee and nothing observed.
-    // A pending sixty second wake that keeps the event loop alive outlives the
-    // host's shutdown grace and turns a clean stop into a kill.
+    // A pending wake that keeps the event loop alive outlives the host's
+    // shutdown grace and turns a clean stop into a kill. It is up to
+    // `MAX_RETRY_DELAY_MS` now, not the sixty seconds this said when the wait
+    // was flat.
     expect(wake.calls[0].handle.unrefed).toBe(true);
   });
 

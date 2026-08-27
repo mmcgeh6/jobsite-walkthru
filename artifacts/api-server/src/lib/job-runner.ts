@@ -133,10 +133,22 @@ export const RETRY_BACKOFF_MS = 60_000;
  * negative gives a wait SHORTER than the base, which restores the immediate
  * re-claim this column exists to remove. Above, the exponent runs away: an
  * `attempts` of 40 asks for 2^39 minutes, which lands `not_before` past the
- * year 3000 and strands the row `queued` for ever. A non-finite input is the
- * same failure wearing a different hat, since `NaN` and `Infinity` both reach
- * `new Date` and become an Invalid Date rather than an error, so they take the
- * floor with the rest.
+ * year 3000 and strands the row `queued` for ever.
+ *
+ * ANYTHING THAT IS NOT A USABLE FINITE NUMBER TAKES THE BASE. `NaN`, but also
+ * `undefined`, `null`, a string and a bigint, because the signature says
+ * `number` and the reason this guard exists at all is a caller that has not
+ * read the signature. `Number.isFinite` is the test rather than
+ * `Number.isNaN`, and the difference is the whole finding: `Number.isNaN` is
+ * true only for `NaN` itself, so `undefined` walks past it into `Math.floor`
+ * and comes out `NaN` anyway. That version was measured and it was a
+ * regression, not a tightening.
+ *
+ * `+Infinity` is the one exception and it is answered FIRST, before any
+ * arithmetic. It takes the ceiling, because it is the only invalid input where
+ * the base would read as a bug: the largest input asking for the shortest wait,
+ * while a merely enormous `1e308` asks for the longest. Answering it before the
+ * arithmetic is also what keeps a bigint from throwing on its way through.
  *
  * THE UPPER CLAMP IS ON THE WAIT, NOT ON THE ATTEMPT, and that distinction is
  * the whole value of it. Bounding the input by `MAX_REPORT_JOB_ATTEMPTS` reads
@@ -150,8 +162,15 @@ export const RETRY_BACKOFF_MS = 60_000;
  * worst COMPLETE run measured in production is 110.4s over 301MB of footage,
  * so this is already more than double a full run, and past it a project
  * manager watching a row that says "Waiting to start" is right to think it
- * died. It binds exactly at the last retryable attempt under today's cap,
- * which is what makes the flattening visible rather than theoretical.
+ * died.
+ *
+ * Be exact about when it BINDS, because an earlier version of this line said it
+ * already does. Under today's cap the last retryable attempt asks for exactly
+ * this number, so `Math.min` is a tie and truncates nothing: no wait in
+ * production is currently shortened by it. It starts binding at a cap of 5.
+ * That is the point of writing it as an absolute rather than deriving it, but
+ * it does mean the flattening is a promise about the next cap rather than a
+ * description of this one.
  *
  * Neither end is reachable from the two callers in this file: both gate on
  * `canRetryJob` first and `attempts` is a NOT NULL integer. The clamp is here
@@ -161,6 +180,7 @@ export const RETRY_BACKOFF_MS = 60_000;
 export const MAX_RETRY_DELAY_MS = 240_000;
 
 export function retryDelayMs(attempts: number): number {
+  if (attempts === Infinity) return MAX_RETRY_DELAY_MS;
   const completed = Number.isFinite(attempts)
     ? Math.max(1, Math.floor(attempts))
     : 1;
