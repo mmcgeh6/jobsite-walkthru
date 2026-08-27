@@ -112,12 +112,36 @@ reliability hardening are different amounts of work:
   signal is not merely advisory, it is never read at all, so an expired budget
   leaves the chunked transfer running with its own retries, holding a file
   handle, a socket and ~16MB of live buffers on the 2GB instance that is also
-  the web server. Because the requeue is immediate, the retry competes with
-  that abandoned transfer for one uplink and is more likely to expire than the
-  attempt that provoked it. Bounded by the attempt cap and by Gemini's own
-  expiry, and the terminal failure now KEEPS the walkthrough rather than
-  deleting it, so the cost is disk and quota rather than a lost upload. The
-  real repair is a requeue delay, which needs a `not_before` column.
+  the web server. The retry used to be immediate, so it competed with that
+  abandoned transfer for one uplink and was more likely to expire than the
+  attempt that provoked it. That part is repaired: `not_before` shipped, and
+  the wait is now `retryDelayMs`, one minute before the first retry and
+  doubling after it.
+
+  What the wait does not repair is OVERLAP, and raising the attempt cap to four
+  widened it, so state the bound rather than leaving it to be discovered. Each
+  start can abandon a transfer that keeps running, so a job that expires on the
+  upload every time can hold up to four of them at once instead of two. The
+  cost is bounded and small on the axis that sounds alarming: the SDK
+  chunk-reads from a path at an 8MB `MAX_CHUNK_SIZE` and copies each chunk into
+  a Blob, so a transfer is ~16MB of live buffers, and four is ~64 to 96MB on a
+  2GB instance, 3 to 5% of RAM, rather than four copies of a 500MB file. The
+  increment this change actually buys is ~32 to 48MB, four file descriptors and
+  four sockets.
+
+  Read the direction carefully, because the count rising makes it sound worse
+  than it measures. Each chunk POST carries no signal and no timeout, so an
+  abandoned transfer dies at undici's 300s default times three retries, roughly
+  fifteen minutes. For a first transfer to still be live when a fourth start
+  begins it would have to survive about 1560s. And because the waits GROW, each
+  successive retry gives the previous abandoned transfer more time to die than
+  the flat minute did. Per-retry overlap is strictly less likely after this
+  change; only the number of overlaps that are possible at all went up.
+
+  The same doubling applies on Gemini's side: a requeue re-uploads under a new
+  name and nothing deletes the old one, so four starts can leave four remote
+  copies of a walkthrough instead of two, reclaimed by Gemini's own expiry
+  rather than by us.
   Also still open: any backoff WITHIN the poll.
 
 ## Firm monthly cost (for Julie)

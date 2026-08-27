@@ -179,6 +179,8 @@ const {
   reclaimableRunning,
   writeHeartbeat,
   RETRY_BACKOFF_MS,
+  retryDelayMs,
+  MAX_RETRY_DELAY_MS,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_STALE_AFTER_MS,
 } = await import("./job-runner");
@@ -710,7 +712,9 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
   // Only THIS error retries. Everything else here is terminal, and a
   // classifier that widened to any error would turn every genuine failure into
-  // two runs of a one-at-a-time queue and leave a video on the disk for ever.
+  // `MAX_REPORT_JOB_ATTEMPTS` runs of a one-at-a-time queue and leave a video
+  // on the disk for ever. Named rather than counted: the count was 2 when this
+  // was written and the cap has moved since.
   /**
    * THE DUPLICATE THAT BROADENING THE RETRY MAKES REACHABLE.
    *
@@ -1349,13 +1353,16 @@ describe("the wait a requeued job serves", () => {
    * to run, and there is no tolerance for anyone to argue about later.
    *
    * Both requeue paths take ONE clock reading and write it to `updated_at`
-   * while writing `reading + RETRY_BACKOFF_MS` to `not_before`, so the
+   * while writing `reading + retryDelayMs(attempts)` to `not_before`, so the
    * difference between the two columns is exact and owes nothing to when this
-   * test happened to run. It is also a stronger claim than the window it
+   * test happened to run. The expected value is a PARAMETER rather than the
+   * base constant because that delay is now a curve: a helper that assumed the
+   * base would only ever check the first attempt, which is the one case where
+   * hard-coding the wrong thing still measures green. It is also a stronger claim than the window it
    * replaced: it pins the sign and the size together, which is what a
    * mutation flipping `+` to `-` was getting past.
    */
-  function expectRequeueDelay() {
+  function expectRequeueDelay(expected: number) {
     const requeues = updates.filter((u) => u.values.status === "queued");
     // EXACTLY one. A stale write bleeding in from another test would otherwise
     // be picked up by `find` and silently become the thing measured below,
@@ -1372,7 +1379,7 @@ describe("the wait a requeued job serves", () => {
     // the runner about the size of the wait. The value itself is pinned
     // separately, because a derived assertion passes for ANY value and zero is
     // the one that hands back the immediate re-claim.
-    expect(notBefore.getTime() - updatedAt.getTime()).toBe(RETRY_BACKOFF_MS);
+    expect(notBefore.getTime() - updatedAt.getTime()).toBe(expected);
   }
 
   it("is a real delay, on the deadline path", async () => {
@@ -1384,14 +1391,20 @@ describe("the wait a requeued job serves", () => {
     kickJobRunner();
     await settle();
 
-    expectRequeueDelay();
+    // The FIRST failure, so the wait is the base and nothing about the
+    // abandoned-transfer argument that sized it has changed.
+    expectRequeueDelay(RETRY_BACKOFF_MS);
   });
 
   it("is a real delay on the boot reconcile too", async () => {
+    // ATTEMPTS IS STATED, not derived from the cap. It used to be
+    // `MAX_REPORT_JOB_ATTEMPTS - 1`, and once the wait grew with the attempt
+    // that fixture started measuring whichever wait the cap happened to land
+    // on. A fixture built out of the constant under test moves with it.
     const interrupted = job({
       id: 42,
       status: "running",
-      attempts: MAX_REPORT_JOB_ATTEMPTS - 1,
+      attempts: 1,
     });
     claimReturns = [];
     selectResults = [[interrupted]];
@@ -1403,7 +1416,28 @@ describe("the wait a requeued job serves", () => {
     // `attempts` no longer ordering the queue this row is the oldest and would
     // otherwise take the whole drain first, so a video that kills the process
     // would starve every healthy upload on the next boot as well.
-    expectRequeueDelay();
+    expectRequeueDelay(RETRY_BACKOFF_MS);
+  });
+
+  /**
+   * THE RECLAIM ASKS WITH THE ROW'S OWN COUNT TOO, and this is a separate
+   * assertion from the runner's because it is a separate call site. With only
+   * the first-attempt case above, hard-coding a 1 at either site measures
+   * green: the base is what a first attempt is supposed to get.
+   *
+   * It also matters most here. This is the path a video that kills the process
+   * takes, and the growing wait is the whole reason the attempt cap could be
+   * raised: each extra boot is bought at a wider spacing, so more healthy work
+   * gets through between them than the flat minute allowed.
+   */
+  it("waits longer on the reconcile when the row has failed before", async () => {
+    const interrupted = job({ id: 46, status: "running", attempts: 3 });
+    claimReturns = [];
+    selectResults = [[interrupted]];
+
+    await reconcileInterruptedJobs();
+
+    expectRequeueDelay(RETRY_BACKOFF_MS * 4);
   });
 
   it("is a minute, and this is the assertion that a zero would fail", () => {
@@ -1412,6 +1446,177 @@ describe("the wait a requeued job serves", () => {
     // someone sets it to 0 and hands every retry back the immediate re-claim
     // this column exists to remove.
     expect(RETRY_BACKOFF_MS).toBe(60_000);
+  });
+
+  /**
+   * THE CURVE ITSELF. Written as explicit multiples of the base rather than as
+   * literals: a literal restates the constant and passes on the day someone
+   * changes it, and deriving the EXPECTATION from `retryDelayMs` would just
+   * compare the function to itself.
+   */
+  it("doubles with each failure, so a later blip waits longer", () => {
+    expect(retryDelayMs(1)).toBe(RETRY_BACKOFF_MS);
+    expect(retryDelayMs(2)).toBe(RETRY_BACKOFF_MS * 2);
+    expect(retryDelayMs(3)).toBe(RETRY_BACKOFF_MS * 4);
+  });
+
+  /**
+   * BOTH ENDS OF THE CLAMP, and the assertion is a RANGE rather than a floor
+   * because each end fails differently and a floor alone only sees one of them.
+   *
+   * Below: a fraction or a negative returns a wait shorter than the base, which
+   * hands a retry back the immediate re-claim `not_before` exists to remove.
+   * Above: the exponent runs away, so a large `attempts` writes a `not_before`
+   * decades out and strands the row `queued` for ever.
+   *
+   * `NaN` and `Infinity` are in the list on purpose. Both survive arithmetic
+   * silently and reach `new Date`, where they become an Invalid Date rather
+   * than an error, and an earlier version of this guard let both straight
+   * through while this test's title claimed otherwise.
+   */
+  it("stays on the policy's own curve, whatever it is handed", () => {
+    // MEMBERSHIP, not just range, and that is what pins the rounding. A range
+    // alone leaves `Math.floor` untestable: without it `retryDelayMs(1.9)` is
+    // 2^0.9 of the base, about 111.8 seconds, which is finite, above the base
+    // and below the widest, so every range assertion passes on a delay that is
+    // not a wait this policy can produce.
+    const curve = Array.from(
+      { length: Math.max(1, MAX_REPORT_JOB_ATTEMPTS - 1) },
+      (_, i) => retryDelayMs(i + 1),
+    );
+    for (const odd of [0, -1, -1000, 0.5, 1.9, NaN, Infinity, -Infinity, 40]) {
+      const delay = retryDelayMs(odd);
+      expect(Number.isFinite(delay)).toBe(true);
+      expect(curve).toContain(delay);
+      expect(delay).toBeGreaterThanOrEqual(RETRY_BACKOFF_MS);
+      expect(delay).toBeLessThanOrEqual(MAX_RETRY_DELAY_MS);
+      // The value a caller would actually write. An Invalid Date stringifies
+      // rather than throwing, so assert the instant is real.
+      expect(Number.isNaN(new Date(Date.now() + delay).getTime())).toBe(false);
+    }
+  });
+
+  /**
+   * THE WHOLE POINT OF THE CARD, as arithmetic rather than as a comment.
+   *
+   * A report is failed on the run that reaches the cap, so the waits it can
+   * actually serve are the ones for attempts 1 through MAX-1. Their sum is the
+   * span from the end of its first run to the start of its last, and that span
+   * is what has to outlive a database incident. Ninety seconds did not.
+   *
+   * TWO assertions because they kill the same mutation at different caps, and
+   * an earlier version of this comment had them backwards. Deleting the growth
+   * leaves a flat backoff totalling `base * (MAX - 1)`. At today's cap of 4
+   * that is three minutes, so the absolute floor below is what fails it. Raise
+   * the cap past 5 and a flat policy clears five minutes on width alone, and
+   * the comparison against `base * (MAX - 1)` is the one still doing the work.
+   * Keep both; only the explanation was wrong.
+   */
+  it("gives a report a window that outlives a short database incident", () => {
+    let total = 0;
+    for (let attempt = 1; attempt < MAX_REPORT_JOB_ATTEMPTS; attempt++) {
+      total += retryDelayMs(attempt);
+    }
+    expect(total).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(total).toBeGreaterThan(
+      RETRY_BACKOFF_MS * (MAX_REPORT_JOB_ATTEMPTS - 1),
+    );
+  });
+
+  /**
+   * The cap's own value, for the same reason the base has one. Every other
+   * assertion in this file derives from it, so lowering it back to two leaves
+   * all of them green over a budget that once again fits inside ninety seconds.
+   */
+  it("is four attempts, and this is the assertion a two would fail", () => {
+    expect(MAX_REPORT_JOB_ATTEMPTS).toBe(4);
+  });
+
+  /**
+   * THE WAIT'S CEILING IS ABSOLUTE, and this is the pair of assertions that
+   * makes it mean something.
+   *
+   * The first version bounded the ATTEMPT by `MAX_REPORT_JOB_ATTEMPTS` and
+   * asserted the result against `retryDelayMs(MAX_REPORT_JOB_ATTEMPTS - 1)`.
+   * Both sides of that comparison were derived from the function under test at
+   * the cap under test, so it moved with every edit and could not fail in the
+   * direction that matters. It is the exact defect the block comment eleven
+   * lines above warns about, written by the person who wrote the warning.
+   *
+   * So: a literal for the ceiling, and an input far past any cap this policy
+   * will ever carry. Together they pin the property a future cap raise needs,
+   * which is that the tail FLATTENS rather than doubling.
+   */
+  it("never waits longer than the ceiling, whatever the cap becomes", () => {
+    expect(MAX_RETRY_DELAY_MS).toBe(240_000);
+    expect(retryDelayMs(50)).toBe(MAX_RETRY_DELAY_MS);
+  });
+
+  /**
+   * THE PRODUCT, NOT THE HELPER. Everything above proves `retryDelayMs`
+   * computes a curve. This proves the runner ASKS it for one, and asks with the
+   * row's own attempt count: passing a literal 1, or leaving the old constant
+   * in place, writes the base here and passes every other test in this block.
+   */
+  /**
+   * THE LAST ATTEMPT THE CAP ALLOWS, on the runner's own path, stated as a
+   * LITERAL so it cannot travel with the constant.
+   *
+   * Measured before this existed: narrowing `canRetryJob` to
+   * `attempts < MAX_REPORT_JOB_ATTEMPTS - 1`, a silent drop back to a
+   * three-start budget that ends a walkthrough one attempt early, left 74 of
+   * 75 tests green. Every test whose NAME is the boundary derives both ends
+   * from the cap, so all of them move with it and none can see the budget
+   * change size. The single red one failed on a count assertion that says
+   * nothing about the cap, and only because its fixture happened to sit here.
+   *
+   * There is a second reason this attempt needs naming. While the cap was 2,
+   * `attempts: 1` was at once the FIRST attempt and the LAST retryable one, so
+   * roughly ten fixtures at that value were boundary tests for free. At 4 those
+   * two things came apart and those fixtures now sit three attempts inside the
+   * edge, with names and comments that still read as the edge case. They are
+   * not wrong, they just stopped covering this.
+   */
+  it("still retries on the last attempt the cap allows", async () => {
+    const queued = job({ id: 44 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 3 }];
+    const driver = new Error(
+      "canceling statement due to statement timeout",
+    ) as Error & { code: string };
+    driver.code = "57014";
+    runReportPipeline.mockRejectedValue(
+      new Error("Failed query: update report_jobs", { cause: driver }),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    // Both halves, because either alone passes under a narrowed cap: a run that
+    // was failed writes no requeue, and a run that was requeued writes no
+    // terminal row.
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    expectRequeueDelay(RETRY_BACKOFF_MS * 4);
+  });
+
+  it("writes the longer wait when the row has already failed once", async () => {
+    const queued = job({ id: 43 });
+    selectResults = [[queued], []];
+    // A row on its SECOND run. `attempts` is incremented at claim, so this is
+    // what the runner's catch sees after the second failure.
+    claimReturns = [{ ...queued, status: "running", attempts: 2 }];
+    const driver = new Error(
+      "canceling statement due to statement timeout",
+    ) as Error & { code: string };
+    driver.code = "57014";
+    runReportPipeline.mockRejectedValue(
+      new Error("Failed query: update report_jobs", { cause: driver }),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    expectRequeueDelay(RETRY_BACKOFF_MS * 2);
   });
 });
 

@@ -45,10 +45,13 @@ export const reportJobsTable = pgTable(
     // `not_before` below for what took that over and why.
     //
     // TWO things spend it, and they share one cap. The reclaim requeues a job
-    // whose run stopped reporting in, and the runner requeues one whose Gemini
-    // poll passed its deadline. So a job that loses a run to a deploy has one
-    // deadline retry left rather than two, and a job that spends both runs on
-    // deadlines has nothing left for a restart. That coupling is accepted
+    // whose run stopped reporting in, and the runner requeues one whose run
+    // ended at a bound rather than at its work. So every run a deploy
+    // interrupts is one fewer retry for a deadline, and a job that spends the
+    // whole budget on deadlines has nothing left for a restart. Written without
+    // a literal count on purpose: the arithmetic version of this sentence was
+    // written against a cap of 2 and went silently false the day it moved.
+    // That coupling is accepted
     // rather than split into a second column, because the cap answers one
     // question either way: how many times is this video allowed to occupy a
     // queue that runs one job at a time.
@@ -208,11 +211,63 @@ export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
 
 /**
  * How many times one video may be STARTED before it is failed for good, counting
- * every reason a run can end early: a restart that interrupted it, and a Gemini
- * poll that passed its deadline. Two starts means one re-run, not two. See the
- * note on `attempts`.
+ * every reason a run can end early: a restart that interrupted it, an analysis
+ * poll that passed its deadline, a statement the database aborted, and anything
+ * else the runner could not name. See the note on `attempts`.
+ *
+ * WHY IT IS NOT TWO ANY MORE. Two starts spaced by one flat minute gave the
+ * whole budget a span of about ninety seconds, so a report that ran into a
+ * database slow enough to trip the pool's 30 second bound spent both attempts
+ * inside the same incident and went `failed` having never had a try outside it.
+ * The budget has to outlive the kind of trouble it exists to absorb.
+ *
+ * Four is not a free number. It is bounded from the other side by the case the
+ * reclaim's requeue argues about: a video large enough to exhaust the instance
+ * gets one process death per attempt, so this is also the count of crashes such
+ * a video can cause. That objection is what `retryDelayMs` answers rather than
+ * this constant. The waits between those starts are 60s, 120s and 240s now
+ * instead of a flat minute, so each extra boot is bought at a wider spacing and
+ * lets MORE healthy work through than the minute the old bound relied on.
+ *
+ * The two costs to state plainly, because both are paid by someone, and be
+ * careful to put them on the same clock. The WAITS between attempts now total
+ * about seven minutes rather than one. That is not the time to failure: each
+ * start can also burn `ANALYSIS_TIMEOUT_MS`, ten minutes, before it gives up,
+ * so a report failing on the deadline path every time takes roughly forty
+ * seven minutes to say so where it used to take about twenty one. And it can
+ * spend four analyses doing it rather than two, each of them billed even when
+ * the run stops waiting for it.
+ *
+ * The queue cost is the runs, not the waits. A waiting row is not claimable, so
+ * it releases the single worker and unrelated uploads go ahead of it; the runs
+ * do not, so one doomed report can occupy that worker for up to forty minutes
+ * rather than twenty.
+ *
+ * TWO CONSEQUENCES OF A LONGER BUDGET THAT ARE NOT ABOUT THE QUEUE, both found
+ * by review rather than by a failure, and neither addressed here.
+ *
+ * The disk reclaimers read "is anything generating" as a row in `queued` OR
+ * `running`, and a row held back by `not_before` is `queued`. So a retrying job
+ * now holds both sweeps off for the whole budget rather than for half of it.
+ * The bad shape is specific and worth naming: a run that failed BECAUSE the
+ * disk was full is now retried up to four times, and every one of those retries
+ * keeps alive the row that stops the sweep which would free the disk. A skipped
+ * orphan pass costs six hours.
+ *
+ * And a ROLLBACK narrows this cap while `attempts` stays in the row. The claim
+ * does not check the cap, so an image running the old value will claim a row
+ * queued at 2 or 3, and the first failure is terminal there. That discards the
+ * walkthrough unless the failure has a name. The moment someone is most likely
+ * to press rollback is a database incident, which is the moment this budget
+ * exists for, so treat a rollback across a cap change as something that can end
+ * in-flight retries early rather than as a neutral undo.
+ *
+ * Nobody is watching a progress bar for either number. What the project
+ * manager sees is a report that eventually arrives instead of one that failed
+ * during a database blip, and the panel already renders a requeued row as
+ * waiting to start rather than pretending to work.
  */
-export const MAX_REPORT_JOB_ATTEMPTS = 2;
+export const MAX_REPORT_JOB_ATTEMPTS = 4;
 
 /**
  * Whether a job that has just finished a run may have another.
