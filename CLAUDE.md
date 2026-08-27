@@ -1015,10 +1015,18 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   reclaim's requeue argues that a video large enough to exhaust the instance
   gets one process death per attempt, so the cap is also a count of crashes. The
   boots are now spaced one, two and four minutes apart rather than a flat
-  minute, so each buys more healthy throughput than the old bound relied on. Two
-  costs land elsewhere and are real: a report that cannot succeed takes about
-  seven minutes to say so instead of ninety seconds, and can spend four analyses
-  rather than two.
+  minute, so each buys more healthy throughput than the old bound relied on. Three
+  costs land elsewhere and are real, and the first two belong on the same clock.
+  The WAITS total about seven minutes rather than one, which is NOT the time to
+  failure: each start can also burn `ANALYSIS_TIMEOUT_MS`, so a report failing on
+  the analysis-deadline path every time takes roughly forty seven minutes to say
+  so where it took about twenty one, and up to forty of those minutes occupy the
+  single worker rather than releasing it. It can spend four analyses rather than
+  two, and each abandoned attempt is still billed. Third, an expired upload keeps
+  transferring, so four starts can hold four abandoned transfers instead of two;
+  [docs/adr/0001-deployment-architecture.md](./docs/adr/0001-deployment-architecture.md)
+  carries the measured bound and why the growth makes each individual overlap
+  less likely even as the possible count rises.
 
   **Both requeue sites ask `retryDelayMs` with the ROW's attempt count, and each
   is pinned separately.** With only a first-attempt case covered, hard-coding a

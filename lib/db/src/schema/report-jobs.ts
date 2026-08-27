@@ -45,10 +45,13 @@ export const reportJobsTable = pgTable(
     // `not_before` below for what took that over and why.
     //
     // TWO things spend it, and they share one cap. The reclaim requeues a job
-    // whose run stopped reporting in, and the runner requeues one whose Gemini
-    // poll passed its deadline. So a job that loses a run to a deploy has one
-    // deadline retry left rather than two, and a job that spends both runs on
-    // deadlines has nothing left for a restart. That coupling is accepted
+    // whose run stopped reporting in, and the runner requeues one whose run
+    // ended at a bound rather than at its work. So every run a deploy
+    // interrupts is one fewer retry for a deadline, and a job that spends the
+    // whole budget on deadlines has nothing left for a restart. Written without
+    // a literal count on purpose: the arithmetic version of this sentence was
+    // written against a cap of 2 and went silently false the day it moved.
+    // That coupling is accepted
     // rather than split into a second column, because the cap answers one
     // question either way: how many times is this video allowed to occupy a
     // queue that runs one job at a time.
@@ -226,10 +229,24 @@ export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
  * instead of a flat minute, so each extra boot is bought at a wider spacing and
  * lets MORE healthy work through than the minute the old bound relied on.
  *
- * The two costs to state plainly, because both are paid by someone. A report
- * that genuinely cannot succeed now takes about seven minutes to say so instead
- * of ninety seconds, and it can spend up to four analyses doing it rather than
- * two.
+ * The two costs to state plainly, because both are paid by someone, and be
+ * careful to put them on the same clock. The WAITS between attempts now total
+ * about seven minutes rather than one. That is not the time to failure: each
+ * start can also burn `ANALYSIS_TIMEOUT_MS`, ten minutes, before it gives up,
+ * so a report failing on the deadline path every time takes roughly forty
+ * seven minutes to say so where it used to take about twenty one. And it can
+ * spend four analyses doing it rather than two, each of them billed even when
+ * the run stops waiting for it.
+ *
+ * The queue cost is the runs, not the waits. A waiting row is not claimable, so
+ * it releases the single worker and unrelated uploads go ahead of it; the runs
+ * do not, so one doomed report can occupy that worker for up to forty minutes
+ * rather than twenty.
+ *
+ * Nobody is watching a progress bar for either number. What the project
+ * manager sees is a report that eventually arrives instead of one that failed
+ * during a database blip, and the panel already renders a requeued row as
+ * waiting to start rather than pretending to work.
  */
 export const MAX_REPORT_JOB_ATTEMPTS = 4;
 

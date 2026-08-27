@@ -711,7 +711,9 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
   // Only THIS error retries. Everything else here is terminal, and a
   // classifier that widened to any error would turn every genuine failure into
-  // two runs of a one-at-a-time queue and leave a video on the disk for ever.
+  // `MAX_REPORT_JOB_ATTEMPTS` runs of a one-at-a-time queue and leave a video
+  // on the disk for ever. Named rather than counted: the count was 2 when this
+  // was written and the cap has moved since.
   /**
    * THE DUPLICATE THAT BROADENING THE RETRY MAKES REACHABLE.
    *
@@ -1350,9 +1352,12 @@ describe("the wait a requeued job serves", () => {
    * to run, and there is no tolerance for anyone to argue about later.
    *
    * Both requeue paths take ONE clock reading and write it to `updated_at`
-   * while writing `reading + RETRY_BACKOFF_MS` to `not_before`, so the
+   * while writing `reading + retryDelayMs(attempts)` to `not_before`, so the
    * difference between the two columns is exact and owes nothing to when this
-   * test happened to run. It is also a stronger claim than the window it
+   * test happened to run. The expected value is a PARAMETER rather than the
+   * base constant because that delay is now a curve: a helper that assumed the
+   * base would only ever check the first attempt, which is the one case where
+   * hard-coding the wrong thing still measures green. It is also a stronger claim than the window it
    * replaced: it pins the sign and the size together, which is what a
    * mutation flipping `+` to `-` was getting past.
    */
@@ -1452,18 +1457,32 @@ describe("the wait a requeued job serves", () => {
     expect(retryDelayMs(1)).toBe(RETRY_BACKOFF_MS);
     expect(retryDelayMs(2)).toBe(RETRY_BACKOFF_MS * 2);
     expect(retryDelayMs(3)).toBe(RETRY_BACKOFF_MS * 4);
-    expect(retryDelayMs(4)).toBe(RETRY_BACKOFF_MS * 8);
   });
 
   /**
-   * THE FLOOR. A fractional or negative multiplier would return a wait SHORTER
-   * than the base, which is the single direction that hands a retry back the
-   * immediate re-claim `not_before` exists to remove. Nothing calls it with
-   * these today; the guard is what keeps that true after the next caller.
+   * BOTH ENDS OF THE CLAMP, and the assertion is a RANGE rather than a floor
+   * because each end fails differently and a floor alone only sees one of them.
+   *
+   * Below: a fraction or a negative returns a wait shorter than the base, which
+   * hands a retry back the immediate re-claim `not_before` exists to remove.
+   * Above: the exponent runs away, so a large `attempts` writes a `not_before`
+   * decades out and strands the row `queued` for ever.
+   *
+   * `NaN` and `Infinity` are in the list on purpose. Both survive arithmetic
+   * silently and reach `new Date`, where they become an Invalid Date rather
+   * than an error, and an earlier version of this guard let both straight
+   * through while this test's title claimed otherwise.
    */
-  it("never returns less than the base, whatever it is handed", () => {
-    for (const odd of [0, -1, -1000, 0.5, 1.9]) {
-      expect(retryDelayMs(odd)).toBeGreaterThanOrEqual(RETRY_BACKOFF_MS);
+  it("stays inside the policy's own range, whatever it is handed", () => {
+    const widest = retryDelayMs(MAX_REPORT_JOB_ATTEMPTS - 1);
+    for (const odd of [0, -1, -1000, 0.5, 1.9, NaN, Infinity, -Infinity, 40]) {
+      const delay = retryDelayMs(odd);
+      expect(Number.isFinite(delay)).toBe(true);
+      expect(delay).toBeGreaterThanOrEqual(RETRY_BACKOFF_MS);
+      expect(delay).toBeLessThanOrEqual(widest);
+      // The value a caller would actually write. An Invalid Date stringifies
+      // rather than throwing, so assert the instant is real.
+      expect(Number.isNaN(new Date(Date.now() + delay).getTime())).toBe(false);
     }
   });
 

@@ -5,6 +5,7 @@ import {
   db,
   reportJobsTable,
   canRetryJob,
+  MAX_REPORT_JOB_ATTEMPTS,
   type ReportJob,
   type ReportJobStage,
 } from "@workspace/db";
@@ -64,8 +65,13 @@ const DRAIN_RETRY_MS = 30_000;
  * second transfer of the same file while the first is still holding the
  * uplink, which is what makes a retry MORE likely to expire than the run that
  * provoked it. Too long and it comes out of a PM's afternoon: the job already
- * spent `ANALYSIS_TIMEOUT_MS` failing, and with two attempts in total this
- * delay is on the path of the last one there is.
+ * spent `ANALYSIS_TIMEOUT_MS` failing before this delay is added to it.
+ *
+ * THIS ARGUMENT NOW SIZES THE FIRST WAIT ONLY. `retryDelayMs` below doubles it
+ * for each further failure, so the upper bound above is what keeps the FIRST
+ * retry prompt, and the later waits are sized by a different question: whether
+ * the budget outlives an incident. Read the two together before changing
+ * either, because lowering this moves both.
  *
  * A minute sits between those. Against the ten minute budget it is 10% of one
  * attempt, and against the worst complete run measured in production, 110.4s
@@ -120,13 +126,28 @@ export const RETRY_BACKOFF_MS = 60_000;
  * guess, and a second policy drifts from the first.
  *
  * `attempts` on a row being requeued already counts the run that just ended, so
- * the first requeue asks with 1. Guarded at 1 rather than trusting the caller:
- * a 0 or a negative would otherwise produce a fractional multiplier and hand
- * back a wait SHORTER than the constant, which is the one direction that
- * restores the immediate re-claim `not_before` exists to remove.
+ * the first requeue asks with 1.
+ *
+ * CLAMPED AT BOTH ENDS, because both ends write a `not_before` the queue can
+ * never reach and neither says anything when it does. Below 1, a fraction or a
+ * negative gives a wait SHORTER than the base, which restores the immediate
+ * re-claim this column exists to remove. Above the last retryable attempt, the
+ * exponent runs away: an `attempts` of 40 asks for 2^39 minutes, which lands
+ * `not_before` past the year 3000 and strands the row `queued` for ever. A
+ * non-finite input is the same failure wearing a different hat, since `NaN` and
+ * `Infinity` both reach `new Date` and produce an Invalid Date, so it takes the
+ * floor with them.
+ *
+ * Neither end is reachable from the two callers in this file: both gate on
+ * `canRetryJob` first and `attempts` is a NOT NULL integer. The clamp is here
+ * because the function is EXPORTED, so the next caller is the one it is for,
+ * and because a silent bad date is the worst way for that to be discovered.
  */
 export function retryDelayMs(attempts: number): number {
-  const completed = Math.max(1, Math.floor(attempts));
+  const ceiling = Math.max(1, MAX_REPORT_JOB_ATTEMPTS - 1);
+  const completed = Number.isFinite(attempts)
+    ? Math.min(ceiling, Math.max(1, Math.floor(attempts)))
+    : 1;
   return RETRY_BACKOFF_MS * 2 ** (completed - 1);
 }
 
@@ -706,15 +727,17 @@ async function runJobInner(job: ReportJob): Promise<void> {
     //
     // The cap is checked HERE rather than left to the claim query. The claim
     // gate delays a requeued job, it does not stop one: without this check an
-    // uncapped requeue would come back every `RETRY_BACKOFF_MS` for ever
+    // uncapped requeue would keep coming back on the requeue delay for ever
     // instead of on the very next pass, which is slower to notice and no less
     // permanent.
     // `attempts` is incremented at claim, so the value on this row already
     // counts the run that just failed.
     //
-    // NOTE this spends the same `attempts` budget as the reclaim, so a
-    // job interrupted by a deploy gets one deadline retry rather than two. The
-    // argument for sharing one column lives on that column.
+    // NOTE this spends the same `attempts` budget as the reclaim, so every run
+    // a deploy interrupts is one fewer deadline retry. The argument for sharing
+    // one column lives on that column. Stated without a count deliberately: the
+    // arithmetic version of this sentence was written against a cap of 2 and
+    // went silently false the day the cap moved.
     // ONE condition for every bound, not one per bound. It began as the three
     // analysis phases sharing a budget; it now also covers a statement the
     // database aborted, because the pool bounds those too. The right answer is
@@ -723,22 +746,20 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // does not appear in this test, because a discriminator the runner branches
     // on is a second policy waiting to drift from the first.
     //
-    // WHAT THIS WIDENS, AND THE COST OF IT, said plainly because the card did
-    // not ask for it and a reader should not have to derive it. Before, only a
-    // Gemini deadline spent an attempt this way; now any statement the
-    // database aborts does too. `MAX_REPORT_JOB_ATTEMPTS` is 2 and
-    // `RETRY_BACKOFF_MS` is 60 seconds, so the whole budget fits inside about
-    // ninety seconds, and a managed-database failover or maintenance restart
-    // routinely runs longer than that. A report caught by one therefore
-    // reaches the cap and goes `failed`, and `keepVideo` buys nothing at the
-    // cap because nothing consumes a kept file: the reclaim only looks at
-    // `running` rows and there is no retry control in the product.
+    // WHAT THIS WIDENS, AND THE COST OF IT, said plainly because a reader
+    // should not have to derive it. Before, only a Gemini deadline spent an
+    // attempt this way; now any statement the database aborts does too.
     //
-    // It is still the better trade than what it replaces, which was the run
-    // hanging for ever and holding every queued report behind it. But the two
-    // failures have different natural timescales sharing one constant, and
-    // sizing a database backoff properly is a change to the retry policy
-    // rather than to this bound, so it is a card rather than an edit here.
+    // That widening used to be bounded badly. The cap was 2 and the wait was a
+    // flat minute, so the whole budget fitted inside about ninety seconds and a
+    // report meeting a slow database spent all of it inside one incident. The
+    // budget is 4 starts now, spaced by `retryDelayMs`, so the waits alone span
+    // about seven minutes. That is the fix, not a deferral.
+    //
+    // What it does NOT fix, and the honest limit of the trade: at the cap the
+    // row still goes `failed`, and `keepVideo` buys nothing there because
+    // nothing consumes a kept file. The reclaim only looks at `running` rows
+    // and there is no retry control in the product.
     //
     // The reason this matters more than it reads. Gemini was already bounded,
     // so before the pool was, a run could stall inside any statement and stay
@@ -760,7 +781,7 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // The two ways to be wrong are not comparable, which is what settles it.
     // Retrying something genuinely broken costs one more attempt and one more
     // analysis call, bounded by `MAX_REPORT_JOB_ATTEMPTS` and spaced by
-    // `RETRY_BACKOFF_MS`. Not retrying something recoverable costs the project
+    // `retryDelayMs`, which widens that spacing with each failure. Not retrying something recoverable costs the project
     // manager another upload from a jobsite over cellular.
     //
     // THE CAP IS WHERE THIS STOPS, and that is what keeps it from becoming a
@@ -1008,8 +1029,9 @@ async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
  * Put a running job back in the queue, keeping its video, after a delay.
  *
  * The delay is the point of the column and not a detail of it. The run that
- * just ended was abandoned rather than cancelled, and `RETRY_BACKOFF_MS` says
- * what that costs; starting again immediately is the least likely moment for
+ * just ended was abandoned rather than cancelled, and `retryDelayMs` says what
+ * that costs, which is `RETRY_BACKOFF_MS` on the first requeue and more on
+ * each one after it; starting again immediately is the least likely moment for
  * whatever stalled to have cleared, and on the upload phase it is actively
  * harmful, because the transfer this process gave up on is still running.
  *
@@ -1317,14 +1339,20 @@ export async function reconcileInterruptedJobs(): Promise<{
                 // would take the next boot's whole drain with it before any
                 // healthy upload got a turn.
                 //
-                // Be exact about what a minute buys, because the loose version
-                // of this sentence is what someone would lean on to raise the
-                // attempt cap. Concurrency is one and a report takes minutes, so
-                // the window lets exactly ONE healthy job be claimed ahead of
-                // the killer, not all of them: the next claim after that job
-                // finishes sees the killer as the oldest claimable row. The cap
-                // is what bounds the damage, at two boots. Raising it buys
-                // another restart AND another round of this.
+                // Be exact about what the wait buys, because the loose
+                // version of this sentence reads as a licence to raise the
+                // attempt cap freely. Concurrency is one and a report takes
+                // minutes, so a one minute window lets exactly ONE healthy job
+                // be claimed ahead of the killer, not all of them: the next
+                // claim after that job finishes sees the killer as the oldest
+                // claimable row. The cap bounds the damage, and it is 4 boots
+                // now rather than 2.
+                //
+                // What makes that affordable is that the wait is no longer
+                // flat. `retryDelayMs` doubles it, so the killer's boots fall
+                // one, two and four minutes apart and each later window clears
+                // more healthy work than the first. Raising the cap without
+                // that growth would have bought restarts and nothing else.
                 notBefore: new Date(requeuedAt + retryDelayMs(job.attempts)),
                 updatedAt: new Date(requeuedAt),
               },
