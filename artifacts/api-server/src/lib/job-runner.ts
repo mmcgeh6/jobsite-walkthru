@@ -937,6 +937,11 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // was full, which needs its 500MB back rather than held for hours.
       //
       // A failure we can NAME keeps its file, and that split is the point.
+      //
+      // AND THIS DECIDES THE DECISION, not the file's fate. A run that already
+      // committed a report never reaches the discard at all: its failure write
+      // is refused by the guard in `writeTerminalState`, which throws, and the
+      // catch below returns before `discardVideo` is called.
       // The deadline and the statement bound are both ways the LAST attempt
       // dies unfairly, and neither says anything about the work, so the upload
       // survives them. Anything we cannot name might be the disk itself, which
@@ -952,18 +957,32 @@ async function runJobInner(job: ReportJob): Promise<void> {
     if ("requeue" in outcome) await requeueForRetry(job);
     else await writeTerminalState(job, outcome);
   } catch (err) {
-    // The work is done but we could not record it. Leaving the row as `running`
-    // is the safe failure: the reclaim promotes a running job that has a
-    // report to succeeded rather than re-running it, so this cannot produce a
-    // second report for one upload.
+    // The work is done and its outcome is not recorded. Leaving the row as
+    // `running` is the safe failure: the reclaim promotes a running job that
+    // has a report to succeeded rather than re-running it, so this cannot
+    // produce a second report for one upload.
     //
-    // KEEP the video. The row still says `running`, so the reconcile will either
-    // promote it (and delete the video there) or requeue it, and a requeued job
-    // with no video fails immediately on ENOENT. Deleting here would turn a
-    // recoverable database blip into a lost upload. Raised by cross-model review.
+    // TWO WAYS TO GET HERE, and only one of them is a fault. A write that
+    // genuinely failed is the blip this path was built for; a failure write
+    // REFUSED by its own `report_id IS NULL` guard is the guard working, on a
+    // run that finished its report and then threw. The landing is identical
+    // and deliberately so, and the thrown message is the only thing that
+    // separates them, which is why it names both. Hence "did not record"
+    // rather than "could not": the second case is a decision, not a failure.
+    //
+    // KEEP the video. The row still says `running`, so the reconcile will
+    // either promote it or requeue it, and a requeued job with no video fails
+    // immediately on ENOENT. Deleting here would turn a recoverable database
+    // blip into a lost upload. Raised by cross-model review.
+    //
+    // The reconcile does NOT reclaim the file: `reconcileInterruptedJobs`
+    // never deletes a video (see its own docblock), so what frees this one is
+    // `sweepOrphanedVideos` on its hourly timer, once the row is no longer
+    // `queued` or `running` and the file is past its mtime grace. An earlier
+    // version of this comment credited the reconcile with the delete.
     logger.error(
       { err, jobId: job.id, videoPath: job.videoPath },
-      "could not record the final state of a finished job; keeping its video for the reclaim",
+      "did not record the final state of a finished job; keeping its video for the reclaim",
     );
     captureJobError(err, "job_finalize", job.id);
     return;
@@ -1003,18 +1022,48 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * AND THE FAILURE ARM WILL NOT OVERWRITE A ROW THAT HAS A REPORT. Same clause
  * as the requeue's, for the same reason, on the other terminal path: the
  * pipeline stamps `report_id` inside the transaction that inserts the report
- * and keeps working, so `ensureFreshPdf` can throw after that commit. Under
- * the cap the requeue refuses such a row and the reconcile promotes it; at the
- * cap there is no requeue, and without this clause the row went `failed` while
- * carrying a real report id. Nothing corrected it afterwards, because the
- * reconcile only ever reads `running` rows, so a project manager was left with
- * a finished report labelled a failure and the obvious response is to upload
- * the walkthrough a second time.
+ * and keeps working, so a database error after that commit reaches the runner's
+ * catch with a complete report already on the row. Be exact about the size of
+ * that population rather than saying "the last step can throw": `renderOnce`
+ * catches everything from the render itself and falls back to the stored file,
+ * so what is left uncaught is a failed SELECT in `readPdfState`. Narrow, and
+ * the consequence is not: at the cap the row went `failed` while carrying a
+ * real report id, nothing corrected it afterwards because the reconcile only
+ * ever reads `running` rows, and the PM was left with a finished report
+ * labelled a failure. The obvious response to that is to upload the
+ * walkthrough a second time, which costs a jobsite cellular upload and a
+ * second analysis and yields two reports for one walkthrough.
  *
  * ONLY the failure arm. The success arm SETS `report_id` on a row the pipeline
  * has already stamped, so the same clause there would refuse every successful
  * run: the write would match nothing, throw, and the caller would keep a video
  * it should have discarded. Both directions are pinned in the tests.
+ *
+ * A REFUSAL RECORDS THE TRUTH RATHER THAN LEAVING THE ROW `running`, and that
+ * is the part worth reading before changing any of this. Refusing and throwing
+ * was built first, on the reasoning that the reconcile's promotion arm already
+ * handles a `running` row that has a report, so the existing recovery could
+ * own it. It does, in about 105 seconds. The problem is what a `running` row
+ * costs while it waits, and what happens if that promotion never lands:
+ *
+ *   `generationInProgress` counts `queued` and `running`, and BOTH disk
+ *   reclaimers gate on it, so a stuck row disarms the orphan sweep and the
+ *   strip sweep entirely rather than delaying them.
+ *   `sweepOrphanedVideos` keeps the same status pair, so the row protects its
+ *   own 500MB walkthrough for as long as it sits there, and
+ *   `KEPT_VIDEO_CEILING_MS` does not bound that case, because that ceiling
+ *   assumes the row has LEFT `queued` and `running`.
+ *   `ACTIVE_JOB_STATUSES` refuses to delete the jobsite, and
+ *   `DELETE /api/jobs/:jobId` takes only a `failed` row, so the PM sees a
+ *   frozen card they cannot dismiss.
+ *
+ * The watchdog's pass logs its own failure and is not retried, so a promotion
+ * that keeps failing leaves every one of those permanent. Trading a wrong
+ * terminal state for a global cleanup kill switch is not a fix. So this writes
+ * the promotion itself, in the same statement pair, from the process that just
+ * discovered the fact: the guard's refusal IS the knowledge that a report
+ * exists. It is the reconcile's own policy, applied 105 seconds earlier by
+ * the one process that cannot be wrong about it.
  */
 async function writeTerminalState(
   job: Pick<ReportJob, "id" | "attempts">,
@@ -1035,9 +1084,15 @@ async function writeTerminalState(
         error: outcome.error,
         updatedAt: new Date(),
       };
+  // ONE `owned` expression composed two ways, rather than two calls. The arms
+  // now differ by exactly the clause that is the point, and each is pinned
+  // WHOLE in the tests: splitting a shared expression is how the failure arm
+  // lost the full-text assertion that used to cover both of them, which let
+  // `or` in place of `and`, and dropping `owned` outright, pass the suite.
+  const owned = ownedByThisRun(job);
   const where = succeeding
-    ? ownedByThisRun(job)
-    : and(ownedByThisRun(job), isNull(reportJobsTable.reportId));
+    ? owned
+    : and(owned, isNull(reportJobsTable.reportId));
 
   await withDbRetry(async () => {
     const rows = await db
@@ -1048,19 +1103,53 @@ async function writeTerminalState(
     // A WHERE that matches nothing succeeds, so without reading the result
     // this write could not report its own miss. Same shape, and the same
     // reason, as the requeue's check below.
+    if (rows.length === 1) return;
+
+    // The success arm has one way to miss: this run lost its row. Nothing here
+    // can repair that, and the caller's catch is the right landing.
+    if (succeeding) {
+      throw new Error("terminal write matched no running row for this attempt");
+    }
+
+    // THE FAILURE ARM HAS TWO, and only one of them is a fault. Either the run
+    // lost its row, or the guard above refused because a report is already
+    // committed. Both are answered by the same statement, which is why there is
+    // no second read to tell them apart: promoting requires only that the row
+    // is still ours AND carries a report, so a run that lost its row matches
+    // nothing here too and falls through to the throw.
     //
-    // The message names BOTH reasons a failure write can miss, because the
-    // second one is the guard above WORKING rather than an anomaly, and the
-    // caller's log line is the only place the difference is visible. Not
-    // separated into two errors: telling them apart needs a second read of the
-    // row, which is its own race, and the landing is identical either way.
-    if (rows.length !== 1) {
+    // IN THE SAME `withDbRetry` ATTEMPT, deliberately. A refusal is
+    // deterministic, so retrying the failure write could never satisfy it: the
+    // retry budget exists for a blip, and spending it on a predicate that will
+    // never be true again is waste the caller pays for in worker time.
+    //
+    // `report_id` is not set, because the row already carries the right one and
+    // this process never learned its value: the pipeline threw, so the outcome
+    // it handed back is an error rather than a report id.
+    const promoted = await db
+      .update(reportJobsTable)
+      .set({
+        status: "succeeded",
+        stage: null,
+        error: null,
+        updatedAt: new Date(),
+      })
+      .where(and(owned, isNotNull(reportJobsTable.reportId)))
+      .returning({ id: reportJobsTable.id });
+    if (promoted.length !== 1) {
       throw new Error(
-        succeeding
-          ? "terminal write matched no running row for this attempt"
-          : "terminal write matched no running row for this attempt, or the run had already committed a report",
+        "terminal write matched no running row for this attempt, and the run had committed no report",
       );
     }
+    // WARN AND NO SENTRY EVENT, matching the requeue branch above rather than
+    // the finalize catch below. Something did go wrong, after the report was
+    // committed, and an operator should be able to find it; but the mechanism
+    // WORKED, and an alert that fires on correct behaviour is how the real
+    // `job_finalize` case stops being read.
+    logger.warn(
+      { jobId: job.id, attempt: job.attempts },
+      "a run failed after committing its report; recorded as succeeded rather than failed",
+    );
   });
 }
 

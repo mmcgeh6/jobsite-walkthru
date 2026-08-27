@@ -587,12 +587,21 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
    * reads `running` rows, so the PM is left with a finished report labelled a
    * failure and the obvious response is to upload the walkthrough again.
    *
-   * THE WHERE IS THE ASSERTION, and that is a limitation of the harness rather
-   * than a preference: the fake records statements and does not evaluate a
-   * predicate, so no fixture can make the guard itself refuse. Rendered
-   * through the real dialect rather than read with `describeSql`, because the
-   * mutation that matters most here is `isNotNull`, and a column-name scan
-   * cannot see the direction of a null test.
+   * THE WHOLE STATEMENT, not a regex over it, and that is the correction
+   * rather than a preference. This assertion began as two `toMatch` checks for
+   * the presence and direction of the null test, and three mutations walked
+   * straight through them: `or` in place of `and`, which stamps `failed` over
+   * EVERY row in the table whose report id is null including other PMs'
+   * queued uploads; dropping `ownedByThisRun` outright, which reopens the
+   * deploy race a previous card closed; and collapsing the thrown message.
+   * All three were measured passing 79 of 79.
+   *
+   * The reason the hole opened is worth more than the fix. Both arms used to
+   * share ONE `ownedByThisRun(job)` expression, so the full-text assertion on
+   * the SUCCESS write ("guards the terminal write on the run, not just the
+   * row") transitively covered the failure write too. Splitting the expression
+   * to add one clause left the failure arm with nothing pinning it whole. A
+   * shared expression carries its assertions with it; a copy does not.
    */
   it("never records a run that already produced a report as failed", async () => {
     const queued = job({ id: 22, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
@@ -612,37 +621,142 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
     const terminal = updates.find((u) => u.values.status === "failed");
     expect(terminal).toBeDefined();
-    const { sql: text } = new PgDialect().sqlToQuery(terminal!.where as never);
-    // The DIRECTION, pinned. `is not null` would fail every ordinary failure's
-    // write instead, which the sibling tests above would catch, but only
-    // because they assert the row landed; asserting the clause exists would
-    // pass on the inversion.
-    expect(text).toMatch(/"report_id" is null/);
-    expect(text).not.toMatch(/is not null/);
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      terminal!.where as never,
+    );
+    expect(text).toBe(
+      '(("report_jobs"."id" = $1 and "report_jobs"."status" = $2' +
+        ' and "report_jobs"."attempts" = $3)' +
+        ' and "report_jobs"."report_id" is null)',
+    );
+    expect(params).toEqual([22, "running", MAX_REPORT_JOB_ATTEMPTS]);
   });
 
   /**
-   * THE OTHER DIRECTION, and it is not the same test twice.
+   * AND THE REFUSAL ITSELF, which is the behaviour the guard exists to create.
    *
-   * The success write sets `report_id` on a row the pipeline has ALREADY
-   * stamped, so the same clause on that statement would refuse every
-   * successful run. The existing success test catches that by asserting the
-   * video is deleted, which only happens when the write lands; this pins the
-   * statement itself, so the guard cannot be hoisted onto the shared builder
-   * and left to a behavioural test three hundred lines away to notice.
+   * The fixture above never reaches it: with `returningQueue` empty every
+   * `.returning()` hands back the whole of `claimReturns`, so that write LANDS
+   * and the run it drives records `failed`. It measures the statement, which is
+   * worth doing, and nothing else. An earlier docblock here claimed no fixture
+   * could drive the refusal, because the fake does not evaluate a predicate.
+   * That is wrong about this harness: the fake takes the match count from
+   * `returningQueue`, so the refusal's CONSEQUENCE is reachable even though its
+   * CAUSE is not, which is exactly how the requeue's own miss is already driven.
+   *
+   * TWO ENTRIES PER ATTEMPT now, because a refused failure write is followed by
+   * the promotion in the same `withDbRetry` attempt. `[[claimed], [], [claimed]]`
+   * is the claim, the refused failure write, then the promotion landing.
    */
-  it("does not guard the success write on the same column", async () => {
-    const queued = job({ id: 23 });
+  it("records a run that already committed a report as succeeded, not failed", async () => {
+    const queued = job({ id: 24, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
     selectResults = [[queued], []];
-    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+    claimReturns = [claimed];
+    returningQueue = [[claimed], [], [claimed]];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
 
     kickJobRunner();
     await settle();
 
-    const terminal = updates.find((u) => u.values.status === "succeeded");
-    expect(terminal).toBeDefined();
-    const { sql: text } = new PgDialect().sqlToQuery(terminal!.where as never);
-    expect(text).not.toMatch(/report_id/);
+    // THE PROMOTION, and its own WHERE pinned whole. `isNotNull` is the
+    // direction that matters: inverted, this would promote precisely the rows
+    // that produced nothing.
+    const promotion = updates.find((u) => u.values.status === "succeeded");
+    expect(promotion).toBeDefined();
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      promotion!.where as never,
+    );
+    expect(text).toBe(
+      '(("report_jobs"."id" = $1 and "report_jobs"."status" = $2' +
+        ' and "report_jobs"."attempts" = $3)' +
+        ' and "report_jobs"."report_id" is not null)',
+    );
+    expect(params).toEqual([24, "running", MAX_REPORT_JOB_ATTEMPTS]);
+    // It must not stamp a report id. This process never learned one: the
+    // pipeline threw, so the outcome it handed back was an error.
+    expect(promotion!.values).not.toHaveProperty("reportId");
+    // And it clears the failure sentence, or the row would read as succeeded
+    // while carrying "upload it again" for the PM's panel to render.
+    expect(promotion!.values.error).toBeNull();
+    expect(promotion!.values.stage).toBeNull();
+
+    // NOT LEFT `running`, which is the whole reason the promotion is here
+    // rather than left to the reconcile: a `running` row disarms both disk
+    // reclaimers through `generationInProgress`, protects its own walkthrough
+    // in `sweepOrphanedVideos`' keep set, refuses the jobsite's deletion, and
+    // leaves a card the PM cannot dismiss.
+    //
+    // WARN, AND NO `job_finalize` EVENT: the mechanism worked. An alert firing
+    // on correct behaviour is how the real `job_finalize` case stops being
+    // read. Scoped to that tag rather than asserting the spy was never called,
+    // because the run genuinely DID fail and its own `report_generation`
+    // capture is correct and must stay. A bare not-called assertion here would
+    // have measured that instead, and it did while this test was written.
+    expect(captureJobError).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "job_finalize",
+      claimed.id,
+    );
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("did not record the final state"),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: claimed.id }),
+      expect.stringContaining("recorded as succeeded rather than failed"),
+    );
+  });
+
+  /**
+   * THE OTHER MISS, which the promotion must NOT paper over.
+   *
+   * A failure write can also match nothing because this run lost its row to a
+   * newer process, and that row may be mid-pipeline with no report. Promoting
+   * it would report a report that does not exist. One statement answers both:
+   * the promotion requires the row to be ours AND to carry a report, so a lost
+   * row matches nothing there either and falls through to the throw, and the
+   * caller's catch keeps the walkthrough for the reclaim.
+   *
+   * Seven entries: the claim, then three `withDbRetry` attempts of two
+   * statements each, all matching nothing.
+   */
+  it("keeps the walkthrough when the run lost its row and committed no report", async () => {
+    const queued = job({ id: 25, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    returningQueue = [[claimed], [], [], [], [], [], []];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settleRetries();
+
+    // Nothing terminal landed, and the walkthrough survives for the reclaim.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.anything(),
+      "job_finalize",
+      claimed.id,
+    );
+    // THE MESSAGE, because it is the only thing separating this from the
+    // promotion above once both have landed in the log.
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: expect.objectContaining({
+          message: expect.stringContaining("committed no report"),
+        }),
+      }),
+      expect.stringContaining("did not record the final state"),
+    );
   });
 
   // THE COMPARE-AND-SWAP, not just the values. Two mutants survived the first
@@ -811,8 +925,19 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
     const requeue = updates.find((u) => u.values.status === "queued");
     expect(requeue).toBeDefined();
-    const { sql: text } = new PgDialect().sqlToQuery(requeue!.where as never);
-    expect(text).toContain('"report_jobs"."report_id" is null');
+    // THE WHOLE STATEMENT. `toContain` on the null test alone survives `or`
+    // in place of `and`, which would requeue every row in the table whose
+    // report id is null. Measured on the terminal write's copy of this same
+    // clause, which is why both are pinned whole rather than only the new one.
+    const { sql: text, params } = new PgDialect().sqlToQuery(
+      requeue!.where as never,
+    );
+    expect(text).toBe(
+      '(("report_jobs"."id" = $1 and "report_jobs"."status" = $2' +
+        ' and "report_jobs"."attempts" = $3)' +
+        ' and "report_jobs"."report_id" is null)',
+    );
+    expect(params).toEqual([46, "running", 1]);
   });
 
   /**
