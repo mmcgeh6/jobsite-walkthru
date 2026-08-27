@@ -184,9 +184,9 @@ export interface SyncCandidateBatch {
    * being compared here was written by the database clock (`reports.updated_at`
    * comes from `sql\`now()\`` at the three revision bump sites, `behind_since`
    * from this module), so measuring them against the Node process clock would
-   * fold container clock skew straight into the quiet period. On a two minute
-   * window that is not a rounding error, and the failure would be a report that
-   * syncs early or never, with nothing in the logs to say why.
+   * fold container clock skew straight into the quiet period. On a window of a
+   * few minutes that is not a rounding error, and the failure would be a report
+   * that syncs early or never, with nothing in the logs to say why.
    */
   now: Date;
 }
@@ -549,9 +549,20 @@ async function recordDropboxPath(
  * exact behaviour the quiet period was built to stop.
  *
  * Clearing it means the report's next behind-life is anchored by the next tick's
- * marking statement, so it is delivered again at most 10 minutes later. That is
- * what "syncs at least every ten minutes while under continuous edit" means, and
- * it is a success criterion of this card rather than a compromise. The window
+ * marking statement. BE PRECISE ABOUT THE BOUND THAT BUYS, because an earlier
+ * version of this paragraph rounded it to "syncs at least every ten minutes
+ * while under continuous edit" and that was never exactly true: the anchor is
+ * stamped on the first tick that sees the report behind AFTER the delivery, so
+ * the real gap is the ceiling plus the wait for the next edit plus one tick.
+ * Driven through `decideSyncEligibility` at the 30 second tick, a PM editing
+ * every 90 seconds is delivered about every 11 minutes, not 10, and always was.
+ *
+ * What DID change when the quiet period went from two minutes to five is who
+ * this path applies to. A correction every three or four minutes used to be
+ * delivered by the quiet period, once per correction; it is now delivered by
+ * the ceiling, about every 11 minutes. Measured over an hour at a three minute
+ * cadence: 20 uploads before, 5 after. That is the coalescing the longer window
+ * was asked for, and the latency is its price, not a defect. The window
  * where the row is behind with a null anchor closes inside one tick, because
  * `markReportsBehind` runs before `listCandidates` on every pass.
  */

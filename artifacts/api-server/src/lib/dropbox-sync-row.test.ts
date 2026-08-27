@@ -38,8 +38,8 @@ describe("instantFromEpochMs", () => {
 
   it("keeps millisecond precision, which the quiet period is measured in", () => {
     // Truncating to seconds would move every comparison by up to 999ms. The
-    // quiet period is 120000ms, so it would not break the feature and would
-    // make the boundary tests here unreproducible.
+    // quiet period is minutes, orders of magnitude above that, so it would not
+    // break the feature and would make the boundary tests here unreproducible.
     expect(instantFromEpochMs("1786567155064", "db_now").getTime() % 1000).toBe(
       64,
     );

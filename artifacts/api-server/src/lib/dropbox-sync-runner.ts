@@ -689,7 +689,9 @@ export async function runDropboxSyncTick(
     // `reportUpdatedAt`, `reportRevision`, `projectName` and `now` all come
     // from the read. So a PM editing a later report during an earlier render
     // would have had it uploaded on an eligibility decision that predated the
-    // edit, inside the two minute quiet period the check exists to enforce.
+    // edit, inside the quiet period the check exists to enforce. Stated
+    // without a figure on purpose: the window has moved once already, and a
+    // comment carrying the number goes stale the next time it does.
     // Worse, `projectName` is what `syncOne` freezes into `dropbox_path` for a
     // report that has never been delivered, and that value is never recomputed:
     // a rename landing during an earlier render would have been frozen out of
@@ -1069,10 +1071,15 @@ function isEligible(candidate: SyncCandidate, now: Date): boolean {
  * that is only true of the test suite is the same defect as a test name that
  * over-promises, one layer up.
  *
- * Two things worth seeing in the logs. `ceiling-reached` means somebody is
- * editing a report faster than it can be delivered. Either `*-without-anchor`
- * means the marking statement did not run for that row, which the store's own
- * comments describe as upstream breakage, so it is a warning rather than a note.
+ * Two things worth seeing in the logs. `ceiling-reached` means the settling
+ * window did not get to answer, and READ IT NARROWLY: it used to imply somebody
+ * editing faster than every two minutes for ten straight, which is a frantic
+ * pace, and at a five minute quiet period it takes only a correction or two
+ * spread across the same ten. So it is now an ordinary outcome for a steadily
+ * edited report rather than a rare backstop, and a rising count is not by
+ * itself a problem to chase. Either `*-without-anchor` means the marking
+ * statement did not run for that row, which the store's own comments describe
+ * as upstream breakage, so it is a warning rather than a note.
  */
 function reportWhy(candidate: SyncCandidate, now: Date): void {
   const { reason } = decideSyncEligibility({

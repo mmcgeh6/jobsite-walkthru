@@ -48,15 +48,59 @@
  *     is timing.
  */
 
-/** How long the PM has to stop typing before a report is considered settled. */
-export const SYNC_QUIET_PERIOD_MS = 2 * 60 * 1000;
+/**
+ * How long the PM has to stop typing before a report is considered settled.
+ *
+ * Five minutes rather than the two it began as, and the reason is the client's
+ * rather than ours: a report generates, the PM notices several small things
+ * and fixes them one at a time, and two minutes was short enough that some of
+ * those corrections landed after the contractor already had the document. The
+ * mechanism did not change, only how long it waits.
+ *
+ * Nothing bypasses this window, and that is the cost of lengthening it. The
+ * push control on the report screen answers `stuck` alone: a report waiting
+ * here is `pending`, and `openapi.yaml` says why a control there is refused
+ * rather than merely absent, which is that queued already means queued and a
+ * button would do nothing while appearing to work. So five minutes is five
+ * minutes for everybody, including a PM who has finished and wants it gone.
+ */
+export const SYNC_QUIET_PERIOD_MS = 5 * 60 * 1000;
 
 /**
  * The longest a report may stay behind while somebody keeps editing it.
  *
  * Not a target, a backstop. A report that reaches this has been under
- * continuous edit for ten minutes, and shipping the GC a slightly-mid-edit
+ * continuous edit for the whole window, and shipping the GC a slightly-mid-edit
  * document beats shipping them nothing at all.
+ *
+ * IT DID NOT MOVE WHEN THE QUIET PERIOD DID, and resisting the urge to scale
+ * it is the point. These two numbers look like a pair with a ratio and are
+ * not: the quiet period is a preference about churn, this one is a promise to
+ * the general contractor. `dropbox-sync-store.ts` states it in those words,
+ * that a report under continuous edit is delivered at least every ten minutes,
+ * and calls it a success criterion rather than a compromise. Raising this to
+ * keep some multiple of the quiet period would have renegotiated that promise
+ * to twenty five minutes, silently, for exactly the reports a contractor is
+ * most waiting on.
+ *
+ * What lengthening the quiet period really costs is that this rule answers for
+ * a much larger population, and be careful stating the example, because the
+ * obvious one is impossible. A PM who edits once at minute six is NOT rescued
+ * by this rule: the quiet period already elapsed at minute five, the report was
+ * delivered, and `recordSuccess` cleared the anchor, so minute six opens a
+ * fresh behind-life. Reaching the ceiling takes at least one edit inside the
+ * settling window, every time.
+ *
+ * The real cost, driven through this function at the 30 second tick: a PM
+ * correcting a report every three or four minutes used to be delivered by the
+ * quiet period once per correction, and is now delivered by this rule about
+ * every 11 minutes. Over an hour at a three minute cadence that is 20 uploads
+ * before and 5 after. Fewer deliveries of a half-corrected report is exactly
+ * what the longer window was asked for; the wait is what it costs.
+ *
+ * `dropbox-sync-eligibility.test.ts` pins both values, because every other
+ * test in the repository reads them as symbols and so stays green whatever
+ * they say, including zero.
  */
 export const SYNC_CEILING_MS = 10 * 60 * 1000;
 

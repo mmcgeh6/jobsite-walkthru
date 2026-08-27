@@ -95,7 +95,8 @@ const DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:${DB_PORT}/postgres
  * against the server's own startup log.
  *
  * This is the one safety property of the whole script. The sweeper makes any
- * new report eligible two minutes after its last edit and pushes the PDF into
+ * new report eligible five minutes after its last edit, sooner if it is still
+ * being edited, and pushes the PDF into
  * Texas Metal's live folder, and `dropbox-client.ts` has NO delete call, so a
  * test report delivered by accident sits in the general contractor's folder for
  * ever. There is no undo to fall back on.
@@ -287,7 +288,7 @@ async function startApi() {
         die(
           "the API started with Dropbox delivery ON.\n" +
             "  A local run must never be able to reach the client's folder: the sweeper\n" +
-            "  delivers two minutes after an edit and there is no delete call to undo it.",
+            "  delivers a few minutes after an edit and there is no delete call to undo it.",
         );
       }
     });
