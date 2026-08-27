@@ -137,6 +137,11 @@ reliability hardening are different amounts of work:
   successive retry gives the previous abandoned transfer more time to die than
   the flat minute did. Per-retry overlap is strictly less likely after this
   change; only the number of overlaps that are possible at all went up.
+
+  The same doubling applies on Gemini's side: a requeue re-uploads under a new
+  name and nothing deletes the old one, so four starts can leave four remote
+  copies of a walkthrough instead of two, reclaimed by Gemini's own expiry
+  rather than by us.
   Also still open: any backoff WITHIN the poll.
 
 ## Firm monthly cost (for Julie)

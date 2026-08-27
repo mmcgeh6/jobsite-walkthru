@@ -180,6 +180,7 @@ const {
   writeHeartbeat,
   RETRY_BACKOFF_MS,
   retryDelayMs,
+  MAX_RETRY_DELAY_MS,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_STALE_AFTER_MS,
 } = await import("./job-runner");
@@ -1473,13 +1474,22 @@ describe("the wait a requeued job serves", () => {
    * than an error, and an earlier version of this guard let both straight
    * through while this test's title claimed otherwise.
    */
-  it("stays inside the policy's own range, whatever it is handed", () => {
-    const widest = retryDelayMs(MAX_REPORT_JOB_ATTEMPTS - 1);
+  it("stays on the policy's own curve, whatever it is handed", () => {
+    // MEMBERSHIP, not just range, and that is what pins the rounding. A range
+    // alone leaves `Math.floor` untestable: without it `retryDelayMs(1.9)` is
+    // 2^0.9 of the base, about 111.8 seconds, which is finite, above the base
+    // and below the widest, so every range assertion passes on a delay that is
+    // not a wait this policy can produce.
+    const curve = Array.from(
+      { length: Math.max(1, MAX_REPORT_JOB_ATTEMPTS - 1) },
+      (_, i) => retryDelayMs(i + 1),
+    );
     for (const odd of [0, -1, -1000, 0.5, 1.9, NaN, Infinity, -Infinity, 40]) {
       const delay = retryDelayMs(odd);
       expect(Number.isFinite(delay)).toBe(true);
+      expect(curve).toContain(delay);
       expect(delay).toBeGreaterThanOrEqual(RETRY_BACKOFF_MS);
-      expect(delay).toBeLessThanOrEqual(widest);
+      expect(delay).toBeLessThanOrEqual(MAX_RETRY_DELAY_MS);
       // The value a caller would actually write. An Invalid Date stringifies
       // rather than throwing, so assert the instant is real.
       expect(Number.isNaN(new Date(Date.now() + delay).getTime())).toBe(false);
@@ -1494,10 +1504,13 @@ describe("the wait a requeued job serves", () => {
    * span from the end of its first run to the start of its last, and that span
    * is what has to outlive a database incident. Ninety seconds did not.
    *
-   * The second assertion is the one that kills the mutation. Deleting the
-   * growth leaves a flat backoff whose total is exactly `base * (MAX - 1)`, and
-   * with the cap raised that still clears a five minute floor, so the floor
-   * alone would call a flat policy correct.
+   * TWO assertions because they kill the same mutation at different caps, and
+   * an earlier version of this comment had them backwards. Deleting the growth
+   * leaves a flat backoff totalling `base * (MAX - 1)`. At today's cap of 4
+   * that is three minutes, so the absolute floor below is what fails it. Raise
+   * the cap past 5 and a flat policy clears five minutes on width alone, and
+   * the comparison against `base * (MAX - 1)` is the one still doing the work.
+   * Keep both; only the explanation was wrong.
    */
   it("gives a report a window that outlives a short database incident", () => {
     let total = 0;
@@ -1520,11 +1533,72 @@ describe("the wait a requeued job serves", () => {
   });
 
   /**
+   * THE WAIT'S CEILING IS ABSOLUTE, and this is the pair of assertions that
+   * makes it mean something.
+   *
+   * The first version bounded the ATTEMPT by `MAX_REPORT_JOB_ATTEMPTS` and
+   * asserted the result against `retryDelayMs(MAX_REPORT_JOB_ATTEMPTS - 1)`.
+   * Both sides of that comparison were derived from the function under test at
+   * the cap under test, so it moved with every edit and could not fail in the
+   * direction that matters. It is the exact defect the block comment eleven
+   * lines above warns about, written by the person who wrote the warning.
+   *
+   * So: a literal for the ceiling, and an input far past any cap this policy
+   * will ever carry. Together they pin the property a future cap raise needs,
+   * which is that the tail FLATTENS rather than doubling.
+   */
+  it("never waits longer than the ceiling, whatever the cap becomes", () => {
+    expect(MAX_RETRY_DELAY_MS).toBe(240_000);
+    expect(retryDelayMs(50)).toBe(MAX_RETRY_DELAY_MS);
+  });
+
+  /**
    * THE PRODUCT, NOT THE HELPER. Everything above proves `retryDelayMs`
    * computes a curve. This proves the runner ASKS it for one, and asks with the
    * row's own attempt count: passing a literal 1, or leaving the old constant
    * in place, writes the base here and passes every other test in this block.
    */
+  /**
+   * THE LAST ATTEMPT THE CAP ALLOWS, on the runner's own path, stated as a
+   * LITERAL so it cannot travel with the constant.
+   *
+   * Measured before this existed: narrowing `canRetryJob` to
+   * `attempts < MAX_REPORT_JOB_ATTEMPTS - 1`, a silent drop back to a
+   * three-start budget that ends a walkthrough one attempt early, left 74 of
+   * 75 tests green. Every test whose NAME is the boundary derives both ends
+   * from the cap, so all of them move with it and none can see the budget
+   * change size. The single red one failed on a count assertion that says
+   * nothing about the cap, and only because its fixture happened to sit here.
+   *
+   * There is a second reason this attempt needs naming. While the cap was 2,
+   * `attempts: 1` was at once the FIRST attempt and the LAST retryable one, so
+   * roughly ten fixtures at that value were boundary tests for free. At 4 those
+   * two things came apart and those fixtures now sit three attempts inside the
+   * edge, with names and comments that still read as the edge case. They are
+   * not wrong, they just stopped covering this.
+   */
+  it("still retries on the last attempt the cap allows", async () => {
+    const queued = job({ id: 44 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 3 }];
+    const driver = new Error(
+      "canceling statement due to statement timeout",
+    ) as Error & { code: string };
+    driver.code = "57014";
+    runReportPipeline.mockRejectedValue(
+      new Error("Failed query: update report_jobs", { cause: driver }),
+    );
+
+    kickJobRunner();
+    await settle();
+
+    // Both halves, because either alone passes under a narrowed cap: a run that
+    // was failed writes no requeue, and a run that was requeued writes no
+    // terminal row.
+    expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    expectRequeueDelay(RETRY_BACKOFF_MS * 4);
+  });
+
   it("writes the longer wait when the row has already failed once", async () => {
     const queued = job({ id: 43 });
     selectResults = [[queued], []];

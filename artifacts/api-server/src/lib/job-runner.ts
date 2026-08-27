@@ -131,24 +131,40 @@ export const RETRY_BACKOFF_MS = 60_000;
  * CLAMPED AT BOTH ENDS, because both ends write a `not_before` the queue can
  * never reach and neither says anything when it does. Below 1, a fraction or a
  * negative gives a wait SHORTER than the base, which restores the immediate
- * re-claim this column exists to remove. Above the last retryable attempt, the
- * exponent runs away: an `attempts` of 40 asks for 2^39 minutes, which lands
- * `not_before` past the year 3000 and strands the row `queued` for ever. A
- * non-finite input is the same failure wearing a different hat, since `NaN` and
- * `Infinity` both reach `new Date` and produce an Invalid Date, so it takes the
- * floor with them.
+ * re-claim this column exists to remove. Above, the exponent runs away: an
+ * `attempts` of 40 asks for 2^39 minutes, which lands `not_before` past the
+ * year 3000 and strands the row `queued` for ever. A non-finite input is the
+ * same failure wearing a different hat, since `NaN` and `Infinity` both reach
+ * `new Date` and become an Invalid Date rather than an error, so they take the
+ * floor with the rest.
+ *
+ * THE UPPER CLAMP IS ON THE WAIT, NOT ON THE ATTEMPT, and that distinction is
+ * the whole value of it. Bounding the input by `MAX_REPORT_JOB_ATTEMPTS` reads
+ * as a ceiling and is not one: it moves the moment someone raises the cap,
+ * which is the edit this file has just made once and invites again, and the
+ * test asserting it was derived from the same constant so it could never fail
+ * in that direction. `MAX_RETRY_DELAY_MS` is an absolute number pinned to a
+ * literal, so raising the cap FLATTENS the tail instead of doubling it.
+ *
+ * Why four minutes. A wait should not outlast the work it is waiting for: the
+ * worst COMPLETE run measured in production is 110.4s over 301MB of footage,
+ * so this is already more than double a full run, and past it a project
+ * manager watching a row that says "Waiting to start" is right to think it
+ * died. It binds exactly at the last retryable attempt under today's cap,
+ * which is what makes the flattening visible rather than theoretical.
  *
  * Neither end is reachable from the two callers in this file: both gate on
  * `canRetryJob` first and `attempts` is a NOT NULL integer. The clamp is here
  * because the function is EXPORTED, so the next caller is the one it is for,
  * and because a silent bad date is the worst way for that to be discovered.
  */
+export const MAX_RETRY_DELAY_MS = 240_000;
+
 export function retryDelayMs(attempts: number): number {
-  const ceiling = Math.max(1, MAX_REPORT_JOB_ATTEMPTS - 1);
   const completed = Number.isFinite(attempts)
-    ? Math.min(ceiling, Math.max(1, Math.floor(attempts)))
+    ? Math.max(1, Math.floor(attempts))
     : 1;
-  return RETRY_BACKOFF_MS * 2 ** (completed - 1);
+  return Math.min(MAX_RETRY_DELAY_MS, RETRY_BACKOFF_MS * 2 ** (completed - 1));
 }
 
 /**
@@ -1349,10 +1365,23 @@ export async function reconcileInterruptedJobs(): Promise<{
                 // now rather than 2.
                 //
                 // What makes that affordable is that the wait is no longer
-                // flat. `retryDelayMs` doubles it, so the killer's boots fall
-                // one, two and four minutes apart and each later window clears
-                // more healthy work than the first. Raising the cap without
-                // that growth would have bought restarts and nothing else.
+                // flat. `retryDelayMs` doubles it, so the later windows are
+                // wider. Be honest about the size of that: throughput here is
+                // bounded by how long a REPORT takes, not by the window, and
+                // the worst complete run measured is 110.4s, so 240s lets about
+                // two healthy jobs through where 60s let one. Two boots are
+                // bought with roughly one extra healthy report, which is a real
+                // trade and a narrow one.
+                //
+                // AND THIS SPACING IS NOT WHAT A CRASH ACTUALLY GETS. A process
+                // killed mid-run leaves its row `running` with a heartbeat at
+                // most one interval old, and the reconcile requires
+                // `reclaimableRunning`, so the boot pass usually walks straight
+                // past it. The watchdog takes it once the heartbeat goes stale,
+                // and `not_before` is stamped from THAT moment. Real crash to
+                // crash spacing is the restart plus `HEARTBEAT_STALE_AFTER_MS`
+                // plus this delay. Safer than the number above, but the number
+                // above is what a future editor would reason from.
                 notBefore: new Date(requeuedAt + retryDelayMs(job.attempts)),
                 updatedAt: new Date(requeuedAt),
               },

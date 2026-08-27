@@ -243,6 +243,25 @@ export type ReportJobStage = (typeof REPORT_JOB_STAGES)[number];
  * do not, so one doomed report can occupy that worker for up to forty minutes
  * rather than twenty.
  *
+ * TWO CONSEQUENCES OF A LONGER BUDGET THAT ARE NOT ABOUT THE QUEUE, both found
+ * by review rather than by a failure, and neither addressed here.
+ *
+ * The disk reclaimers read "is anything generating" as a row in `queued` OR
+ * `running`, and a row held back by `not_before` is `queued`. So a retrying job
+ * now holds both sweeps off for the whole budget rather than for half of it.
+ * The bad shape is specific and worth naming: a run that failed BECAUSE the
+ * disk was full is now retried up to four times, and every one of those retries
+ * keeps alive the row that stops the sweep which would free the disk. A skipped
+ * orphan pass costs six hours.
+ *
+ * And a ROLLBACK narrows this cap while `attempts` stays in the row. The claim
+ * does not check the cap, so an image running the old value will claim a row
+ * queued at 2 or 3, and the first failure is terminal there. That discards the
+ * walkthrough unless the failure has a name. The moment someone is most likely
+ * to press rollback is a database incident, which is the moment this budget
+ * exists for, so treat a rollback across a cap change as something that can end
+ * in-flight retries early rather than as a neutral undo.
+ *
  * Nobody is watching a progress bar for either number. What the project
  * manager sees is a report that eventually arrives instead of one that failed
  * during a database blip, and the panel already renders a requeued row as
