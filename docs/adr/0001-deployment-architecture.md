@@ -119,16 +119,19 @@ reliability hardening are different amounts of work:
   doubling after it.
 
   What the wait does not repair is OVERLAP, and raising the attempt cap to four
-  widened it, so state the bound rather than leaving it to be discovered. Each
-  start can abandon a transfer that keeps running, so a job that expires on the
-  upload every time can hold up to four of them at once instead of two. The
-  cost is bounded and small on the axis that sounds alarming: the SDK
-  chunk-reads from a path at an 8MB `MAX_CHUNK_SIZE` and copies each chunk into
-  a Blob, so a transfer is ~16MB of live buffers, and four is ~64 to 96MB on a
-  2GB instance, 3 to 5% of RAM, rather than four copies of a 500MB file. Three
-  is the reachable maximum rather than four, per the arithmetic below. The
-  increment this change actually buys is ~32 to 48MB, four file descriptors and
-  four sockets.
+  widened it, so state the bound rather than leaving it to be discovered. Keep
+  two numbers apart here, because conflating them is what makes this sound
+  worse than it is: a job that expires on the upload every time now makes four
+  STARTS instead of two, but the most transfers that can be live AT ONCE is
+  three, for the reason worked out below.
+
+  Three is therefore the number to budget. The SDK chunk-reads from a path at
+  an 8MB `MAX_CHUNK_SIZE` and copies each chunk into a Blob, so a transfer is
+  ~16MB of live buffers: three is ~48 to 72MB on a 2GB instance, 2 to 4% of
+  RAM, rather than three copies of a 500MB file, plus three file descriptors
+  and three sockets. Against the two that were already reachable, this change
+  buys one more live transfer, so roughly 16 to 24MB, one descriptor and one
+  socket.
 
   Read the direction carefully, because the count rising makes it sound worse
   than it measures. Each chunk POST carries no signal and no timeout, so an
