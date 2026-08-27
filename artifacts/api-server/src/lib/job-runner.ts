@@ -1067,6 +1067,30 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * discovered the fact: the guard's refusal IS the knowledge that a report
  * exists. It is the reconcile's own policy, applied 105 seconds earlier by
  * the one process that cannot be wrong about it.
+ *
+ * WHAT `report_id IS NOT NULL` DOES NOT PROVE, raised by cross-model review and
+ * left open deliberately rather than missed. It proves a report row and its
+ * findings committed, because the stamp is inside that transaction. It does not
+ * prove the findings' SCREENSHOTS are still on disk. `report-pipeline.ts` sets
+ * `reportPersisted` only after `db.transaction()` RESOLVES, and its catch
+ * removes the report's screenshot directory while that flag is false, so a
+ * COMMIT that lands and loses its acknowledgement deletes files the committed
+ * findings reference. That report is damaged whatever this function writes.
+ *
+ * Not this function's to fix, and the reason is worth being exact about rather
+ * than waving at scope. The deletion, and the discard of the walkthrough that
+ * would be the only way back, both happen identically on the path this replaces:
+ * the unguarded write recorded `failed` over the same damaged report, and
+ * `keepVideo` was false there too because a dropped connection carries no code.
+ * And the promotion policy is not new here either, since the requeue's own
+ * identical clause refuses attempts 1 to 3 and the reconcile promotes those the
+ * same way. What this changed is the terminal status on the last attempt, not
+ * whether the assets survive. Fixing THAT means the pipeline not deleting on an
+ * unknown commit outcome, which is a different subsystem and a filed card.
+ *
+ * And verifying assets here would be worse, not incomplete: refusing to promote
+ * a damaged report leaves the row `running`, which is the global kill switch
+ * above.
  */
 async function writeTerminalState(
   job: Pick<ReportJob, "id" | "attempts">,
