@@ -1097,20 +1097,6 @@ async function writeTerminalState(
   outcome: { reportId: number } | { error: string },
 ): Promise<void> {
   const succeeding = "reportId" in outcome;
-  const values = succeeding
-    ? {
-        status: "succeeded",
-        stage: null,
-        reportId: outcome.reportId,
-        error: null,
-        updatedAt: new Date(),
-      }
-    : {
-        status: "failed",
-        stage: null,
-        error: outcome.error,
-        updatedAt: new Date(),
-      };
   // ONE `owned` expression composed two ways, rather than two calls. The arms
   // now differ by exactly the clause that is the point, and each is pinned
   // WHOLE in the tests: splitting a shared expression is how the failure arm
@@ -1122,6 +1108,25 @@ async function writeTerminalState(
     : and(owned, isNull(reportJobsTable.reportId));
 
   await withDbRetry(async () => {
+    // BUILT INSIDE THE ATTEMPT, for the reason `requeueForRetry` states about
+    // its own clock reading: a write that lands on the third attempt should
+    // date from when it landed, not from up to 750ms earlier. It was hoisted
+    // out of the loop before the promotion below existed, and the two writes in
+    // this one function then disagreed about the rule.
+    const values = succeeding
+      ? {
+          status: "succeeded",
+          stage: null,
+          reportId: outcome.reportId,
+          error: null,
+          updatedAt: new Date(),
+        }
+      : {
+          status: "failed",
+          stage: null,
+          error: outcome.error,
+          updatedAt: new Date(),
+        };
     const rows = await db
       .update(reportJobsTable)
       .set(values)
