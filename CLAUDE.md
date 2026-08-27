@@ -1029,11 +1029,20 @@ artifacts/site-readiness/scripts/mobile-gate.mjs`; set `TARGET_BASE` to point
   by nothing. **A shared expression carries its assertions with it; a copy does
   not.**
 
-  **Rows the old code already wrote are still in production** carrying `failed`
-  beside a real report id, and nothing repairs them. No CHECK constraint
-  enforces the invariant either. Both are deliberately a follow-up: a
-  constraint landing before the new image is serving would make an old-image
-  write raise instead of succeed, which is the migration window under Deploys.
+  **No CHECK constraint enforces the invariant**, so it holds because two
+  writers agree rather than because the database refuses. That is a follow-up
+  and the sequencing is the reason: a constraint landing before the new image is
+  serving would make an old-image write raise instead of succeed, which is the
+  migration window under Deploys.
+
+  **The legacy population is EMPTY, measured rather than assumed.** Rows written
+  before this guard could carry `failed` beside a real report id, so the obvious
+  reading is that a repair has to precede the constraint. Counted against
+  production on 2026-08-27: zero such rows, out of seven job rows in total,
+  because deleting a report cascades its job row and the QA reports are deleted
+  every time. So that follow-up is the constraint alone. Re-count before
+  writing the migration rather than trusting this line: it is a dated snapshot,
+  and one such row appearing turns one card back into two.
 
   **The budget is four attempts and the wait between them DOUBLES, and both
   halves of that are load-bearing.** It was two attempts spaced by one flat
