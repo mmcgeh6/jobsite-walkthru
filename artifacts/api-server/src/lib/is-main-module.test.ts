@@ -214,6 +214,14 @@ describe("the api-server source", () => {
         path.join("scripts", "credentials-file.ts"),
         "pure exports, shared by the scripts that do have entry points",
       ],
+      [
+        path.join("scripts", "database-target.ts"),
+        "one pure function, shared so neither operator script imports the other",
+      ],
+      [
+        path.join("scripts", "pm-users.ts"),
+        "the seeded roster as data, kept away from the pool so it can be tested",
+      ],
     ];
     const exempt = new Set(NOT_A_COMMAND.map(([file]) => file));
 
