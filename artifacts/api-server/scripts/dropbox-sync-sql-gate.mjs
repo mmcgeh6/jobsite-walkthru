@@ -731,6 +731,23 @@ const failuresBeforeMigrations = failures;
     fs.readFileSync(path.join(DRIZZLE, "meta", "_journal.json"), "utf8"),
   );
   const entries = [...journal.entries].sort((a, b) => a.when - b.when);
+  // EACH FILE INSIDE A TRANSACTION, because production applies them inside one.
+  //
+  // drizzle's migrator wraps the whole pending set in a single
+  // `session.transaction`, and this loop used to apply statements bare. That is
+  // not a smaller version of the same thing: `SET LOCAL` is scoped to a
+  // transaction and `LOCK TABLE` REFUSES outside one, so a migration using
+  // either applied fine on Render and failed here, and the gate reported the
+  // migration broken when what was broken was the gate. It also failed open in
+  // the other direction, which is worse: a migration whose statements only work
+  // because they share a transaction would have passed here by accident.
+  //
+  // Per file rather than one transaction over all of them, which is the one
+  // place this deliberately differs from drizzle. A single transaction makes
+  // every earlier migration's locks and settings outlive their own file, so one
+  // bad file fails every check after it for a reason that names the wrong file.
+  // What matters here is that each migration is exercised under the transaction
+  // semantics it will really meet.
   for (const entry of entries) {
     const file = path.join(DRIZZLE, `${entry.tag}.sql`);
     const sql = fs
@@ -739,9 +756,17 @@ const failuresBeforeMigrations = failures;
       .map((chunk) => chunk.trim())
       .filter(Boolean);
     try {
+      await db.exec("BEGIN");
       for (const statement of sql) await db.exec(statement);
+      await db.exec("COMMIT");
       check(entry.tag, true);
     } catch (err) {
+      try {
+        await db.exec("ROLLBACK");
+      } catch {
+        // A failed rollback would mean no transaction was open, which the
+        // failure below already reports.
+      }
       check(entry.tag, false, err.message);
     }
   }
@@ -2110,15 +2135,21 @@ function migrationBackfillStatement() {
 }
 
 /**
- * The repair UPDATE in migration 0021, read from the file.
+ * A statement of migration 0021, read from the file.
  *
  * Same contract as `migrationBackfillStatement` above and for the same reason:
- * a migration that stopped carrying its repair, or one whose statement was
+ * a migration that stopped carrying one of these, or one whose statement was
  * reshaped past this reader, must fail the gate rather than let section 15
  * report green about a statement it never executed. Found through the journal,
  * because a file the journal does not list is a file production never applies.
+ *
+ * BOTH statements come from here, not just the repair. An earlier version read
+ * the repair off disk and then hand-retyped the ALTER, under a label calling it
+ * "the deploy this migration performs". It was not: it was a fourth copy of the
+ * predicate that nothing compared to anything, so a migration whose constraint
+ * drifted would have left that check green. Found by two reviewers.
  */
-function migrationRepairStatement() {
+function migrationStatement(pattern, what) {
   const journal = JSON.parse(
     fs.readFileSync(path.join(DRIZZLE, "meta/_journal.json"), "utf8"),
   );
@@ -2136,14 +2167,23 @@ function migrationRepairStatement() {
     .split("\n")
     .filter((line) => !line.trimStart().startsWith("--"))
     .join("\n");
-  const match = /UPDATE\s+"report_jobs"[\s\S]*?;/i.exec(stripped);
+  const match = pattern.exec(stripped);
   if (!match) {
     throw new Error(
-      `no repair UPDATE found in ${file}; section 15 would measure nothing`,
+      `no ${what} found in ${file}; section 15 would measure nothing`,
     );
   }
   return match[0];
 }
+
+const migrationRepairStatement = () =>
+  migrationStatement(/UPDATE\s+"report_jobs"[\s\S]*?;/i, "repair UPDATE");
+
+const migrationConstraintStatement = () =>
+  migrationStatement(
+    /ALTER\s+TABLE\s+"report_jobs"\s+ADD\s+CONSTRAINT[\s\S]*?;/i,
+    "ADD CONSTRAINT",
+  );
 
 section("13. the heartbeat backfill's cast, which decides a deploy");
 // Migration 0020 adds `report_jobs.heartbeat_at` and stamps every row that is
@@ -2452,10 +2492,14 @@ section("15. a report job recorded as failed may not hold a report");
 // against a fake that refuses nothing, and a rendered predicate is a string.
 // This section is the only thing that executes the rule.
 //
-// BY UPDATE, NOT BY INSERT, because nothing in this product ever inserts a
-// failed row. Both writers UPDATE a `running` row into `failed`, and the
-// pipeline UPDATEs `report_id` onto a row that already exists. A section built
-// on inserts would be exercising a path the product does not take.
+// TWO SHAPES, and the difference is deliberate rather than sloppy. The eight-row
+// truth table INSERTs, because it is enumerating STATES: whether a row may exist
+// at all in each combination. The two directional checks and their control
+// UPDATE, because those are the TRANSITIONS the product actually makes, and
+// nothing in this product ever inserts a failed row: both writers update a
+// `running` row into `failed`, and the pipeline updates `report_id` onto a row
+// that already exists. A section built only on inserts would enumerate states
+// correctly and never touch the write the product performs.
 //
 // BY CONSTRAINT NAME, for the reason section 12 gives: this table has two
 // foreign keys and four NOT NULL columns, so an assertion that merely sees an
@@ -2476,14 +2520,30 @@ section("15. a report job recorded as failed may not hold a report");
   // Wrapped, for the reason section 12's own note gives: an unwrapped fixture
   // throw kills the script with an unhandled rejection part way through, which
   // reads as a crash rather than as a FAIL.
+  // RETURNS THE DRIVER'S OWN `constraint` FIELD, not just the message.
+  //
+  // The runner routes on `err.constraint` through the cause chain, and until
+  // this returned the field, nothing anywhere executed that: the unit tests
+  // build synthetic error objects and this section read only the message text.
+  // A reviewer named that as the gap, and it is the same shape the schema's own
+  // comment warns about, a recogniser matching a name nothing raises. Returning
+  // both means the checks below can assert on the field the product reads while
+  // still saying something legible when the field is absent.
   const refusedBy = async (sql, params) => {
     try {
       await q(sql, params);
       return null;
     } catch (err) {
-      return String(err?.message ?? err);
+      return {
+        message: String(err?.message ?? err),
+        constraint: typeof err?.constraint === "string" ? err.constraint : null,
+      };
     }
   };
+  const refusedByName = (outcome, name) =>
+    outcome !== null &&
+    (outcome.constraint === name || outcome.message.includes(name));
+  const detail = (outcome) => (outcome === null ? "" : JSON.stringify(outcome));
 
   const seed = async (id, status, holdsReport) =>
     refusedBy(
@@ -2513,16 +2573,26 @@ section("15. a report job recorded as failed may not hold a report");
       const outcome = await seed(id, status, holdsReport);
       if (forbidden) {
         check(
-          `a job recorded as ${status} holding a report is refused`,
-          outcome !== null &&
-            outcome.includes("report_jobs_failed_holds_no_report"),
-          outcome ?? "the row was ACCEPTED",
+          `a job recorded as ${status} holding a report is refused, BY NAME`,
+          refusedByName(outcome, "report_jobs_failed_holds_no_report"),
+          outcome === null ? "the row was ACCEPTED" : detail(outcome),
+        );
+        // THE FIELD THE RUNNER READS, on its own. The check above accepts the
+        // message as a fallback so it can still say something useful when the
+        // field is missing; this one fails when it is missing, because
+        // `writeTerminalState` routes on `err.constraint` and a driver that
+        // does not populate it sends the runner down the rethrow path that
+        // leaves a `running` row.
+        check(
+          "and the driver populates `constraint`, which is what the runner routes on",
+          outcome?.constraint === "report_jobs_failed_holds_no_report",
+          detail(outcome),
         );
       } else {
         check(
           `and ${status} ${holdsReport ? "holding a report" : "holding none"} is accepted`,
           outcome === null,
-          outcome ?? "",
+          detail(outcome),
         );
       }
     }
@@ -2538,9 +2608,8 @@ section("15. a report job recorded as failed may not hold a report");
   );
   check(
     "recording a run as failed while it holds a report is refused",
-    failingIt !== null &&
-      failingIt.includes("report_jobs_failed_holds_no_report"),
-    failingIt ?? "the update was ACCEPTED",
+    refusedByName(failingIt, "report_jobs_failed_holds_no_report"),
+    failingIt === null ? "the update was ACCEPTED" : detail(failingIt),
   );
 
   // DIRECTION TWO, which the writer census reached only on review. A CHECK
@@ -2555,9 +2624,8 @@ section("15. a report job recorded as failed may not hold a report");
   );
   check(
     "and stamping a report onto a row already recorded as failed is refused too",
-    stampingIt !== null &&
-      stampingIt.includes("report_jobs_failed_holds_no_report"),
-    stampingIt ?? "the update was ACCEPTED",
+    refusedByName(stampingIt, "report_jobs_failed_holds_no_report"),
+    stampingIt === null ? "the update was ACCEPTED" : detail(stampingIt),
   );
 
   // THE CONTROL FOR BOTH UPDATES. Without it the two refusals above would pass
@@ -2569,7 +2637,7 @@ section("15. a report job recorded as failed may not hold a report");
   check(
     "and the control: promoting that same row to succeeded is accepted",
     promoting === null,
-    promoting ?? "",
+    detail(promoting),
   );
 
   // THE MIGRATION'S REPAIR, read out of the file rather than retyped, which is
@@ -2588,22 +2656,35 @@ section("15. a report job recorded as failed may not hold a report");
     `ALTER TABLE report_jobs DROP CONSTRAINT report_jobs_failed_holds_no_report`,
   );
   const stranded = 9510;
+  // SEEDED WITH A STAGE, deliberately. The repair clears `stage` because both
+  // promotion arms in the running code do, and a fixture inserted with a null
+  // stage cannot tell a statement that clears it from one that does not.
   await q(
-    `INSERT INTO report_jobs (id, status, project_id, video_path, original_filename, mime_type, report_id, error)
-     VALUES ($1, 'failed', $2, '/data/uploads/videos/j.mov', 'walk.mov', 'video/quicktime', $3, 'upload it again')`,
+    `INSERT INTO report_jobs (id, status, stage, project_id, video_path, original_filename, mime_type, report_id, error, updated_at)
+     VALUES ($1, 'failed', 'rendering', $2, '/data/uploads/videos/j.mov', 'walk.mov', 'video/quicktime', $3, 'upload it again', TIMESTAMP '2020-01-01 00:00:00')`,
     [stranded, projectJ, reportJ],
   );
   await q(repair);
   const repaired = (
-    await q(`SELECT status, error, report_id FROM report_jobs WHERE id = $1`, [
-      stranded,
-    ])
+    await q(
+      `SELECT status, stage, error, report_id, updated_at FROM report_jobs WHERE id = $1`,
+      [stranded],
+    )
   ).rows[0];
   check(
     "the repair promotes a stranded row, keeping its report and clearing the sentence",
     repaired.status === "succeeded" &&
       repaired.error === null &&
       repaired.report_id === reportJ,
+    JSON.stringify(repaired),
+  );
+  // THE OTHER TWO COLUMNS, which are what makes the statement match the code it
+  // claims to repeat rather than half of it. A row left carrying `rendering`
+  // reads as succeeded while still describing work in flight, and one left with
+  // its old `updated_at` is stamped with the moment it failed.
+  check(
+    "and it clears the stage and stamps the row, the way both promotion arms do",
+    repaired.stage === null && String(repaired.updated_at) > "2020-01-02",
     JSON.stringify(repaired),
   );
   // AND IT LEAVES THE REST ALONE. A repair over a wider population would
@@ -2620,15 +2701,11 @@ section("15. a report job recorded as failed may not hold a report");
     untouched.status === "failed",
     JSON.stringify(untouched),
   );
-  const reAdded = await refusedBy(
-    `ALTER TABLE report_jobs ADD CONSTRAINT report_jobs_failed_holds_no_report
-       CHECK (status <> 'failed' OR report_id IS NULL)`,
-    [],
-  );
+  const reAdded = await refusedBy(migrationConstraintStatement(), []);
   check(
     "and the constraint goes back on afterwards, which is the deploy this migration performs",
     reAdded === null,
-    reAdded ?? "",
+    detail(reAdded),
   );
 
   await q(`DELETE FROM report_jobs WHERE id >= 9500 AND id <= 9599`);

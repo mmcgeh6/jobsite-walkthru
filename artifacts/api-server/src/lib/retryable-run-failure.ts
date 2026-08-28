@@ -1,4 +1,5 @@
 import { GeminiDeadlineError } from "./gemini-errors";
+import { driverError, MAX_CAUSE_DEPTH_FOR_TESTS } from "./pg-error";
 
 /**
  * The SQLSTATE Postgres raises when it enforces the pool's statement bound.
@@ -24,60 +25,6 @@ import { GeminiDeadlineError } from "./gemini-errors";
 const RESOURCE_BOUND_SQLSTATES = new Set(["57014"]);
 
 /**
- * How far down the `cause` chain to look, and why looking at all is required.
- *
- * DRIZZLE WRAPS THE DRIVER ERROR. A statement aborted by Postgres reaches this
- * module as a drizzle error whose `code` is undefined, with the driver's error
- * and its SQLSTATE one level down on `cause`. Reading the top-level `code`
- * finds nothing and classifies a bounded statement as an ordinary failure,
- * which is the outcome this module exists to prevent: terminal means the
- * project manager's walkthrough is deleted. The same wrapping already cost
- * this repository a shipped defect on a different path, where a refusal that
- * knew exactly why it refused answered 500 instead.
- *
- * Bounded rather than unbounded because a `cause` chain can be cyclic, and an
- * error classifier that can loop for ever inside a failure handler is a worse
- * bug than the one it is classifying. Four is well past anything observed:
- * drizzle wraps once.
- */
-const MAX_CAUSE_DEPTH = 4;
-
-/**
- * READ THAT NUMBER AS ERRORS INSPECTED, INCLUDING THE TOP-LEVEL ONE, not as
- * the deepest `cause` index reached. Four means the thrown error plus three
- * links, so a code four links down is NOT found. A cross-model review read the
- * name the other way and called that a defect, which is the reason this
- * paragraph exists rather than a change: the query builder wraps exactly once,
- * so the product's real shape is one link and this leaves three spare. The
- * behaviour is pinned by the margin tests rather than by the literal, so
- * raising it is free if a future wrapper ever nests deeper.
- */
-
-/**
- * Reads a property without ever throwing.
- *
- * This module runs INSIDE `job-runner.ts`'s catch block. A getter that throws,
- * or a proxy that does, would escape that catch and leave the job row stuck as
- * `running` with nothing recording an outcome, which is a worse failure than
- * the one being classified. Nothing attacker-shaped reaches here today, so this
- * is hardening rather than a fix, and it is cheap enough to be worth having in
- * a function whose whole job is to behave during a failure.
- */
-function readProp(value: unknown, key: "code" | "cause"): unknown {
-  if (typeof value !== "object" || value === null) return undefined;
-  try {
-    return (value as Record<string, unknown>)[key];
-  } catch {
-    return undefined;
-  }
-}
-
-function boundCodeOf(value: unknown): string | null {
-  const code = readProp(value, "code");
-  return typeof code === "string" ? code : null;
-}
-
-/**
  * Was this run cut short by a bound rather than by its work?
  *
  * ONE PREDICATE FOR ALL OF THEM, deliberately, and this is the same argument
@@ -95,16 +42,9 @@ function boundCodeOf(value: unknown): string | null {
 export function isRetryableRunFailure(err: unknown): boolean {
   if (err instanceof GeminiDeadlineError) return true;
 
-  let current: unknown = err;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {
-    const code = boundCodeOf(current);
-    if (code !== null && RESOURCE_BOUND_SQLSTATES.has(code)) return true;
-    if (typeof current !== "object" || current === null) break;
-    const next: unknown = readProp(current, "cause");
-    if (next === undefined || next === current) break;
-    current = next;
-  }
-  return false;
+  return (
+    driverError(err, (code) => RESOURCE_BOUND_SQLSTATES.has(code)) !== null
+  );
 }
 
 /**
@@ -116,10 +56,11 @@ export const RESOURCE_BOUND_SQLSTATES_FOR_TESTS: ReadonlySet<string> =
   RESOURCE_BOUND_SQLSTATES;
 
 /**
- * The walk's depth cap, exported so a boundary test can move with it rather
- * than restate it. A test that hard-codes 4 passes on the day somebody changes
- * this to 2, which is the drift that matters: drizzle wrapping one level
- * deeper than the cap allows means a bounded statement goes unrecognised and
- * the upload is deleted.
+ * Re-exported so this module's existing boundary tests keep naming the cap
+ * through the module they test. The walk itself, and the cap, now live in
+ * `pg-error.ts`: three call sites read the same drizzle wrapping for three
+ * different questions, and as three private loops they had already drifted into
+ * two depth caps, one getter guard and one cycle guard between them.
  */
-export const MAX_CAUSE_DEPTH_FOR_TESTS = MAX_CAUSE_DEPTH;
+export const MAX_CAUSE_DEPTH_FOR_TESTS_ALIAS = MAX_CAUSE_DEPTH_FOR_TESTS;
+export { MAX_CAUSE_DEPTH_FOR_TESTS };

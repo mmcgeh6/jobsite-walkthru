@@ -1158,6 +1158,14 @@ async function writeTerminalState(
     // because the point of the constraint is that such a writer will exist and
     // will not know about the guard.
     let rows: { id: number }[];
+    // Whether the DATABASE refused, rather than the WHERE matching nothing.
+    // The two mean the same fact and take the same path from here, and they are
+    // still worth telling apart in the log below: a WHERE miss is this guard
+    // working, and a refusal is a writer that got past the guard and was caught
+    // by the table. That second event is the only thing this constraint exists
+    // to produce, and reported under the same sentence as routine correct
+    // behaviour it would never be read.
+    let refusedByConstraint = false;
     try {
       rows = await db
         .update(reportJobsTable)
@@ -1165,14 +1173,14 @@ async function writeTerminalState(
         .where(where)
         .returning({ id: reportJobsTable.id });
     } catch (err) {
-      const driver = driverError(err);
+      const driver = driverError(err, (code) => code === CHECK_VIOLATION);
       if (
         succeeding ||
-        driver?.code !== CHECK_VIOLATION ||
-        driver.constraint !== REPORT_JOB_FAILED_HOLDS_NO_REPORT
+        driver?.constraint !== REPORT_JOB_FAILED_HOLDS_NO_REPORT
       ) {
         throw err;
       }
+      refusedByConstraint = true;
       rows = [];
     }
     // A WHERE that matches nothing succeeds, so without reading the result
@@ -1212,8 +1220,16 @@ async function writeTerminalState(
       .where(and(owned, isNotNull(reportJobsTable.reportId)))
       .returning({ id: reportJobsTable.id });
     if (promoted.length !== 1) {
+      // TWO MESSAGES, because the two arrivals here mean different things and
+      // the sentence has to survive being read at 2am. A WHERE miss followed by
+      // a promotion miss really does say the run lost its row and committed
+      // nothing. A CONSTRAINT refusal followed by a promotion miss cannot say
+      // that: the refusal is proof a report IS committed, so the row moved on
+      // between the two statements and the watchdog will promote it.
       throw new Error(
-        "terminal write matched no running row for this attempt, and the run had committed no report",
+        refusedByConstraint
+          ? "the database refused the failure write because a report is committed, and the row moved on before it could be promoted"
+          : "terminal write matched no running row for this attempt, and the run had committed no report",
       );
     }
     // WARN AND NO SENTRY EVENT, matching the requeue branch above rather than
@@ -1222,8 +1238,10 @@ async function writeTerminalState(
     // WORKED, and an alert that fires on correct behaviour is how the real
     // `job_finalize` case stops being read.
     logger.warn(
-      { jobId: job.id, attempt: job.attempts },
-      "a run failed after committing its report; recorded as succeeded rather than failed",
+      { jobId: job.id, attempt: job.attempts, refusedByConstraint },
+      refusedByConstraint
+        ? "a writer reached the failure write past its own guard and the database refused it; recorded as succeeded rather than failed"
+        : "a run failed after committing its report; recorded as succeeded rather than failed",
     );
   });
 }

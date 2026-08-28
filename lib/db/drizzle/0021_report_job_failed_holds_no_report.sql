@@ -1,56 +1,103 @@
+-- THE ORDER OF THESE FOUR STATEMENTS IS THE WHOLE MIGRATION. Read this before
+-- moving any of them.
+--
+-- `SET LOCAL lock_timeout` FIRST, so it bounds every statement below rather
+-- than only the ALTER. An earlier version of this file put it between the
+-- repair and the ALTER, which left the repair, the one statement that waits on
+-- rows a live writer may be holding, with the session default of no timeout at
+-- all. The bound the header claimed was the bound the file did not have.
+--
+-- Be exact about what it buys, because the loose version of this sentence is
+-- wrong: `lock_timeout` bounds ACQUISITION, not the hold. drizzle applies every
+-- pending migration inside ONE transaction, so a lock taken here is held until
+-- that transaction commits, past every later migration in the same run. That is
+-- why the LOCK below is deliberate rather than incidental, and it is also a
+-- side effect on migrations nobody has written yet: a future 0022 applied in
+-- the same run inherits this timeout and this table lock without declaring
+-- either. Stated here so it is a choice rather than a surprise.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
+-- TAKE THE LOCK BEFORE THE REPAIR, because the repair alone does not close the
+-- window it exists for.
+--
+-- The transaction is READ COMMITTED, so the repair reads one snapshot and the
+-- ALTER's validation scan reads a later one. A violating row committed by
+-- another session between those two statements is never repaired and fails the
+-- ADD CONSTRAINT anyway, which is exactly the outcome the repair is here to
+-- prevent: the migration rolls back, `preDeployCommand` fails, the API deploy
+-- fails, and because the workflow orders them API first the static site is
+-- never deployed. Production then sits on the old image behind a red deploy
+-- that nobody can clear without a hand-written SQL session against the client's
+-- database.
+--
+-- Holding ACCESS EXCLUSIVE from before the repair until commit means there is
+-- no window: nothing can write this table between the two reads. The ALTER
+-- would take the same lock a moment later regardless, so this costs only the
+-- few milliseconds of the repair, and the timeout above bounds the wait to get
+-- it. The old image cannot produce a violating row anyway (see below), so today
+-- this guards the shape rather than a live population. It becomes load-bearing
+-- the day the third writer this constraint exists for is written.
+LOCK TABLE "report_jobs" IN ACCESS EXCLUSIVE MODE;--> statement-breakpoint
 -- Promote any row that already holds the shape the constraint below forbids.
 --
 -- Measured empty twice against production, on 2026-08-27 and again on
 -- 2026-08-28: 8 rows in this table, none recorded as failed while holding a
--- report. This statement is therefore expected to touch nothing, and it is
--- here anyway, because the cost of the two outcomes is not symmetric.
+-- report. This statement is therefore expected to touch nothing, and it is here
+-- anyway because the cost of the two outcomes is not symmetric: without it, one
+-- such row fails the ALTER and blocks the deploy as described above.
 --
--- Without it, one such row appearing between the measurement and this deploy
--- fails the ADD CONSTRAINT. drizzle applies pending migrations in a
--- transaction, so the whole migration rolls back, `preDeployCommand` fails,
--- the API deploy fails, and the static site is never deployed because the
--- workflow orders them API first. Production then sits on the old image with a
--- red deploy that nobody can clear without a hand-written SQL session against
--- the client's database. With it, the row is corrected and the deploy lands.
+-- IT INVENTS NO RULE, and all four columns are here because all four are what
+-- the running code writes. The terminal write's promotion arm sets `status`,
+-- `stage`, `error` and `updated_at`, and the reclaim's recovery arm sets
+-- `status`, `stage` and `updated_at`. An earlier version of this statement set
+-- only `status` and `error` while claiming to be "exactly what the promotion arm
+-- does", which was false: it would have left a repaired row reading `succeeded`
+-- while still carrying `rendering`, with a timestamp describing the failure it
+-- no longer records. Cosmetic in effect, and a claim a later editor would have
+-- reasoned from.
 --
--- It invents no rule. `succeeded` with the report kept and the error cleared is
--- exactly what the terminal write's promotion arm and the reclaim's recovery
--- arm already do to this shape when they meet it in the running code; this is
--- the same repair applied once to rows written before either of them existed.
--- Idempotent, so re-running the migration on a database that already has it is
--- a no-op.
-UPDATE "report_jobs" SET "status" = 'succeeded', "error" = NULL WHERE "status" = 'failed' AND "report_id" IS NOT NULL;--> statement-breakpoint
--- A row recorded as failed holds no report. The full argument is on the table
--- in `lib/db/src/schema/report-jobs.ts`; three things belong here rather than
--- there, because they are about this deploy rather than about the rule.
+-- `AT TIME ZONE 'UTC'` for the reason 0020 spells out at length: `updated_at` is
+-- a naive `timestamp`, every other write to it is a JavaScript Date that drizzle
+-- sends as UTC, and a bare `now()` is rendered in the SESSION timezone while
+-- this client is in Houston. `clock_timestamp()` rather than `now()` because
+-- `now()` is the TRANSACTION timestamp and this runs inside one.
 --
--- THE OLD IMAGE IS SAFE, and that is a claim about a specific commit rather
--- than a hope. Migrations run before the new image serves, so for a few
--- minutes the previous image answers requests against this schema. Both of its
--- writers of `status = 'failed'` already carry `report_id IS NULL` in the
--- WHERE: the terminal write since b467e17 and the reclaim since 3b33cc8, both
--- of which are ancestors of the commit production was serving when this was
--- written. The old image cannot produce a row this refuses, so the constraint
--- can only agree with it.
+-- ROLLBACK: NOT REVERSIBLE, and that is the half a rollback plan usually
+-- forgets. The constraint below can be dropped; these rows cannot be restored,
+-- because the statement overwrites the `failed` status and the error sentence
+-- without recording either. If it ever touches a non-empty population, the ids
+-- are recoverable only from the deploy log, so capture them there before
+-- re-running anything. The expected population is zero.
+UPDATE "report_jobs"
+   SET "status" = 'succeeded',
+       "stage" = NULL,
+       "error" = NULL,
+       "updated_at" = (clock_timestamp() AT TIME ZONE 'UTC')
+ WHERE "status" = 'failed' AND "report_id" IS NOT NULL;--> statement-breakpoint
+-- A row recorded as failed holds no report. The full argument is on the table in
+-- `lib/db/src/schema/report-jobs.ts`; what belongs here is about this deploy.
+--
+-- THE OLD IMAGE IS SAFE, and that is a claim about a specific commit rather than
+-- a hope. Migrations run before the new image serves, so for a few minutes the
+-- previous image answers requests against this schema. Both of its writers of
+-- `status = 'failed'` already carry `report_id IS NULL` in the WHERE: the
+-- terminal write since b467e17 and the reclaim since 3b33cc8, both ancestors of
+-- the commit production was serving when this was written. The old image cannot
+-- produce a row this refuses, so the constraint can only agree with it.
 --
 -- ROLLBACK IS: ALTER TABLE "report_jobs" DROP CONSTRAINT
 -- "report_jobs_failed_holds_no_report";
 --
 -- and there is a floor below which that is not optional. An image older than
--- b467e17 has an UNGUARDED failure write: it matches a row that holds a
--- report, the constraint raises 23514, and that image has no idea what the
--- code returns. Rolling back past b467e17 therefore means dropping this
--- constraint in the same act, not leaving it. Dropping a CHECK is metadata
--- only and instant, so this is a real recovery rather than a formality. A
--- rollback to any image at or above b467e17 leaves it alone.
+-- b467e17 has an UNGUARDED failure write: it matches a row that holds a report,
+-- this constraint raises 23514, and that image has no idea what the code means.
+-- Rolling back past b467e17 therefore means dropping this constraint in the same
+-- act, not leaving it. Dropping a CHECK is metadata only and instant, so this is
+-- a real recovery rather than a formality. A rollback to any image at or above
+-- b467e17 leaves it alone.
 --
--- THE LOCK, for the same reason 0020 spells it out: ADD CONSTRAINT ... CHECK
--- takes ACCESS EXCLUSIVE and validates the table, and the old image is still
--- writing to it, including the report transaction that stamps `report_id`. The
--- scan itself is free at this table's size. What is not free is waiting behind
--- a long transaction while holding a lock every other reader and writer of the
--- table then queues behind. `SET LOCAL lock_timeout` bounds that: the
--- migration fails fast and the deploy goes red, which is recoverable by
--- running it again, rather than stalling the table for whoever is next.
-SET LOCAL lock_timeout = '5s';--> statement-breakpoint
+-- RE-RUNNING THIS FILE BY HAND IS NOT A NO-OP, and the framing above is exactly
+-- when somebody would try. The UPDATE is idempotent; this ALTER is not. Postgres
+-- has no IF NOT EXISTS for ADD CONSTRAINT, so a second run raises 42710. drizzle
+-- never offers a file twice, so this only matters to a person recovering by
+-- hand: drop the constraint first, or run the UPDATE alone.
 ALTER TABLE "report_jobs" ADD CONSTRAINT "report_jobs_failed_holds_no_report" CHECK ("report_jobs"."status" <> 'failed' OR "report_jobs"."report_id" IS NULL);

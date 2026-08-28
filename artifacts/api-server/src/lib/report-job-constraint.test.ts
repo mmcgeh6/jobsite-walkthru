@@ -120,29 +120,61 @@ describe("the check that a failed report job holds no report", () => {
     );
   });
 
-  it("repairs any violating row before it adds the constraint", () => {
+  it("repairs any violating row, WHOLE, before it adds the constraint", () => {
     const sql = statements();
-    const repair = sql.indexOf(
-      `UPDATE "report_jobs" SET "status" = 'succeeded'`,
+    // THE STATEMENT WHOLE, not its prefix. Pinning only
+    // `SET "status" = 'succeeded'` let the repair lose the other three columns
+    // with every test still green: measured, dropping `"error" = NULL` left
+    // 5 of 5 passing while a repaired row would go on telling the PM to upload
+    // the walkthrough again. Each column is here because the running code's two
+    // promotion arms write it, and a repair that writes a subset is a repair
+    // that leaves rows unlike every other row in that state.
+    expect(sql).toContain(
+      `UPDATE "report_jobs"\n` +
+        `   SET "status" = 'succeeded',\n` +
+        `       "stage" = NULL,\n` +
+        `       "error" = NULL,\n` +
+        `       "updated_at" = (clock_timestamp() AT TIME ZONE 'UTC')\n` +
+        ` WHERE "status" = 'failed' AND "report_id" IS NOT NULL;`,
     );
+    // ORDER, separately. The repair after the constraint is a repair that never
+    // runs: the ALTER fails first and rolls the migration back, which fails the
+    // deploy and leaves production on the old image.
+    const repair = sql.indexOf(`UPDATE "report_jobs"`);
     const add = sql.indexOf("ADD CONSTRAINT");
-    // ORDER, not just presence. The repair after the constraint is a repair
-    // that never runs: the ALTER fails first and rolls the migration back,
-    // which fails the deploy and leaves production on the old image.
     expect(repair).toBeGreaterThan(-1);
     expect(add).toBeGreaterThan(-1);
     expect(repair).toBeLessThan(add);
-    // And it must select exactly the shape the constraint forbids. A repair
-    // over a wider population would rewrite rows that were correctly failed.
-    expect(sql).toContain(
-      `WHERE "status" = 'failed' AND "report_id" IS NOT NULL;`,
-    );
   });
 
-  it("bounds the lock it takes, so a blocked deploy fails rather than stalls", () => {
-    // ADD CONSTRAINT takes ACCESS EXCLUSIVE and the old image is still writing
-    // to this table. Without a bound the migration waits behind a long
-    // transaction while every other reader and writer queues behind it.
-    expect(statements()).toContain("SET LOCAL lock_timeout");
+  it("bounds the lock BEFORE taking it, at a timeout that is not zero", () => {
+    const sql = statements();
+    // PRESENCE IS NOT THE CLAIM, and asserting only presence is how this test
+    // measured nothing. Two mutations were run against the earlier version and
+    // both left 5 of 5 green: moving the SET LOCAL after the ALTER, which
+    // bounds nothing because the lock is already taken, and setting it to '0',
+    // which is Postgres for wait for ever while still containing the substring.
+    const setLocal = sql.indexOf("SET LOCAL lock_timeout");
+    const lockTable = sql.indexOf(`LOCK TABLE "report_jobs"`);
+    const repair = sql.indexOf(`UPDATE "report_jobs"`);
+    expect(setLocal).toBeGreaterThan(-1);
+    expect(setLocal).toBeLessThan(lockTable);
+    expect(setLocal).toBeLessThan(repair);
+    expect(sql).toContain(`SET LOCAL lock_timeout = '5s';`);
+  });
+
+  it("takes the table lock before the repair, so no row can slip between them", () => {
+    const sql = statements();
+    // The transaction is READ COMMITTED, so the repair and the constraint's
+    // validation scan read two different snapshots. A violating row committed
+    // between them is unrepaired and fails the ALTER, which is the exact
+    // outcome the repair exists to prevent. Holding ACCESS EXCLUSIVE from
+    // before the repair closes the window.
+    const lockTable = sql.indexOf(
+      `LOCK TABLE "report_jobs" IN ACCESS EXCLUSIVE MODE;`,
+    );
+    const repair = sql.indexOf(`UPDATE "report_jobs"`);
+    expect(lockTable).toBeGreaterThan(-1);
+    expect(lockTable).toBeLessThan(repair);
   });
 });

@@ -290,15 +290,17 @@ const REFUSAL_CODES = new Set(["23001", "23503"]);
  * The constraint name off a refusal.
  *
  * The cause-chain walk this needs, and the measurement behind it, live in
- * `lib/pg-error.ts` because the job runner reads the same wrapping for a
- * different question. What stays here is the POLICY: only a delete refusal
- * counts, so a driver error carrying any other code falls through to the
- * generic 500 rather than being reported as a constraint this route knows.
+ * `lib/pg-error.ts` because two other callers read the same wrapping for
+ * different questions. What stays here is the POLICY, and it is handed to the
+ * walk rather than applied after it: only a delete refusal counts, and a link
+ * carrying any other code is walked PAST rather than stopped on, so a refusal
+ * nested under a coded wrapper still answers 409. Applying the same test after
+ * the walk instead reads as equivalent and is not.
  */
 function violatedConstraint(err: unknown): string | null {
-  const driver = driverError(err);
-  if (driver === null || !REFUSAL_CODES.has(driver.code)) return null;
-  return driver.constraint;
+  return (
+    driverError(err, (code) => REFUSAL_CODES.has(code))?.constraint ?? null
+  );
 }
 
 // DELETE /api/projects/:projectId

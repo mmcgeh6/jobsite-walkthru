@@ -335,11 +335,15 @@ is the database keeping the rule: the suite runs against a fake that refuses
 nothing, and `report-job-constraint.test.ts` renders the predicate and reads the
 migration off disk without a database, which proves they agree and not that
 anything enforces them. Section 15 is what actually asks Postgres, and it is
-written the way section 12 is: by UPDATE rather than by INSERT, because that is
-the write the product makes; by constraint NAME, because this table has two
-foreign keys and four NOT NULL columns that can raise from a careless fixture;
-and with every legal combination as a control, because the mistake available
-here is a constraint that refuses too MUCH. Measured: a predicate written as a
+written the way section 12 is: by constraint NAME, because this table has two
+foreign keys and four NOT NULL columns that can raise from a careless fixture,
+and on the driver's own `constraint` FIELD rather than the message text, because
+the field is what the runner routes on and nothing else in the repository ever
+executes that; and with every legal combination as a control, because the
+mistake available here is a constraint that refuses too MUCH. It uses both
+shapes deliberately: INSERT to enumerate which states may exist, UPDATE for the
+two transitions the product actually performs, since nothing in this product
+ever inserts a failed row. Measured: a predicate written as a
 biconditional rather than an implication does not fail its own section, it kills
 section 14's fixture first, because `running` with no report is the ordinary
 state of every job in the product.
