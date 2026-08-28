@@ -2957,6 +2957,65 @@ describe("the attempt bound", () => {
     expect(bound).toHaveLength(1);
   });
 
+  it("clears the latch on a tick that stood aside and then delivered", async () => {
+    // THE RULE IS ABOUT THE TICK, NOT THE ATTEMPT, and an earlier version got
+    // that wrong. Restoring on every attempt that stood aside also restored it
+    // for a tick that stood aside and then DELIVERED the next report. That tick
+    // read the queue and settled it, so it is evidence the state moved, and
+    // carrying the old value forward swallowed the next real warning. Found by
+    // cross-model review, and admitted as a residual in the code it replaced.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    // Tick one reaches the bound and reports it.
+    await runDropboxSyncTick(h.deps);
+
+    // Tick two stands aside on the head report and delivers the next one.
+    const twoCandidates = fourCandidates().slice(0, 2);
+    const headId = twoCandidates[0]!.reportId;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: twoCandidates,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+    h.deps.ensureFreshPdf = h.ensureFreshPdf;
+    const standAsideOnHead = vi.fn(async (reportId: number) => {
+      h.order.push("ensureFreshPdf");
+      return reportId === headId
+        ? RENDER_YIELDED
+        : "/var/data/pdfs/report-7.pdf";
+    });
+    h.deps.ensureFreshPdf = standAsideOnHead;
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+
+    // Tick three reaches the bound again, on a latch that tick two cleared.
+    h.deps.ensureFreshPdf = h.ensureFreshPdf;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(2);
+  });
+
   it("does not let standing aside silence a bound that was never reported", async () => {
     // THE OTHER HALF OF THE RESTORE, and the mutation the test above cannot
     // reach. Carrying the pre-tick value forward and simply latching TRUE after

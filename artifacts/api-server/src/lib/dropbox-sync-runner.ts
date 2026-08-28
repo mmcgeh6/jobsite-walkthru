@@ -704,6 +704,23 @@ export async function runDropboxSyncTick(
   const boundAlreadyReported = attemptBoundReported;
   attemptBoundReported = false;
 
+  /**
+   * The one exit from the walk, so the latch rule is applied once.
+   *
+   * It asks about the TICK'S OUTCOME, not about an attempt. An earlier version
+   * restored the latch on every attempt that stood aside, which is wrong for
+   * the tick that stands aside and then DELIVERS the next report: that tick
+   * looked at the queue and settled it, so it is evidence, and carrying the old
+   * value forward suppressed the next real bound warning. Cross-model review
+   * found it, and the earlier version's own comment admitted it as a residual.
+   */
+  const finish = (result: SyncTickResult): SyncTickResult => {
+    if (result.kind === "render-busy") {
+      restoreBoundLatchOnYield(boundAlreadyReported);
+    }
+    return result;
+  };
+
   // Reports this tick has already tried. See the read below for why a process
   // local set is here at all when the query already excludes them.
   const attempted = new Set<number>();
@@ -762,7 +779,7 @@ export async function runDropboxSyncTick(
       config.syncEpoch,
       window,
     );
-    if (candidates.length === 0) return last ?? { kind: "idle" };
+    if (candidates.length === 0) return finish(last ?? { kind: "idle" });
 
     // Quarantine is checked BEFORE the claim, not inside `syncOne`. Claiming a
     // report we have already given up on would write the lease, take the tick,
@@ -851,7 +868,9 @@ export async function runDropboxSyncTick(
         // only because the compiler cannot see that. Raised by a review bot,
         // which is the right instinct in a file that deletes dead guards; this
         // one cannot be deleted, so it is named instead.
-        return last ?? { kind: "deferred", candidates: candidates.length };
+        return finish(
+          last ?? { kind: "deferred", candidates: candidates.length },
+        );
       }
       if (quarantined >= candidates.length) {
         // ONCE PER TRANSITION, not once per tick. The same diff argues in the
@@ -890,7 +909,9 @@ export async function runDropboxSyncTick(
           "every Dropbox sync candidate in the window is still being edited or quarantined; a settled report outside the window is not being seen",
         );
       }
-      return last ?? { kind: "deferred", candidates: candidates.length };
+      return finish(
+        last ?? { kind: "deferred", candidates: candidates.length },
+      );
     }
 
     // The oldest-behind eligible report this pass. `eligible` is non-empty
@@ -898,10 +919,7 @@ export async function runDropboxSyncTick(
     const chosen = eligible[0];
     attempted.add(chosen.reportId);
     last = await attemptOne(chosen, deps, leaseSeconds, now);
-    if (last.kind === "render-busy") {
-      restoreBoundLatchOnYield(boundAlreadyReported);
-    }
-    if (endsTheTick(last)) return last;
+    if (endsTheTick(last)) return finish(last);
 
     if (attempt >= maxAttempts) {
       // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
@@ -934,7 +952,7 @@ export async function runDropboxSyncTick(
           );
         }
       }
-      return last;
+      return finish(last);
     }
 
     // NO LINE HERE, deliberately. Every attempt already logged the rule that
@@ -1607,10 +1625,11 @@ const unrecordedFailures = new Map<number, number>();
  * latch exists to prevent, and the blanket check this change removed used to
  * give the rule for free by returning before the clear.
  *
- * THE RESIDUAL, stated: a tick that stands aside and then delivers keeps the
- * pre-tick value instead of the cleared one, so it can suppress one later
- * warning. That is the cheap direction of being wrong; the expensive one is a
- * latched line firing twice a minute for as long as people keep downloading.
+ * APPLIED TO THE TICK'S OUTCOME, not to an attempt, and that distinction was a
+ * defect once. Restoring on every attempt that stood aside also restored it for
+ * a tick that stood aside and then DELIVERED, which did look at the queue and
+ * did settle it; the next real bound warning was then suppressed. `finish` in
+ * the tick is the single place this is applied.
  */
 function restoreBoundLatchOnYield(boundAlreadyReported: boolean): void {
   attemptBoundReported = boundAlreadyReported;
