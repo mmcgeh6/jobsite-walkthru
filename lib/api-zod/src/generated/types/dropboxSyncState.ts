@@ -3,13 +3,15 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.18.0
+ * OpenAPI spec version: 0.19.0
  */
 
 /**
  * `off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as "on its way" on a deployment where nothing is moving them.
 `excluded` means delivery is running but this report is older than its cutoff, so the sweeper will never pick it up. It is a real state for the same reason `off` is: without it such a report reads as queued for a delivery that will never happen. Editing the report brings it back into scope.
 `synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.
+`failing` is `retrying` that has stopped recovering: the same faults, six times in a row with no success between them. The sweeper is still trying it, and its own next success returns it to `synced`, so it is not a quieter `stuck`; what has changed is that describing it as a wait would be untrue. A reader should treat it as needing a person, not a clock.
+The list is APPENDED to, never reordered or narrowed. A deployed client outlives the server it talks to, so consumers must tolerate a value they have not heard of rather than assume this set is closed.
  */
 export type DropboxSyncState = typeof DropboxSyncState[keyof typeof DropboxSyncState];
 
@@ -21,4 +23,5 @@ export const DropboxSyncState = {
   pending: 'pending',
   retrying: 'retrying',
   stuck: 'stuck',
+  failing: 'failing',
 } as const;

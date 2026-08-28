@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.18.0
+ * OpenAPI spec version: 0.19.0
  */
 import {
   useMutation,
@@ -2226,7 +2226,7 @@ export const getRequestDropboxPushUrl = (reportId: number,) => {
 /**
  * Clears the report's give-up state so the background sweeper picks it up on its next pass. It does NOT upload anything itself: the response says the request was accepted, not that the general contractor has the file.
 Takes no body. The destination is computed by the server from the report and its configured root folder, so a caller cannot choose where anything is written.
-Allowed only from the `stuck` state, which is the one case nothing else recovers. `retrying` is deliberately excluded: it is coming back on its own, and the column holding its next-attempt time is also the lease held while an upload is in flight, so reviving it can release a lease from under a sync that is still running. `pending` already means queued, so a control there would do nothing while appearing to work.
+Allowed only from the `stuck` state, which is the one case nothing else recovers. `retrying` and `failing` are both deliberately excluded, and the reason recorded here until 0.19.0 was wrong: it said reviving one could release the lease that shares its next-attempt column. The route does not clear that column at all. What it does clear is both failure counters, which moves the report to `pending`, and `pending` tells a reader delivery is minutes away while the report is in fact parked for up to half an hour. The case is strongest for `failing`, whose wait is the longest. `pending` itself already means queued, so a control there would do nothing while appearing to work.
  * @summary Ask for this report to be sent to Dropbox again
  */
 export const requestDropboxPush = async (reportId: number, options?: RequestInit): Promise<DropboxSync> => {

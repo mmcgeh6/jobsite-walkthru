@@ -58,7 +58,15 @@ vi.mock("../lib/ensure-fresh-pdf", () => ({
   ensureFreshPdf: vi.fn(async () => null),
 }));
 
-vi.mock("@workspace/db", () => {
+vi.mock("@workspace/db", async () => {
+  // The two constants below come from the REAL schema rather than a copy.
+  // `@workspace/db` itself throws without a database and opens a pool, which
+  // is why this factory exists; its `./schema` subpath does neither, so the
+  // values can be imported instead of retyped. A literal here cannot be
+  // checked by anything: nothing typechecks a mock factory, and a stale copy
+  // does not crash, it just makes every test in this file agree with itself
+  // about a threshold the product no longer uses.
+  const schema = await import("@workspace/db/schema");
   const fakeTable = (table: string, columns: string[]) =>
     Object.fromEntries([
       ["__table", table],
@@ -146,7 +154,9 @@ vi.mock("@workspace/db", () => {
     projectsTable: fakeTable("projects", ["id", "name"]),
     reportDropboxSyncsTable: fakeTable("report_dropbox_syncs", ["reportId"]),
     reportJobsTable: fakeTable("report_jobs", ["id", "status"]),
-    MAX_PERMANENT_SYNC_FAILURES: 5,
+    MAX_PERMANENT_SYNC_FAILURES: schema.MAX_PERMANENT_SYNC_FAILURES,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING:
+      schema.SYNC_FAILURES_BEFORE_NOT_RECOVERING,
   };
 });
 

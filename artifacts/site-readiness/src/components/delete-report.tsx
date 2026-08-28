@@ -3,6 +3,7 @@ import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Trash2 } from "lucide-react";
 import { format } from "date-fns";
+import { deliveryIsStillComing } from "@/lib/dropbox-delivery-state";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
 import { isConflict, isNotFound } from "@/lib/api-errors";
@@ -164,13 +165,24 @@ export function DeleteReportSection({ report }: { report: Report }) {
   const deliveredAt = report.dropbox_sync?.synced_at ?? null;
   // Never delivered, but on its way. `off`, `excluded` and `stuck` are all
   // states where nothing is going to arrive on its own, so they say nothing
-  // extra; these two are the ones a delete silently cancels. Keyed off the
+  // extra; the rest are the ones a delete silently cancels. Keyed off the
   // same vocabulary dropbox-delivery.tsx renders, so the two panels sitting in
   // one column cannot tell a PM different things.
-  const queued =
-    deliveredAt === null &&
-    (report.dropbox_sync?.state === "pending" ||
-      report.dropbox_sync?.state === "retrying");
+  //
+  // THROUGH THE SHARED PREDICATE, not the `===` chain this used to be. The
+  // rule above is the right rule and the chain still got it wrong the moment a
+  // state was added: `failing` is a report the sweeper is actively still
+  // trying, so by this comment's own test it belongs here, and a chain listing
+  // two names silently left it out. The predicate makes the next addition a
+  // compile error instead.
+  const sync = report.dropbox_sync;
+  // NOT gated on `deliveredAt`, and removing that gate is the fix. The two
+  // facts are independent: a report can have an older revision sitting in the
+  // contractor's folder AND a newer one still being delivered. Gating here,
+  // plus a ternary below, meant the delivered sentence won and the PM was
+  // never told the delete cancels the delivery in flight. Raised by three
+  // reviewers independently.
+  const queued = sync ? deliveryIsStillComing(sync.state) : false;
 
   // Outside the confirming branch, for the reason the finding delete gives:
   // `confirming` is cleared before the request goes out, so a failure notice
@@ -286,7 +298,7 @@ export function DeleteReportSection({ report }: { report: Report }) {
             the tracking row cascades away, and the PM would have deleted
             believing the contractor was still going to receive it. Raised by
             the frontend specialist. */}
-        {deliveredAt ? (
+        {deliveredAt && (
           // Stated before the tap, not after. A PM who has already sent this to
           // a general contractor is entitled to know that our copy is the only
           // one going, and the honest thing to say is that we cannot take
@@ -296,12 +308,19 @@ export function DeleteReportSection({ report }: { report: Report }) {
             where it is. Deleting here does not reach into the contractor&apos;s
             folder.
           </p>
-        ) : queued ? (
+        )}
+        {/* SIBLING, not the other arm of a ternary. Both can be true at once,
+            and that pairing is the case a PM most needs: the contractor holds
+            last week's report and this week's is still being attempted. The
+            opening clause changes because "still queued" would be false to
+            somebody who just read that a copy was delivered. */}
+        {queued && (
           <p>
-            This report is still queued for Dropbox. Deleting it cancels that,
-            unless a delivery is already under way.
+            {deliveredAt
+              ? "A newer version has not reached Dropbox yet. Deleting the report cancels that attempt, unless a delivery is already under way."
+              : "This report is still queued for Dropbox. Deleting it cancels that, unless a delivery is already under way."}
           </p>
-        ) : null}
+        )}
       </div>
       {failure}
       <div className="flex flex-wrap gap-2">

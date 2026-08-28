@@ -19,7 +19,20 @@ vi.mock("../lib/gemini", () => ({
 // reports.ts imports `db` at module load; @workspace/db opens a real pool and
 // throws without DATABASE_URL. The failure under test happens before any db
 // call, so a bare stub is all the route needs to import cleanly.
-vi.mock("@workspace/db", () => ({
+vi.mock("@workspace/db", async () => ({
+  // The two constants below come from the REAL schema rather than a copy.
+  // `@workspace/db` itself throws without a database and opens a pool, which is
+  // why this factory exists; its `./schema` subpath does neither, so the values
+  // can be imported instead of retyped. Spread LAST would be wrong here: the
+  // real tables would replace the empty stubs this file deliberately uses.
+  ...(await (async () => {
+    const schema = await import("@workspace/db/schema");
+    return {
+      MAX_PERMANENT_SYNC_FAILURES: schema.MAX_PERMANENT_SYNC_FAILURES,
+      SYNC_FAILURES_BEFORE_NOT_RECOVERING:
+        schema.SYNC_FAILURES_BEFORE_NOT_RECOVERING,
+    };
+  })()),
   db: {},
   reportsTable: {},
   findingsTable: {},
@@ -30,12 +43,9 @@ vi.mock("@workspace/db", () => ({
   // route imports this table, so a mock without it makes eq() compare
   // undefined and every detail request 500s.
   //
-  // The cap mirrors the schema's own MAX_PERMANENT_SYNC_FAILURES. No test in
-  // this file reaches it: they queue no sync row, so the state derives from a
-  // null and the cap is never compared. Its real coverage is
-  // dropbox-sync-state.test.ts, which imports the constant rather than
-  // repeating it.
-  MAX_PERMANENT_SYNC_FAILURES: 5,
+  // No test in this file reaches either threshold: they queue no sync row, so
+  // the state derives from a null and neither cap is compared. Their real
+  // coverage is dropbox-sync-not-recovering.test.ts.
 }));
 
 let app: express.Express;

@@ -129,7 +129,15 @@ let failTransaction = false;
 // invisible and a test can only assert that the pipeline did not throw.
 const insertedValues = vi.hoisted(() => [] as unknown[]);
 
-vi.mock("@workspace/db", () => {
+vi.mock("@workspace/db", async () => {
+  // The two constants below come from the REAL schema rather than a copy.
+  // `@workspace/db` itself throws without a database and opens a pool, which
+  // is why this factory exists; its `./schema` subpath does neither, so the
+  // values can be imported instead of retyped. A literal here cannot be
+  // checked by anything: nothing typechecks a mock factory, and a stale copy
+  // does not crash, it just makes every test in this file agree with itself
+  // about a threshold the product no longer uses.
+  const schema = await import("@workspace/db/schema");
   const chain: Record<string, unknown> = {};
   const c = chain as { [k: string]: (...args: unknown[]) => unknown };
   for (const m of ["insert", "set", "where", "update", "select", "from"]) {
@@ -179,7 +187,9 @@ vi.mock("@workspace/db", () => {
     // null and the cap is never compared. Its real coverage is
     // dropbox-sync-state.test.ts, which imports the constant rather than
     // repeating it.
-    MAX_PERMANENT_SYNC_FAILURES: 5,
+    MAX_PERMANENT_SYNC_FAILURES: schema.MAX_PERMANENT_SYNC_FAILURES,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING:
+      schema.SYNC_FAILURES_BEFORE_NOT_RECOVERING,
   };
 });
 

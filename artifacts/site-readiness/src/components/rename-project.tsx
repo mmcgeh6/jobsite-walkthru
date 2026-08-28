@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Pencil } from "lucide-react";
+import { deliveryIsUnsettled } from "@/lib/dropbox-delivery-state";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -200,10 +201,11 @@ export function RenameProjectSection({ report }: { report: Report }) {
   }
 
   const delivered = report.dropbox_sync?.synced_at ?? null;
-  const queued =
-    report.dropbox_sync?.state === "pending" ||
-    report.dropbox_sync?.state === "retrying" ||
-    report.dropbox_sync?.state === "stuck";
+  // Through the shared predicate rather than an `===` chain, because a chain
+  // answers FALSE for any state added later and nothing goes red. That is not
+  // hypothetical: it is what this line did when `failing` was added.
+  const sync = report.dropbox_sync;
+  const queued = sync ? deliveryIsUnsettled(sync.state) : false;
 
   return (
     <>
@@ -280,16 +282,21 @@ export function RenameProjectSection({ report }: { report: Report }) {
             the new name" is false in exactly that window, and it is the same
             window deleteReport's own copy already declines to pretend away.
             Raised by cross-model review. */}
-          {delivered ? (
+          {delivered && (
             <p className="text-muted-foreground">
               Dropbox keeps the copy it already has, under the old name.
             </p>
-          ) : queued ? (
+          )}
+          {/* SIBLING, not the other arm of a ternary. A report can have an
+              older revision delivered AND a newer one still in flight, and
+              that second fact went unsaid because the first won the ternary. */}
+          {queued && (
             <p className="text-muted-foreground">
-              Not sent to Dropbox yet. The new name reaches it unless a delivery
-              is already under way.
+              {delivered
+                ? "A newer version has not been sent yet. The new name reaches that one unless a delivery is already under way."
+                : "Not sent to Dropbox yet. The new name reaches it unless a delivery is already under way."}
             </p>
-          ) : null}
+          )}
         </div>
 
         {isError && (
