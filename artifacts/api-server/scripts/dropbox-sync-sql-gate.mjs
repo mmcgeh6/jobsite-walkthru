@@ -2664,6 +2664,16 @@ section("15. a report job recorded as failed may not hold a report");
      VALUES ($1, 'failed', 'rendering', $2, '/data/uploads/videos/j.mov', 'walk.mov', 'video/quicktime', $3, 'upload it again', TIMESTAMP '2020-01-01 00:00:00')`,
     [stranded, projectJ, reportJ],
   );
+  // THE VALUE AS THE DRIVER REPORTS IT, read before the repair rather than
+  // assumed from the literal that seeded it. `updated_at` is a naive
+  // `timestamp`, so the instant that comes back is the seeded wall clock read
+  // in the session timezone, not the UTC the INSERT spells. Comparing against
+  // a constant built from that literal therefore compares two different clocks
+  // and can be true for a row nothing touched.
+  const seededAt = new Date(
+    (await q(`SELECT updated_at FROM report_jobs WHERE id = $1`, [stranded]))
+      .rows[0].updated_at,
+  ).getTime();
   await q(repair);
   const repaired = (
     await q(
@@ -2682,9 +2692,16 @@ section("15. a report job recorded as failed may not hold a report");
   // claims to repeat rather than half of it. A row left carrying `rendering`
   // reads as succeeded while still describing work in flight, and one left with
   // its old `updated_at` is stamped with the moment it failed.
+  // AS AN INSTANT, not as a string. The driver hands back a `Date`, so
+  // `String(row.updated_at)` reads "Tue Dec 31 2019 ..." and comparing that to
+  // "2020-01-02" compares a weekday letter against a digit: TRUE for every
+  // value, including the untouched one this seeds. The first version of this
+  // check was written that way and measured nothing, which is the same shape as
+  // the mutations this section exists to kill. Found by a review bot.
   check(
     "and it clears the stage and stamps the row, the way both promotion arms do",
-    repaired.stage === null && String(repaired.updated_at) > "2020-01-02",
+    repaired.stage === null &&
+      new Date(repaired.updated_at).getTime() > seededAt,
     JSON.stringify(repaired),
   );
   // AND IT LEAVES THE REST ALONE. A repair over a wider population would
