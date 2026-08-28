@@ -146,8 +146,16 @@ export function startDropboxSync(
     // link into a permanent "delivery is off" with no type error, no failing
     // test and no log line.
     uploader: createDropboxClient(credentials),
-    ensureFreshPdf,
-    isRenderInFlight,
+    // THE YIELD IS BOUND HERE, and this is the only place both halves are in
+    // scope. The sweeper renders on a timer nobody is waiting on, so it stands
+    // aside for a person's render; the renderer asks this hook synchronously at
+    // the moment it would take a slot, so a report whose file is already fresh
+    // is delivered whatever anyone is downloading. Passing `ensureFreshPdf`
+    // bare, or handing the runner `isRenderInFlight` to check for itself, are
+    // both how the sweeper went back to standing aside for renders it was never
+    // going to perform.
+    ensureFreshPdf: (reportId: number) =>
+      ensureFreshPdf(reportId, isRenderInFlight),
     // `statSync` rather than a promise-based stat: the runner reads this
     // immediately after a render it awaited, so the file is local and present,
     // and the async version buys nothing on a path that already holds a lease.
