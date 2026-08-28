@@ -104,6 +104,8 @@ export function spawnGate(options: {
   rootVar: string;
   root?: string;
   timeoutMs?: number;
+  /** Extra child env, merged last. For gates with more seams than the root. */
+  extraEnv?: Record<string, string>;
 }): SpawnSyncReturns<string> {
   const tsx = path.join(options.repoRoot, "scripts/node_modules/.bin/tsx");
   if (!existsSync(tsx)) {
@@ -114,6 +116,7 @@ export function spawnGate(options: {
   const env = { ...process.env };
   if (options.root) env[options.rootVar] = options.root;
   else delete env[options.rootVar];
+  Object.assign(env, options.extraEnv ?? {});
 
   const result = spawnSync(tsx, [path.join(options.repoRoot, options.script)], {
     encoding: "utf8",

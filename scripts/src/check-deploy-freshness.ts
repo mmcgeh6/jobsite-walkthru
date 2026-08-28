@@ -35,6 +35,13 @@
  *      ignored inside a week. Any file the filter would have deployed for:
  *      production is behind, exit 1, naming the files.
  *
+ * The diff is taken with rename detection OFF, so a file renamed out of a
+ * deployable path into an ignored one still shows its deployable side: stale
+ * production keeps serving the code the rename removed, and a collapsed rename
+ * line would have classified that as a docs move. And it is NUL-delimited, so a
+ * filename git would otherwise quote (non-ASCII, control characters) is judged
+ * as the path it is rather than as its quoted spelling.
+ *
  * The aggregate diff is a conservative stand-in for the per-push evaluation
  * GitHub performs: this check only runs its classification when production is
  * NOT at the tip, and in that state the union of undeployed changes is exactly
@@ -43,14 +50,27 @@
  * The pattern matcher refuses shapes it does not implement (exit 2, "nothing was
  * checked") rather than guessing: a wrong guess in either direction is a silent
  * misjudgement, and the filter's own file gains shapes over time. Supported are
- * the shapes the filter uses: `*`, `**` and literal characters.
+ * the shapes the filter uses: `*`, `**` and literal characters. `?` is refused
+ * too, deliberately: the workflow filter defines it as zero-or-one of the
+ * PRECEDING character, which is not the single-character glob a reader expects,
+ * and implementing an unexpected semantics silently is the guess this refusal
+ * exists to prevent.
  *
- * Seams, both for the same reason MIGRATION_BASE_REF exists on the migration
- * gate: what the process-level tests exercise is the wiring, not the network.
+ * What this watch cannot see, stated rather than implied: it samples the API's
+ * build stamp only. A deploy run that updated the API and then failed on the
+ * static site leaves a RED RUN behind, which is its own visible signal; the
+ * invisible failure this watch exists for, the run that never started, holds
+ * both services back equally.
+ *
+ * Seams, for the same reason MIGRATION_BASE_REF exists on the migration gate:
+ * what the process-level tests exercise is the wiring, not the network.
  *   DEPLOY_FRESHNESS_DEPLOYED  a git ref to treat as the deployed commit,
  *                              instead of asking the API.
  *   DEPLOY_FRESHNESS_URL       the API origin to ask (default: the production
  *                              API host).
+ *   DEPLOY_FRESHNESS_ROOT      the repository to judge (default: the one this
+ *                              file sits in), so the red verdicts are testable
+ *                              against a fixture repository.
  *
  * Exit codes, matching the directory's convention: 0 fresh or legitimately
  * skipped, 1 production is behind or history diverged, 2 nothing was checked
@@ -68,6 +88,15 @@ import { isMainModule } from "./is-main-module.js";
 const NAME = "check-deploy-freshness";
 
 const DEFAULT_API_ORIGIN = "https://tme-site-visit-api.onrender.com";
+
+/** The retry budget, named once and interpolated into the failure message. */
+export const FETCH_ATTEMPTS = 3;
+const FETCH_TIMEOUT_MS = 10_000;
+const BACKOFF_STEP_MS = 5_000;
+/** The real payload is under 100 bytes; anything near this cap is not it. */
+const MAX_VERSION_BODY_BYTES = 10_000;
+/** The build stamp is the full commit hash; anything shorter is not verifiable. */
+const COMMIT_SHAPE = /^[0-9a-f]{40}$/;
 
 /** A pattern shape the matcher does not implement. Refusal, never a guess. */
 export class UnsupportedPatternError extends Error {
@@ -87,9 +116,11 @@ export class UnsupportedPatternError extends Error {
  * Everything else is literal. (The double-star-slash prefix is spelled out in
  * words here because its literal spelling terminates a block comment.)
  *
- * Character classes, negation and brace expansion are refused rather than
+ * Character classes, negation, brace expansion and `?` are refused rather than
  * approximated: the deploy filter does not use them today, and a misreading
- * here silently misjudges whether production is behind.
+ * here silently misjudges whether production is behind. `?` in particular is
+ * zero-or-one of the preceding character in the workflow filter's own
+ * definition, not the single-character glob a reader expects.
  */
 export function compileIgnorePattern(pattern: string): RegExp {
   if (pattern.startsWith("!")) {
@@ -98,7 +129,7 @@ export function compileIgnorePattern(pattern: string): RegExp {
       "negated patterns re-include paths",
     );
   }
-  for (const ch of ["[", "]", "{", "}", "+(", "?("]) {
+  for (const ch of ["[", "]", "{", "}", "?", "+("]) {
     if (pattern.includes(ch)) {
       throw new UnsupportedPatternError(
         pattern,
@@ -125,8 +156,6 @@ export function compileIgnorePattern(pattern: string): RegExp {
       } else {
         out += "[^/]*";
       }
-    } else if (ch === "?") {
-      out += "[^/]";
     } else {
       out += ch.replace(/[.+^$()|\\]/g, "\\$&");
     }
@@ -182,66 +211,90 @@ function git(repoRoot: string, args: string[]): string {
   }).trim();
 }
 
-async function fetchDeployedCommit(origin: string): Promise<string> {
+/**
+ * What commit production says it is serving. Exported for its tests: the shape
+ * gate below is what keeps a misconfigured host (whose build stamp is the word
+ * the version route uses for "I do not know") an exit-2 "nothing was checked"
+ * rather than an exit-1 "known behind", and only a test can hold that line.
+ */
+export async function fetchDeployedCommit(
+  origin: string,
+  options: {
+    fetchImpl?: typeof fetch;
+    attempts?: number;
+    timeoutMs?: number;
+    backoffStepMs?: number;
+  } = {},
+): Promise<string> {
+  const doFetch = options.fetchImpl ?? fetch;
+  const attempts = options.attempts ?? FETCH_ATTEMPTS;
+  const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const backoffStepMs = options.backoffStepMs ?? BACKOFF_STEP_MS;
   let lastError = "";
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const res = await fetch(`${origin}/api/version`, {
-        signal: AbortSignal.timeout(10_000),
+      const res = await doFetch(`${origin}/api/version`, {
+        signal: AbortSignal.timeout(timeoutMs),
         headers: { accept: "application/json" },
+        // A redirected build stamp is somebody else's build stamp.
+        redirect: "error",
       });
       if (!res.ok) {
         lastError = `HTTP ${res.status}`;
       } else {
-        const body = (await res.json()) as { commit?: unknown };
-        if (
-          typeof body.commit === "string" &&
-          /^[0-9a-f]{7,40}$/.test(body.commit)
-        ) {
+        const declared = Number(res.headers.get("content-length") ?? 0);
+        if (declared > MAX_VERSION_BODY_BYTES) {
+          throw new Error(
+            `${NAME}: the version endpoint declared ${declared} bytes; the real ` +
+              `payload is under 100, so this response is not it`,
+          );
+        }
+        const text = (await res.text()).slice(0, MAX_VERSION_BODY_BYTES);
+        const body = JSON.parse(text) as { commit?: unknown };
+        if (typeof body.commit === "string" && COMMIT_SHAPE.test(body.commit)) {
           return body.commit;
         }
-        // "unknown" is the build stamp saying the host was misconfigured; any
-        // other shape is not a commit. Neither can be verified against git, and
-        // retrying will not change a build stamp.
+        // A build stamp that is not a full commit hash (a misconfigured host
+        // reports a word saying it does not know) cannot be verified against
+        // git, and retrying will not change a build stamp.
         throw new Error(
           `${NAME}: the version endpoint answered ${JSON.stringify(body.commit)}, ` +
-            `which is not a commit, so freshness cannot be judged`,
+            `which is not a full commit hash, so freshness cannot be judged`,
         );
       }
     } catch (err) {
       if (err instanceof Error && err.message.startsWith(`${NAME}:`)) throw err;
       lastError = err instanceof Error ? err.message : String(err);
     }
-    if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 5_000));
+    if (attempt < attempts)
+      await new Promise((r) => setTimeout(r, attempt * backoffStepMs));
   }
   throw new Error(
-    `${NAME}: could not read ${origin}/api/version after 3 attempts (${lastError})`,
+    `${NAME}: could not read ${origin}/api/version after ${attempts} attempts (${lastError})`,
   );
 }
 
 async function main(): Promise<number> {
-  const repoRoot = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../..",
-  );
+  const repoRoot =
+    process.env.DEPLOY_FRESHNESS_ROOT ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
   const seam = process.env.DEPLOY_FRESHNESS_DEPLOYED;
-  let deployedRaw: string;
-  if (seam) {
-    deployedRaw = seam;
-  } else {
-    deployedRaw = await fetchDeployedCommit(
+  const deployedRaw =
+    seam ||
+    (await fetchDeployedCommit(
       process.env.DEPLOY_FRESHNESS_URL || DEFAULT_API_ORIGIN,
-    );
-  }
+    ));
 
   const tip = git(repoRoot, ["rev-parse", "HEAD"]);
 
   let deployed: string;
   try {
+    // --end-of-options so no value, however it arrived, can be read as a flag.
     deployed = git(repoRoot, [
       "rev-parse",
       "--verify",
+      "--end-of-options",
       `${deployedRaw}^{commit}`,
     ]);
   } catch {
@@ -265,9 +318,13 @@ async function main(): Promise<number> {
     // commit is not behind the tip but BESIDE it -- a force-push or a reset
     // moved main out from under production, and no future merge deploys over
     // that on its own.
-    execFileSync("git", ["merge-base", "--is-ancestor", deployed, "HEAD"], {
-      cwd: repoRoot,
-    });
+    git(repoRoot, [
+      "merge-base",
+      "--is-ancestor",
+      "--end-of-options",
+      deployed,
+      "HEAD",
+    ]);
   } catch {
     console.error(
       `${NAME}: production serves ${deployed.slice(0, 12)}, which is not an ancestor of ` +
@@ -276,8 +333,15 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const changed = git(repoRoot, ["diff", "--name-only", `${deployed}..HEAD`])
-    .split("\n")
+  const changed = git(repoRoot, [
+    "diff",
+    "--name-only",
+    "-z",
+    "--no-renames",
+    "--end-of-options",
+    `${deployed}..HEAD`,
+  ])
+    .split("\0")
     .filter(Boolean);
 
   const deployYaml = readFileSync(

@@ -703,8 +703,17 @@ describe("the check scripts are wired into the required job", () => {
   it.each(Object.entries(NOT_IN_VERIFY))(
     "%s is wired into its own workflow, so the exception is not an orphan",
     (name, workflowPath) => {
+      // Through stepRunning, not a substring: a commented-out step still
+      // contains the command's text, and a script wired into a comment is
+      // wired into nothing, which is the orphan this test exists to refuse.
       const own = readFileSync(path.join(repoRoot, workflowPath), "utf8");
-      expect(own).toContain(`pnpm --filter @workspace/scripts run ${name}`);
+      expect(
+        stepRunning(
+          own,
+          "freshness",
+          `pnpm --filter @workspace/scripts run ${name}`,
+        ),
+      ).toBeGreaterThanOrEqual(0);
       // And NOT into verify: a live-system question inside the required check
       // is exactly what the exception exists to keep out.
       expect(

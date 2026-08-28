@@ -57,5 +57,16 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Refresh main right before the check: the install takes minutes, and a
+      # deploy that completes inside that window would otherwise be judged
+      # against a stale tip, where its commit is unknown to this clone and
+      # reads as rewritten history. clean: false because the default clean
+      # sweeps ignored files, which is the node_modules the next step needs.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+          clean: false
       - name: Production serves the tip of main, or the gap is one the deploy filter skips
         run: pnpm --filter @workspace/scripts run check:deploy-freshness
