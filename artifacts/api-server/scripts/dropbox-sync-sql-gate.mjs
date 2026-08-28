@@ -2109,6 +2109,42 @@ function migrationBackfillStatement() {
   return match[0];
 }
 
+/**
+ * The repair UPDATE in migration 0021, read from the file.
+ *
+ * Same contract as `migrationBackfillStatement` above and for the same reason:
+ * a migration that stopped carrying its repair, or one whose statement was
+ * reshaped past this reader, must fail the gate rather than let section 15
+ * report green about a statement it never executed. Found through the journal,
+ * because a file the journal does not list is a file production never applies.
+ */
+function migrationRepairStatement() {
+  const journal = JSON.parse(
+    fs.readFileSync(path.join(DRIZZLE, "meta/_journal.json"), "utf8"),
+  );
+  const entry = journal.entries.find((e) =>
+    e.tag.endsWith("report_job_failed_holds_no_report"),
+  );
+  if (!entry) {
+    throw new Error(
+      "no migration for report_jobs_failed_holds_no_report is listed in the journal; section 15 would measure nothing",
+    );
+  }
+  const file = path.join(DRIZZLE, `${entry.tag}.sql`);
+  const stripped = fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n");
+  const match = /UPDATE\s+"report_jobs"[\s\S]*?;/i.exec(stripped);
+  if (!match) {
+    throw new Error(
+      `no repair UPDATE found in ${file}; section 15 would measure nothing`,
+    );
+  }
+  return match[0];
+}
+
 section("13. the heartbeat backfill's cast, which decides a deploy");
 // Migration 0020 adds `report_jobs.heartbeat_at` and stamps every row that is
 // running at that instant, to buy the old image's in-flight jobs one staleness
@@ -2406,6 +2442,198 @@ section("14. the orphan sweep's keep set, which decides what gets deleted");
   );
 
   await q(`DELETE FROM projects WHERE id = 940`);
+}
+
+section("15. a report job recorded as failed may not hold a report");
+// Card 86bbnnthj. Two writers in `job-runner.ts` refuse this row with
+// `report_id IS NULL` in the WHERE, and `report-job-constraint.test.ts` pins
+// the declaration, the migration and their agreement without a database. What
+// none of that can do is prove the DATABASE refuses anything: the suite runs
+// against a fake that refuses nothing, and a rendered predicate is a string.
+// This section is the only thing that executes the rule.
+//
+// BY UPDATE, NOT BY INSERT, because nothing in this product ever inserts a
+// failed row. Both writers UPDATE a `running` row into `failed`, and the
+// pipeline UPDATEs `report_id` onto a row that already exists. A section built
+// on inserts would be exercising a path the product does not take.
+//
+// BY CONSTRAINT NAME, for the reason section 12 gives: this table has two
+// foreign keys and four NOT NULL columns, so an assertion that merely sees an
+// error cannot tell which rule did the work, and a careless fixture would make
+// this section green while the constraint was gone.
+{
+  const projectJ = 950;
+  const reportJ = 950;
+  await q(`INSERT INTO projects (id, name) VALUES ($1, 'Constraint Yard')`, [
+    projectJ,
+  ]);
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc)
+     VALUES ($1, $2, 's', 'NOT READY', '[]'::jsonb)`,
+    [reportJ, projectJ],
+  );
+
+  // Wrapped, for the reason section 12's own note gives: an unwrapped fixture
+  // throw kills the script with an unhandled rejection part way through, which
+  // reads as a crash rather than as a FAIL.
+  const refusedBy = async (sql, params) => {
+    try {
+      await q(sql, params);
+      return null;
+    } catch (err) {
+      return String(err?.message ?? err);
+    }
+  };
+
+  const seed = async (id, status, holdsReport) =>
+    refusedBy(
+      `INSERT INTO report_jobs (id, status, project_id, video_path, original_filename, mime_type, report_id)
+       VALUES ($1, $2, $3, '/data/uploads/videos/j.mov', 'walk.mov', 'video/quicktime', $4)`,
+      [id, status, projectJ, holdsReport ? reportJ : null],
+    );
+
+  // THE WHOLE TRUTH TABLE, all eight combinations, because the failure this
+  // guards against is not only a constraint that forbids too little. A
+  // biconditional, which is what the rotation pair on `findings` looks like and
+  // therefore what a reader copying the nearest example would write, forbids
+  // every queued and running row as well. Seven of these eight must be
+  // ACCEPTED, and it is the seven that catch that mistake: a single accept-case
+  // control discriminates nothing, since an accept passes with or without any
+  // constraint at all.
+  //
+  // `running` WITH a report is the one to read twice. It is not an edge case:
+  // `runReportPipeline` stamps `report_id` on the still-running row inside the
+  // report's own transaction, so every successful report this product has ever
+  // produced passed through it.
+  let id = 9500;
+  for (const status of ["queued", "running", "succeeded", "failed"]) {
+    for (const holdsReport of [false, true]) {
+      id += 1;
+      const forbidden = status === "failed" && holdsReport;
+      const outcome = await seed(id, status, holdsReport);
+      if (forbidden) {
+        check(
+          `a job recorded as ${status} holding a report is refused`,
+          outcome !== null &&
+            outcome.includes("report_jobs_failed_holds_no_report"),
+          outcome ?? "the row was ACCEPTED",
+        );
+      } else {
+        check(
+          `and ${status} ${holdsReport ? "holding a report" : "holding none"} is accepted`,
+          outcome === null,
+          outcome ?? "",
+        );
+      }
+    }
+  }
+
+  // DIRECTION ONE: the write both terminal paths make. A run that has already
+  // committed its report, recorded as failed. This is the row that tells a
+  // project manager to film the walkthrough again for a report that exists.
+  const runningWithReport = 9504;
+  const failingIt = await refusedBy(
+    `UPDATE report_jobs SET status = 'failed', error = 'upload it again' WHERE id = $1`,
+    [runningWithReport],
+  );
+  check(
+    "recording a run as failed while it holds a report is refused",
+    failingIt !== null &&
+      failingIt.includes("report_jobs_failed_holds_no_report"),
+    failingIt ?? "the update was ACCEPTED",
+  );
+
+  // DIRECTION TWO, which the writer census reached only on review. A CHECK
+  // constrains a ROW, not a write, so the population that can violate it is
+  // every writer of EITHER column. `report-pipeline.ts` stamps `report_id`, and
+  // its legacy branch carries no status guard, so the same bad row is reachable
+  // from the other side.
+  const alreadyFailed = 9507;
+  const stampingIt = await refusedBy(
+    `UPDATE report_jobs SET report_id = $1 WHERE id = $2`,
+    [reportJ, alreadyFailed],
+  );
+  check(
+    "and stamping a report onto a row already recorded as failed is refused too",
+    stampingIt !== null &&
+      stampingIt.includes("report_jobs_failed_holds_no_report"),
+    stampingIt ?? "the update was ACCEPTED",
+  );
+
+  // THE CONTROL FOR BOTH UPDATES. Without it the two refusals above would pass
+  // against a constraint that refused every update to this table.
+  const promoting = await refusedBy(
+    `UPDATE report_jobs SET status = 'succeeded', error = NULL WHERE id = $1`,
+    [runningWithReport],
+  );
+  check(
+    "and the control: promoting that same row to succeeded is accepted",
+    promoting === null,
+    promoting ?? "",
+  );
+
+  // THE MIGRATION'S REPAIR, read out of the file rather than retyped, which is
+  // section 13's pattern and for its reason: a repair that stopped being
+  // carried, or one reshaped past this reader, must fail loudly rather than let
+  // this section report green about a statement it never ran.
+  //
+  // It cannot be executed against a database that already has the constraint,
+  // since the row it repairs cannot exist there. So the constraint comes off,
+  // the row is created, the repair runs, and the constraint goes back on. That
+  // last step is the assertion that matters: it is the deploy this migration
+  // really performs, against the one database state that would otherwise fail
+  // it, and it is the only place that sequence is ever executed.
+  const repair = migrationRepairStatement();
+  await q(
+    `ALTER TABLE report_jobs DROP CONSTRAINT report_jobs_failed_holds_no_report`,
+  );
+  const stranded = 9510;
+  await q(
+    `INSERT INTO report_jobs (id, status, project_id, video_path, original_filename, mime_type, report_id, error)
+     VALUES ($1, 'failed', $2, '/data/uploads/videos/j.mov', 'walk.mov', 'video/quicktime', $3, 'upload it again')`,
+    [stranded, projectJ, reportJ],
+  );
+  await q(repair);
+  const repaired = (
+    await q(`SELECT status, error, report_id FROM report_jobs WHERE id = $1`, [
+      stranded,
+    ])
+  ).rows[0];
+  check(
+    "the repair promotes a stranded row, keeping its report and clearing the sentence",
+    repaired.status === "succeeded" &&
+      repaired.error === null &&
+      repaired.report_id === reportJ,
+    JSON.stringify(repaired),
+  );
+  // AND IT LEAVES THE REST ALONE. A repair over a wider population would
+  // rewrite rows that were correctly failed, which is a silent lie in the
+  // opposite direction: a PM told a report exists when nothing was produced.
+  const untouched = (
+    await q(
+      `SELECT status FROM report_jobs WHERE id = $1`,
+      [9507], // seeded `failed` holding nothing
+    )
+  ).rows[0];
+  check(
+    "and it leaves a row correctly recorded as failed alone",
+    untouched.status === "failed",
+    JSON.stringify(untouched),
+  );
+  const reAdded = await refusedBy(
+    `ALTER TABLE report_jobs ADD CONSTRAINT report_jobs_failed_holds_no_report
+       CHECK (status <> 'failed' OR report_id IS NULL)`,
+    [],
+  );
+  check(
+    "and the constraint goes back on afterwards, which is the deploy this migration performs",
+    reAdded === null,
+    reAdded ?? "",
+  );
+
+  await q(`DELETE FROM report_jobs WHERE id >= 9500 AND id <= 9599`);
+  await q(`DELETE FROM reports WHERE id = $1`, [reportJ]);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectJ]);
 }
 
 console.log(

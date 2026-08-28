@@ -1070,6 +1070,15 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * exists. It is the reconcile's own policy, applied 105 seconds earlier by
  * the one process that cannot be wrong about it.
  *
+ * THERE ARE TWO REFUSALS NOW, and only one of them is this WHERE. The database
+ * keeps the same rule as `report_jobs_failed_holds_no_report`, and a constraint
+ * says no by RAISING rather than by matching nothing. That difference is the
+ * whole reason the write below is wrapped: left to raise, the violation would
+ * spend the retry budget on a refusal that is deterministic and then land in
+ * the finalize catch, which is the `running` row this docblock has just spent
+ * twenty lines arguing against. The wrapper reads that one constraint as the
+ * miss it is and falls through to the same promotion. Anything else rethrows.
+ *
  * WHAT `report_id IS NOT NULL` DOES NOT PROVE, raised by cross-model review.
  * It proves a report row and its findings committed, because the stamp is
  * inside that transaction. It does not prove the findings' SCREENSHOTS are

@@ -329,6 +329,21 @@ Fragments, not whole statements: a clause outside that list can still drift,
 which is why the list is long and why adding a clause to **either** file means
 adding a fragment to the gate.
 
+**It is also the only thing that executes a CHECK constraint.** A constraint is
+declared on the drizzle table and installed by a migration, and neither of those
+is the database keeping the rule: the suite runs against a fake that refuses
+nothing, and `report-job-constraint.test.ts` renders the predicate and reads the
+migration off disk without a database, which proves they agree and not that
+anything enforces them. Section 15 is what actually asks Postgres, and it is
+written the way section 12 is: by UPDATE rather than by INSERT, because that is
+the write the product makes; by constraint NAME, because this table has two
+foreign keys and four NOT NULL columns that can raise from a careless fixture;
+and with every legal combination as a control, because the mistake available
+here is a constraint that refuses too MUCH. Measured: a predicate written as a
+biconditional rather than an implication does not fail its own section, it kills
+section 14's fixture first, because `running` with no report is the ordinary
+state of every job in the product.
+
 **That drift scan will MASK a hole in the executed checks, and it did.** The
 two halves are in one script, so a mutation of the predicate fails the
 fragment comparison first and the run goes red for a reason that says nothing
