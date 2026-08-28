@@ -102,7 +102,58 @@ export async function runReportPipeline(
   // the findings rows point at files in that directory and deleting it would
   // break a live report; before it commits, nothing references them and leaving
   // them behind orphans the whole directory.
-  let reportPersisted = false;
+  //
+  // THREE STATES, NOT A BOOLEAN, because there is a third answer and it used to
+  // be silently filed under "nothing committed". A boolean set after the await
+  // resolves makes the COMMIT itself the window: a save that lands on the
+  // server and loses its acknowledgement (a reset connection, a failover, a
+  // timeout on the round trip) rejects here, the flag stays false, and the
+  // catch recursively removes the directory the just-committed findings point
+  // at. The PM opens a real report with every picture gone, and a screenshot
+  // cannot be regenerated once the runner has deleted the walkthrough.
+  //
+  // The distinction is deliberately NOT which error came back. Classifying the
+  // error is the trap: a pg code proves the server spoke, a connection error
+  // proves nothing, the ownership refusal thrown below rolls back carrying no
+  // code at all, and drizzle wraps driver errors so a code lives on `.cause`.
+  // Every one of those is a place to be subtly wrong about deleting client
+  // media. The question asked instead is the one this code can answer exactly:
+  // DID THE CALLBACK FINISH?
+  //
+  //   `no-rows`          the callback did not finish, so no COMMIT was ever
+  //                      issued. Rolled back, by pg's ROLLBACK or by the
+  //                      connection dying, which rolls back too. Delete.
+  //   `outcome-unknown`  the callback finished and the transaction still
+  //                      rejected, so the commit is all that was left and its
+  //                      result is unknown. Keep, and let the orphan reclaimer
+  //                      answer what this process cannot.
+  //   `committed`        the rows exist and reference these exact paths.
+  //
+  // The safe branch needs no database probe on a connection that just failed,
+  // because the fallback is already built: `orphan-artifact-sweep.ts` reclaims
+  // a `report_<uuid>` directory that no surviving row points into, after
+  // ORPHAN_GRACE_MS. If the commit did not land, nothing points into it and the
+  // sweep collects it; if it did, the rows protect it. That is the correct
+  // answer either way, reached an hour later instead of guessed at now.
+  //
+  // Known cost, stated rather than claimed away: a COMMIT the SERVER rejects
+  // (a deferrable constraint, of which this schema has none) is a known
+  // rollback read as unknown, so one failed report leaves a directory for the
+  // sweep instead of deleting it at once. Megabytes, recoverable. The error in
+  // the other direction is a client's jobsite screenshots, and is not.
+  //
+  // A HOLDER OBJECT rather than a bare `let`, and that is a type-checker fact
+  // rather than a style choice. `outcome-unknown` is assigned from inside the
+  // transaction callback, and control-flow analysis does not follow assignments
+  // made inside a nested function: with a `let`, the compiler decides only
+  // `no-rows` and `committed` can reach the catch and reports the branch that
+  // handles the third state as an impossible comparison. Casting that away
+  // would leave the compiler believing a live branch is dead. Narrowing on a
+  // property resets across the intervening calls, so the type the catch reads
+  // is the type the runtime actually has.
+  const save: { state: "no-rows" | "outcome-unknown" | "committed" } = {
+    state: "no-rows",
+  };
 
   try {
     await input.onStage?.("analyzing");
@@ -426,10 +477,19 @@ export async function runReportPipeline(
           }
         }
 
+        // THE LAST STATEMENT INSIDE THE CALLBACK, and the position is the whole
+        // mechanism. Everything above either succeeded or is being rolled back;
+        // from here the only thing left is the COMMIT drizzle issues when this
+        // returns, so this is the exact point where "nothing landed" stops
+        // being knowable. Hoisting it above the await would read every ordinary
+        // failure in this callback (a constraint violation, the ownership
+        // refusal) as unknown and leak a directory per failed report; leaving
+        // it below the await is the defect this replaces.
+        save.state = "outcome-unknown";
         return { report, projectName: resolvedProjectName };
       },
     );
-    reportPersisted = true;
+    save.state = "committed";
 
     // The same call the download route makes, rather than a render of its own.
     //
@@ -458,10 +518,12 @@ export async function runReportPipeline(
     // report's directory. If the transaction never committed there is no report
     // and no findings pointing at those files, so nothing will ever serve them or
     // clean them up, and every failure would leave another directory behind on
-    // the 10GB mounted disk. Only safe while reportPersisted is false: once the
-    // rows are committed the findings reference these exact paths, and a later
-    // failure (generatePdf, the pdfPath update) must leave them alone.
-    if (!reportPersisted) {
+    // the 10GB mounted disk. Only safe on `no-rows`: once the rows are committed
+    // the findings reference these exact paths, and a later failure (generatePdf,
+    // the pdfPath update) must leave them alone. `outcome-unknown` is the case
+    // that must NOT delete and is not the same as committed, which is why the
+    // condition names one state rather than negating another.
+    if (save.state === "no-rows") {
       try {
         fs.rmSync(reportScreenshotsDir, { recursive: true, force: true });
       } catch (cleanupErr) {
@@ -470,6 +532,16 @@ export async function runReportPipeline(
           "could not remove screenshot directory for a failed report",
         );
       }
+    } else if (save.state === "outcome-unknown") {
+      // Not a cleanup failure, so it is not warned as one. This says the report
+      // may or may not exist and its pictures were deliberately left where they
+      // are, which is the fact an operator needs when they find a directory the
+      // sweep has not reached yet, or a report whose row is there. Nothing else
+      // in the logs distinguishes it from an ordinary failed generation.
+      logger.warn(
+        { reportScreenshotsDir },
+        "the report save may have committed and lost its acknowledgement; keeping its screenshots for the orphan sweep to judge",
+      );
     }
     throw err;
   }
