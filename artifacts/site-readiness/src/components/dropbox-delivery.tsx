@@ -588,7 +588,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
           A PM's questions on this panel, in order: does the contractor have
           this, can I see what they have, can I make it go again. The link is the
           second, so it belongs beside the delivery lines above it and ahead of
-          the recovery control below, which is disabled in five of the six states
+          the recovery control below, which is disabled in six of the seven states
           anyway. Appended at the end it would be the seventh block in a panel
           that stacks under the summary on a phone.
 

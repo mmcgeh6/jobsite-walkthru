@@ -65,10 +65,16 @@ export type DropboxSyncState =
    * every sentence the product offered was reassuring.
    *
    * NOTHING ABOUT THE SWEEPER CHANGES HERE. This report is still listed, still
-   * claimed and still tried on the sweeper's own timer, and one success
-   * anywhere resets the counter and takes it straight back to `synced`. That
+   * claimed and still tried on the sweeper's own timer, and its own next
+   * success clears the counter and takes it straight back to `synced`. That
    * self-healing is the whole reason a threshold on THIS counter is safe where
    * one on `permanent_failures` would dead-letter the population.
+   *
+   * ITS OWN success, precisely. An earlier version of this said "one success
+   * anywhere", which is wrong and wrong in the reassuring direction: another
+   * report delivering runs the recovery sweep, and that clears deep WAITS
+   * while deliberately leaving `transient_failures` alone. Only
+   * `recordSuccess` on this row resets it.
    *
    * It is therefore not a quieter `stuck`. `stuck` has been given up on and
    * only a push revives it; this one is still coming, it has simply stopped
@@ -240,7 +246,7 @@ export function deriveDropboxSyncStatus(
   }
 
   // `transientFailures`, not `retryAfter`, decides whether anything has gone
-  // wrong. `retry_after` carries three meanings on one column, and one of them
+  // wrong. `retry_after` carries four meanings on one column, and one of them
   // is the lease held while a sync is in flight, so a healthy report mid-upload
   // has a future `retry_after` and no failure at all.
   // ONE READ of the counter for both the state and the wait. Two reads is how
@@ -264,14 +270,23 @@ export function deriveDropboxSyncStatus(
     state,
     syncedAt,
     hasStaleCopy,
-    // SAME RULE AS `retrying`, INCLUDING THE NULL, and the null is not an edge
-    // case here: it is the common shape. `clearDeepTransientBackoff` nulls
-    // `retry_after` for exactly this population, every row more than a lease
-    // further out with a transient count and no permanent one, whenever any
-    // other report delivers successfully. A report at the thirty minute
-    // ceiling qualifies by construction. It deliberately does NOT reset the
-    // counter, so a row can be `failing` with no next attempt to name, and
-    // anything rendering this has to handle that rather than assume a date.
+    // SAME RULE AS `retrying`, INCLUDING THE NULL, and the null is reachable
+    // rather than theoretical, though it is NOT the common case. Two earlier
+    // versions of this comment overstated it in both directions, so here is
+    // the measured shape.
+    //
+    // `clearDeepTransientBackoff` nulls `retry_after` for rows more than a
+    // lease further out with a transient count AND NO PERMANENT ONE, and it
+    // runs only after some report delivers successfully in that tick. A
+    // `failing` row at the thirty minute ceiling satisfies the wait clause,
+    // but not necessarily the permanent clause, and the sweep does not run at
+    // all while nothing is succeeding. So for the causes this state exists for,
+    // a revoked token or an account over quota, every report fails, the sweep
+    // never fires, and the wait is always populated.
+    //
+    // The null arrives when this report has a fault of its own while others
+    // are delivering. Rare, real, and the reason nothing may render a
+    // countdown from this field without handling it.
     nextAttemptAt: hasFailed ? (row?.retryAfter ?? null) : null,
   };
 }
@@ -317,13 +332,13 @@ export function canRequestDropboxPush(state: DropboxSyncState): boolean {
  * Why the push control is unavailable, in words a PM can act on.
  *
  * Null EXACTLY when a push is allowed, and that pairing is enforced here rather
- * than left to the four cases below lining up with `canRequestDropboxPush` by
+ * than left to the six cases below lining up with `canRequestDropboxPush` by
  * hand. The two functions answer the same question from opposite sides, and the
  * failure mode of letting them drift is a disabled control that explains
  * nothing, which this repo's UI rules name outright.
  *
- * The catch-all is not padding. Add a sixth state on the server and it is not
- * pushable, so without a sentence here a PM would get a dead button and no
+ * The catch-all is not padding. Add an EIGHTH state on the server and it is
+ * not pushable, so without a sentence here a PM would get a dead button and no
  * reason; a vague reason is worse than a specific one and far better than none.
  */
 export function pushUnavailableReason(state: DropboxSyncState): string | null {

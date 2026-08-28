@@ -253,17 +253,25 @@ export const MAX_PERMANENT_SYNC_FAILURES = 5;
  * `transient_failures` counts a Dropbox outage as readily as a per-report
  * fault, so anything that stopped delivery on it would dead-letter the entire
  * population one row per tick, which is the hazard the comment on
- * `permanent_failures` above exists to prevent. Because any success resets
- * this counter, a state derived from it heals itself the moment Dropbox
- * answers, and no operator has to undo anything.
+ * `permanent_failures` above exists to prevent. Because THIS ROW'S OWN next
+ * success resets this counter, a state derived from it heals itself the moment
+ * Dropbox answers for it, and no operator has to undo anything. Its own, and
+ * not "any success anywhere": another report delivering runs the recovery
+ * sweep, which clears deep WAITS and deliberately leaves this counter alone.
  *
  * WHY SIX, and it is derived rather than picked. The runner's backoff doubles
  * from one minute and ceilings at thirty, and it is passed the count from
  * BEFORE the failure being recorded, while the row stores the count after. So
- * a stored six is the first value whose preceding wait was the ceiling: the
- * curve has nothing left to double, which is exactly when "it will sort itself
- * out" stops being a fair thing to tell somebody. On that path six failures is
- * thirty one minutes.
+ * a stored six is the first value whose OWN wait is the ceiling: the curve has
+ * nothing left to double, which is exactly when "it will sort itself out"
+ * stops being a fair thing to tell somebody.
+ *
+ * Said carefully, because an earlier version said "whose PRECEDING wait was
+ * the ceiling", which is a different claim and a false one. The wait before
+ * the sixth failure was sixteen minutes; the ceiling is the wait written WITH
+ * the sixth and served after it. Five waits separate the first failure from
+ * the sixth, so on that path six failures is thirty one minutes
+ * (1 + 2 + 4 + 8 + 16).
  *
  * The number lives here rather than beside the curve because
  * `dropbox-sync-state.ts` is pure and importing the runner would drag the
@@ -271,11 +279,16 @@ export const MAX_PERMANENT_SYNC_FAILURES = 5;
  * and pins BOTH sides of the boundary, so neither this constant nor the curve
  * can move without the other going red.
  *
- * THE ELAPSED TIME IS THE ORDINARY CASE, NOT AN INVARIANT. A `Retry-After`
- * header bypasses the curve entirely and is clamped into
- * `[BACKOFF_BASE_MS, BACKOFF_CEILING_MS]`, so under a rate limit answering
- * sixty seconds the count reaches six in six minutes, and under one clamped to
- * the ceiling it takes two and a half hours. Six consecutive failures is what
- * this means; thirty one minutes is only what it usually costs.
+ * THE ELAPSED TIME IS THE ORDINARY CASE, NOT AN INVARIANT, and three things
+ * move it. A `Retry-After` header bypasses the curve entirely and is clamped
+ * into `[BACKOFF_BASE_MS, BACKOFF_CEILING_MS]`, so under a rate limit
+ * answering sixty seconds the count reaches six in FIVE minutes, and under one
+ * clamped to the ceiling in two and a half hours. Five waits, not six, in both
+ * cases: the sixth failure is the one that crosses. The recovery sweep
+ * shortens it by clearing a deep wait once some other report succeeds, and the
+ * per-tick attempt cap lengthens it under contention.
+ *
+ * Six consecutive failures is what this means. Thirty one minutes is only what
+ * it usually costs.
  */
 export const SYNC_FAILURES_BEFORE_NOT_RECOVERING = 6;

@@ -73,6 +73,28 @@ describe("deliveryIsStillComing", () => {
   });
 });
 
+describe("a state this bundle has never heard of", () => {
+  // The API deploys before the static site, so this is reached on a real
+  // deploy rather than in theory. Both answers WARN, because the alternative
+  // withholds a caveat before an irreversible delete.
+  const future = "quarantined" as DropboxSync["state"];
+
+  it("is treated as unsettled", () => {
+    expect(deliveryIsUnsettled(future)).toBe(true);
+  });
+
+  it("is treated as still coming", () => {
+    expect(deliveryIsStillComing(future)).toBe(true);
+  });
+
+  it("does not make every known state warn as a side effect", () => {
+    // The control. Without it, both functions could `return true` outright and
+    // the two assertions above would still pass.
+    expect(deliveryIsUnsettled("synced")).toBe(false);
+    expect(deliveryIsStillComing("stuck")).toBe(false);
+  });
+});
+
 describe("the two predicates disagree on exactly one state", () => {
   it("and that state is stuck", () => {
     // Written as an assertion rather than a comment because collapsing these

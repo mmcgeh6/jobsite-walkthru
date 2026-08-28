@@ -6,7 +6,7 @@ import os from "os";
 import path from "path";
 
 // What this file protects: the one write in this product that a project manager
-// can aim at the client's Dropbox, and the four states in which it must refuse.
+// can aim at the client's Dropbox, and the six states in which it must refuse.
 //
 // The refusals matter more than the acceptance. A push that is wrongly refused
 // costs a PM a wait; a push accepted from the wrong state either does nothing
@@ -22,7 +22,15 @@ let queryIndex = 0;
 const builderCalls: string[] = [];
 const updatedValues: Record<string, unknown>[] = [];
 
-vi.mock("@workspace/db", () => {
+vi.mock("@workspace/db", async () => {
+  // The two constants below come from the REAL schema rather than a copy.
+  // `@workspace/db` itself throws without a database and opens a pool, which
+  // is why this factory exists; its `./schema` subpath does neither, so the
+  // values can be imported instead of retyped. A literal here cannot be
+  // checked by anything: nothing typechecks a mock factory, and a stale copy
+  // does not crash, it just makes every test in this file agree with itself
+  // about a threshold the product no longer uses.
+  const schema = await import("@workspace/db/schema");
   const fakeTable = (table: string, columns: string[]) =>
     Object.fromEntries([
       ["__table", table],
@@ -133,8 +141,9 @@ vi.mock("@workspace/db", () => {
     usersTable: fakeTable("users", ["id", "name"]),
     projectsTable: fakeTable("projects", ["id", "name"]),
     reportJobsTable: fakeTable("report_jobs", ["id", "status"]),
-    MAX_PERMANENT_SYNC_FAILURES: 5,
-    SYNC_FAILURES_BEFORE_NOT_RECOVERING: 6,
+    MAX_PERMANENT_SYNC_FAILURES: schema.MAX_PERMANENT_SYNC_FAILURES,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING:
+      schema.SYNC_FAILURES_BEFORE_NOT_RECOVERING,
   };
 });
 
@@ -159,8 +168,8 @@ vi.mock("../lib/dropbox-sync-runner", async (importOriginal) => ({
   activeDropboxSyncEpoch: () => epoch.value,
   // The API's only way of knowing whether anything is delivering. Faked here
   // rather than started for real: this is the switch the whole `off` state
-  // hangs on, so a test that could not flip it could not reach four of the five
-  // states.
+  // hangs on, so a test that could not flip it could not reach six of the
+  // seven states.
   isDropboxDeliveryRunning: () => running.value,
 }));
 

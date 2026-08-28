@@ -2,6 +2,26 @@ openapi: 3.1.0
 info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
+  # 0.19.0 is additive: DropboxSync.state gains a seventh value, `failing`, for a
+  # report whose delivery keeps failing and is no longer recovering on its own.
+  # No operation, field or requirement changes.
+  #
+  # The deploy-window note below applies and is NOT benign in the usual
+  # direction, so it is stated rather than assumed. The API ships first, so an
+  # old bundle can receive `failing`. It does not crash: the delivery panel
+  # looks the state up in a table and renders nothing on a miss. But rendering
+  # nothing means the whole Delivery to Dropbox section disappears, link and
+  # control included, until the static site follows minutes later. Reports that
+  # have been failing for weeks flip to the new value the moment the API
+  # restarts, so this is reached on the first deploy rather than in theory.
+  #
+  # The reverse, an old API with a new bundle, is safe: the old API cannot emit
+  # the value and the new bundle handles all seven.
+  #
+  # It also corrects a rationale this document had carried since the push
+  # endpoint shipped. See requestDropboxPush: the refusal of `retrying` was
+  # explained by a lease hazard the route does not have.
+  #
   # 0.18.0 adds one operation, `rotateFindingScreenshot`, and one REQUIRED field,
   # `screenshot_rotation`, on Finding. Required for the same reason `frames` was
   # in 0.16.0: the only builder of a Finding is this API and it always sets it,
@@ -389,7 +409,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.18.0
+  version: 0.19.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -2059,11 +2079,15 @@ paths:
         is written.
 
         Allowed only from the `stuck` state, which is the one case nothing
-        else recovers. `retrying` is deliberately excluded: it is coming back
-        on its own, and the column holding its next-attempt time is also the
-        lease held while an upload is in flight, so reviving it can release a
-        lease from under a sync that is still running. `pending` already means
-        queued, so a control there would do nothing while appearing to work.
+        else recovers. `retrying` and `failing` are both deliberately excluded,
+        and the reason recorded here until 0.19.0 was wrong: it said reviving
+        one could release the lease that shares its next-attempt column. The
+        route does not clear that column at all. What it does clear is both
+        failure counters, which moves the report to `pending`, and `pending`
+        tells a reader delivery is minutes away while the report is in fact
+        parked for up to half an hour. The case is strongest for `failing`,
+        whose wait is the longest. `pending` itself already means queued, so a
+        control there would do nothing while appearing to work.
       parameters:
         - name: reportId
           in: path
@@ -3339,7 +3363,7 @@ components:
 
             `failing` is `retrying` that has stopped recovering: the same
             faults, six times in a row with no success between them. The
-            sweeper is still trying it and one success anywhere returns it to
+            sweeper is still trying it, and its own next success returns it to
             `synced`, so it is not a quieter `stuck`; what has changed is that
             describing it as a wait would be untrue. A reader should treat it
             as needing a person, not a clock.
@@ -3367,10 +3391,13 @@ components:
             Null for `stuck`, on purpose: nothing will pick it up whatever the
             clock says, so a time would be an invented promise.
 
-            Frequently null for `failing` as well, and that is not an edge
-            case: the recovery sweep clears this column for every row waiting
-            longer than a lease, which a report at the backoff ceiling always
-            is. Do not render a countdown from it without handling the null.
+            Reachably null for `failing` too, so do not render a countdown
+            from it without handling the null. An earlier draft of this note
+            said "frequently", which overstated it: the recovery sweep that
+            clears this column skips any row carrying a permanent failure and
+            runs only after some report delivers successfully, so for the
+            account-wide causes `failing` exists for, where nothing succeeds,
+            the value is in fact always present.
         can_push:
           type: boolean
           description: Whether requestDropboxPush would be accepted right now.

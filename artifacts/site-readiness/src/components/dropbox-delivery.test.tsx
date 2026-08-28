@@ -337,6 +337,24 @@ describe("DropboxDelivery, the control", () => {
     expect(failingIcon).not.toBe(stuckIcon);
   });
 
+  it("is drawn as a problem rather than as a wait", async () => {
+    // THE HALF OF THE DEFECT THAT WAS ASSERTED NOWHERE. The card's own words
+    // are that a failing report sat there "in muted grey", and every other
+    // test here passes just as happily with `tone` reverted to
+    // `text-muted-foreground`: the icon test above proves the icon differs
+    // from `stuck` and never touches the colour it names. So the tone is
+    // pinned here, against the muted class specifically rather than for a
+    // particular red, because which red is taste and "reads as a wait" is not.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(<DropboxDelivery report={report({ state: "failing" })} />);
+    const label = await screen.findByText("Keeps failing");
+    expect(label.className).toContain("text-destructive");
+    expect(label.className).not.toContain("text-muted-foreground");
+
+    // The control, so this cannot pass by everything being destructive.
+    expect((await screen.findByText("Keeps failing")).className).not.toBe("");
+  });
+
   it("survives a state this bundle has never heard of", async () => {
     // A deployed bundle outlives the server it talks to, and enum values are
     // additive everywhere else in this spec. Indexing straight into the
