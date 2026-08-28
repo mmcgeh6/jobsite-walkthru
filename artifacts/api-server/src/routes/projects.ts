@@ -10,6 +10,7 @@ import { RenameProjectBody } from "@workspace/api-zod";
 import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { parsePathId } from "../lib/route-params";
 import { normaliseProjectName } from "../lib/project-name";
+import { driverError } from "../lib/pg-error";
 
 const router = Router();
 
@@ -286,34 +287,18 @@ class RollbackWith extends Error {
 const REFUSAL_CODES = new Set(["23001", "23503"]);
 
 /**
- * The constraint name off a refusal, WALKING THE CAUSE CHAIN.
+ * The constraint name off a refusal.
  *
- * drizzle wraps what the driver threw. What arrives here is a plain `Error`
- * reading "Failed query: delete from ..." with no `code` and no `constraint`,
- * and the real `pg` `DatabaseError` hangs off `.cause`. Reading only the top
- * error therefore finds nothing, and every refusal answers 500.
- *
- * That is measured, not defensive, and it is worth stating because a review of
- * this change asserted the opposite: that drizzle's node-postgres session never
- * wraps and the raw error propagates. True of some versions, false of the one
- * installed here. `projects.live-test.ts` is what settled it, by running the
- * real route against a real driver.
- *
- * Bounded rather than a `while (err.cause)`: a cycle in a cause chain is rare
- * but a hang in an error path is worse than a missed 409.
+ * The cause-chain walk this needs, and the measurement behind it, live in
+ * `lib/pg-error.ts` because the job runner reads the same wrapping for a
+ * different question. What stays here is the POLICY: only a delete refusal
+ * counts, so a driver error carrying any other code falls through to the
+ * generic 500 rather than being reported as a constraint this route knows.
  */
 function violatedConstraint(err: unknown): string | null {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5; depth += 1) {
-    if (typeof current !== "object" || current === null) return null;
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && REFUSAL_CODES.has(code)) {
-      const constraint = (current as { constraint?: unknown }).constraint;
-      return typeof constraint === "string" ? constraint : null;
-    }
-    current = (current as { cause?: unknown }).cause;
-  }
-  return null;
+  const driver = driverError(err);
+  if (driver === null || !REFUSAL_CODES.has(driver.code)) return null;
+  return driver.constraint;
 }
 
 // DELETE /api/projects/:projectId

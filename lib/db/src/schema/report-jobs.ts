@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   pgTable,
   serial,
@@ -5,10 +6,28 @@ import {
   integer,
   timestamp,
   index,
+  check,
 } from "drizzle-orm/pg-core";
 import { usersTable } from "./users";
 import { projectsTable } from "./projects";
 import { reportsTable } from "./reports";
+
+/**
+ * The check that says a row recorded as failed holds no report.
+ *
+ * Exported because the name is not decoration: the runner recognises this
+ * violation by name to land it correctly, and the SQL gate asserts by name
+ * because this table has two foreign keys and four NOT NULLs that can raise
+ * from a careless fixture. A literal in three places is a literal that drifts
+ * in two of them, and the drift is silent, because a recogniser matching a name
+ * nothing raises simply never fires.
+ *
+ * The migration spells the name out rather than importing it. That is
+ * deliberate: a migration is a record of what was applied, and a committed
+ * statement that changed meaning because a constant moved would not be one.
+ */
+export const REPORT_JOB_FAILED_HOLDS_NO_REPORT =
+  "report_jobs_failed_holds_no_report";
 
 /**
  * One upload waiting to become a report.
@@ -83,8 +102,18 @@ export const reportJobsTable = pgTable(
     originalFilename: text("original_filename").notNull(),
     mimeType: text("mime_type").notNull(),
 
-    // Set when the job succeeds. cascade so deleting a report does not leave a
-    // job row pointing at nothing.
+    // The report this job produced. cascade so deleting a report does not
+    // leave a job row pointing at nothing.
+    //
+    // WRITTEN BEFORE THE JOB IS TERMINAL, not at success, and the difference is
+    // the whole reason the check at the bottom of this table is an implication.
+    // `runReportPipeline` stamps it inside the report's own transaction while
+    // the row is still `running`, so either the report exists and the job
+    // points at it or neither happened. Every successful report therefore
+    // passes through `running` WITH a report before anything promotes it.
+    //
+    // What it may NEVER be paired with is `failed`: see
+    // `report_jobs_failed_holds_no_report` below.
     reportId: integer("report_id").references(() => reportsTable.id, {
       onDelete: "cascade",
     }),
@@ -184,6 +213,50 @@ export const reportJobsTable = pgTable(
     index("report_jobs_status_idx").on(table.status),
     // The home page asks for this PM's active and recently failed jobs.
     index("report_jobs_created_by_idx").on(table.createdBy),
+    // A row recorded as failed holds no report.
+    //
+    // Such a row says a walkthrough failed while pointing at the report it
+    // actually produced, so the project manager is told to film and upload
+    // again for a report that already exists. Two writers refuse it today, the
+    // terminal write and the reclaim, and both do it the same way, with
+    // `report_id IS NULL` in the WHERE. That made it a convention two
+    // statements happen to share rather than a rule the table keeps, and the
+    // third writer is the one nobody has written yet.
+    //
+    // AN IMPLICATION, AND NOT THE BICONDITIONAL the rotation pair above uses,
+    // which is the shape a reader coming from that pair will reach for. The
+    // two are not interchangeable here: `(status = 'failed') = (report_id IS
+    // NULL)` would forbid every queued and running row, and above all it would
+    // forbid `running` WITH a report, which is a real and deliberate state.
+    // `runReportPipeline` stamps `report_id` onto the still-running row inside
+    // the report's own transaction, so that pair exists on the happy path of
+    // every successful report between the commit and the promotion. The
+    // biconditional would not refuse a bad row, it would refuse all of them.
+    //
+    // `status` is NOT NULL, so there is no three-valued hole on the left; a
+    // null `report_id` yields true on the right, which is the case this admits.
+    //
+    // WHAT HAPPENS WHEN IT FIRES, because a constraint whose landing is worse
+    // than the row it forbids is not worth adding. A violation raises 23514
+    // rather than matching nothing, so it does NOT arrive where a WHERE miss
+    // arrives, and the difference matters: the retry wrapper would spend three
+    // attempts on a deterministic refusal and then throw into the finalize
+    // catch, which leaves the row `running`. A running row is a kill switch,
+    // it holds off both disk reclaimers, keeps its own video on a 10GB disk,
+    // blocks the jobsite from being deleted, and cannot be dismissed by the PM.
+    // So `writeTerminalState` recognises this constraint by name and routes it
+    // into the promotion arm, which is the same landing the WHERE miss already
+    // has. The two are the same fact: a report is committed.
+    //
+    // The name is load-bearing. An unnamed check becomes `report_jobs_check`,
+    // which is unstable across additions, and both the code that recognises the
+    // violation and the gate that executes it match on the name rather than on
+    // "a write failed": this table has two foreign keys and four NOT NULLs that
+    // can raise from a careless fixture.
+    check(
+      REPORT_JOB_FAILED_HOLDS_NO_REPORT,
+      sql`${table.status} <> 'failed' OR ${table.reportId} IS NULL`,
+    ),
   ],
 );
 

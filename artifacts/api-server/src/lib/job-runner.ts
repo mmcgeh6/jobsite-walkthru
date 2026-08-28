@@ -6,6 +6,7 @@ import {
   reportJobsTable,
   canRetryJob,
   MAX_REPORT_JOB_ATTEMPTS,
+  REPORT_JOB_FAILED_HOLDS_NO_REPORT,
   type ReportJob,
   type ReportJobStage,
 } from "@workspace/db";
@@ -15,6 +16,7 @@ import { isRetryableRunFailure } from "./retryable-run-failure";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
+import { driverError, CHECK_VIOLATION } from "./pg-error";
 
 /**
  * In-process background runner for report generation.
@@ -1123,11 +1125,47 @@ async function writeTerminalState(
           error: outcome.error,
           updatedAt: new Date(),
         };
-    const rows = await db
-      .update(reportJobsTable)
-      .set(values)
-      .where(where)
-      .returning({ id: reportJobsTable.id });
+    // A CHECK VIOLATION IS THE SAME FACT AS A MISS HERE, and it has to land in
+    // the same place.
+    //
+    // The database now refuses a row recorded as failed while it holds a
+    // report, which is the rule the WHERE above already keeps. The two are not
+    // interchangeable in HOW they say no: the WHERE matches nothing and returns
+    // an empty result, while the constraint raises. Left to raise, it would
+    // leave `withDbRetry` spending three attempts on a refusal that is
+    // deterministic, exactly the waste this function's design note argues
+    // against, and then throw into the finalize catch, which leaves the row
+    // `running`. That is the global kill switch described at the top of this
+    // docblock, reached through the mechanism added to prevent a lesser fault.
+    //
+    // So a violation of THAT constraint, on the failure arm only, is read as
+    // the miss it is and falls through to the promotion below, which is the
+    // correct outcome and the one the WHERE miss already gets. Anything else
+    // rethrows: another constraint, another code, or the success arm, whose
+    // values cannot violate this rule and whose failure is a real fault.
+    //
+    // It cannot fire against today's writers, since the WHERE excludes the row
+    // before the constraint is evaluated. It is here for the third writer,
+    // because the point of the constraint is that such a writer will exist and
+    // will not know about the guard.
+    let rows: { id: number }[];
+    try {
+      rows = await db
+        .update(reportJobsTable)
+        .set(values)
+        .where(where)
+        .returning({ id: reportJobsTable.id });
+    } catch (err) {
+      const driver = driverError(err);
+      if (
+        succeeding ||
+        driver?.code !== CHECK_VIOLATION ||
+        driver.constraint !== REPORT_JOB_FAILED_HOLDS_NO_REPORT
+      ) {
+        throw err;
+      }
+      rows = [];
+    }
     // A WHERE that matches nothing succeeds, so without reading the result
     // this write could not report its own miss. Same shape, and the same
     // reason, as the requeue's check below.
