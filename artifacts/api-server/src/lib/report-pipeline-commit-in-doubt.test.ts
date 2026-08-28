@@ -177,7 +177,8 @@ vi.mock("./logger", () => ({ logger }));
 function inDoubtWarnings(): unknown[] {
   return logger.warn.mock.calls.filter(
     (call) =>
-      typeof call[1] === "string" && call[1].includes("lost its acknowledgement"),
+      typeof call[1] === "string" &&
+      call[1].includes("lost its acknowledgement"),
   );
 }
 

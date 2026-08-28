@@ -141,7 +141,19 @@ export async function runReportPipeline(
   // rollback read as unknown, so one failed report leaves a directory for the
   // sweep instead of deleting it at once. Megabytes, recoverable. The error in
   // the other direction is a client's jobsite screenshots, and is not.
-  let saveState: "no-rows" | "outcome-unknown" | "committed" = "no-rows";
+  //
+  // A HOLDER OBJECT rather than a bare `let`, and that is a type-checker fact
+  // rather than a style choice. `outcome-unknown` is assigned from inside the
+  // transaction callback, and control-flow analysis does not follow assignments
+  // made inside a nested function: with a `let`, the compiler decides only
+  // `no-rows` and `committed` can reach the catch and reports the branch that
+  // handles the third state as an impossible comparison. Casting that away
+  // would leave the compiler believing a live branch is dead. Narrowing on a
+  // property resets across the intervening calls, so the type the catch reads
+  // is the type the runtime actually has.
+  const save: { state: "no-rows" | "outcome-unknown" | "committed" } = {
+    state: "no-rows",
+  };
 
   try {
     await input.onStage?.("analyzing");
@@ -473,11 +485,11 @@ export async function runReportPipeline(
         // failure in this callback (a constraint violation, the ownership
         // refusal) as unknown and leak a directory per failed report; leaving
         // it below the await is the defect this replaces.
-        saveState = "outcome-unknown";
+        save.state = "outcome-unknown";
         return { report, projectName: resolvedProjectName };
       },
     );
-    saveState = "committed";
+    save.state = "committed";
 
     // The same call the download route makes, rather than a render of its own.
     //
@@ -511,7 +523,7 @@ export async function runReportPipeline(
     // the pdfPath update) must leave them alone. `outcome-unknown` is the case
     // that must NOT delete and is not the same as committed, which is why the
     // condition names one state rather than negating another.
-    if (saveState === "no-rows") {
+    if (save.state === "no-rows") {
       try {
         fs.rmSync(reportScreenshotsDir, { recursive: true, force: true });
       } catch (cleanupErr) {
@@ -520,7 +532,7 @@ export async function runReportPipeline(
           "could not remove screenshot directory for a failed report",
         );
       }
-    } else if (saveState === "outcome-unknown") {
+    } else if (save.state === "outcome-unknown") {
       // Not a cleanup failure, so it is not warned as one. This says the report
       // may or may not exist and its pictures were deliberately left where they
       // are, which is the fact an operator needs when they find a directory the
