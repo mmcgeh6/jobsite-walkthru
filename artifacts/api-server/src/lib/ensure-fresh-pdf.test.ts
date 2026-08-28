@@ -1367,6 +1367,31 @@ describe("yielding to a person's render, at the boundary and not by prediction",
     });
   }
 
+  it("asks the hook BEFORE taking a render slot, not from inside one", async () => {
+    // THE MUTATION THIS EXISTS FOR, and no other test in this file can see it.
+    // Moving the hook inside the slot, still before `generatePdf`, keeps every
+    // other assertion true: nothing is drawn, the row is untouched, the
+    // sentinel comes back. In production the bound hook is `isRenderInFlight`,
+    // which from inside the slot observes THIS render's own entry, answers
+    // true for ever, and the sweeper silently stops redrawing anything it
+    // delivers. Measured as a surviving mutation by cross-model review.
+    //
+    // So the hook here answers the real predicate rather than a constant: on an
+    // otherwise idle process it must see no render in flight, which is only
+    // true if it is asked before the slot is taken.
+    stageOneRevisionBehind();
+
+    const seen: boolean[] = [];
+    const result = await ensureFreshPdf(5, () => {
+      seen.push(isRenderInFlight());
+      return seen[seen.length - 1]!;
+    });
+
+    expect(seen).toEqual([false]);
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+  });
+
   it("does not yield when the hook says no render is in flight", async () => {
     stageOneRevisionBehind();
 

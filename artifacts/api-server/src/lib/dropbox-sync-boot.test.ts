@@ -78,6 +78,18 @@ describe("startDropboxSync", () => {
     await deps.ensureFreshPdf(7);
 
     expect(ensureFreshPdf).toHaveBeenCalledWith(7, isRenderInFlight);
+
+    // AND THE ANSWER COMES BACK, which the argument assertion alone does not
+    // say. A wrapper that awaits the real renderer and returns null is type
+    // correct and passes everything above, while production reads every
+    // successful render as "no servable PDF", counts a transient failure and
+    // backs the report off. All three outcomes are forwarded, since each one
+    // means something different to the sweeper.
+    const sentinel = Symbol("render yielded") as never;
+    for (const answer of ["/var/data/pdfs/report-7.pdf", null, sentinel]) {
+      vi.mocked(ensureFreshPdf).mockResolvedValueOnce(answer as never);
+      expect(await deps.ensureFreshPdf(7)).toBe(answer);
+    }
   });
 
   it("stays off, quietly, when no credentials are set", () => {
