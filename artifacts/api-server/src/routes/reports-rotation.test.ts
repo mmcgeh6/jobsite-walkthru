@@ -147,6 +147,7 @@ vi.mock("@workspace/db", () => {
     reportDropboxSyncsTable: fakeTable("report_dropbox_syncs", ["reportId"]),
     reportJobsTable: fakeTable("report_jobs", ["id", "status"]),
     MAX_PERMANENT_SYNC_FAILURES: 5,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING: 6,
   };
 });
 

@@ -79,6 +79,7 @@ vi.mock("@workspace/db", () => {
     reportJobsTable: table("report_jobs"),
     reportDropboxSyncsTable: table("report_dropbox_syncs"),
     MAX_PERMANENT_SYNC_FAILURES: 5,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING: 6,
   };
 });
 

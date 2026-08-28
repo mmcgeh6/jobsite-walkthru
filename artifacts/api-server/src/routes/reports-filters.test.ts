@@ -177,6 +177,7 @@ vi.mock("@workspace/db", () => {
     // dropbox-sync-state.test.ts, which imports the constant rather than
     // repeating it.
     MAX_PERMANENT_SYNC_FAILURES: 5,
+    SYNC_FAILURES_BEFORE_NOT_RECOVERING: 6,
     reportJobsTable,
   };
 });
