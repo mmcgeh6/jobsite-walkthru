@@ -1068,29 +1068,28 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * exists. It is the reconcile's own policy, applied 105 seconds earlier by
  * the one process that cannot be wrong about it.
  *
- * WHAT `report_id IS NOT NULL` DOES NOT PROVE, raised by cross-model review and
- * left open deliberately rather than missed. It proves a report row and its
- * findings committed, because the stamp is inside that transaction. It does not
- * prove the findings' SCREENSHOTS are still on disk. `report-pipeline.ts` sets
- * `reportPersisted` only after `db.transaction()` RESOLVES, and its catch
- * removes the report's screenshot directory while that flag is false, so a
- * COMMIT that lands and loses its acknowledgement deletes files the committed
- * findings reference. That report is damaged whatever this function writes.
+ * WHAT `report_id IS NOT NULL` DOES NOT PROVE, raised by cross-model review.
+ * It proves a report row and its findings committed, because the stamp is
+ * inside that transaction. It does not prove the findings' SCREENSHOTS are
+ * still on disk, and it never will: this function reads a column, and the files
+ * are on a disk it does not touch.
  *
- * Not this function's to fix, and the reason is worth being exact about rather
- * than waving at scope. The deletion, and the discard of the walkthrough that
- * would be the only way back, both happen identically on the path this replaces:
- * the unguarded write recorded `failed` over the same damaged report, and
- * `keepVideo` was false there too because a dropped connection carries no code.
- * And the promotion policy is not new here either, since the requeue's own
- * identical clause refuses attempts 1 to 3 and the reconcile promotes those the
- * same way. What this changed is the terminal status on the last attempt, not
- * whether the assets survive. Fixing THAT means the pipeline not deleting on an
- * unknown commit outcome, which is a different subsystem and a filed card.
+ * The one path that used to make that gap real is closed at its source rather
+ * than here. `report-pipeline.ts` gated its screenshot-directory cleanup on a
+ * boolean set only after `db.transaction()` RESOLVED, so a COMMIT that landed
+ * and lost its acknowledgement deleted files the committed findings reference.
+ * It now distinguishes a transaction whose callback never finished, where
+ * nothing was committed and the directory is removed as before, from one whose
+ * commit outcome is unknown, where the directory is kept and the orphan sweep
+ * decides. So the report this promotes is no longer damaged by the same dropped
+ * connection that promoted it.
  *
- * And verifying assets here would be worse, not incomplete: refusing to promote
- * a damaged report leaves the row `running`, which is the global kill switch
- * above.
+ * That is a narrowing, not a guarantee, and the difference matters to anyone
+ * reading this to size a change: a directory can still be lost to something
+ * outside the pipeline's catch, and this function would still promote the
+ * report. Which is correct. Verifying assets here would be worse, not more
+ * complete: refusing to promote a damaged report leaves the row `running`,
+ * which is the global kill switch above.
  */
 async function writeTerminalState(
   job: Pick<ReportJob, "id" | "attempts">,
