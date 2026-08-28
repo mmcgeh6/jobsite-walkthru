@@ -28,6 +28,7 @@ import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
  * and this file reports a guard that is really an absence.
  */
 
+const priorDataDir = process.env.DATA_DIR;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-pipeline-"));
 process.env.DATA_DIR = dataDir;
 
@@ -47,6 +48,7 @@ const transactionBehaviour = vi.hoisted(() => ({
     | "commit"
     | "in-doubt"
     | "fails-mid-callback"
+    | "loses-its-job-row"
     | "begin-fails",
   callbackEntered: false,
   callbackFinished: false,
@@ -98,7 +100,15 @@ vi.mock("@workspace/db", async () => {
       }
       if (lastTable === "projects") return [{ id: 3, name: "Site" }];
       if (lastTable === "findings") return [{ id: 9, findingOrder: 1 }];
-      if (lastTable === "report_jobs") return [{ id: 55 }];
+      // No row matched the stamp, which is what the pipeline's own ownership
+      // refusal throws on. It is the LAST statement in the callback that can
+      // throw, so it is the only fixture that pins the state assignment against
+      // being hoisted anywhere above the return.
+      if (lastTable === "report_jobs") {
+        return transactionBehaviour.mode === "loses-its-job-row"
+          ? []
+          : [{ id: 55 }];
+      }
       return [{ id: 1, projectId: 3, createdAt: new Date("2026-01-01") }];
     };
     self.then = (r: (v: unknown) => void) =>
@@ -254,6 +264,13 @@ beforeEach(() => {
 
 afterAll(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
+  // Restored, not just deleted, and the pairing is the point: `process.env` is
+  // process-global and vitest reuses a worker across files, so leaving this set
+  // points every later file in that worker at a directory that no longer
+  // exists. `storage-paths.ts` recreates the tree on import, so the damage is
+  // silent rather than red. Same shape as `routes/auth.test.ts`.
+  if (priorDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = priorDataDir;
 });
 
 describe("runReportPipeline, when the save's outcome is unknown", () => {
@@ -315,13 +332,49 @@ describe("runReportPipeline, when the save's outcome is unknown", () => {
     expect(reportDirsCreatedBy(before)).toHaveLength(0);
   });
 
-  it("still removes them when the failure is before the save is even attempted", async () => {
+  it("makes no directory at all when it fails before extraction, and does not report a cleanup failure", async () => {
     const before = snapshot();
     analyzeVideo.mockRejectedValue(new Error("gemini said no"));
 
     await expect(runReportPipeline(input)).rejects.toThrow("gemini said no");
 
+    // The directory count alone would be VACUOUS here: this failure happens
+    // before the pipeline creates the directory, so the count can never be
+    // non-zero and the assertion passes with the entire cleanup deleted.
     expect(reportDirsCreatedBy(before)).toHaveLength(0);
+
+    // This is the part that can fail. The cleanup still RUNS on this path, over
+    // a path that was never created, so it is the case that proves the removal
+    // tolerates an absent target. Drop `force` from the rmSync and this goes
+    // red with an ENOENT swallowed into a warning on every pre-extraction
+    // failure the product has.
+    expect(
+      logger.warn.mock.calls.filter(
+        (call) =>
+          typeof call[1] === "string" &&
+          call[1].includes("could not remove screenshot directory"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("still removes them when the run loses its job row on the last statement", async () => {
+    const before = snapshot();
+    transactionBehaviour.mode = "loses-its-job-row";
+
+    await expect(
+      runReportPipeline({ ...input, jobId: 55, jobAttempts: 2 }),
+    ).rejects.toThrow("no longer owns its job row");
+
+    // The refusal the pipeline raises itself, from the LAST thing the callback
+    // does. drizzle rolls the whole transaction back, so nothing committed and
+    // the pictures must go. Without this case the state assignment can be
+    // hoisted to anywhere above the job stamp and the whole suite stays green,
+    // while this path starts keeping a directory and telling an operator the
+    // save may have committed when it provably did not.
+    expect(transactionBehaviour.callbackEntered).toBe(true);
+    expect(transactionBehaviour.callbackFinished).toBe(false);
+    expect(reportDirsCreatedBy(before)).toHaveLength(0);
+    expect(inDoubtWarnings()).toHaveLength(0);
   });
 
   it("keeps them when the save landed and a later step failed", async () => {
