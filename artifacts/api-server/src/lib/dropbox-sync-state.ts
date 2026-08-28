@@ -1,4 +1,7 @@
-import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db";
+import {
+  MAX_PERMANENT_SYNC_FAILURES,
+  SYNC_FAILURES_BEFORE_NOT_RECOVERING,
+} from "@workspace/db";
 
 /**
  * What a project manager is told about a report's delivery to TME's Dropbox.
@@ -49,6 +52,29 @@ export type DropboxSyncState =
   | "pending"
   /** Behind, and the last attempt failed on something outside this report. */
   | "retrying"
+  /**
+   * Behind, still being retried, and no longer recovering on its own.
+   *
+   * The difference from `retrying` is repetition, not kind: the same faults,
+   * `SYNC_FAILURES_BEFORE_NOT_RECOVERING` times in a row with no success in
+   * between. Before this existed the panel told a project manager the last
+   * attempt "did not go through" and named the next one, in muted grey, for
+   * ever, because `transient_failures` caps nowhere: `listCandidates` gates on
+   * `permanent_failures` alone and the backoff only ceilings the WAIT. A
+   * revoked token or an account over quota answers the same way for months and
+   * every sentence the product offered was reassuring.
+   *
+   * NOTHING ABOUT THE SWEEPER CHANGES HERE. This report is still listed, still
+   * claimed and still tried on the sweeper's own timer, and one success
+   * anywhere resets the counter and takes it straight back to `synced`. That
+   * self-healing is the whole reason a threshold on THIS counter is safe where
+   * one on `permanent_failures` would dead-letter the population.
+   *
+   * It is therefore not a quieter `stuck`. `stuck` has been given up on and
+   * only a push revives it; this one is still coming, it has simply stopped
+   * being reasonable to describe as a wait.
+   */
+  | "failing"
   /**
    * Given up on. Only an explicit push revives it.
    *
@@ -217,31 +243,66 @@ export function deriveDropboxSyncStatus(
   // wrong. `retry_after` carries three meanings on one column, and one of them
   // is the lease held while a sync is in flight, so a healthy report mid-upload
   // has a future `retry_after` and no failure at all.
-  const failing = (row?.transientFailures ?? 0) > 0;
+  // ONE READ of the counter for both the state and the wait. Two reads is how
+  // a report comes back saying it is not recovering and then names a next
+  // attempt derived from a different number.
+  const failures = row?.transientFailures ?? 0;
+  const hasFailed = failures > 0;
+  // LAST, after `inSync`, and the position is load-bearing in both directions.
+  //
+  // Above the permanent cap it would take `can_push` away from the only state
+  // a push revives, for a row carrying both counters, which is reachable
+  // because neither counter touches the other. Above `inSync` it would report
+  // a delivered report as failing on the strength of a counter its own
+  // delivery has not yet cleared.
+  const state: DropboxSyncState = !hasFailed
+    ? "pending"
+    : failures >= SYNC_FAILURES_BEFORE_NOT_RECOVERING
+      ? "failing"
+      : "retrying";
   return {
-    state: failing ? "retrying" : "pending",
+    state,
     syncedAt,
     hasStaleCopy,
-    nextAttemptAt: failing ? (row?.retryAfter ?? null) : null,
+    // SAME RULE AS `retrying`, INCLUDING THE NULL, and the null is not an edge
+    // case here: it is the common shape. `clearDeepTransientBackoff` nulls
+    // `retry_after` for exactly this population, every row more than a lease
+    // further out with a transient count and no permanent one, whenever any
+    // other report delivers successfully. A report at the thirty minute
+    // ceiling qualifies by construction. It deliberately does NOT reset the
+    // counter, so a row can be `failing` with no next attempt to name, and
+    // anything rendering this has to handle that rather than assume a date.
+    nextAttemptAt: hasFailed ? (row?.retryAfter ?? null) : null,
   };
 }
 
 /**
  * Whether a PM may ask for this report to be pushed again.
  *
- * EXACTLY ONE STATE, and the narrowing was a correction rather than caution.
- * `retrying` was allowed at first, on the reasoning that a PM who knows an
- * outage is over should not wait out a backoff curve. Review found what that
- * costs: `retry_after` carries three meanings on one column, and one of them is
- * the LEASE held while an upload is in flight. Nothing in this layer can tell a
- * lease from a backoff, so reviving a retrying report can clear a lease out
- * from under a sync that is still running, and the report is then claimable by
- * the next tick while the first upload is still writing.
+ * EXACTLY ONE STATE, and the reason recorded here was WRONG until `failing`
+ * was added, which is worth keeping rather than quietly replacing. It said a
+ * push on a retrying report could clear a LEASE out from under a live upload,
+ * because `retry_after` carries four meanings on one column. That is true of
+ * the column and false of the route: the push deliberately does not clear
+ * `retry_after` at all, and says so at its own write. Anyone reasoning from
+ * the old paragraph would refuse a push for a hazard the code had already
+ * closed, and would miss the one it actually has.
  *
- * Nothing is really lost. A retrying report is coming back on its own; a stuck
- * one is not, and this card's acceptance criterion names that as the case that
- * "cannot be recovered any other way today". The panel shows a retrying report
- * when its next attempt is due instead of offering a button.
+ * THE REAL REASON, measured at the route: a push zeroes BOTH counters. So
+ * pushing anything waiting out a backoff leaves the clock untouched and moves
+ * the state to `pending`, whose panel copy promises delivery a few minutes
+ * after the last edit, for a report parked for up to thirty. That is the same
+ * reassuring lie `failing` exists to stop telling, and a button that produces
+ * it is worse than a button that explains itself. The case gets STRONGER with
+ * the wait, so `failing` is refused for the same reason as `retrying` rather
+ * than a weaker version of it.
+ *
+ * A discriminator does exist, and refusing is a choice rather than a limit.
+ * The route runs inside a transaction holding the row, with the database
+ * clock, where the store's own arithmetic separator (further out than a lease
+ * cannot BE a lease) is directly runnable. Widening this signature to take a
+ * clock is a card, not a line, and it buys a button for a report that is
+ * already coming back on its own.
  *
  * `pending` is refused on purpose rather than made a no-op. It already means
  * queued, so a button there does nothing while looking like it did something,
@@ -283,6 +344,19 @@ export function pushUnavailableReason(state: DropboxSyncState): string | null {
       // Not a refusal a PM should try to work around. It is coming back on its
       // own, and the panel shows when.
       return "This report is already being retried automatically.";
+    case "failing":
+      // NAMES THE THING TO CHECK, and that is the whole difference from the
+      // line above it. A PM cannot repair a Dropbox connection, so their only
+      // move is telling whoever administers it, and a message they can forward
+      // without diagnosing anything has to say what to look at. "Being retried
+      // automatically" is true here too, and would explain nothing new about
+      // why this particular button is dead.
+      //
+      // Says nothing about WHY it failed, like every other string in this
+      // file: `last_error` is a third party's prose about the client's own
+      // account. "The connection needs checking" names a thing to inspect, not
+      // a diagnosis.
+      return "Sending again would fail the same way. The Dropbox connection itself needs checking.";
     default:
       return "This report cannot be sent again right now.";
   }

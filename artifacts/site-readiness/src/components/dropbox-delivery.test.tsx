@@ -207,6 +207,136 @@ describe("DropboxDelivery, the control", () => {
     );
   });
 
+  it("stops calling it a wait once it has stopped recovering", async () => {
+    // The defect this state exists for. Before it, a report failing on a cause
+    // that never clears sat here saying the last attempt "did not go through"
+    // and naming the next one, in muted grey, for ever. The words are what a
+    // PM reads, so the words are what is asserted.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({
+          state: "failing",
+          next_attempt_at: "2026-08-28T13:00:00.000Z",
+          can_push: false,
+          push_unavailable_reason:
+            "Sending again would fail the same way. The Dropbox connection itself needs checking.",
+        })}
+      />,
+    );
+    expect(await screen.findByText("Keeps failing")).toBeInTheDocument();
+    expect(
+      screen.getByText(/is not recovering on its own/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/check the Dropbox connection/i),
+    ).toBeInTheDocument();
+  });
+
+  it("does not name a next attempt, even when the server sent one", async () => {
+    // `retrying` earns its countdown because waiting IS the right action
+    // there. Printing one here re-tells the reassurance this state was added
+    // to stop, so the field being present on the wire must not reach the page.
+    // Asserted against the rendered relative phrasing the other states use.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({
+          state: "failing",
+          next_attempt_at: "2026-08-28T13:00:00.000Z",
+          can_push: false,
+          push_unavailable_reason: "Sending again would fail the same way.",
+        })}
+      />,
+    );
+    await screen.findByText("Keeps failing");
+    expect(screen.queryByText(/next try/i)).not.toBeInTheDocument();
+  });
+
+  it("says whether the contractor is holding an older copy or nothing at all", async () => {
+    // Two different problems and two different urgencies: a GC missing today's
+    // walkthrough is a phone call, a GC holding last week's is a message in
+    // the morning. Every other behind-state here branches on this and a flat
+    // sentence would be wrong in one of the two cases.
+    stubFetch(() => jsonResponse({}));
+    const { unmount } = renderWithClient(
+      <DropboxDelivery
+        report={report({ state: "failing", has_stale_copy: false })}
+      />,
+    );
+    expect(
+      await screen.findByText(/has not received this report/i),
+    ).toBeInTheDocument();
+    unmount();
+
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({
+          state: "failing",
+          has_stale_copy: true,
+          synced_at: "2026-08-20T09:00:00.000Z",
+        })}
+      />,
+    );
+    expect(
+      await screen.findByText(/still has the previous version/i),
+    ).toBeInTheDocument();
+  });
+
+  it("offers no working control, and says what to have looked at instead", async () => {
+    // A push here would zero the failure counter while leaving a wait up to
+    // half an hour out, flipping the panel to "goes to Dropbox a few minutes
+    // after your last edit" for a report that is parked. So the control stays
+    // shut and the sentence has to buy the PM something: a thing to name to
+    // whoever administers the connection.
+    stubFetch(() => jsonResponse({}));
+    renderWithClient(
+      <DropboxDelivery
+        report={report({
+          state: "failing",
+          can_push: false,
+          push_unavailable_reason:
+            "Sending again would fail the same way. The Dropbox connection itself needs checking.",
+        })}
+      />,
+    );
+    const button = await screen.findByRole("button", { name: /send again/i });
+    expect(button).toBeDisabled();
+    expect(
+      screen.getByText(/The Dropbox connection itself needs checking/i),
+    ).toBeInTheDocument();
+  });
+
+  it("does not look identical to a report that was given up on", async () => {
+    // NOT taste, which is why it is asserted in a file that otherwise refuses
+    // to assert on classes. Both states carry the destructive tone, and this
+    // panel's own contract is that colour is never the only carrier of
+    // meaning. If the icons matched too, the wording would be alone in
+    // separating them for every reader, and nothing would separate them for a
+    // reader who cannot separate red.
+    stubFetch(() => jsonResponse({}));
+    const failing = renderWithClient(
+      <DropboxDelivery report={report({ state: "failing" })} />,
+    );
+    await screen.findByText("Keeps failing");
+    const failingIcon =
+      failing.container.querySelector("svg")?.getAttribute("class") ?? "";
+    failing.unmount();
+
+    stubFetch(() => jsonResponse({}));
+    const stuck = renderWithClient(
+      <DropboxDelivery report={report({ state: "stuck" })} />,
+    );
+    await screen.findByText("Not delivered");
+    const stuckIcon =
+      stuck.container.querySelector("svg")?.getAttribute("class") ?? "";
+
+    expect(failingIcon).not.toBe("");
+    expect(stuckIcon).not.toBe("");
+    expect(failingIcon).not.toBe(stuckIcon);
+  });
+
   it("survives a state this bundle has never heard of", async () => {
     // A deployed bundle outlives the server it talks to, and enum values are
     // additive everywhere else in this spec. Indexing straight into the

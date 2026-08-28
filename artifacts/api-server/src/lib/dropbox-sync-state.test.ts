@@ -266,19 +266,15 @@ describe("canRequestDropboxPush", () => {
   });
 
   it("allows exactly the one state nothing else can recover", () => {
-    // Written as a set rather than as five separate cases so that adding a
-    // sixth state has to be a decision. A new state defaulting to "pushable"
-    // would hand a PM a button that writes to the client's Dropbox for reasons
-    // nobody thought about.
-    const states: DropboxSyncState[] = [
-      "off",
-      "excluded",
-      "synced",
-      "pending",
-      "retrying",
-      "stuck",
-    ];
-    expect(states.filter(canRequestDropboxPush)).toEqual(["stuck"]);
+    // MOVED to dropbox-sync-not-recovering.test.ts, where the list is driven
+    // from a `satisfies Record<DropboxSyncState, true>` instead of the
+    // hand-written array that used to sit here. That array claimed a new state
+    // "has to be a decision" and enforced nothing: TypeScript accepts an array
+    // literal NARROWER than the union it is annotated with, so when `failing`
+    // was added this list stayed six long, silently, and the mutation it
+    // exists to kill went on passing. Kept as a pointer rather than deleted,
+    // because the claim was the load-bearing part and it was false.
+    expect(canRequestDropboxPush("stuck")).toBe(true);
   });
 });
 
@@ -287,15 +283,18 @@ describe("pushUnavailableReason", () => {
     // A disabled control with no reason is the failure this repo's own UI rules
     // call out by name. The pairing is asserted rather than the strings, so the
     // two functions cannot drift apart.
-    const states: DropboxSyncState[] = [
-      "off",
-      "excluded",
-      "synced",
-      "pending",
-      "retrying",
-      "stuck",
-    ];
-    for (const state of states) {
+    // Same correction as above: the key set comes from a record the compiler
+    // forces, so a state added to the union cannot quietly skip this loop.
+    const everyState = {
+      off: true,
+      excluded: true,
+      synced: true,
+      pending: true,
+      retrying: true,
+      stuck: true,
+      failing: true,
+    } satisfies Record<DropboxSyncState, true>;
+    for (const state of Object.keys(everyState) as DropboxSyncState[]) {
       const reason = pushUnavailableReason(state);
       if (canRequestDropboxPush(state)) {
         expect(reason).toBeNull();

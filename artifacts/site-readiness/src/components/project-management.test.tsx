@@ -148,6 +148,31 @@ describe("renaming a project from the report it is wrong on", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps the caveat for a report whose delivery has stopped recovering", async () => {
+    // Same regression as the delete panel's. This caveat came from a
+    // hand-written `pending || retrying || stuck` chain, which silently
+    // answered FALSE for `failing` and dropped the sentence entirely: a PM
+    // renamed a jobsite and was told nothing at all about the delivery still
+    // in flight. Both screens now read one shared predicate so they cannot
+    // tell a PM different things.
+    const user = userEvent.setup();
+    renderWithClient(
+      <RenameProjectSection
+        report={report({
+          dropbox_sync: {
+            state: "failing",
+            synced_at: null,
+          } as unknown as Report["dropbox_sync"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+
+    expect(
+      await screen.findByText(/new name reaches it unless a delivery/i),
+    ).toBeInTheDocument();
+  });
+
   it("says nothing about Dropbox when no delivery is happening", async () => {
     await openEditor();
     // `off` and `excluded` are real states, and a caveat about a delivery that

@@ -3311,7 +3311,16 @@ components:
       properties:
         state:
           type: string
-          enum: ["off", "excluded", "synced", "pending", "retrying", "stuck"]
+          enum:
+            [
+              "off",
+              "excluded",
+              "synced",
+              "pending",
+              "retrying",
+              "stuck",
+              "failing",
+            ]
           description: >-
             `off` means this server is not configured to deliver at all, and it
             is a real state rather than a placeholder: without it every report
@@ -3327,6 +3336,18 @@ components:
             is behind and queued. `retrying` means the last attempt failed on
             something outside this report. `stuck` means it has been given up
             on and only an explicit push revives it.
+
+            `failing` is `retrying` that has stopped recovering: the same
+            faults, six times in a row with no success between them. The
+            sweeper is still trying it and one success anywhere returns it to
+            `synced`, so it is not a quieter `stuck`; what has changed is that
+            describing it as a wait would be untrue. A reader should treat it
+            as needing a person, not a clock.
+
+            The list is APPENDED to, never reordered or narrowed. A deployed
+            client outlives the server it talks to, so consumers must tolerate
+            a value they have not heard of rather than assume this set is
+            closed.
         synced_at:
           type: ["string", "null"]
           description: >-
@@ -3345,6 +3366,11 @@ components:
             Earliest the sweeper may try again, when it is waiting on a clock.
             Null for `stuck`, on purpose: nothing will pick it up whatever the
             clock says, so a time would be an invented promise.
+
+            Frequently null for `failing` as well, and that is not an edge
+            case: the recovery sweep clears this column for every row waiting
+            longer than a lease, which a report at the backoff ceiling always
+            is. Do not render a countdown from it without handling the null.
         can_push:
           type: boolean
           description: Whether requestDropboxPush would be accepted right now.

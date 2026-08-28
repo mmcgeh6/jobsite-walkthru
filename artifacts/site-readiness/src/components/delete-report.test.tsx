@@ -241,6 +241,32 @@ describe("what the confirmation says", () => {
     expect(screen.queryByText(/delivered to Dropbox/)).toBeNull();
   });
 
+  it("still warns for a report whose delivery has stopped recovering", async () => {
+    // The regression that motivated the shared predicate. This warning used to
+    // be a hand-written `pending || retrying` chain, which answers FALSE for
+    // any state added afterwards without anything going red. A failing report
+    // is one the sweeper is ACTIVELY still trying, so by this file's own rule,
+    // "states where nothing is going to arrive on its own say nothing extra",
+    // it belongs here, and a PM deleting one really does cancel a delivery.
+    stubFetch(() => noContent());
+    const user = userEvent.setup();
+    renderWithClient(
+      <DeleteReportSection
+        report={{
+          ...queuedForDropbox,
+          dropbox_sync: {
+            ...queuedForDropbox.dropbox_sync!,
+            state: "failing",
+          },
+        }}
+      />,
+    );
+
+    await user.click(prime());
+
+    expect(screen.getByText(/still queued for Dropbox/)).toBeInTheDocument();
+  });
+
   it("says nothing extra when nothing was or is going to be delivered", async () => {
     // off, excluded and stuck are all states where no delivery is coming on its
     // own, so there is nothing for a delete to cancel and nothing to say. The

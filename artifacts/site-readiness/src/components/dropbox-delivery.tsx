@@ -10,7 +10,14 @@ import { isRetryingAfterFailure } from "@/lib/query-retry";
 import { ExternalLink } from "lucide-react";
 import type { DropboxSync, Report } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
-import { AlertTriangle, Check, Clock, CloudOff, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Clock,
+  CloudAlert,
+  CloudOff,
+  RefreshCw,
+} from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 
 /**
@@ -86,6 +93,48 @@ const PRESENTATION: Record<DropboxSync["state"], StatePresentation> = {
     Icon: RefreshCw,
     tone: "text-muted-foreground",
   },
+  failing: {
+    // "Keeps failing", NOT "Not getting through", and the reason is scanning
+    // rather than meaning. Three labels here already begin with "Not"; a
+    // fourth pushes the discriminating word to position two or three, in bold
+    // mono, on a phone held in daylight. The first word is the one that gets
+    // read.
+    //
+    // It also names REPETITION, which is the only thing separating this from
+    // `retrying` above and from `stuck` below, and it does not blame the
+    // report: the usual causes are account-wide, so every open report says
+    // this at once and "keeps failing" survives that reading where "this
+    // report is broken" would not.
+    label: "Keeps failing",
+    // BRANCHED ON `has_stale_copy` like every other behind-state here, and it
+    // is not decoration. The derivation's own comment says why the field
+    // exists: the contractor holding last week's report and the contractor
+    // holding nothing are different problems. Here they are also different
+    // urgencies, which is what the PM does next with this sentence.
+    //
+    // NO COUNTDOWN, deliberately, even though `next_attempt_at` is often set.
+    // `retrying` earns its "next try in X" because waiting IS the right action
+    // there. Printing a time here re-tells the exact reassurance this state
+    // exists to stop, and the field is frequently null anyway: the recovery
+    // sweep clears it for every row waiting longer than a lease, which a
+    // report at the ceiling always is.
+    detail: (sync) =>
+      sync.has_stale_copy
+        ? "This has failed several times in a row and is not recovering on its own. Someone needs to check the Dropbox connection. The contractor still has the previous version."
+        : "This has failed several times in a row and is not recovering on its own. Someone needs to check the Dropbox connection. The contractor has not received this report.",
+    // A DIFFERENT ICON FROM `stuck`, and that is the requirement rather than a
+    // preference. This file's own contract is that colour is never the only
+    // carrier, and both states are `text-destructive`: sharing the triangle
+    // too would leave the wording alone to separate them, for everyone, and
+    // leave nothing at all for a reader who cannot separate red. The cloud is
+    // also the honest picture: delivery is still in play and the connection is
+    // what is wrong.
+    Icon: CloudAlert,
+    // Destructive rather than a new middle tone. Measured 5.67:1 on this
+    // panel's surface, over the 4.5 floor. The palette has no amber, and one
+    // that cleared contrast on this near-white page would read brown.
+    tone: "text-destructive",
+  },
   stuck: {
     label: "Not delivered",
     detail: (sync) =>
@@ -120,6 +169,15 @@ const ACCEPTED_MESSAGE: Record<DropboxSync["state"], string> = {
   // Reachable too: delivery can be switched off in the same window.
   off: "Recorded, but automatic delivery is switched off, so nothing will send it.",
   stuck: "Recorded. This report is still not being retried automatically.",
+  // NOT REACHABLE THROUGH THIS RESPONSE, and saying so is the point. The push
+  // zeroes BOTH failure counters inside its own transaction and re-reads the
+  // row there, so the state it answers with can never be `failing`. The entry
+  // exists because the record is exhaustive and dropping a state from it is
+  // the failure this table is shaped to prevent; it is not evidence that a
+  // path here exists. An earlier draft of this change claimed it was reachable
+  // and was wrong.
+  failing:
+    "Recorded. Delivery is still failing, and someone needs to check the Dropbox connection.",
 };
 
 /**

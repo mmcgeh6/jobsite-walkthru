@@ -14,7 +14,9 @@ Deliberately says nothing about WHY a delivery failed. The underlying column car
 export interface DropboxSync {
   /** `off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as "on its way" on a deployment where nothing is moving them.
   `excluded` means delivery is running but this report is older than its cutoff, so the sweeper will never pick it up. It is a real state for the same reason `off` is: without it such a report reads as queued for a delivery that will never happen. Editing the report brings it back into scope.
-  `synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it. */
+  `synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.
+  `failing` is `retrying` that has stopped recovering: the same faults, six times in a row with no success between them. The sweeper is still trying it and one success anywhere returns it to `synced`, so it is not a quieter `stuck`; what has changed is that describing it as a wait would be untrue. A reader should treat it as needing a person, not a clock.
+  The list is APPENDED to, never reordered or narrowed. A deployed client outlives the server it talks to, so consumers must tolerate a value they have not heard of rather than assume this set is closed. */
   state: DropboxSyncState;
   /**
      * When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.
@@ -25,6 +27,7 @@ export interface DropboxSync {
   has_stale_copy: boolean;
   /**
      * Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.
+  Frequently null for `failing` as well, and that is not an edge case: the recovery sweep clears this column for every row waiting longer than a lease, which a report at the backoff ceiling always is. Do not render a countdown from it without handling the null.
      * @nullable
      */
   next_attempt_at?: string | null;

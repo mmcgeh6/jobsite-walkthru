@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Pencil } from "lucide-react";
+import { deliveryIsUnsettled } from "@/lib/dropbox-delivery-state";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -200,10 +201,11 @@ export function RenameProjectSection({ report }: { report: Report }) {
   }
 
   const delivered = report.dropbox_sync?.synced_at ?? null;
-  const queued =
-    report.dropbox_sync?.state === "pending" ||
-    report.dropbox_sync?.state === "retrying" ||
-    report.dropbox_sync?.state === "stuck";
+  // Through the shared predicate rather than an `===` chain, because a chain
+  // answers FALSE for any state added later and nothing goes red. That is not
+  // hypothetical: it is what this line did when `failing` was added.
+  const sync = report.dropbox_sync;
+  const queued = sync ? deliveryIsUnsettled(sync.state) : false;
 
   return (
     <>
