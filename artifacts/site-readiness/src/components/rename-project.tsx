@@ -282,16 +282,21 @@ export function RenameProjectSection({ report }: { report: Report }) {
             the new name" is false in exactly that window, and it is the same
             window deleteReport's own copy already declines to pretend away.
             Raised by cross-model review. */}
-          {delivered ? (
+          {delivered && (
             <p className="text-muted-foreground">
               Dropbox keeps the copy it already has, under the old name.
             </p>
-          ) : queued ? (
+          )}
+          {/* SIBLING, not the other arm of a ternary. A report can have an
+              older revision delivered AND a newer one still in flight, and
+              that second fact went unsaid because the first won the ternary. */}
+          {queued && (
             <p className="text-muted-foreground">
-              Not sent to Dropbox yet. The new name reaches it unless a delivery
-              is already under way.
+              {delivered
+                ? "A newer version has not been sent yet. The new name reaches that one unless a delivery is already under way."
+                : "Not sent to Dropbox yet. The new name reaches it unless a delivery is already under way."}
             </p>
-          ) : null}
+          )}
         </div>
 
         {isError && (

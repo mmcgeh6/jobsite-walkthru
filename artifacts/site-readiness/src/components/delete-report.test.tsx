@@ -267,6 +267,34 @@ describe("what the confirmation says", () => {
     expect(screen.getByText(/still queued for Dropbox/)).toBeInTheDocument();
   });
 
+  it("warns about BOTH the delivered copy and the delivery still being attempted", async () => {
+    // The case a PM most needs and the one the ternary hid: the contractor
+    // holds an older revision AND a newer one is still being tried. Before
+    // this, the delivered sentence won and the delete cancelled the in-flight
+    // delivery in silence.
+    stubFetch(() => noContent());
+    const user = userEvent.setup();
+    renderWithClient(
+      <DeleteReportSection
+        report={{
+          ...delivered,
+          dropbox_sync: {
+            ...delivered.dropbox_sync!,
+            state: "failing",
+            has_stale_copy: true,
+          },
+        }}
+      />,
+    );
+
+    await user.click(prime());
+
+    expect(screen.getByText(/stays\s+where it is/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/A newer version has not reached Dropbox yet/),
+    ).toBeInTheDocument();
+  });
+
   it("says nothing extra when nothing was or is going to be delivered", async () => {
     // off, excluded and stuck are all states where no delivery is coming on its
     // own, so there is nothing for a delete to cancel and nothing to say. The

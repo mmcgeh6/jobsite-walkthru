@@ -173,6 +173,30 @@ describe("renaming a project from the report it is wrong on", () => {
     ).toBeInTheDocument();
   });
 
+  it("mentions the delivery still in flight as well as the delivered copy", async () => {
+    // Same shape as the delete panel's: both facts can hold at once, and the
+    // ternary meant only the first was ever said.
+    const user = userEvent.setup();
+    renderWithClient(
+      <RenameProjectSection
+        report={report({
+          dropbox_sync: {
+            state: "failing",
+            synced_at: "2026-08-20T09:00:00.000Z",
+          } as unknown as Report["dropbox_sync"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /rename/i }));
+
+    expect(
+      await screen.findByText(/keeps the copy it already has/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/A newer version has not been sent yet/i),
+    ).toBeInTheDocument();
+  });
+
   it("says nothing about Dropbox when no delivery is happening", async () => {
     await openEditor();
     // `off` and `excluded` are real states, and a caveat about a delivery that
