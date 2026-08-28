@@ -435,10 +435,22 @@ describe("runDropboxSyncTick", () => {
       return true;
     });
 
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
     const result = await runDropboxSyncTick(h.deps);
 
     expect(result).toEqual({ kind: "render-busy", reportId: 7 });
     expect(h.ensureFreshPdf).toHaveBeenCalledWith(7);
+    // THE LOG IS AN ASSERTION, not decoration. A delivery that stands aside and
+    // one that was never eligible leave the same trace in the world otherwise:
+    // no upload, no counter, a lease released. Before this change the sweeper
+    // gave up silently, which is exactly why the card could not say how often
+    // it happened, and this project has no staging to watch instead.
+    const stoodAside = info.mock.calls.filter((call) =>
+      String(call[1]).includes("stood aside"),
+    );
+    expect(stoodAside).toHaveLength(1);
+    expect(stoodAside[0]![0]).toEqual({ reportId: 7 });
+    info.mockRestore();
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     // The lease goes straight back, or the report waits five minutes to be
     // reconsidered for something that was nobody's fault. The EXACT delay, not
@@ -2902,20 +2914,42 @@ describe("the attempt bound", () => {
     });
     fourRaced(h);
 
+    // Tick one: every claim refused, the bound is reached, the warning fires
+    // and the latch is set.
     await runDropboxSyncTick(h.deps);
-    // The middle tick has to CLAIM to reach the render at all, since standing
-    // aside is now decided there. `fourRaced` refuses every claim, so it is
-    // lifted for this tick only.
+
+    // Tick two stands aside, and it MUST NOT REACH THE BOUND. That is the whole
+    // fixture: the bound's own branch re-sets the latch, so a middle tick that
+    // reaches it would keep the latch by accident and this test would pass with
+    // the restore deleted. One candidate, claimed, standing aside: the walk
+    // continues, finds nothing else eligible, and ends on that outcome.
     busy = true;
-    const claiming = vi.fn(async () => {
+    const oneCandidate = fourCandidates().slice(0, 1);
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: oneCandidate,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
       h.order.push("claim");
       return true;
     });
-    const racing = h.store.claim.getMockImplementation();
-    h.store.claim.mockImplementation(claiming);
     expect((await runDropboxSyncTick(h.deps)).kind).toBe("render-busy");
+
+    // Tick three is tick one again. With the latch carried across the middle
+    // tick it says nothing; without, it repeats a warning about a state that
+    // never went away.
     busy = false;
-    if (racing) h.store.claim.mockImplementation(racing);
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
     await runDropboxSyncTick(h.deps);
 
     const bound = warn.mock.calls.filter((call) =>

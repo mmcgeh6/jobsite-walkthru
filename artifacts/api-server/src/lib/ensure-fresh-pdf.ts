@@ -153,33 +153,6 @@ async function withRenderSlot<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Is any report currently being rendered, or waiting for a slot?
- *
- * Exists for one caller: the Dropbox sweeper, which renders on a timer that no
- * human is waiting on. Everything above this line assumes a render was asked for
- * by somebody staring at a spinner, and the two caps are sized for that. The
- * sweeper breaks the assumption, so it has to yield.
- *
- * The cap is global and it is 2, and pdfkit is synchronous CPU work on the event
- * loop that also serves health checks. A sweep that renders while a PM is
- * downloading takes a slot that PM's next request would have used, and on a
- * jobsite cellular connection that is latency a person feels, for a push nobody
- * is waiting on. Skipping costs at most one tick.
- *
- * Deliberately `> 0` rather than `>= MAX_CONCURRENT_RENDERS`. Waiting until the
- * pool is saturated would still put the sweeper's render alongside a person's,
- * and the point is to stay out of the way entirely, not to avoid queueing.
- * `renderQueue.length` is in here too: a queued waiter means the pool was
- * saturated a moment ago and the next free slot is already owed to someone.
- *
- * The cost, stated because it is real: a process rendering continuously would
- * starve the sweeper. The sweeper's own ceiling bounds how bad that gets, since
- * a report reaching it is delivered on the first quiet tick, and at a 30 second
- * tick against a 10 minute ceiling there are twenty chances to find one. A
- * deployment where this genuinely starves is one where PDF rendering is the
- * bottleneck, and that is a different problem with a different fix.
- */
-/**
  * What a caller gets back when it asked to stand aside and a render was needed.
  *
  * A symbol rather than null or a thrown error, and both alternatives were
@@ -199,6 +172,42 @@ export const RENDER_YIELDED: unique symbol = Symbol("render yielded");
  */
 export type EnsureFreshPdfOutcome = string | null | typeof RENDER_YIELDED;
 
+/**
+ * Is any report currently being rendered, or waiting for a slot?
+ *
+ * Exists for one caller: the Dropbox sweeper, which renders on a timer that no
+ * human is waiting on. Everything above this line assumes a render was asked for
+ * by somebody staring at a spinner, and the two caps are sized for that. The
+ * sweeper breaks the assumption, so it has to stand aside.
+ *
+ * IT IS NOT CALLED BY THE SWEEPER. `dropbox-sync-boot.ts` binds it as the yield
+ * hook handed to `ensureFreshPdf`, which asks it synchronously at the moment it
+ * would take a slot. The sweeper used to ask it directly and give up its whole
+ * pass, which stood aside for a render the sweeper was usually not going to
+ * perform: the report it delivers normally has a fresh file already, and that
+ * answer comes off the cheap path with no slot taken. Nobody reached the
+ * question who was going to draw anything, which is why the question moved.
+ *
+ * The cap is global and it is 2, and pdfkit is synchronous CPU work on the event
+ * loop that also serves health checks. A sweep that renders while a PM is
+ * downloading takes a slot that PM's next request would have used, and on a
+ * jobsite cellular connection that is latency a person feels, for a push nobody
+ * is waiting on. Standing aside costs that one report a minute.
+ *
+ * Deliberately `> 0` rather than `>= MAX_CONCURRENT_RENDERS`. Waiting until the
+ * pool is saturated would still put the sweeper's render alongside a person's,
+ * and the point is to stay out of the way entirely, not to avoid queueing.
+ * `renderQueue.length` is in here too: a queued waiter means the pool was
+ * saturated a moment ago and the next free slot is already owed to someone.
+ *
+ * The cost, stated because it is real: a process rendering continuously starves
+ * a delivery that NEEDS a redraw. It no longer starves the others, which is the
+ * whole change; and the sweeper's own ceiling bounds the rest, since a report
+ * reaching it is delivered on the first quiet tick and at a 30 second tick
+ * against a 10 minute ceiling there are twenty chances to find one. A deployment
+ * where this genuinely starves is one where PDF rendering is the bottleneck, and
+ * that is a different problem with a different fix.
+ */
 export function isRenderInFlight(): boolean {
   return activeRenders > 0 || renderQueue.length > 0;
 }

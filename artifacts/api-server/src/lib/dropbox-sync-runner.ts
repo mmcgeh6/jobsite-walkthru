@@ -19,13 +19,17 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *
  * What runs on a tick, in order:
  *
- *   1. Yield if any PDF is being rendered for a person. See isRenderInFlight.
- *   2. Anchor `behind_since` on any report newly observed behind.
- *   3. Read a window of candidates, oldest-behind first.
- *   4. Walk the window and take the FIRST eligible one. Not the first one.
- *   5. Claim it, render it, push it, record what happened.
- *   6. If that attempt did nothing at all, go back to 3 and try the next
- *      eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
+ *   1. Anchor `behind_since` on any report newly observed behind.
+ *   2. Read a window of candidates, oldest-behind first.
+ *   3. Walk the window and take the FIRST eligible one. Not the first one.
+ *   4. Claim it, render it, push it, record what happened. The RENDER is where
+ *      this stands aside for a person: `ensureFreshPdf` is handed a hook and
+ *      answers `RENDER_YIELDED` when this report needed a redraw and somebody
+ *      else's render was already in flight. There used to be a step 0 that
+ *      yielded on that condition before reading anything, and it stood aside
+ *      for a render this sweeper was usually not going to perform.
+ *   5. If that attempt did nothing at all, including standing aside, go back to
+ *      2 and try the next eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
  *
  * Step 6 goes back to the READ, not to the window it already has, and that is
  * not an efficiency detail. A render runs for seconds, and every field the
@@ -106,11 +110,11 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
- * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance
- * `isRenderInFlight()` cannot see the other process's render and the headline
- * "yield to a person" guarantee is simply void; the global render cap becomes
- * four; "one delivery per tick" becomes two, and the attempt bound becomes two
- * bounds running side by side. Worse, `regenerate()` writes
+ * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance the
+ * render bookkeeping cannot see the other process's render and the "stand aside
+ * for a person" guarantee holds only within one process; the global render cap
+ * becomes four; "one delivery per tick" becomes two, and the attempt bound
+ * becomes two bounds running side by side. Worse, `regenerate()` writes
  * `reports.pdf_path`, an absolute path on the RENDERING instance's local disk,
  * into the shared database, and this is the first thing in the codebase that
  * renders without a request. Do not scale this service out until report PDFs
