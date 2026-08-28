@@ -31,7 +31,7 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *   5. If that attempt did nothing at all, including standing aside, go back to
  *      2 and try the next eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
  *
- * Step 6 goes back to the READ, not to the window it already has, and that is
+ * The retry goes back to the READ, not to the window it already has, and that is
  * not an efficiency detail. A render runs for seconds, and every field the
  * decision rests on comes from the read: eligibility, revision, jobsite name,
  * and the clock itself. Reusing them would judge a later report on facts that
@@ -44,7 +44,7 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * so a tick that queued twenty renders would put every PM's download behind
  * them on the same event loop.
  *
- * Step 6 is why "one delivery" is not "one attempt". An attempt that returns
+ * The retry is why "one delivery" is not "one attempt". An attempt that returns
  * having written nothing and moved no counter leaves the report exactly where
  * it was, at the head of `ORDER BY behind_since ASC`, so the tick was spent and
  * the queue did not move. `release` writes `now() + RENDER_RACE_RETRY_MS`,
@@ -899,19 +899,7 @@ export async function runDropboxSyncTick(
     attempted.add(chosen.reportId);
     last = await attemptOne(chosen, deps, leaseSeconds, now);
     if (last.kind === "render-busy") {
-      // PUT BACK WHAT THE TOP OF THE TICK CLEARED. An attempt that stood aside
-      // for a person's render observed CONTENTION, not the queue's health, so
-      // it is not evidence that a bound this process already reported has gone
-      // away. Without this, a busy period re-reports the bound below on every
-      // tick that reaches it, which is the log volume that latch exists to
-      // prevent, and the blanket check used to give this for free by returning
-      // before the clear.
-      //
-      // THE RESIDUAL, stated: a tick that stands aside and then delivers keeps
-      // the pre-tick value instead of the cleared one, so it can suppress one
-      // later warning. That is the cheap direction of being wrong, and the
-      // expensive one is a latched line firing twice a minute for hours.
-      attemptBoundReported = boundAlreadyReported;
+      restoreBoundLatchOnYield(boundAlreadyReported);
     }
     if (endsTheTick(last)) return last;
 
@@ -1603,6 +1591,30 @@ async function recordFailure(
  * more reason rather than a new one.
  */
 const unrecordedFailures = new Map<number, number>();
+
+/**
+ * Put back what the top of the tick cleared, for an attempt that stood aside.
+ *
+ * A REAL FUNCTION rather than one line inline, because the paragraph at the top
+ * of the tick warns the next reader that deleting this is silent, and a warning
+ * that names something ungreppable sends them looking for a guard they conclude
+ * was never written.
+ *
+ * The rule it carries: an attempt that stood aside for a person's render
+ * observed CONTENTION, not the queue's health, so it is not evidence that a
+ * bound this process already reported has gone away. Without it a busy period
+ * re-reports that bound on every tick that reaches it, which is the volume the
+ * latch exists to prevent, and the blanket check this change removed used to
+ * give the rule for free by returning before the clear.
+ *
+ * THE RESIDUAL, stated: a tick that stands aside and then delivers keeps the
+ * pre-tick value instead of the cleared one, so it can suppress one later
+ * warning. That is the cheap direction of being wrong; the expensive one is a
+ * latched line firing twice a minute for as long as people keep downloading.
+ */
+function restoreBoundLatchOnYield(boundAlreadyReported: boolean): void {
+  attemptBoundReported = boundAlreadyReported;
+}
 
 /** Latch for the all-quarantined alarm, so it says so once, not every tick. */
 let allQuarantinedReported = false;

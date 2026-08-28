@@ -175,14 +175,15 @@ export type EnsureFreshPdfOutcome = string | null | typeof RENDER_YIELDED;
 /**
  * Is any report currently being rendered, or waiting for a slot?
  *
- * Exists for one caller: the Dropbox sweeper, which renders on a timer that no
- * human is waiting on. Everything above this line assumes a render was asked for
- * by somebody staring at a spinner, and the two caps are sized for that. The
- * sweeper breaks the assumption, so it has to stand aside.
+ * Exists for one purpose: keeping the Dropbox sweeper, which renders on a timer
+ * no human is waiting on, out of the way of a render somebody is waiting for.
+ * Everything above this line assumes a render was asked for by a person staring
+ * at a spinner, and the two caps are sized for that. The sweeper breaks the
+ * assumption, so it has to stand aside.
  *
- * IT IS NOT CALLED BY THE SWEEPER. `dropbox-sync-boot.ts` binds it as the yield
- * hook handed to `ensureFreshPdf`, which asks it synchronously at the moment it
- * would take a slot. The sweeper used to ask it directly and give up its whole
+ * It is bound as that sweeper's yield hook in `dropbox-sync-boot.ts` rather than
+ * called by the sweeper itself, and `ensureFreshPdf` asks it synchronously at
+ * the moment it would take a slot. The sweeper used to ask it directly and give up its whole
  * pass, which stood aside for a render the sweeper was usually not going to
  * perform: the report it delivers normally has a fresh file already, and that
  * answer comes off the cheap path with no slot taken. Nobody reached the
@@ -751,8 +752,10 @@ export async function ensureFreshPdf(reportId: number): Promise<string | null>;
  * `yieldIfRendering` is asked at the render boundary and nowhere else, so the
  * answer costs nothing on the path that serves a file already on disk. See the
  * call site in `regenerate` for why the question lives there rather than here.
- * The hook is a function rather than a boolean deliberately: it is asked again
- * on each attempt, so a render that finishes in between is observed.
+ * A function rather than a boolean because the answer is taken at the boundary
+ * rather than at the call, and the two are several awaits apart. Not because it
+ * is asked repeatedly: an attempt either stands aside or renders, so the
+ * boundary is reached at most once per call.
  */
 export async function ensureFreshPdf(
   reportId: number,
