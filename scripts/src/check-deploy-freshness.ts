@@ -42,10 +42,13 @@
  * filename git would otherwise quote (non-ASCII, control characters) is judged
  * as the path it is rather than as its quoted spelling.
  *
- * The aggregate diff is a conservative stand-in for the per-push evaluation
- * GitHub performs: this check only runs its classification when production is
- * NOT at the tip, and in that state the union of undeployed changes is exactly
- * what a person needs judged.
+ * The aggregate diff stands in for the per-push evaluation GitHub performs:
+ * this check only runs its classification when production is NOT at the tip,
+ * and in that state the union of undeployed changes is what a person needs
+ * judged. One asymmetry is accepted and stated: the whole gap is classified
+ * against the TIP's filter, which can be more permissive than the filter that
+ * was in force at a lost push, so a gap that both broadened the filter and
+ * touched the newly ignored paths reads as a legitimate skip.
  *
  * The pattern matcher refuses shapes it does not implement (exit 2, "nothing was
  * checked") rather than guessing: a wrong guess in either direction is a silent
@@ -200,7 +203,7 @@ export function partitionByIgnore(
   return { ignored, deployable };
 }
 
-function git(repoRoot: string, args: string[]): string {
+function gitRaw(repoRoot: string, args: string[]): string {
   // stderr captured, not inherited: the unknown-commit path throws on purpose,
   // and git's own "fatal:" line ahead of this check's verdict reads like a
   // second, different failure.
@@ -208,7 +211,15 @@ function git(repoRoot: string, args: string[]): string {
     cwd: repoRoot,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  });
+}
+
+function git(repoRoot: string, args: string[]): string {
+  // Trimmed for the single-value calls (rev-parse, merge-base). The NUL-
+  // delimited diff MUST NOT come through here: a filename beginning with
+  // whitespace would lose that whitespace, and the mangled spelling can match
+  // an ignore pattern the true path does not, which is a green lie.
+  return gitRaw(repoRoot, args).trim();
 }
 
 /**
@@ -242,7 +253,17 @@ export async function fetchDeployedCommit(
       if (!res.ok) {
         lastError = `HTTP ${res.status}`;
       } else {
-        const declared = Number(res.headers.get("content-length") ?? 0);
+        // The real endpoint always declares its length (a JSON body from the
+        // framework). A response that hides it would be buffered whole before
+        // any cap could apply, so it is refused instead of measured after.
+        const header = res.headers.get("content-length");
+        if (header === null) {
+          throw new Error(
+            `${NAME}: the version endpoint declared no content-length; the real ` +
+              `endpoint always does, so this response is not it`,
+          );
+        }
+        const declared = Number(header);
         if (declared > MAX_VERSION_BODY_BYTES) {
           throw new Error(
             `${NAME}: the version endpoint declared ${declared} bytes; the real ` +
@@ -333,7 +354,11 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const changed = git(repoRoot, [
+  // Through gitRaw, not git: the trim would eat leading whitespace off the
+  // FIRST filename, and that mangled spelling can match an ignore pattern the
+  // true path does not. The final empty element after the last NUL is dropped
+  // by the filter; nothing else is.
+  const changed = gitRaw(repoRoot, [
     "diff",
     "--name-only",
     "-z",
@@ -342,7 +367,7 @@ async function main(): Promise<number> {
     `${deployed}..HEAD`,
   ])
     .split("\0")
-    .filter(Boolean);
+    .filter((f) => f.length > 0);
 
   const deployYaml = readFileSync(
     path.join(repoRoot, ".github/workflows/deploy.yml"),
@@ -366,8 +391,9 @@ async function main(): Promise<number> {
     `${NAME}: production serves ${deployed.slice(0, 12)} but the tip is ${tip.slice(0, 12)}, ` +
       `and the gap touches ${deployable.length} file(s) the deploy filter deploys for:\n` +
       deployable.map((f) => `${NAME}:   ${f}`).join("\n") +
-      `\n${NAME}: a deploy either never fired or never finished. The recovery is running ` +
-      `the Deploy workflow by hand on main; its own file carries the runbook.`,
+      `\n${NAME}: a deploy either never fired or never finished. First confirm no Deploy ` +
+      `run is currently in progress; then the recovery is running the Deploy workflow ` +
+      `by hand on main, and its own file carries the runbook.`,
   );
   return 1;
 }

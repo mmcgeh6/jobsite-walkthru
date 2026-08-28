@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -347,5 +347,83 @@ describe("the red verdicts, as a process against a fixture repository", () => {
       expect(r.status).toBe(1);
       expect(r.stderr).toContain("src/app.ts");
     });
+  }, 20000);
+});
+
+describe("the shapes that once lied, pinned as processes", () => {
+  const g = (root: string, args: string[]): string =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=fixture", "-c", "user.email=fixture@invalid", ...args],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+
+  const run = (root: string, deployed: string) =>
+    spawnGate({
+      repoRoot,
+      script: "scripts/src/check-deploy-freshness.ts",
+      rootVar: "DEPLOY_FRESHNESS_ROOT",
+      root,
+      extraEnv: { DEPLOY_FRESHNESS_DEPLOYED: deployed },
+    });
+
+  it("a filename with LEADING WHITESPACE keeps it, so its true path is what gets judged", () => {
+    // A trim on the diff output once ate the leading space off the first
+    // filename, and " docs/x.md" was judged as "docs/x.md": the mangled
+    // spelling matches the docs ignore pattern while the true path does not,
+    // which turned a missed deploy into a green skip.
+    withFixtureRepo(
+      "deploy-freshness-ws",
+      {
+        ".github/workflows/deploy.yml": [
+          "on:",
+          "  push:",
+          "    branches: [main]",
+          "    paths-ignore:",
+          '      - "docs/**"',
+          "",
+        ].join("\n"),
+        "src/app.ts": "export const v = 1;\n",
+      },
+      (root) => {
+        g(root, ["commit", "-qm", "c1: base"]);
+        mkdirSync(path.join(root, " docs"), { recursive: true });
+        writeFileSync(path.join(root, " docs/x.md"), "leading space dir\n");
+        g(root, ["add", "-A"]);
+        g(root, ["commit", "-qm", "c2: file under a leading-space directory"]);
+        const r = run(root, "HEAD~1");
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(" docs/x.md");
+      },
+    );
+  }, 20000);
+
+  it("an unreadable filter is exit 2, nothing was checked, never a verdict", () => {
+    // The contract the header sells: 1 means production is KNOWN behind, 2
+    // means the question went unanswered. Only a process can hold the .catch
+    // that draws that line.
+    withFixtureRepo(
+      "deploy-freshness-e2",
+      {
+        ".github/workflows/deploy.yml": [
+          "on:",
+          "  push:",
+          "    branches: [main]",
+          "    paths-ignore:",
+          '      - "docs/[ab].md"',
+          "",
+        ].join("\n"),
+        "src/app.ts": "export const v = 1;\n",
+      },
+      (root) => {
+        g(root, ["commit", "-qm", "c1: base"]);
+        writeFileSync(path.join(root, "src/app.ts"), "export const v = 2;\n");
+        g(root, ["add", "-A"]);
+        g(root, ["commit", "-qm", "c2: src change"]);
+        const r = run(root, "HEAD~1");
+        expect(r.status).toBe(2);
+        expect(r.stderr).toContain("cannot judge paths against");
+      },
+    );
   }, 20000);
 });

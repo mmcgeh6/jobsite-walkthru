@@ -24,6 +24,11 @@ name: Deploy watch
 # happens. Four runs a day is the deliberate cadence: the failure this catches
 # is rare and the exposure it bounds is "production quietly behind", where hours
 # matter and minutes do not.
+#
+# Who hears a red run: GitHub notifies the account that last edited the cron
+# line below, under that account's own "failed workflows only" setting. Keep
+# the authorship of that line deliberate, and treat editing it as taking over
+# the pager for this watch.
 
 on:
   schedule:
@@ -32,6 +37,8 @@ on:
 
 permissions:
   contents: read
+  # For the stand-down step only: reading whether a Deploy run is in flight.
+  actions: read
 
 concurrency:
   group: deploy-watch
@@ -68,5 +75,25 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           clean: false
+      # A deploy takes minutes (migration, wait-for-live, then the static
+      # site), and a run inside that window would honestly see production
+      # behind the tip -- a red whose recovery instruction would start a
+      # SECOND full deploy mid-flight. Standing down is not a missed signal:
+      # if that deploy dies, its own run is red, and the next tick here still
+      # fires.
+      - name: Stand down while a deploy is in flight
+        id: inflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          busy=0
+          for status in in_progress queued; do
+            n=$(gh api "/repos/${{ github.repository }}/actions/workflows/deploy.yml/runs?status=${status}&per_page=1" --jq .total_count)
+            busy=$((busy + n))
+          done
+          echo "deploy runs in flight: ${busy}"
+          echo "busy=${busy}" >> "$GITHUB_OUTPUT"
       - name: Production serves the tip of main, or the gap is one the deploy filter skips
+        if: steps.inflight.outputs.busy == '0'
         run: pnpm --filter @workspace/scripts run check:deploy-freshness
