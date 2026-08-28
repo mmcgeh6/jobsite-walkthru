@@ -2957,6 +2957,55 @@ describe("the attempt bound", () => {
     expect(bound).toHaveLength(1);
   });
 
+  it("does not let standing aside silence a bound that was never reported", async () => {
+    // THE OTHER HALF OF THE RESTORE, and the mutation the test above cannot
+    // reach. Carrying the pre-tick value forward and simply latching TRUE after
+    // any yield behave identically once the bound has already been reported.
+    // They differ here: a download early in the life of the process would
+    // otherwise set the latch on a tick that never reached the bound, and the
+    // FIRST real warning would be swallowed. Measured: `= true` in place of the
+    // carried value survives every other test in this file.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    let busy = true;
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+      standAside: () => busy,
+    });
+    // Tick one stands aside and never reaches the bound. Nothing has been
+    // reported yet, so it has nothing to carry.
+    const oneCandidate = fourCandidates().slice(0, 1);
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: oneCandidate,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("render-busy");
+
+    // Tick two reaches the bound for the first time, and must say so.
+    busy = false;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
   it("says it again once the state has actually been away", async () => {
     // The other half, and the reason the latch is cleared where a tick ends
     // normally rather than only inside its own branch. A latch that never
