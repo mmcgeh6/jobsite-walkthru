@@ -919,15 +919,26 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     kickJobRunner();
     await settleRetries();
 
-    // The success write was attempted and never swallowed into a promotion.
-    expect(updates.filter((u) => u.values.status === "succeeded")).toHaveLength(
-      3,
+    // Every succeeded write carried the report id, so the promotion arm never
+    // stood in for the write that failed.
+    const succeededWrites = updates.filter(
+      (u) => u.values.status === "succeeded",
     );
-    // Every one of them carried the report id, so none of these is the
-    // promotion arm quietly standing in for the write that failed.
-    for (const u of updates.filter((v) => v.values.status === "succeeded")) {
-      expect(u.values.reportId).toBe(77);
-    }
+    expect(succeededWrites).toHaveLength(3);
+    for (const u of succeededWrites) expect(u.values.reportId).toBe(77);
+
+    // THE ERROR THAT ESCAPED IS THE DRIVER'S OWN, which is the assertion the
+    // clause is really for. Reported as anything else, this arrives as a race
+    // that did not happen instead of as a constraint refusing a write that
+    // cannot violate it.
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cause: expect.objectContaining({ code: CHECK_VIOLATION }),
+      }),
+      "job_finalize",
+      claimed.id,
+    );
+
     // And the walkthrough survives, because the run never reached a terminal
     // state it could act on.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
