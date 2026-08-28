@@ -166,8 +166,12 @@ vi.mock("./logger", () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-const { ensureFreshPdf, isRenderInFlight, clearDeclinedRenderMemo } =
-  await import("./ensure-fresh-pdf");
+const {
+  ensureFreshPdf,
+  isRenderInFlight,
+  clearDeclinedRenderMemo,
+  RENDER_YIELDED,
+} = await import("./ensure-fresh-pdf");
 const { generatePdf } = await import("./pdf-generator");
 const { logger } = await import("./logger");
 
@@ -1173,5 +1177,283 @@ describe("isRenderInFlight", () => {
 
     expect(generatePdf).toHaveBeenCalledTimes(3);
     expect(isRenderInFlight()).toBe(false);
+  });
+});
+
+describe("yielding to a person's render, at the boundary and not by prediction", () => {
+  // WHY THE DIFFERENTIAL TABLE BELOW IS THE TEST, and not six independent
+  // assertions.
+  //
+  // The Dropbox sweeper renders on a timer nobody is waiting on, so it has to
+  // stay out of the way of a download. It used to do that by asking
+  // `isRenderInFlight()` and giving up its whole pass, which is wrong in the
+  // expensive direction: the overwhelmingly common delivery is a report whose
+  // stored file is ALREADY fresh, and that answer comes off the cheap path
+  // above without taking a render slot at all. So the sweeper was yielding to
+  // protect a resource it was never going to touch.
+  //
+  // The fix could have been a predicate the sweeper consults first, and that is
+  // the design two reviews rejected: `!isFresh` is only an UPPER BOUND on
+  // whether a render happens. It is true for a report whose decline is already
+  // memoized, for one whose render is in flight for somebody else, and for one
+  // whose document cannot be loaded, and none of those three renders anything.
+  // A predicate is also read at a different moment from the render it predicts,
+  // so an edit landing in between puts the sweeper into the slot queue it was
+  // meant to stay out of.
+  //
+  // The hook is therefore evaluated where it cannot be wrong: synchronously,
+  // immediately before the slot is taken. This table is what says so. It runs
+  // each state twice, once measuring whether a render happens and once
+  // measuring whether the hook fires, and asserts the two agree. A prediction
+  // put back in place of the hook fails the memo row and the no-document row
+  // without anyone having to think of them again.
+  const reset = () => {
+    clearDeclinedRenderMemo();
+    updates.length = 0;
+    renderTargets = [];
+    renderBehaviour = "ok";
+    renderGate = null;
+    extraOmissions = [];
+    documentRevision = 1;
+    documentExists = true;
+    documentFindings = [];
+    documentProjectName = "Perry's - Katy";
+    vi.mocked(generatePdf).mockClear();
+    for (const entry of fs.readdirSync(pdfsDir)) {
+      const full = path.join(pdfsDir, entry);
+      if (fs.statSync(full).isFile()) fs.unlinkSync(full);
+    }
+  };
+
+  const cases: Array<{
+    name: string;
+    renders: boolean;
+    setUp: () => Promise<void> | void;
+  }> = [
+    {
+      name: "the stored file is already fresh",
+      renders: false,
+      setUp: () => {
+        fs.writeFileSync(storedPath, "%PDF existing");
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 3,
+          pdfLayoutVersion: PDF_LAYOUT_VERSION,
+          pdfProjectName: documentProjectName,
+          revision: 3,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 3;
+      },
+    },
+    {
+      name: "an edit has moved the revision past the rendered one",
+      renders: true,
+      setUp: () => {
+        fs.writeFileSync(storedPath, "%PDF stale");
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 3,
+          pdfLayoutVersion: PDF_LAYOUT_VERSION,
+          pdfProjectName: documentProjectName,
+          revision: 4,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 4;
+      },
+    },
+    {
+      name: "the renderer moved and nothing would be dropped",
+      renders: true,
+      setUp: () => {
+        fs.writeFileSync(storedPath, "%PDF drawn by an older renderer");
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 4,
+          pdfLayoutVersion: "a99999999999999e",
+          pdfProjectName: documentProjectName,
+          revision: 4,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 4;
+      },
+    },
+    {
+      name: "the stored file has gone off the disk",
+      renders: true,
+      setUp: () => {
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 4,
+          pdfLayoutVersion: PDF_LAYOUT_VERSION,
+          pdfProjectName: documentProjectName,
+          revision: 4,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 4;
+      },
+    },
+    {
+      name: "a decline for this exact state is already memoized",
+      renders: false,
+      setUp: async () => {
+        // The memo is what makes this row impossible for a predicate to get
+        // right: the row stays permanently stale on purpose, so `!isFresh`
+        // answers true for ever while nothing renders again.
+        fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 4,
+          pdfLayoutVersion: "a99999999999999e",
+          pdfProjectName: documentProjectName,
+          revision: 4,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 4;
+        documentFindings = [{ screenshotPath: path.join(pdfsDir, "gone.jpg") }];
+        // The render that records the decline. Measured after this point.
+        await ensureFreshPdf(5);
+        vi.mocked(generatePdf).mockClear();
+      },
+    },
+    {
+      name: "the report's document cannot be loaded",
+      renders: false,
+      setUp: () => {
+        fs.writeFileSync(storedPath, "%PDF stale");
+        store = {
+          pdfPath: storedPath,
+          pdfRevision: 3,
+          pdfLayoutVersion: PDF_LAYOUT_VERSION,
+          pdfProjectName: documentProjectName,
+          revision: 4,
+          projectName: "Perry's - Katy",
+        };
+        documentRevision = 4;
+        documentExists = false;
+      },
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(`yields exactly when a render would happen: ${testCase.name}`, async () => {
+      reset();
+      await testCase.setUp();
+      await ensureFreshPdf(5);
+      const rendered = vi.mocked(generatePdf).mock.calls.length > 0;
+
+      reset();
+      await testCase.setUp();
+      const result = await ensureFreshPdf(5, () => true);
+      const yielded = result === RENDER_YIELDED;
+
+      // Both halves asserted, not just their equality: a mutant that never
+      // renders and never yields would satisfy equality alone.
+      expect(rendered).toBe(testCase.renders);
+      expect(yielded).toBe(rendered);
+      // Nothing may be drawn on the pass that yielded, whatever it returned.
+      if (yielded) expect(generatePdf).not.toHaveBeenCalled();
+    });
+  }
+
+  it("does not yield when the hook says no render is in flight", async () => {
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+
+    const result = await ensureFreshPdf(5, () => false);
+
+    expect(result).toBe(storedPath);
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the row untouched when it yields", async () => {
+    // A yield must be indistinguishable from not having been called, because
+    // the sweeper retries the report a minute later and anything stamped here
+    // would describe a file that was never drawn.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+
+    const result = await ensureFreshPdf(5, () => true);
+
+    expect(result).toBe(RENDER_YIELDED);
+    expect(updates).toHaveLength(0);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF stale");
+    // No temporary file left beside the target either: the hook fires before
+    // anything is written, so the directory holds only the stored file.
+    expect(fs.readdirSync(pdfsDir)).toEqual([path.basename(storedPath)]);
+  });
+
+  it("does not yield while waiting for somebody else's render of the same report", async () => {
+    // The fourth case a predicate gets wrong, and the one that needs two
+    // overlapping callers to stage. The waiter starts no render of its own: it
+    // waits, re-reads, and finds the file another request just made fresh. A
+    // predicate consulted before the wait would have yielded here and left the
+    // report undelivered for a minute for no reason.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+
+    let releaseRender = () => {};
+    renderGate = new Promise<void>((resolve) => {
+      releaseRender = resolve;
+    });
+
+    const personsDownload = ensureFreshPdf(5);
+    // The hook answers true throughout, because a render really is in flight.
+    const delivery = ensureFreshPdf(5, () => isRenderInFlight());
+    releaseRender();
+
+    expect(await personsDownload).toBe(storedPath);
+    expect(await delivery).toBe(storedPath);
+    // One render for two callers, and the second one never yielded.
+    expect(generatePdf).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the hook again for a second attempt rather than trusting the first answer", async () => {
+    // The hook is a function rather than a boolean precisely so that a render
+    // finishing between two attempts is observed. Sampling it once and reusing
+    // the value is the mutation this kills.
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
+
+    let asked = 0;
+    const result = await ensureFreshPdf(5, () => {
+      asked += 1;
+      return false;
+    });
+
+    expect(result).toBe(storedPath);
+    expect(asked).toBeGreaterThan(0);
   });
 });

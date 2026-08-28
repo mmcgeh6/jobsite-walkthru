@@ -80,7 +80,11 @@ import { logger } from "./logger";
  * becomes constant there, and a Postgres advisory lock held across the render,
  * the rename AND the update is the fix for both problems at once.
  */
-const inFlight = new Map<number, Promise<string | null>>();
+// The value type carries the yield sentinel because a timer-driven caller can
+// register an attempt that stands aside instead of rendering. A waiter never
+// adopts this promise's VALUE, only its settlement (see the loop below), so a
+// yielded entry costs a waiter one microtask and nothing else.
+const inFlight = new Map<number, Promise<EnsureFreshPdfOutcome>>();
 
 /**
  * How many times ensureFreshPdf will re-evaluate before giving up and serving
@@ -175,6 +179,26 @@ async function withRenderSlot<T>(work: () => Promise<T>): Promise<T> {
  * deployment where this genuinely starves is one where PDF rendering is the
  * bottleneck, and that is a different problem with a different fix.
  */
+/**
+ * What a caller gets back when it asked to stand aside and a render was needed.
+ *
+ * A symbol rather than null or a thrown error, and both alternatives were
+ * considered. `null` already means "there is nothing servable here", which the
+ * download route turns into a 404; conflating the two would answer a person's
+ * download with a missing report because a timer happened to be running. A
+ * throw would be swallowed by the stale-file fallback in `renderOnce`, which
+ * exists to keep a download working when a render fails, and a yield is not a
+ * failure.
+ */
+export const RENDER_YIELDED: unique symbol = Symbol("render yielded");
+
+/**
+ * Everything `ensureFreshPdf` can answer. The sentinel is only reachable by a
+ * caller that passed a yield hook, which the overloads below make a type error
+ * to ignore for one that did not.
+ */
+export type EnsureFreshPdfOutcome = string | null | typeof RENDER_YIELDED;
+
 export function isRenderInFlight(): boolean {
   return activeRenders > 0 || renderQueue.length > 0;
 }
@@ -375,7 +399,8 @@ function declineKey(state: ReportPdfState): string {
 async function regenerate(
   reportId: number,
   state: ReportPdfState,
-): Promise<string | null> {
+  yieldIfRendering?: () => boolean,
+): Promise<EnsureFreshPdfOutcome> {
   // Keep writing to the path already recorded. Recomputing it would move the
   // file every time someone renames a jobsite, leaving the old one orphaned on
   // a 10GB disk with nothing referencing it. The pretty name a browser saves
@@ -462,6 +487,30 @@ async function regenerate(
       // is the one being rethrown, or the decision already taken above it.
     }
   };
+
+  // THE YIELD, and this is the only place it can be correct.
+  //
+  // A caller that renders on a timer has to stand aside for one that a person
+  // is waiting on, because pdfkit is an uninterrupted synchronous block on the
+  // loop that also answers the health check. What it must NOT do is stand aside
+  // for a render that was never going to happen: every exit above this line
+  // returns without drawing anything, and the one that matters most is the
+  // cheap `isFresh` path at the top of `ensureFreshPdf`, which is the state the
+  // Dropbox sweeper finds a report in almost every time it delivers one.
+  //
+  // ASKED HERE RATHER THAN BY THE CALLER, and that is the whole design. A
+  // caller-side predicate can only be `!isFresh`, which is an upper bound: it
+  // is also true for a memoized decline, for a waiter on somebody else's
+  // render, and for a report whose document will not load, none of which draws
+  // anything. It is also read at a different moment from the render it
+  // predicts, so an edit landing in between puts the timer's render into the
+  // slot queue it was trying to keep clear. Two independent reviews rejected
+  // that shape. Here the question is synchronous and adjacent to the
+  // acquisition, so there is no window and no prediction.
+  //
+  // Nothing has been written at this point: `tempPath` is only a name until
+  // `generatePdf` opens it, so a yield leaves the directory exactly as it was.
+  if (yieldIfRendering?.()) return RENDER_YIELDED;
 
   let outcome: RenderOutcome;
   try {
@@ -617,7 +666,10 @@ async function regenerate(
  * Split out of ensureFreshPdf so the promise stored in the in-flight map is
  * exactly the unit of work a waiter needs to wait for.
  */
-async function renderOnce(reportId: number): Promise<string | null> {
+async function renderOnce(
+  reportId: number,
+  yieldIfRendering?: () => boolean,
+): Promise<EnsureFreshPdfOutcome> {
   // Re-read before rendering. Between the caller's check and getting here,
   // another request may have finished the very render this one was about to
   // start, and rendering again would be pure waste on a request a PM is
@@ -627,7 +679,7 @@ async function renderOnce(reportId: number): Promise<string | null> {
   if (isFresh(current)) return current.pdfPath;
 
   try {
-    return await regenerate(reportId, current);
+    return await regenerate(reportId, current, yieldIfRendering);
   } catch (err) {
     // Falling back to the stale file, on purpose.
     //
@@ -683,7 +735,24 @@ async function renderOnce(reportId: number): Promise<string | null> {
  * Epic 6 should call this before pushing a report to Dropbox, for the same
  * reason the download route does.
  */
-export async function ensureFreshPdf(reportId: number): Promise<string | null> {
+export async function ensureFreshPdf(reportId: number): Promise<string | null>;
+/**
+ * The same function, for a caller that renders on a timer nobody is waiting on.
+ *
+ * `yieldIfRendering` is asked at the render boundary and nowhere else, so the
+ * answer costs nothing on the path that serves a file already on disk. See the
+ * call site in `regenerate` for why the question lives there rather than here.
+ * The hook is a function rather than a boolean deliberately: it is asked again
+ * on each attempt, so a render that finishes in between is observed.
+ */
+export async function ensureFreshPdf(
+  reportId: number,
+  yieldIfRendering: () => boolean,
+): Promise<EnsureFreshPdfOutcome>;
+export async function ensureFreshPdf(
+  reportId: number,
+  yieldIfRendering?: () => boolean,
+): Promise<EnsureFreshPdfOutcome> {
   for (let attempt = 0; attempt < MAX_RENDER_ATTEMPTS; attempt++) {
     const state = await readPdfState(reportId);
     if (!state) return null;
@@ -719,8 +788,8 @@ export async function ensureFreshPdf(reportId: number): Promise<string | null> {
     // Declared first so the finally callback can compare against it. It only
     // ever runs after this assignment, since the callback is queued when the
     // render settles.
-    let tracked: Promise<string | null>;
-    tracked = renderOnce(reportId).finally(() => {
+    let tracked: Promise<EnsureFreshPdfOutcome>;
+    tracked = renderOnce(reportId, yieldIfRendering).finally(() => {
       // Guarded rather than an unconditional delete: clearing the map without
       // checking could remove a newer entry. It also has to happen BEFORE
       // `tracked` settles, which .finally guarantees, so a waiter that resumes
