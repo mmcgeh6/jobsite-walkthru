@@ -40,6 +40,7 @@ const PM_USERS: ReadonlyArray<{ name: string; email: string }> = [
   { name: "Trevor Brown", email: "tbrown@tmeco.com" },
   { name: "Chris Brown", email: "cbrown@tmeco.com" },
   { name: "Justin Eli", email: "jeli@tmeco.com" },
+  { name: "Mario Ruvalcaba", email: "mario@tmeco.com" },
   { name: "Alim Branham", email: "abranham@tmeco.com" },
 ];
 

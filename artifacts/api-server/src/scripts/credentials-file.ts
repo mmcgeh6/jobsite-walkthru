@@ -42,8 +42,44 @@ import fs from "fs";
 import path from "path";
 
 /**
- * A readable, high-entropy temporary password (~72 bits: 9 random bytes in
- * base64url = 12 characters).
+ * The alphabet a temporary password is drawn from: lower case letters and
+ * digits with every confusable pair removed. `l`, `o`, `0` and `1` are gone, so
+ * no character here can be misread as another character here, and there is no
+ * upper case, so nobody has to find the shift key.
+ *
+ * That matters because of who types one. These passwords are read off a message
+ * and typed into a phone on a job site by somebody logging in for the first
+ * time, and the login route counts failures per address and answers 429 at ten
+ * of them for the remainder of a fifteen minute window. Nothing clears that
+ * early. A password containing `l` next to `I` is therefore not a cosmetic
+ * problem: it is the most likely way a new account meets a lockout on its
+ * first day.
+ *
+ * **Its length being exactly 32 is load-bearing, twice.** 256 is a whole
+ * multiple of 32, so `byte % 32` reaches every character equally often and the
+ * generator needs neither a modulo-bias correction nor rejection sampling. And
+ * 32 is a power of two, so each character carries exactly five bits and the
+ * entropy of a password is its length times five, with no rounding to argue
+ * about. Adding or removing one character breaks both properties at once, which
+ * is why the tests assert them rather than assert this string.
+ */
+export const TEMP_PASSWORD_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
+
+/**
+ * Chosen against the entropy this replaced, not against a round number.
+ *
+ * The previous generator was `randomBytes(9).toString("base64url")`: 12
+ * characters over a 64 character alphabet, so 72 bits. Dropping to a 32
+ * character alphabet costs one bit per character, and the length rises from 12
+ * to 15 to more than pay that back: 15 x 5 = 75 bits. The password got easier
+ * to type and harder to guess at the same time, and the test computes both
+ * sides rather than restating either, so shortening this without widening the
+ * alphabet fails.
+ */
+export const TEMP_PASSWORD_LENGTH = 15;
+
+/**
+ * A temporary password: high entropy, unambiguous, and typable one-handed.
  *
  * Lives here rather than in each script because both need the SAME shape — one
  * set of hand-over instructions has to cover a seeded account and a reset one —
@@ -51,7 +87,12 @@ import path from "path";
  * while only one of them had a test.
  */
 export function generateTempPassword(): string {
-  return randomBytes(9).toString("base64url");
+  const bytes = randomBytes(TEMP_PASSWORD_LENGTH);
+  let password = "";
+  for (const byte of bytes) {
+    password += TEMP_PASSWORD_ALPHABET[byte % TEMP_PASSWORD_ALPHABET.length];
+  }
+  return password;
 }
 
 const HEADER =

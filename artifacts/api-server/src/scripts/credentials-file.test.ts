@@ -2,7 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { appendCredential } from "./credentials-file";
+import {
+  appendCredential,
+  generateTempPassword,
+  TEMP_PASSWORD_ALPHABET,
+  TEMP_PASSWORD_LENGTH,
+} from "./credentials-file";
 
 // These assertions exist because a mutation run proved the previous
 // hand-copied version was unguarded: flipping both `0o600` literals to `0o644`
@@ -120,5 +125,88 @@ describe("appendCredential", () => {
     const missing = path.join(dir, "no-such-dir", "creds.txt");
 
     expect(() => appendCredential(missing, "a@tmeco.com", "pw")).toThrow();
+  });
+});
+
+// Nothing pinned `generateTempPassword` at all before this block: not its
+// length, not its alphabet, not the entropy its own docblock claimed. It is the
+// function that decides what seven people type into a phone to get in for the
+// first time, and it was the only unguarded thing in a file whose every other
+// behaviour was written down twice.
+//
+// Every assertion below is computed from the exported alphabet and length
+// rather than restating them. A test reading `toBe(15)` would die with the very
+// edit that shortens the password, and pass again once someone updated it to
+// match, which is the opposite of a guard.
+describe("generateTempPassword", () => {
+  it("carries at least the entropy of the base64url password it replaced", () => {
+    // What it replaced: `randomBytes(9).toString("base64url")`, so nine bytes
+    // of randomness. Written as the calculation rather than as 72, so the
+    // comparison stays honest if either side is ever revisited.
+    const replacedBits = 9 * 8;
+
+    const bits =
+      Math.log2(TEMP_PASSWORD_ALPHABET.length) * TEMP_PASSWORD_LENGTH;
+
+    expect(bits).toBeGreaterThanOrEqual(replacedBits);
+  });
+
+  it("maps a byte to a character without modulo bias", () => {
+    // The generator is a bare `byte % alphabet.length`. That is uniform only
+    // while the alphabet divides 256; at any other size the first characters
+    // come up more often and the entropy above is an overstatement rather than
+    // a measurement.
+    expect(256 % TEMP_PASSWORD_ALPHABET.length).toBe(0);
+  });
+
+  it("holds no character twice, so the alphabet is as large as it counts", () => {
+    // Both the bias check and the entropy calculation read `.length`. A
+    // duplicated character keeps that number and silently shrinks the real
+    // alphabet, so it would weaken the password while passing both.
+    expect(new Set(TEMP_PASSWORD_ALPHABET).size).toBe(
+      TEMP_PASSWORD_ALPHABET.length,
+    );
+  });
+
+  it("excludes every pair a person reading a password can confuse", () => {
+    for (const confusable of ["l", "I", "1", "o", "O", "0"]) {
+      expect(TEMP_PASSWORD_ALPHABET).not.toContain(confusable);
+    }
+  });
+
+  it("needs no shift key, because it is typed on a phone", () => {
+    expect(TEMP_PASSWORD_ALPHABET).toBe(TEMP_PASSWORD_ALPHABET.toLowerCase());
+  });
+
+  it("draws only from the alphabet, at the stated length", () => {
+    for (let i = 0; i < 200; i += 1) {
+      const password = generateTempPassword();
+
+      expect(password).toHaveLength(TEMP_PASSWORD_LENGTH);
+      for (const character of password) {
+        expect(TEMP_PASSWORD_ALPHABET).toContain(character);
+      }
+    }
+  });
+
+  it("reaches every character, so no part of the alphabet is unreachable", () => {
+    // An off-by-one in the index arithmetic leaves one character unreachable,
+    // which the length and membership checks above cannot see. Over this many
+    // draws the chance of missing a reachable character is far below the chance
+    // of the machine failing, so a red here is the code rather than the dice.
+    const seen = new Set<string>();
+    for (let i = 0; i < 2000; i += 1) {
+      for (const character of generateTempPassword()) seen.add(character);
+    }
+
+    expect(seen.size).toBe(TEMP_PASSWORD_ALPHABET.length);
+  });
+
+  it("does not hand two accounts the same password", () => {
+    const passwords = new Set(
+      Array.from({ length: 500 }, () => generateTempPassword()),
+    );
+
+    expect(passwords.size).toBe(500);
   });
 });
