@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import type { Mock } from "vitest";
+import { randomBytes } from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -8,6 +10,23 @@ import {
   TEMP_PASSWORD_ALPHABET,
   TEMP_PASSWORD_LENGTH,
 } from "./credentials-file";
+
+// The generator's own module imports `randomBytes` as a binding, so the only
+// way to watch what it draws is to replace the module it comes from. The real
+// implementation is kept underneath: every test that does not stub a return
+// value is still running against the actual CSPRNG.
+vi.mock("crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("crypto")>();
+  return { ...actual, randomBytes: vi.fn(actual.randomBytes) };
+});
+
+// `randomBytes` is overloaded, and the callback overload is the one type
+// inference lands on, so the mock's return type comes out `void`. The generator
+// only ever calls the synchronous form; this names that rather than sprinkling
+// casts at each use.
+const randomBytesMock = randomBytes as unknown as Mock<
+  (size: number) => Buffer
+>;
 
 // These assertions exist because a mutation run proved the previous
 // hand-copied version was unguarded: flipping both `0o600` literals to `0o644`
@@ -168,7 +187,7 @@ describe("generateTempPassword", () => {
     );
   });
 
-  it("excludes every pair a person reading a password can confuse", () => {
+  it("excludes the characters that collide in a typed lower case string", () => {
     for (const confusable of ["l", "I", "1", "o", "O", "0"]) {
       expect(TEMP_PASSWORD_ALPHABET).not.toContain(confusable);
     }
@@ -202,7 +221,55 @@ describe("generateTempPassword", () => {
     expect(seen.size).toBe(TEMP_PASSWORD_ALPHABET.length);
   });
 
-  it("does not hand two accounts the same password", () => {
+  // BOTH reviewers of this change arrived at the same hole independently, which
+  // is the strongest signal this repository has: every assertion above computes
+  // entropy from the two exported constants and none of them watches the
+  // generator draw anything. Three mutations that keep the length and the
+  // alphabet intact while destroying the randomness underneath survived the
+  // whole file: four bytes cycled over fifteen characters (32 bits), eight
+  // bytes padded out to fifteen (40 bits), and `Math.random` in place of the
+  // CSPRNG. The 75-bit claim was arithmetic on constants, not a measurement.
+  //
+  // These two make it a measurement. The first pins WHERE the randomness comes
+  // from and HOW MUCH is consumed; the second pins that the mapping from a byte
+  // to a character is the uniform one the bit count assumes.
+  it("draws one CSPRNG byte per character, and nothing else", () => {
+    randomBytesMock.mockClear();
+
+    generateTempPassword();
+
+    expect(randomBytesMock).toHaveBeenCalledTimes(1);
+    expect(randomBytesMock).toHaveBeenCalledWith(TEMP_PASSWORD_LENGTH);
+  });
+
+  it("spreads all 256 byte values evenly, so a character really is five bits", () => {
+    // Feeding every byte value through the real mapping is the whole proof: if
+    // each of the 32 characters comes back exactly eight times, the mapping is
+    // uniform, min-entropy equals the arithmetic above, and the divisibility
+    // check two tests up is describing something true rather than something
+    // merely stated.
+    randomBytesMock.mockReturnValueOnce(
+      Buffer.from(Array.from({ length: 256 }, (_unused, byte) => byte)),
+    );
+
+    const counts = new Map<string, number>();
+    for (const character of generateTempPassword()) {
+      counts.set(character, (counts.get(character) ?? 0) + 1);
+    }
+
+    expect(counts.size).toBe(TEMP_PASSWORD_ALPHABET.length);
+    expect([...counts.values()]).toEqual(
+      Array<number>(TEMP_PASSWORD_ALPHABET.length).fill(
+        256 / TEMP_PASSWORD_ALPHABET.length,
+      ),
+    );
+  });
+
+  // Named for what it kills rather than for entropy. 500 draws distinguish a
+  // constant or a counter from a random generator; they say nothing about 75
+  // bits, and no achievable sample size would. The entropy claim is carried by
+  // the two tests above, which watch what the generator actually draws.
+  it("is not a constant or a counter dressed up as a generator", () => {
     const passwords = new Set(
       Array.from({ length: 500 }, () => generateTempPassword()),
     );

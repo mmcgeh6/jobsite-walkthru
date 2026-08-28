@@ -43,17 +43,27 @@ import path from "path";
 
 /**
  * The alphabet a temporary password is drawn from: lower case letters and
- * digits with every confusable pair removed. `l`, `o`, `0` and `1` are gone, so
- * no character here can be misread as another character here, and there is no
- * upper case, so nobody has to find the shift key.
+ * digits, with the characters that collide when somebody copies a typed string
+ * removed. No `l`, no `1`, no `o`, no `0`, and no upper case at all, so nobody
+ * has to find the shift key and no `I` or `O` can exist to be confused with
+ * them in the first place.
+ *
+ * That is a narrower claim than "no two glyphs resemble each other", and the
+ * narrower claim is the true one. `2` beside `z` and `5` beside `s` are still
+ * here. Removing those and their like takes the alphabet to twenty-seven
+ * characters, which costs the divisibility property below and buys protection
+ * against a much weaker confusion than `l` beside `1`. The trade was made
+ * deliberately in favour of keeping the mapping unbiased.
  *
  * That matters because of who types one. These passwords are read off a message
  * and typed into a phone on a job site by somebody logging in for the first
  * time, and the login route counts failures per address and answers 429 at ten
- * of them for the remainder of a fifteen minute window. Nothing clears that
- * early. A password containing `l` next to `I` is therefore not a cosmetic
- * problem: it is the most likely way a new account meets a lockout on its
- * first day.
+ * of them for the remainder of a fifteen minute window opened by the FIRST
+ * failure. Nothing in the request path clears it early. A restart does, because
+ * the counter is a plain map in one process, which is worth knowing before
+ * telling somebody to wait. A password containing `l` next to `1` is therefore
+ * not a cosmetic problem: it is the most likely way a new account meets a
+ * lockout on its first day.
  *
  * **Its length being exactly 32 is load-bearing, twice.** 256 is a whole
  * multiple of 32, so `byte % 32` reaches every character equally often and the
@@ -98,7 +108,9 @@ export function generateTempPassword(): string {
 const HEADER =
   "# Temporary passwords — distribute out of band, then delete this file.\n" +
   "# Format: <ISO timestamp>  <email>  <password>. The LAST line for an\n" +
-  "# address is the live one; earlier lines are superseded or rolled back.\n";
+  "# address is the live one; earlier lines are superseded or rolled back.\n" +
+  "# That ordering holds WITHIN this file only. Seeding and resetting write to\n" +
+  "# different files, so an address can have a newer line in the other one.\n";
 
 /**
  * Append one credential. Returns the timestamp it was stamped with, so the

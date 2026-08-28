@@ -31,6 +31,11 @@
  * and the target database are printed BEFORE the change, not after it, and a
  * non-interactive run has to pass `--yes` to say it meant it.
  *
+ * `--yes` suppresses the ANSWER and not the QUESTION: the prompt, name and all,
+ * is still written to stderr before anything is touched. It used to suppress
+ * both, which left a scripted batch with no record of who it actually hit until
+ * after it had hit them.
+ *
  * WHY SESSIONS ARE DELETED
  *
  * A password change that leaves live cookies working is not a password change;
@@ -51,13 +56,12 @@
  * written INSIDE the transaction, before it commits, and a failed write throws
  * and rolls the change back, leaving the OLD password working.
  *
- * `seed-users.ts` orders the two the other way round, and the difference is the
- * durability boundary rather than the call order: there the INSERT is already
- * committed when it appends, and it compensates with a DELETE if the append
- * fails; here the UPDATE is still uncommitted, so the abort is the database's
- * rather than ours. The worst cases differ, which is why the orderings do: there,
- * a lost credential means an account nobody can use yet; here, it means an
- * account someone is already using is now bricked.
+ * `seed-users.ts` now does the same thing for the same reason, and it did not
+ * always: it used to insert, commit, and compensate with a DELETE only if the
+ * append threw, which left an interruption between the two statements able to
+ * create an account whose password existed nowhere. Both scripts write the
+ * credential inside the transaction now, so in both the database is what aborts
+ * the pair, and neither depends on its own error handling running.
  *
  * The residual failure this does NOT remove: the append can succeed and the
  * COMMIT still fail (connection drop, deadlock, the container recycled). The
@@ -82,6 +86,7 @@ import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
 import { isMainModule } from "../lib/is-main-module";
 import { appendCredential, generateTempPassword } from "./credentials-file";
+import { describeTarget } from "./database-target";
 
 const CREDENTIALS_FILE = path.join(
   process.cwd(),
@@ -129,25 +134,6 @@ export interface ResetDeps {
  */
 export function normaliseEmail(raw: string): string {
   return raw.trim().toLowerCase();
-}
-
-/**
- * Which database this is about to write to, with the credentials stripped.
- *
- * Returns the placeholder unless the URL has a real authority component. That is
- * not defensive padding: `new URL("postgresql:user:pw@host/db")` (a scheme with
- * no `//`) parses as an opaque path, leaving `host` empty and putting the
- * PASSWORD in `pathname`, so returning `${host}${pathname}` would print the
- * database password to stdout, which on Render is captured into log aggregation.
- */
-export function describeTarget(databaseUrl: string | undefined): string {
-  try {
-    const url = new URL(databaseUrl ?? "");
-    if (!url.host) return "(unparseable DATABASE_URL)";
-    return `${url.host}${url.pathname}`;
-  } catch {
-    return "(unparseable DATABASE_URL)";
-  }
 }
 
 /** The whole decision. Returns what happened; never prints, never exits. */
@@ -263,14 +249,43 @@ const liveDeps: ResetDeps = {
   },
 };
 
+/**
+ * The `--yes` stand-in for the operator's answer.
+ *
+ * It suppresses the ANSWER, never the QUESTION. `resetPassword` builds a prompt
+ * carrying the resolved account name, and that name is the only thing between a
+ * one-character slip and a different real person: this roster holds `rvera@`
+ * beside `mrivera@` and `cbrown@` beside `tbrown@`, so a typo resolves cleanly
+ * to somebody else and nothing downstream can tell. A previous version returned
+ * `true` and printed nothing, which put the only mention of who was hit in the
+ * SUCCESS line, after the irreversible part, which is the one place it is no
+ * use. A scripted batch now scrolls the names past the operator while it works.
+ *
+ * Exported so that is a testable claim. It is behaviour whose entire effect is
+ * a line of output, and both paths reset the password either way, so nothing
+ * about the outcome can see whether this printed.
+ */
+export function autoApprove(prompt: string): boolean {
+  console.error(`\n${prompt}\nApproved by --yes.`);
+  return true;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const assumeYes = args.includes("--yes");
   const rawEmail = args.find((a) => !a.startsWith("--"));
   const target = describeTarget(process.env.DATABASE_URL);
 
+  // `--yes` skips the ANSWER, never the QUESTION. The prompt carries the
+  // resolved account name, and that name is the only thing standing between a
+  // one-character slip and a different real person: this roster holds `rvera@`
+  // beside `mrivera@` and `cbrown@` beside `tbrown@`, so a typo resolves
+  // cleanly to somebody else and nothing downstream can tell. Printing it only
+  // in the success line, as this did, put it after the irreversible part, which
+  // is the one place it is no use. A batch run now scrolls the names past the
+  // operator while it works.
   const deps: ResetDeps = assumeYes
-    ? { ...liveDeps, confirm: () => true }
+    ? { ...liveDeps, confirm: autoApprove }
     : liveDeps;
 
   // Printed before anything is resolved or changed. The header calls running
