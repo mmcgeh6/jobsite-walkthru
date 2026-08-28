@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Mock } from "vitest";
+import { hashPassword, verifyPassword } from "../lib/auth";
 import { randomBytes } from "crypto";
 import fs from "fs";
 import os from "os";
@@ -275,5 +276,43 @@ describe("generateTempPassword", () => {
     );
 
     expect(passwords.size).toBe(500);
+  });
+});
+
+// The seam between the two halves of this change. Everything above proves the
+// generator produces what it claims; these prove the login route can actually
+// take it. There is no staging on this project and no local database here, so
+// this is the furthest an automated check reaches: the real hash and the real
+// compare, which is what `routes/auth.ts` calls, with only the driver missing.
+describe("a generated password against the code that has to accept it", () => {
+  it("survives the real hash and compare, and a near miss does not", () => {
+    const password = generateTempPassword();
+
+    return hashPassword(password).then(async (hash) => {
+      await expect(verifyPassword(password, hash)).resolves.toBe(true);
+
+      // One character different, same length, same alphabet. Without this the
+      // test passes against a compare that returns true for anything.
+      const wrong =
+        TEMP_PASSWORD_ALPHABET[
+          (TEMP_PASSWORD_ALPHABET.indexOf(password[0]) + 1) %
+            TEMP_PASSWORD_ALPHABET.length
+        ] + password.slice(1);
+      await expect(verifyPassword(wrong, hash)).resolves.toBe(false);
+    });
+  });
+
+  it("fits inside bcrypt's 72-byte input, with room that is not luck", () => {
+    // bcrypt SILENTLY ignores input past 72 bytes. At fifteen ASCII characters
+    // that is not close, and the reason to assert it anyway is that neither
+    // half of the calculation is obviously safe on its own: a future alphabet
+    // carrying any non-ASCII character makes a character cost more than a byte,
+    // and nothing else here would notice. Two passwords differing only after
+    // byte 72 would verify each other, which is a silent authentication defect
+    // rather than a failed login.
+    const password = generateTempPassword();
+
+    expect(Buffer.byteLength(password, "utf8")).toBe(password.length);
+    expect(Buffer.byteLength(password, "utf8")).toBeLessThanOrEqual(72);
   });
 });

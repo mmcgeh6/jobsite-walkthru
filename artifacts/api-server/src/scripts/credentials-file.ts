@@ -105,11 +105,25 @@ export function generateTempPassword(): string {
   return password;
 }
 
+/**
+ * Written once per file, and worth getting exactly right: it is what an
+ * operator reads days later, with none of the script's output in front of them.
+ *
+ * The line about an attempt rather than an outcome is the one that matters.
+ * Both callers append INSIDE their transaction, before it commits, because the
+ * failure worth preventing is a committed password change whose plaintext
+ * nobody recorded. The cost of that ordering is the mirror image: a line can
+ * survive a change that rolled back. The scripts say so when it happens, and
+ * this says so when they are not there to.
+ */
 const HEADER =
   "# Temporary passwords — distribute out of band, then delete this file.\n" +
-  "# Format: <ISO timestamp>  <email>  <password>. The LAST line for an\n" +
-  "# address is the live one; earlier lines are superseded or rolled back.\n" +
-  "# That ordering holds WITHIN this file only. Seeding and resetting write to\n" +
+  "# Format: <ISO timestamp>  <email>  <password>.\n" +
+  "# A line is written BEFORE its change commits, so it records an ATTEMPT.\n" +
+  "# Normally the last line for an address is the live password and earlier\n" +
+  "# ones are superseded; if that run failed, its line is dead and the run\n" +
+  "# said so at the time. A password refused on first use is the sign.\n" +
+  "# All of that holds WITHIN this file. Seeding and resetting write to\n" +
   "# different files, so an address can have a newer line in the other one.\n";
 
 /**
