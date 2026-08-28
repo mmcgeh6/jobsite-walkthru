@@ -134,7 +134,6 @@ interface Harness {
   };
   ensureFreshPdf: ReturnType<typeof vi.fn>;
   order: string[];
-  standAside: (reportId: number) => boolean;
 }
 
 function makeHarness(
@@ -271,7 +270,7 @@ function makeHarness(
     },
   };
 
-  return { deps, store, uploader, ensureFreshPdf, order, standAside };
+  return { deps, store, uploader, ensureFreshPdf, order };
 }
 
 describe("dropboxRelativePdfPath", () => {

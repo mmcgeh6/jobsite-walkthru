@@ -181,7 +181,16 @@ const { logger } = await import("./logger");
 const pdfsDir = path.join(tempDir, "uploads", "pdfs");
 const storedPath = path.join(pdfsDir, "report-5.pdf");
 
-beforeEach(() => {
+/**
+ * Every piece of state that outlives one test, in ONE place.
+ *
+ * Called by `beforeEach` and again, mid-test, by the differential table below,
+ * which runs each fixture twice. A second hand-rolled copy is how the two drift:
+ * the first version of that table dropped two statements from its own copy, and
+ * the next person adding module state has no reason to know a second reset
+ * exists two hundred lines further down.
+ */
+function resetModuleState(): void {
   // Module state that outlives one test, and every fixture here is report 5.
   // Without this a decline in one test answers the next test's first call.
   clearDeclinedRenderMemo();
@@ -201,6 +210,10 @@ beforeEach(() => {
     const full = path.join(pdfsDir, entry);
     if (fs.statSync(full).isFile()) fs.unlinkSync(full);
   }
+}
+
+beforeEach(() => {
+  resetModuleState();
 });
 
 afterAll(() => {
@@ -1207,22 +1220,20 @@ describe("yielding to a person's render, at the boundary and not by prediction",
   // measuring whether the hook fires, and asserts the two agree. A prediction
   // put back in place of the hook fails the memo row and the no-document row
   // without anyone having to think of them again.
-  const reset = () => {
-    clearDeclinedRenderMemo();
-    updates.length = 0;
-    renderTargets = [];
-    renderBehaviour = "ok";
-    renderGate = null;
-    extraOmissions = [];
-    documentRevision = 1;
-    documentExists = true;
-    documentFindings = [];
-    documentProjectName = "Perry's - Katy";
-    vi.mocked(generatePdf).mockClear();
-    for (const entry of fs.readdirSync(pdfsDir)) {
-      const full = path.join(pdfsDir, entry);
-      if (fs.statSync(full).isFile()) fs.unlinkSync(full);
-    }
+  const reset = resetModuleState;
+
+  /** The state four tests below share: the stored file is one revision behind. */
+  const stageOneRevisionBehind = () => {
+    fs.writeFileSync(storedPath, "%PDF stale");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 4,
+      projectName: "Perry's - Katy",
+    };
+    documentRevision = 4;
   };
 
   const cases: Array<{
@@ -1357,16 +1368,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
   }
 
   it("does not yield when the hook says no render is in flight", async () => {
-    fs.writeFileSync(storedPath, "%PDF stale");
-    store = {
-      pdfPath: storedPath,
-      pdfRevision: 3,
-      pdfLayoutVersion: PDF_LAYOUT_VERSION,
-      pdfProjectName: documentProjectName,
-      revision: 4,
-      projectName: "Perry's - Katy",
-    };
-    documentRevision = 4;
+    stageOneRevisionBehind();
 
     const result = await ensureFreshPdf(5, () => false);
 
@@ -1378,16 +1380,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
     // A yield must be indistinguishable from not having been called, because
     // the sweeper retries the report a minute later and anything stamped here
     // would describe a file that was never drawn.
-    fs.writeFileSync(storedPath, "%PDF stale");
-    store = {
-      pdfPath: storedPath,
-      pdfRevision: 3,
-      pdfLayoutVersion: PDF_LAYOUT_VERSION,
-      pdfProjectName: documentProjectName,
-      revision: 4,
-      projectName: "Perry's - Katy",
-    };
-    documentRevision = 4;
+    stageOneRevisionBehind();
 
     const result = await ensureFreshPdf(5, () => true);
 
@@ -1405,16 +1398,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
     // waits, re-reads, and finds the file another request just made fresh. A
     // predicate consulted before the wait would have yielded here and left the
     // report undelivered for a minute for no reason.
-    fs.writeFileSync(storedPath, "%PDF stale");
-    store = {
-      pdfPath: storedPath,
-      pdfRevision: 3,
-      pdfLayoutVersion: PDF_LAYOUT_VERSION,
-      pdfProjectName: documentProjectName,
-      revision: 4,
-      projectName: "Perry's - Katy",
-    };
-    documentRevision = 4;
+    stageOneRevisionBehind();
 
     let releaseRender = () => {};
     renderGate = new Promise<void>((resolve) => {
@@ -1432,28 +1416,44 @@ describe("yielding to a person's render, at the boundary and not by prediction",
     expect(generatePdf).toHaveBeenCalledTimes(1);
   });
 
-  it("asks the hook again for a second attempt rather than trusting the first answer", async () => {
-    // The hook is a function rather than a boolean precisely so that a render
-    // finishing between two attempts is observed. Sampling it once and reusing
-    // the value is the mutation this kills.
-    fs.writeFileSync(storedPath, "%PDF stale");
-    store = {
-      pdfPath: storedPath,
-      pdfRevision: 3,
-      pdfLayoutVersion: PDF_LAYOUT_VERSION,
-      pdfProjectName: documentProjectName,
-      revision: 4,
-      projectName: "Perry's - Katy",
+  it("honours the hook's answer on every call, rather than an answer captured once", async () => {
+    // WHAT THIS DOES NOT CLAIM, because the property does not exist. An earlier
+    // version of this test was named "asks the hook again for a second attempt"
+    // and asserted only that the hook was asked at all, which a version
+    // sampling it once and reusing the value passes: measured, that mutation
+    // survived all 45 tests here. The boundary is reached AT MOST ONCE per
+    // call by construction, since an attempt either stands aside and returns or
+    // renders and returns, so "asked again within a call" was never a real
+    // property and no test can pin it.
+    //
+    // What IS real, and what a boolean parameter would have lost: the answer is
+    // taken fresh on each call, so the same report can stand aside now and be
+    // delivered a minute later without anything being re-created.
+    let busy = false;
+    const staleAgain = (revision: number) => {
+      fs.writeFileSync(storedPath, "%PDF stale");
+      store = {
+        pdfPath: storedPath,
+        pdfRevision: revision - 1,
+        pdfLayoutVersion: PDF_LAYOUT_VERSION,
+        pdfProjectName: documentProjectName,
+        revision,
+        projectName: "Perry's - Katy",
+      };
+      documentRevision = revision;
     };
-    documentRevision = 4;
 
-    let asked = 0;
-    const result = await ensureFreshPdf(5, () => {
-      asked += 1;
-      return false;
-    });
+    staleAgain(4);
+    const delivered = await ensureFreshPdf(5, () => busy);
 
-    expect(result).toBe(storedPath);
-    expect(asked).toBeGreaterThan(0);
+    busy = true;
+    staleAgain(5);
+    const stoodAside = await ensureFreshPdf(5, () => busy);
+
+    expect(delivered).toBe(storedPath);
+    expect(stoodAside).toBe(RENDER_YIELDED);
+    // Both halves, so a mutant that always yields or never yields fails one of
+    // them rather than passing on the pair.
+    expect(generatePdf).toHaveBeenCalledTimes(1);
   });
 });
