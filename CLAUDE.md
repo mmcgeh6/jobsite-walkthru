@@ -49,24 +49,25 @@ required. The dev scripts export their own `PORT` regardless (from `API_PORT` /
 `WEB_PORT`), so a value in `.env` does not change what they listen on;
 `BASE_PATH` is only defaulted there, so a value in `.env` does take effect.
 
-| Command                                                      | What it does                                                                                   | Needs .env                                            |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `pnpm run typecheck`                                         | Typecheck libs (`tsc --build`) + all artifacts/scripts                                         | no                                                    |
-| `pnpm run test`                                              | Run vitest across every package that defines a test                                            | no                                                    |
-| `pnpm run build`                                             | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)    | no, but see below: `PORT` and `BASE_PATH` must be SET |
-| `pnpm run format:check`                                      | Prettier check (runs in CI; required to merge)                                                 | no                                                    |
-| `pnpm -w run format`                                         | Fix formatting. The `-w` is load-bearing, see the rule below                                   | no                                                    |
-| `./scripts/dev-api.sh`                                       | Build + run the API locally                                                                    | yes                                                   |
-| `./scripts/dev-web.sh`                                       | Run the Vite dev server                                                                        | yes                                                   |
-| `./scripts/db-push.sh`                                       | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                         | yes                                                   |
-| `./scripts/db-migrate.sh`                                    | `drizzle-kit migrate` — apply versioned SQL migrations                                         | yes                                                   |
-| `pnpm --filter @workspace/db run generate`                   | Generate a new SQL migration from schema changes                                               | yes (`drizzle.config.ts` reads `DATABASE_URL`)        |
-| `pnpm --filter @workspace/api-spec run codegen`              | Regenerate api-zod + api-client-react from openapi.yaml                                        | no                                                    |
-| `pnpm --filter @workspace/scripts run check:migrations`      | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)  | no                                                    |
-| `pnpm --filter @workspace/scripts run check:render-config`   | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)             | no                                                    |
-| `pnpm --filter @workspace/scripts run check:docs-hygiene`    | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file | no                                                    |
-| `pnpm --filter @workspace/scripts run check:deploy-workflow` | The deploy workflow's permission split: the job with the hosting key cannot write to the repo  | no                                                    |
-| `pnpm --filter @workspace/scripts run check:env-example`     | Every variable the product's own code reads has a line in `.env.example`                       | no                                                    |
+| Command                                                       | What it does                                                                                                                                                                              | Needs .env                                            |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `pnpm run typecheck`                                          | Typecheck libs (`tsc --build`) + all artifacts/scripts                                                                                                                                    | no                                                    |
+| `pnpm run test`                                               | Run vitest across every package that defines a test                                                                                                                                       | no                                                    |
+| `pnpm run build`                                              | Typecheck, then build every package (esbuild ESM bundle for the API, Vite for the frontend)                                                                                               | no, but see below: `PORT` and `BASE_PATH` must be SET |
+| `pnpm run format:check`                                       | Prettier check (runs in CI; required to merge)                                                                                                                                            | no                                                    |
+| `pnpm -w run format`                                          | Fix formatting. The `-w` is load-bearing, see the rule below                                                                                                                              | no                                                    |
+| `./scripts/dev-api.sh`                                        | Build + run the API locally                                                                                                                                                               | yes                                                   |
+| `./scripts/dev-web.sh`                                        | Run the Vite dev server                                                                                                                                                                   | yes                                                   |
+| `./scripts/db-push.sh`                                        | `drizzle-kit push` — diff schema into a live DB (fast local iteration)                                                                                                                    | yes                                                   |
+| `./scripts/db-migrate.sh`                                     | `drizzle-kit migrate` — apply versioned SQL migrations                                                                                                                                    | yes                                                   |
+| `pnpm --filter @workspace/db run generate`                    | Generate a new SQL migration from schema changes                                                                                                                                          | yes (`drizzle.config.ts` reads `DATABASE_URL`)        |
+| `pnpm --filter @workspace/api-spec run codegen`               | Regenerate api-zod + api-client-react from openapi.yaml                                                                                                                                   | no                                                    |
+| `pnpm --filter @workspace/scripts run check:migrations`       | Check migration order/immutability against `origin/main` (override with `MIGRATION_BASE_REF`)                                                                                             | no                                                    |
+| `pnpm --filter @workspace/scripts run check:render-config`    | Structural checks on `render.yaml` (route order, value ownership, deploy triggers)                                                                                                        | no                                                    |
+| `pnpm --filter @workspace/scripts run check:docs-hygiene`     | Machine-specific paths, dead relative links and authoring scaffolding, over every tracked file                                                                                            | no                                                    |
+| `pnpm --filter @workspace/scripts run check:deploy-workflow`  | The deploy workflow's permission split: the job with the hosting key cannot write to the repo                                                                                             | no                                                    |
+| `pnpm --filter @workspace/scripts run check:env-example`      | Every variable the product's own code reads has a line in `.env.example`                                                                                                                  | no                                                    |
+| `pnpm --filter @workspace/scripts run check:deploy-freshness` | Production serves the tip of `main`, or the gap is one the deploy filter skips. Runs on a schedule in `deploy-watch.yml`, deliberately NOT in `verify` (it asks a live system a question) | no                                                    |
 
 **Manual gates, not in CI.** Some checks cannot run under `pnpm run test`, each
 because it needs something deliberately absent from the repo. They are easy to
@@ -498,6 +499,16 @@ shipped.
   That filter is deliberately absent from `ci.yml`: `verify` is a required
   status check, and a required check skipped by a path filter never reports,
   which leaves the PR unmergeable rather than green.
+- **A merge can produce ZERO workflow runs, and something watches for that.**
+  It happened: one merge's push event was never delivered, so no CI, no Deploy,
+  and nothing red while production stayed behind. `deploy-watch.yml` runs on a
+  schedule (and on demand from the Actions tab) and fails when production is
+  not serving the tip of `main` for a gap the deploy filter would have deployed
+  for; a gap of only ignored paths stays green. It reads the filter from
+  `deploy.yml` itself, stands down while a Deploy run is in flight, and only
+  ever reports — the recovery is running the Deploy workflow by hand. The
+  checker's own header (`scripts/src/check-deploy-freshness.ts`) carries the
+  full contract, including its exit codes and test seams.
 
 **Migrations run before the new image goes live**, so every deploy has a window
 of a few minutes where the old code runs against the new schema. Prefer
