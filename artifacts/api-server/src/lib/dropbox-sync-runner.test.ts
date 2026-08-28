@@ -2957,6 +2957,38 @@ describe("the attempt bound", () => {
     expect(bound).toHaveLength(1);
   });
 
+  it("keeps a warning it fired on a tick that also ended by standing aside", async () => {
+    // THE ORDERING, which is separate from the rule. The bound branch sets the
+    // latch and then returns through the same exit that restores it, so an
+    // unconditional restore erases the warning this tick just fired and the
+    // next bounded tick repeats it. Reachable whenever every attempt does
+    // nothing and the last one stands aside. Found by review, and no earlier
+    // test reaches it: they stage a yield that never touches the bound, or a
+    // bound that never ends on a yield.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+      standAside: () => true,
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+
+    const first = await runDropboxSyncTick(h.deps);
+    const second = await runDropboxSyncTick(h.deps);
+
+    // Both ticks reached the bound AND ended by standing aside, which is the
+    // shape the ordering defect needs.
+    expect(first.kind).toBe("render-busy");
+    expect(second.kind).toBe("render-busy");
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
   it("clears the latch on a tick that stood aside and then delivered", async () => {
     // THE RULE IS ABOUT THE TICK, NOT THE ATTEMPT, and an earlier version got
     // that wrong. Restoring on every attempt that stood aside also restored it

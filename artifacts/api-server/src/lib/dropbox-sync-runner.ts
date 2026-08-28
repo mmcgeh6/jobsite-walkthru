@@ -715,7 +715,13 @@ export async function runDropboxSyncTick(
    * found it, and the earlier version's own comment admitted it as a residual.
    */
   const finish = (result: SyncTickResult): SyncTickResult => {
-    if (result.kind === "render-busy") {
+    // PUT BACK ONLY WHAT THE TOP OF THE TICK CLEARED, and never undo a warning
+    // this tick fired. The bound branch below sets the latch and then returns
+    // THROUGH HERE, so an unconditional write erases it on any tick whose last
+    // attempt stood aside, and the next tick that reaches the bound repeats the
+    // line. That is the volume the latch exists to prevent, arriving through
+    // the ordering rather than through the rule. Found by review.
+    if (result.kind === "render-busy" && !attemptBoundReported) {
       restoreBoundLatchOnYield(boundAlreadyReported);
     }
     return result;
