@@ -163,6 +163,19 @@ describe("the check that a failed report job holds no report", () => {
     expect(sql).toContain(`SET LOCAL lock_timeout = '5s';`);
   });
 
+  it("hands the timeout back, so a migration applied after it does not inherit one", () => {
+    const sql = statements();
+    // Every pending migration shares one transaction, so `SET LOCAL` outlives
+    // this file. A 0022 in the same release, or any fresh-database replay, would
+    // otherwise run its own DDL under a five second bound it never declared and
+    // fail naming the wrong file. The lock cannot be handed back the same way,
+    // which the migration says rather than works around.
+    const reset = sql.indexOf("SET LOCAL lock_timeout = DEFAULT;");
+    const add = sql.indexOf("ADD CONSTRAINT");
+    expect(reset).toBeGreaterThan(-1);
+    expect(reset).toBeGreaterThan(add);
+  });
+
   it("takes the table lock before the repair, so no row can slip between them", () => {
     const sql = statements();
     // The transaction is READ COMMITTED, so the repair and the constraint's

@@ -100,4 +100,20 @@ UPDATE "report_jobs"
 -- has no IF NOT EXISTS for ADD CONSTRAINT, so a second run raises 42710. drizzle
 -- never offers a file twice, so this only matters to a person recovering by
 -- hand: drop the constraint first, or run the UPDATE alone.
-ALTER TABLE "report_jobs" ADD CONSTRAINT "report_jobs_failed_holds_no_report" CHECK ("report_jobs"."status" <> 'failed' OR "report_jobs"."report_id" IS NULL);
+ALTER TABLE "report_jobs" ADD CONSTRAINT "report_jobs_failed_holds_no_report" CHECK ("report_jobs"."status" <> 'failed' OR "report_jobs"."report_id" IS NULL);--> statement-breakpoint
+-- HAND THE TIMEOUT BACK, because everything above shares a transaction with
+-- every migration applied after it in the same run.
+--
+-- The header names that side effect and then leaves it standing, which is the
+-- half worth closing: a 0022 merged into the same release, or any fresh-database
+-- replay, would run its own DDL under a 5 second bound it never declared and
+-- fail for a reason that names the wrong file. This repository ships on a weekly
+-- train, so two migrations in one run is the ordinary case rather than the odd
+-- one.
+--
+-- The LOCK cannot be handed back the same way: Postgres holds a table lock until
+-- COMMIT, full stop. That is left as it is rather than worked around. A later
+-- migration touching this table would have taken the lock anyway, and one
+-- touching another table does not care; what it must not inherit is a bound on
+-- how long it may wait.
+SET LOCAL lock_timeout = DEFAULT;

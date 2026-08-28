@@ -62,5 +62,4 @@ export const RESOURCE_BOUND_SQLSTATES_FOR_TESTS: ReadonlySet<string> =
  * different questions, and as three private loops they had already drifted into
  * two depth caps, one getter guard and one cycle guard between them.
  */
-export const MAX_CAUSE_DEPTH_FOR_TESTS_ALIAS = MAX_CAUSE_DEPTH_FOR_TESTS;
 export { MAX_CAUSE_DEPTH_FOR_TESTS };

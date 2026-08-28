@@ -52,11 +52,14 @@ describe("driverError", () => {
     });
   });
 
-  it("accepts nothing by default, rather than the first code it meets", () => {
-    // A caller that forgets to say what it is looking for gets null, which is
-    // every caller's conservative path. A permissive default would restore the
-    // stop-at-any-code behaviour above.
-    expect(driverError(wrapped(pgError(CHECK_VIOLATION)))).toBeNull();
+  it("REQUIRES the caller to say what it accepts", () => {
+    // Not a restatement of the type. A parameter with a default reports arity 1
+    // and one without reports 2, so this fails the moment somebody hands the
+    // argument a default to quiet a call site, which is the edit that would
+    // otherwise turn forgetting it into a call that silently matches nothing
+    // for ever. In the job runner that null means `throw err`, and the finalize
+    // catch it lands in leaves the row `running`.
+    expect(driverError.length).toBe(2);
   });
 
   it("returns a null constraint rather than failing when the field is absent", () => {

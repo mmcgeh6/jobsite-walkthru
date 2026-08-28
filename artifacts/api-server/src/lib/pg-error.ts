@@ -86,15 +86,18 @@ function readProp(
 /**
  * The first error in the chain whose `code` the caller accepts, or null.
  *
- * `accepts` defaults to accepting nothing, so a caller that forgets to say what
- * it is looking for gets null rather than the first coded link it happens to
- * meet. Silence is the safer default here: every caller's null path is already
- * the conservative one, and a permissive default would reintroduce exactly the
- * stop-at-any-code behaviour described above.
+ * `accepts` IS REQUIRED, and an earlier version made it optional with a default
+ * that accepted nothing. That was defended as the safe direction on the grounds
+ * that every caller's null path is conservative, and it is not: null in the job
+ * runner means `throw err`, which lands in the finalize catch that leaves the row
+ * `running`, disarms both disk reclaimers, pins a walkthrough on a 10GB disk and
+ * blocks the jobsite from being deleted. A default turns forgetting the argument
+ * into a call that silently matches nothing for ever; requiring it turns the same
+ * mistake into a compile error, and all three call sites already pass one.
  */
 export function driverError(
   err: unknown,
-  accepts: (code: string) => boolean = () => false,
+  accepts: (code: string) => boolean,
 ): { code: string; constraint: string | null } | null {
   let current: unknown = err;
   for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {

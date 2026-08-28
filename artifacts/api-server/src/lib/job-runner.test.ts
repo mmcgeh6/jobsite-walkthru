@@ -240,10 +240,21 @@ function job(overrides: Record<string, unknown> = {}) {
 function checkViolation(
   constraint: string = REPORT_JOB_FAILED_HOLDS_NO_REPORT,
   code: string = CHECK_VIOLATION,
+  /**
+   * A code on the WRAPPER, which is the shape that separates a walk asking the
+   * caller's question at each link from one that stops at the first coded link
+   * and judges it afterwards. Nothing else in this file, or at either of the
+   * other two call sites, ever put one there, so the property the walk was
+   * rewritten to have was unfalsifiable everywhere it is actually used.
+   */
+  wrapperCode?: string,
 ): Error {
   const wrapper = new Error(
     'Failed query: update "report_jobs" set "status" = $1',
   );
+  if (wrapperCode !== undefined) {
+    (wrapper as { code?: string }).code = wrapperCode;
+  }
   (wrapper as { cause?: unknown }).cause = Object.assign(
     new Error(
       `new row for relation "report_jobs" violates check constraint "${constraint}"`,
@@ -814,6 +825,45 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
       }),
       expect.stringContaining("past its own guard"),
     );
+  });
+
+  /**
+   * THE WALK'S OWN PROPERTY, driven through the runner rather than through the
+   * module that defines it.
+   *
+   * The recogniser has to find the refusal under a wrapper that carries a code
+   * of its own. A walk that stops at the first coded link would find
+   * `ECONNRESET`, reject it, and rethrow: the row is then left `running` by the
+   * finalize catch, which disarms both disk reclaimers and pins the walkthrough.
+   * Pinned at this call site because that is the layer somebody edits, and the
+   * property was measured unfalsifiable here before this existed.
+   */
+  it("finds the refusal under a wrapper carrying a code of its own", async () => {
+    const queued = job({ id: 30, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    returningQueue = [
+      [claimed],
+      checkViolation(
+        REPORT_JOB_FAILED_HOLDS_NO_REPORT,
+        CHECK_VIOLATION,
+        "ECONNRESET",
+      ),
+      [claimed],
+    ];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "succeeded")).toBeDefined();
+    expect(updates.filter((u) => u.values.status === "failed")).toHaveLength(1);
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
   });
 
   /**
