@@ -1,0 +1,61 @@
+name: Deploy watch
+
+# A merge to main once produced ZERO workflow runs: no CI, no Deploy, nothing
+# red to look at. The push event was never delivered, so nothing triggered BY
+# that event could have noticed, and production stayed on the previous commit in
+# silence. This watch runs on a schedule precisely so it shares no fate with the
+# push event; the manual trigger exists so a person can ask the question on
+# demand after a merge.
+#
+# What a RED run means, and what to do: production is not serving the tip of
+# main, and the gap contains files the deploy filter deploys for -- a deploy
+# either never fired or never finished. The recovery is running the Deploy
+# workflow by hand on main (its own file carries the runbook); it is a full
+# production deploy with its migration, which is why THIS workflow only ever
+# reports and never deploys.
+#
+# A gap made only of files the deploy filter ignores is a legitimate skip and
+# stays green: a watch that cries wolf on a docs-only merge gets ignored inside
+# a week. The check reads the filter from deploy.yml itself at the commit it
+# runs from, so the list is never duplicated here.
+#
+# GitHub disables cron workflows in repositories with no activity for 60 days;
+# this repository is active, and the manual trigger still works if that ever
+# happens. Four runs a day is the deliberate cadence: the failure this catches
+# is rare and the exposure it bounds is "production quietly behind", where hours
+# matter and minutes do not.
+
+on:
+  schedule:
+    - cron: "23 1,7,13,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-watch
+  cancel-in-progress: true
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # fetch-depth: 0 because the check resolves the deployed commit and walks
+      # its ancestry to the tip; a depth-1 clone cannot see either. The ref is
+      # pinned to main so a future trigger addition cannot point the comparison
+      # at a branch tip production was never meant to serve.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Production serves the tip of main, or the gap is one the deploy filter skips
+        run: pnpm --filter @workspace/scripts run check:deploy-freshness

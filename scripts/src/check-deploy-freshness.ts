@@ -1,0 +1,321 @@
+/**
+ * Answers one question from outside the push event: is production serving the
+ * tip of main, and if not, is the gap one the deploy filter would have skipped
+ * anyway?
+ *
+ * It exists because a merge to main once produced ZERO workflow runs: no CI, no
+ * Deploy, nothing red to look at. The push event was never delivered, so nothing
+ * keyed on that event could have noticed, and production stayed behind in
+ * silence. This check runs on a schedule (and on demand) precisely so it shares
+ * no fate with that event.
+ *
+ * What it deliberately does NOT do:
+ *
+ *   - It never duplicates the deploy filter. The list of paths a merge may touch
+ *     without deploying lives in ONE place, the deploy workflow's own
+ *     `paths-ignore`, and this check parses that live file at the commit it runs
+ *     from. A second copy of that list is the kind that disagrees within a
+ *     release.
+ *   - It never deploys, retries, or "fixes" anything. A red run here is a person's
+ *     cue; the recovery is running the Deploy workflow by hand on main, which its
+ *     own file documents. Redeploying automatically would change the client's
+ *     release path, which is not this check's decision to make.
+ *
+ * How it decides, in order:
+ *
+ *   1. Ask the API what commit it is serving (GET /api/version, which the host
+ *      answers with Cache-Control: no-store for exactly this use).
+ *   2. Serving the tip: fresh, exit 0.
+ *   3. Serving a commit this clone does not contain, or one that is not an
+ *      ancestor of the tip: exit 1. Both mean history moved in a way nothing
+ *      will ever deploy over on its own.
+ *   4. Serving an ancestor: diff the file names between the two commits and
+ *      classify each against the deploy filter. Every file ignored: a legitimate
+ *      skip, exit 0, because a check that cries wolf on a docs-only merge gets
+ *      ignored inside a week. Any file the filter would have deployed for:
+ *      production is behind, exit 1, naming the files.
+ *
+ * The aggregate diff is a conservative stand-in for the per-push evaluation
+ * GitHub performs: this check only runs its classification when production is
+ * NOT at the tip, and in that state the union of undeployed changes is exactly
+ * what a person needs judged.
+ *
+ * The pattern matcher refuses shapes it does not implement (exit 2, "nothing was
+ * checked") rather than guessing: a wrong guess in either direction is a silent
+ * misjudgement, and the filter's own file gains shapes over time. Supported are
+ * the shapes the filter uses: `*`, `**` and literal characters.
+ *
+ * Seams, both for the same reason MIGRATION_BASE_REF exists on the migration
+ * gate: what the process-level tests exercise is the wiring, not the network.
+ *   DEPLOY_FRESHNESS_DEPLOYED  a git ref to treat as the deployed commit,
+ *                              instead of asking the API.
+ *   DEPLOY_FRESHNESS_URL       the API origin to ask (default: the production
+ *                              API host).
+ *
+ * Exit codes, matching the directory's convention: 0 fresh or legitimately
+ * skipped, 1 production is behind or history diverged, 2 nothing was checked
+ * (unreachable API, unparseable filter, unsupported pattern shape).
+ */
+
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
+
+import { isMainModule } from "./is-main-module.js";
+
+const NAME = "check-deploy-freshness";
+
+const DEFAULT_API_ORIGIN = "https://tme-site-visit-api.onrender.com";
+
+/** A pattern shape the matcher does not implement. Refusal, never a guess. */
+export class UnsupportedPatternError extends Error {
+  constructor(pattern: string, reason: string) {
+    super(
+      `${NAME}: cannot judge paths against ${JSON.stringify(pattern)}: ${reason}. ` +
+        `Extend the matcher (and its tests) before relying on a run that read this filter.`,
+    );
+  }
+}
+
+/**
+ * Compile one `paths-ignore` entry to a regular expression over a repo-relative
+ * path, with the workflow filter's semantics: `*` matches anything except a
+ * slash, `**` matches anything including slashes, and a leading double-star
+ * followed by a slash also matches a path with no directory part at all.
+ * Everything else is literal. (The double-star-slash prefix is spelled out in
+ * words here because its literal spelling terminates a block comment.)
+ *
+ * Character classes, negation and brace expansion are refused rather than
+ * approximated: the deploy filter does not use them today, and a misreading
+ * here silently misjudges whether production is behind.
+ */
+export function compileIgnorePattern(pattern: string): RegExp {
+  if (pattern.startsWith("!")) {
+    throw new UnsupportedPatternError(
+      pattern,
+      "negated patterns re-include paths",
+    );
+  }
+  for (const ch of ["[", "]", "{", "}", "+(", "?("]) {
+    if (pattern.includes(ch)) {
+      throw new UnsupportedPatternError(
+        pattern,
+        `the ${JSON.stringify(ch)} syntax is not implemented`,
+      );
+    }
+  }
+  let out = "";
+  let i = 0;
+  if (pattern.startsWith("**/")) {
+    // Zero or more leading directories. The filter's own file carries both
+    // `**/*.md` and `*.md` because the root case has never been exercised
+    // against GitHub; matching the root here is the conservative reading, and
+    // the belt entry makes the two agree regardless.
+    out += "(?:.*/)?";
+    i = 3;
+  }
+  for (; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        out += ".*";
+        i += 1;
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += ch.replace(/[.+^$()|\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** The deploy workflow's own ignore list, read from its file, never copied. */
+export function readPathsIgnore(deployYamlText: string): string[] {
+  const doc = parse(deployYamlText) as {
+    on?: { push?: { "paths-ignore"?: unknown } };
+    true?: { push?: { "paths-ignore"?: unknown } };
+  };
+  // YAML 1.1 reads a bare `on:` key as the boolean true; both spellings are
+  // accepted here so a parser change cannot silently empty the list.
+  const push = doc.on?.push ?? doc.true?.push;
+  const ignore = push?.["paths-ignore"];
+  if (
+    !Array.isArray(ignore) ||
+    ignore.length === 0 ||
+    !ignore.every((p) => typeof p === "string")
+  ) {
+    throw new Error(
+      `${NAME}: the deploy workflow no longer carries a non-empty paths-ignore list; ` +
+        `this check reads that list to tell a legitimate skip from a missed deploy`,
+    );
+  }
+  return ignore;
+}
+
+/** Split changed files into those the deploy filter ignores and those it deploys for. */
+export function partitionByIgnore(
+  changedFiles: string[],
+  patterns: string[],
+): { ignored: string[]; deployable: string[] } {
+  const compiled = patterns.map(compileIgnorePattern);
+  const ignored: string[] = [];
+  const deployable: string[] = [];
+  for (const file of changedFiles) {
+    (compiled.some((re) => re.test(file)) ? ignored : deployable).push(file);
+  }
+  return { ignored, deployable };
+}
+
+function git(repoRoot: string, args: string[]): string {
+  // stderr captured, not inherited: the unknown-commit path throws on purpose,
+  // and git's own "fatal:" line ahead of this check's verdict reads like a
+  // second, different failure.
+  return execFileSync("git", args, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+async function fetchDeployedCommit(origin: string): Promise<string> {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const res = await fetch(`${origin}/api/version`, {
+        signal: AbortSignal.timeout(10_000),
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) {
+        lastError = `HTTP ${res.status}`;
+      } else {
+        const body = (await res.json()) as { commit?: unknown };
+        if (
+          typeof body.commit === "string" &&
+          /^[0-9a-f]{7,40}$/.test(body.commit)
+        ) {
+          return body.commit;
+        }
+        // "unknown" is the build stamp saying the host was misconfigured; any
+        // other shape is not a commit. Neither can be verified against git, and
+        // retrying will not change a build stamp.
+        throw new Error(
+          `${NAME}: the version endpoint answered ${JSON.stringify(body.commit)}, ` +
+            `which is not a commit, so freshness cannot be judged`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith(`${NAME}:`)) throw err;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 5_000));
+  }
+  throw new Error(
+    `${NAME}: could not read ${origin}/api/version after 3 attempts (${lastError})`,
+  );
+}
+
+async function main(): Promise<number> {
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../..",
+  );
+
+  const seam = process.env.DEPLOY_FRESHNESS_DEPLOYED;
+  let deployedRaw: string;
+  if (seam) {
+    deployedRaw = seam;
+  } else {
+    deployedRaw = await fetchDeployedCommit(
+      process.env.DEPLOY_FRESHNESS_URL || DEFAULT_API_ORIGIN,
+    );
+  }
+
+  const tip = git(repoRoot, ["rev-parse", "HEAD"]);
+
+  let deployed: string;
+  try {
+    deployed = git(repoRoot, [
+      "rev-parse",
+      "--verify",
+      `${deployedRaw}^{commit}`,
+    ]);
+  } catch {
+    console.error(
+      `${NAME}: production serves ${deployedRaw}, a commit this clone does not contain. ` +
+        `Either the clone is shallow, or history was rewritten under the deployed commit; ` +
+        `nothing will deploy over that on its own. Needs eyes.`,
+    );
+    return 1;
+  }
+
+  if (deployed === tip) {
+    console.log(
+      `${NAME}: fresh (production serves the tip, ${deployed.slice(0, 12)})`,
+    );
+    return 0;
+  }
+
+  try {
+    // Exit status is the answer: nonzero throws, and nonzero means the deployed
+    // commit is not behind the tip but BESIDE it -- a force-push or a reset
+    // moved main out from under production, and no future merge deploys over
+    // that on its own.
+    execFileSync("git", ["merge-base", "--is-ancestor", deployed, "HEAD"], {
+      cwd: repoRoot,
+    });
+  } catch {
+    console.error(
+      `${NAME}: production serves ${deployed.slice(0, 12)}, which is not an ancestor of ` +
+        `the tip ${tip.slice(0, 12)}. History diverged under the deployed commit. Needs eyes.`,
+    );
+    return 1;
+  }
+
+  const changed = git(repoRoot, ["diff", "--name-only", `${deployed}..HEAD`])
+    .split("\n")
+    .filter(Boolean);
+
+  const deployYaml = readFileSync(
+    path.join(repoRoot, ".github/workflows/deploy.yml"),
+    "utf8",
+  );
+  const { ignored, deployable } = partitionByIgnore(
+    changed,
+    readPathsIgnore(deployYaml),
+  );
+
+  if (deployable.length === 0) {
+    console.log(
+      `${NAME}: production is ${changed.length} file(s) behind the tip, all of them ` +
+        `paths the deploy filter skips (${ignored.slice(0, 5).join(", ")}${ignored.length > 5 ? ", ..." : ""}). ` +
+        `A legitimate skip, not a missed deploy.`,
+    );
+    return 0;
+  }
+
+  console.error(
+    `${NAME}: production serves ${deployed.slice(0, 12)} but the tip is ${tip.slice(0, 12)}, ` +
+      `and the gap touches ${deployable.length} file(s) the deploy filter deploys for:\n` +
+      deployable.map((f) => `${NAME}:   ${f}`).join("\n") +
+      `\n${NAME}: a deploy either never fired or never finished. The recovery is running ` +
+      `the Deploy workflow by hand on main; its own file carries the runbook.`,
+  );
+  return 1;
+}
+
+if (isMainModule(import.meta.url)) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((err: unknown) => {
+      console.error(err instanceof Error ? err.message : String(err));
+      // 2 is "nothing was checked": the API was unreachable or the filter was
+      // unreadable. Distinct from 1 so a red run says whether production is
+      // known to be behind or merely unverified.
+      process.exit(2);
+    });
+}

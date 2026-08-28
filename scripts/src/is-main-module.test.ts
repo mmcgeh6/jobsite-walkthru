@@ -153,6 +153,7 @@ describe("isMainModule", () => {
  * said something the assertions do not check.
  */
 const GUARDED_ENTRY_POINTS = [
+  "check-deploy-freshness.ts",
   "check-deploy-workflow.ts",
   "check-docs-hygiene.ts",
   "check-pr-hygiene.ts",
@@ -270,6 +271,11 @@ describe("each command as a process", () => {
     delete copy.DOCS_HYGIENE_ROOT;
     delete copy.RENDER_CONFIG_ROOT;
     copy.MIGRATION_BASE_REF = "HEAD";
+    // Same reasoning as the base ref above: what is under test is whether
+    // main() runs, not whether production is fresh, and without this seam the
+    // freshness gate would ask a live API from inside the suite. HEAD is its
+    // own tip, so the gate answers "fresh" from git alone.
+    copy.DEPLOY_FRESHNESS_DEPLOYED = "HEAD";
     return copy;
   })();
 
