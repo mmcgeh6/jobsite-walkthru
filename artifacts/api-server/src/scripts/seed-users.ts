@@ -8,12 +8,11 @@
  * passwords are written to an owner-only (0600) file, NOT to stdout — stdout is
  * commonly captured by a host's log aggregation (e.g. Render), which would
  * persist plaintext credentials well beyond their intended one-time use. A
- * password is appended (never truncating the file) only AFTER its account is
- * inserted, so the file never lists a password for an account that does not
- * exist, and a re-run never erases an earlier run's credentials. If the append
- * fails, the just-created account is rolled back so a re-run recreates it
- * cleanly — the plaintext is never written to a log. No password is ever
- * hard-coded in this file.
+ * insert and the append share ONE transaction, and the append runs before it
+ * commits, so an account cannot exist without a recorded password: whichever
+ * half fails, or is interrupted, takes the other with it. The file is only ever
+ * appended to, so a re-run never erases an earlier run's credentials, and the
+ * plaintext is never written to a log. No password is ever hard-coded here.
  *
  * After running: read the credentials file, hand each PM their password out of
  * band, then delete the file.
@@ -28,22 +27,18 @@ import { eq } from "drizzle-orm";
 import { hashPassword } from "../lib/auth";
 import { isMainModule } from "../lib/is-main-module";
 import { appendCredential, generateTempPassword } from "./credentials-file";
+import { describeTarget } from "./database-target";
+import { PM_USERS } from "./pm-users";
 
 const CREDENTIALS_FILE = path.join(process.cwd(), "seed-credentials.txt");
 
-const PM_USERS: ReadonlyArray<{ name: string; email: string }> = [
-  { name: "Ryan Williamson", email: "rwilliamson@tmeco.com" },
-  { name: "Garrett Harman", email: "garrett@tmeco.com" },
-  { name: "Rick Vera", email: "rvera@tmeco.com" },
-  { name: "Matt Rivera", email: "mrivera@tmeco.com" },
-  { name: "Kenny Cooper", email: "kcooper@tmeco.com" },
-  { name: "Trevor Brown", email: "tbrown@tmeco.com" },
-  { name: "Chris Brown", email: "cbrown@tmeco.com" },
-  { name: "Justin Eli", email: "jeli@tmeco.com" },
-  { name: "Alim Branham", email: "abranham@tmeco.com" },
-];
-
 async function main(): Promise<void> {
+  // Said first, and to stderr, because this script inserts rows without asking
+  // anything. Run against production with a stale `.env`, or against a local
+  // database with the production URL exported, it prints `created N` in exactly
+  // the same words either way, and there is no un-seed anywhere in this repo.
+  console.error(`target database: ${describeTarget(process.env.DATABASE_URL)}`);
+
   let created = 0;
   let skipped = 0;
 
@@ -64,21 +59,26 @@ async function main(): Promise<void> {
     // Hash before the insert so a hashing failure never creates an account.
     const passwordHash = await hashPassword(password);
 
-    await db.insert(usersTable).values({ email, name: pm.name, passwordHash });
-
-    // Persist the credential only AFTER the account exists, so the file never
-    // holds a password for an account that was never created (no orphan lines to
-    // mistakenly distribute). If the append fails (a rare disk/permission error),
-    // roll the account back so the state stays consistent — no account without a
-    // recorded password, and a re-run recreates it cleanly. The plaintext is
-    // never written to a log, only to the 0600 file.
     try {
-      appendCredential(CREDENTIALS_FILE, email, password);
+      await db.transaction(async (tx) => {
+        await tx
+          .insert(usersTable)
+          .values({ email, name: pm.name, passwordHash });
+
+        // Inside the transaction, before it commits, which is what makes the
+        // ordering a guarantee rather than a hope. What this replaced was an
+        // insert that committed on its own followed by a compensating DELETE,
+        // and the compensation only ran when the append THREW. A process killed
+        // between the two statements left a live account whose plaintext
+        // existed nowhere, and because this script skips an address that
+        // already exists, every later run counted it as a routine skip. Now the
+        // database aborts the pair for us, however the failure arrives.
+        appendCredential(CREDENTIALS_FILE, email, password);
+      });
     } catch (err) {
-      await db.delete(usersTable).where(eq(usersTable.email, email));
       console.error(
-        `Could not write credentials for ${email} to ${CREDENTIALS_FILE}; ` +
-          `rolled the account back — fix the file, then re-run the seed.`,
+        `Could not create ${email}: the account was NOT created and no ` +
+          `password is live for it. Fix ${CREDENTIALS_FILE}, then re-run.`,
       );
       throw err;
     }

@@ -24,9 +24,10 @@ vi.mock("@workspace/db", () => ({
 import {
   resetPassword,
   normaliseEmail,
-  describeTarget,
+  autoApprove,
   type ResetDeps,
 } from "./set-password";
+import { describeTarget } from "./database-target";
 
 const TARGET = "db.example.com:5432/tme_site_visit_db";
 
@@ -395,3 +396,23 @@ describe("the entry-point guard", () => {
  * hostage to this file: deleting set-password.ts, or rewriting its tests, would
  * have taken the whole package's protection with it and said nothing.
  */
+
+describe("autoApprove", () => {
+  it("prints the question it is answering, so a batch records who it hit", () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const approved = autoApprove(
+        "Reset the password for rvera@tmeco.com (Rick Vera) on db.example/x?",
+      );
+
+      expect(approved).toBe(true);
+      // The resolved NAME specifically. The address is what the operator typed
+      // and may be the typo; the name is what the database resolved it to, and
+      // it is the only part that can disagree with what they meant.
+      expect(stderr.mock.calls.flat().join("\n")).toContain("Rick Vera");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+});
