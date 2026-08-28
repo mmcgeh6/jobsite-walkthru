@@ -25,6 +25,7 @@ import {
   type DropboxSyncDeps,
   type SyncTickResult,
 } from "./dropbox-sync-runner";
+import { RENDER_YIELDED } from "./ensure-fresh-pdf";
 import {
   SYNC_QUIET_PERIOD_MS,
   SYNC_CEILING_MS,
@@ -133,7 +134,6 @@ interface Harness {
   };
   ensureFreshPdf: ReturnType<typeof vi.fn>;
   order: string[];
-  renderInFlight: () => boolean;
 }
 
 function makeHarness(
@@ -146,8 +146,15 @@ function makeHarness(
     /** `null` for "no such report", distinct from a row with null columns. */
     storedPdfRender?: null;
     claimed?: boolean;
-    /** A function so a test can flip it mid-tick. */
-    renderInFlight?: () => boolean;
+    /**
+     * The renderer standing aside for a person, PER REPORT.
+     *
+     * A function so a test can flip it mid-tick, and it takes the report id
+     * because the outcome is report-specific: the point of the change this
+     * pins is that a report needing no redraw is delivered while another one
+     * stands aside in the same tick.
+     */
+    standAside?: (reportId: number) => boolean;
     localPath?: string | null;
     sizeBytes?: number;
     uploadPdf?: ReturnType<typeof vi.fn>;
@@ -232,20 +239,29 @@ function makeHarness(
       }),
   };
 
-  const ensureFreshPdf = vi.fn(async () => {
+  // THE YIELD LIVES IN THIS PORT NOW, not in a separate predicate the runner
+  // consults. `standAside` models the renderer answering RENDER_YIELDED, which
+  // it does only when this report needed a redraw AND a person's render was in
+  // flight. A fixture that says nothing gets today's ordinary behaviour.
+  //
+  // Modelling it as one port rather than two is what keeps this harness honest:
+  // a fake that exposed "is a render in flight" separately from "did the render
+  // happen" could express a state the product cannot reach, which is a report
+  // that stands aside while its file is already fresh. That state was the bug.
+  const standAside = options.standAside ?? (() => false);
+
+  const ensureFreshPdf = vi.fn(async (reportId: number) => {
     order.push("ensureFreshPdf");
+    if (standAside(reportId)) return RENDER_YIELDED;
     return options.localPath === undefined
       ? "/var/data/pdfs/report-7.pdf"
       : options.localPath;
   });
 
-  const renderInFlight = options.renderInFlight ?? (() => false);
-
   const deps: DropboxSyncDeps = {
     store,
     uploader,
     ensureFreshPdf,
-    isRenderInFlight: renderInFlight,
     pdfSizeBytes: async () => options.sizeBytes ?? 40_000,
     config: {
       rootFolder: ROOT,
@@ -254,7 +270,7 @@ function makeHarness(
     },
   };
 
-  return { deps, store, uploader, ensureFreshPdf, order, renderInFlight };
+  return { deps, store, uploader, ensureFreshPdf, order };
 }
 
 describe("dropboxRelativePdfPath", () => {
@@ -381,34 +397,59 @@ describe("transientBackoffMs", () => {
 });
 
 describe("runDropboxSyncTick", () => {
-  it("yields the moment a person's render is in flight, before touching the database", async () => {
-    const h = makeHarness({ renderInFlight: () => true });
+  it("still reads the queue while somebody is rendering, rather than giving up the tick", async () => {
+    // THE INVERSION OF AN EARLIER TEST, and worth stating as one. This used to
+    // assert `order` was empty and the tick reported `render-busy`, because a
+    // blanket check returned before any query whenever a render was in flight.
+    // That check stood aside for a render the sweeper was usually not going to
+    // perform: the report it delivers normally has a fresh file already. So the
+    // queue is read now, and standing aside is decided per report, at the render.
+    const h = makeHarness({ candidates: [], standAside: () => true });
 
     const result = await runDropboxSyncTick(h.deps);
 
-    expect(result).toEqual({ kind: "render-busy" });
-    expect(h.order).toEqual([]);
+    expect(result).toEqual({ kind: "idle" });
+    expect(h.order).toEqual(["markReportsBehind", "listCandidates"]);
   });
 
   /**
-   * The first check happens before four database round trips. A PM's download
-   * landing in that window starts a render the sweeper already decided was
-   * absent, and the sweeper then takes a slot beside it against a global cap of
-   * two.
+   * The decision is taken inside the renderer, at the moment it would take a
+   * slot, and reaches this file as one value on the port. Nothing here samples
+   * "is a render in flight": a predicate on this side could only be the
+   * negation of the freshness check, which is true for several states that
+   * render nothing, and it would be read a round trip before the render it
+   * predicts.
    */
-  it("re-checks for a person's render immediately before rendering, not only at the top", async () => {
-    let calls = 0;
+  it("stands aside at the render, giving the lease straight back", async () => {
+    let downloading = false;
     const now = t(BASE + SYNC_QUIET_PERIOD_MS + 1);
-    const h = makeHarness({
-      now,
-      // False for the tick's opening check, true by the time the claim is done.
-      renderInFlight: () => ++calls > 1,
+    const h = makeHarness({ now, standAside: () => downloading });
+    // Flipped on the CLAIM, so the tick's own reads all happen first: a fixture
+    // that is true from the start cannot tell "decided at the render" from
+    // "decided before the queue was read", which is the distinction this test
+    // is named after.
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      downloading = true;
+      return true;
     });
 
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
     const result = await runDropboxSyncTick(h.deps);
 
-    expect(result).toEqual({ kind: "render-busy" });
-    expect(h.ensureFreshPdf).not.toHaveBeenCalled();
+    expect(result).toEqual({ kind: "render-busy", reportId: 7 });
+    expect(h.ensureFreshPdf).toHaveBeenCalledWith(7);
+    // THE LOG IS AN ASSERTION, not decoration. A delivery that stands aside and
+    // one that was never eligible leave the same trace in the world otherwise:
+    // no upload, no counter, a lease released. Before this change the sweeper
+    // gave up silently, which is exactly why the card could not say how often
+    // it happened, and this project has no staging to watch instead.
+    const stoodAside = info.mock.calls.filter((call) =>
+      String(call[1]).includes("stood aside"),
+    );
+    expect(stoodAside).toHaveLength(1);
+    expect(stoodAside[0]![0]).toEqual({ reportId: 7 });
+    info.mockRestore();
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     // The lease goes straight back, or the report waits five minutes to be
     // reconsidered for something that was nobody's fault. The EXACT delay, not
@@ -2548,35 +2589,32 @@ describe("a tick whose first attempt does something", () => {
     expect(h.store.claim).not.toHaveBeenCalledWith(8, expect.anything());
   });
 
-  it("stops when a person starts a render mid-tick", async () => {
-    // The one inert-looking outcome that must NOT continue. `render-busy`
-    // writes nothing and moves no counter, exactly like the two outcomes that
-    // do continue, so a rule written on "did it record anything" gets this
-    // backwards. The tick already yields on this condition before it queries
-    // anything; walking on would step past that guarantee AND start a second
-    // render while somebody is waiting on the first.
-    // Flipped on the CLAIM, which is after the tick's own opening check and
-    // before `syncOne` re-checks. Flipping it any later, inside the render for
-    // instance, is too late to be observed at all: the re-check sits above
-    // `ensureFreshPdf`, so report 7 syncs and the test passes on the wrong
-    // branch. It did, first time.
-    let downloading = false;
+  it("walks on to a report that needs no redraw when the head one stands aside", async () => {
+    // THE WHOLE POINT OF THE CARD, and it used to assert the opposite. This
+    // outcome stopped the tick while a blanket check at the top yielded on the
+    // same condition, so continuing would have stepped past that guarantee.
+    // With the yield decided per report at the render, stopping means one
+    // report at the head of the queue costs the tick, and the report behind it
+    // may need no render at all. That delivery is the one the general
+    // contractor was not getting while somebody downloaded reports.
+    //
+    // Report 7 is behind and needs a redraw; report 8 does not. Both are
+    // eligible, and the tick must reach the second one.
     const h = makeHarness({
       candidates: twoCandidates(),
-      renderInFlight: () => downloading,
-    });
-    h.store.claim.mockImplementation(async () => {
-      h.order.push("claim");
-      downloading = true;
-      return true;
+      standAside: (reportId) => reportId === 7,
     });
 
     const result = await runDropboxSyncTick(h.deps);
 
-    expect(result).toEqual({ kind: "render-busy" });
+    expect(result).toEqual({ kind: "synced", reportId: 8, syncedRevision: 3 });
+    // The one that stood aside gave its lease straight back, and was not
+    // counted as a failure of any kind.
     expect(h.store.release).toHaveBeenCalledWith(7, RENDER_RACE_RETRY_MS);
-    expect(h.store.claim).toHaveBeenCalledTimes(1);
-    expect(h.ensureFreshPdf).not.toHaveBeenCalled();
+    expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
+    expect(h.store.deadLetter).not.toHaveBeenCalled();
+    // Asked about each report in turn, not once for the tick.
+    expect(h.ensureFreshPdf.mock.calls.map((call) => call[0])).toEqual([7, 8]);
   });
 
   it("stops when the file on disk is the file already delivered", async () => {
@@ -2856,24 +2894,201 @@ describe("the attempt bound", () => {
 
   it("keeps the latch through a tick that yielded to a person", async () => {
     // The counterpart to the idle case, and it goes the other way on purpose.
-    // A `render-busy` tick observed a person waiting on a render and observed
-    // nothing at all about the queue, so it is not evidence that the state went
-    // away. Clearing on it would turn a busy period into the warning every
-    // other tick, which is the volume the latch exists to prevent. Proposed as
-    // a fix by a review bot; this pins the decision the other way.
+    // A tick that stood aside observed CONTENTION, not the queue's health, so
+    // it is not evidence that the state went away. Clearing on it would turn a
+    // busy period into the warning every other tick, which is the volume the
+    // latch exists to prevent.
+    //
+    // The rule used to come for free: a blanket check returned before the latch
+    // was cleared. It is now an explicit restore in the walk, because the yield
+    // happens per report and far below that line, so this test is the only
+    // thing standing between deleting the restore and a warning twice a minute
+    // for as long as people keep downloading.
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
     let busy = false;
     const h = makeHarness({
       candidates: fourCandidates(),
       config: { maxAttemptsPerTick: 2 },
-      renderInFlight: () => busy,
+      standAside: () => busy,
     });
     fourRaced(h);
 
+    // Tick one: every claim refused, the bound is reached, the warning fires
+    // and the latch is set.
     await runDropboxSyncTick(h.deps);
+
+    // Tick two stands aside, and it MUST NOT REACH THE BOUND. That is the whole
+    // fixture: the bound's own branch re-sets the latch, so a middle tick that
+    // reaches it would keep the latch by accident and this test would pass with
+    // the restore deleted. One candidate, claimed, standing aside: the walk
+    // continues, finds nothing else eligible, and ends on that outcome.
     busy = true;
+    const oneCandidate = fourCandidates().slice(0, 1);
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: oneCandidate,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
     expect((await runDropboxSyncTick(h.deps)).kind).toBe("render-busy");
+
+    // Tick three is tick one again. With the latch carried across the middle
+    // tick it says nothing; without, it repeats a warning about a state that
+    // never went away.
     busy = false;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
+  it("keeps a warning it fired on a tick that also ended by standing aside", async () => {
+    // THE ORDERING, which is separate from the rule. The bound branch sets the
+    // latch and then returns through the same exit that restores it, so an
+    // unconditional restore erases the warning this tick just fired and the
+    // next bounded tick repeats it. Reachable whenever every attempt does
+    // nothing and the last one stands aside. Found by review, and no earlier
+    // test reaches it: they stage a yield that never touches the bound, or a
+    // bound that never ends on a yield.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+      standAside: () => true,
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+
+    const first = await runDropboxSyncTick(h.deps);
+    const second = await runDropboxSyncTick(h.deps);
+
+    // Both ticks reached the bound AND ended by standing aside, which is the
+    // shape the ordering defect needs.
+    expect(first.kind).toBe("render-busy");
+    expect(second.kind).toBe("render-busy");
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(1);
+  });
+
+  it("clears the latch on a tick that stood aside and then delivered", async () => {
+    // THE RULE IS ABOUT THE TICK, NOT THE ATTEMPT, and an earlier version got
+    // that wrong. Restoring on every attempt that stood aside also restored it
+    // for a tick that stood aside and then DELIVERED the next report. That tick
+    // read the queue and settled it, so it is evidence the state moved, and
+    // carrying the old value forward swallowed the next real warning. Found by
+    // cross-model review, and admitted as a residual in the code it replaced.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+    });
+    fourRaced(h);
+
+    // Tick one reaches the bound and reports it.
+    await runDropboxSyncTick(h.deps);
+
+    // Tick two stands aside on the head report and delivers the next one.
+    const twoCandidates = fourCandidates().slice(0, 2);
+    const headId = twoCandidates[0]!.reportId;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: twoCandidates,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+    h.deps.ensureFreshPdf = h.ensureFreshPdf;
+    const standAsideOnHead = vi.fn(async (reportId: number) => {
+      h.order.push("ensureFreshPdf");
+      return reportId === headId
+        ? RENDER_YIELDED
+        : "/var/data/pdfs/report-7.pdf";
+    });
+    h.deps.ensureFreshPdf = standAsideOnHead;
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
+
+    // Tick three reaches the bound again, on a latch that tick two cleared.
+    h.deps.ensureFreshPdf = h.ensureFreshPdf;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
+    await runDropboxSyncTick(h.deps);
+
+    const bound = warn.mock.calls.filter((call) =>
+      String(call[1]).includes("attempt bound"),
+    );
+    expect(bound).toHaveLength(2);
+  });
+
+  it("does not let standing aside silence a bound that was never reported", async () => {
+    // THE OTHER HALF OF THE RESTORE, and the mutation the test above cannot
+    // reach. Carrying the pre-tick value forward and simply latching TRUE after
+    // any yield behave identically once the bound has already been reported.
+    // They differ here: a download early in the life of the process would
+    // otherwise set the latch on a tick that never reached the bound, and the
+    // FIRST real warning would be swallowed. Measured: `= true` in place of the
+    // carried value survives every other test in this file.
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    let busy = true;
+    const h = makeHarness({
+      candidates: fourCandidates(),
+      config: { maxAttemptsPerTick: 2 },
+      standAside: () => busy,
+    });
+    // Tick one stands aside and never reaches the bound. Nothing has been
+    // reported yet, so it has nothing to carry.
+    const oneCandidate = fourCandidates().slice(0, 1);
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: oneCandidate,
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    h.store.claim.mockImplementation(async () => {
+      h.order.push("claim");
+      return true;
+    });
+    expect((await runDropboxSyncTick(h.deps)).kind).toBe("render-busy");
+
+    // Tick two reaches the bound for the first time, and must say so.
+    busy = false;
+    h.store.listCandidates.mockImplementation(async () => {
+      h.order.push("listCandidates");
+      return {
+        candidates: fourCandidates(),
+        now: t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+      };
+    });
+    fourRaced(h);
     await runDropboxSyncTick(h.deps);
 
     const bound = warn.mock.calls.filter((call) =>
@@ -2921,14 +3136,18 @@ describe("the attempt bound", () => {
  * added to `SyncTickResult` silently starts continuing the walk.
  */
 describe("endsTheTick", () => {
-  it("continues on exactly the two outcomes that touched nothing", () => {
+  it("continues on exactly the three outcomes that touched nothing", () => {
     expect(endsTheTick({ kind: "raced", reportId: 7 })).toBe(false);
     expect(endsTheTick({ kind: "render-race", reportId: 7 })).toBe(false);
+    // Moved here from the stopping list. It stopped the tick while a blanket
+    // check at the top of the tick yielded on the same condition; that check is
+    // gone, and this outcome is now one report standing aside rather than the
+    // whole sweeper, released on the same sixty second nudge as a render race.
+    expect(endsTheTick({ kind: "render-busy", reportId: 7 })).toBe(false);
   });
 
   it("stops on every other outcome, including the two an attempt cannot return", () => {
     const stopping: SyncTickResult[] = [
-      { kind: "render-busy" },
       { kind: "idle" },
       { kind: "deferred", candidates: 3 },
       { kind: "synced", reportId: 7, syncedRevision: 3 },
@@ -2957,7 +3176,7 @@ describe("endsTheTick", () => {
     const expected: Record<SyncTickResult["kind"], boolean> = {
       raced: false,
       "render-race": false,
-      "render-busy": true,
+      "render-busy": false,
       idle: true,
       deferred: true,
       synced: true,
@@ -2967,7 +3186,7 @@ describe("endsTheTick", () => {
     const sample: Record<SyncTickResult["kind"], SyncTickResult> = {
       raced: { kind: "raced", reportId: 7 },
       "render-race": { kind: "render-race", reportId: 7 },
-      "render-busy": { kind: "render-busy" },
+      "render-busy": { kind: "render-busy", reportId: 7 },
       idle: { kind: "idle" },
       deferred: { kind: "deferred", candidates: 3 },
       synced: { kind: "synced", reportId: 7, syncedRevision: 3 },

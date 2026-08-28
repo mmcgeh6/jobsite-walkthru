@@ -1,4 +1,6 @@
 import { decideSyncEligibility } from "./dropbox-sync-eligibility";
+import { RENDER_YIELDED } from "./ensure-fresh-pdf";
+import type { EnsureFreshPdfOutcome } from "./ensure-fresh-pdf";
 import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -17,15 +19,19 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *
  * What runs on a tick, in order:
  *
- *   1. Yield if any PDF is being rendered for a person. See isRenderInFlight.
- *   2. Anchor `behind_since` on any report newly observed behind.
- *   3. Read a window of candidates, oldest-behind first.
- *   4. Walk the window and take the FIRST eligible one. Not the first one.
- *   5. Claim it, render it, push it, record what happened.
- *   6. If that attempt did nothing at all, go back to 3 and try the next
- *      eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
+ *   1. Anchor `behind_since` on any report newly observed behind.
+ *   2. Read a window of candidates, oldest-behind first.
+ *   3. Walk the window and take the FIRST eligible one. Not the first one.
+ *   4. Claim it, render it, push it, record what happened. The RENDER is where
+ *      this stands aside for a person: `ensureFreshPdf` is handed a hook and
+ *      answers `RENDER_YIELDED` when this report needed a redraw and somebody
+ *      else's render was already in flight. There used to be a step 0 that
+ *      yielded on that condition before reading anything, and it stood aside
+ *      for a render this sweeper was usually not going to perform.
+ *   5. If that attempt did nothing at all, including standing aside, go back to
+ *      2 and try the next eligible one, up to `SYNC_MAX_ATTEMPTS_PER_TICK`.
  *
- * Step 6 goes back to the READ, not to the window it already has, and that is
+ * The retry goes back to the READ, not to the window it already has, and that is
  * not an efficiency detail. A render runs for seconds, and every field the
  * decision rests on comes from the read: eligibility, revision, jobsite name,
  * and the clock itself. Reusing them would judge a later report on facts that
@@ -38,7 +44,7 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  * so a tick that queued twenty renders would put every PM's download behind
  * them on the same event loop.
  *
- * Step 6 is why "one delivery" is not "one attempt". An attempt that returns
+ * The retry is why "one delivery" is not "one attempt". An attempt that returns
  * having written nothing and moved no counter leaves the report exactly where
  * it was, at the head of `ORDER BY behind_since ASC`, so the tick was spent and
  * the queue did not move. `release` writes `now() + RENDER_RACE_RETRY_MS`,
@@ -104,11 +110,11 @@ import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
  *
  * ONE INSTANCE. The lease makes the CLAIM safe across two, and nothing else
  * here is. `ticking` below, and `activeRenders`, `renderQueue` and `inFlight`
- * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance
- * `isRenderInFlight()` cannot see the other process's render and the headline
- * "yield to a person" guarantee is simply void; the global render cap becomes
- * four; "one delivery per tick" becomes two, and the attempt bound becomes two
- * bounds running side by side. Worse, `regenerate()` writes
+ * in `ensure-fresh-pdf.ts`, are all module-local, so on a second instance the
+ * render bookkeeping cannot see the other process's render and the "stand aside
+ * for a person" guarantee holds only within one process; the global render cap
+ * becomes four; "one delivery per tick" becomes two, and the attempt bound
+ * becomes two bounds running side by side. Worse, `regenerate()` writes
  * `reports.pdf_path`, an absolute path on the RENDERING instance's local disk,
  * into the shared database, and this is the first thing in the codebase that
  * renders without a request. Do not scale this service out until report PDFs
@@ -480,18 +486,35 @@ export interface DropboxSyncDeps {
    * publish it for the request path, next to the config it already publishes.
    */
   uploader: DropboxUploader & Partial<DropboxFolderLinkClient>;
-  /** `ensureFreshPdf`. Injected so a test never renders a real PDF. */
-  ensureFreshPdf(reportId: number): Promise<string | null>;
-  /** `isRenderInFlight` from ensure-fresh-pdf. */
-  isRenderInFlight(): boolean;
+  /**
+   * `ensureFreshPdf`, WITH ITS YIELD HOOK ALREADY BOUND. Injected so a test
+   * never renders a real PDF.
+   *
+   * The hook is bound in `dropbox-sync-boot.ts`, next to the two functions it
+   * joins, and this port answers `RENDER_YIELDED` when a render was needed and
+   * a person's render was in flight. The sweeper therefore holds no predicate
+   * about rendering at all: the decision is taken inside the renderer, at the
+   * moment the slot would be taken, which is the only place it cannot be wrong
+   * about its own behaviour. An earlier shape asked `isRenderInFlight()` here
+   * and gave up the whole tick, which stood aside for the render this sweeper
+   * was not going to perform in the overwhelmingly common case: the report it
+   * delivers usually has a fresh file already, and that answer comes off a
+   * cheap path that takes no render slot.
+   */
+  ensureFreshPdf(reportId: number): Promise<EnsureFreshPdfOutcome>;
   /** Size of the rendered file, in bytes. */
   pdfSizeBytes(localPath: string): Promise<number>;
   config: DropboxSyncConfig;
 }
 
 export type SyncTickResult =
-  /** A person is waiting on a render. Yielded. */
-  | { kind: "render-busy" }
+  /**
+   * THIS report needed a redraw and a person's render was in flight, so the
+   * renderer stood aside. Report-specific, which is why it carries an id: the
+   * tick-wide version of this outcome is gone, along with the blanket check
+   * that produced it.
+   */
+  | { kind: "render-busy"; reportId: number }
   /** Nothing is behind. */
   | { kind: "idle" }
   /** Reports are behind, none settled enough yet. */
@@ -638,9 +661,20 @@ export async function runDropboxSyncTick(
   const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
   const maxAttempts = maxAttemptsOf(config, window);
 
-  // Before any query. A render in progress means somebody is waiting on a
-  // download, and nothing here is worth a second of that.
-  if (deps.isRenderInFlight()) return { kind: "render-busy" };
+  // NO BLANKET YIELD HERE, and its removal is the point of this change.
+  //
+  // This used to return before any query whenever a render was in flight. What
+  // the yield protects is pdfkit's uninterrupted synchronous block; the work
+  // between here and the render is indexed queries, which do not compete for
+  // it. Worse, the report this tick would deliver usually needs no render at
+  // all, because `report-pipeline.ts` draws the PDF at generation time and the
+  // quiet period expires long after: so the blanket check gave up a whole tick
+  // to protect a slot the sweeper was never going to take, and while somebody
+  // downloaded reports the general contractor received nothing.
+  //
+  // The yield now lives inside the renderer, immediately before the slot is
+  // taken, and reaches this file only as `RENDER_YIELDED` from the
+  // `ensureFreshPdf` port. See `syncOne`.
 
   // EVERY TICK THAT LOOKS AT THE QUEUE STARTS THE BOUND LATCH CLEAN, and
   // carries it forward only by firing again. Clearing it at the return paths
@@ -652,16 +686,46 @@ export async function runDropboxSyncTick(
   // of at four returns. Found by the outside model, and it is the same defect
   // as the alarm below, arriving from the other side.
   //
-  // A `render-busy` TICK IS DELIBERATELY NOT ONE OF THEM. It returns above,
-  // before this line, so it leaves the latch exactly as it found it. A review
-  // bot read that as the same defect and proposed hoisting these two lines
-  // above the yield; it is the opposite. That tick observed a person waiting on
-  // a render and observed NOTHING about the queue, so it is not evidence the
-  // state went away, and treating it as evidence is how a busy period turns
-  // into the warning every other tick. `idle` is different in the way that
-  // matters: it looked, and there was nothing behind.
+  // A YIELD IS STILL DELIBERATELY NOT ONE OF THEM, and it now takes an explicit
+  // statement to say so rather than an early return.
+  //
+  // While the blanket check existed, a yielding tick returned above this line
+  // and left the latch exactly as it found it. That was the whole rule: such a
+  // tick observed a person rendering and observed NOTHING about the queue, so
+  // it is not evidence a state went away, and treating it as evidence is how a
+  // busy period turns into the warning every other tick. `idle` is different in
+  // the way that matters: it looked, and there was nothing behind.
+  //
+  // The yield now happens far below, per report, AFTER this line. So the rule
+  // has to be carried rather than inherited: `restoreBoundLatchOnYield` below
+  // puts back what this line cleared, on every path that ends in a yield.
+  // Deleting that restore is silent in the same way the original defect was,
+  // and `dropbox-sync-runner.test.ts` pins it.
   const boundAlreadyReported = attemptBoundReported;
   attemptBoundReported = false;
+
+  /**
+   * The one exit from the walk, so the latch rule is applied once.
+   *
+   * It asks about the TICK'S OUTCOME, not about an attempt. An earlier version
+   * restored the latch on every attempt that stood aside, which is wrong for
+   * the tick that stands aside and then DELIVERS the next report: that tick
+   * looked at the queue and settled it, so it is evidence, and carrying the old
+   * value forward suppressed the next real bound warning. Cross-model review
+   * found it, and the earlier version's own comment admitted it as a residual.
+   */
+  const finish = (result: SyncTickResult): SyncTickResult => {
+    // PUT BACK ONLY WHAT THE TOP OF THE TICK CLEARED, and never undo a warning
+    // this tick fired. The bound branch below sets the latch and then returns
+    // THROUGH HERE, so an unconditional write erases it on any tick whose last
+    // attempt stood aside, and the next tick that reaches the bound repeats the
+    // line. That is the volume the latch exists to prevent, arriving through
+    // the ordering rather than through the rule. Found by review.
+    if (result.kind === "render-busy" && !attemptBoundReported) {
+      restoreBoundLatchOnYield(boundAlreadyReported);
+    }
+    return result;
+  };
 
   // Reports this tick has already tried. See the read below for why a process
   // local set is here at all when the query already excludes them.
@@ -721,7 +785,7 @@ export async function runDropboxSyncTick(
       config.syncEpoch,
       window,
     );
-    if (candidates.length === 0) return last ?? { kind: "idle" };
+    if (candidates.length === 0) return finish(last ?? { kind: "idle" });
 
     // Quarantine is checked BEFORE the claim, not inside `syncOne`. Claiming a
     // report we have already given up on would write the lease, take the tick,
@@ -810,7 +874,9 @@ export async function runDropboxSyncTick(
         // only because the compiler cannot see that. Raised by a review bot,
         // which is the right instinct in a file that deletes dead guards; this
         // one cannot be deleted, so it is named instead.
-        return last ?? { kind: "deferred", candidates: candidates.length };
+        return finish(
+          last ?? { kind: "deferred", candidates: candidates.length },
+        );
       }
       if (quarantined >= candidates.length) {
         // ONCE PER TRANSITION, not once per tick. The same diff argues in the
@@ -849,7 +915,9 @@ export async function runDropboxSyncTick(
           "every Dropbox sync candidate in the window is still being edited or quarantined; a settled report outside the window is not being seen",
         );
       }
-      return last ?? { kind: "deferred", candidates: candidates.length };
+      return finish(
+        last ?? { kind: "deferred", candidates: candidates.length },
+      );
     }
 
     // The oldest-behind eligible report this pass. `eligible` is non-empty
@@ -857,7 +925,7 @@ export async function runDropboxSyncTick(
     const chosen = eligible[0];
     attempted.add(chosen.reportId);
     last = await attemptOne(chosen, deps, leaseSeconds, now);
-    if (endsTheTick(last)) return last;
+    if (endsTheTick(last)) return finish(last);
 
     if (attempt >= maxAttempts) {
       // THE BOUND, MADE VISIBLE. Reached only when every attempt this tick was
@@ -890,7 +958,7 @@ export async function runDropboxSyncTick(
           );
         }
       }
-      return last;
+      return finish(last);
     }
 
     // NO LINE HERE, deliberately. Every attempt already logged the rule that
@@ -1014,11 +1082,17 @@ async function attemptOne(
  *    kept the tick. It does not keep the head of the queue THROUGHOUT, which
  *    an earlier version of this line implied and the file's own header
  *    correctly denies: that same write excludes it from the next two reads.
- *  - `render-busy` STOPS, and it is the one continuing outcome that must not.
- *    A person is waiting on a download. The top of the tick yields on the same
- *    condition before it queries anything, so continuing the walk here would
- *    walk straight past the guarantee that check exists to give, and would do
- *    it while starting another render.
+ *  - `render-busy` CONTINUES, and it used to STOP. Both readings were correct
+ *    for their own code. It stopped because the top of the tick yielded on the
+ *    same condition before querying anything, so continuing would have walked
+ *    past the guarantee that check gave. That check is gone, and this outcome is
+ *    no longer tick-wide: it means THIS report needed a redraw while a person
+ *    was rendering, which is `render-race` in every respect that matters here.
+ *    No counter moves, `release` writes the same sixty second nudge, and the
+ *    report keeps `behind_since`. Stopping would spend the whole tick on one
+ *    report that happens to be at the head of the queue, while the report behind
+ *    it may need no render at all, and that delivery is what this change exists
+ *    to let through.
  *  - `synced` STOPS. One delivery per tick is the deliberate cap.
  *  - `nothing-newer` STOPS. A write landed and the row leaves the behind set,
  *    so it cannot recur and cannot starve anything. Continuing would only buy
@@ -1050,7 +1124,11 @@ async function attemptOne(
  * classified rather than that the ones a fixture reached are.
  */
 export function endsTheTick(outcome: SyncTickResult): boolean {
-  return outcome.kind !== "raced" && outcome.kind !== "render-race";
+  return (
+    outcome.kind !== "raced" &&
+    outcome.kind !== "render-race" &&
+    outcome.kind !== "render-busy"
+  );
 }
 
 function isEligible(candidate: SyncCandidate, now: Date): boolean {
@@ -1141,20 +1219,38 @@ async function syncOne(
     // Joined here, never stored. See dropboxRelativePdfPath.
     const dropboxPath = joinDropboxPath(config.rootFolder, relativePath);
 
-    // Re-check, immediately before the render rather than only at the top of
-    // the tick. Four database round trips have happened since that first check
-    // (the marking statement, the candidate read, the claim, and possibly the
-    // path write), and a PM's download landing in that window starts a render
-    // the sweeper has already decided was absent. `ensure-fresh-pdf.ts` states
-    // the intent as staying out of the way ENTIRELY rather than merely not
-    // queueing, and one check at the top of a multi-round-trip tick does not
-    // deliver that. Give the lease straight back so the next tick can retry.
-    if (deps.isRenderInFlight()) {
-      await store.release(reportId, RENDER_RACE_RETRY_MS);
-      return { kind: "render-busy" };
-    }
-
+    // THE PORT DECIDES, and this file no longer asks about rendering at all.
+    //
+    // There used to be two checks on `isRenderInFlight()`, one here and one at
+    // the top of the tick, and both were wrong in the same way: they stood
+    // aside for a render this sweeper was usually not going to perform. The
+    // report being delivered normally has a fresh file already, because
+    // `report-pipeline.ts` draws it at generation time and the quiet period
+    // expires minutes later, and that answer comes off a cheap path inside
+    // `ensureFreshPdf` that takes no render slot. So a person downloading
+    // reports stopped every delivery to the general contractor while nothing
+    // was actually contended.
+    //
+    // The question is now asked inside the renderer, synchronously and
+    // immediately before the slot is taken, and reaches here as
+    // `RENDER_YIELDED`. That is the only place it cannot be wrong: a predicate
+    // on this side could only be the negation of the freshness check, which is
+    // an upper bound (a memoized decline, a waiter on somebody else's render
+    // and an unloadable document are all "not fresh" and all render nothing),
+    // and it would be read at a different moment from the render it predicts.
+    //
+    // Give the lease straight back so the next tick can retry, exactly as
+    // before. Unlike before, this outcome does not end the tick: the report
+    // behind this one may need no render, and delivering it is the point.
     const localPath = await deps.ensureFreshPdf(reportId);
+    if (localPath === RENDER_YIELDED) {
+      await store.release(reportId, RENDER_RACE_RETRY_MS);
+      logger.info(
+        { reportId },
+        "stood aside from a Dropbox sync because a person's report render is in flight; will retry",
+      );
+      return { kind: "render-busy", reportId };
+    }
     if (localPath === null) {
       // No such report, or a render failed with nothing on disk to fall back
       // on. Transient: the report may well render on the next attempt, and
@@ -1519,6 +1615,31 @@ async function recordFailure(
  * more reason rather than a new one.
  */
 const unrecordedFailures = new Map<number, number>();
+
+/**
+ * Put back what the top of the tick cleared, for an attempt that stood aside.
+ *
+ * A REAL FUNCTION rather than one line inline, because the paragraph at the top
+ * of the tick warns the next reader that deleting this is silent, and a warning
+ * that names something ungreppable sends them looking for a guard they conclude
+ * was never written.
+ *
+ * The rule it carries: an attempt that stood aside for a person's render
+ * observed CONTENTION, not the queue's health, so it is not evidence that a
+ * bound this process already reported has gone away. Without it a busy period
+ * re-reports that bound on every tick that reaches it, which is the volume the
+ * latch exists to prevent, and the blanket check this change removed used to
+ * give the rule for free by returning before the clear.
+ *
+ * APPLIED TO THE TICK'S OUTCOME, not to an attempt, and that distinction was a
+ * defect once. Restoring on every attempt that stood aside also restored it for
+ * a tick that stood aside and then DELIVERED, which did look at the queue and
+ * did settle it; the next real bound warning was then suppressed. `finish` in
+ * the tick is the single place this is applied.
+ */
+function restoreBoundLatchOnYield(boundAlreadyReported: boolean): void {
+  attemptBoundReported = boundAlreadyReported;
+}
 
 /** Latch for the all-quarantined alarm, so it says so once, not every tick. */
 let allQuarantinedReported = false;

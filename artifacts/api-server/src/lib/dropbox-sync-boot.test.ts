@@ -1,5 +1,19 @@
 import { describe, it, expect, vi } from "vitest";
+
+// MOCKED FOR ONE TEST, and it is the only thing that can see the wiring below.
+// The hook that makes the sweeper stand aside for a person's render is bound
+// here, at the one place both halves are in scope, and handing the poller the
+// renderer without it is silent everywhere else: every runner test injects its
+// own fake port, so the whole suite stays green while production stops standing
+// aside. Measured as a surviving mutation before this test existed.
+vi.mock("./ensure-fresh-pdf", () => ({
+  ensureFreshPdf: vi.fn(async () => "/var/data/pdfs/report-7.pdf"),
+  isRenderInFlight: vi.fn(() => false),
+  RENDER_YIELDED: Symbol("render yielded"),
+}));
+
 import { startDropboxSync } from "./dropbox-sync-boot";
+import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
 import {
   activeDropboxSyncEpoch,
   isDropboxDeliveryRunning,
@@ -50,6 +64,32 @@ describe("startDropboxSync", () => {
     const config = start.mock.calls[0]![0].config;
     expect(config.rootFolder).toBe("/TME - Houston Sales Folder/_Site Visits");
     expect(config.syncEpoch.toISOString()).toBe("2026-08-11T00:00:00.000Z");
+  });
+
+  it("binds the stand-aside hook onto the renderer it hands the poller", async () => {
+    // The sweeper renders on a timer nobody is waiting on, so it has to stand
+    // aside for a render a person is waiting on. The renderer asks that question
+    // itself, at the moment it would take a slot, and this is where the two are
+    // joined. Passing the renderer bare compiles, passes every other test, and
+    // quietly puts a background render alongside a person's on a cap of two.
+    const { start } = boot(FULL);
+    const deps = start.mock.calls[0]![0];
+
+    await deps.ensureFreshPdf(7);
+
+    expect(ensureFreshPdf).toHaveBeenCalledWith(7, isRenderInFlight);
+
+    // AND THE ANSWER COMES BACK, which the argument assertion alone does not
+    // say. A wrapper that awaits the real renderer and returns null is type
+    // correct and passes everything above, while production reads every
+    // successful render as "no servable PDF", counts a transient failure and
+    // backs the report off. All three outcomes are forwarded, since each one
+    // means something different to the sweeper.
+    const sentinel = Symbol("render yielded") as never;
+    for (const answer of ["/var/data/pdfs/report-7.pdf", null, sentinel]) {
+      vi.mocked(ensureFreshPdf).mockResolvedValueOnce(answer as never);
+      expect(await deps.ensureFreshPdf(7)).toBe(answer);
+    }
   });
 
   it("stays off, quietly, when no credentials are set", () => {
