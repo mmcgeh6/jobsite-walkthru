@@ -6,6 +6,7 @@ import {
   reportJobsTable,
   canRetryJob,
   MAX_REPORT_JOB_ATTEMPTS,
+  REPORT_JOB_FAILED_HOLDS_NO_REPORT,
   type ReportJob,
   type ReportJobStage,
 } from "@workspace/db";
@@ -15,6 +16,7 @@ import { isRetryableRunFailure } from "./retryable-run-failure";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
+import { driverError, CHECK_VIOLATION } from "./pg-error";
 
 /**
  * In-process background runner for report generation.
@@ -1068,6 +1070,15 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * exists. It is the reconcile's own policy, applied 105 seconds earlier by
  * the one process that cannot be wrong about it.
  *
+ * THERE ARE TWO REFUSALS NOW, and only one of them is this WHERE. The database
+ * keeps the same rule as `report_jobs_failed_holds_no_report`, and a constraint
+ * says no by RAISING rather than by matching nothing. That difference is the
+ * whole reason the write below is wrapped: left to raise, the violation would
+ * spend the retry budget on a refusal that is deterministic and then land in
+ * the finalize catch, which is the `running` row this docblock has just spent
+ * twenty lines arguing against. The wrapper reads that one constraint as the
+ * miss it is and falls through to the same promotion. Anything else rethrows.
+ *
  * WHAT `report_id IS NOT NULL` DOES NOT PROVE, raised by cross-model review.
  * It proves a report row and its findings committed, because the stamp is
  * inside that transaction. It does not prove the findings' SCREENSHOTS are
@@ -1123,11 +1134,55 @@ async function writeTerminalState(
           error: outcome.error,
           updatedAt: new Date(),
         };
-    const rows = await db
-      .update(reportJobsTable)
-      .set(values)
-      .where(where)
-      .returning({ id: reportJobsTable.id });
+    // A CHECK VIOLATION IS THE SAME FACT AS A MISS HERE, and it has to land in
+    // the same place.
+    //
+    // The database now refuses a row recorded as failed while it holds a
+    // report, which is the rule the WHERE above already keeps. The two are not
+    // interchangeable in HOW they say no: the WHERE matches nothing and returns
+    // an empty result, while the constraint raises. Left to raise, it would
+    // leave `withDbRetry` spending three attempts on a refusal that is
+    // deterministic, exactly the waste this function's design note argues
+    // against, and then throw into the finalize catch, which leaves the row
+    // `running`. That is the global kill switch described at the top of this
+    // docblock, reached through the mechanism added to prevent a lesser fault.
+    //
+    // So a violation of THAT constraint, on the failure arm only, is read as
+    // the miss it is and falls through to the promotion below, which is the
+    // correct outcome and the one the WHERE miss already gets. Anything else
+    // rethrows: another constraint, another code, or the success arm, whose
+    // values cannot violate this rule and whose failure is a real fault.
+    //
+    // It cannot fire against today's writers, since the WHERE excludes the row
+    // before the constraint is evaluated. It is here for the third writer,
+    // because the point of the constraint is that such a writer will exist and
+    // will not know about the guard.
+    let rows: { id: number }[];
+    // Whether the DATABASE refused, rather than the WHERE matching nothing.
+    // The two mean the same fact and take the same path from here, and they are
+    // still worth telling apart in the log below: a WHERE miss is this guard
+    // working, and a refusal is a writer that got past the guard and was caught
+    // by the table. That second event is the only thing this constraint exists
+    // to produce, and reported under the same sentence as routine correct
+    // behaviour it would never be read.
+    let refusedByConstraint = false;
+    try {
+      rows = await db
+        .update(reportJobsTable)
+        .set(values)
+        .where(where)
+        .returning({ id: reportJobsTable.id });
+    } catch (err) {
+      const driver = driverError(err, (code) => code === CHECK_VIOLATION);
+      if (
+        succeeding ||
+        driver?.constraint !== REPORT_JOB_FAILED_HOLDS_NO_REPORT
+      ) {
+        throw err;
+      }
+      refusedByConstraint = true;
+      rows = [];
+    }
     // A WHERE that matches nothing succeeds, so without reading the result
     // this write could not report its own miss. Same shape, and the same
     // reason, as the requeue's check below.
@@ -1165,8 +1220,16 @@ async function writeTerminalState(
       .where(and(owned, isNotNull(reportJobsTable.reportId)))
       .returning({ id: reportJobsTable.id });
     if (promoted.length !== 1) {
+      // TWO MESSAGES, because the two arrivals here mean different things and
+      // the sentence has to survive being read at 2am. A WHERE miss followed by
+      // a promotion miss really does say the run lost its row and committed
+      // nothing. A CONSTRAINT refusal followed by a promotion miss cannot say
+      // that: the refusal is proof a report IS committed, so the row moved on
+      // between the two statements and the watchdog will promote it.
       throw new Error(
-        "terminal write matched no running row for this attempt, and the run had committed no report",
+        refusedByConstraint
+          ? "the database refused the failure write because a report is committed, and the row moved on before it could be promoted"
+          : "terminal write matched no running row for this attempt, and the run had committed no report",
       );
     }
     // WARN AND NO SENTRY EVENT, matching the requeue branch above rather than
@@ -1175,8 +1238,10 @@ async function writeTerminalState(
     // WORKED, and an alert that fires on correct behaviour is how the real
     // `job_finalize` case stops being read.
     logger.warn(
-      { jobId: job.id, attempt: job.attempts },
-      "a run failed after committing its report; recorded as succeeded rather than failed",
+      { jobId: job.id, attempt: job.attempts, refusedByConstraint },
+      refusedByConstraint
+        ? "a writer reached the failure write past its own guard and the database refused it; recorded as succeeded rather than failed"
+        : "a run failed after committing its report; recorded as succeeded rather than failed",
     );
   });
 }

@@ -481,6 +481,33 @@ describe("DELETE /api/projects/:projectId", () => {
     expect(res.body.error).toContain("reports");
   });
 
+  it("still answers 409 when the wrapper carries a code of its own", async () => {
+    // THE WALK MUST ASK THIS ROUTE'S QUESTION AT EACH LINK, not stop at the
+    // first link that happens to carry a code and let the caller judge it
+    // afterwards. The two read as equivalent and are not: a wrapper with its own
+    // code hides the refusal underneath, and the route falls back to a generic
+    // 500 for a delete it knows exactly why it refused. That is the defect this
+    // repository already shipped once, when every refusal answered 500.
+    //
+    // Measured before this test existed: rewriting the walk to the post-hoc
+    // form left all 29 tests in this file green, because no fixture anywhere put
+    // a code on the wrapper. Inert against the installed query builder, whose
+    // wrapper carries none, so the shape has to be driven deliberately.
+    queryResults = [[]];
+    throwOnDelete = Object.assign(
+      new Error('Failed query: delete from "projects" where "id" = $1'),
+      {
+        code: "ECONNRESET",
+        cause: foreignKeyViolation("reports_project_id_projects_id_fk"),
+      },
+    );
+
+    const res = await request(app).delete("/4");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("reports");
+  });
+
   it("gives up rather than looping on a cause chain that cycles", async () => {
     queryResults = [[]];
     const a = new Error("a");

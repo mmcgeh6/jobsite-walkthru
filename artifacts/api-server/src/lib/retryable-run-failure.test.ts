@@ -40,6 +40,19 @@ describe("isRetryableRunFailure", () => {
     expect(isRetryableRunFailure(wrapped)).toBe(true);
   });
 
+  it("recognises it under a wrapper that carries a code of its own", () => {
+    // The third call site of the shared walk, pinned here for the same reason
+    // as at the other two: the property lives in the walk and the edit happens
+    // in the caller. A walk that stopped at the first coded link would find
+    // ECONNRESET, reject it, and call a bounded statement terminal, which on
+    // this path deletes a walkthrough that cannot be re-filmed.
+    const wrapped = Object.assign(
+      new Error("Failed query: select 1", { cause: driverError("57014") }),
+      { code: "ECONNRESET" },
+    );
+    expect(isRetryableRunFailure(wrapped)).toBe(true);
+  });
+
   it("recognises every code it claims to, so the set cannot grow untested", () => {
     for (const code of RESOURCE_BOUND_SQLSTATES_FOR_TESTS) {
       expect(isRetryableRunFailure(wrappedByDrizzle(code)), code).toBe(true);

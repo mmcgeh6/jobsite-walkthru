@@ -8,6 +8,7 @@ import {
   afterAll,
 } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { CHECK_VIOLATION } from "./pg-error";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -184,8 +185,11 @@ const {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_STALE_AFTER_MS,
 } = await import("./job-runner");
-const { MAX_REPORT_JOB_ATTEMPTS, reportJobsTable } =
-  await import("@workspace/db");
+const {
+  MAX_REPORT_JOB_ATTEMPTS,
+  reportJobsTable,
+  REPORT_JOB_FAILED_HOLDS_NO_REPORT,
+} = await import("@workspace/db");
 // The REAL class, not a stand-in. See the note in the deadline block below.
 const { GeminiDeadlineError } = await import("./gemini");
 
@@ -220,6 +224,44 @@ function job(overrides: Record<string, unknown> = {}) {
     updatedAt: new Date("2026-01-01T00:00:00Z"),
     ...overrides,
   };
+}
+
+/**
+ * A CHECK violation shaped the way one really arrives here.
+ *
+ * WRAPPED, with the driver's error on `.cause` and nothing useful on the error
+ * that is actually thrown. That is not decoration: drizzle wraps what the
+ * driver threw, so `code` and `constraint` are one level down, and a
+ * recogniser reading the top-level error finds neither. This repo has already
+ * paid for that once, when every delete refusal in the product answered 500.
+ * A fixture that put the code on the top error would make the runner's
+ * recogniser look correct while the real one never fired.
+ */
+function checkViolation(
+  constraint: string = REPORT_JOB_FAILED_HOLDS_NO_REPORT,
+  code: string = CHECK_VIOLATION,
+  /**
+   * A code on the WRAPPER, which is the shape that separates a walk asking the
+   * caller's question at each link from one that stops at the first coded link
+   * and judges it afterwards. Nothing else in this file, or at either of the
+   * other two call sites, ever put one there, so the property the walk was
+   * rewritten to have was unfalsifiable everywhere it is actually used.
+   */
+  wrapperCode?: string,
+): Error {
+  const wrapper = new Error(
+    'Failed query: update "report_jobs" set "status" = $1',
+  );
+  if (wrapperCode !== undefined) {
+    (wrapper as { code?: string }).code = wrapperCode;
+  }
+  (wrapper as { cause?: unknown }).cause = Object.assign(
+    new Error(
+      `new row for relation "report_jobs" violates check constraint "${constraint}"`,
+    ),
+    { code, constraint },
+  );
+  return wrapper;
 }
 
 /** Lets the fire-and-forget drain finish before assertions run. */
@@ -716,6 +758,240 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
       expect.objectContaining({ jobId: claimed.id }),
       expect.stringContaining("recorded as succeeded rather than failed"),
     );
+  });
+
+  /**
+   * THE SAME FACT ARRIVING AS A RAISE INSTEAD OF AS AN EMPTY RESULT.
+   *
+   * The database now refuses this row too, and a constraint says no by raising
+   * rather than by matching nothing. Left to raise it would be a worse outcome
+   * than the bad row it forbids: `withDbRetry` would spend three attempts on a
+   * refusal that is deterministic and can never come true, and then throw into
+   * the finalize catch, which leaves the row `running`. That is the global
+   * cleanup kill switch the promotion exists to avoid.
+   *
+   * Unreachable through today's writers, because the WHERE excludes the row
+   * before the constraint is evaluated. The constraint is there for the writer
+   * nobody has written yet, and this is the landing that writer gets.
+   */
+  it("promotes when the DATABASE refuses the failure write, without retrying it", async () => {
+    const queued = job({ id: 26, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    // The claim, then the failure write RAISING, then the promotion. Only one
+    // entry for the failure write: if the violation were retried this queue
+    // would be consumed by the retries and the promotion would never be
+    // reached, which is what makes the count below real rather than decorative.
+    returningQueue = [[claimed], checkViolation(), [claimed]];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settle();
+
+    const promotion = updates.find((u) => u.values.status === "succeeded");
+    expect(promotion).toBeDefined();
+    expect(promotion!.values.error).toBeNull();
+
+    // ATTEMPTED ONCE. Three would mean the retry budget was spent on a
+    // predicate that will never be true again, which is the waste this
+    // function's design note argues against and the reason the violation is
+    // caught rather than allowed to propagate.
+    const failureWrites = updates.filter((u) => u.values.status === "failed");
+    expect(failureWrites).toHaveLength(1);
+
+    // And the run lands where the empty-result miss lands: the walkthrough is
+    // freed, the row is not left `running`, and the mechanism working is a warn
+    // rather than an alert.
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    expect(captureJobError).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "job_finalize",
+      claimed.id,
+    );
+    // AND IT SAYS WHICH REFUSAL THIS WAS. The WHERE miss and the constraint
+    // refusal take the same path from here and mean the same fact, but only one
+    // of them means a writer got past the guard, and that is the single event
+    // this constraint exists to produce. Reported under the sentence the
+    // routine path already uses, it would never be read.
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        jobId: claimed.id,
+        refusedByConstraint: true,
+      }),
+      expect.stringContaining("past its own guard"),
+    );
+  });
+
+  /**
+   * THE WALK'S OWN PROPERTY, driven through the runner rather than through the
+   * module that defines it.
+   *
+   * The recogniser has to find the refusal under a wrapper that carries a code
+   * of its own. A walk that stops at the first coded link would find
+   * `ECONNRESET`, reject it, and rethrow: the row is then left `running` by the
+   * finalize catch, which disarms both disk reclaimers and pins the walkthrough.
+   * Pinned at this call site because that is the layer somebody edits, and the
+   * property was measured unfalsifiable here before this existed.
+   */
+  it("finds the refusal under a wrapper carrying a code of its own", async () => {
+    const queued = job({ id: 30, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    returningQueue = [
+      [claimed],
+      checkViolation(
+        REPORT_JOB_FAILED_HOLDS_NO_REPORT,
+        CHECK_VIOLATION,
+        "ECONNRESET",
+      ),
+      [claimed],
+    ];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "succeeded")).toBeDefined();
+    expect(updates.filter((u) => u.values.status === "failed")).toHaveLength(1);
+    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+  });
+
+  /**
+   * THE CONTROL, and without it the test above passes against a catch that
+   * swallows everything.
+   *
+   * A bare `catch { rows = [] }` would turn every database error on the failure
+   * write into a promotion, which reports a report that may not exist and is
+   * the opposite of the guarantee. So a violation of a DIFFERENT constraint
+   * must still behave exactly as it did before this landing existed: retried by
+   * `withDbRetry`, then thrown, leaving the walkthrough for the reclaim.
+   */
+  it("rethrows a refusal that is not that constraint, and keeps the walkthrough", async () => {
+    const queued = job({ id: 27, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    // The claim, then three attempts, all raising a different constraint.
+    returningQueue = [
+      [claimed],
+      checkViolation("report_jobs_some_other_rule"),
+      checkViolation("report_jobs_some_other_rule"),
+      checkViolation("report_jobs_some_other_rule"),
+    ];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    // The file's own helper, not a re-inlined 1200. The retry budget is two
+    // constants in the product and a literal here is the copy that gets missed.
+    await settleRetries();
+
+    // RETRIED, not swallowed: three attempts, and no promotion.
+    expect(updates.filter((u) => u.values.status === "failed")).toHaveLength(3);
+    expect(
+      updates.find((u) => u.values.status === "succeeded"),
+    ).toBeUndefined();
+    // And the walkthrough survives for the reclaim, which is the whole point of
+    // not treating an unknown database failure as a finished report.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+  });
+
+  /**
+   * THE SECOND CLAUSE OF THE GUARD, which nothing measured until a review
+   * mutated it.
+   *
+   * Deleting `driver?.code !== CHECK_VIOLATION` from the catch left all 82
+   * tests in this file green, so any error carrying the right constraint name
+   * under ANY code was being converted into a promotion. The name is not the
+   * whole key: a unique-violation or a foreign-key refusal naming this
+   * constraint is a different fact and must be retried and rethrown like any
+   * other database failure.
+   */
+  it("rethrows a refusal that names the constraint under a different code", async () => {
+    const queued = job({ id: 28, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const claimed = {
+      ...queued,
+      status: "running",
+      attempts: MAX_REPORT_JOB_ATTEMPTS,
+    };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    const wrongCode = () =>
+      checkViolation(REPORT_JOB_FAILED_HOLDS_NO_REPORT, "23505");
+    returningQueue = [[claimed], wrongCode(), wrongCode(), wrongCode()];
+    runReportPipeline.mockRejectedValue(new Error("could not refresh the PDF"));
+
+    kickJobRunner();
+    await settleRetries();
+
+    expect(updates.filter((u) => u.values.status === "failed")).toHaveLength(3);
+    expect(
+      updates.find((u) => u.values.status === "succeeded"),
+    ).toBeUndefined();
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
+  });
+
+  /**
+   * THE THIRD CLAUSE, and it was unmeasured for the same reason.
+   *
+   * Deleting `succeeding ||` also left 82 of 82 green. The success arm writes
+   * `succeeded` with a report id, which cannot violate this constraint, so a
+   * violation arriving there is not this rule firing: it is something else
+   * wrong, and swallowing it would record a run as succeeded on the strength of
+   * an error nobody understood.
+   */
+  it("rethrows the same refusal on the SUCCESS arm, which cannot have caused it", async () => {
+    const queued = job({ id: 29 });
+    const claimed = { ...queued, status: "running", attempts: 1 };
+    selectResults = [[queued], []];
+    claimReturns = [claimed];
+    returningQueue = [
+      [claimed],
+      checkViolation(),
+      checkViolation(),
+      checkViolation(),
+    ];
+    runReportPipeline.mockResolvedValue({ reportId: 77 });
+
+    kickJobRunner();
+    await settleRetries();
+
+    // Every succeeded write carried the report id, so the promotion arm never
+    // stood in for the write that failed.
+    const succeededWrites = updates.filter(
+      (u) => u.values.status === "succeeded",
+    );
+    expect(succeededWrites).toHaveLength(3);
+    for (const u of succeededWrites) expect(u.values.reportId).toBe(77);
+
+    // THE ERROR THAT ESCAPED IS THE DRIVER'S OWN, which is the assertion the
+    // clause is really for. Reported as anything else, this arrives as a race
+    // that did not happen instead of as a constraint refusing a write that
+    // cannot violate it.
+    expect(captureJobError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cause: expect.objectContaining({ code: CHECK_VIOLATION }),
+      }),
+      "job_finalize",
+      claimed.id,
+    );
+
+    // And the walkthrough survives, because the run never reached a terminal
+    // state it could act on.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
   /**
