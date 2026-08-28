@@ -649,6 +649,7 @@ describe("the check scripts are wired into the required job", () => {
 
   it("has the checks this repository expects", () => {
     expect(checkNames.sort()).toEqual([
+      "check:deploy-freshness",
       "check:deploy-workflow",
       "check:docs-hygiene",
       "check:env-example",
@@ -657,6 +658,20 @@ describe("the check scripts are wired into the required job", () => {
       "check:render-config",
     ]);
   });
+
+  /**
+   * Checks that deliberately do NOT run in `verify`, each naming the workflow
+   * that runs them instead. `verify` is a required PR check, so everything in
+   * it must be answerable from the diff alone; a check that asks a LIVE system
+   * a question would let a hosting blip block every open PR, and a production
+   * deployment that is legitimately mid-catchup would red unrelated work. The
+   * wiring assertion still applies -- against the check's own workflow --
+   * because a script wired into nothing is the orphan this suite exists to
+   * refuse.
+   */
+  const NOT_IN_VERIFY: Record<string, string> = {
+    "check:deploy-freshness": ".github/workflows/deploy-watch.yml",
+  };
 
   /**
    * EVERY ONE OF THEM, not just the new one. `pnpm run` on a script whose
@@ -674,6 +689,7 @@ describe("the check scripts are wired into the required job", () => {
 
   it("runs every one of them as a step of verify", () => {
     for (const name of checkNames) {
+      if (name in NOT_IN_VERIFY) continue;
       expect(
         stepRunning(
           workflow,
@@ -683,4 +699,30 @@ describe("the check scripts are wired into the required job", () => {
       ).toBeGreaterThanOrEqual(0);
     }
   });
+
+  it.each(Object.entries(NOT_IN_VERIFY))(
+    "%s is wired into its own workflow, so the exception is not an orphan",
+    (name, workflowPath) => {
+      // Through stepRunning, not a substring: a commented-out step still
+      // contains the command's text, and a script wired into a comment is
+      // wired into nothing, which is the orphan this test exists to refuse.
+      const own = readFileSync(path.join(repoRoot, workflowPath), "utf8");
+      expect(
+        stepRunning(
+          own,
+          "freshness",
+          `pnpm --filter @workspace/scripts run ${name}`,
+        ),
+      ).toBeGreaterThanOrEqual(0);
+      // And NOT into verify: a live-system question inside the required check
+      // is exactly what the exception exists to keep out.
+      expect(
+        stepRunning(
+          workflow,
+          "verify",
+          `pnpm --filter @workspace/scripts run ${name}`,
+        ),
+      ).toBeLessThan(0);
+    },
+  );
 });

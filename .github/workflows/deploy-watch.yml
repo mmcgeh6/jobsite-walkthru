@@ -1,0 +1,99 @@
+name: Deploy watch
+
+# A merge to main once produced ZERO workflow runs: no CI, no Deploy, nothing
+# red to look at. The push event was never delivered, so nothing triggered BY
+# that event could have noticed, and production stayed on the previous commit in
+# silence. This watch runs on a schedule precisely so it shares no fate with the
+# push event; the manual trigger exists so a person can ask the question on
+# demand after a merge.
+#
+# What a RED run means, and what to do: production is not serving the tip of
+# main, and the gap contains files the deploy filter deploys for -- a deploy
+# either never fired or never finished. The recovery is running the Deploy
+# workflow by hand on main (its own file carries the runbook); it is a full
+# production deploy with its migration, which is why THIS workflow only ever
+# reports and never deploys.
+#
+# A gap made only of files the deploy filter ignores is a legitimate skip and
+# stays green: a watch that cries wolf on a docs-only merge gets ignored inside
+# a week. The check reads the filter from deploy.yml itself at the commit it
+# runs from, so the list is never duplicated here.
+#
+# GitHub disables cron workflows in repositories with no activity for 60 days;
+# this repository is active, and the manual trigger still works if that ever
+# happens. Four runs a day is the deliberate cadence: the failure this catches
+# is rare and the exposure it bounds is "production quietly behind", where hours
+# matter and minutes do not.
+#
+# Who hears a red run: GitHub notifies the account that last edited the cron
+# line below, under that account's own "failed workflows only" setting. Keep
+# the authorship of that line deliberate, and treat editing it as taking over
+# the pager for this watch.
+
+on:
+  schedule:
+    - cron: "23 1,7,13,19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # For the stand-down step only: reading whether a Deploy run is in flight.
+  actions: read
+
+concurrency:
+  group: deploy-watch
+  cancel-in-progress: true
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # fetch-depth: 0 because the check resolves the deployed commit and walks
+      # its ancestry to the tip; a depth-1 clone cannot see either. The ref is
+      # pinned to main so a future trigger addition cannot point the comparison
+      # at a branch tip production was never meant to serve.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Refresh main right before the check: the install takes minutes, and a
+      # deploy that completes inside that window would otherwise be judged
+      # against a stale tip, where its commit is unknown to this clone and
+      # reads as rewritten history. clean: false because the default clean
+      # sweeps ignored files, which is the node_modules the next step needs.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+          clean: false
+      # A deploy takes minutes (migration, wait-for-live, then the static
+      # site), and a run inside that window would honestly see production
+      # behind the tip -- a red whose recovery instruction would start a
+      # SECOND full deploy mid-flight. Standing down is not a missed signal:
+      # if that deploy dies, its own run is red, and the next tick here still
+      # fires.
+      - name: Stand down while a deploy is in flight
+        id: inflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          busy=0
+          for status in in_progress queued; do
+            n=$(gh api "/repos/${{ github.repository }}/actions/workflows/deploy.yml/runs?status=${status}&per_page=1" --jq .total_count)
+            busy=$((busy + n))
+          done
+          echo "deploy runs in flight: ${busy}"
+          echo "busy=${busy}" >> "$GITHUB_OUTPUT"
+      - name: Production serves the tip of main, or the gap is one the deploy filter skips
+        if: steps.inflight.outputs.busy == '0'
+        run: pnpm --filter @workspace/scripts run check:deploy-freshness
