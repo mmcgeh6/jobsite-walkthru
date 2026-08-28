@@ -9,22 +9,13 @@ import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
  *
  * `report-pipeline.ts` writes a report's frames into `report_<uuid>` BEFORE the
  * transaction that inserts the rows pointing at them, and its catch removes
- * that whole directory when the save is not known to have landed. The flag it
- * reads used to be a boolean set only once the transaction RESOLVED, so the
- * window was exactly the commit: a save that lands and loses its
- * acknowledgement (a reset connection, a failover, a timeout on the round trip)
- * rejected, and the catch recursively deleted the directory the just-committed
- * findings point at. The PM opens a real report with every picture gone, and a
- * screenshot cannot be regenerated once the runner has deleted the walkthrough.
+ * that directory when the save is not known to have landed. The product asks
+ * whether the transaction CALLBACK finished rather than which error came back;
+ * the reasoning for that, and what the safe branch costs, is stated once at the
+ * `save` declaration in that file and is not repeated here.
  *
- * The distinction the product now draws is NOT which error came back. That is
- * the trap: a pg code proves the server spoke, a connection error proves
- * nothing, the pipeline's own deliberate throw inside the callback rolls back
- * carrying no code at all, and drizzle wraps driver errors so a code lives on
- * `.cause`. It asks the one question the code can answer exactly instead, which
- * is whether the callback FINISHED. If it did not, no COMMIT was ever issued
- * and nothing landed. If it did, the commit is the only thing left and its
- * outcome is unknown.
+ * What this file adds is the part a reader cannot get from that argument: the
+ * three shapes actually behave differently on a real disk.
  *
  * THE FILESYSTEM HERE IS REAL, which is the point of the file. `DATA_DIR` is
  * pointed at a temp directory before the module is imported, so every assertion
@@ -41,10 +32,23 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tme-pipeline-"));
 process.env.DATA_DIR = dataDir;
 
 const transactionBehaviour = vi.hoisted(() => ({
-  /** "commit" resolves. "in-doubt" runs the callback, then rejects, which is a
-   *  commit whose acknowledgement was lost. "callback-throws" rejects from
-   *  inside, before any COMMIT could have been issued. */
-  mode: "commit" as "commit" | "in-doubt" | "callback-throws",
+  /**
+   * "commit" resolves.
+   * "in-doubt" runs the callback to completion, THEN rejects: a commit whose
+   *   acknowledgement was lost.
+   * "fails-mid-callback" rejects from a statement INSIDE the callback, the way
+   *   a constraint violation or the pipeline's own ownership refusal arrives.
+   *   It must genuinely enter the callback and get part-way: a fake that
+   *   rejects before invoking it models a failed BEGIN instead, and would let
+   *   an assignment moved to the callback's FIRST line pass as correct.
+   * "begin-fails" rejects without invoking the callback at all.
+   */
+  mode: "commit" as
+    | "commit"
+    | "in-doubt"
+    | "fails-mid-callback"
+    | "begin-fails",
+  callbackEntered: false,
   callbackFinished: false,
 }));
 
@@ -82,6 +86,16 @@ vi.mock("@workspace/db", async () => {
     self.where = () => self;
     self.values = () => self;
     self.returning = () => {
+      // Mid-callback failure, raised from the FINDINGS insert specifically: the
+      // report row is already inserted by then, so the callback has genuinely
+      // done work and is genuinely part-way through, which is what makes this
+      // a control over WHERE the state is assigned rather than merely whether.
+      if (
+        lastTable === "findings" &&
+        transactionBehaviour.mode === "fails-mid-callback"
+      ) {
+        throw new Error("insert failed inside the transaction");
+      }
       if (lastTable === "projects") return [{ id: 3, name: "Site" }];
       if (lastTable === "findings") return [{ id: 9, findingOrder: 1 }];
       if (lastTable === "report_jobs") return [{ id: 55 }];
@@ -98,15 +112,16 @@ vi.mock("@workspace/db", async () => {
       insert: (...a: unknown[]) => chain.insert(...a),
       update: (...a: unknown[]) => chain.update(...a),
       select: (...a: unknown[]) => chain.select(...a),
+      // Modelled on drizzle's real node-postgres session, which issues BEGIN,
+      // awaits the callback, then issues COMMIT, and rethrows whichever of the
+      // three failed. `drizzle-commit-ordering.test.ts` pins that shape against
+      // the real library, so this fake is a stand-in for something measured
+      // rather than for something assumed.
       transaction: async (fn: (t: unknown) => unknown) => {
-        if (transactionBehaviour.mode === "callback-throws") {
-          // Thrown from inside the callback, the way a constraint violation or
-          // the pipeline's own ownership refusal arrives. drizzle rolls back and
-          // rethrows, so the caller sees a rejection here too: the ONLY thing
-          // separating this from the case above is how far the callback got.
-          await Promise.resolve();
-          throw new Error("insert failed inside the transaction");
+        if (transactionBehaviour.mode === "begin-fails") {
+          throw new Error("Connection terminated unexpectedly");
         }
+        transactionBehaviour.callbackEntered = true;
         const result = await fn(chain);
         transactionBehaviour.callbackFinished = true;
         if (transactionBehaviour.mode === "in-doubt") {
@@ -215,6 +230,7 @@ function snapshot(): string[] {
 beforeEach(() => {
   vi.clearAllMocks();
   transactionBehaviour.mode = "commit";
+  transactionBehaviour.callbackEntered = false;
   transactionBehaviour.callbackFinished = false;
   ensureFreshPdf.mockResolvedValue("/tmp/r.pdf");
   analyzeVideo.mockResolvedValue({
@@ -269,15 +285,33 @@ describe("runReportPipeline, when the save's outcome is unknown", () => {
     expect(inDoubtWarnings()).toHaveLength(1);
   });
 
-  it("still removes them when the save provably did not land", async () => {
+  it("still removes them when a statement inside the save failed", async () => {
     const before = snapshot();
-    transactionBehaviour.mode = "callback-throws";
+    transactionBehaviour.mode = "fails-mid-callback";
 
     await expect(runReportPipeline(input)).rejects.toThrow(
       "insert failed inside the transaction",
     );
 
+    // Entered but did not finish, which is the whole distinction. Both are
+    // asserted: without the first, a fake that never ran the callback would
+    // satisfy this test, and an assignment moved to the callback's opening
+    // line would then read as correct while every ordinary insert failure
+    // stopped deleting.
+    expect(transactionBehaviour.callbackEntered).toBe(true);
     expect(transactionBehaviour.callbackFinished).toBe(false);
+    expect(reportDirsCreatedBy(before)).toHaveLength(0);
+  });
+
+  it("still removes them when the save could not even be opened", async () => {
+    const before = snapshot();
+    transactionBehaviour.mode = "begin-fails";
+
+    await expect(runReportPipeline(input)).rejects.toThrow(
+      "Connection terminated unexpectedly",
+    );
+
+    expect(transactionBehaviour.callbackEntered).toBe(false);
     expect(reportDirsCreatedBy(before)).toHaveLength(0);
   });
 

@@ -1075,14 +1075,11 @@ async function runJobInner(job: ReportJob): Promise<void> {
  * are on a disk it does not touch.
  *
  * The one path that used to make that gap real is closed at its source rather
- * than here. `report-pipeline.ts` gated its screenshot-directory cleanup on a
- * boolean set only after `db.transaction()` RESOLVED, so a COMMIT that landed
- * and lost its acknowledgement deleted files the committed findings reference.
- * It now distinguishes a transaction whose callback never finished, where
- * nothing was committed and the directory is removed as before, from one whose
- * commit outcome is unknown, where the directory is kept and the orphan sweep
- * decides. So the report this promotes is no longer damaged by the same dropped
- * connection that promoted it.
+ * than here: `report-pipeline.ts` no longer deletes a report's screenshots when
+ * its save's commit outcome is unknown, so the report this promotes is no
+ * longer damaged by the same dropped connection that promoted it. The argument
+ * for that, and what it does and does not buy, is stated once at the `save`
+ * declaration in that file rather than repeated here.
  *
  * That is a narrowing, not a guarantee, and the difference matters to anyone
  * reading this to size a change: a directory can still be lost to something
