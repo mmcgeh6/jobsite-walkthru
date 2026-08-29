@@ -31,6 +31,7 @@ export * from './frameNotFoundResponse';
 export * from './frameStrip';
 export * from './frameStripEntry';
 export * from './healthStatus';
+export * from './healthStatusStatus';
 export * from './listReportsParams';
 export * from './listReportsSort';
 export * from './loginInput';

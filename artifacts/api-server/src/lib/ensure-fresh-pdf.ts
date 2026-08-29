@@ -135,7 +135,11 @@ const MAX_RENDER_ATTEMPTS = 3;
  * so this cap is untouched. The figures above were taken against one render per
  * tick and are the right ones to multiply.
  */
-const MAX_CONCURRENT_RENDERS = 2;
+// Exported for `db-health.test.ts`, which derives the health probe's floor
+// from this number and the per-render measurements above rather than
+// restating them. Raising either there without re-deriving that bound is what
+// the import is there to make fail.
+export const MAX_CONCURRENT_RENDERS = 2;
 let activeRenders = 0;
 const renderQueue: Array<() => void> = [];
 

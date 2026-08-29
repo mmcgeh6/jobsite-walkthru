@@ -9,11 +9,13 @@ import * as zod from 'zod';
 
 
 /**
- * Returns server health status
+ * Whether this instance can serve, and whether restarting it would help.
+The host polls this to decide an instance is alive, and restarts one that fails consecutively. So the two ways of being unwell are answered differently on purpose: a database that REFUSES is 200 with a degraded status, because a fresh process would be refused too and restarting only interrupts whatever is running; a database that never ANSWERS is 503, because that is a wedge a restart clears.
+The body carries one word either way. This route takes no session, so it publishes nothing about the deployment beyond whether it is well.
  * @summary Health check
  */
 export const HealthCheckResponse = zod.object({
-  "status": zod.string()
+  "status": zod.enum(['ok', 'degraded'])
 })
 
 

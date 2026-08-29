@@ -893,3 +893,52 @@ Two consequences worth carrying:
   mapping lived inside it, restoring the cast left all 900 api-server tests
   green. `src/lib/drizzle-raw-sql-types.test.ts` pins the driver behaviour
   itself against a stub client, so a drizzle bump that changes it goes red.
+
+<a id="the-health-check-asks-two-questions"></a>
+
+## `/api/healthz` decides whether a RESTART would help, not whether the database is up.
+
+**`/api/healthz` decides whether a RESTART would help, not whether the database
+is up, and the difference is the whole design.** The host polls this route and
+restarts an instance after 60 seconds of consecutive failures, so answering
+"the database is down" would turn any database outage into a service that
+restarts every minute for the length of it, on a single instance that also runs
+the job runner, the Dropbox poller and the disk sweeps in process. The restarts
+would fix nothing and would interrupt whatever report was running.
+
+**Two signals answer it and neither is sufficient alone.** How it failed: a
+refusal comes back immediately and would refuse a fresh process too, so it is
+`degraded` and answers 200. Silence means this process cannot make progress on
+sockets a fresh one would not inherit, so it is `wedged`. But failure speed is
+only a PROXY for "process-local" and it is wrong in both directions, which is
+why the second signal exists. A network path that DROPS packets rather than
+refusing them hangs the connect and reads as a wedge while a restart cannot
+possibly help; and `53300`, too many connections, arrives fast while a restart
+is exactly the fix when this process is the one holding them. So `53300` is
+classified as a wedge, and a wedge is only worth a 503 once this process has
+been up longer than `RESTART_GRACE_MS`. A process younger than that has just
+been restarted and it did not work.
+
+**The probe goes through the SHARED pool, and sees an exhausted one rather than
+a poisoned one.** `pool.query` queues behind a pool with every client checked
+out, which is the case worth restarting for. It does not see partial poisoning:
+pg-pool opens a new client whenever it is below `max` with nothing idle, so nine
+dead connections and one free slot answers `ok`. That is the right threshold and
+not a limitation worked around, because while the pool can still hand out a
+working client every request is still being served.
+
+**The check must not become the outage it detects.** `pg` cannot cancel a query,
+so a probe the bound gave up on keeps its slot in the pool's pending queue.
+Probing again on the next request would start a fresh one every bound-plus-cache
+and ten of those occupy every client in a pool of ten. While an abandoned query
+is outstanding the answer is already known and no new one is issued, so a wedge
+costs exactly one. The route is also public, so the answer is cached for a
+second and concurrent callers share one probe.
+
+**The bound is bracketed at both ends by something real**, which is the reason
+to trust it: above the longest blocking burst the render caps allow, and below
+the host's own five second per-request timeout. That leaves about 2.1 seconds
+over the worst burst those caps allow, and it is deliberately not the thing
+carrying the guarantee. What prevents a false restart
+is that the host needs 60 seconds of CONSECUTIVE failures, so one probe landing
+inside a render burst costs nothing.

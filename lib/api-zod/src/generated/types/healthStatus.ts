@@ -5,7 +5,8 @@
  * Site Readiness Report API
  * OpenAPI spec version: 0.19.0
  */
+import type { HealthStatusStatus } from './healthStatusStatus';
 
 export interface HealthStatus {
-  status: string;
+  status: HealthStatusStatus;
 }

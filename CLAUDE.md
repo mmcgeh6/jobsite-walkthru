@@ -382,6 +382,8 @@ those eleven were 65% of it.
 
 - **`db.execute()` returns every date and timestamp as a STRING, not a `Date`, and a cast will not save you.** [Full entry](docs/GOTCHAS.md#db-execute-returns-strings)
 
+- **`/api/healthz` decides whether a RESTART would help, not whether the database is up.** [Full entry](docs/GOTCHAS.md#the-health-check-asks-two-questions)
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 
@@ -458,6 +460,17 @@ is a failure rather than a skip, so the job runs, asks `GET /api/version` what
 production is serving, finds it is not this commit, reports that there is
 nothing to name and exits 0. The pair to read is deploy red, tag green, nothing
 shipped.
+
+**"Deploy red, tag green" now has a SECOND meaning, and they need opposite
+responses.** The pairing above assumes the deploy failed before it changed
+anything. Since `/api/healthz` became a real check it can also fail at the very
+last step, the smoke check, with both services already live: the API is up,
+answering, and reporting that it cannot reach the database. `tag` then finds
+this commit IS serving and names the release, so the run reads red-then-green
+while production is fully updated. Re-running that job would redeploy
+production and re-run its migration for a fault that is not in the deploy. The
+smoke check tells the two apart in its own output and says which one it hit, so
+read the step before reaching for a button.
 
 - **Order is load-bearing: API first, static site second.** The API deploy also
   runs the schema migration (Render's `preDeployCommand`), and the API is the
