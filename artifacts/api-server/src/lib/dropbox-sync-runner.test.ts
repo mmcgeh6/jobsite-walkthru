@@ -32,7 +32,11 @@ import {
 } from "./dropbox-sync-eligibility";
 import { retryAfterFromDbNow } from "./dropbox-sync-sql";
 import { logger } from "./logger";
-import type { DropboxSyncStore, SyncCandidate } from "./dropbox-sync-store";
+import type {
+  DropboxSyncStore,
+  QueueHealthReading,
+  SyncCandidate,
+} from "./dropbox-sync-store";
 
 /**
  * The runner is where every rule that can be wrong lives, and this file is the
@@ -160,6 +164,8 @@ function makeHarness(
     uploadPdf?: ReturnType<typeof vi.fn>;
     ensureFolder?: ReturnType<typeof vi.fn>;
     config?: Partial<DropboxSyncDeps["config"]>;
+    /** What the watchdog's read answers. Omitted means a healthy empty queue. */
+    queueHealth?: QueueHealthReading;
   } = {},
 ): Harness {
   const order: string[] = [];
@@ -171,6 +177,35 @@ function makeHarness(
 
   const store = {
     markReportsBehind: track("markReportsBehind", 0),
+    // A VALID, HEALTHY READING BY DEFAULT, never a bare `vi.fn()`.
+    //
+    // The watchdog runs from the timer callback on every poller test in this
+    // file, so a fake returning `undefined` would reach the decision function
+    // in all of them. It would throw, the watchdog's own catch would swallow
+    // it, and every one of those tests would stay green over a monitor that
+    // never worked. That is the recorded shape where adding one export to a
+    // module mocked by seventeen files turned exactly one of them into an
+    // unexplained failure while the other sixteen sat on the same landmine.
+    //
+    // Empty rather than merely well-formed: `headReportId: null` is the
+    // ordinary production state, and it is also what keeps the stall-detector
+    // test's `error.mock.calls.length` assertion measuring only the stall.
+    readQueueHealth: vi.fn(async () => {
+      order.push("readQueueHealth");
+      return (
+        options.queueHealth ?? {
+          headReportId: null,
+          headBehindSince: null,
+          headSyncedAt: null,
+          oldestReportId: null,
+          oldestSyncedAt: null,
+          behindCount: 0,
+          serviceableCount: 0,
+          undeliverableCount: 0,
+          now: options.now ?? t(BASE + SYNC_QUIET_PERIOD_MS + 1),
+        }
+      );
+    }),
     listCandidates: vi.fn(async () => {
       order.push("listCandidates");
       return {

@@ -447,3 +447,51 @@ describe("the renderer columns keep their separate jobs", () => {
     }
   });
 });
+
+describe("the queue watchdog's read delegates its mapping", () => {
+  /**
+   * A CI-RUNNABLE GUARD, which the manual gate is not.
+   *
+   * `readQueueHealth` returns through `mapQueueHealthRow`, and nothing else can
+   * see that it still does. Replacing the call with
+   * `as unknown as QueueHealthReading` leaves `typecheck` clean, the whole
+   * suite green, and the SQL gate green, because none of them executes this
+   * module. In production `reading.now.getTime` would then throw inside
+   * `decideQueueHealth`, the watchdog's own catch would swallow it, and the
+   * monitor would report itself broken for ever.
+   *
+   * That is a literal restoration of the defect this file exists for: the same
+   * cast, on the same driver values, took delivery down for a day.
+   */
+  const readQueueHealthBody = (): string => {
+    const from = source.indexOf("async function readQueueHealth");
+    const to = source.indexOf("export const dropboxSyncStore", from);
+    // Both ends asserted. An indexOf that moved would hand every check below an
+    // empty string, and an empty string contains no cast either.
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    const body = source.slice(from, to);
+    expect(body.length).toBeGreaterThan(400);
+    return body;
+  };
+
+  it("returns through the tested mapper", () => {
+    expect(readQueueHealthBody()).toContain("return mapQueueHealthRow(");
+  });
+
+  it("casts the rows to unknown records only, never to the reading itself", () => {
+    // The narrow cast on `result.rows` is expected and unavoidable: hand
+    // written SQL has no schema to trust. What must never appear is a cast to
+    // the RESULT type, which is the one that skips every conversion.
+    const body = readQueueHealthBody();
+
+    expect(body).not.toContain("as QueueHealthReading");
+    expect(body).not.toContain("as unknown as");
+  });
+
+  it("takes the epoch as its only argument, so the population stays scoped", () => {
+    expect(readQueueHealthBody()).toContain(
+      "AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')",
+    );
+  });
+});

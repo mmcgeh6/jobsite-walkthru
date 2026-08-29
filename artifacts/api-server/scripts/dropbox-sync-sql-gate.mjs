@@ -230,6 +230,67 @@ const CANDIDATES = `
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
      LIMIT $3`;
 
+// The queue watchdog's read, copied like the rest. `$1` is the epoch, `$2` the
+// permanent-failure cap.
+//
+// The shape is the assertion here as much as the WHERE clauses are. It returns
+// exactly ONE row always, including when nothing is behind, because the
+// ordinary production state is an empty queue and the mapper it feeds throws on
+// a missing row by contract. A plain `ORDER BY ... LIMIT 1` returns none there,
+// and the watchdog swallows its own failures, so that throw would kill the
+// monitor silently on the most common state there is.
+// The two shared predicates, copied like everything else here. They are the
+// SAME expressions `listCandidates` now interpolates, which is what makes the
+// watchdog's population and the sweeper's provably one population.
+const mayServe = (a) => `(
+       coalesce(${a}.permanent_failures, 0) < $2
+   AND coalesce(${a}.retry_after, '-infinity'::timestamp) < ${DB_NOW}
+  )`;
+const terminal = (a) => `(
+    coalesce(${a}.permanent_failures, 0) >= $2
+  )`;
+
+const queueScope = `
+      FROM reports r
+      JOIN projects p ON p.id = r.project_id
+      LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+     WHERE ${behindOn("s", "r", "p")}
+       AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')`;
+
+const QUEUE_HEALTH = `
+    SELECT counts.serviceable_count              AS serviceable_count,
+           counts.undeliverable_count            AS undeliverable_count,
+           counts.behind_count                   AS behind_count,
+           head.report_id                        AS head_report_id,
+           head.behind_since_ms                  AS head_behind_since_ms,
+           head.synced_at_ms                     AS head_synced_at_ms,
+           oldest.report_id                      AS oldest_report_id,
+           oldest.synced_at_ms                   AS oldest_synced_at_ms,
+           (EXTRACT(EPOCH FROM now()) * 1000)    AS now_ms
+      FROM (SELECT 1) AS one
+      LEFT JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE ${mayServe("s")})  AS serviceable_count,
+               count(*) FILTER (WHERE ${terminal("s")})  AS undeliverable_count,
+               count(*)                                  AS behind_count
+          ${queueScope}
+      ) AS counts ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                                             AS report_id,
+               (EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000) AS behind_since_ms,
+               (EXTRACT(EPOCH FROM (s.synced_at AT TIME ZONE 'UTC')) * 1000)    AS synced_at_ms
+          ${queueScope}
+           AND ${mayServe("s")}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS head ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                                          AS report_id,
+               (EXTRACT(EPOCH FROM (s.synced_at AT TIME ZONE 'UTC')) * 1000) AS synced_at_ms
+          ${queueScope}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS oldest ON true`;
+
 const CLAIM = `
     UPDATE report_dropbox_syncs
        SET retry_after = ${DB_NOW} + make_interval(secs => $2),
@@ -239,7 +300,9 @@ const CLAIM = `
     RETURNING report_id`;
 
 let failures = 0;
+let checksRun = 0;
 const check = (name, ok, detail = "") => {
+  checksRun += 1;
   console.log(
     `${ok ? "  ok  " : "  FAIL"}  ${name}${detail ? `  (${detail})` : ""}`,
   );
@@ -406,8 +469,13 @@ section("0. the statements here still match the ones the server runs");
       "ORDER BY s.behind_since ASC NULLS LAST, r.id ASC",
     ],
     [
-      "candidates: the failure cap is strict",
-      "AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}",
+      // THE CALL, not the spelling. The cap and the backoff clause moved into
+      // `sweeperMayServe` so the candidate read and the queue watchdog cannot
+      // answer differently. Two hand-written copies were what allowed that, and
+      // a docblock in this branch claimed they were already shared when they
+      // were not.
+      "candidates: the population comes from the shared fragment",
+      'AND ${sweeperMayServe(sql.raw("s"))}',
     ],
     ["candidates: the window is bounded by the caller", "LIMIT ${limit}"],
     // These three are epoch MILLISECONDS, not instants, and the change was a
@@ -717,6 +785,175 @@ section("0. the statements here still match the ones the server runs");
   ];
   for (const [name, fragment] of sweepFragments) {
     check(name, sweepHaystack.includes(squash(fragment)));
+  }
+}
+
+// THE QUEUE WATCHDOG'S FRAGMENTS ARE SEARCHED IN ITS OWN STATEMENT, not in the
+// pile above. Measured, after writing them the other way first: changing the
+// watchdog's ORDER BY left this section GREEN, because `listCandidates` carries
+// a byte-identical ordering line and the shared haystack cannot tell which
+// statement it found it in. Removing the population filter from the head
+// subquery also passed, because the same fragment appears again in the count
+// subquery beside it. That is the same failure this file already records for
+// the frame picker, and a drift check that answers about the wrong statement is
+// worse than none, because it gets quoted as coverage.
+// THE CANDIDATE READ'S SHARED-FRAGMENT USE, IN ITS OWN SLICE.
+//
+// Section 0's copy of this check is in the shared haystack, and a mutation
+// proved it blind: reverting `listCandidates` to two hand-written clauses left
+// it GREEN, because `readQueueHealth` in the same file still contains the
+// identical fragment call and the pile cannot tell which statement it found it
+// in. That is the same failure this file already records for the frame picker,
+// reproduced here, and it matters more than it looks: two hand-written copies
+// of that predicate are two chances for the sweeper and its watchdog to
+// disagree about which reports the client is owed.
+section("0a. the candidate read still asks the shared population fragment");
+{
+  const store = fs.readFileSync(STORE, "utf8");
+  const squash = (s) => s.replace(/\s+/g, " ").trim();
+  const from = store.indexOf("async function listCandidates");
+  const to = store.indexOf("async function claim", from);
+  // COMMENTS STRIPPED FIRST, and the negative checks below are why. This
+  // function's body explains in prose why the backoff clause has to live in
+  // this statement, so a scan of the raw text finds the words it is looking for
+  // inside the sentence that says where they should be. Measured: the check
+  // failed on correct code for exactly that reason. Same lesson this repository
+  // has recorded once already about a scan counting its own documentation.
+  const code = squash(
+    store
+      .slice(from, to)
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/^\s*\/\/.*$/gm, " "),
+  );
+  check(
+    "the candidate read is where this gate expects to find it",
+    from !== -1 && to > from,
+    `from=${from} to=${to}`,
+  );
+  // AND THE STRIPPER LEFT REAL CODE BEHIND. A stripper that ate everything
+  // would satisfy both negative checks below and prove nothing at all.
+  check(
+    "and stripping its comments left the statement itself",
+    code.length > 400 && code.includes("FROM report_dropbox_syncs s"),
+    `length=${code.length}`,
+  );
+  check(
+    "it filters on the shared fragment, not a hand-written copy",
+    code.includes(squash('AND ${sweeperMayServe(sql.raw("s"))}')),
+  );
+  check(
+    "and carries no second spelling of the cap beside it",
+    !code.includes("permanent_failures <"),
+  );
+  check("nor of the backoff", !code.includes("retry_after, '-infinity'"));
+}
+
+section("0b. the queue watchdog's own statement has not drifted");
+{
+  const store = fs.readFileSync(STORE, "utf8");
+  const squash = (s) => s.replace(/\s+/g, " ").trim();
+  const from = store.indexOf("async function readQueueHealth");
+  const to = store.indexOf("export const dropboxSyncStore", from);
+  check(
+    "the statement is where this gate expects to find it",
+    from !== -1 && to > from,
+    `from=${from} to=${to}`,
+  );
+  const statement = squash(store.slice(from, to));
+  // A FLOOR ON THE SLICE. An indexOf that moved would hand the checks below an
+  // empty string, every `includes` would fail, and the section would look like
+  // a drift it is not. Too small is a broken gate, not a broken product.
+  check(
+    "and the slice actually contains a statement",
+    statement.length > 400,
+    `length=${statement.length}`,
+  );
+
+  for (const [name, fragment] of [
+    [
+      "queue watch: the head is filtered by the population fragment the sweeper shares",
+      'AND ${sweeperMayServe(sql.raw("s"))} ORDER BY',
+    ],
+    [
+      "queue watch: the terminal count is a separate question, not a negation",
+      'count(*) FILTER (WHERE ${undeliverable(sql.raw("s"))}) AS undeliverable_count',
+    ],
+    [
+      // NULLS FIRST would put a report whose anchor has not been re-stamped yet
+      // at the head, which is normal for up to one tick after every delivery,
+      // and cannot be served by this table's only index. The tiebreak is not
+      // defensive: the marking statement stamps ONE now() per run, so ties are
+      // the common case and without it the head flaps between healthy reports.
+      "queue watch: ordering, nulls last and the id tiebreak",
+      "ORDER BY s.behind_since ASC NULLS LAST, r.id ASC LIMIT 1",
+    ],
+    [
+      // Without it the statement returns no rows on an empty queue, the mapper
+      // throws by contract, and the watchdog's own catch swallows it: a dead
+      // monitor on the most common state there is.
+      "queue watch: totality, so an empty queue still returns one row",
+      "FROM (SELECT 1) AS one LEFT JOIN LATERAL",
+    ],
+    [
+      // A report with no sync row at all is what a broken marking statement
+      // leaves, and an inner join cannot see the one state with no other
+      // signal anywhere.
+      "queue watch: left joined from reports, so a missing sync row is visible",
+      "LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id",
+    ],
+    [
+      // The lateral's join predicate. `ON true` becoming `ON false` makes every
+      // production reading report a null head beside a positive count, and this
+      // gate runs its own copy so section 16 would stay green through it.
+      "queue watch: the lateral is joined ON true, so the head is not discarded",
+      ") AS head ON true",
+    ],
+    [
+      // The second head, over the unfiltered population. It is the only thing
+      // that can see a queue parked entirely behind backoffs, which is what a
+      // revoked token or a Dropbox outage looks like.
+      "queue watch: a second head over the unfiltered population",
+      ") AS oldest ON true",
+    ],
+    [
+      "queue watch: the counts come off one scan, with FILTER",
+      "count(*) FILTER (WHERE",
+    ],
+    [
+      // Deleting this makes the oldest untouched pre-launch report a permanent
+      // head, and the alarm never stops.
+      "queue watch: scoped by the epoch, on updated_at",
+      "AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')",
+    ],
+    [
+      "queue watch: the population is the behind predicate itself",
+      '${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+    ],
+    [
+      // The mapper delegation. Restoring an inline cast here is invisible to
+      // typecheck and to the suite, and would put `as Date` back on the path
+      // that took delivery down for a day.
+      "queue watch: the row goes through the tested mapper, never an inline cast",
+      "return mapQueueHealthRow(",
+    ],
+    // ONE PER PROJECTED ALIAS, mirroring what section 0 does for the candidate
+    // read. Without these the list covered clauses only, and it PASSED while
+    // the statement grew three new columns this gate's copy did not have:
+    // section 16 went on executing a statement the product no longer issued,
+    // which is the failure a drift check exists to prevent. Measured, in this
+    // branch, not imagined.
+    ...[
+      "counts.serviceable_count AS serviceable_count",
+      "counts.undeliverable_count AS undeliverable_count",
+      "counts.behind_count AS behind_count",
+      "head.report_id AS head_report_id",
+      "head.behind_since_ms AS head_behind_since_ms",
+      "head.synced_at_ms AS head_synced_at_ms",
+      "oldest.report_id AS oldest_report_id",
+      "oldest.synced_at_ms AS oldest_synced_at_ms",
+    ].map((alias) => [`queue watch: projects ${alias}`, alias]),
+  ]) {
+    check(name, statement.includes(squash(fragment)));
   }
 }
 
@@ -2728,6 +2965,301 @@ section("15. a report job recorded as failed may not hold a report");
   await q(`DELETE FROM report_jobs WHERE id >= 9500 AND id <= 9599`);
   await q(`DELETE FROM reports WHERE id = $1`, [reportJ]);
   await q(`DELETE FROM projects WHERE id = $1`, [projectJ]);
+}
+
+// ------------------------------------------- 16. the queue watchdog's read
+//
+// SIXTEEN, not fourteen. It was written as a second "14." beside the orphan
+// sweep's, which the file header already refers to by number, so the gate
+// printed two of them.
+//
+// AND IT MUST STAY LAST. The setup below marks every pre-existing report in
+// sync so the population is exactly its own fixtures, which would flatten the
+// fixtures of any section appended after it. That is stated here rather than
+// left in a comment inside the block, where the next person appending a section
+// would not read it.
+section("16. the queue watchdog: what it counts, and what it refuses to count");
+{
+  // A jobsite of its own, so nothing here leaks out.
+  const projectQ = 9401;
+  await q(`INSERT INTO projects (id, name) VALUES ($1, 'Queue Watch')`, [
+    projectQ,
+  ]);
+
+  // NOTHING ABOVE LEAKS IN, and this is not tidiness. Every check below is
+  // about which report is at the HEAD of a whole-table read, so a row left
+  // behind by any earlier section changes the answer. The first run of this
+  // section reported the head as a report from section 2. Marking the older
+  // rows in sync is what makes the population exactly the six seeded here, and
+  // it is safe because this is the last section.
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, updated_at)
+     SELECT r.id, r.revision, r.pdf_layout_version, p.name, ${DB_NOW}
+       FROM reports r JOIN projects p ON p.id = r.project_id
+      WHERE r.id < 9400
+     ON CONFLICT (report_id) DO UPDATE
+        SET synced_revision      = EXCLUDED.synced_revision,
+            synced_layout_version = EXCLUDED.synced_layout_version,
+            synced_project_name   = EXCLUDED.synced_project_name,
+            behind_since = NULL, retry_after = NULL,
+            permanent_failures = 0, transient_failures = 0`,
+  );
+
+  // A SECTION-LOCAL EPOCH. The file's shared `EPOCH` is `new Date(0)`, which
+  // admits everything, so the epoch clause could not be falsified against it:
+  // deleting that clause from the statement would change no answer and the
+  // check would pass either way. This one sits between the pre-epoch fixture
+  // and the rest.
+  const EPOCH_Q = new Date(Date.now() - 300 * 24 * 60 * 60 * 1000);
+
+  // Six reports, one per population. `updated_at` is set explicitly on every
+  // one: it is half of what decides scope, and a default would make the epoch
+  // check below untestable.
+  const mk = async (id, updatedAgo) =>
+    q(
+      `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc, revision, pdf_layout_version, updated_at)
+       VALUES ($1, $2, 's', 'NOT READY', '[]'::jsonb, 3, $3, ${DB_NOW} - $4::interval)`,
+      [id, projectQ, BUILD, updatedAgo],
+    );
+
+  await mk(9410, "20 minutes"); // healthy, serviceable, the expected head
+  await mk(9411, "15 minutes"); // in a backoff
+  await mk(9412, "12 minutes"); // holding a live lease
+  await mk(9413, "3 hours"); // dead-lettered, and the OLDEST live row
+  await mk(9414, "10 minutes"); // no sync row at all
+  await mk(9415, "400 days"); // before the epoch, and older than everything
+
+  const anchor = async (reportId, behindAgo) =>
+    q(
+      `INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
+       VALUES ($1, ${DB_NOW} - $2::interval, ${DB_NOW})`,
+      [reportId, behindAgo],
+    );
+
+  await anchor(9410, "20 minutes");
+  await anchor(9411, "15 minutes");
+  await anchor(9412, "12 minutes");
+  await anchor(9413, "3 hours");
+  await anchor(9415, "400 days");
+  // 9414 deliberately gets NO row. That is what a broken marking statement
+  // leaves behind, and it is the state with no other signal anywhere.
+
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '5 minutes' WHERE report_id = 9411`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '4 minutes' WHERE report_id = 9412`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9413`,
+  );
+
+  let health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows;
+
+  check(
+    "it returns exactly one row",
+    health.length === 1,
+    `rows=${health.length}`,
+  );
+
+  const row = health[0] ?? {};
+
+  // THE DEAD-LETTERED ROW IS SEEDED OLDEST ON PURPOSE. Seeded younger than the
+  // head, deleting the cap clause from the statement changes no output and this
+  // check passes either way. That is the exact defect already recorded in this
+  // file for `clearDeepTransientBackoff`, whose three limit fixtures were all
+  // seeded at the same depth.
+  check(
+    "the head is the oldest SERVICEABLE report, not the oldest undelivered one",
+    Number(row.head_report_id) === 9410,
+    `head=${row.head_report_id}`,
+  );
+
+  // Same reasoning for the epoch. 9415 is 400 days old, so without the filter
+  // it would be the head and would stay the head for ever.
+  check(
+    "a report from before the epoch is not the head",
+    Number(row.head_report_id) !== 9415,
+    `head=${row.head_report_id}`,
+  );
+
+  check(
+    "the anchor comes back as epoch milliseconds, matching the head",
+    row.head_behind_since_ms !== null &&
+      Math.abs(
+        Number(row.now_ms) - Number(row.head_behind_since_ms) - 20 * 60_000,
+      ) < 60_000,
+    `now=${row.now_ms} behind=${row.head_behind_since_ms}`,
+  );
+
+  // 9410 plus 9414, the one with no sync row. NOT 9411 or 9412, which are
+  // waiting correctly, NOT 9413, which is terminal, NOT 9415, pre-epoch.
+  check(
+    "the serviceable count is the reports the sweeper could take right now",
+    Number(row.serviceable_count) === 2,
+    `serviceable=${row.serviceable_count}`,
+  );
+
+  check(
+    "the terminal count is separate, and counts the report at the cap",
+    Number(row.undeliverable_count) === 1,
+    `undeliverable=${row.undeliverable_count}`,
+  );
+
+  // TWO CLAUSES IN THE TERMINAL COUNT WERE UNFALSIFIABLE, and a review found
+  // both. With no capped-and-in-sync row, deleting `behindOn` from that
+  // subquery changed nothing; with no capped-and-pre-epoch row, deleting the
+  // epoch clause changed nothing. Neither is hypothetical:
+  // `recordNothingToSend` leaves `permanent_failures` alone, so a project
+  // renamed back to its delivered name leaves exactly the first shape.
+  const projectR = 9402;
+  await q(`INSERT INTO projects (id, name) VALUES ($1, 'Queue Watch B')`, [
+    projectR,
+  ]);
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc, revision, pdf_layout_version, updated_at)
+     VALUES (9416, $1, 's', 'NOT READY', '[]'::jsonb, 3, $2, ${DB_NOW} - interval '30 minutes')`,
+    [projectR, BUILD],
+  );
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, permanent_failures, updated_at)
+     VALUES (9416, 3, $1, 'Queue Watch B', ${MAX_PERMANENT}, ${DB_NOW})`,
+    [BUILD],
+  );
+  // Capped, and NOT behind. It must not be counted.
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9415`,
+  );
+  // Capped, behind, and BEFORE the epoch. It must not be counted either.
+  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0];
+  check(
+    "a capped report that is IN SYNC is not counted as undeliverable",
+    Number(withDecoys.undeliverable_count) === 1,
+    `undeliverable=${withDecoys.undeliverable_count}`,
+  );
+  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT])).rows[0];
+  check(
+    "and the pre-epoch capped report appears only once the epoch is moved back",
+    Number(widened.undeliverable_count) === 2,
+    `widened=${widened.undeliverable_count}`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = 0 WHERE report_id = 9415`,
+  );
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = 9416`);
+  await q(`DELETE FROM reports WHERE id = 9416`);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectR]);
+
+  // A REPORT WITH NO SYNC ROW IS VISIBLE, ASKED THROUGH THE REAL STATEMENT.
+  //
+  // The first version of this check ran a query written inside the check
+  // itself, which measured that query and nothing else: switching the real
+  // statement's LEFT JOIN to an inner join left it green. It is the false
+  // instrument this repository keeps meeting.
+  //
+  // 9414 has no sync row, so its anchor is null and NULLS LAST puts it behind
+  // everything. Making it the ONLY serviceable report is therefore the only way
+  // to see it at the head, and the head is what the statement reports.
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '9 minutes' WHERE report_id IN (9410, 9411, 9412)`,
+  );
+  const onlyOrphan = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0];
+  check(
+    "a report with no sync row at all is inside the population, and can be its head",
+    Number(onlyOrphan.head_report_id) === 9414 &&
+      Number(onlyOrphan.serviceable_count) === 1,
+    `head=${onlyOrphan.head_report_id} serviceable=${onlyOrphan.serviceable_count}`,
+  );
+  check(
+    "and its anchor comes back null rather than as an invented instant",
+    onlyOrphan.head_behind_since_ms === null,
+    JSON.stringify(onlyOrphan.head_behind_since_ms),
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL WHERE report_id IN (9410, 9412)`,
+  );
+
+  // TIES ARE THE COMMON CASE, not the edge: the marking statement stamps one
+  // now() for its whole run, so every report it marks shares a byte-identical
+  // anchor. Without `r.id ASC` the head can differ between two executions of
+  // the same statement, and the watchdog's latch then flaps between two healthy
+  // reports and alarms on every check for ever.
+  await q(
+    `UPDATE report_dropbox_syncs SET behind_since = (SELECT behind_since FROM report_dropbox_syncs WHERE report_id = 9410) WHERE report_id = 9411`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL WHERE report_id = 9411`,
+  );
+  const heads = [];
+  for (let i = 0; i < 5; i += 1) {
+    heads.push(
+      Number(
+        (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0]
+          .head_report_id,
+      ),
+    );
+  }
+  // WHAT THIS LOOP CAN AND CANNOT PROVE. PGlite is one deterministic embedded
+  // backend, so repeating an identical query over unchanged data returns the
+  // same row whether or not the tiebreak is there. It catches a REVERSED
+  // tiebreak, which would hand back 9411. An ABSENT one is caught by 0b's
+  // fragment on the ordering line, not here.
+  check(
+    "two reports sharing one anchor resolve to the same head every time",
+    heads.every((h) => h === heads[0]) && heads[0] === 9410,
+    heads.join(","),
+  );
+
+  // THE EMPTY QUEUE, which is the ordinary production state and the one the
+  // fixtures above cannot reach. A statement that returns no rows here hands
+  // the mapper `undefined`, the mapper throws by contract, and the watchdog's
+  // own catch swallows it: a dead monitor with nothing in the logs.
+  await q(`UPDATE reports SET revision = 0 WHERE project_id = $1`, [projectQ]);
+  await q(
+    `UPDATE report_dropbox_syncs SET synced_revision = 0, synced_layout_version = $1, synced_project_name = 'Queue Watch', permanent_failures = 0 WHERE report_id >= 9410 AND report_id <= 9415`,
+    [BUILD],
+  );
+  await q(`DELETE FROM reports WHERE id = 9414`);
+  health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows;
+  check(
+    "an empty queue still returns exactly one row",
+    health.length === 1,
+    `rows=${health.length}`,
+  );
+  check(
+    "and that row says the queue is empty rather than saying nothing",
+    health[0]?.head_report_id === null &&
+      Number(health[0]?.serviceable_count) === 0 &&
+      health[0]?.now_ms !== null,
+    JSON.stringify(health[0]),
+  );
+
+  await q(
+    `DELETE FROM report_dropbox_syncs WHERE report_id >= 9410 AND report_id <= 9415`,
+  );
+  await q(`DELETE FROM reports WHERE project_id = $1`, [projectQ]);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectQ]);
+}
+
+// A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.
+//
+// The exit line below reads the failure counter only, so a script that reached
+// it having executed no checks at all would exit 0 and be read as clean. The
+// PGlite-absent path already exits 2 for that reason; this is the same rule
+// applied to the case where the script RAN and measured nothing, which is what
+// a bad refactor of the sections above would produce. The floor is deliberately
+// a floor rather than an exact count: an exact one is churn on every added
+// check, and what is being guarded against is zero, not drift.
+// A ZERO-GUARD, not a drift guard, and the distinction is worth stating: the
+// run does around 200 checks, so deleting one whole section would not trip
+// this. What it stops is the case the exit line could not see at all, a script
+// that reached the end having executed nothing.
+const MIN_CHECKS = 100;
+if (checksRun < MIN_CHECKS && failures === 0) {
+  console.log(
+    `\nSKIPPED: only ${checksRun} checks ran, expected at least ${MIN_CHECKS}. A gate that checked nothing is not a gate that passed.`,
+  );
+  process.exit(2);
 }
 
 console.log(

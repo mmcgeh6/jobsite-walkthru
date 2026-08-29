@@ -8,6 +8,7 @@ import {
 import {
   candidateBatchNow,
   mapCandidateRow,
+  mapQueueHealthRow,
   nullableText,
   nullableWholeNumber,
 } from "./dropbox-sync-row";
@@ -18,6 +19,8 @@ import {
   reportIsBehind,
   retryAfterFromDbNow,
   assertRecoveryBounds,
+  sweeperMayServe,
+  undeliverable,
 } from "./dropbox-sync-sql";
 
 /**
@@ -175,6 +178,100 @@ export interface SyncCandidate {
   syncedProjectName: string | null;
 }
 
+/**
+ * One reading of the delivery queue, taken by the watchdog.
+ *
+ * IDS, EPOCH MILLISECONDS AND COUNTS. NOTHING ELSE, and that is a rule rather
+ * than the shape it happened to take. This reading is the payload of a log line
+ * and of a Sentry event, and `observability.ts` states the contract those live
+ * under: jobsite media and Dropbox credentials must not ride an error event.
+ * The three columns a later "make the alarm more useful" edit would reach for
+ * are all disqualified. `projects.name` is a client's jobsite. `dropbox_path`
+ * names a folder in the client's own storage. `last_error` holds Dropbox
+ * response bodies, which is why `sanitiseStoredError` exists before it is
+ * written. A report id is enough to look any of them up on a machine that is
+ * allowed to.
+ */
+export interface QueueHealthReading {
+  /**
+   * The report at the head of the queue the sweeper is serving, or null when
+   * nothing is waiting. Null is the ordinary state, not an error.
+   */
+  headReportId: number | null;
+  /**
+   * The head's anchor. Null when the marking statement has not reached it yet,
+   * which is normal for up to one tick after any delivery and is NOT on its own
+   * a fault: `recordSuccess` and `recordNothingToSend` both clear the anchor and
+   * leave the row, so a rename or a renderer change makes a report behind again
+   * with a null anchor until the next tick re-stamps it.
+   */
+  headBehindSince: Date | null;
+  /**
+   * When the head was last actually DELIVERED, or null if it never has been.
+   *
+   * Half of the head's identity, and the half a review had to find. The id
+   * alone is not enough: a report delivered between two readings and edited
+   * again keeps its id, so an id-only comparison calls a queue that IS
+   * delivering a stalled one. That is not an edge case here, it is the ordinary
+   * shape of one project manager working one report.
+   *
+   * The anchor is not the answer either, and that is the trap. `behind_since`
+   * moves in the healthy case AND the failing one: `recordNothingToSend` clears
+   * it and the next tick's marking statement re-stamps it, so a report looping
+   * through mark, nothing-to-send, mark presents a fresh anchor on every
+   * reading while the client receives nothing. Comparing anchors would make
+   * that report permanently invisible.
+   *
+   * `synced_at` is written by `recordSuccess` and by nothing else, so it moves
+   * only when the client actually received something.
+   */
+  headSyncedAt: Date | null;
+  /**
+   * How many reports the sweeper could serve. Queue depth.
+   *
+   * Very slightly WIDER than `listCandidates` returns, for one tick: this read
+   * LEFT JOINs the sync row so a report that has none is visible, and the
+   * candidate read joins from the sync rows and cannot see one.
+   * `markReportsBehind` creates the missing row on the next tick and the two
+   * agree again. Said out loud because "could serve" is not exactly true for
+   * that one report.
+   */
+  serviceableCount: number;
+  /**
+   * How many are at the permanent cap. Terminal: nothing in the sweeper moves a
+   * row back out of it, so above zero is a client report that will never arrive
+   * without someone intervening.
+   */
+  undeliverableCount: number;
+  /**
+   * The head of the WHOLE behind population: backoffs, leases and dead letters
+   * included. Usually the same report as `headReportId`, differing exactly when
+   * everything serviceable has drained or been parked.
+   *
+   * IT EXISTS BECAUSE THE SERVICEABLE HEAD IS BLIND TO THE LIKELIEST INCIDENT.
+   * A revoked token or a Dropbox outage is classified TRANSIENT, the transient
+   * path raises no Sentry event anywhere in the runner, and the backoff climbs
+   * to a thirty minute ceiling with no cap on attempts. Every report is then
+   * parked, `sweeperMayServe` excludes all of them, and the serviceable head
+   * reads null: a healthy empty queue, reported in the middle of a total
+   * delivery outage. Found by review and verified against the classifier.
+   *
+   * Over this population only a real delivery moves the head, so a head that
+   * does not change for a long time means nothing has reached the client at
+   * all. It needs a much longer window than the serviceable one, because a
+   * legitimate deep backoff can be half an hour wide.
+   */
+  oldestReportId: number | null;
+  /** When THAT report was last delivered. Same pairing, same reason. */
+  oldestSyncedAt: Date | null;
+  /** Everything behind, parked included. Context on both alarms. */
+  behindCount: number;
+  /** `now()` as the DATABASE saw it, in the same statement. Same rule as the
+   * candidate batch: the timestamps being compared were written by that clock,
+   * so measuring them against this process's would fold container skew in. */
+  now: Date;
+}
+
 export interface SyncCandidateBatch {
   candidates: SyncCandidate[];
   /**
@@ -194,6 +291,11 @@ export interface SyncCandidateBatch {
 export interface DropboxSyncStore {
   markReportsBehind(epoch: Date): Promise<number>;
   listCandidates(epoch: Date, limit: number): Promise<SyncCandidateBatch>;
+  /**
+   * One reading of the delivery queue, for the watchdog. Reads nothing the
+   * sweeper writes and writes nothing at all.
+   */
+  readQueueHealth(epoch: Date): Promise<QueueHealthReading>;
   claim(reportId: number, leaseSeconds: number): Promise<boolean>;
   readStoredPdfRender(reportId: number): Promise<StoredPdfRender | null>;
   recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
@@ -383,8 +485,7 @@ async function listCandidates(
       JOIN projects p ON p.id = r.project_id
      WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
-       AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
-       AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
+       AND ${sweeperMayServe(sql.raw("s"))}
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
      LIMIT ${limit}
   `);
@@ -890,9 +991,111 @@ async function clearDeepTransientBackoff(
   return result.rowCount ?? 0;
 }
 
+/**
+ * One reading of the delivery queue, for the watchdog in the runner.
+ *
+ * IT RETURNS EXACTLY ONE ROW, ALWAYS, INCLUDING WHEN NOTHING IS BEHIND, and
+ * that is the shape rather than a nicety. The ordinary production state is an
+ * empty queue. A plain `SELECT ... ORDER BY ... LIMIT 1` returns zero rows
+ * there, `rows[0]` is `undefined`, and the mappers next door throw on
+ * `undefined` by contract. The watchdog swallows its own read failures so it
+ * cannot disturb delivery, so that throw would kill the monitor silently, on
+ * the most common state there is, for the life of the process. Hence the
+ * `(SELECT 1)` and the LATERAL: the row exists before the queue is consulted.
+ *
+ * THE POPULATION IS THE SWEEPER'S OWN, and that is what makes the head
+ * meaningful. `sweeperMayServe` is the same fragment `listCandidates` filters
+ * on, so this asks about exactly the reports the sweeper is expected to be
+ * working through. Reports parked behind a backoff or holding a lease are OUT:
+ * they are waiting correctly, and an alarm that counted them would fire on the
+ * retry policy doing its job. Reports at the permanent cap are out of the head
+ * and counted separately, because they are terminal rather than slow.
+ *
+ * WHY A HEAD AND NOT AN AGE. There is no age a legitimate report cannot reach.
+ * `transientBackoffMs` climbs to a thirty minute ceiling and NOTHING caps the
+ * number of transient failures; `recordPermanentFailure` spaces its own retries
+ * by `5 * (permanent_failures + 1)` minutes, which is fifty minutes of ladder
+ * before a row even reaches the cap; and the sweeper delivers at most one
+ * report per tick, so a deep backlog puts its own tail past any fixed age with
+ * nothing wrong. All three were measured against these constants. What a
+ * healthy queue always does is MOVE: the sweeper serves oldest-first, so the
+ * head changes as it drains. A head that does not change while the sweeper is
+ * ticking is starvation on any cause, including the ones nobody has enumerated.
+ *
+ * `ORDER BY behind_since ASC NULLS LAST, r.id ASC` and both halves are load
+ * bearing. NULLS LAST matches `listCandidates` and matches
+ * `report_dropbox_syncs_behind_since_idx`, which is a default btree and cannot
+ * serve NULLS FIRST from an ordered scan; it also keeps the watchdog from
+ * treating a null anchor as the head, which the runner already records as a
+ * normal state after a rename rather than a fault. The id tiebreak is not
+ * defensive: `markReportsBehind` stamps one `now()` for its whole statement, so
+ * every report marked in a tick carries a byte-identical anchor and ties are
+ * the common case. Without it Postgres may return either row on either
+ * execution and the watchdog's head flaps between two healthy reports, which is
+ * an alarm every check for ever.
+ *
+ * LEFT JOIN from `reports`, not an inner join from the sync rows. A report with
+ * no `report_dropbox_syncs` row at all is precisely what a broken marking
+ * statement leaves behind, and an inner join cannot see the one state that has
+ * no other signal anywhere.
+ */
+async function readQueueHealth(epoch: Date): Promise<QueueHealthReading> {
+  const inScope = sql`
+      FROM reports r
+      JOIN projects p ON p.id = r.project_id
+      LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
+       AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')`;
+
+  const result = await db.execute(sql`
+    SELECT counts.serviceable_count              AS serviceable_count,
+           counts.undeliverable_count            AS undeliverable_count,
+           counts.behind_count                   AS behind_count,
+           head.report_id                        AS head_report_id,
+           head.behind_since_ms                  AS head_behind_since_ms,
+           head.synced_at_ms                     AS head_synced_at_ms,
+           oldest.report_id                      AS oldest_report_id,
+           oldest.synced_at_ms                   AS oldest_synced_at_ms,
+           ${DB_NOW_EPOCH_MS}                    AS now_ms
+      FROM (SELECT 1) AS one
+      LEFT JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE ${sweeperMayServe(sql.raw("s"))})
+                 AS serviceable_count,
+               count(*) FILTER (WHERE ${undeliverable(sql.raw("s"))})
+                 AS undeliverable_count,
+               count(*) AS behind_count
+          ${inScope}
+      ) AS counts ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                  AS report_id,
+               ${epochMs(sql.raw("s.behind_since"))} AS behind_since_ms,
+               ${epochMs(sql.raw("s.synced_at"))}    AS synced_at_ms
+          ${inScope}
+           AND ${sweeperMayServe(sql.raw("s"))}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS head ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                               AS report_id,
+               ${epochMs(sql.raw("s.synced_at"))} AS synced_at_ms
+          ${inScope}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS oldest ON true
+  `);
+
+  // One row by construction, so this index is safe in a way the candidate
+  // read's is not. Mapped next door rather than here for the reason at the top
+  // of this file: nothing under `pnpm run test` can import this module, so a
+  // conversion written inline is a conversion no assertion reaches, and putting
+  // `as Date` back into one is what took delivery down for a day.
+  return mapQueueHealthRow((result.rows as Array<Record<string, unknown>>)[0]);
+}
+
 export const dropboxSyncStore: DropboxSyncStore = {
   markReportsBehind,
   listCandidates,
+  readQueueHealth,
   claim,
   readStoredPdfRender,
   recordDropboxPath,

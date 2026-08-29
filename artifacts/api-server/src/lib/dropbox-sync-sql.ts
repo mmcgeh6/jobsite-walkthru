@@ -1,4 +1,9 @@
 import { sql } from "drizzle-orm";
+// The `./schema` subpath, NOT `@workspace/db`. The package root throws
+// without DATABASE_URL and opens a pool at module load; the subpath does
+// neither, which is what keeps this module importable by the suite. That
+// importability is the entire reason this file exists.
+import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db/schema";
 
 /**
  * Every SQL expression the Dropbox sweeper uses to talk about TIME.
@@ -163,6 +168,51 @@ export const reportIsBehind = (
  * written to remove, so it fails loudly instead of parking a client deliverable
  * in the year 58000.
  */
+/**
+ * COULD THE SWEEPER SERVE THIS REPORT ON THIS TICK?
+ *
+ * The coarse half of eligibility, the half the database owns: under the
+ * permanent cap, and not parked behind a backoff or a live lease. The quiet
+ * period and the ceiling are the runner's, decided in TypeScript against a
+ * clock, and they are deliberately NOT here.
+ *
+ * Extracted because two statements now ask it and they must not answer
+ * differently. `listCandidates` asks it to pick work. The queue watchdog asks
+ * it to decide which reports are EXPECTED TO MOVE, and that expectation is the
+ * whole basis of the alarm: a report inside a backoff is waiting correctly, so
+ * counting it as stalled would raise on the retry policy working. Two hand
+ * written copies of that would be two chances to disagree, and disagreement
+ * here is an alarm that fires on healthy retries or a queue nobody watches.
+ *
+ * `coalesce(permanent_failures, 0)` rather than the bare column, and the
+ * coalesce is load bearing in exactly one caller. `listCandidates` joins the
+ * sync row so the column is never null there. The watchdog LEFT JOINs it,
+ * because a report with no sync row AT ALL is what a broken marking statement
+ * produces, and that is a cause the watchdog exists to catch. Without the
+ * coalesce the comparison is NULL for that report, the row is filtered out, and
+ * the one state nothing else can see becomes invisible here too.
+ */
+export const sweeperMayServe = (syncAlias: ReturnType<typeof sql.raw>) => sql`(
+       coalesce(${syncAlias}.permanent_failures, 0) < ${MAX_PERMANENT_SYNC_FAILURES}
+   AND coalesce(${syncAlias}.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
+  )`;
+
+/**
+ * A report the client will NEVER receive without someone intervening.
+ *
+ * At the permanent cap, which `deadLetter` writes in one go and
+ * `recordPermanentFailure` climbs to one failure at a time. Terminal by
+ * definition: nothing in the sweeper moves a row back out of it.
+ *
+ * It is a separate fragment rather than the negation of the one above because
+ * the two are not complements. `sweeperMayServe` is also false for a report
+ * merely sitting out a backoff, which is a healthy state, and an alarm built on
+ * the negation would fire on every ordinary retry.
+ */
+export const undeliverable = (syncAlias: ReturnType<typeof sql.raw>) => sql`(
+    coalesce(${syncAlias}.permanent_failures, 0) >= ${MAX_PERMANENT_SYNC_FAILURES}
+  )`;
+
 export const MAX_RETRY_AFTER_MS = 365 * 24 * 60 * 60 * 1000;
 
 /**
