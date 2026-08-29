@@ -370,6 +370,12 @@ describe("the runner, when the database aborts a statement at its bound", () => 
     expect(requeue).toBeDefined();
     expect(requeue!.values.stage).toBeNull();
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
     // The whole point. A statement bound that deletes the PM's upload has
     // traded a hang for a worse outcome than the hang.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
@@ -526,6 +532,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     // job is going round again.
     expect(requeue!.values).not.toHaveProperty("error");
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
 
     // THE POINT OF THE WHOLE CARD. Without this the deadline TAKES the PM's
     // upload: `failed` is terminal, there is no retry control anywhere, and a
@@ -560,6 +572,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
       expect(updates.find((u) => u.values.status === "queued")).toBeDefined();
       expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+      // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+      // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+      // full database read plus a stat per failed row on the drain's hot path for
+      // every transient failure, and the success control next door does not
+      // catch it.
+      expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
       expect(fs.existsSync(claimed.videoPath)).toBe(true);
 
       // AND the phase reaches the log, which is the only thing that reads it.
@@ -1133,6 +1151,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     // Nothing terminal was written, and the video is still there for the boot
     // reconcile to act on.
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
     // And the failure REACHED the finalize catch rather than being swallowed,
     // which is what separates this from the success path it used to assert.
@@ -1161,6 +1185,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
     // The row is left `running` for the boot reconcile, and the video with it.
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
     expect(captureJobError).toHaveBeenCalledWith(
       expect.anything(),
@@ -1288,6 +1318,12 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     const requeue = updates.find((u) => u.values.status === "queued");
     expect(requeue).toBeDefined();
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
     // Kept while a retry is actually pending, which is the only state in which
     // a kept file has a consumer.
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
@@ -1692,7 +1728,11 @@ describe("the boot reconcile", () => {
     // attempts budget, this sentence is reachable for a job a restart
     // interrupted exactly once, and naming a cause that did not happen is
     // worse than naming none.
-    expect(String(failure?.values.error)).toMatch(/too many attempts/i);
+    expect(String(failure?.values.error)).toMatch(/stopped before/i);
+    // PRESCRIBES NOTHING, held to the same rule as its sibling. A stored
+    // instruction goes stale beside a Retry button whose availability changes
+    // after the row is written.
+    expect(String(failure?.values.error)).not.toMatch(/upload/i);
     expect(String(failure?.values.error)).not.toMatch(/restart/i);
 
     // Guarded on the run here too, and this is the arm where a miss used to
@@ -1851,13 +1891,22 @@ describe("the orphaned video sweep", () => {
       ],
     ];
 
-    await realSweep();
+    // A CONTROL, and without it this test passes with the sweep's unlink loop
+    // deleted outright: an aged file that belongs to no row at all.
+    const orphan = aged("real-orphan.mov");
 
-    // The REAL module's ordering rule, executed: newest failure kept, the one
-    // past the budget gone. Both files are the same size, and the budget is
-    // whatever this machine's free space allows, so the assertion that holds
-    // regardless is that the sweep did not delete the newest.
+    const removed = await realSweep();
+
+    // Both fixtures are a byte each and any ordinary machine has more than the
+    // reserve free, so the real budget holds both. Saying that plainly rather
+    // than claiming an eviction this test does not cause: the eviction ORDER is
+    // driven where it can be, in `failed-video-retention.test.ts`.
     expect(fs.existsSync(newest)).toBe(true);
+    expect(fs.existsSync(oldest)).toBe(true);
+    // And the control: the real module's answer reached the keep set, rather
+    // than the sweep keeping everything.
+    expect(fs.existsSync(orphan)).toBe(false);
+    expect(removed).toBe(1);
 
     // And the order of the two reads, which is a correctness property rather
     // than a detail: a row moving from `running` to `failed` between them is in
@@ -2333,6 +2382,12 @@ describe("the wait a requeued job serves", () => {
     // was failed writes no requeue, and a run that was requeued writes no
     // terminal row.
     expect(updates.some((u) => u.values.status === "failed")).toBe(false);
+    // AND NOTHING ENFORCES THE BUDGET ON A REQUEUE. `recorded` is undefined on
+    // this path, so `!== "succeeded"` in place of `=== "failed"` would run a
+    // full database read plus a stat per failed row on the drain's hot path for
+    // every transient failure, and the success control next door does not
+    // catch it.
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
     expectRequeueDelay(RETRY_BACKOFF_MS * 4);
     // The literal above is only the last retryable attempt while the cap is 4.
     // A cap LOWER is caught twice already; a cap RAISE would leave this test

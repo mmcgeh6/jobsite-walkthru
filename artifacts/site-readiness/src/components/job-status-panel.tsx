@@ -88,6 +88,13 @@ export function JobStatusPanel() {
   const retryingJobId = retryMutation.isPending
     ? retryMutation.variables?.jobId
     : undefined;
+  // The same question for dismiss, which had the same defect and was harder to
+  // see while it was the only control on the row. Fixing one and leaving the
+  // other is worse than either: the two sit side by side, so a PM would watch
+  // one of them behave per row and the other not.
+  const dismissingJobId = dismissMutation.isPending
+    ? dismissMutation.variables?.jobId
+    : undefined;
 
   // Which jobs were in flight last time we looked. A job leaving this set is the
   // only signal we get that it finished, because a succeeded job drops out of
@@ -351,18 +358,33 @@ export function JobStatusPanel() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => handleRetry(job)}
+                  onClick={() => {
+                    // The guard that replaces `disabled`. pointer-events-none
+                    // stops a second tap, but a keyboard Enter reaches this
+                    // handler regardless, so the refusal has to be here too.
+                    if (retryingJobId === job.id) return;
+                    handleRetry(job);
+                  }}
+                  // aria-disabled, NOT disabled, and the repository enforces
+                  // this: a disabled element cannot hold focus, so switching
+                  // this off with the tap that pressed it hands focus back to
+                  // the top of the document for the whole request. The same
+                  // reasoning `retry-button.tsx` sets out at length.
+                  //
                   // PER ROW, not per mutation. One `useRetryReportJob` serves
                   // every failed row, so `retryMutation.isPending` alone
-                  // disables the control on rows nobody pressed, with nothing
-                  // on screen saying why. Reading the variables of the call in
-                  // flight is what keeps the disabling where the press was.
-                  disabled={retryingJobId === job.id}
+                  // switches off the control on rows nobody pressed, with
+                  // nothing on screen saying why. Reading the variables of the
+                  // call in flight is what keeps it where the press was.
+                  aria-disabled={retryingJobId === job.id}
+                  aria-busy={retryingJobId === job.id}
                   // 44px, and the pair of controls is the reason it matters
                   // more here than on a lone button: an undersized target is
                   // not a missed tap but the wrong one, on the button that
                   // throws the upload away.
-                  className="h-11 w-11 p-0 rounded-none touch-manipulation"
+                  className={`h-11 w-11 p-0 rounded-none touch-manipulation ${
+                    retryingJobId === job.id ? "pointer-events-none" : ""
+                  }`}
                 >
                   {/* A SPINNER RATHER THAN A GREYED ICON. A disabled icon with
                       no other change reads as broken on a phone, and this
@@ -388,7 +410,7 @@ export function JobStatusPanel() {
                 variant="ghost"
                 size="sm"
                 onClick={() => handleDismiss(job)}
-                disabled={dismissMutation.isPending}
+                disabled={dismissingJobId === job.id}
                 // 44px, not the 32px an h-8 icon button would give. This is
                 // tapped with a thumb, in a glove, on a jobsite, and a mis-tap
                 // permanently clears the only record of why the upload failed.

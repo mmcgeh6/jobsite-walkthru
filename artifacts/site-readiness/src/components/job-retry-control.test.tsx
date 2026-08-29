@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { Toaster } from "@/components/ui/toaster";
@@ -73,6 +73,27 @@ describe("the Retry on a failed upload", () => {
         name: "Dismiss the failed upload for Buc-ee's - Luling",
       }),
     ).toBeInTheDocument();
+
+    // AND THE RECOVERY SENTENCE, which had no assertion anywhere in the
+    // repository. It is the only thing telling a PM what is left to do when the
+    // walkthrough has been reclaimed, and the whole block could be deleted with
+    // every test still green. Scoped per row, because both rows are in one list
+    // and an unscoped query cannot say which one carries it.
+    const rows = screen.getAllByRole("listitem");
+    const retryable = rows.find((r) =>
+      within(r).queryByText("Perry's - Katy"),
+    )!;
+    const notRetryable = rows.find((r) =>
+      within(r).queryByText("Buc-ee's - Luling"),
+    )!;
+    expect(
+      within(notRetryable).getByText("Upload the walkthrough again to try."),
+    ).toBeInTheDocument();
+    // The pairing is what pins the condition rather than the string: the row
+    // that CAN be retried must not tell the PM to upload again.
+    expect(
+      within(retryable).queryByText("Upload the walkthrough again to try."),
+    ).not.toBeInTheDocument();
   });
 
   /**
@@ -142,16 +163,20 @@ describe("the Retry on a failed upload", () => {
       await screen.findByRole("button", { name: "Try Perry's - Katy again" }),
     );
 
+    // aria-disabled rather than disabled, which is the repository's rule and
+    // is enforced by a source scan: a disabled element cannot hold focus, so
+    // switching this off with the tap that pressed it sends the PM back to the
+    // top of the document for the length of the request.
     await waitFor(() =>
       expect(
         screen.getByRole("button", {
           name: "Starting Perry's - Katy again…",
         }),
-      ).toBeDisabled(),
+      ).toHaveAttribute("aria-disabled", "true"),
     );
     expect(
       screen.getByRole("button", { name: "Try Buc-ee's - Luling again" }),
-    ).toBeEnabled();
+    ).toHaveAttribute("aria-disabled", "false");
   });
 
   /**

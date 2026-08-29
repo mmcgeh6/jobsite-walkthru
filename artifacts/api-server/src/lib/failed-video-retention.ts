@@ -105,12 +105,56 @@ export function selectRetainedVideos(
     spent += candidate.sizeBytes;
     retained.push(candidate.videoPath);
   }
+
+  // THE NEWEST FAILURE SURVIVES A BUDGET OF ZERO, and this floor is not
+  // caution, it is the difference between a budget and a purge.
+  //
+  // The clamp reaches zero whenever free space is under the reserve while the
+  // failed population is small, and without this the pass then evicts EVERY
+  // failed walkthrough in the product in one go: every project manager's Retry
+  // disappears at once, seconds after the panel offered it. Worse, it does not
+  // even fix the thing that caused it. The pressure in that state comes from
+  // live uploads, not from these files, so the delete buys the disk a moment
+  // and costs several people a drive back to a jobsite.
+  //
+  // One file, the newest failure, which is the one somebody is most likely to
+  // be pressing Retry on right now. What actually answers a full disk is the
+  // orphan sweep and the upload ceiling, not this.
+  if (retained.length === 0 && ordered.length > 0) {
+    retained.push(ordered[0].videoPath);
+  }
   return retained;
+}
+
+/**
+ * What a stat answered, with GONE and COULD NOT ASK told apart.
+ *
+ * A single `number | null` cannot make that distinction, and the two need
+ * opposite handling: a file that is gone occupies no bytes and has nothing to
+ * unlink, while a stat that failed for any other reason is a measurement this
+ * pass does not have, on a file the sweep's own stat may well read moments
+ * later. Answering null for both is how a transient EMFILE turns into a
+ * deletion.
+ */
+export type StatAnswer =
+  | { kind: "size"; bytes: number }
+  | { kind: "gone" }
+  | { kind: "unreadable"; err: unknown };
+
+async function defaultStatBytes(videoPath: string): Promise<StatAnswer> {
+  try {
+    return { kind: "size", bytes: (await fs.stat(videoPath)).size };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { kind: "gone" };
+    }
+    return { kind: "unreadable", err };
+  }
 }
 
 export type FailedVideoRetentionDeps = {
   readFailedVideos?: () => Promise<{ videoPath: string; failedAt: Date }[]>;
-  statBytes?: (videoPath: string) => Promise<number | null>;
+  statBytes?: (videoPath: string) => Promise<StatAnswer>;
   unlink?: (videoPath: string) => Promise<void>;
   freeBytes?: () => Promise<number | null>;
   log?: Pick<typeof logger, "warn" | "info">;
@@ -122,10 +166,18 @@ export type FailedVideoRetentionOutcome = {
   removed: number;
 };
 
-async function readFailedVideosFromDb(): Promise<
-  { videoPath: string; failedAt: Date }[]
-> {
-  const rows = await db
+/**
+ * The rows this pass judges, EXPORTED so the statement itself can be pinned.
+ *
+ * The recording fake the runner's tests drive answers every SELECT from a
+ * queue and discards the projection, so the select list, the predicate and the
+ * ordering are all invisible to it. That is not a small gap here: swapping
+ * `updatedAt` for `createdAt` silently reranks eviction by UPLOAD time instead
+ * of failure time, and nothing anywhere would have gone red. Rendered whole
+ * through the real dialect, the way `claimableNow` and `heldBack` already are.
+ */
+export function failedVideoRowsQuery() {
+  return db
     .select({
       videoPath: reportJobsTable.videoPath,
       failedAt: reportJobsTable.updatedAt,
@@ -133,7 +185,12 @@ async function readFailedVideosFromDb(): Promise<
     .from(reportJobsTable)
     .where(eq(reportJobsTable.status, "failed"))
     .orderBy(desc(reportJobsTable.updatedAt));
-  return rows;
+}
+
+async function readFailedVideosFromDb(): Promise<
+  { videoPath: string; failedAt: Date }[]
+> {
+  return await failedVideoRowsQuery();
 }
 
 /**
@@ -154,51 +211,100 @@ async function readFailedVideosFromDb(): Promise<
  * that property up unless it is asked for, and `containedIn` is the one place
  * that question is answered here.
  *
- * A file that has already gone reports null rather than throwing, and is simply
- * not a candidate: it occupies no bytes and there is nothing to unlink.
+ * LEAVING A ROW OUT OF `retained` IS A DELETE ORDER, NOT NEUTRALITY, and this
+ * is the property that makes the two refusals above dangerous rather than
+ * merely conservative. The sweep's keep set is `queued` and `running` plus
+ * whatever this returns, and it unlinks everything else it enumerates. So a row
+ * skipped here with a log line saying "refusing to touch it" is handed to a
+ * pass that deletes it seconds later, and the log says the opposite of what
+ * happened.
+ *
+ * Hence the distinction between GONE and COULD NOT ASK, which the two answers
+ * do not make on their own:
+ *
+ *   - `containedIn` returns `outside` for a genuinely foreign path AND for any
+ *     non-ENOENT realpath failure (EMFILE, EACCES, EIO) on a path that is
+ *     really inside. Only the second is reachable by a file the sweep will
+ *     enumerate, and it is unjudged rather than foreign, so it is PROTECTED.
+ *   - a stat that fails with ENOENT means the file is gone: no bytes, nothing
+ *     to unlink, correctly dropped. A stat that fails any other way is the same
+ *     transient the sweep's own stat may survive moments later, so it is
+ *     PROTECTED rather than dropped.
+ *
+ * A protected row is kept out of the budget arithmetic as well, because its
+ * size is exactly the thing that could not be read.
  */
 export async function enforceFailedVideoRetention(
   deps: FailedVideoRetentionDeps = {},
 ): Promise<FailedVideoRetentionOutcome> {
   const readFailedVideos = deps.readFailedVideos ?? readFailedVideosFromDb;
   const log = deps.log ?? logger;
-  const statBytes =
-    deps.statBytes ??
-    (async (videoPath: string) => {
-      try {
-        return (await fs.stat(videoPath)).size;
-      } catch {
-        return null;
-      }
-    });
+  const statBytes = deps.statBytes ?? defaultStatBytes;
   const unlink = deps.unlink ?? ((videoPath: string) => fs.unlink(videoPath));
   const freeBytes =
     deps.freeBytes ?? (async () => (await diskUsage())?.freeBytes ?? null);
 
   const rows = await readFailedVideos();
 
+  // Rows this pass could not judge. They are kept OUT of the budget arithmetic,
+  // because their size is exactly what could not be read, and put INTO the keep
+  // set, because omission from it is a delete order.
+  const protectedPaths = new Set<string>();
   const candidates: FailedVideoCandidate[] = [];
   for (const row of rows) {
+    // ANYTHING BUT `inside`, and refusing only `outside` was the bug.
+    // `containedIn` answers with FOUR kinds. The one that matters is
+    // `relocated`: a path whose lexical position inside this directory and
+    // whose real position differ, which is a symlinked DIRECTORY component in
+    // the tree, and `report-artifacts.ts` refuses it outright for the same
+    // reason. Refusing only `outside` let that reach the stat and the unlink.
+    // `absent` is skipped here rather than left to the stat below, so the log
+    // carries the reason.
+    //
+    // WHAT THIS STILL DOES NOT CATCH, said plainly rather than left implied:
+    // `containedIn` realpaths the PARENT, not the candidate, so a symlinked
+    // FILE whose parent is genuinely this directory answers `inside`. The stat
+    // would then follow it and count somebody else's bytes against the budget.
+    // Left as it is because the unlink removes the link rather than the target,
+    // and because nothing this product writes puts a link here: one being
+    // present means something is already wrong upstream of this pass.
     const contained = await containedIn(VIDEOS_DIR, row.videoPath);
-    if (contained.kind === "outside") {
+    if (contained.kind !== "inside") {
       log.warn(
-        { videoPath: row.videoPath },
-        "a failed job names a walkthrough outside the video directory; refusing to touch it",
+        { videoPath: row.videoPath, containment: contained.kind },
+        "a failed job names a walkthrough this pass will not judge; protecting it",
       );
+      // Protected, not skipped. A genuinely foreign path is never enumerated
+      // by the sweep so this costs nothing there; a realpath failure on a path
+      // that really is inside answers the same way, and that one WOULD be
+      // enumerated and deleted.
+      protectedPaths.add(row.videoPath);
       continue;
     }
-    const sizeBytes = await statBytes(row.videoPath);
-    if (sizeBytes === null) continue;
+
+    const size = await statBytes(row.videoPath);
+    if (size.kind === "gone") continue;
+    if (size.kind === "unreadable") {
+      log.warn(
+        { videoPath: row.videoPath, err: size.err },
+        "could not measure a failed walkthrough; protecting it rather than judging it",
+      );
+      protectedPaths.add(row.videoPath);
+      continue;
+    }
     candidates.push({
       videoPath: row.videoPath,
       failedAt: row.failedAt,
-      sizeBytes,
+      sizeBytes: size.bytes,
     });
   }
 
   const totalFailedBytes = candidates.reduce((sum, c) => sum + c.sizeBytes, 0);
   const budget = retentionBudget(totalFailedBytes, await freeBytes());
-  const retained = new Set(selectRetainedVideos(candidates, budget));
+  const retained = new Set([
+    ...selectRetainedVideos(candidates, budget),
+    ...protectedPaths,
+  ]);
 
   let removed = 0;
   for (const candidate of candidates) {

@@ -454,7 +454,14 @@ const GENERIC_FAILURE =
 // the same `attempts` budget, this sentence is reachable for a job that a
 // restart interrupted exactly once, and telling a PM their upload failed for a
 // reason that did not happen is worse than telling them less.
-const INTERRUPTED_FAILURE = "Processing was stopped after too many attempts.";
+// IT NO LONGER ASSERTS A COUNT, and that is a correction rather than a
+// softening. A retried job starts one attempt below the cap, so a single deploy
+// landing mid-run leaves the row `running`, the reclaim finds it exhausted, and
+// this sentence told a project manager their walkthrough had failed too many
+// times when it had never been analysed once. Deploys land on every merge here,
+// so that is routine rather than an edge case. What is true either way is that
+// processing stopped, and the panel is what says whether a retry is available.
+const INTERRUPTED_FAILURE = "Processing stopped before this report was built.";
 
 // One Sentry event per drain-loop OUTAGE, not per 30s retry; cleared by the
 // next clean drain. See the capture in kickJobRunner.
@@ -759,14 +766,19 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // CLASSIFY BEFORE REPORTING, and this branch is the whole reason the
     // Gemini deadline can exist at all.
     //
-    // Every other failure here is terminal, and terminal means the video is
-    // deleted a few lines below and never comes back: `failed` is final
-    // (`report-jobs.ts`), the reclaim only ever looks at
-    // `running` rows, and there is no retry endpoint and no retry control on a
-    // failed row. So a bare deadline would have TAKEN the PM's upload: today a
+    // Every other failure here is terminal. This paragraph used to add that
+    // terminal meant the video was deleted a few lines below and never came
+    // back, on the grounds that `failed` is final, the reclaim only ever looks
+    // at `running` rows, and there was no retry endpoint and no control on a
+    // failed row. The last two clauses are false now: `POST /api/jobs/:id/retry`
+    // exists, the panel offers it, and a failed walkthrough is kept under the
+    // budget in `failed-video-retention.ts`.
+    //
+    // The argument the paragraph was making survives the correction, which is
+    // why it is corrected rather than deleted. A bare deadline would still cost
+    // the PM a press and a second analysis, where a requeue costs neither: a
     // hung poll leaves the row `running` with the video on the mounted disk,
-    // and the next boot requeues it at no cost to them. Trading that for "send
-    // us the 500MB again, from a jobsite" is not a bug fix.
+    // and the next boot requeues it with nobody having to notice.
     //
     // The cap is checked HERE rather than left to the claim query. The claim
     // gate delays a requeued job, it does not stop one: without this check an

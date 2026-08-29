@@ -48,6 +48,16 @@ let insertReturns: unknown[] = [];
  */
 let insertThrows: Error | null = null;
 /**
+ * Set to make the transaction reject AFTER the callback resolved.
+ *
+ * The one shape the fake could not otherwise express, and the only one the
+ * route's keep-the-link arm exists for: Postgres applied the commit and the
+ * acknowledgement was lost. Injecting from inside `values()` instead models a
+ * DEFINITE rollback, so a test driven that way asserts the opposite of the
+ * scenario it describes.
+ */
+let commitThrows: Error | null = null;
+/**
  * Whether the last transaction callback COMMITTED.
  *
  * Modelled after drizzle rather than invented: a transaction callback commits
@@ -67,6 +77,17 @@ const fakeTable = (table: string, columns: string[]) =>
 
 function describeCondition(node: unknown): string {
   if (node == null) return "";
+  // A BOUND VALUE ARRIVES AS A BARE PRIMITIVE, and rendering only objects left
+  // every one of them invisible. The stand-in columns below are plain objects
+  // rather than drizzle Columns, so `eq` does not wrap the right-hand side in a
+  // Param; it puts the raw 5 or "failed" straight into the chunk list.
+  //
+  // That invisibility is what let the retry's DELETE be asserted by a join of
+  // every condition in the request: the two SELECTs contributed all three
+  // column names, so deleting the DELETE's WHERE outright, or rewriting it to
+  // match on `created_by`, passed every assertion in this file while production
+  // issued an unbounded `DELETE FROM report_jobs`.
+  if (typeof node !== "object") return String(node);
   const n = node as {
     queryChunks?: unknown[];
     value?: unknown;
@@ -108,7 +129,11 @@ vi.mock("@workspace/db", () => {
     return c;
   };
   c.where = (cond: unknown) => {
-    conditions.push(describeCondition(cond));
+    const described = describeCondition(cond);
+    conditions.push(described);
+    // Against the OPERATION, so a predicate can be asserted per statement
+    // rather than against a join of the whole request.
+    operations.push(`where(${described})`);
     return c;
   };
   c.for = (mode: unknown) => {
@@ -142,21 +167,31 @@ vi.mock("@workspace/db", () => {
     resolve(queryResults[queryIndex++] ?? []);
 
   const transaction = async (cb: (tx: unknown) => Promise<unknown>) => {
+    let result: unknown;
     try {
-      const result = await cb({
+      result = await cb({
         select: (...args: unknown[]) => c.select(...args),
         insert: (...args: unknown[]) => c.insert(...args),
         delete: (...args: unknown[]) => c.delete(...args),
       });
-      lastTransactionCommitted = true;
-      return result;
     } catch (err) {
       lastTransactionCommitted = false;
       throw err;
     }
+    lastTransactionCommitted = true;
+    // OUTSIDE the try, so the flag stays `true`. That is the whole point of
+    // this seam: the callback returned, so the work is committed as far as it
+    // is concerned, and the caller still sees a rejection. Throwing from inside
+    // the try would set the flag to false and turn the unknown outcome into a
+    // definite rollback, which is the shape the other tests already cover.
+    if (commitThrows) throw commitThrows;
+    return result;
   };
 
   return {
+    // Kept honest by a test below rather than by hoping: a fabricated constant
+    // that the assertion then matches by hand measures nothing if the real one
+    // moves.
     MAX_REPORT_JOB_ATTEMPTS: 4,
     // The route reads a finding's alternate frames alongside its findings, so a
     // fake without this table makes eq()/inArray() compare undefined and every
@@ -236,6 +271,7 @@ beforeEach(() => {
   inserts.length = 0;
   insertReturns = [];
   insertThrows = null;
+  commitThrows = null;
   lastTransactionCommitted = null;
   kickJobRunner.mockClear();
   fs.rmSync(VIDEOS_DIR, { recursive: true, force: true });
@@ -328,6 +364,23 @@ describe("GET /:jobId", () => {
 
     expect(res.status).toBe(400);
     expect(conditions).toHaveLength(0);
+  });
+
+  /**
+   * `can_retry` IS ANSWERED HERE TOO, and nothing asserted it.
+   *
+   * Both handlers compute it; only the list was exercised, so replacing this
+   * one's argument with a literal `false` survived. The generated hook for this
+   * route has no call site in the frontend today, which is exactly the
+   * condition under which it rots without anybody noticing.
+   */
+  it("answers can_retry on a single job as well as on the list", async () => {
+    const present = walkthrough("detail.mov");
+    queryResults = [[jobRow({ id: 5, status: "failed", videoPath: present })]];
+
+    const res = await request(app).get("/5");
+
+    expect(res.body.can_retry).toBe(true);
   });
 });
 
@@ -467,12 +520,22 @@ describe("POST /:jobId/retry", () => {
     // press has read the row and written its own replacement. The first select
     // is the unlocked preflight, which writes nothing; the second is the locked
     // read inside the transaction, and everything that writes follows it.
+    //
+    // AND EACH STATEMENT'S OWN PREDICATE, which is the half that was missing.
+    // `conditions` is one flat array across the whole request, so a join of it
+    // contains every column name whatever any single statement asked for:
+    // deleting the DELETE's WHERE outright, or rewriting it to match on
+    // `created_by`, passed every assertion in this file while production issued
+    // an unbounded `DELETE FROM report_jobs`.
     expect(operations).toEqual([
       "select",
+      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed))",
       "select",
+      "where((report_jobs.id = 5 and report_jobs.createdBy = 3 and report_jobs.status = failed))",
       "for(update)",
       "insert",
       "delete",
+      "where(report_jobs.id = 5)",
     ]);
   });
 
@@ -633,15 +696,47 @@ describe("POST /:jobId/retry", () => {
   it("keeps the link and kicks the runner when the outcome is unknown", async () => {
     const original = walkthrough("ambiguous.mov");
     queryResults = [[failedRow(original)], [{ id: 5 }]];
-    insertThrows = new Error("connection terminated during commit");
+    insertReturns = [{ ...failedRow(original).job, id: 99 }];
+    deleteReturns = [{ id: 5 }];
+    // AFTER the callback resolved. Injecting from inside the callback would
+    // model a definite rollback and the commit flag would then say so, which is
+    // the one thing this scenario says cannot be known.
+    commitThrows = new Error("connection terminated during commit");
 
     const res = await request(app).post("/5/retry");
 
     expect(res.status).toBe(500);
-    expect(lastTransactionCommitted).toBe(false);
+    expect(lastTransactionCommitted).toBe(true);
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
+    // BOTH links survive. The replacement row may exist and may already name
+    // the new one, so unlinking here deletes the walkthrough of a job about to
+    // be claimed, and the run spends its single attempt discovering that.
     expect(videosOnDisk()).toHaveLength(2);
     expect(fs.existsSync(original)).toBe(true);
+  });
+
+  /**
+   * THE LOCK'S OWN REFUSAL, which no fixture reached.
+   *
+   * `if (!locked) throw new RetryRaceLost(...)` is the entire point of taking
+   * the lock: the second press waits, then finds nothing. Every other test in
+   * this block hands the locked read a row, so deleting that guard left the
+   * whole file green while the second press went on to insert a replacement for
+   * a row somebody else had already replaced.
+   */
+  it("404s when the row is gone by the time the lock is taken", async () => {
+    const original = walkthrough("lost-the-race.mov");
+    queryResults = [[failedRow(original)], []];
+
+    const res = await request(app).post("/5/retry");
+
+    expect(res.status).toBe(404);
+    expect(inserts).toHaveLength(0);
+    expect(lastTransactionCommitted).toBe(false);
+    // The link is cleaned up, and the original is untouched: this arm is a
+    // definite rollback, unlike the unknown-outcome one above.
+    expect(videosOnDisk()).toEqual(["lost-the-race.mov"]);
+    expect(kickJobRunner).not.toHaveBeenCalled();
   });
 
   it("rejects a non-numeric id before touching anything", async () => {
@@ -659,5 +754,20 @@ describe("POST /:jobId/retry", () => {
 
     expect(res.status).toBe(401);
     expect(conditions).toHaveLength(0);
+  });
+
+  /**
+   * THE FAKE'S ATTEMPT CAP AGREES WITH THE REAL ONE.
+   *
+   * `inserts[0].attempts` is asserted against a literal above, and the literal
+   * is only meaningful if the constant the route actually reads is the one this
+   * mock invents. Without this, moving `MAX_REPORT_JOB_ATTEMPTS` in the schema
+   * leaves the assertion green and its stated reasoning ("the claim spends the
+   * last one") quietly false.
+   */
+  it("is sized against the real attempt cap, not the mock's copy", async () => {
+    const real =
+      await vi.importActual<typeof import("@workspace/db")>("@workspace/db");
+    expect(real.MAX_REPORT_JOB_ATTEMPTS).toBe(4);
   });
 });

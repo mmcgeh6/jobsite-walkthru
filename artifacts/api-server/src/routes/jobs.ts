@@ -10,6 +10,7 @@ import {
   MAX_REPORT_JOB_ATTEMPTS,
 } from "@workspace/db";
 import { VIDEOS_DIR } from "../lib/storage-paths";
+import { containedIn } from "../lib/report-artifacts";
 import { kickJobRunner } from "../lib/job-runner";
 
 const router = Router();
@@ -293,11 +294,51 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
   // The new name is a bare uuid, matching what multer writes: nothing derives
   // anything from a video's filename (the analysis reads original_filename),
   // and a directory of one shape is easier to reason about than two.
+  // CONTAINMENT ON THE VALUE READ FROM THE COLUMN, before anything touches it.
+  //
+  // `video_path` is unrestricted text with no constraint and no unique index.
+  // Everything that writes it today is multer or this route, so there is no
+  // live path to abuse, and that is exactly why the guard is cheap now and
+  // expensive later: without it, any future writer of that column (a restore, a
+  // support script, a migration respelling DATA_DIR) turns a Retry press into a
+  // hard link to an arbitrary readable file, which the pipeline then sends to
+  // Gemini and renders into a PDF delivered to the client's Dropbox, plus an
+  // unlink of that arbitrary path after the commit.
+  //
+  // `failed-video-retention.ts` asks this same question about this same column
+  // eight lines of its own. The route making the opposite choice was an
+  // inconsistency with nothing behind it.
+  const contained = await containedIn(VIDEOS_DIR, existing.job.videoPath);
+  if (contained.kind !== "inside") {
+    req.log.error(
+      { jobId, containment: contained.kind },
+      "refusing to retry a job whose walkthrough is not in the video directory",
+    );
+    res.status(409).json({
+      error:
+        "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
+    });
+    return;
+  }
+
   const retryVideoPath = path.join(VIDEOS_DIR, randomUUID());
   try {
-    await fs.link(existing.job.videoPath, retryVideoPath);
+    // THE STAMP GOES ON THE SOURCE, BEFORE THE LINK, and the order is the fix
+    // rather than a tidy-up. Stamping the new name afterwards leaves a window
+    // between the two calls where the link EXISTS carrying the inode's old
+    // mtime, which is upload time and hours past the sweep's grace. The sweep's
+    // readdir, stat and unlink are one synchronous block, so a tick landing in
+    // that window runs to completion inside it: it enumerates a name that is in
+    // no keep set yet, finds it an hour old, and deletes it. The route then
+    // unlinks the old name after its commit, and BOTH links are gone. The
+    // project manager pressed Retry, read "Processing again", and the product
+    // destroyed their walkthrough.
+    //
+    // mtime belongs to the inode, so stamping the source first means the link
+    // is born fresh and there is no window at all.
     const now = new Date();
-    await fs.utimes(retryVideoPath, now, now);
+    await fs.utimes(existing.job.videoPath, now, now);
+    await fs.link(existing.job.videoPath, retryVideoPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       res.status(409).json({
