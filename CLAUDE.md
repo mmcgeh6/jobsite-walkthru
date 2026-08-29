@@ -248,10 +248,10 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 
 ## Gotchas
 
-The short entries are here in full. The eleven that run long are one line each,
+The short entries are here in full. The ones that run long are one line each,
 linking to the full entry in [`docs/GOTCHAS.md`](docs/GOTCHAS.md): same words, moved
 rather than cut, because this file is read in full at the start of every session and
-those eleven were 65% of it.
+the long entries were 65% of it when the split was made.
 
 - **`ffmpeg` / `ffprobe` may be missing locally.** Without `ffmpeg`, reports still
   generate but every finding comes out with no screenshot. Missing _only_ `ffprobe`

@@ -164,8 +164,10 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  *
  * The bound constant is a PARAMETER of this fragment rather than an import of
  * `PDF_LAYOUT_VERSION`, so `dropbox-sync-sql.test.ts` can render the fragment
- * with a known value and pin where the bind lands, and so the store passes the
- * real constant exactly once per statement.
+ * with a known value and pin where the bind lands. Each RENDERING of this
+ * fragment binds the constant exactly once; `markReportsBehind` interpolates
+ * the fragment twice, in its WHERE and in the ON CONFLICT guard, so that
+ * statement carries two binds of the same value.
  */
 export const reportIsBehind = (
   syncAlias: ReturnType<typeof sql.raw>,

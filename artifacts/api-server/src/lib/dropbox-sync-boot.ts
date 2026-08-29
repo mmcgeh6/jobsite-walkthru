@@ -7,6 +7,7 @@ import { dropboxSyncStore } from "./dropbox-sync-store";
 import { startDropboxSyncPoller } from "./dropbox-sync-runner";
 import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
+import { captureJobError } from "./observability";
 import { logger } from "./logger";
 
 /**
@@ -157,6 +158,19 @@ export function startDropboxSync(
     log.error(
       { err, layoutVersion: PDF_LAYOUT_VERSION },
       "could not record this build as the active renderer; renderer improvements will not be delivered proactively by this process",
+    );
+    // TO SENTRY AS WELL AS THE LOG, because nothing else can ever surface
+    // this state: the fence carries its own blindness (the watchdog's
+    // population excludes what the fence excludes), the PM panel derives
+    // "synced", and this write is attempted exactly once per process life. A
+    // boot log line scrolls; this pages. There is no retry on purpose: a
+    // process whose database is genuinely down fails its health check and is
+    // restarted, which re-runs this write, and a retry timer here could
+    // re-assert an older build over a newer boot during a rapid double
+    // deploy.
+    captureJobError(
+      err instanceof Error ? err : new Error(String(err)),
+      "dropbox_active_renderer_claim",
     );
   });
 
