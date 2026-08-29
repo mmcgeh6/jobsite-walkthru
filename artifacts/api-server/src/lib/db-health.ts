@@ -43,6 +43,21 @@ import { driverError } from "./pg-error";
  * around: while the pool can still hand out a working client, every request in
  * the product is still being served, and restarting an instance that is
  * serving is not an improvement.
+ *
+ * WHAT ANSWERS THE CASE THIS CANNOT SEE, because for a while the pool's own
+ * docblock claimed the answer was here and it was not. A single connection
+ * whose peer went silent is reaped by the pool's keepalive, not by this probe:
+ * this one reaps a wedged INSTANCE and that one reaps a wedged CONNECTION. The
+ * two are complementary and neither substitutes for the other.
+ *
+ * That helps the `abandoned` latch further down, in ONE of its cases rather
+ * than generally, and the distinction matters because the general claim was
+ * written here first. For the ordinary wedge, a live backend blocked on a
+ * statement, keepalive cannot fire at all: the peer's kernel answers every
+ * probe, and what ends that query is the pool's own thirty second statement
+ * bound raising `57014`. What keepalive ends is the abandoned query on a
+ * socket whose peer stopped answering, which is the one case nothing else
+ * could reach.
  */
 
 /**

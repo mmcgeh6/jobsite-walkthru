@@ -47,8 +47,13 @@ export default defineConfig({
     // test that needs one belongs behind an explicit integration tag.
     globals: false,
     // Single place test environment variables are declared. These are
-    // syntactically valid but non-functional placeholders — no connection is
-    // ever opened by the current tests. NODE_ENV=production disables the
+    // syntactically valid but non-functional placeholders, and nothing ever
+    // connects to the URL below. One test file DOES open real connections:
+    // `db-keepalive.test.ts` builds its own pool with `createDatabasePool`
+    // against a fake Postgres it starts on a loopback port, because what it
+    // checks is driver and socket behaviour that a mock would only assert back
+    // at itself. It never touches this URL, and there is still no test that
+    // needs a live database. NODE_ENV=production disables the
     // pino-pretty transport (a thread-stream worker) that would otherwise
     // leave an open handle and hang the run; see logger.ts.
     env: {

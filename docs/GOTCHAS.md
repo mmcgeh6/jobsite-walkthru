@@ -636,32 +636,65 @@ through `cause`, because **drizzle wraps the driver error** and the top-level
 `code` is undefined; a classifier reading the top level silently deletes the
 video. It walks a bounded depth, since a `cause` chain can be cyclic.
 
-**Two neighbouring bounds were considered and REJECTED, and that is the most
-useful part of this entry.** A failure this runner cannot RECOGNISE is
-terminal, and terminal deletes the walkthrough, so a bound whose failure
-carries no code is worse than the hang it replaces.
+**Two neighbouring bounds were considered here, one is still rejected and one
+is now SET, and that is the most useful part of this entry.** Both were
+rejected originally on one argument: a failure this runner could not RECOGNISE
+was terminal, and terminal deletes the walkthrough, so a bound whose failure
+carries no code was worse than the hang it replaced. That argument has since
+weakened for one of them and not the other.
 
 `idle_in_transaction_session_timeout` would bound the gap between two
 statements of one transaction. Three routes in `reports.ts` do filesystem and
 sharp work in that gap while holding `FOR UPDATE`: turning a screenshot,
 restoring the original, adopting a chosen frame. Measured, that work is
 15.7ms and 78.2ms, so a 30 second bound has nothing to catch. Against that,
-when it fires Postgres TERMINATES the session, and a checked-out pool client
-has no `error` listener attached, so `emit("error")` throws with no
-`uncaughtException` handler anywhere in the api-server: the process dies,
-taking every in-flight request with it.
+when it fires Postgres TERMINATES the session, and that used to kill the
+process: a checked-out pool client had no `error` listener attached, so
+`emit("error")` threw with no `uncaughtException` handler anywhere in the
+api-server, taking every in-flight request with it. That half is fixed now
+(see below), so what remains against this bound is simply that it has nothing
+to catch, which is reason enough to leave it off.
 
-`keepAlive` would turn a peer that died mid-query into an error rather than a
-wait. `pg` raises a bare `Error("Connection terminated unexpectedly")` with no
-code there, so the failover becomes an unrecognised failure, which is
-terminal, which deletes the upload. Today it hangs and the upload survives.
-Its stated benefit was also wrong: `keepAliveInitialDelayMillis` maps to
-`TCP_KEEPIDLE` alone, and probes do not run while data is unacknowledged,
-which is exactly that state.
+`keepAlive` WAS the second rejected bound and it is SET now, so what follows
+is the correction rather than the rejection. Two of the three reasons for
+leaving it off expired: an unrecognised failure is no longer terminal on the
+attempt it fires, and the managed failover that motivated the caution cannot
+happen on an instance with no high availability and no replicas. The third,
+that the hole was answered by `db-health.ts` and the host's restart, was
+simply false, and that file says so itself: it reaps a wedged INSTANCE and
+cannot see one poisoned connection in a pool that still hands out working
+ones.
 
-**The failover hang is therefore still open, deliberately.** Closing it means
-making the terminal path keep the video rather than making the connection
-fail faster, which is a separate change to a behaviour this file does not own.
+**What was right in the rejection, and is now the scope rather than the
+objection.** Probes do not run while data is unacknowledged, so keepalive says
+nothing about bytes we sent that never arrived. It does not need to: those are
+already bounded by TCP retransmission, and a black-holed connect by SYN
+retries. The uncovered case was the one where our query WAS acknowledged and
+the answer never comes, which is the state with nothing outstanding to
+retransmit and therefore no timer of any kind. That is the hang this closes.
+
+**Detection is about forty seconds, and the arithmetic is not the kernel's.**
+libuv pins `TCP_KEEPINTVL` to one second and `TCP_KEEPCNT` to ten whenever
+keepalive is enabled, so only `TCP_KEEPIDLE` comes from
+`DB_KEEPALIVE_INITIAL_DELAY_MS`. A derivation resting on the usual 75s x 9
+defaults would be out by more than an order of magnitude, and this repository
+wrote that number down wrongly once before catching it. Forty seconds lands
+inside `HEARTBEAT_STALE_AFTER_MS`, so the run fails and requeues itself before
+the watchdog would call its row ownerless, and `database-bounds.test.ts` pins
+that relationship.
+
+**It only works because a checked-out client can now survive its socket
+dying.** `pg` emits `error` on the client when a socket dies and pg-pool
+strips its idle listener while a client is checked out, so `pool.connect()`,
+which is what the query builder uses for every transaction, left the emit with
+no listener. An `error` emit with no listener throws, out of a socket handler,
+where nothing catches it. Enabling detection without that would have traded a
+hang for the instance going down. `lib/db/src/index.ts` arms a listener on
+`acquire` and disarms it on `release`, exactly the window pg-pool leaves open,
+and `db-keepalive.test.ts` kills a real connection under a real driver both
+ways production kills one: a reset, which is the shape keepalive produces, and
+a clean FIN, which is what a database restart sends to every connection at
+once and which was already able to take the process down before this card.
 
 **Why `57014` alone is safe, and the reason is specific.** A statement
 timeout aborts the STATEMENT and leaves the session ALIVE. That matters

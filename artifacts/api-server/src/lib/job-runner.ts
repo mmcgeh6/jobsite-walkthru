@@ -907,29 +907,18 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // alone, so what actually bounded a kept video was the next deploy. It is
       // true now, because `startVideoSweep` runs the reclaimer on a timer as
       // well; the ceiling is `KEPT_VIDEO_CEILING_MS`.
-      // KEEP IT, WHATEVER WENT WRONG. This used to keep the walkthrough only
-      // for a failure the runner could NAME, and that condition was the wrong
-      // shape rather than the wrong list.
-      //
-      // Both populations arrive as plain errors with no code. Gemini's
-      // data failures are `new Error("Empty response from Gemini")` and the
-      // like; a dead connection is `new Error("Connection terminated
-      // unexpectedly")`. Nothing distinguishes them mechanically, so any list
-      // deciding between them is a guess, and the guess was being made in the
-      // one place where being wrong destroys a 500MB upload that cannot be
-      // re-filmed and has no retry control anywhere in the product.
-      //
-      // The two ways to be wrong are not comparable, which is what settles it.
-      // Keeping a file that turns out to be dead weight costs disk for at most
-      // `KEPT_VIDEO_CEILING_MS`, because the reclaimer runs on a timer now
-      // rather than only at boot. Deleting a file that was recoverable costs a
-      // project manager another upload from a jobsite over cellular.
-      //
-      // What stops this becoming a leak dressed as caution is the reclaimer,
-      // not this branch: a `failed` row is outside the keep set the sweep
-      // builds from `queued` and `running`, so the file goes on the next pass
-      // once it is older than the grace. That is a real bound now; before the
-      // timer existed it was "until somebody deploys".
+      // A PARAGRAPH DESCRIBING AN UNCONDITIONAL KEEP USED TO SIT HERE, and it
+      // described code this branch has never run. It argued that both
+      // populations arrive as plain errors with no code, that any list
+      // deciding between them is therefore a guess, and that the walkthrough
+      // should survive whatever went wrong. The line below has always kept the
+      // file only for a failure `isRetryableRunFailure` can NAME, so a reader
+      // taking that paragraph at its word believed an upload was safe at the
+      // cap when it was about to be deleted. It is corrected rather than
+      // deleted because the observation inside it is still true and still
+      // matters: a dead connection really does arrive indistinguishable from a
+      // data failure, so what the split below rests on is not the error's shape
+      // but the two costs, which the paragraph after this one weighs.
       // AT THE CAP THE FILE GOES, and the deadline is the one exception.
       //
       // Reaching here means every attempt is spent, so nothing will read this
