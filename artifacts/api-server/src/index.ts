@@ -143,9 +143,12 @@ app.listen(port, (err) => {
   // the `.catch` below and the timer is never started. The process then behaves
   // exactly as it did before this existed, reclaiming only at boot, and it does
   // so silently. That matters more than an ordinary missed timer, because
-  // `job-runner.ts` now keeps a walkthrough on every terminal failure and its
-  // entire argument for doing so is that this reclaimer bounds the cost. A boot
-  // failure would disarm the bound and leave the keeping.
+  // `job-runner.ts` keeps a walkthrough at the attempt cap for any failure it
+  // can NAME, and its entire argument for doing so is that this reclaimer
+  // bounds the cost. A boot failure would disarm the bound and leave the
+  // keeping. Said with the condition, because without it this read as a promise
+  // that no terminal failure ever discards an upload, which is not what that
+  // branch does.
   //
   // Nothing is lost by hoisting it. `startVideoSweep` deliberately runs no pass
   // on the way in, and its first tick is an hour out, by which time the

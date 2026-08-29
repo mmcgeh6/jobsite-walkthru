@@ -43,6 +43,16 @@ import { driverError } from "./pg-error";
  * around: while the pool can still hand out a working client, every request in
  * the product is still being served, and restarting an instance that is
  * serving is not an improvement.
+ *
+ * WHAT ANSWERS THE CASE THIS CANNOT SEE, because for a while the pool's own
+ * docblock claimed the answer was here and it was not. A single connection
+ * whose peer went silent is reaped by the pool's keepalive, not by this probe:
+ * this one reaps a wedged INSTANCE and that one reaps a wedged CONNECTION. The
+ * two are complementary and neither substitutes for the other. That also
+ * settles something in this file's own favour further down: the query this
+ * module abandons and cannot cancel is now ended by the same reaper, so the
+ * `abandoned` latch clears itself instead of holding a `wedged` answer open on
+ * a socket that will never speak again.
  */
 
 /**

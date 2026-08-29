@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { pool, STATEMENT_TIMEOUT_MS } from "@workspace/db";
+import {
+  pool,
+  STATEMENT_TIMEOUT_MS,
+  DB_KEEPALIVE_INITIAL_DELAY_MS,
+} from "@workspace/db";
 import { HEARTBEAT_STALE_AFTER_MS, HEARTBEAT_INTERVAL_MS } from "./job-runner";
 import { FFMPEG_TIMEOUT_MS } from "./frame-extractor";
 
@@ -36,14 +40,19 @@ describe("the pool's bounds", () => {
    * no code, that this runner treats what it cannot recognise as terminal, and
    * that terminal deletes a walkthrough. The last two stopped being true when
    * the runner broadened its requeue to cover ANY failure under the attempt
-   * cap. What still justifies leaving these unset is in the pool's comment, and
-   * the hole they were weighed against is now answered by `db-health.ts` and
-   * the host's restart rather than by a client-side bound here.
+   * cap. What still justifies leaving these unset is in the pool's comment.
+   *
+   * `keepAlive` HAS LEFT THIS LIST, and the two that remain are not there for
+   * the same reason it was. It was asserted absent here, and that assertion is
+   * what this file is for: it made switching it on a decision somebody had to
+   * argue for rather than a line somebody could add. The argument is in the
+   * pool's docblock, and what it turns on is that the emit which used to make a
+   * dead socket fatal is now survivable. The two below still fail with an error
+   * carrying no code, and neither has anything to catch.
    */
   it("carries no bound whose failure would be unclassifiable", () => {
     expect(pool.options.idle_in_transaction_session_timeout).toBeUndefined();
     expect(pool.options.connectionTimeoutMillis).toBeFalsy();
-    expect(pool.options.keepAlive).toBeFalsy();
     // `query_timeout` is the third to be built and removed. It is the only
     // knob that fires when the server is gone, and it returns a client with an
     // abandoned in-flight query to the shared pool, because the query builder
@@ -105,6 +114,44 @@ describe("the pool's bounds", () => {
       HEARTBEAT_STALE_AFTER_MS,
     );
     expect(HEARTBEAT_STALE_AFTER_MS / HEARTBEAT_INTERVAL_MS).toBe(6);
+  });
+
+  /**
+   * THE SOCKET REAPER MUST FINISH INSIDE THE WINDOW THE WATCHDOG WAITS, and
+   * that relationship is the whole reason the keepalive delay is the number it
+   * is. If detection outlasted `HEARTBEAT_STALE_AFTER_MS`, the run's heartbeat
+   * would go stale on a dead socket first, and the watchdog would reclaim a row
+   * whose own process is still about to fail and requeue it: two writers over
+   * one job, which the run token exists to make safe but nobody should be
+   * relying on here.
+   *
+   * THE TEN SECONDS ARE NOT OURS AND NOT THE KERNEL'S DEFAULTS. libuv pins
+   * `TCP_KEEPINTVL` to one second and `TCP_KEEPCNT` to ten whenever keepalive
+   * is enabled, so only the idle threshold comes from our constant, and a
+   * derivation resting on the kernel's 75s x 9 would be wrong by more than an
+   * order of magnitude. Written as arithmetic against the real constants: a
+   * literal 40000 here would pass on the day someone changes the delay.
+   */
+  it("notices a dead socket before the watchdog calls the row ownerless", () => {
+    const LIBUV_PROBE_TRAIN_MS = 10 * 1_000;
+    expect(DB_KEEPALIVE_INITIAL_DELAY_MS + LIBUV_PROBE_TRAIN_MS).toBeLessThan(
+      HEARTBEAT_STALE_AFTER_MS,
+    );
+  });
+
+  /**
+   * A ZERO WOULD NOT DISABLE IT, IT WOULD HIDE IT. Node reads a zero delay as
+   * "leave the idle threshold alone", which is the kernel's two hours, so the
+   * option stays enabled, every assertion about its presence stays green, and
+   * detection quietly moves out of every window this file reasons about. Same
+   * failure shape as the truthiness check above, one layer down.
+   */
+  it("keeps a keepalive delay that actually shortens the idle threshold", () => {
+    expect(pool.options.keepAlive).toBe(true);
+    expect(pool.options.keepAliveInitialDelayMillis).toBe(
+      DB_KEEPALIVE_INITIAL_DELAY_MS,
+    );
+    expect(DB_KEEPALIVE_INITIAL_DELAY_MS).toBeGreaterThan(0);
   });
 
   /**
