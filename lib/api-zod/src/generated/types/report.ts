@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.19.0
+ * OpenAPI spec version: 0.19.1
  */
 import type { DropboxSync } from './dropboxSync';
 import type { Finding } from './finding';

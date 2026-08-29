@@ -189,7 +189,11 @@ wholesale on every spec change.
   `lib/api-client-react/src/generated/**`. Change `lib/api-spec/openapi.yaml` and
   run the codegen command instead.
 - **A spec change and its regenerated output go in the same commit.** CI runs
-  codegen and fails if the result differs from what is committed. Nothing about
+  codegen and fails if the result differs from what is committed. Bump
+  `info.version` BEFORE running codegen, not after: the version is stamped into
+  the header of every generated file, so a late bump leaves all fifty-eight of
+  them stale and the failure names each one rather than the one line that caused
+  it. Nothing about
   a stale client is a type error: the spec and every consumer generated from it
   can disagree while `typecheck` and `test` stay green, which is exactly how it
   got through review before the gate existed.
