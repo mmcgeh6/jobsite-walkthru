@@ -225,7 +225,7 @@ export const ListReportOwnersResponse = zod.object({
  * @summary Upload a walkthrough video and queue a site readiness report
  */
 export const GenerateReportBody = zod.object({
-  "video": zod.instanceof(File).describe('The walkthrough video file (MP4)'),
+  "video": zod.instanceof(File).describe('The walkthrough video file. Accepted by declared type when the browser supplies one, and otherwise by file extension, because some phone pickers hand over a video with no type at all.'),
   "project_id": zod.number().optional().describe('Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required.'),
   "new_project_name": zod.string().optional().describe('Name of a project to create and attach in the same transaction as the report. Mutually exclusive with project_id; exactly one of the two is required. This exists so \"New project\" is one user action rather than a create call followed by a generate call, which would leave an orphan project behind whenever generation fails.')
 })

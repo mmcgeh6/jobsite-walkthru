@@ -6,7 +6,8 @@ import {
   VIDEO_ACCEPT_ATTRIBUTE,
   VIDEO_EXTENSION_MIME_TYPES,
 } from "@workspace/video-upload";
-import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/cases";
+import { EXPECTED_ACCEPT_ATTRIBUTE } from "@workspace/video-upload/test-cases";
+import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/test-cases";
 import {
   renderWithClient,
   stubFetch,
@@ -90,10 +91,12 @@ describe("which walkthroughs the page takes", () => {
       ]);
 
       if (testCase.accept) {
+        // The filename rendering IS the acceptance: it means setFile ran. No
+        // assertion on the toast's absence here, because the toast store is a
+        // module-level singleton that outlives a render, so an earlier test's
+        // refusal is still in the DOM. home-dropzone.test.tsx asserts acceptance
+        // the same way for the same reason.
         expect(await screen.findByText(testCase.filename)).toBeInTheDocument();
-        expect(
-          screen.queryByText(/invalid file type/i),
-        ).not.toBeInTheDocument();
       } else {
         expect(
           await screen.findByText(/invalid file type/i),
@@ -118,8 +121,12 @@ describe("the picker offers the files this page can take", () => {
     // not SELECT it with `video/*` alone. Nothing else in the suite can see a
     // JSX attribute regress, and the extension fallback would be dead on the
     // one device that needs it.
+    // Against the hand-written literal, not against the constant that built it:
+    // comparing the attribute to VIDEO_ACCEPT_ATTRIBUTE alone proves the wiring
+    // and never the content.
+    expect(accept).toBe(EXPECTED_ACCEPT_ATTRIBUTE);
     expect(accept).toBe(VIDEO_ACCEPT_ATTRIBUTE);
-    expect(accept).toContain("video/*");
+    expect(accept.split(",")[0]).toBe("video/*");
     for (const extension of Object.keys(VIDEO_EXTENSION_MIME_TYPES)) {
       expect(accept).toContain(`.${extension}`);
     }
@@ -127,7 +134,7 @@ describe("the picker offers the files this page can take", () => {
 });
 
 describe("the refusal says what is actually wrong", () => {
-  it("names the extension requirement, because the refusal is about the name", async () => {
+  it("does not tell the PM to rename the file", async () => {
     stubAll();
     renderWithClient(
       <>
@@ -137,15 +144,24 @@ describe("the refusal says what is actually wrong", () => {
     );
     await waitFor(dropzoneButton);
 
-    // A real video whose phone labelled nothing AND whose name carries no
-    // extension is refused, and this is the case the old copy got wrong: it
-    // said "please upload a video file", which is what the PM just did. The
-    // message has to point at the name.
-    chooseInPicker([new File(["fake-bytes"], "walkthrough", { type: "" })]);
+    // The population that reaches this message with a generic label is exactly
+    // the files whose extension we refuse, and its headline member is .mkv,
+    // kept out because there is no truthful type to declare for it. Copy that
+    // says "rename it to .mov" would walk the PM through the gate and into a
+    // failure at the analysis minutes later.
+    chooseInPicker([
+      new File(["fake-bytes"], "walkthrough.mkv", {
+        type: "application/octet-stream",
+      }),
+    ]);
 
     const toast = await screen.findByText(/invalid file type/i);
-    const body = toast.closest("li") ?? toast.parentElement;
-    expect(body?.textContent ?? "").toMatch(/\.mov/);
-    expect(body?.textContent ?? "").toMatch(/name/i);
+    const body =
+      (toast.closest("li") ?? toast.parentElement)?.textContent ?? "";
+    expect(body).toMatch(/could not read this as a video/i);
+    expect(body).not.toMatch(/rename/i);
+    // No extension is named, so the message cannot be wrong about the nine
+    // accepted extensions it would otherwise have left out.
+    expect(body).not.toMatch(/\.mp4|\.mov/);
   });
 });

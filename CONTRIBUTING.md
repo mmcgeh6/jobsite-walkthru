@@ -37,6 +37,7 @@ lib/
   api-client-react  GENERATED from api-spec — do not hand-edit
   api-zod           GENERATED from api-spec — do not hand-edit
   db                Drizzle schema + Postgres pool
+  video-upload      which uploads count as a walkthrough (front end AND API)
 ```
 
 `lib/api-client-react` and `lib/api-zod` are produced by Orval from

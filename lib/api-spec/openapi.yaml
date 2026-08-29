@@ -409,7 +409,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.19.0
+  version: 0.19.1
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -2594,7 +2594,10 @@ components:
         video:
           type: string
           format: binary
-          description: The walkthrough video file (MP4)
+          description: >-
+            The walkthrough video file. Accepted by declared type when the
+            browser supplies one, and otherwise by file extension, because
+            some phone pickers hand over a video with no type at all.
         project_id:
           type: integer
           description: >-

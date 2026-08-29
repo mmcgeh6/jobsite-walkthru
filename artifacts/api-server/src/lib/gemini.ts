@@ -3,7 +3,6 @@ import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
 import {
-  GENERIC_MIME_TYPES,
   normalizeMimeType,
   videoMimeTypeForFilename,
 } from "@workspace/video-upload";
@@ -266,8 +265,16 @@ const FALLBACK_VIDEO_MIME_TYPE = "video/mp4";
  * production no longer makes. Required compile-forces the one call site.
  *
  * ORDER IS THE CONTRACT: alias, then the supported set, then the extension, then
- * the fallback. The extension is consulted ONLY for a generic label, so a
- * recognized label still wins and an mp4-labelled .mov is unchanged.
+ * the mp4 fallback. A label Gemini recognizes still WINS, so an mp4-labelled
+ * .mov is unchanged.
+ *
+ * The extension is consulted whenever the label does not resolve, not only when
+ * it is blank. An earlier version gated it on the label being generic, which
+ * left the table sitting unused in the one case it is most obviously right: a
+ * `.wmv` reported as `video/x-ms-asf`, or a `.avi` as the registered
+ * `video/vnd.avi`, both pass the upload gate on their `video/` prefix, resolve
+ * to nothing here, and were declared mp4 while their real container sat in the
+ * map. Guessing mp4 is strictly worse than reading the name.
  */
 export function resolveVideoMimeType(
   received: string,
@@ -282,11 +289,9 @@ export function resolveVideoMimeType(
   if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
     return resolved;
   }
-  if (GENERIC_MIME_TYPES.has(normalized)) {
-    const fromName = videoMimeTypeForFilename(originalFilename);
-    if (fromName !== null) {
-      return fromName;
-    }
+  const fromName = videoMimeTypeForFilename(originalFilename);
+  if (fromName !== null) {
+    return fromName;
   }
   logger.warn(
     { receivedMimeType: received },

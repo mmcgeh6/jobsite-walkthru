@@ -3,9 +3,10 @@
  *
  * Shared because the front end and the API live in different vitest projects and
  * cannot import one another. Each end iterates this table through its own real
- * seam, so relaxing one end alone turns the OTHER package's suite red. That is
- * the acceptance criterion "the two ends agree, proven by a test that would fail
- * if only one of them were changed".
+ * seam, so each end is independently pinned to the shared rule: relaxing one
+ * consumer turns that consumer's own suite red, and relaxing the shared rule
+ * turns both red. One table drives both, which is what makes "the two ends
+ * agree" a measured property rather than a hope.
  *
  * DO NOT GENERATE THIS FROM `VIDEO_EXTENSION_MIME_TYPES`. A table built by
  * mapping over the allowlist dies with the allowlist: add `.exe` to the map and
@@ -151,7 +152,44 @@ export const VIDEO_UPLOAD_CASES: readonly VideoUploadCase[] = [
     accept: false,
     why: "3GPP2 is not 3GPP; same rule as mkv",
   },
+  {
+    filename: "walkthrough.mkv",
+    label: "video/x-matroska",
+    accept: true,
+    why: "a LABELLED mkv is untouched by this change; pins the asymmetry we chose",
+  },
+  {
+    filename: "notes.txt",
+    label: "videotape/x",
+    accept: false,
+    why: "the prefix test is video/ and not video, or videotape would pass",
+  },
 ];
+
+/**
+ * The labels that mean "this phone did not tell us", written out by hand and
+ * asserted to equal `GENERIC_MIME_TYPES` exactly.
+ *
+ * Iterating the production set only catches a DELETION, and even that by luck.
+ * An ADDITION is caught by nothing, which matters because membership here is a
+ * decision the module argues for at length: `text/plain` is deliberately out.
+ * Same reasoning as the extension pin below, which is why it is repeated.
+ */
+export const EXPECTED_GENERIC_MIME_TYPES: readonly string[] = [
+  "",
+  "application/octet-stream",
+  "binary/octet-stream",
+];
+
+/**
+ * The exact `accept` attribute the file input must carry, written out by hand.
+ *
+ * Both existing assertions compare the attribute to the constant that produced
+ * it, so they prove the wiring and never the content: changing the separator or
+ * dropping an entry leaves them green.
+ */
+export const EXPECTED_ACCEPT_ATTRIBUTE =
+  "video/*,.mp4,.m4v,.mov,.qt,.avi,.webm,.mpg,.mpeg,.wmv,.flv,.3gp";
 
 /**
  * Every extension the product takes, and the MIME type it must resolve to,

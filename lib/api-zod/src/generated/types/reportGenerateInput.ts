@@ -7,7 +7,7 @@
  */
 
 export interface ReportGenerateInput {
-  /** The walkthrough video file (MP4) */
+  /** The walkthrough video file. Accepted by declared type when the browser supplies one, and otherwise by file extension, because some phone pickers hand over a video with no type at all. */
   video: Blob;
   /** Id of an existing project. Mutually exclusive with new_project_name; exactly one of the two is required. */
   project_id?: number;

@@ -173,6 +173,7 @@ vi.mock("./logger", () => ({
 }));
 
 const { runReportPipeline } = await import("./report-pipeline");
+const { analyzeVideo } = await import("./gemini");
 
 const input = {
   videoPath: "/tmp/v.mov",
@@ -186,6 +187,31 @@ const input = {
 beforeEach(() => {
   dbCalls.length = 0;
   jobStampMatches.rows = [{ id: 55 }];
+});
+
+describe("what the pipeline hands the analysis", () => {
+  it("passes the ORIGINAL filename and label through, not the stored path", async () => {
+    // Since the upload gates accept a walkthrough whose phone attached no type
+    // label, the filename decides the MIME type declared to Gemini. This hop
+    // was asserted by nothing: measured, replacing `input.originalFilename`
+    // with `input.videoPath` here, or `input.mimeType` with a literal, left the
+    // ENTIRE api-server suite green, including the resolver's own tests and the
+    // SDK assertion in gemini.test.ts. Those cannot see this call, because they
+    // invoke analyzeVideo directly.
+    await runReportPipeline({ ...input, jobId: 55, jobAttempts: 2 });
+
+    expect(analyzeVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "walk.mov",
+        mimeType: "video/mov",
+        videoPath: "/tmp/v.mov",
+      }),
+    );
+    // Named separately because the two fixture values both end in .mov: this is
+    // the assertion that fails if the path is passed as the display name.
+    const call = vi.mocked(analyzeVideo).mock.calls.at(-1)?.[0];
+    expect(call?.displayName).not.toBe(call?.videoPath);
+  });
 });
 
 function stamp() {

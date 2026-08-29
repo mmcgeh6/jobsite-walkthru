@@ -9,9 +9,11 @@ import {
   videoMimeTypeForFilename,
 } from "@workspace/video-upload";
 import {
+  EXPECTED_ACCEPT_ATTRIBUTE,
   EXPECTED_EXTENSION_MIME_TYPES,
+  EXPECTED_GENERIC_MIME_TYPES,
   VIDEO_UPLOAD_CASES,
-} from "@workspace/video-upload/cases";
+} from "@workspace/video-upload/test-cases";
 
 /**
  * Unit coverage for the shared upload rule.
@@ -76,6 +78,20 @@ describe("videoExtensionOf", () => {
   it("returns null for an extension that is not on the list", () => {
     expect(videoExtensionOf("walkthrough.exe")).toBeNull();
   });
+
+  it("trims the name before reading it", () => {
+    // Deliberately here and not in the shared gate table: testing-library
+    // normalizes whitespace in both the matcher and the element text, so the
+    // front end cannot express this case. Without the trim a padded name is
+    // refused, and File.name is OS-supplied.
+    expect(videoExtensionOf("  walkthrough.mov  ")).toBe("mov");
+    expect(
+      isAcceptableVideoUpload({
+        filename: "  walkthrough.mov  ",
+        mimeType: "",
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("the extension map is pinned, not merely self-consistent", () => {
@@ -121,9 +137,12 @@ describe("the extension map is pinned, not merely self-consistent", () => {
 describe("isAcceptableVideoUpload, over the shared table", () => {
   for (const testCase of VIDEO_UPLOAD_CASES) {
     it(`${testCase.accept ? "takes" : "refuses"} ${testCase.filename} labelled "${testCase.label}" — ${testCase.why}`, () => {
-      expect(isAcceptableVideoUpload(testCase.filename, testCase.label)).toBe(
-        testCase.accept,
-      );
+      expect(
+        isAcceptableVideoUpload({
+          filename: testCase.filename,
+          mimeType: testCase.label,
+        }),
+      ).toBe(testCase.accept);
     });
   }
 });
@@ -132,20 +151,39 @@ describe("the rule itself", () => {
   it("takes any video/ label whatever the name, exactly as before", () => {
     // The old behaviour, unchanged: this is not a content check and the card
     // does not make it one.
-    expect(isAcceptableVideoUpload("notes.txt", "video/mp4")).toBe(true);
+    expect(
+      isAcceptableVideoUpload({ filename: "notes.txt", mimeType: "video/mp4" }),
+    ).toBe(true);
   });
 
   it("refuses a label that is wrong rather than missing", () => {
     // text/plain is not in the generic set, so there is no fall-through to the
     // extension. A wrong label is a different thing from an absent one.
-    expect(isAcceptableVideoUpload("walkthrough.mov", "text/plain")).toBe(
-      false,
+    expect(
+      isAcceptableVideoUpload({
+        filename: "walkthrough.mov",
+        mimeType: "text/plain",
+      }),
+    ).toBe(false);
+  });
+
+  it("is exactly the hand-written set of generic labels", () => {
+    // Iterating the production set only ever catches a DELETION. An ADDITION is
+    // caught by nothing, and membership here is an argued decision: text/plain
+    // is deliberately out. Same pin the extension map carries.
+    expect([...GENERIC_MIME_TYPES].sort()).toEqual(
+      [...EXPECTED_GENERIC_MIME_TYPES].sort(),
     );
   });
 
   it("treats every generic spelling the same way", () => {
     for (const generic of GENERIC_MIME_TYPES) {
-      expect(isAcceptableVideoUpload("walkthrough.mov", generic)).toBe(true);
+      expect(
+        isAcceptableVideoUpload({
+          filename: "walkthrough.mov",
+          mimeType: generic,
+        }),
+      ).toBe(true);
     }
   });
 });
@@ -161,7 +199,17 @@ describe("videoMimeTypeForFilename", () => {
 });
 
 describe("VIDEO_ACCEPT_ATTRIBUTE", () => {
-  it("keeps the wildcard and adds every extension", () => {
+  it("is exactly the hand-written string", () => {
+    // Pinned as a literal, because every other assertion on this constant
+    // compares it to itself. Changing the separator, or dropping an entry,
+    // survives `split(",")[0]` and `toContain`.
+    expect(VIDEO_ACCEPT_ATTRIBUTE).toBe(EXPECTED_ACCEPT_ATTRIBUTE);
+  });
+
+  it("keeps the wildcard FIRST, which is the floor", () => {
+    // Ordering is load-bearing: whatever a picker does with the extension
+    // tokens, the attribute is never narrower than the one this input carried
+    // before the change.
     expect(VIDEO_ACCEPT_ATTRIBUTE.split(",")[0]).toBe("video/*");
     for (const extension of Object.keys(VIDEO_EXTENSION_MIME_TYPES)) {
       expect(VIDEO_ACCEPT_ATTRIBUTE).toContain(`.${extension}`);

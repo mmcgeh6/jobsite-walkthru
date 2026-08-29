@@ -169,11 +169,17 @@ const upload = multer({
   // mistake; a different string falls through to a generic 500.
   //
   // multer runs this before storage._handleFile, so a refused file still never
-  // reaches the disk. `file.originalname` cannot be empty here: busboy drops a
-  // part with no filename outright and applies basename(), so there is no
-  // traversal and nothing to throw on.
+  // reaches the disk. `file.originalname` cannot be empty here, and MULTER is
+  // what guarantees it: make-middleware drops a part with no filename before
+  // this runs. busboy would emit one, so a multer bump is the thing to watch.
+  // busboy does apply basename(), which is what rules out traversal.
   fileFilter: (_req, file, cb) => {
-    if (isAcceptableVideoUpload(file.originalname, file.mimetype)) {
+    if (
+      isAcceptableVideoUpload({
+        filename: file.originalname,
+        mimeType: file.mimetype,
+      })
+    ) {
       cb(null, true);
     } else {
       cb(new Error("Only video files are accepted"));

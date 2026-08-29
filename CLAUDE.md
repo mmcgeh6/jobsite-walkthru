@@ -24,6 +24,7 @@ lib/db                     @workspace/db                Drizzle schema + Postgre
 lib/api-spec               @workspace/api-spec          openapi.yaml — the API contract, source of truth
 lib/api-zod                @workspace/api-zod           generated Zod schemas — do NOT hand-edit
 lib/api-client-react       @workspace/api-client-react  generated React Query hooks — do NOT hand-edit
+lib/video-upload           @workspace/video-upload       what counts as an uploadable walkthrough, shared by BOTH ends
 ```
 
 ## Commands

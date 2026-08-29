@@ -226,16 +226,44 @@ describe("resolveVideoMimeType", () => {
     );
   });
 
-  it("ignores the extension for a label that is wrong rather than missing", () => {
-    // text/plain is not generic, so there is no fall-through: this keeps the
-    // mp4 fallback rather than reading .mov off the name.
-    expect(resolveVideoMimeType("text/plain", "walkthrough.mov")).toBe(
+  it("reads the extension for a video label Gemini does not know", () => {
+    // The case the extension table exists for and used to miss. A .wmv is
+    // reported as video/x-ms-asf by several providers and a .avi as the
+    // registered video/vnd.avi; both pass the upload gate on their video/
+    // prefix, resolve to nothing here, and used to be declared mp4 while their
+    // real container sat in the map. Guessing mp4 is worse than reading a name.
+    expect(resolveVideoMimeType("video/x-ms-asf", "walkthrough.wmv")).toBe(
+      "video/wmv",
+    );
+    expect(resolveVideoMimeType("video/vnd.avi", "walkthrough.avi")).toBe(
+      "video/avi",
+    );
+  });
+
+  it("still lets a label Gemini DOES know beat the extension", () => {
+    // The precedence that must not move: the supported-set check runs first, so
+    // widening the extension fall-through above cannot start overriding a good
+    // label.
+    expect(resolveVideoMimeType("video/webm", "walkthrough.mov")).toBe(
+      "video/webm",
+    );
+  });
+
+  it("falls back when neither the label nor the extension resolves", () => {
+    expect(resolveVideoMimeType("", "walkthrough.exe")).toBe("video/mp4");
+    expect(resolveVideoMimeType("video/x-matroska", "walkthrough.mkv")).toBe(
       "video/mp4",
     );
   });
 
-  it("falls back when the label is generic and the extension is not one we take", () => {
-    expect(resolveVideoMimeType("", "walkthrough.exe")).toBe("video/mp4");
+  it("keeps a 300 character name's extension, because truncation runs later", () => {
+    // toDisplayName clamps to 255 for the SDK's display name, and it runs AFTER
+    // this. Wrapping the argument in it would silently drop the extension of a
+    // long name and send the file up as mp4.
+    const longName = `${"a".repeat(300)}.mov`;
+    expect(resolveVideoMimeType("application/octet-stream", longName)).toBe(
+      "video/mov",
+    );
   });
 });
 

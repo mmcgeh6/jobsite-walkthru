@@ -138,8 +138,8 @@ export function Home() {
   // Both ways a file enters the page run through here, so they agree on what
   // counts as a video and say the same thing when it is not one.
   //
-  // The picker path used to skip this check entirely: `accept="video/*"` is a
-  // filter the OS dialog offers, not a rule it enforces, and every file dialog
+  // The picker path used to skip this check entirely: the `accept` attribute is
+  // a filter the OS dialog offers, not a rule it enforces, and every file dialog
   // has an "All files" escape. So choosing a .txt through the picker was
   // accepted silently, uploaded, and rejected by the API's own multer
   // fileFilter, which a PM sees as a failed upload rather than as "wrong file".
@@ -152,18 +152,29 @@ export function Home() {
   // several Android pickers do not.
   const acceptVideoFile = useCallback(
     (candidate: File): boolean => {
-      if (isAcceptableVideoUpload(candidate.name, candidate.type)) {
+      if (
+        isAcceptableVideoUpload({
+          filename: candidate.name,
+          mimeType: candidate.type,
+        })
+      ) {
         setFile(candidate);
         return true;
       }
-      // The refusal is about the NAME now, not only the type, and the message
-      // has to say so. A phone that labels nothing hands over a file this page
-      // can only judge by its extension, so "please upload a video file" would
-      // be telling the PM to do the thing they just did.
+      // Deliberately does NOT tell the PM to rename the file, and that is the
+      // whole point of this wording. The files that reach here with a generic
+      // label are the ones whose extension we do not take, and the headline
+      // member of that set is .mkv, kept out precisely because there is no
+      // truthful type to declare for it. "Rename it to .mov" would walk the PM
+      // straight through the gate and into a failure minutes later at the
+      // analysis, with the product's own copy as the instruction.
+      //
+      // It also names no extensions, so it cannot be wrong about nine of the
+      // eleven that are accepted, and it stays short enough for a phone.
       toast({
         title: "Invalid file type",
         description:
-          "Please upload a video. If your phone did not label it, its file name must end in .mp4 or .mov.",
+          "We could not read this as a video. Please upload the walkthrough straight from your camera roll.",
         variant: "destructive",
       });
       return false;

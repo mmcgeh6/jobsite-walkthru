@@ -62,10 +62,17 @@ export const GENERIC_MIME_TYPES: ReadonlySet<string> = new Set([
  * value outside the supported set would change what is declared for files that
  * work today.
  *
- * Every entry also maps to its TRUE type, which is the stronger rule and the one
- * that decides membership. `.mkv` and `.3g2` are therefore ABSENT: Gemini
- * documents no matroska type and no 3GPP2 type, so the only way to include them
- * would be to declare matroska as mp4 and 3GPP2 as 3GPP. Those files are refused
+ * The rule that decides membership: an extension may only map to its OWN
+ * container, written in Gemini's vocabulary. That vocabulary is not the
+ * registered type, and the difference matters when reading this list. A .mov is
+ * registered `video/quicktime` and Gemini calls the same container `video/mov`;
+ * `MIME_ALIASES` in gemini.ts exists precisely to translate between them. So
+ * `mov: "video/mov"` is the same container under another name, which is allowed,
+ * while `mkv: "video/mp4"` would be a DIFFERENT container, which is not.
+ *
+ * `.mkv` and `.3g2` are therefore ABSENT: Gemini documents no matroska type and
+ * no 3GPP2 type, so the only way to include them would be to declare matroska as
+ * mp4 and 3GPP2 as 3GPP, both different containers. Those files are refused
  * at the door with a clear message instead, because accepting a file we can only
  * mislabel is precisely the "move the failure downstream" this card exists to
  * stop: it was refused before, and queuing it to fail after a 500MB upload and
@@ -94,6 +101,14 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
  * extension (".mov") is refused rather than read as a video called nothing.
  * A trailing dot ("walk.mov.") is refused for the same reason: there is no
  * extension after it.
+ *
+ * No `s` and no `m` flag, both load-bearing: `.` must not cross a newline and
+ * `$` must mean end of input. One consequence is a known and deliberate
+ * disagreement between the ends. A browser percent-encodes CR and LF in the
+ * multipart filename while busboy decodes only `filename*`, so a name carrying
+ * a newline is refused here and would arrive at the API as the encoded text.
+ * It fails CLOSED, on a name no camera produces, so it is recorded rather than
+ * handled.
  */
 const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
 
@@ -131,11 +146,18 @@ export function videoMimeTypeForFilename(filename: string): string | null {
  * as it already is today when a caller declares it `video/mp4`. The gate refuses
  * the file a person picked by mistake. What protects the pipeline is that it
  * fails safely on bytes it cannot read.
+ *
+ * Takes an object rather than two positional strings on purpose: both arguments
+ * are strings, so a swapped call would compile and run, and only a test would
+ * catch it.
  */
-export function isAcceptableVideoUpload(
-  filename: string,
-  mimeType: string,
-): boolean {
+export function isAcceptableVideoUpload({
+  filename,
+  mimeType,
+}: {
+  filename: string;
+  mimeType: string;
+}): boolean {
   const normalized = normalizeMimeType(mimeType);
   if (normalized.startsWith("video/")) {
     return true;
@@ -149,13 +171,23 @@ export function isAcceptableVideoUpload(
 /**
  * The `accept` attribute for the file input, built from the same list.
  *
- * This is not decoration. `accept` is a filter the OS dialog offers rather than
- * a rule it enforces, but on Android it also HIDES: the picker filters by the
- * OS's own type determination, which is the determination failing for exactly
- * the files this module exists to accept. With only `video/*` a PM whose `.mov`
- * carries no label cannot select it at all, and relaxing the two gates would
- * change nothing for them. The picker is the path on a phone; dropping a file is
- * desktop only.
+ * `video/*` stays FIRST, and the extensions are added after it rather than
+ * instead of it. That ordering is the floor: whatever a given picker does with
+ * the rest, this is never narrower than the attribute the input carried before.
+ *
+ * WHAT IS NOT KNOWN, and must not be read as known. `accept` is a filter the OS
+ * dialog offers rather than a rule it enforces, and the reason for listing
+ * extensions is that on Android the dialog also HIDES: it filters on the OS's
+ * own type determination, which is the determination failing for exactly the
+ * files this module exists to accept. Whether the extension tokens change that
+ * is UNVERIFIED. Chromium resolves each `.ext` through Android's MimeTypeMap
+ * into the chooser intent, so they may resolve to types `video/*` already
+ * covers and change nothing, and there is a long-standing report that only the
+ * first entry filters at all. Nothing in this repository can measure it: it
+ * needs one run on a real handset. Until that happens, treat the picker half of
+ * this card as unproven and the two gates below as the part that is known to
+ * work (they are what the drag-and-drop and desktop paths use, and what every
+ * test drives).
  */
 export const VIDEO_ACCEPT_ATTRIBUTE = [
   "video/*",
