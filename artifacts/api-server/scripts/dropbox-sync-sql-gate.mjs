@@ -318,6 +318,18 @@ const CLAIM = `
        AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW}
     RETURNING report_id`;
 
+// The boot-time active-renderer upsert, copied like everything else here. The
+// product's call is fire-and-forget with a catch that only logs, so a defect
+// in this statement is swallowed at every boot and the fence simply never
+// opens: renderer improvements stop being delivered with nothing red anywhere.
+// That makes THIS the one statement whose only execution is this gate.
+const ACTIVE_RENDERER_UPSERT = `
+    INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
+    VALUES (1, $1, ${DB_NOW})
+    ON CONFLICT (id) DO UPDATE
+       SET layout_version = EXCLUDED.layout_version,
+           activated_at   = ${DB_NOW}`;
+
 let failures = 0;
 let checksRun = 0;
 const check = (name, ok, detail = "") => {
@@ -471,6 +483,26 @@ section("0. the statements here still match the ones the server runs");
       // because the three only mean anything together.
       "behind: the renderer moved, fenced to the active build, scoped, settled",
       "OR (${activeAlias}.layout_version = ${processLayoutVersion} AND ${reportAlias}.pdf_layout_version IS NOT NULL AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version AND ${syncAlias}.declined_layout_version IS DISTINCT FROM ${activeAlias}.layout_version)",
+    ],
+    [
+      // The boot upsert. Fire-and-forget in the product, so this fragment plus
+      // the executed copy in section 17 are the only things standing between a
+      // typo here and a fence that never opens.
+      "active renderer: the boot upsert, last boot wins",
+      "INSERT INTO dropbox_active_renderer (id, layout_version, activated_at) VALUES (1, ${layoutVersion}, ${DB_NOW_NAIVE}) ON CONFLICT (id) DO UPDATE SET layout_version = EXCLUDED.layout_version, activated_at = ${DB_NOW_NAIVE}",
+    ],
+    [
+      // The decline settle's write set, because section 17 SIMULATES it with a
+      // hand UPDATE: this fragment is what refuses to run the gate when the
+      // simulation no longer matches the store.
+      "decline settle: the stamp plus the full behind-life close",
+      "declinedLayoutVersion, retryAfter: null, behindSince: null, transientFailures: 0,",
+    ],
+    [
+      // The stamp derivation inside recordSuccess, simulated the same way in
+      // section 17's delivered-improvement step.
+      "delivery: the stamp clears on own-render bytes and sets on anything else",
+      "syncedLayoutVersion === PDF_LAYOUT_VERSION ? null : PDF_LAYOUT_VERSION",
     ],
     [
       "candidates: the delivered set the runner compares against",
@@ -3324,11 +3356,7 @@ section(
   // (b) Somebody ELSE is the active renderer. This is the deploy overlap as
   // the old build experiences it: the row exists, it is not ours, and the
   // clause must be false however stale the delivered rendering is.
-  await q(
-    `INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
-     VALUES (1, $1, ${DB_NOW})`,
-    [BUILD],
-  );
+  await q(ACTIVE_RENDERER_UPSERT, [BUILD]);
   await q(MARK, [EPOCH, OLD_BUILD]);
   check(
     "a build that is not the active renderer marks nothing on the renderer axis",
@@ -3392,9 +3420,16 @@ section(
   // (e) A NEW renderer version arrives and its rebuild DECLINES. The decline
   // stamp is what separates "offered once" from "offered every thirty
   // seconds for ever".
-  await q(
-    `UPDATE dropbox_active_renderer SET layout_version = $1 WHERE id = 1`,
-    [NEW_BUILD],
+  // Through the REAL upsert's conflict arm, not a hand UPDATE: last boot
+  // winning IS the fence's deploy story, and this is its only execution.
+  await q(ACTIVE_RENDERER_UPSERT, [NEW_BUILD]);
+  const activeAfter = (
+    await q(`SELECT layout_version FROM dropbox_active_renderer WHERE id = 1`)
+  ).rows[0];
+  check(
+    "a later boot's upsert overwrites the active row (last boot wins)",
+    activeAfter?.layout_version === NEW_BUILD,
+    JSON.stringify(activeAfter),
   );
   await q(MARK, [EPOCH, NEW_BUILD]);
   check("the next renderer version re-offers the report", await behindNow());
@@ -3424,6 +3459,22 @@ section(
   check(
     "a null stored renderer is outside the clause, however stale it may be",
     !(await behindNow()),
+  );
+
+  // The single-row CHECK is a property of the database, not a habit of the
+  // writers, and only an attempted violation proves it survived the migration.
+  let secondRowError = null;
+  try {
+    await q(
+      `INSERT INTO dropbox_active_renderer (id, layout_version) VALUES (2, 'x')`,
+    );
+  } catch (err) {
+    secondRowError = err;
+  }
+  check(
+    "the database refuses a second active-renderer row (SQLSTATE 23514)",
+    secondRowError?.code === "23514",
+    secondRowError ? String(secondRowError.code) : "insert was ACCEPTED",
   );
 
   await q(`DELETE FROM dropbox_active_renderer WHERE id = 1`);

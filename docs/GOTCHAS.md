@@ -1097,3 +1097,17 @@ logs `rendererDeclined: true`), and the alternative in each case was a loop
 into the client's own storage. On a ROLLBACK the rolled-back build becomes
 active at boot and re-delivers its own rendering: coherence with the running
 app wins, ordering being impossible.
+
+**Two operational notes, measured against the bounds rather than feared.** A
+renderer deploy wakes every delivered report at once, and the walk pays up to
+three renders per thirty-second tick until that population drains: at today's
+scale that is one or two ticks, but it grows linearly with the report count,
+and each new renderer version also re-offers every previously DECLINED report
+exactly once. And a fence flip can remove a report from the behind population
+with its `behind_since` anchor still set (build A marks it, build B boots and
+B's constant matches the stored file), so that report's NEXT real behind-life
+starts with an ancient anchor and the ceiling delivers it on the first tick,
+skipping the quiet period once. That exit-without-a-write class predates the
+fence (a rename and a rename-back does the same), is bounded to one early
+upload, and self-heals on delivery; it is recorded here rather than fixed
+because the fix is an anchor-reconcile statement with its own race surface.
