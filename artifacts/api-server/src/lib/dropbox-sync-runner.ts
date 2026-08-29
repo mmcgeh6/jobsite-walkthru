@@ -294,6 +294,26 @@ export const QUEUE_CHECK_FAILURES_BEFORE_ALARM = 3;
 export const QUEUE_OUTAGE_CHECKS = 9;
 
 /**
+ * How long one reading of the queue gets before it is treated as failed.
+ *
+ * A HUNG READ MUST BECOME A REJECTED READ, or the monitor dies without a word.
+ * The in-flight flag clears when the promise SETTLES and the failure counter
+ * moves only on rejection, so a read that never settles produces neither a
+ * reading nor a failure: every later interval takes the in-flight branch and
+ * returns, for the life of the process, silently.
+ *
+ * That path is reachable rather than theoretical. `lib/db/src/index.ts` leaves
+ * `connectionTimeoutMillis` unset on purpose, so waiting for a free connection
+ * is unbounded; `statement_timeout` bounds a statement that has STARTED, not
+ * the queue for a connection. The moment it matters is a stalled tick holding
+ * connections, which is the incident this watchdog was added for.
+ *
+ * Above the statement timeout, so an answer the database is actually working on
+ * is never discarded by this bound. Raised by two reviewers independently.
+ */
+export const QUEUE_CHECK_DEADLINE_MS = 30_000;
+
+/**
  * What the watchdog carries across readings. All of it lives in the poller's
  * closure, beside `stallReported`, never at module scope.
  *
@@ -2294,6 +2314,13 @@ export function startDropboxSyncPoller(
    * tested never releases and the test times out instead of failing.
    */
   intervalMs: number = SYNC_TICK_MS,
+  /**
+   * A second seam, for the same reason as the first: the deadline below is
+   * thirty seconds, and a test that had to wait it out would be a test nobody
+   * runs. Fake timers are not an option here for the reason `CLAUDE.md`
+   * records, so the bound is passed in instead.
+   */
+  queueCheckDeadlineMs: number = QUEUE_CHECK_DEADLINE_MS,
 ): () => void {
   let ticking = false;
   let tickStartedAt = 0;
@@ -2326,8 +2353,36 @@ export function startDropboxSyncPoller(
   const runQueueCheck = () => {
     const startedIn = generation;
     queueCheckInFlight = true;
-    void deps.store
-      .readQueueHealth(deps.config.syncEpoch)
+    // BOUNDED, so a read that never settles becomes a counted failure rather
+    // than a silent stop. `pg` cannot cancel a query, so the abandoned one
+    // keeps its slot in the pool's pending queue; the in-flight flag is what
+    // stops a second being issued behind it, exactly as `db-health.ts` bounds
+    // its own probe. A wedge therefore costs ONE abandoned query, not one per
+    // interval.
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `reading the Dropbox queue's health did not finish within ${queueCheckDeadlineMs}ms`,
+            ),
+          ),
+        queueCheckDeadlineMs,
+      );
+      // The timer must not hold a deploy open waiting for a bound that has
+      // already been overtaken by the answer.
+      deadlineTimer.unref?.();
+    });
+    void Promise.race([
+      deps.store.readQueueHealth(deps.config.syncEpoch),
+      deadline,
+    ])
+      .finally(() => {
+        // Cleared on the fast path too, or the process keeps a live timer for
+        // the whole bound after every ordinary answer.
+        if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      })
       .then((reading) => {
         if (startedIn !== generation) return;
         const { next, alarms } = decideQueueHealth(reading, watch);

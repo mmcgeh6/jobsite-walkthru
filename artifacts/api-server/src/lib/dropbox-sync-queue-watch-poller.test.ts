@@ -26,6 +26,7 @@ const {
   startDropboxSyncPoller,
   QUEUE_CHECK_EVERY_INTERVALS,
   QUEUE_STALL_CHECKS,
+  QUEUE_CHECK_FAILURES_BEFORE_ALARM,
 } = await import("./dropbox-sync-runner");
 const { logger } = await import("./logger");
 import type { DropboxSyncDeps, SyncTickResult } from "./dropbox-sync-runner";
@@ -45,6 +46,7 @@ const WINDOW_MS =
   INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * (QUEUE_STALL_CHECKS + 1) + 60;
 
 const NOW = new Date("2026-08-29T12:00:00.000Z");
+const RENDERED_PDF_PATH = "/var/data/pdfs/report-7.pdf";
 
 function healthy(): QueueHealthReading {
   return {
@@ -95,22 +97,29 @@ function makeDeps(options: {
   } satisfies Record<keyof DropboxSyncStore, ReturnType<typeof vi.fn>> &
     DropboxSyncStore;
 
-  return {
-    reads: () => reads,
-    deps: {
-      store,
-      uploader: {
-        ensureFolder: vi.fn(async () => {}),
-        uploadPdf: vi.fn(async () => {}),
-      },
-      ensureFreshPdf: vi.fn(async () => "/var/data/pdfs/report-7.pdf"),
-      pdfSizeBytes: vi.fn(async () => 1_000),
-      config: {
-        rootFolder: "TME",
-        syncEpoch: new Date("2026-01-01T00:00:00.000Z"),
-      },
-    } as unknown as DropboxSyncDeps,
+  // ANNOTATED, NEVER CAST. `as unknown as DropboxSyncDeps` throws away the
+  // checking of every port beside the store, so a port added to or changed on
+  // that interface would not fail this file and these tests would go on running
+  // against a fake that no longer models the seam. The sibling harness in
+  // `dropbox-sync-runner.test.ts` bans the same cast in its own docblock, having
+  // shipped exactly that: a method added to the store interface left every test
+  // green while the call site hit `undefined`. Reintroducing it here was caught
+  // by review.
+  const deps: DropboxSyncDeps = {
+    store,
+    uploader: {
+      ensureFolder: vi.fn(async () => {}),
+      uploadPdf: vi.fn(async () => {}),
+    },
+    ensureFreshPdf: vi.fn(async () => RENDERED_PDF_PATH),
+    pdfSizeBytes: vi.fn(async () => 1_000),
+    config: {
+      rootFolder: "TME",
+      syncEpoch: new Date("2026-01-01T00:00:00.000Z"),
+    },
   };
+
+  return { reads: () => reads, deps };
 }
 
 const jobTypes = () => captureJobError.mock.calls.map((c) => c[1] as string);
@@ -210,6 +219,10 @@ describe("at most one read in flight", () => {
     // guard behave identically, because the interval counter alone spaces them.
     // It only matters when a read outlives its own cadence, which is exactly
     // when starting another would pile onto the pool the sweeper needs.
+    //
+    // The deadline is set ABOVE the window here on purpose, so this measures
+    // the in-flight guard and nothing else. The test below measures what
+    // happens when the deadline is reached.
     let started = 0;
     let release: (value: QueueHealthReading) => void = () => {};
     const pending = new Promise<QueueHealthReading>((resolve) => {
@@ -222,13 +235,51 @@ describe("at most one read in flight", () => {
       },
     });
 
-    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS, 60_000);
     // Long enough for several cadences to come round while the first read hangs.
     await wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * 4 + 60);
     stop();
     release(healthy());
 
     expect(started).toBe(1);
+  });
+
+  it("a read that NEVER settles becomes a counted failure, not silence", async () => {
+    // The defect this replaces, and the first version of the test above
+    // encoded it as correct behaviour: the in-flight flag clears when the
+    // promise settles and the failure counter moves only on rejection, so a
+    // read that never settles produced neither. Every later interval took the
+    // in-flight branch and returned, for the life of the process, silently.
+    //
+    // Reachable rather than theoretical: `connectionTimeoutMillis` is unset on
+    // the pool, so waiting for a free connection is unbounded, and the moment
+    // it matters is a stalled tick holding connections. Raised by two reviewers
+    // independently.
+    let started = 0;
+    const { deps } = makeDeps({
+      readQueueHealth: () => {
+        started += 1;
+        // Never settles. No resolve, no reject.
+        return new Promise<QueueHealthReading>(() => {});
+      },
+    });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS, INTERVAL_MS * 2);
+    await wait(
+      INTERVAL_MS *
+        QUEUE_CHECK_EVERY_INTERVALS *
+        (QUEUE_CHECK_FAILURES_BEFORE_ALARM + 2) +
+        120,
+    );
+    stop();
+    warn.mockRestore();
+
+    // Checking RESUMED after the deadline rather than wedging on the first.
+    expect(started).toBeGreaterThan(1);
+    // And the watchdog said so itself, which is the whole point: a monitor
+    // that cannot read must not be indistinguishable from a healthy queue.
+    expect(countOf("dropbox_queue_check_failed")).toBe(1);
   });
 });
 
