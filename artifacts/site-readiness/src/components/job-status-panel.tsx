@@ -76,6 +76,18 @@ export function JobStatusPanel() {
 
   const dismissMutation = useDismissReportJob();
   const retryMutation = useRetryReportJob();
+  /**
+   * WHICH row is being retried, not WHETHER one is.
+   *
+   * One mutation instance serves every failed row, so its `isPending` is true
+   * for all of them the moment any one is pressed. Two failed uploads is not a
+   * rare shape here: a bad afternoon on a jobsite produces exactly that, and
+   * disabling the second PM's control with no explanation is a button that
+   * looks broken.
+   */
+  const retryingJobId = retryMutation.isPending
+    ? retryMutation.variables?.jobId
+    : undefined;
 
   // Which jobs were in flight last time we looked. A job leaving this set is the
   // only signal we get that it finished, because a succeeded job drops out of
@@ -311,53 +323,86 @@ export function JobStatusPanel() {
                   is still stored, which changes afterwards. So the row says
                   what happened and this line says what is left to do, and it
                   appears only when the button does not. */}
+              {/* NOT muted. This is the only thing on the screen telling the
+                  PM what is left to do, read on a phone in daylight on a
+                  jobsite, and the lowest-contrast token in the theme is the
+                  wrong place for the one actionable sentence in the row. */}
               {!job.can_retry && (
-                <p className="text-xs text-muted-foreground break-words">
+                <p className="text-xs text-foreground break-words">
                   Upload the walkthrough again to try.
                 </p>
               )}
             </div>
-            {/* ONLY WHEN THE SERVER SAYS THE WALKTHROUGH IS STILL THERE.
-                A retry with nothing to run is a button that fails every time it
-                is pressed, which teaches a PM to distrust the one control that
-                saves them a drive back to the site. The server answers this
-                per row rather than the client guessing from the age of the
-                failure. */}
-            {job.can_retry && (
+            {/* THE TWO CONTROLS ARE SEPARATED, and the gap is the safety
+                feature. They do opposite things: one runs the walkthrough
+                again, one permanently clears the only record of why it failed
+                and releases the walkthrough itself. Touching at the edges makes
+                a mis-tap on a gloved thumb land on the destructive one, and
+                Dismiss has no confirmation and no undo. */}
+            <div className="flex shrink-0 items-start gap-2">
+              {/* ONLY WHEN THE SERVER SAYS THE WALKTHROUGH IS STILL THERE.
+                  A retry with nothing to run is a button that fails every time
+                  it is pressed, which teaches a PM to distrust the one control
+                  that saves them a drive back to the site. The server answers
+                  this per row rather than the client guessing from the age of
+                  the failure. */}
+              {job.can_retry && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleRetry(job)}
+                  // PER ROW, not per mutation. One `useRetryReportJob` serves
+                  // every failed row, so `retryMutation.isPending` alone
+                  // disables the control on rows nobody pressed, with nothing
+                  // on screen saying why. Reading the variables of the call in
+                  // flight is what keeps the disabling where the press was.
+                  disabled={retryingJobId === job.id}
+                  // 44px, and the pair of controls is the reason it matters
+                  // more here than on a lone button: an undersized target is
+                  // not a missed tap but the wrong one, on the button that
+                  // throws the upload away.
+                  className="h-11 w-11 p-0 rounded-none touch-manipulation"
+                >
+                  {/* A SPINNER RATHER THAN A GREYED ICON. A disabled icon with
+                      no other change reads as broken on a phone, and this
+                      request can take a moment on a jobsite connection. Same
+                      motion-reduce treatment as the in-flight rows above. */}
+                  {retryingJobId === job.id ? (
+                    <Loader2
+                      className="w-4 h-4 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span className="sr-only">
+                    {retryingJobId === job.id
+                      ? `Starting ${job.project_name} again…`
+                      : `Try ${job.project_name} again`}
+                  </span>
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => handleRetry(job)}
-                disabled={retryMutation.isPending}
-                // 44px, and the pair of controls is the reason it matters more
-                // here than on a lone button: Retry and Dismiss sit next to
-                // each other and do opposite things, so an undersized target is
-                // not a missed tap but the wrong one, permanently clearing the
-                // upload the PM meant to run again.
-                className="shrink-0 h-11 w-11 p-0 rounded-none touch-manipulation"
+                onClick={() => handleDismiss(job)}
+                disabled={dismissMutation.isPending}
+                // 44px, not the 32px an h-8 icon button would give. This is
+                // tapped with a thumb, in a glove, on a jobsite, and a mis-tap
+                // permanently clears the only record of why the upload failed.
+                // It used to say this button sat beside nothing else, which
+                // stopped being true when Retry landed next to it; what
+                // replaced that argument is the gap on the wrapper above.
+                className="h-11 w-11 p-0 rounded-none touch-manipulation"
               >
-                <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                <span className="sr-only">Try {job.project_name} again</span>
+                <X className="w-4 h-4" aria-hidden="true" />
+                <span className="sr-only">
+                  Dismiss the failed upload for {job.project_name}
+                </span>
               </Button>
-            )}
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => handleDismiss(job)}
-              disabled={dismissMutation.isPending}
-              // 44px, not the 32px an h-8 icon button would give. This is tapped
-              // with a thumb, in a glove, on a jobsite, and it sits directly
-              // beside nothing else, so an undersized target is a mis-tap that
-              // permanently clears the only record of why the upload failed.
-              className="shrink-0 h-11 w-11 p-0 rounded-none touch-manipulation"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-              <span className="sr-only">
-                Dismiss the failed upload for {job.project_name}
-              </span>
-            </Button>
+            </div>
           </li>
         ))}
       </ul>

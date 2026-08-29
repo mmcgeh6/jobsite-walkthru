@@ -115,6 +115,46 @@ describe("the Retry on a failed upload", () => {
   });
 
   /**
+   * ONE MUTATION SERVES EVERY ROW, so its pending flag is true for all of them
+   * the moment one is pressed.
+   *
+   * Two failed uploads is what a bad afternoon on a jobsite produces, and
+   * disabling the second one's control with nothing on screen saying why is a
+   * button that reads as broken. This is the assertion for the fix; without it
+   * the shared flag is invisible until somebody has two failures in the field.
+   */
+  it("disables only the row that was pressed while it is in flight", async () => {
+    const second = {
+      ...FAILED_WITH_VIDEO,
+      id: 6,
+      project_name: "Buc-ee's - Luling",
+    };
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/jobs/5/retry") && init?.method === "POST") {
+        // Never answers, so the in-flight state is a state rather than a race.
+        return new Promise<Response>(() => {});
+      }
+      return jsonResponse([FAILED_WITH_VIDEO, second]);
+    });
+
+    renderWithClient(<JobStatusPanel />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Try Perry's - Katy again" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", {
+          name: "Starting Perry's - Katy again…",
+        }),
+      ).toBeDisabled(),
+    );
+    expect(
+      screen.getByRole("button", { name: "Try Buc-ee's - Luling again" }),
+    ).toBeEnabled();
+  });
+
+  /**
    * THE 409 GETS ITS OWN WORDS, because it is the one failure a PM can act on.
    *
    * "Check your signal and try again" on a walkthrough the server no longer
