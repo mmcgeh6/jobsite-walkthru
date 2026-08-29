@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { RESTART_GRACE_MS } from "./lib/db-health";
 import request from "supertest";
 
 // app.ts exports the configured Express app without calling listen(), so it can
@@ -14,7 +15,10 @@ import request from "supertest";
 // on some developers' machines: a different answer per machine, for a test
 // about whether the app wires the route up at all.
 const probe = vi.hoisted(() => vi.fn<() => Promise<string>>());
-vi.mock("./lib/db-health", () => ({ probeDatabase: probe }));
+vi.mock("./lib/db-health", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./lib/db-health")>()),
+  probeDatabase: probe,
+}));
 
 const { default: app } = await import("./app");
 
@@ -31,9 +35,12 @@ describe("GET /api/healthz", () => {
   // the handler and the socket. A route-level test cannot see an error handler
   // or a wrapper rewriting it.
   it("returns 503 through the whole app when this instance is wedged", async () => {
-    probe.mockResolvedValue("no-answer");
+    probe.mockResolvedValue("wedged");
+    // Past the grace, so the restart guard is not the thing answering here.
+    vi.spyOn(process, "uptime").mockReturnValue((RESTART_GRACE_MS / 1000) * 2);
     const res = await request(app).get("/api/healthz");
     expect(res.status).toBe(503);
     expect(res.body).toEqual({ status: "degraded" });
+    vi.restoreAllMocks();
   });
 });

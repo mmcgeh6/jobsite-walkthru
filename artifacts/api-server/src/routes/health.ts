@@ -1,7 +1,11 @@
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse, GetVersionResponse } from "@workspace/api-zod";
 import { buildInfo } from "../lib/build-info";
-import { probeDatabase, type DatabaseHealth } from "../lib/db-health";
+import {
+  probeDatabase,
+  shouldAskForRestart,
+  type DatabaseHealth,
+} from "../lib/db-health";
 import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
@@ -27,24 +31,34 @@ const router: IRouter = Router();
  */
 router.get("/healthz", async (_req, res) => {
   const health: DatabaseHealth = await probeDatabase();
+  // Seconds, and the only reader of it. A wedge on a process that has only just
+  // started is a restart that already happened and did not work.
+  const uptimeMs = process.uptime() * 1000;
+  const askForRestart = shouldAskForRestart(health, uptimeMs);
 
   if (health !== "ok") {
-    // Warn rather than error, and no Sentry event: a refusal is the database's
-    // outage rather than this service's defect, and a wedge is about to be
-    // answered by a restart the host performs on its own. Both are conditions
-    // to read in a log during an incident, not pages.
+    // Warn rather than error, and no Sentry event: a degraded answer is the
+    // database's outage rather than this service's defect, and a wedge is about
+    // to be answered by a restart the host performs on its own. Both are
+    // conditions to read in a log during an incident, not pages.
+    //
+    // The log is where the two are told apart, including the third case the
+    // body cannot show: a wedge withheld because this process is too young for
+    // another restart to be worth asking for.
     logger.warn(
-      { health },
-      health === "no-answer"
+      { health, uptimeMs: Math.round(uptimeMs), askForRestart },
+      askForRestart
         ? "database did not answer the health probe; reporting unhealthy so this instance is restarted"
-        : "database refused the health probe; reporting degraded, because restarting this instance would not reach it either",
+        : health === "wedged"
+          ? "database did not answer the health probe, but this process has only just started; a restart has already been tried and did not help, so not asking for another"
+          : "database refused the health probe; reporting degraded, because restarting this instance would not reach it either",
     );
   }
 
   const data = HealthCheckResponse.parse({
     status: health === "ok" ? "ok" : "degraded",
   });
-  res.status(health === "no-answer" ? 503 : 200).json(data);
+  res.status(askForRestart ? 503 : 200).json(data);
 });
 
 // Public, like /healthz above, and mounted on the same router for that reason:

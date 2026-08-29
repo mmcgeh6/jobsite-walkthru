@@ -222,13 +222,33 @@ jobs:
         run: ./scripts/render-deploy.sh "$WEB_SERVICE_ID" web "$GITHUB_SHA"
 
       # `live` means Render finished, not that the thing works.
+      #
+      # /api/healthz CAN NOW ANSWER 503, which it could not when this step was
+      # written, and the difference matters to whoever reads a red run. A 503
+      # means the process is up and answering and cannot reach its database, so
+      # BOTH SERVICES ARE ALREADY DEPLOYED when this fails. That is the opposite
+      # of the usual red deploy, and re-running the job would redeploy
+      # production and re-run its migration for a fault that is not in the
+      # deploy. So the two are told apart here rather than collapsed into one
+      # curl exit code.
       - name: Smoke check
         run: |
           set -eu
           echo "API, directly:"
-          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
-            https://tme-site-visit-api.onrender.com/api/healthz
-          echo
+          api_code=$(curl -sS -o /tmp/healthz.json -w '%{http_code}' \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            https://tme-site-visit-api.onrender.com/api/healthz)
+          cat /tmp/healthz.json; echo
+          if [ "$api_code" = "503" ]; then
+            echo "::error::The API is deployed and answering, and reports it cannot reach the database."
+            echo "Both services are already live at this commit. Do NOT re-run this job:"
+            echo "that redeploys production and re-runs its migration. Fix the database."
+            exit 1
+          fi
+          if [ "$api_code" != "200" ]; then
+            echo "::error::/api/healthz answered $api_code"
+            exit 1
+          fi
           echo "Front end:"
           curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null \
             https://tme-site-visit-web.onrender.com/

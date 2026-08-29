@@ -15,7 +15,7 @@ The body carries one word either way. This route takes no session, so it publish
  * @summary Health check
  */
 export const HealthCheckResponse = zod.object({
-  "status": zod.string()
+  "status": zod.enum(['ok', 'degraded'])
 })
 
 

@@ -26,11 +26,19 @@ describe("the pool's bounds", () => {
 
   /**
    * THE BOUNDS THAT WERE REJECTED, asserted absent so their absence is a
-   * decision rather than an oversight. Each would end a wait with an error
-   * carrying NO code, and this runner treats what it cannot recognise as
-   * terminal, which deletes a walkthrough that cannot be re-filmed. The pool's
-   * own comment carries the measurements and the full reasoning; this is the
-   * check that stops one being added back without reading it.
+   * decision rather than an oversight. The pool's own comment carries the
+   * measurements and the full reasoning; this is the check that stops one
+   * being added back without reading it.
+   *
+   * THE STATED REASON HERE WAS STALE AND IS CORRECTED, because a test comment
+   * that argues from an expired premise is how the wrong conclusion gets
+   * re-derived. It used to say each of these ends a wait with an error carrying
+   * no code, that this runner treats what it cannot recognise as terminal, and
+   * that terminal deletes a walkthrough. The last two stopped being true when
+   * the runner broadened its requeue to cover ANY failure under the attempt
+   * cap. What still justifies leaving these unset is in the pool's comment, and
+   * the hole they were weighed against is now answered by `db-health.ts` and
+   * the host's restart rather than by a client-side bound here.
    */
   it("carries no bound whose failure would be unclassifiable", () => {
     expect(pool.options.idle_in_transaction_session_timeout).toBeUndefined();
@@ -42,6 +50,24 @@ describe("the pool's bounds", () => {
     // releases a transaction's client without an error and pg-pool destroys
     // only on one. The pool's comment carries the trace.
     expect(pool.options.query_timeout).toBeFalsy();
+  });
+
+  /**
+   * AN IDLE CLIENT DYING MUST NOT TAKE THE PROCESS WITH IT.
+   *
+   * pg-pool re-emits what an idle client throws as `pool.emit('error', ...)`,
+   * and `error` is the one EventEmitter event that THROWS when nothing is
+   * listening. A database restart or an idle-connection reaper drops every idle
+   * socket at once, so without a listener the process dies while it is
+   * otherwise healthy and serving.
+   *
+   * Asserted on the live pool rather than by reading the source, because the
+   * property is whether a listener is ATTACHED to this object. It is the one
+   * thing here that fails closed: everything else in this file asserts an
+   * absence, and an absence is what deleting the listener would also produce.
+   */
+  it("has somewhere for a dying idle client to report, so it cannot crash the process", () => {
+    expect(pool.listenerCount("error")).toBeGreaterThan(0);
   });
 
   /**

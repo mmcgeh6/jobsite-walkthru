@@ -2308,7 +2308,13 @@ components:
       type: object
       properties:
         status:
+          # Enumerated rather than a bare string, so the generated schema
+          # actually checks the contract instead of checking "is a string".
+          # The server parses its own response through this, so a typo in
+          # either literal fails at the route rather than shipping a word no
+          # reader recognises.
           type: string
+          enum: [ok, degraded]
       required:
         - status
 

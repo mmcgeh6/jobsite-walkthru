@@ -113,18 +113,27 @@ const poolMax = Number.parseInt(process.env.DATABASE_POOL_MAX ?? "", 10);
  *   statement fails on a dead connection rather than with a SQLSTATE, and see
  *   below for what that error looks like.
  *
- *   `keepAlive` would turn a peer that died mid-query, a managed-database
- *   failover being the realistic case, into an error instead of a wait. That
- *   is a real hole and it stays open: both timers above are enforced by the
- *   BACKEND, so neither fires when the backend is gone, and the socket waits
- *   for a reply nobody will send. It is not closed here because of what `pg`
- *   raises on that path: `client.js` produces a bare
- *   `Error("Connection terminated unexpectedly")` carrying NO code of any
- *   kind. So a failover would become an unrecognised failure, which is
- *   terminal, which deletes the upload. Today it hangs instead and the upload
- *   survives. Closing that properly means making the terminal path keep the
- *   video rather than making the connection fail faster, and that is a
- *   separate change to a behaviour this file does not own.
+ *   `keepAlive` would turn a peer that died mid-query into an error instead of
+ *   a wait. Both timers above are enforced by the BACKEND, so neither fires
+ *   when the backend is gone, and the socket waits for a reply nobody will
+ *   send. `pg` raises a bare `Error("Connection terminated unexpectedly")`
+ *   there, carrying NO code of any kind.
+ *
+ *   TWO OF THE REASONS RECORDED HERE FOR LEAVING IT HAVE SINCE EXPIRED, and
+ *   they are corrected rather than deleted so nobody re-derives them. This
+ *   paragraph used to conclude that an unrecognised failure is terminal and
+ *   terminal deletes the upload. That stopped being true when the runner
+ *   broadened its requeue: `job-runner.ts` now requeues ANY failure under the
+ *   attempt cap, classified or not, and keeps the video. And the motivating
+ *   event was a managed-database failover, which this deployment cannot have:
+ *   measured against the live instance on 2026-08-28, high availability is off
+ *   and there are no read replicas, so there is no standby to fail over to.
+ *
+ *   What remains is a real but much narrower hole, a network path that drops
+ *   packets rather than closing the socket, and it is now ANSWERED ELSEWHERE
+ *   rather than here: `db-health.ts` probes this pool behind a bound it owns,
+ *   and the host restarts an instance that cannot make progress. That is why
+ *   this option is still unset rather than newly justified.
  *
  * `connectionTimeoutMillis` is unset for exactly the same reason: pg-pool
  * raises a bare `Error` with no code there too.
@@ -172,6 +181,32 @@ export const pool = new Pool({
   statement_timeout: STATEMENT_TIMEOUT_MS,
   ...(Number.isInteger(poolMax) && poolMax > 0 ? { max: poolMax } : {}),
 });
+/**
+ * AN IDLE CLIENT DYING MUST NOT TAKE THE PROCESS WITH IT.
+ *
+ * pg-pool attaches its own listener to every client it hands back to the idle
+ * set and re-emits what that client throws as `pool.emit('error', err,
+ * client)`. `error` is the one EventEmitter event that THROWS when nothing is
+ * listening, so a connection dropped while idle, which is what a database
+ * restart or an idle-connection reaper does to every socket at once, takes down
+ * a process that is otherwise healthy and serving.
+ *
+ * Nothing here tries to recover: pg-pool has already removed the client, and
+ * the next borrower gets a new one. The listener exists so the removal is the
+ * whole story instead of the first half of a crash.
+ *
+ * Deliberately `console.error` rather than the app's logger. This package is a
+ * dependency of the one that owns logging, so importing it would invert that,
+ * and a handler that cannot run because of an import cycle is worse than a
+ * plain one. It is one line either way, and the process surviving is the point.
+ */
+pool.on("error", (err) => {
+  console.error(
+    "idle database client errored and was removed from the pool",
+    err,
+  );
+});
+
 export const db = drizzle(pool, { schema });
 
 export * from "./schema";

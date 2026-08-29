@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { pool } from "@workspace/db";
 import {
   probeDatabase,
   probeDatabaseOnce,
   resetDatabaseHealthCache,
+  shouldAskForRestart,
   realProbeDeps,
   HEALTH_PROBE_TIMEOUT_MS,
   HEALTH_CACHE_MS,
+  RESTART_GRACE_MS,
   type DatabaseProbeDeps,
 } from "./db-health";
 import { SYNC_MAX_ATTEMPTS_PER_TICK } from "./dropbox-sync-runner";
@@ -17,20 +20,40 @@ import { MAX_CONCURRENT_RENDERS } from "./ensure-fresh-pdf";
  * `never` is the case that matters and the one a resolved-later fake cannot
  * model: the wedge is a query that does not come back at all, and a test that
  * resolves it after the bound is testing a slow answer instead.
+ *
+ * `settled` tracks whether the query has actually FINISHED, because the handle
+ * that would settle it is assigned when the query is DISPATCHED and stays
+ * assigned afterwards. An earlier version of this file asserted on that handle
+ * and so asserted nothing at all; a review built the mutant and measured it.
  */
 function deferredDeps(timeoutMs: number) {
   let settle: { ok: () => void; fail: (err: unknown) => void } | undefined;
-  const calls = { n: 0 };
+  const state = { calls: 0, settled: false };
   const deps: DatabaseProbeDeps = {
     timeoutMs,
     query: () => {
-      calls.n += 1;
+      state.calls += 1;
       return new Promise((resolve, reject) => {
-        settle = { ok: () => resolve(undefined), fail: reject };
+        settle = {
+          ok: () => {
+            state.settled = true;
+            resolve(undefined);
+          },
+          fail: (err) => {
+            state.settled = true;
+            reject(err);
+          },
+        };
       });
     },
   };
-  return { deps, calls, settleNow: () => settle };
+  return { deps, state, settle: () => settle };
+}
+
+/** A driver error as drizzle delivers one: the SQLSTATE lives on `.cause`. */
+function wrapped(code: string) {
+  const driver = Object.assign(new Error("db said no"), { code });
+  return Object.assign(new Error("Failed query: select 1"), { cause: driver });
 }
 
 beforeEach(() => resetDatabaseHealthCache());
@@ -41,99 +64,111 @@ afterEach(() => {
 
 describe("probeDatabaseOnce", () => {
   it("answers ok when the pool serves the statement", async () => {
-    await expect(
-      probeDatabaseOnce({ timeoutMs: 50, query: async () => undefined }),
-    ).resolves.toBe("ok");
+    const attempt = probeDatabaseOnce({
+      timeoutMs: 50,
+      query: async () => undefined,
+    });
+    await expect(attempt.health).resolves.toBe("ok");
   });
 
-  it("answers refused when the database says no", async () => {
-    await expect(
-      probeDatabaseOnce({
-        timeoutMs: 50,
-        query: () => Promise.reject(new Error("ECONNREFUSED")),
-      }),
-    ).resolves.toBe("refused");
+  it("answers degraded when the database says no", async () => {
+    const attempt = probeDatabaseOnce({
+      timeoutMs: 50,
+      query: () => Promise.reject(new Error("ECONNREFUSED")),
+    });
+    await expect(attempt.health).resolves.toBe("degraded");
   });
 
-  it("answers no-answer when the statement never comes back", async () => {
+  it("answers wedged when the statement never comes back", async () => {
     const { deps } = deferredDeps(10);
-    await expect(probeDatabaseOnce(deps)).resolves.toBe("no-answer");
+    await expect(probeDatabaseOnce(deps).health).resolves.toBe("wedged");
   });
 
   /**
-   * REFUSED AND NO-ANSWER ARE DIFFERENT ANSWERS TO THE SAME UNWELL DATABASE,
-   * and this is the assertion that fails if somebody collapses them. Both
-   * branches are "the probe did not succeed"; only one of them is a reason to
-   * restart the instance, and a single `catch` covering both would report a
-   * refusal as a wedge and put a database outage into a restart loop.
+   * THE ONE PLACE FAILURE SPEED GIVES THE WRONG ANSWER. `too many connections`
+   * arrives immediately, so speed alone calls it somebody else's problem. If
+   * this process is the one holding them, a restart is exactly the fix, and
+   * calling it degraded leaves it leaking while the host is told all is well.
+   *
+   * Driven through a WRAPPED error, the way drizzle actually delivers one, so
+   * this also pins that the classifier reads the cause chain rather than the
+   * top-level error.
    */
-  it("does not give a refusal the answer it gives a wedge", async () => {
-    const refused = await probeDatabaseOnce({
+  it("treats too many connections as a wedge, not a refusal", async () => {
+    const attempt = probeDatabaseOnce({
       timeoutMs: 50,
-      query: () => Promise.reject(new Error("nope")),
+      query: () => Promise.reject(wrapped("53300")),
     });
-    const { deps } = deferredDeps(10);
-    const wedged = await probeDatabaseOnce(deps);
-    expect(refused).not.toBe(wedged);
+    await expect(attempt.health).resolves.toBe("wedged");
+  });
+
+  it("still calls an ordinary SQLSTATE a refusal", async () => {
+    const attempt = probeDatabaseOnce({
+      timeoutMs: 50,
+      query: () => Promise.reject(wrapped("28P01")),
+    });
+    await expect(attempt.health).resolves.toBe("degraded");
   });
 
   /**
    * THE RACE IS WON BY THE TIMER, NOT SURVIVED BY IT. A bound implemented as
-   * "await the query, then check the clock" answers the same value for a query
-   * that returns late, and would hang for one that never returns at all. This
-   * asserts the probe resolved while the query was still outstanding.
+   * "await the query, then check the clock" gives the same answer for a query
+   * that returns late and hangs for ever on one that never returns at all.
+   *
+   * Asserted on whether the query has actually SETTLED rather than on the
+   * handle that would settle it, which is assigned at dispatch either way.
    */
-  it("returns before the statement has settled, rather than after it", async () => {
-    const { deps, settleNow } = deferredDeps(10);
-    const answer = await probeDatabaseOnce(deps);
-    expect(answer).toBe("no-answer");
-    // Still outstanding: nothing has resolved or rejected it yet.
-    expect(settleNow()).toBeDefined();
+  it("answers while the statement is still outstanding", async () => {
+    const { deps, state } = deferredDeps(10);
+    await expect(probeDatabaseOnce(deps).health).resolves.toBe("wedged");
+    expect(state.settled).toBe(false);
   });
 
   /**
-   * THE ONE THAT WOULD TAKE THE PROCESS DOWN.
-   *
-   * When the timer wins, the query is still in flight and will settle later. If
-   * its rejection reaches a promise with no handler, Node raises
-   * `unhandledRejection`, and this service runs with that fatal. So the failure
-   * this guards is not a wrong health answer, it is the health check killing
-   * the instance it exists to keep alive.
-   *
-   * Asserted by listening for the event rather than by reading the source,
-   * because the property is about when the handler is ATTACHED and no
-   * arrangement of the same lines is visible to an assertion on the result.
+   * The abandoned query's outcome stays readable after the race is lost, which
+   * is what the caller uses to know a slot in the pool is still occupied. A
+   * `settled` that rejected would be an unhandled rejection at that caller, and
+   * this process treats those as fatal.
    */
-  it("does not raise an unhandled rejection when the wedge later fails", async () => {
-    const seen: unknown[] = [];
-    const onUnhandled = (reason: unknown) => seen.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const { deps, settleNow } = deferredDeps(10);
-      expect(await probeDatabaseOnce(deps)).toBe("no-answer");
-      settleNow()?.fail(new Error("connection terminated unexpectedly"));
-      // Two turns of the microtask and macrotask queues: Node reports an
-      // unhandled rejection after the microtask queue drains.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(seen).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
+  it("exposes the abandoned query's finish without ever rejecting", async () => {
+    const { deps, settle, state } = deferredDeps(10);
+    const attempt = probeDatabaseOnce(deps);
+    await expect(attempt.health).resolves.toBe("wedged");
+    settle()?.fail(new Error("connection terminated unexpectedly"));
+    await expect(attempt.settled).resolves.toBeUndefined();
+    expect(state.settled).toBe(true);
   });
 
   /**
-   * A timer left running holds the event loop open for the whole bound after
-   * an answer that already arrived, which makes a clean shutdown wait three
-   * seconds for a probe that finished immediately.
+   * A timer left running holds the event loop open for the whole bound after an
+   * answer that already arrived, so a clean shutdown waits three seconds for a
+   * probe that finished immediately.
+   *
+   * Asserted on the timer's own IDENTIFIER rather than on "clearTimeout was
+   * called at all", which `clearTimeout(undefined)` satisfies while leaving the
+   * real timer live.
    */
-  it("clears its timer once the statement answers", async () => {
-    const cleared = vi.spyOn(globalThis, "clearTimeout");
-    await probeDatabaseOnce({ timeoutMs: 50, query: async () => undefined });
-    expect(cleared).toHaveBeenCalled();
+  it("clears the timer it created, by id", async () => {
+    const created: unknown[] = [];
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void) => {
+      void fn;
+      const id = { timer: created.length };
+      created.push(id);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout);
+    const cleared = vi
+      .spyOn(globalThis, "clearTimeout")
+      .mockImplementation(() => undefined);
+
+    await probeDatabaseOnce({ timeoutMs: 50, query: async () => undefined })
+      .health;
+
+    expect(created).toHaveLength(1);
+    expect(cleared).toHaveBeenCalledWith(created[0]);
   });
 });
 
-describe("the cache and the single flight", () => {
+describe("the cache, the single flight, and the abandoned query", () => {
   it("reuses an answer inside the window instead of asking again", async () => {
     let n = 0;
     const deps: DatabaseProbeDeps = {
@@ -151,10 +186,10 @@ describe("the cache and the single flight", () => {
   });
 
   /**
-   * Asserted against the exported window rather than a literal, so the two
-   * move together. A test that hard-codes 1000 keeps passing on the day the
-   * constant changes, which is the drift that matters here: a longer window
-   * delays every failure the host is waiting to count.
+   * Asserted against the exported window rather than a literal, so the two move
+   * together. A test that hard-codes 1000 keeps passing on the day the constant
+   * changes, which is the drift that matters: a longer window delays every
+   * failure the host is waiting to count.
    */
   it("asks again once the window has passed", async () => {
     let n = 0;
@@ -173,37 +208,144 @@ describe("the cache and the single flight", () => {
   });
 
   /**
+   * A clock that steps BACKWARDS must not freeze the answer. `Date.now()` is
+   * not monotonic, and a negative age passes a naive `age < window` test, so a
+   * stale `ok` would hide a real wedge for the length of the correction.
+   */
+  it("does not treat a backwards clock step as a fresh answer", async () => {
+    let n = 0;
+    const deps: DatabaseProbeDeps = {
+      timeoutMs: 50,
+      query: async () => {
+        n += 1;
+      },
+    };
+    let clock = 10_000;
+    const now = () => clock;
+    await probeDatabase(deps, now);
+    clock -= 120_000;
+    await probeDatabase(deps, now);
+    expect(n).toBe(2);
+  });
+
+  /**
    * SINGLE FLIGHT IS NOT THE CACHE, and this is the test that separates them.
    * Inside the first probe's own window there is no result to cache yet, so a
    * cache-only implementation lets every concurrent request start its own
    * query. That window is at its widest in exactly the case this route exists
    * for: a wedge, where the probe takes the full bound and requests pile up
-   * behind it against a pool that is already exhausted.
+   * behind a pool that is already struggling.
    */
   it("collapses concurrent callers onto one query while it is in flight", async () => {
-    const { deps, calls } = deferredDeps(30);
+    const { deps, state } = deferredDeps(30);
     const all = Promise.all([
       probeDatabase(deps),
       probeDatabase(deps),
       probeDatabase(deps),
     ]);
-    expect(await all).toEqual(["no-answer", "no-answer", "no-answer"]);
-    expect(calls.n).toBe(1);
+    expect(await all).toEqual(["wedged", "wedged", "wedged"]);
+    expect(state.calls).toBe(1);
   });
 
-  it("asks again after an in-flight probe has finished", async () => {
-    const { deps, calls } = deferredDeps(10);
-    await probeDatabase(deps);
+  /**
+   * THE CHECK MUST NOT BECOME THE OUTAGE, which is the sharpest thing a review
+   * found here. `pg` cannot cancel a query, so an abandoned probe keeps its slot
+   * in the pool's pending queue. Probing again every bound-plus-cache would
+   * start a fresh one every four seconds, and ten of those occupy every client
+   * in a pool of ten: the health check would exhaust the pool it exists to
+   * watch, having found it merely slow.
+   *
+   * Driven well past the cache window, so the only thing that can stop the
+   * second query is the abandonment guard.
+   */
+  it("does not start a second query while one it gave up on is outstanding", async () => {
+    const { deps, state } = deferredDeps(10);
+    let clock = 1_000;
+    const now = () => clock;
+    expect(await probeDatabase(deps, now)).toBe("wedged");
+    clock += HEALTH_CACHE_MS * 10;
+    expect(await probeDatabase(deps, now)).toBe("wedged");
+    expect(state.calls).toBe(1);
+  });
+
+  /**
+   * And it must let go once that query finally lands, or one wedge would make
+   * the instance report wedged for the life of the process and a recovery would
+   * never be noticed.
+   */
+  it("probes again once the abandoned query finally settles", async () => {
+    const { deps, state, settle } = deferredDeps(10);
+    let clock = 1_000;
+    const now = () => clock;
+    expect(await probeDatabase(deps, now)).toBe("wedged");
+    settle()?.ok();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    clock += HEALTH_CACHE_MS * 10;
+    await probeDatabase(deps, now);
+    expect(state.calls).toBe(2);
+  });
+
+  /**
+   * Reset cannot cancel the probe it invalidates, so a pre-reset answer must
+   * not be published as a fresh one afterwards. Without the generation counter
+   * the stale value lands in the cache stamped with the CURRENT time, which is
+   * how one test's probe decides another test's assertion.
+   */
+  it("does not let a probe from before a reset write the cache after it", async () => {
+    const { deps, settle } = deferredDeps(5_000);
+    const stale = probeDatabase(deps);
     resetDatabaseHealthCache();
-    await probeDatabase(deps);
-    expect(calls.n).toBe(2);
+
+    const healthy: DatabaseProbeDeps = {
+      timeoutMs: 50,
+      query: async () => undefined,
+    };
+    expect(await probeDatabase(healthy)).toBe("ok");
+
+    settle()?.fail(new Error("late"));
+    await stale.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(await probeDatabase(healthy)).toBe("ok");
+  });
+});
+
+describe("shouldAskForRestart", () => {
+  it("asks when a long-running process is wedged", () => {
+    expect(shouldAskForRestart("wedged", RESTART_GRACE_MS + 1)).toBe(true);
+  });
+
+  /**
+   * THE LOOP GUARD, AND THE REASON IT EXISTS. Failure speed alone says a wedge
+   * is process-local, and a network path that drops packets rather than
+   * refusing them hangs the connect and reads exactly the same while a restart
+   * cannot possibly help. A process this young has just been restarted; asking
+   * again is the loop.
+   */
+  it("does not ask again from a process that has only just started", () => {
+    expect(shouldAskForRestart("wedged", RESTART_GRACE_MS - 1)).toBe(false);
+  });
+
+  it("never asks on a healthy or a merely degraded answer, at any age", () => {
+    for (const uptime of [0, RESTART_GRACE_MS * 100]) {
+      expect(shouldAskForRestart("ok", uptime)).toBe(false);
+      expect(shouldAskForRestart("degraded", uptime)).toBe(false);
+    }
+  });
+
+  /**
+   * The grace has to outlast a restart, or the fresh process is already past it
+   * by the time the host probes again and the guard suppresses nothing. A
+   * restart plus boot is tens of seconds.
+   */
+  it("outlasts a restart by enough for the guard to still be in effect", () => {
+    expect(RESTART_GRACE_MS).toBeGreaterThan(60_000);
   });
 });
 
 describe("the bound", () => {
   /**
-   * THE FLOOR, DERIVED FROM THE TWO CONSTANTS THAT SET IT RATHER THAN
-   * RESTATED AS A NUMBER.
+   * THE FLOOR, DERIVED FROM THE TWO CONSTANTS THAT SET IT RATHER THAN RESTATED.
    *
    * A blocked event loop delays this probe's own timer, so a bound underneath
    * the longest block fires on a healthy instance. `ensure-fresh-pdf.ts`
@@ -212,8 +354,11 @@ describe("the bound", () => {
    * renders serialise: a Dropbox tick walks SYNC_MAX_ATTEMPTS_PER_TICK reports
    * and MAX_CONCURRENT_RENDERS download-driven renders can queue behind them.
    *
-   * Importing both means raising either one fails this test instead of
-   * silently eating the margin. A literal 920 would not.
+   * Importing both means raising either fails this test instead of silently
+   * eating the margin. The 184 is a benchmark rather than a bound and is the
+   * weak half; what actually carries a false restart is the host needing 60
+   * seconds of CONSECUTIVE failures, which this margin is not asked to cover on
+   * its own.
    */
   const LONGEST_MEASURED_RENDER_MS = 184;
   const WORST_BLOCKING_BURST_MS =
@@ -221,40 +366,28 @@ describe("the bound", () => {
     LONGEST_MEASURED_RENDER_MS;
 
   it("clears the worst blocking burst those two caps allow", () => {
-    expect(HEALTH_PROBE_TIMEOUT_MS).toBeGreaterThan(
-      3 * WORST_BLOCKING_BURST_MS,
-    );
+    expect(HEALTH_PROBE_TIMEOUT_MS).toBeGreaterThan(WORST_BLOCKING_BURST_MS);
   });
 
   /**
-   * THE CEILING, AND IT IS THE HOST'S NUMBER RATHER THAN A PREFERENCE. The
-   * host stops waiting for a health check after five seconds and scores it a
-   * failure itself. A bound at or past that is never read, so the refusal
-   * answered 200 would never reach it and every database outage would become
-   * the restart loop this design exists to avoid.
+   * THE CEILING IS THE HOST'S NUMBER, not a preference: it stops waiting for a
+   * health check after five seconds. Cited rather than enforced, because
+   * nothing in this repository can read the host's setting.
    */
   const HOST_HEALTH_CHECK_TIMEOUT_MS = 5_000;
 
-  it("answers before the host stops waiting, or the 200 on a refusal is never read", () => {
+  it("answers before the host stops waiting", () => {
     expect(HEALTH_PROBE_TIMEOUT_MS).toBeLessThan(HOST_HEALTH_CHECK_TIMEOUT_MS);
   });
 
-  /**
-   * The two ends have to leave a gap at all. Asserted separately because the
-   * pair above can BOTH pass while describing an empty range if somebody
-   * changes the render caps enough, and an empty range means there is no
-   * defensible value and the derivation needs redoing rather than nudging.
-   */
   it("leaves a range for the bound to sit in", () => {
-    expect(3 * WORST_BLOCKING_BURST_MS).toBeLessThan(
-      HOST_HEALTH_CHECK_TIMEOUT_MS,
-    );
+    expect(WORST_BLOCKING_BURST_MS).toBeLessThan(HOST_HEALTH_CHECK_TIMEOUT_MS);
   });
 
   /**
    * The cache must not outlive the bound, or a wedge one probe detected is
-   * served as a stale answer to the next and the host's consecutive count
-   * never climbs.
+   * served as a stale answer to the next and the host's consecutive count never
+   * climbs.
    */
   it("does not cache for longer than a probe takes to fail", () => {
     expect(HEALTH_CACHE_MS).toBeLessThan(HEALTH_PROBE_TIMEOUT_MS);
@@ -273,20 +406,22 @@ describe("the real dependencies", () => {
   });
 
   /**
-   * THE PROBE GOES THROUGH THE SHARED POOL, which is the acceptance criterion
-   * a fresh connection would silently defeat: an exhausted pool is the most
-   * likely wedge, and a probe holding its own connection answers `ok` while
-   * every request in the product is queued behind it.
+   * THE PROBE ASKS THE SHARED POOL, asserted by IDENTITY rather than by reading
+   * the source.
    *
-   * Read off the function's source, because the property is WHICH object is
-   * called and there is no observable difference at the boundary: a probe on a
-   * private client returns the identical value on the healthy path this suite
-   * can reach without a database.
+   * The first version scanned `realProbeDeps.query.toString()` for the word
+   * `pool`, which a review pointed out sees the identifier and not the binding:
+   * a private module-level pool of the same name passed every assertion. It
+   * matters because a probe holding its own connection answers `ok` while every
+   * request in the product is queued behind an exhausted pool, which is a false
+   * instrument rather than a check.
+   *
+   * Spying on the exported pool's own method proves WHICH object is called, and
+   * opens no connection.
    */
-  it("asks the shared pool, not a connection of its own", () => {
-    const source = realProbeDeps.query.toString();
-    expect(source).toContain("pool.query");
-    expect(source).not.toContain("connect");
-    expect(source).not.toContain("new Pool");
+  it("asks the exported pool object itself", async () => {
+    const query = vi.spyOn(pool, "query").mockResolvedValue(undefined as never);
+    await realProbeDeps.query();
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });

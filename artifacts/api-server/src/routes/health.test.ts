@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { RESTART_GRACE_MS } from "../lib/db-health";
 import express from "express";
 import request from "supertest";
 
@@ -16,7 +17,10 @@ vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 // is where the probe's own behaviour is driven, and the three outcomes are
 // exercised through this route below.
 const probe = vi.hoisted(() => vi.fn<() => Promise<string>>());
-vi.mock("../lib/db-health", () => ({ probeDatabase: probe }));
+vi.mock("../lib/db-health", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/db-health")>()),
+  probeDatabase: probe,
+}));
 
 // Mounted through the REAL router tree, at the REAL prefix, not by importing
 // the health router on its own.
@@ -32,6 +36,19 @@ const app = express();
 app.use("/api", apiRouter);
 
 describe("GET /healthz", () => {
+  /**
+   * Only the PROBE is stubbed. `shouldAskForRestart` is the real one, so these
+   * exercise the actual decision rather than a second copy of it written in the
+   * test, and the uptime that feeds it is driven explicitly.
+   */
+  function withUptimeSeconds(seconds: number) {
+    vi.spyOn(process, "uptime").mockReturnValue(seconds);
+  }
+  const OLD_ENOUGH_S = (RESTART_GRACE_MS / 1000) * 2;
+  const JUST_STARTED_S = 1;
+
+  afterEach(() => vi.restoreAllMocks());
+
   it("answers ok without a session", async () => {
     probe.mockResolvedValue("ok");
     const res = await request(app).get("/api/healthz");
@@ -45,45 +62,62 @@ describe("GET /healthz", () => {
    * literal and could not produce one, so a wedged instance stayed in service
    * until a person redeployed.
    */
-  it("reports unhealthy when the database never answers, so the host restarts this instance", async () => {
-    probe.mockResolvedValue("no-answer");
+  it("reports unhealthy when a long-running process cannot make progress", async () => {
+    probe.mockResolvedValue("wedged");
+    withUptimeSeconds(OLD_ENOUGH_S);
     const res = await request(app).get("/api/healthz");
     expect(res.status).toBe(503);
   });
 
   /**
+   * THE LOOP GUARD, AT THE ROUTE. A process this young has just been
+   * restarted, so the restart already happened and did not fix the wedge.
+   * Asking again is how a network partition to the database becomes a service
+   * that restarts every minute for the length of the outage.
+   */
+  it("does not ask for another restart from a process that just started", async () => {
+    probe.mockResolvedValue("wedged");
+    withUptimeSeconds(JUST_STARTED_S);
+    const res = await request(app).get("/api/healthz");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: "degraded" });
+  });
+
+  /**
    * AND THE 200 ON A REFUSAL IS THE HALF THAT KEEPS IT SAFE. A database that
    * refuses refuses a fresh process too, so failing here would restart the only
-   * instance this product has, every minute, for as long as the outage lasted,
-   * fixing nothing and interrupting whatever report was running.
+   * instance this product has, fixing nothing and interrupting whatever report
+   * was running.
    *
    * Asserted as an inequality against the wedge as well as a literal, because
    * the defect is the two arms agreeing, not this arm's particular number.
    */
   it("does not report a refusal the way it reports a wedge", async () => {
-    probe.mockResolvedValue("refused");
+    withUptimeSeconds(OLD_ENOUGH_S);
+    probe.mockResolvedValue("degraded");
     const refused = await request(app).get("/api/healthz");
-    probe.mockResolvedValue("no-answer");
+    probe.mockResolvedValue("wedged");
     const wedged = await request(app).get("/api/healthz");
     expect(refused.status).toBe(200);
     expect(refused.status).not.toBe(wedged.status);
   });
 
   /**
-   * Both unwell answers carry the same word, and that is deliberate rather
-   * than incidental: this route takes no session, and the decision that it
-   * publishes nothing about the deployment is already recorded against the
-   * disk figures in `orphan-artifact-sweep-boot.ts`. The status code is the
-   * only thing that differs, because the host is the only reader that acts on
-   * the difference.
+   * Both unwell answers carry the same word, deliberately: this route takes no
+   * session, and the decision that it publishes nothing about the deployment is
+   * already recorded against the disk figures in
+   * `orphan-artifact-sweep-boot.ts`. The status code is the only thing that
+   * differs, because the host is the only reader that acts on the difference.
+   *
+   * The key set is pinned so a later hand cannot helpfully add the reason.
    */
   it("publishes one word and nothing about why, on either failure", async () => {
-    for (const health of ["refused", "no-answer"]) {
+    withUptimeSeconds(OLD_ENOUGH_S);
+    for (const health of ["degraded", "wedged"]) {
       probe.mockResolvedValue(health);
       const res = await request(app).get("/api/healthz");
       expect(Object.keys(res.body)).toEqual(["status"]);
       expect(res.body.status).toBe("degraded");
-      expect(JSON.stringify(res.body)).not.toContain(health);
     }
   });
 });
