@@ -388,6 +388,23 @@ those eleven were 65% of it.
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 
+- **An upload is judged by its type label, and by its FILE NAME when the phone
+  supplied no label.** One rule in `lib/video-upload`, read by three places that
+  must agree: the picker gate in `home.tsx`, the multer `fileFilter` in
+  `reports.ts`, and `resolveVideoMimeType`, which reads the name to decide what
+  the analysis is told the file is. Two consequences that are invisible from any
+  one of them. `report_jobs.original_filename` is NOT cosmetic any more:
+  truncating or normalising that column changes what is declared to Gemini for a
+  file whose phone labelled nothing. And `VIDEO_EXTENSION_MIME_TYPES` must stay a
+  subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
+  `video-upload.test.ts` fails if it drifts, and that closure is what keeps
+  `.mkv` out rather than mapped to a container it is not.
+
+  **The `accept` attribute half is UNVERIFIED on Android** and is written up in
+  that module: the wildcard is first so the attribute can never be narrower than
+  before, but whether the extension tokens make an unlabelled file selectable in
+  the picker needs one run on a real handset.
+
 - **The video upload is bounded only by the SDK, and nothing in CI checks that.**
   `gemini.ts` hands `ai.files.upload` the file _path_ rather than bytes, because
   `@google/genai` 2.6.0 chunk-reads a string path (`fs.open` + 8MB

@@ -210,7 +210,7 @@ describe("the file picker path, from the dialog back into the page", () => {
     );
     await waitFor(dropzoneButton);
 
-    // `accept="video/*"` is a filter the OS dialog offers, not a rule it
+    // The `accept` attribute is a filter the OS dialog offers, not a rule it
     // enforces: every file dialog has an "All files" escape. Before the shared
     // check, this path accepted the .txt silently and let the API reject it
     // after a 500MB upload, while the drop path raised a toast immediately.

@@ -19,9 +19,11 @@ import {
  * The front-end half of "the two ends agree".
  *
  * This file and reports-video-upload-gate.test.ts in the API package drive the
- * SAME hand-written case table through their own real seam. Relaxing one end
- * alone turns the other package's suite red, and the root `pnpm run test` runs
- * both. That pairing is the acceptance criterion; neither file proves it alone.
+ * SAME hand-written case table through their own real seam, so each end is
+ * independently pinned to the shared rule: relaxing one consumer turns that
+ * consumer's own suite red, and relaxing the shared rule turns both red. One
+ * table drives both, which is what makes "the two ends agree" measured rather
+ * than hoped. The root `pnpm run test` runs both packages.
  *
  * home-dropzone.test.tsx already owns the dropzone's semantics and the picker
  * return path. This file owns only the VERDICT: which files are taken.
