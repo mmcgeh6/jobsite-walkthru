@@ -6,6 +6,18 @@ import request from "supertest";
 // so importing the real router tree never reaches the SDK.
 vi.mock("../lib/gemini", () => ({ analyzeVideo: vi.fn() }));
 
+// /healthz ASKS THE DATABASE NOW, so the probe is stubbed rather than run.
+//
+// This is not tidiness. `vitest.config.ts` points DATABASE_URL at
+// 127.0.0.1:5432, which is refused on a machine with nothing there and
+// ANSWERED on a developer's machine running Postgres, so the real probe would
+// make this file's result depend on what happens to be listening. The property
+// under test here is still "reachable without a session"; `db-health.test.ts`
+// is where the probe's own behaviour is driven, and the three outcomes are
+// exercised through this route below.
+const probe = vi.hoisted(() => vi.fn<() => Promise<string>>());
+vi.mock("../lib/db-health", () => ({ probeDatabase: probe }));
+
 // Mounted through the REAL router tree, at the REAL prefix, not by importing
 // the health router on its own.
 //
@@ -21,9 +33,58 @@ app.use("/api", apiRouter);
 
 describe("GET /healthz", () => {
   it("answers ok without a session", async () => {
+    probe.mockResolvedValue("ok");
     const res = await request(app).get("/api/healthz");
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ status: "ok" });
+  });
+
+  /**
+   * THE 503 IS THE WHOLE FEATURE. The host restarts an instance after 60
+   * seconds of consecutive failures, and before this the route answered from a
+   * literal and could not produce one, so a wedged instance stayed in service
+   * until a person redeployed.
+   */
+  it("reports unhealthy when the database never answers, so the host restarts this instance", async () => {
+    probe.mockResolvedValue("no-answer");
+    const res = await request(app).get("/api/healthz");
+    expect(res.status).toBe(503);
+  });
+
+  /**
+   * AND THE 200 ON A REFUSAL IS THE HALF THAT KEEPS IT SAFE. A database that
+   * refuses refuses a fresh process too, so failing here would restart the only
+   * instance this product has, every minute, for as long as the outage lasted,
+   * fixing nothing and interrupting whatever report was running.
+   *
+   * Asserted as an inequality against the wedge as well as a literal, because
+   * the defect is the two arms agreeing, not this arm's particular number.
+   */
+  it("does not report a refusal the way it reports a wedge", async () => {
+    probe.mockResolvedValue("refused");
+    const refused = await request(app).get("/api/healthz");
+    probe.mockResolvedValue("no-answer");
+    const wedged = await request(app).get("/api/healthz");
+    expect(refused.status).toBe(200);
+    expect(refused.status).not.toBe(wedged.status);
+  });
+
+  /**
+   * Both unwell answers carry the same word, and that is deliberate rather
+   * than incidental: this route takes no session, and the decision that it
+   * publishes nothing about the deployment is already recorded against the
+   * disk figures in `orphan-artifact-sweep-boot.ts`. The status code is the
+   * only thing that differs, because the host is the only reader that acts on
+   * the difference.
+   */
+  it("publishes one word and nothing about why, on either failure", async () => {
+    for (const health of ["refused", "no-answer"]) {
+      probe.mockResolvedValue(health);
+      const res = await request(app).get("/api/healthz");
+      expect(Object.keys(res.body)).toEqual(["status"]);
+      expect(res.body.status).toBe("degraded");
+      expect(JSON.stringify(res.body)).not.toContain(health);
+    }
   });
 });
 

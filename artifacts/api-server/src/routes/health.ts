@@ -1,12 +1,50 @@
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse, GetVersionResponse } from "@workspace/api-zod";
 import { buildInfo } from "../lib/build-info";
+import { probeDatabase, type DatabaseHealth } from "../lib/db-health";
+import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
 
-router.get("/healthz", (_req, res) => {
-  const data = HealthCheckResponse.parse({ status: "ok" });
-  res.json(data);
+/**
+ * The host's liveness question, answered by asking the database rather than by
+ * a literal.
+ *
+ * `render.yaml` points `healthCheckPath` here, and the host restarts an
+ * instance after 60 seconds of consecutive failures. This used to answer `ok`
+ * unconditionally, so it could not fail and that restart could never happen:
+ * an instance whose pooled connections had stopped answering stayed in service
+ * until a person noticed and redeployed. `db-health.ts` carries the full
+ * argument, including why a database that REFUSES is answered 200 and one that
+ * never answers is answered 503.
+ *
+ * THE BODY STAYS AS THIN AS IT WAS. This route is unauthenticated, and the
+ * decision that it "has no business publishing an operator's capacity numbers"
+ * is already recorded in `orphan-artifact-sweep-boot.ts`. So the two failures
+ * share one word and are told apart by the status code, which is the only
+ * reader that acts on the difference. What an operator needs is in the log
+ * line below, behind the session boundary that a log already is.
+ */
+router.get("/healthz", async (_req, res) => {
+  const health: DatabaseHealth = await probeDatabase();
+
+  if (health !== "ok") {
+    // Warn rather than error, and no Sentry event: a refusal is the database's
+    // outage rather than this service's defect, and a wedge is about to be
+    // answered by a restart the host performs on its own. Both are conditions
+    // to read in a log during an incident, not pages.
+    logger.warn(
+      { health },
+      health === "no-answer"
+        ? "database did not answer the health probe; reporting unhealthy so this instance is restarted"
+        : "database refused the health probe; reporting degraded, because restarting this instance would not reach it either",
+    );
+  }
+
+  const data = HealthCheckResponse.parse({
+    status: health === "ok" ? "ok" : "degraded",
+  });
+  res.status(health === "no-answer" ? 503 : 200).json(data);
 });
 
 // Public, like /healthz above, and mounted on the same router for that reason:
