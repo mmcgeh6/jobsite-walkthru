@@ -6,6 +6,7 @@ import {
 import { dropboxSyncStore } from "./dropbox-sync-store";
 import { startDropboxSyncPoller } from "./dropbox-sync-runner";
 import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { logger } from "./logger";
 
 /**
@@ -26,6 +27,12 @@ export interface DropboxSyncBootDeps {
   /** Injected so a test can prove the poller was or was not started. */
   start: typeof startDropboxSyncPoller;
   log: Pick<typeof logger, "info" | "warn" | "error">;
+  /**
+   * Injected so a test can prove a REJECTED upsert neither throws out of this
+   * synchronous function nor prevents the poller starting. Defaults to the
+   * real store method.
+   */
+  recordActiveRenderer?: (layoutVersion: string) => Promise<void>;
 }
 
 export interface DropboxSyncBootResult {
@@ -134,6 +141,24 @@ export function startDropboxSync(
     log.error({ reason }, "Dropbox delivery is off");
     return { started: false, reason, stop: null };
   }
+
+  // CLAIM THE ACTIVE RENDERER, fire-and-forget, before the poller's first
+  // tick can ask the predicate anything. Not awaited: this function is
+  // synchronous by design (`index.ts` starts it before the health check is
+  // serving, and nothing may keep that waiting), and the first tick is thirty
+  // seconds out while this write is milliseconds. A failure is logged and the
+  // poller still starts, because delivery of content edits must never depend
+  // on this row: the proactive renderer clause simply stays inert, for this
+  // process, until a boot that manages the write. The costs of last-boot-wins
+  // are stated on the predicate's docblock in `dropbox-sync-sql.ts`.
+  const recordActiveRenderer =
+    deps.recordActiveRenderer ?? dropboxSyncStore.recordActiveRenderer;
+  void recordActiveRenderer(PDF_LAYOUT_VERSION).catch((err) => {
+    log.error(
+      { err, layoutVersion: PDF_LAYOUT_VERSION },
+      "could not record this build as the active renderer; renderer improvements will not be delivered proactively by this process",
+    );
+  });
 
   const stop = start({
     store: dropboxSyncStore,

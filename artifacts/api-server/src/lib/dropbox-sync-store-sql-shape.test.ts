@@ -171,8 +171,11 @@ describe("the sweeper's store never computes a retry time in this process", () =
     // An exact count means adding a writer fails here until somebody looks at
     // it, which is the point: this file's whole job is to notice a new writer
     // of a column no test can execute.
+    // The seventh writer is `recordRendererDecline`, which releases the lease
+    // the same way `recordNothingToSend` does: both end a behind-life in which
+    // nothing failed.
     const assignments = retryAfterAssignments();
-    expect(assignments.length).toBe(6);
+    expect(assignments.length).toBe(7);
   });
 
   it("assigns retryAfter only from the database clock, or null", () => {
@@ -340,7 +343,7 @@ describe("the renderer columns keep their separate jobs", () => {
     // `pnpm run test` can execute this module.
     const body = bodyBetween(
       "async function recordNothingToSend(",
-      "async function recordPermanentFailure(",
+      "async function recordRendererDecline(",
     );
     for (const write of [
       "retryAfter: null,",
@@ -361,7 +364,7 @@ describe("the renderer columns keep their separate jobs", () => {
     // notice a write being deleted.
     const body = bodyBetween(
       "async function recordNothingToSend(",
-      "async function recordPermanentFailure(",
+      "async function recordRendererDecline(",
     );
     expect(body).toContain("retryAfter: null,");
   });
@@ -420,23 +423,31 @@ describe("the renderer columns keep their separate jobs", () => {
     ).not.toMatch(/PDF_LAYOUT_VERSION/);
   });
 
-  it("clears the behind anchor on BOTH ways a behind-life can end", () => {
-    // The invariant, not the two call sites. `markReportsBehind` only ever
-    // offers rows whose anchor is null, so an anchor left standing by either
+  it("clears the behind anchor on EVERY way a behind-life can end", () => {
+    // The invariant, not the call sites. `markReportsBehind` only ever
+    // offers rows whose anchor is null, so an anchor left standing by any
     // terminal write survives for ever, and the ceiling rule reads it on the
     // report's next life and fires on the first tick. The quiet period is then
     // skipped and a half-edited document goes to the general contractor.
     //
     // The terminal path shipped without this for one review round, found by two
-    // independent reviewers in the same pass, so the guard is over both writers
-    // rather than over the one that was missing.
+    // independent reviewers in the same pass, so the guard is over every writer
+    // rather than over the one that was missing. The decline settle joined the
+    // list when the renderer clause shipped: it too ends a behind-life.
     for (const [name, body] of [
       ["recordSuccess", recordSuccessColumns()],
       [
         "recordNothingToSend",
         bodyBetween(
           "async function recordNothingToSend(",
-          "async function recordPermanentFailure(",
+          "async function recordRendererDecline(",
+        ),
+      ],
+      [
+        "recordRendererDecline",
+        bodyBetween(
+          "async function recordRendererDecline(",
+          "async function recordActiveRenderer(",
         ),
       ],
     ] as const) {
@@ -445,6 +456,46 @@ describe("the renderer columns keep their separate jobs", () => {
         `${name} resolves a report's behind-life without clearing behind_since`,
       ).toContain("behindSince: null,");
     }
+  });
+
+  it("settles a decline exactly the way nothing-to-send settles", () => {
+    // `recordRendererDecline` is `recordNothingToSend` plus the stamp, and the
+    // plus must not become instead-of: each of these writes ends the
+    // behind-life cleanly for that function's own documented reason (the lease
+    // comes back at once, the anchor cannot arm the ceiling on the next life,
+    // and a life in which nothing failed must not read as `retrying`).
+    const body = bodyBetween(
+      "async function recordRendererDecline(",
+      "async function recordActiveRenderer(",
+    );
+    for (const write of [
+      "retryAfter: null,",
+      "behindSince: null,",
+      "transientFailures: 0,",
+    ]) {
+      expect(body, `the decline settle no longer writes ${write}`).toContain(
+        write,
+      );
+    }
+    // The stamp itself, written from the caller's value (shorthand), which the
+    // runner's own scan pins to the process constant at the call site.
+    expect(body).toContain("declinedLayoutVersion,");
+  });
+
+  it("moves the decline stamp on every delivery, derived beside the write", () => {
+    // Delivered bytes drawn by this build CLEAR the stamp (a standing stamp is
+    // what would suppress a rollback's re-delivery for ever); bytes drawn by
+    // anything else SET it (without it the proactive clause re-marks the row on
+    // the very next tick). Derived inside recordSuccess rather than passed, so
+    // no caller can desynchronise the stamp from the delivery it describes.
+    const recordSuccess = bodyBetween(
+      "async function recordSuccess(",
+      "async function recordNothingToSend(",
+    );
+    expect(recordSuccess.replace(/\s+/g, " ")).toContain(
+      "syncedLayoutVersion === PDF_LAYOUT_VERSION ? null : PDF_LAYOUT_VERSION",
+    );
+    expect(recordSuccessColumns()).toContain("declinedLayoutVersion");
   });
 });
 

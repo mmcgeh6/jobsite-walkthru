@@ -22,6 +22,12 @@ import {
   sweeperMayServe,
   undeliverable,
 } from "./dropbox-sync-sql";
+// Bound into the eligibility predicate's FENCE, and into nothing else here.
+// The `synced_*` columns must never be written from this constant (they record
+// what was UPLOADED); the fence and the decline stamp record what the RUNNING
+// BUILD may act on and declined to draw, which are facts about this process
+// and legitimately read its constant.
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -306,6 +312,18 @@ export interface DropboxSyncStore {
     syncedProjectName: string | null,
   ): Promise<void>;
   recordNothingToSend(reportId: number): Promise<void>;
+  /**
+   * `recordNothingToSend` plus the decline stamp: the running build was
+   * offered a rebuild, did not produce its own rendering, and the file on
+   * disk is the file already delivered. Settles the proactive clause for
+   * this renderer version.
+   */
+  recordRendererDecline(
+    reportId: number,
+    declinedLayoutVersion: string,
+  ): Promise<void>;
+  /** Upsert the single active-renderer row. Boot-time, fire-and-forget. */
+  recordActiveRenderer(layoutVersion: string): Promise<void>;
   recordPermanentFailure(reportId: number, message: string): Promise<void>;
   deadLetter(reportId: number, message: string): Promise<void>;
   /**
@@ -431,7 +449,8 @@ async function markReportsBehind(epoch: Date): Promise<number> {
       FROM reports r
       JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -441,8 +460,9 @@ async function markReportsBehind(epoch: Date): Promise<number> {
        AND EXISTS (
              SELECT 1 FROM reports r2
               JOIN projects p2 ON p2.id = r2.project_id
+              LEFT JOIN dropbox_active_renderer a2 ON a2.id = 1
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"))})
+                AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"), sql.raw("a2"), PDF_LAYOUT_VERSION)})
   `);
   return result.rowCount ?? 0;
 }
@@ -483,7 +503,8 @@ async function listCandidates(
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
        AND ${sweeperMayServe(sql.raw("s"))}
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
@@ -673,9 +694,23 @@ async function recordSuccess(
   syncedLayoutVersion: string | null,
   syncedProjectName: string | null,
 ): Promise<void> {
+  // THE DECLINE STAMP MOVES WITH EVERY DELIVERY, in one of two directions, and
+  // the caller does not choose. Delivered bytes drawn by this build's own
+  // renderer CLEAR it: the delivery ends the life the stamp described, and a
+  // stamp left standing is what would suppress a rollback's re-delivery for
+  // ever. Delivered bytes drawn by anything else SET it: the running build was
+  // offered a rebuild on the way here and did not produce its own rendering,
+  // so without the stamp the proactive clause re-marks this row on the very
+  // next tick and burns a render to reach the same answer.
+  //
+  // Derived HERE rather than passed, so no future caller of recordSuccess can
+  // desynchronise the stamp from the delivery it describes.
+  const declinedLayoutVersion =
+    syncedLayoutVersion === PDF_LAYOUT_VERSION ? null : PDF_LAYOUT_VERSION;
   await db
     .update(reportDropboxSyncsTable)
     .set({
+      declinedLayoutVersion,
       syncedRevision,
       // What DREW the bytes that were uploaded, from the same post-render read
       // that supplied the revision. Never `PDF_LAYOUT_VERSION`: a declined
@@ -760,6 +795,63 @@ async function recordNothingToSend(reportId: number): Promise<void> {
       updatedAt: new Date(),
     })
     .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * `recordNothingToSend`, plus the stamp that stops the proactive clause
+ * re-offering this report every tick.
+ *
+ * Reached when the RUNNING BUILD was offered a rebuild and did not produce its
+ * own rendering: `regenerate` declined, or the render fell back to the stored
+ * file, and the file on disk turned out to be the file already delivered. The
+ * stamp records this build's constant, so the fourth clause of
+ * `reportIsBehind` goes quiet for exactly this renderer version and re-offers
+ * exactly once when the next one boots.
+ *
+ * Everything else mirrors `recordNothingToSend`, including the transient
+ * counter reset, for that function's own documented reason: this ends a
+ * behind-life in which nothing failed, and a standing counter would tell a
+ * project manager a delivery is being retried about a row nothing will retry,
+ * then resume the backoff mid-exponent on the next life.
+ *
+ * A TRANSIENT render fault is stamped identically to a deliberate decline,
+ * because the runner cannot tell them apart (`renderOnce` converts a throw
+ * into the stored file). The cost is bounded and stated: an unopened report
+ * whose render faulted waits for the next renderer version, or for the next
+ * download to render it (which moves `pdf_layout_version` and delivers it
+ * through the second clause). The alternative was a render burned every
+ * thirty seconds for as long as the fault lasts.
+ */
+async function recordRendererDecline(
+  reportId: number,
+  declinedLayoutVersion: string,
+): Promise<void> {
+  await db
+    .update(reportDropboxSyncsTable)
+    .set({
+      declinedLayoutVersion,
+      retryAfter: null,
+      behindSince: null,
+      transientFailures: 0,
+      updatedAt: new Date(),
+    })
+    .where(eq(reportDropboxSyncsTable.reportId, reportId));
+}
+
+/**
+ * Upsert the single `dropbox_active_renderer` row with this build's renderer
+ * version. Called once, from `dropbox-sync-boot.ts`, fire-and-forget; last
+ * successful boot wins. The predicate's docblock in `dropbox-sync-sql.ts`
+ * carries the reasoning and the stated costs of last-boot-wins.
+ */
+async function recordActiveRenderer(layoutVersion: string): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
+    VALUES (1, ${layoutVersion}, ${DB_NOW_NAIVE})
+    ON CONFLICT (id) DO UPDATE
+       SET layout_version = EXCLUDED.layout_version,
+           activated_at   = ${DB_NOW_NAIVE}
+  `);
 }
 
 /**
@@ -1040,11 +1132,16 @@ async function clearDeepTransientBackoff(
  * no other signal anywhere.
  */
 async function readQueueHealth(epoch: Date): Promise<QueueHealthReading> {
+  // The identical join and bound constant the sweeper's own statements carry.
+  // The watchdog monitors exactly the population the sweeper can serve, and
+  // the same fragment with the same parameter in the same process is what
+  // keeps that provable rather than assumed.
   const inScope = sql`
       FROM reports r
       JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')`;
 
   const result = await db.execute(sql`
@@ -1101,6 +1198,8 @@ export const dropboxSyncStore: DropboxSyncStore = {
   recordDropboxPath,
   recordSuccess,
   recordNothingToSend,
+  recordRendererDecline,
+  recordActiveRenderer,
   recordPermanentFailure,
   deadLetter,
   recordTransientFailure,

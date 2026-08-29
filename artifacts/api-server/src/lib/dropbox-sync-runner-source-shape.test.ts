@@ -100,9 +100,16 @@ function recordSuccessArguments(): string {
  * already delivered, and withholds it for ever.
  */
 function nothingToSendCondition(): string {
-  const marker = "recordNothingToSend(";
+  // Anchored on the decline discriminator rather than on the
+  // `recordNothingToSend` call, because the call now sits inside an inner
+  // `if (declined)` and a backwards walk from it would return THAT condition,
+  // one word long, and satisfy every not-toContain below by reading nothing.
+  const marker = "const declined = stored.pdfLayoutVersion !==";
   const call = code.indexOf(marker);
-  expect(call, "no recordNothingToSend call in the runner").toBeGreaterThan(-1);
+  expect(
+    call,
+    "the nothing-to-send branch no longer opens with the decline discriminator",
+  ).toBeGreaterThan(-1);
 
   // Walk BACKWARDS to the `if (` that guards it, so this cannot drift onto some
   // other condition if the branch moves.
@@ -170,6 +177,25 @@ describe("what the runner records as delivered", () => {
     const args = recordSuccessArguments();
 
     expect(args).not.toContain("candidate.");
+  });
+
+  it("stamps the decline with the process constant, never the stored version", () => {
+    // The stamp records what the RUNNING BUILD declined to draw. Recording
+    // `stored.pdfLayoutVersion` instead would compare the delivered digest
+    // against itself in the predicate's fourth clause and never settle, which
+    // is the every-thirty-seconds re-render this stamp exists to stop.
+    const call = code.indexOf("recordRendererDecline(");
+    expect(call, "no recordRendererDecline call in the runner").toBeGreaterThan(
+      -1,
+    );
+    const close = code.indexOf(")", call);
+    const args = code.slice(call + "recordRendererDecline(".length, close);
+    expect(
+      args
+        .replace(/,\s*$/, "")
+        .split(",")
+        .map((a) => a.trim()),
+    ).toEqual(["reportId", "PDF_LAYOUT_VERSION"]);
   });
 
   // THE SCAN HAS TO BE ABLE TO FAIL, and a scan over a file it cannot find
