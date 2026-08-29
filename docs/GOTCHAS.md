@@ -975,11 +975,39 @@ and that assertion stays green.
 
 **So the watchdog asks whether the head of the queue CHANGES.** It reads the
 sweeper's own population through `sweeperMayServe`, the fragment `listCandidates`
-also filters on, so a report waiting correctly behind a backoff or a lease is
+interpolates too, so a report waiting correctly behind a backoff or a lease is
 never counted as stalled and no ladder enters the arithmetic. A draining queue
-serves oldest-first and therefore changes its head; one that does not change
-across `QUEUE_STALL_CHECKS` readings is starved, whatever the cause. Queue depth
-cannot trip it either, because a deep queue that is draining still moves.
+serves oldest-first and therefore changes its head. Queue depth cannot trip it
+either, because a deep queue that is draining still moves.
+
+**The head's identity is `(report id, synced_at)`, not the id**, and neither
+half is optional. The id alone calls a queue that IS delivering stalled: a
+report delivered between two readings and edited again keeps its id, which is
+the ordinary shape of one project manager working one report. The ANCHOR cannot
+stand in for `synced_at`, and that is the trap: `recordNothingToSend` clears
+`behind_since` and the next tick re-stamps it, so a report looping through
+mark, nothing-to-send, mark presents a fresh anchor on every reading while the
+client receives nothing. `synced_at` is written by `recordSuccess` and by
+nothing else.
+
+**THERE ARE TWO ALARMS, because one of them is structurally blind to the
+likeliest incident.** A revoked token or a Dropbox outage classifies as
+TRANSIENT, the transient path raises no Sentry event anywhere in the runner, and
+the backoff parks every report for up to thirty minutes at a time with no cap on
+attempts. `sweeperMayServe` then excludes the whole queue and the serviceable
+head reads null, which the first rule correctly calls an empty queue: a healthy
+report, in the middle of a total delivery outage. So a second head is measured
+over the UNFILTERED population, where only a real delivery moves anything, on a
+window that clears `BACKOFF_CEILING_MS` rather than the ceiling. An earlier
+version of this entry claimed the first rule caught "starvation on any cause",
+and that was false.
+
+**The detection window counts GAPS, not readings.** N readings are separated by
+N-1 gaps, so three readings five minutes apart span ten minutes, not fifteen.
+The first version of the invariant multiplied by N and asserted a margin that
+did not exist, which is worse than no assertion because it reads as a
+derivation. The bound also has to clear the ceiling PLUS one tick, because the
+ceiling makes a report eligible and the sweeper takes it on the next tick.
 
 Two things about it are load-bearing beyond that:
 

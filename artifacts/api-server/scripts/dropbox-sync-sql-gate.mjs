@@ -239,39 +239,57 @@ const CANDIDATES = `
 // a missing row by contract. A plain `ORDER BY ... LIMIT 1` returns none there,
 // and the watchdog swallows its own failures, so that throw would kill the
 // monitor silently on the most common state there is.
+// The two shared predicates, copied like everything else here. They are the
+// SAME expressions `listCandidates` now interpolates, which is what makes the
+// watchdog's population and the sweeper's provably one population.
+const mayServe = (a) => `(
+       coalesce(${a}.permanent_failures, 0) < $2
+   AND coalesce(${a}.retry_after, '-infinity'::timestamp) < ${DB_NOW}
+  )`;
+const terminal = (a) => `(
+    coalesce(${a}.permanent_failures, 0) >= $2
+  )`;
+
+const queueScope = `
+      FROM reports r
+      JOIN projects p ON p.id = r.project_id
+      LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+     WHERE ${behindOn("s", "r", "p")}
+       AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')`;
+
 const QUEUE_HEALTH = `
-    SELECT head.report_id                        AS head_report_id,
+    SELECT counts.serviceable_count              AS serviceable_count,
+           counts.undeliverable_count            AS undeliverable_count,
+           counts.behind_count                   AS behind_count,
+           head.report_id                        AS head_report_id,
            head.behind_since_ms                  AS head_behind_since_ms,
-           (SELECT count(*)
-              FROM reports r
-              JOIN projects p ON p.id = r.project_id
-              LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-             WHERE ${behindOn("s", "r", "p")}
-               AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
-               AND coalesce(s.permanent_failures, 0) < $2
-               AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}) AS serviceable_count,
-           (SELECT count(*)
-              FROM reports r
-              JOIN projects p ON p.id = r.project_id
-              LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-             WHERE ${behindOn("s", "r", "p")}
-               AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
-               AND coalesce(s.permanent_failures, 0) >= $2)                     AS undeliverable_count,
-           (EXTRACT(EPOCH FROM now()) * 1000)                                   AS now_ms
+           head.synced_at_ms                     AS head_synced_at_ms,
+           oldest.report_id                      AS oldest_report_id,
+           oldest.synced_at_ms                   AS oldest_synced_at_ms,
+           (EXTRACT(EPOCH FROM now()) * 1000)    AS now_ms
       FROM (SELECT 1) AS one
       LEFT JOIN LATERAL (
-        SELECT r.id                                                          AS report_id,
-               (EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000) AS behind_since_ms
-          FROM reports r
-          JOIN projects p ON p.id = r.project_id
-          LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-         WHERE ${behindOn("s", "r", "p")}
-           AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
-           AND coalesce(s.permanent_failures, 0) < $2
-           AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
+        SELECT count(*) FILTER (WHERE ${mayServe("s")})  AS serviceable_count,
+               count(*) FILTER (WHERE ${terminal("s")})  AS undeliverable_count,
+               count(*)                                  AS behind_count
+          ${queueScope}
+      ) AS counts ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                                             AS report_id,
+               (EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000) AS behind_since_ms,
+               (EXTRACT(EPOCH FROM (s.synced_at AT TIME ZONE 'UTC')) * 1000)    AS synced_at_ms
+          ${queueScope}
+           AND ${mayServe("s")}
          ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
          LIMIT 1
-      ) AS head ON true`;
+      ) AS head ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                                          AS report_id,
+               (EXTRACT(EPOCH FROM (s.synced_at AT TIME ZONE 'UTC')) * 1000) AS synced_at_ms
+          ${queueScope}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS oldest ON true`;
 
 const CLAIM = `
     UPDATE report_dropbox_syncs
@@ -451,8 +469,13 @@ section("0. the statements here still match the ones the server runs");
       "ORDER BY s.behind_since ASC NULLS LAST, r.id ASC",
     ],
     [
-      "candidates: the failure cap is strict",
-      "AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}",
+      // THE CALL, not the spelling. The cap and the backoff clause moved into
+      // `sweeperMayServe` so the candidate read and the queue watchdog cannot
+      // answer differently. Two hand-written copies were what allowed that, and
+      // a docblock in this branch claimed they were already shared when they
+      // were not.
+      "candidates: the population comes from the shared fragment",
+      'AND ${sweeperMayServe(sql.raw("s"))}',
     ],
     ["candidates: the window is bounded by the caller", "LIMIT ${limit}"],
     // These three are epoch MILLISECONDS, not instants, and the change was a
@@ -802,7 +825,7 @@ section("0b. the queue watchdog's own statement has not drifted");
     ],
     [
       "queue watch: the terminal count is a separate question, not a negation",
-      'AND ${undeliverable(sql.raw("s"))}) AS undeliverable_count',
+      'count(*) FILTER (WHERE ${undeliverable(sql.raw("s"))}) AS undeliverable_count',
     ],
     [
       // NULLS FIRST would put a report whose anchor has not been re-stamped yet
@@ -827,6 +850,57 @@ section("0b. the queue watchdog's own statement has not drifted");
       "queue watch: left joined from reports, so a missing sync row is visible",
       "LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id",
     ],
+    [
+      // The lateral's join predicate. `ON true` becoming `ON false` makes every
+      // production reading report a null head beside a positive count, and this
+      // gate runs its own copy so section 16 would stay green through it.
+      "queue watch: the lateral is joined ON true, so the head is not discarded",
+      ") AS head ON true",
+    ],
+    [
+      // The second head, over the unfiltered population. It is the only thing
+      // that can see a queue parked entirely behind backoffs, which is what a
+      // revoked token or a Dropbox outage looks like.
+      "queue watch: a second head over the unfiltered population",
+      ") AS oldest ON true",
+    ],
+    [
+      "queue watch: the counts come off one scan, with FILTER",
+      "count(*) FILTER (WHERE",
+    ],
+    [
+      // Deleting this makes the oldest untouched pre-launch report a permanent
+      // head, and the alarm never stops.
+      "queue watch: scoped by the epoch, on updated_at",
+      "AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')",
+    ],
+    [
+      "queue watch: the population is the behind predicate itself",
+      '${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+    ],
+    [
+      // The mapper delegation. Restoring an inline cast here is invisible to
+      // typecheck and to the suite, and would put `as Date` back on the path
+      // that took delivery down for a day.
+      "queue watch: the row goes through the tested mapper, never an inline cast",
+      "return mapQueueHealthRow(",
+    ],
+    // ONE PER PROJECTED ALIAS, mirroring what section 0 does for the candidate
+    // read. Without these the list covered clauses only, and it PASSED while
+    // the statement grew three new columns this gate's copy did not have:
+    // section 16 went on executing a statement the product no longer issued,
+    // which is the failure a drift check exists to prevent. Measured, in this
+    // branch, not imagined.
+    ...[
+      "counts.serviceable_count AS serviceable_count",
+      "counts.undeliverable_count AS undeliverable_count",
+      "counts.behind_count AS behind_count",
+      "head.report_id AS head_report_id",
+      "head.behind_since_ms AS head_behind_since_ms",
+      "head.synced_at_ms AS head_synced_at_ms",
+      "oldest.report_id AS oldest_report_id",
+      "oldest.synced_at_ms AS oldest_synced_at_ms",
+    ].map((alias) => [`queue watch: projects ${alias}`, alias]),
   ]) {
     check(name, statement.includes(squash(fragment)));
   }
@@ -2842,8 +2916,18 @@ section("15. a report job recorded as failed may not hold a report");
   await q(`DELETE FROM projects WHERE id = $1`, [projectJ]);
 }
 
-// ------------------------------------------- 14. the queue watchdog's read
-section("14. the queue watchdog: what it counts, and what it refuses to count");
+// ------------------------------------------- 16. the queue watchdog's read
+//
+// SIXTEEN, not fourteen. It was written as a second "14." beside the orphan
+// sweep's, which the file header already refers to by number, so the gate
+// printed two of them.
+//
+// AND IT MUST STAY LAST. The setup below marks every pre-existing report in
+// sync so the population is exactly its own fixtures, which would flatten the
+// fixtures of any section appended after it. That is stated here rather than
+// left in a comment inside the block, where the next person appending a section
+// would not read it.
+section("16. the queue watchdog: what it counts, and what it refuses to count");
 {
   // A jobsite of its own, so nothing here leaks out.
   const projectQ = 9401;
@@ -2971,6 +3055,50 @@ section("14. the queue watchdog: what it counts, and what it refuses to count");
     `undeliverable=${row.undeliverable_count}`,
   );
 
+  // TWO CLAUSES IN THE TERMINAL COUNT WERE UNFALSIFIABLE, and a review found
+  // both. With no capped-and-in-sync row, deleting `behindOn` from that
+  // subquery changed nothing; with no capped-and-pre-epoch row, deleting the
+  // epoch clause changed nothing. Neither is hypothetical:
+  // `recordNothingToSend` leaves `permanent_failures` alone, so a project
+  // renamed back to its delivered name leaves exactly the first shape.
+  const projectR = 9402;
+  await q(`INSERT INTO projects (id, name) VALUES ($1, 'Queue Watch B')`, [
+    projectR,
+  ]);
+  await q(
+    `INSERT INTO reports (id, project_id, summary, overall_status, action_items_for_gc, revision, pdf_layout_version, updated_at)
+     VALUES (9416, $1, 's', 'NOT READY', '[]'::jsonb, 3, $2, ${DB_NOW} - interval '30 minutes')`,
+    [projectR, BUILD],
+  );
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, permanent_failures, updated_at)
+     VALUES (9416, 3, $1, 'Queue Watch B', ${MAX_PERMANENT}, ${DB_NOW})`,
+    [BUILD],
+  );
+  // Capped, and NOT behind. It must not be counted.
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9415`,
+  );
+  // Capped, behind, and BEFORE the epoch. It must not be counted either.
+  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0];
+  check(
+    "a capped report that is IN SYNC is not counted as undeliverable",
+    Number(withDecoys.undeliverable_count) === 1,
+    `undeliverable=${withDecoys.undeliverable_count}`,
+  );
+  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT])).rows[0];
+  check(
+    "and the pre-epoch capped report appears only once the epoch is moved back",
+    Number(widened.undeliverable_count) === 2,
+    `widened=${widened.undeliverable_count}`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = 0 WHERE report_id = 9415`,
+  );
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = 9416`);
+  await q(`DELETE FROM reports WHERE id = 9416`);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectR]);
+
   // A REPORT WITH NO SYNC ROW IS VISIBLE, ASKED THROUGH THE REAL STATEMENT.
   //
   // The first version of this check ran a query written inside the check
@@ -3020,6 +3148,11 @@ section("14. the queue watchdog: what it counts, and what it refuses to count");
       ),
     );
   }
+  // WHAT THIS LOOP CAN AND CANNOT PROVE. PGlite is one deterministic embedded
+  // backend, so repeating an identical query over unchanged data returns the
+  // same row whether or not the tiebreak is there. It catches a REVERSED
+  // tiebreak, which would hand back 9411. An ABSENT one is caught by 0b's
+  // fragment on the ordering line, not here.
   check(
     "two reports sharing one anchor resolve to the same head every time",
     heads.every((h) => h === heads[0]) && heads[0] === 9410,
@@ -3066,8 +3199,12 @@ section("14. the queue watchdog: what it counts, and what it refuses to count");
 // a bad refactor of the sections above would produce. The floor is deliberately
 // a floor rather than an exact count: an exact one is churn on every added
 // check, and what is being guarded against is zero, not drift.
+// A ZERO-GUARD, not a drift guard, and the distinction is worth stating: the
+// run does around 200 checks, so deleting one whole section would not trip
+// this. What it stops is the case the exit line could not see at all, a script
+// that reached the end having executed nothing.
 const MIN_CHECKS = 100;
-if (checksRun < MIN_CHECKS) {
+if (checksRun < MIN_CHECKS && failures === 0) {
   console.log(
     `\nSKIPPED: only ${checksRun} checks ran, expected at least ${MIN_CHECKS}. A gate that checked nothing is not a gate that passed.`,
   );

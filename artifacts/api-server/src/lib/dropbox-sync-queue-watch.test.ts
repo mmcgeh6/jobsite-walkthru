@@ -3,8 +3,11 @@ import {
   BACKOFF_CEILING_MS,
   QUEUE_CHECK_EVERY_INTERVALS,
   QUEUE_STALL_CHECKS,
+  QUEUE_OUTAGE_CHECKS,
   SYNC_TICK_MS,
   decideQueueHealth,
+  noteQueueCheckFailure,
+  QUEUE_CHECK_FAILURES_BEFORE_ALARM,
   freshQueueWatchState,
   type QueueWatchState,
 } from "./dropbox-sync-runner";
@@ -26,6 +29,10 @@ function reading(over: Partial<QueueHealthReading> = {}): QueueHealthReading {
   return {
     headReportId: null,
     headBehindSince: null,
+    headSyncedAt: null,
+    oldestReportId: null,
+    oldestSyncedAt: null,
+    behindCount: 0,
     serviceableCount: 0,
     undeliverableCount: 0,
     now: NOW,
@@ -70,12 +77,16 @@ describe("the stall rule", () => {
   });
 
   it("raises once the same report has held the head for the full run of checks", () => {
-    const { alarms } = run([stuck, stuck, stuck]);
+    // Driven off the constant, never a literal count. Raising
+    // QUEUE_STALL_CHECKS with a hardcoded three here would have left this test
+    // asserting the old behaviour under its own name.
+    const { alarms } = run(Array(QUEUE_STALL_CHECKS).fill(stuck));
 
-    expect(alarms[0]).toEqual([]);
-    expect(alarms[1]).toEqual([]);
-    expect(alarms[2]).toHaveLength(1);
-    expect(alarms[2]![0]!.jobType).toBe("dropbox_queue_not_draining");
+    for (const earlier of alarms.slice(0, -1)) {
+      expect(earlier).toEqual([]);
+    }
+    expect(alarms.at(-1)).toHaveLength(1);
+    expect(alarms.at(-1)![0]!.jobType).toBe("dropbox_queue_not_draining");
   });
 
   it("does not raise one check early", () => {
@@ -152,8 +163,8 @@ describe("the stall rule", () => {
     const alarm = alarms.flat()[0]!;
     expect(alarm.detail).toEqual({
       reportId: 7,
-      unchangedForChecks: QUEUE_STALL_CHECKS,
       serviceableCount: 4,
+      behindCount: 0,
       behindForMs: 42 * 60_000,
     });
     // The payload is a Sentry event and a log line, and `observability.ts` says
@@ -177,13 +188,185 @@ describe("the stall rule", () => {
   });
 });
 
+describe("a head that was delivered and came back is not a stalled head", () => {
+  it("does not alarm when the head is redelivered between readings", () => {
+    // The false positive an id-only comparison produces, and it is ordinary
+    // operation rather than an edge: a project manager editing one report has
+    // it delivered, edited, and delivered again, keeping its id throughout.
+    const delivered = (atMs: number) =>
+      reading({
+        headReportId: 7,
+        serviceableCount: 1,
+        headSyncedAt: new Date(atMs),
+      });
+
+    const { alarms } = run([
+      delivered(1_000),
+      delivered(2_000),
+      delivered(3_000),
+      delivered(4_000),
+      delivered(5_000),
+    ]);
+
+    expect(alarms.flat()).toEqual([]);
+  });
+
+  it("DOES alarm when the same head is never delivered, whatever its anchor does", () => {
+    // The failure the pair must still catch, and the reason the anchor is not
+    // the discriminator. A report looping through mark, nothing-to-send, mark
+    // presents a FRESH anchor on every reading while the client receives
+    // nothing. Comparing anchors would call that healthy for ever.
+    const looping = (anchorMs: number) =>
+      reading({
+        headReportId: 7,
+        serviceableCount: 1,
+        headBehindSince: new Date(anchorMs),
+        headSyncedAt: null,
+      });
+
+    const { alarms } = run(
+      Array.from({ length: QUEUE_STALL_CHECKS }, (_, i) =>
+        looping(NOW.getTime() - 60_000 + i * 1_000),
+      ),
+    );
+
+    expect(alarms.flat()).toHaveLength(1);
+    expect(alarms.flat()[0]!.jobType).toBe("dropbox_queue_not_draining");
+  });
+
+  it("treats a delivery as progress even when the report stays at the head", () => {
+    // Two readings stuck, then a delivery, then two more. The delivery resets
+    // the run, so the total never reaches the threshold.
+    const stuckAt = (syncedMs: number | null) =>
+      reading({
+        headReportId: 7,
+        serviceableCount: 1,
+        headSyncedAt: syncedMs === null ? null : new Date(syncedMs),
+      });
+
+    const { alarms } = run([
+      stuckAt(1_000),
+      stuckAt(1_000),
+      stuckAt(9_000),
+      stuckAt(9_000),
+    ]);
+
+    expect(alarms.flat()).toEqual([]);
+  });
+});
+
+describe("the outage rule, which the serviceable head cannot see", () => {
+  /**
+   * What a revoked token or a Dropbox outage actually looks like in the
+   * database: every report parked behind a backoff, so `sweeperMayServe`
+   * excludes all of them and the serviceable head is null. The first rule
+   * correctly reads that as an empty queue. Nothing else in the runner raises
+   * anything on the transient path.
+   */
+  const parked = reading({
+    headReportId: null,
+    serviceableCount: 0,
+    behindCount: 6,
+    oldestReportId: 11,
+    oldestSyncedAt: null,
+  });
+
+  it("stays quiet through a legitimate deep backoff", () => {
+    const { alarms } = run(Array(QUEUE_OUTAGE_CHECKS - 1).fill(parked));
+
+    expect(alarms.flat()).toEqual([]);
+  });
+
+  it("raises when nothing has been delivered across the whole window", () => {
+    const { alarms } = run(Array(QUEUE_OUTAGE_CHECKS).fill(parked));
+
+    expect(alarms.flat()).toHaveLength(1);
+    expect(alarms.flat()[0]!.jobType).toBe("dropbox_delivery_stopped");
+  });
+
+  it("says the queue is not empty even though nothing is serviceable", () => {
+    // The signature of this incident, and the reason both numbers are in the
+    // payload: six reports waiting, none of them serviceable. A reader seeing
+    // serviceableCount 0 alone would conclude there was nothing to do.
+    const { alarms } = run(Array(QUEUE_OUTAGE_CHECKS).fill(parked));
+
+    expect(alarms.flat()[0]!.detail).toEqual({
+      reportId: 11,
+      unchangedForChecks: QUEUE_OUTAGE_CHECKS,
+      behindCount: 6,
+      serviceableCount: 0,
+    });
+  });
+
+  it("stays quiet while deliveries keep landing, however slowly", () => {
+    // A delivery moves `synced_at` on the oldest report, and only a delivery
+    // can. A queue draining slowly therefore never reaches the run length,
+    // however long the backoffs between deliveries are: this drives twice the
+    // window with one delivery per reading.
+    const deliveringAt = (ms: number) => ({
+      ...parked,
+      oldestSyncedAt: new Date(ms),
+    });
+    const { alarms } = run(
+      Array.from({ length: QUEUE_OUTAGE_CHECKS * 2 }, (_, i) =>
+        deliveringAt(NOW.getTime() - i * 1_000),
+      ),
+    );
+
+    expect(alarms.flat()).toEqual([]);
+  });
+
+  it("raises again if delivery stops after having resumed", () => {
+    // The latch clears on progress, so a second outage is a second alarm. The
+    // first version of this test repeated ONE delivered reading and expected
+    // silence, which was wrong: a queue that delivered once and then stopped
+    // has stopped, and saying so is the whole job.
+    const { alarms } = run([
+      ...Array(QUEUE_OUTAGE_CHECKS).fill(parked),
+      { ...parked, oldestSyncedAt: new Date(NOW.getTime()) },
+      ...Array(QUEUE_OUTAGE_CHECKS).fill({
+        ...parked,
+        oldestSyncedAt: new Date(NOW.getTime()),
+      }),
+    ]);
+
+    expect(alarms.flat()).toHaveLength(2);
+  });
+
+  it("is independent of the stall rule, which cannot see this at all", () => {
+    // The whole point. In this reading the serviceable head is null, so the
+    // stall rule reads a healthy empty queue and says nothing. If a future
+    // change made the stall rule fire here instead, this asserts which alarm
+    // carries the outage.
+    const { alarms } = run(Array(QUEUE_OUTAGE_CHECKS).fill(parked));
+
+    expect(alarms.flat().map((a) => a.jobType)).toEqual([
+      "dropbox_delivery_stopped",
+    ]);
+  });
+
+  it("its window clears the longest legitimate gap between deliveries", () => {
+    // A RELATIONSHIP against the constant that actually bounds it. Over the
+    // unfiltered population the gap to beat is not the ceiling but the backoff:
+    // a single report can legitimately wait BACKOFF_CEILING_MS before its next
+    // attempt, and one more tick before anyone notices it succeeded.
+    const windowMs =
+      QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * (QUEUE_OUTAGE_CHECKS - 1);
+
+    expect(windowMs).toBeGreaterThan(BACKOFF_CEILING_MS + SYNC_TICK_MS);
+  });
+});
+
 describe("the terminal rule", () => {
   it("raises as soon as one report is past the cap, with no threshold to wait out", () => {
     const { alarms } = run([reading({ undeliverableCount: 1 })]);
 
     expect(alarms[0]).toHaveLength(1);
     expect(alarms[0]![0]!.jobType).toBe("dropbox_undeliverable");
-    expect(alarms[0]![0]!.detail).toEqual({ undeliverableCount: 1 });
+    expect(alarms[0]![0]!.detail).toEqual({
+      undeliverableCount: 1,
+      newlyUndeliverable: 1,
+    });
   });
 
   it("raises once, not once per check", () => {
@@ -192,10 +375,38 @@ describe("the terminal rule", () => {
     expect(alarms.flat()).toHaveLength(1);
   });
 
-  it("re-arms only when the count returns to zero", () => {
+  it("speaks again when a SECOND report joins the first", () => {
+    // The hole a boolean latch leaves, found by cross-model review. Once one
+    // report is dead-lettered, every later one is silent until somebody clears
+    // the first. These are client deliverables that will never arrive.
     const { alarms } = run([
       reading({ undeliverableCount: 1 }),
+      reading({ undeliverableCount: 1 }),
       reading({ undeliverableCount: 3 }),
+    ]);
+
+    expect(alarms.flat()).toHaveLength(2);
+    expect(alarms.flat()[1]!.detail).toEqual({
+      undeliverableCount: 3,
+      newlyUndeliverable: 2,
+    });
+  });
+
+  it("re-arms at the lower mark after a partial repair, not only at zero", () => {
+    const { alarms } = run([
+      reading({ undeliverableCount: 3 }),
+      reading({ undeliverableCount: 1 }),
+      reading({ undeliverableCount: 2 }),
+    ]);
+
+    // Three, then quiet on the way down, then the rise from one to two speaks.
+    expect(alarms.flat()).toHaveLength(2);
+    expect(alarms.flat()[1]!.detail.newlyUndeliverable).toBe(1);
+  });
+
+  it("re-arms fully once the count returns to zero", () => {
+    const { alarms } = run([
+      reading({ undeliverableCount: 1 }),
       reading({ undeliverableCount: 0 }),
       reading({ undeliverableCount: 1 }),
     ]);
@@ -245,32 +456,76 @@ describe("the cadence is bounded by the constants that actually bound it", () =>
     // A report edited continuously is forced eligible by the ceiling and taken
     // by the sweeper inside it. If the watchdog could conclude "stalled" in
     // less time than that, it would raise on the ceiling doing its job.
+    // MINUS ONE. N readings are separated by N-1 gaps, and the first version of
+    // this multiplied by N: three readings five minutes apart span ten minutes,
+    // which is the ceiling exactly rather than more than it. The assertion
+    // claimed a margin that did not exist, which is worse than no assertion,
+    // because it reads as a derivation. Found by cross-model review.
     const windowMs =
-      QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * QUEUE_STALL_CHECKS;
+      QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * (QUEUE_STALL_CHECKS - 1);
 
-    expect(windowMs).toBeGreaterThan(SYNC_CEILING_MS);
+    // PLUS ONE TICK, because eligibility is not delivery: the ceiling makes a
+    // report eligible at `behind_since + CEILING` and the sweeper takes it on
+    // the first tick at or after that. Asserting only against the ceiling
+    // leaves a thirty second window in which a report the sweeper is about to
+    // serve can be called stalled.
+    expect(windowMs).toBeGreaterThan(SYNC_CEILING_MS + SYNC_TICK_MS);
+  });
+});
+
+describe("noteQueueCheckFailure", () => {
+  const run = (times: number) => {
+    let state = freshQueueWatchState();
+    const reports: boolean[] = [];
+    for (let i = 0; i < times; i += 1) {
+      const step = noteQueueCheckFailure(state);
+      state = step.next;
+      reports.push(step.report);
+    }
+    return { state, reports };
+  };
+
+  it("says nothing until the run reaches the threshold", () => {
+    // The assertion the poller test could not make. Driven only through
+    // wall-clock timing, setting the constant to 1 still produced exactly one
+    // alarm, so nothing separated "after three consecutive failures" from "on
+    // the first one": a deploy blip and a real outage looked identical.
+    const { reports } = run(QUEUE_CHECK_FAILURES_BEFORE_ALARM - 1);
+
+    expect(reports).toEqual(
+      Array(QUEUE_CHECK_FAILURES_BEFORE_ALARM - 1).fill(false),
+    );
   });
 
-  it("does not depend on the backoff ladder, which is why no age is used", () => {
-    // Stated as an assertion so the reasoning cannot quietly stop being true.
-    // `sweeperMayServe` excludes a report inside its backoff, so time spent
-    // waiting correctly is never counted towards a stall. Were it counted, this
-    // window would have to exceed a ladder that has no bound at all: the curve
-    // reaches BACKOFF_CEILING_MS and stays there, with nothing capping the
-    // number of transient failures, and the permanent ladder adds
-    // 5+10+15+20 minutes on top before a row even reaches the cap.
-    const unboundedLadderMs =
-      BACKOFF_CEILING_MS * 4 +
-      5 *
-        60_000 *
-        ((MAX_PERMANENT_SYNC_FAILURES * (MAX_PERMANENT_SYNC_FAILURES + 1)) / 2);
-    const windowMs =
-      QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * QUEUE_STALL_CHECKS;
+  it("says it once, on the reading that reaches the threshold", () => {
+    const { reports } = run(QUEUE_CHECK_FAILURES_BEFORE_ALARM);
 
-    // The window is deliberately FAR SHORTER than any legitimate wait. That is
-    // only safe because waits are excluded from the population rather than
-    // waited out, and this asserts the two facts are inconsistent unless that
-    // exclusion holds.
-    expect(windowMs).toBeLessThan(unboundedLadderMs);
+    expect(reports.filter(Boolean)).toHaveLength(1);
+    expect(reports.at(-1)).toBe(true);
+  });
+
+  it("does not repeat while the reads keep failing", () => {
+    const { reports } = run(QUEUE_CHECK_FAILURES_BEFORE_ALARM + 5);
+
+    expect(reports.filter(Boolean)).toHaveLength(1);
+  });
+
+  it("keeps counting past the threshold, so the log line stays truthful", () => {
+    // `>=` with a latch rather than an equality. With `===`, a counter carried
+    // past the threshold by a throw in the log line could never match again.
+    const { state } = run(QUEUE_CHECK_FAILURES_BEFORE_ALARM + 2);
+
+    expect(state.consecutiveFailures).toBe(
+      QUEUE_CHECK_FAILURES_BEFORE_ALARM + 2,
+    );
+  });
+
+  it("re-arms after a reading that worked", () => {
+    let { state } = run(QUEUE_CHECK_FAILURES_BEFORE_ALARM);
+    state = decideQueueHealth(reading(), state).next;
+
+    expect(state.consecutiveFailures).toBe(0);
+    expect(state.checkFailureReported).toBe(false);
+    expect(noteQueueCheckFailure(state).report).toBe(false);
   });
 });

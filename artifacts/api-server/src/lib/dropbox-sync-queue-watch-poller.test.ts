@@ -34,7 +34,12 @@ import type {
   QueueHealthReading,
 } from "./dropbox-sync-store";
 
-const INTERVAL_MS = 5;
+// NOT 5. Nine tests here run on a real `setInterval`, and this repo has already
+// recorded a different test timing out on each run of the root `pnpm run test`
+// in whichever package lost the CPU race. A 5ms interval coalescing to ~15ms
+// leaves too few fires inside the windows below, turning a WORKING watchdog
+// red. Every window is derived from this so raising it stays consistent.
+const INTERVAL_MS = 20;
 /** One full run of readings that concludes "stalled", plus slack for the loop. */
 const WINDOW_MS =
   INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * (QUEUE_STALL_CHECKS + 1) + 60;
@@ -45,6 +50,10 @@ function healthy(): QueueHealthReading {
   return {
     headReportId: null,
     headBehindSince: null,
+    headSyncedAt: null,
+    oldestReportId: null,
+    oldestSyncedAt: null,
+    behindCount: 0,
     serviceableCount: 0,
     undeliverableCount: 0,
     now: NOW,
@@ -160,6 +169,25 @@ describe("the watchdog runs even while the sweeper is wedged", () => {
   });
 });
 
+describe("what the read is asked", () => {
+  it("passes the configured epoch, not a fresh Date", () => {
+    // Unasserted, the read still compiles with `new Date(0)` in place of the
+    // epoch and every test here stays green. In production that widens the
+    // population to every report ever written: the oldest pre-launch report
+    // becomes a permanent head and the alarm never stops. The gate has a
+    // fixture for the same clause for the same reason.
+    const { deps } = makeDeps({});
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    return wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS + 60).then(() => {
+      stop();
+      expect(deps.store.readQueueHealth).toHaveBeenCalledWith(
+        deps.config.syncEpoch,
+      );
+    });
+  });
+});
+
 describe("cadence", () => {
   it("reads on its own interval, not on every fire", async () => {
     const { deps, reads } = makeDeps({});
@@ -201,6 +229,60 @@ describe("at most one read in flight", () => {
     release(healthy());
 
     expect(started).toBe(1);
+  });
+});
+
+describe("what reaches the transport", () => {
+  it("logs the detail object as pino's merge object and the message second", () => {
+    // Swapping the two arguments is silent: pino would log the message string
+    // as the merge object and drop every field. Nothing else in this file reads
+    // `logger.error`'s arguments, so the whole payload was unasserted at the
+    // point it actually leaves the process.
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { deps } = makeDeps({
+      holdTick: held,
+      readQueueHealth: async () => stalled(),
+    });
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    return wait(WINDOW_MS).then(() => {
+      stop();
+      release();
+
+      const ours = error.mock.calls.filter(
+        (c) => typeof c[1] === "string" && c[1].includes("has not moved"),
+      );
+      expect(ours).toHaveLength(1);
+      expect(ours[0]![0]).toMatchObject({ reportId: 7 });
+      // And every value in it is a number: no jobsite name, no Dropbox path,
+      // no stored error body can reach a log line or a Sentry event.
+      for (const value of Object.values(
+        ours[0]![0] as Record<string, unknown>,
+      )) {
+        expect(typeof value).toBe("number");
+      }
+    });
+  });
+
+  it("passes the job type as the second argument to the capture", () => {
+    // Everything in this file counts by `c[1]`. If the runner ever passed the
+    // type positionally differently, every count here would silently read zero
+    // and every assertion would still pass.
+    const { deps } = makeDeps({ readQueueHealth: async () => stalled() });
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    return wait(WINDOW_MS).then(() => {
+      stop();
+      const call = captureJobError.mock.calls.find(
+        (c) => c[1] === "dropbox_queue_not_draining",
+      );
+      expect(call).toBeDefined();
+      expect(call![0]).toBeInstanceOf(Error);
+      expect((call![0] as Error).message).toContain("has not moved");
+    });
   });
 });
 
@@ -291,11 +373,70 @@ describe("the watchdog's own failures", () => {
 });
 
 describe("shutdown", () => {
+  it("a read that REJECTS after the poller stops raises nothing either", () => {
+    // Only the resolve arm's fence had a test. Without the same guard on the
+    // catch arm, a read rejecting after `stop()` still advances the failure
+    // counter and can emit `dropbox_queue_check_failed` from a dead poller.
+    let fail: (err: Error) => void = () => {};
+    const pending = new Promise<QueueHealthReading>((_, reject) => {
+      fail = reject;
+    });
+    const { deps } = makeDeps({ readQueueHealth: () => pending });
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    return wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS + 60).then(() => {
+      stop();
+      captureJobError.mockClear();
+      const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+      fail(new Error("database went away"));
+      return wait(40).then(() => {
+        expect(countOf("dropbox_queue_check_failed")).toBe(0);
+        expect(warn).not.toHaveBeenCalled();
+      });
+    });
+  });
+});
+
+describe("nothing escapes as an unhandled rejection", () => {
+  it("stays clean even when the failure handling itself throws", () => {
+    // The stated reason the chain ends in a bare catch. Asserting only that
+    // reads continue does not test it: the `finally` alone delivers that. An
+    // unhandled rejection is what Node can be configured to treat as fatal,
+    // and it would take the API down over a monitoring read.
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown) => seen.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const { deps } = makeDeps({
+      readQueueHealth: async () => {
+        throw new Error("database went away");
+      },
+    });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {
+      throw new Error("the logger is broken too");
+    });
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    return wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * 3 + 80).then(() => {
+      stop();
+      warn.mockRestore();
+      process.off("unhandledRejection", onUnhandled);
+
+      expect(seen).toEqual([]);
+    });
+  });
+});
+
+describe("shutdown (fence)", () => {
   it("a read still in flight when the poller stops cannot raise afterwards", async () => {
     // `pg` cannot cancel a query, so an in-flight read cannot be stopped. It is
-    // made unable to WRITE instead. Without the fence, a reading started by a
-    // stopped poller lands afterwards and stamps a latch that a newly started
-    // poller then reads as "already reported", suppressing a real alarm.
+    // made unable to WRITE instead.
+    //
+    // WHAT IT ACTUALLY BUYS, corrected after review: not protection of a NEW
+    // poller's latch, which is impossible anyway because every poller holds its
+    // own closure state and cannot see the old one's. What it buys is that a
+    // stopped poller emits no log line and no Sentry event, which is what this
+    // test asserts.
     let release: (value: QueueHealthReading) => void = () => {};
     const pending = new Promise<QueueHealthReading>((resolve) => {
       release = resolve;

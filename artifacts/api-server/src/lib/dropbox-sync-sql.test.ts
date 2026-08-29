@@ -292,10 +292,14 @@ describe("undeliverable", () => {
     expect(terminal).not.toContain("retry_after");
   });
 
-  it("agrees with the cap the schema and the writer both use", () => {
-    // A RELATIONSHIP, not two literals. `deadLetter` writes exactly this value
-    // into the column, so a fragment carrying a different one would classify a
-    // freshly dead-lettered report as still serviceable.
+  it("uses the same cap the two fragments share", () => {
+    // Renamed after review. The old name promised agreement with `deadLetter`,
+    // which writes the column this reads, and asserted nothing of the sort:
+    // both fragments read one import in one file, so they can only differ if
+    // somebody types a literal. Changing `deadLetter` to write the cap minus
+    // one left it green. What it really pins is the literal, which is worth
+    // keeping under an honest name; `deadLetter`'s own value is executed by the
+    // SQL gate, which is the only place it can be.
     expect(render(undeliverable(sql.raw("s"))).params).toEqual(
       render(sweeperMayServe(sql.raw("s"))).params,
     );

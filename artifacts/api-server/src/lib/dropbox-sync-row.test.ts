@@ -398,6 +398,10 @@ describe("mapQueueHealthRow", () => {
   const row = () => ({
     head_report_id: "7",
     head_behind_since_ms: "1787900000000.123",
+    head_synced_at_ms: "1787800000000.500",
+    oldest_report_id: "7",
+    oldest_synced_at_ms: "1787800000000.500",
+    behind_count: "6",
     serviceable_count: "4",
     undeliverable_count: "0",
     now_ms: "1787900600000.456",
@@ -414,6 +418,20 @@ describe("mapQueueHealthRow", () => {
     expect(mapped.serviceableCount).toBe(4);
     expect(typeof mapped.serviceableCount).toBe("number");
     expect(mapped.undeliverableCount).toBe(0);
+  });
+
+  it("converts the id and the anchor to the values the alarm will report", () => {
+    // The converted VALUES, not only their null-preservation. `head_report_id`
+    // is typed `number` on the alarm payload and arrives as driver text, and
+    // the anchor becomes the operator-facing duration. Asserting only that a
+    // null stays null leaves `as number` and `as Date` both alive.
+    const mapped = mapQueueHealthRow(row());
+
+    expect(mapped.headReportId).toBe(7);
+    expect(typeof mapped.headReportId).toBe("number");
+    expect(mapped.headBehindSince?.getTime()).toBe(1787900000000);
+    expect(mapped.headSyncedAt?.getTime()).toBe(1787800000000);
+    expect(mapped.behindCount).toBe(6);
   });
 
   it("converts the clock, fraction and all", () => {
@@ -459,6 +477,10 @@ describe("mapQueueHealthRow", () => {
     for (const column of [
       "head_report_id",
       "head_behind_since_ms",
+      "head_synced_at_ms",
+      "oldest_report_id",
+      "oldest_synced_at_ms",
+      "behind_count",
       "serviceable_count",
       "undeliverable_count",
       "now_ms",

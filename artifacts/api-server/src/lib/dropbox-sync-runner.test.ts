@@ -196,6 +196,10 @@ function makeHarness(
         options.queueHealth ?? {
           headReportId: null,
           headBehindSince: null,
+          headSyncedAt: null,
+          oldestReportId: null,
+          oldestSyncedAt: null,
+          behindCount: 0,
           serviceableCount: 0,
           undeliverableCount: 0,
           now: options.now ?? t(BASE + SYNC_QUIET_PERIOD_MS + 1),

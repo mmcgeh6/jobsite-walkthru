@@ -206,7 +206,36 @@ export interface QueueHealthReading {
    * with a null anchor until the next tick re-stamps it.
    */
   headBehindSince: Date | null;
-  /** How many reports the sweeper could serve right now. Queue depth. */
+  /**
+   * When the head was last actually DELIVERED, or null if it never has been.
+   *
+   * Half of the head's identity, and the half a review had to find. The id
+   * alone is not enough: a report delivered between two readings and edited
+   * again keeps its id, so an id-only comparison calls a queue that IS
+   * delivering a stalled one. That is not an edge case here, it is the ordinary
+   * shape of one project manager working one report.
+   *
+   * The anchor is not the answer either, and that is the trap. `behind_since`
+   * moves in the healthy case AND the failing one: `recordNothingToSend` clears
+   * it and the next tick's marking statement re-stamps it, so a report looping
+   * through mark, nothing-to-send, mark presents a fresh anchor on every
+   * reading while the client receives nothing. Comparing anchors would make
+   * that report permanently invisible.
+   *
+   * `synced_at` is written by `recordSuccess` and by nothing else, so it moves
+   * only when the client actually received something.
+   */
+  headSyncedAt: Date | null;
+  /**
+   * How many reports the sweeper could serve. Queue depth.
+   *
+   * Very slightly WIDER than `listCandidates` returns, for one tick: this read
+   * LEFT JOINs the sync row so a report that has none is visible, and the
+   * candidate read joins from the sync rows and cannot see one.
+   * `markReportsBehind` creates the missing row on the next tick and the two
+   * agree again. Said out loud because "could serve" is not exactly true for
+   * that one report.
+   */
   serviceableCount: number;
   /**
    * How many are at the permanent cap. Terminal: nothing in the sweeper moves a
@@ -214,6 +243,29 @@ export interface QueueHealthReading {
    * without someone intervening.
    */
   undeliverableCount: number;
+  /**
+   * The head of the WHOLE behind population: backoffs, leases and dead letters
+   * included. Usually the same report as `headReportId`, differing exactly when
+   * everything serviceable has drained or been parked.
+   *
+   * IT EXISTS BECAUSE THE SERVICEABLE HEAD IS BLIND TO THE LIKELIEST INCIDENT.
+   * A revoked token or a Dropbox outage is classified TRANSIENT, the transient
+   * path raises no Sentry event anywhere in the runner, and the backoff climbs
+   * to a thirty minute ceiling with no cap on attempts. Every report is then
+   * parked, `sweeperMayServe` excludes all of them, and the serviceable head
+   * reads null: a healthy empty queue, reported in the middle of a total
+   * delivery outage. Found by review and verified against the classifier.
+   *
+   * Over this population only a real delivery moves the head, so a head that
+   * does not change for a long time means nothing has reached the client at
+   * all. It needs a much longer window than the serviceable one, because a
+   * legitimate deep backoff can be half an hour wide.
+   */
+  oldestReportId: number | null;
+  /** When THAT report was last delivered. Same pairing, same reason. */
+  oldestSyncedAt: Date | null;
+  /** Everything behind, parked included. Context on both alarms. */
+  behindCount: number;
   /** `now()` as the DATABASE saw it, in the same statement. Same rule as the
    * candidate batch: the timestamps being compared were written by that clock,
    * so measuring them against this process's would fold container skew in. */
@@ -433,8 +485,7 @@ async function listCandidates(
       JOIN projects p ON p.id = r.project_id
      WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')
-       AND s.permanent_failures < ${MAX_PERMANENT_SYNC_FAILURES}
-       AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
+       AND ${sweeperMayServe(sql.raw("s"))}
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
      LIMIT ${limit}
   `);
@@ -989,37 +1040,55 @@ async function clearDeepTransientBackoff(
  * no other signal anywhere.
  */
 async function readQueueHealth(epoch: Date): Promise<QueueHealthReading> {
-  const behind = reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"));
   const inScope = sql`
       FROM reports r
       JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${behind}
+     WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}
        AND r.updated_at >= (${epoch}::timestamptz AT TIME ZONE 'UTC')`;
 
   const result = await db.execute(sql`
-    SELECT head.report_id                        AS head_report_id,
+    SELECT counts.serviceable_count              AS serviceable_count,
+           counts.undeliverable_count            AS undeliverable_count,
+           counts.behind_count                   AS behind_count,
+           head.report_id                        AS head_report_id,
            head.behind_since_ms                  AS head_behind_since_ms,
-           (SELECT count(*) ${inScope}
-              AND ${sweeperMayServe(sql.raw("s"))}) AS serviceable_count,
-           (SELECT count(*) ${inScope}
-              AND ${undeliverable(sql.raw("s"))})   AS undeliverable_count,
+           head.synced_at_ms                     AS head_synced_at_ms,
+           oldest.report_id                      AS oldest_report_id,
+           oldest.synced_at_ms                   AS oldest_synced_at_ms,
            ${DB_NOW_EPOCH_MS}                    AS now_ms
       FROM (SELECT 1) AS one
       LEFT JOIN LATERAL (
-        SELECT r.id                                    AS report_id,
-               ${epochMs(sql.raw("s.behind_since"))}   AS behind_since_ms
+        SELECT count(*) FILTER (WHERE ${sweeperMayServe(sql.raw("s"))})
+                 AS serviceable_count,
+               count(*) FILTER (WHERE ${undeliverable(sql.raw("s"))})
+                 AS undeliverable_count,
+               count(*) AS behind_count
+          ${inScope}
+      ) AS counts ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                                  AS report_id,
+               ${epochMs(sql.raw("s.behind_since"))} AS behind_since_ms,
+               ${epochMs(sql.raw("s.synced_at"))}    AS synced_at_ms
           ${inScope}
            AND ${sweeperMayServe(sql.raw("s"))}
          ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
          LIMIT 1
       ) AS head ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id                               AS report_id,
+               ${epochMs(sql.raw("s.synced_at"))} AS synced_at_ms
+          ${inScope}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS oldest ON true
   `);
 
   // One row by construction, so this index is safe in a way the candidate
   // read's is not. Mapped next door rather than here for the reason at the top
   // of this file: nothing under `pnpm run test` can import this module, so a
-  // conversion written inline is a conversion no assertion reaches.
+  // conversion written inline is a conversion no assertion reaches, and putting
+  // `as Date` back into one is what took delivery down for a day.
   return mapQueueHealthRow((result.rows as Array<Record<string, unknown>>)[0]);
 }
 

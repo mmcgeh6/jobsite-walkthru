@@ -336,6 +336,22 @@ export function mapQueueHealthRow(
       row["head_behind_since_ms"],
       "head_behind_since_ms",
     ),
+    // Null for a report never delivered, which is an ordinary state and not an
+    // error. Same split as the anchor: `undefined` still throws, because that
+    // means the alias was dropped from the statement.
+    headSyncedAt: nullableInstantFromEpochMs(
+      row["head_synced_at_ms"],
+      "head_synced_at_ms",
+    ),
+    oldestReportId: nullableWholeNumber(
+      row["oldest_report_id"],
+      "oldest_report_id",
+    ),
+    oldestSyncedAt: nullableInstantFromEpochMs(
+      row["oldest_synced_at_ms"],
+      "oldest_synced_at_ms",
+    ),
+    behindCount: wholeNumber(row["behind_count"], "behind_count"),
     serviceableCount: wholeNumber(
       row["serviceable_count"],
       "serviceable_count",

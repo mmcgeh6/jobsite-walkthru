@@ -237,8 +237,15 @@ export const QUEUE_CHECK_EVERY_INTERVALS = 10;
  * THE INVARIANT THAT SIZES THIS, asserted in the tests rather than left as
  * arithmetic in a comment:
  *
- *   QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * QUEUE_STALL_CHECKS
+ *   QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * (QUEUE_STALL_CHECKS - 1)
  *     > SYNC_CEILING_MS
+ *
+ * MINUS ONE, and the first version of this got it wrong in the direction that
+ * matters. N readings are separated by N-1 gaps, so three readings five minutes
+ * apart span TEN minutes, not fifteen: exactly the ceiling, not above it. A
+ * report first seen immediately before the first reading could then alarm while
+ * its ceiling had not elapsed, which is an alarm on a report the sweeper was
+ * about to serve. Found by cross-model review.
  *
  * 10 * 30s * 3 = 15 minutes against a 10 minute ceiling. A report sitting out
  * its quiet period or riding the ceiling to its first attempt cannot be
@@ -247,7 +254,7 @@ export const QUEUE_CHECK_EVERY_INTERVALS = 10;
  * actually bound it, so raising the ceiling or slowing the tick goes red rather
  * than quietly turning this into noise.
  */
-export const QUEUE_STALL_CHECKS = 3;
+export const QUEUE_STALL_CHECKS = 4;
 
 /**
  * How many consecutive failed readings before the watchdog reports ITSELF.
@@ -258,6 +265,33 @@ export const QUEUE_STALL_CHECKS = 3;
  * silence at the worst moment.
  */
 export const QUEUE_CHECK_FAILURES_BEFORE_ALARM = 3;
+
+/**
+ * How many consecutive readings must show the same report at the head of the
+ * WHOLE behind population, parked reports included, before delivery is called
+ * stopped.
+ *
+ * A SECOND, SLOWER ALARM, because the first one is structurally blind to the
+ * incident most likely to happen. A revoked token or a Dropbox outage is
+ * classified transient by `classifyUploadError`, the transient path raises no
+ * Sentry event at all, and `transientBackoffMs` parks every report for up to
+ * thirty minutes at a time with no cap on attempts. `sweeperMayServe` then
+ * excludes the entire queue and the serviceable head reads null, which the
+ * first rule correctly calls an empty queue. Nothing anywhere would say the
+ * client had stopped receiving documents. Found by review.
+ *
+ * Over the unfiltered population only a real delivery moves the head, so the
+ * window has to clear the longest legitimate gap BETWEEN deliveries rather than
+ * the ceiling. That gap is `BACKOFF_CEILING_MS` plus a tick to notice:
+ *
+ *   QUEUE_CHECK_EVERY_INTERVALS * SYNC_TICK_MS * (QUEUE_OUTAGE_CHECKS - 1)
+ *     > BACKOFF_CEILING_MS + SYNC_TICK_MS
+ *
+ * 10 * 30s * 8 = 40 minutes against 30 minutes and a half. A single report
+ * riding the ceiling of the backoff curve and then succeeding moves the head
+ * inside that window; one that keeps failing does not, and that is the outage.
+ */
+export const QUEUE_OUTAGE_CHECKS = 9;
 
 /**
  * What the watchdog carries across readings. All of it lives in the poller's
@@ -271,29 +305,55 @@ export const QUEUE_CHECK_FAILURES_BEFORE_ALARM = 3;
 export interface QueueWatchState {
   /** The head at the previous reading, for comparison. */
   lastHeadReportId: number | null;
+  /**
+   * And when that head had last been delivered. The pair is the identity, not
+   * the id: see `QueueHealthReading.headSyncedAt` for why neither the id alone
+   * nor the anchor alone can tell a stalled queue from a moving one.
+   */
+  lastHeadSyncedAtMs: number | null;
   /** How many consecutive readings have shown that same head. */
   sameHeadFor: number;
   /** Latched, so a sustained stall is one alarm rather than one per reading. */
   stallReported: boolean;
-  /** Latched separately: the two states are independent and can overlap. */
-  undeliverableReported: boolean;
+  /** The head of the unfiltered population, and when it was last delivered. */
+  lastOldestReportId: number | null;
+  lastOldestSyncedAtMs: number | null;
+  sameOldestFor: number;
+  /** Latched separately: an outage and a starved report are different faults. */
+  outageReported: boolean;
+  /**
+   * The highest terminal count already reported. A COUNT rather than a flag, so
+   * a second report joining the first is still heard.
+   */
+  undeliverableReported: number;
   /** Consecutive failed reads, for the watchdog's own alarm. */
   consecutiveFailures: number;
+  /** Latched, so a sustained inability to read is one alarm rather than one per check. */
+  checkFailureReported: boolean;
 }
 
 export function freshQueueWatchState(): QueueWatchState {
   return {
     lastHeadReportId: null,
+    lastHeadSyncedAtMs: null,
     sameHeadFor: 0,
     stallReported: false,
-    undeliverableReported: false,
+    lastOldestReportId: null,
+    lastOldestSyncedAtMs: null,
+    sameOldestFor: 0,
+    outageReported: false,
+    undeliverableReported: 0,
     consecutiveFailures: 0,
+    checkFailureReported: false,
   };
 }
 
 /** What one reading decided. Empty when there is nothing to say. */
 export interface QueueAlarm {
-  jobType: "dropbox_queue_not_draining" | "dropbox_undeliverable";
+  jobType:
+    | "dropbox_queue_not_draining"
+    | "dropbox_delivery_stopped"
+    | "dropbox_undeliverable";
   message: string;
   /** Ids, counts and durations only. Never a name, a path or an error body. */
   detail: Record<string, number>;
@@ -321,9 +381,20 @@ export function decideQueueHealth(
   state: QueueWatchState,
 ): { next: QueueWatchState; alarms: QueueAlarm[] } {
   const alarms: QueueAlarm[] = [];
+  const syncedAtMs =
+    reading.headSyncedAt === null ? null : reading.headSyncedAt.getTime();
+  // THE PAIR, not the id. A report delivered between two readings and edited
+  // again keeps its id, and calling that a stalled head would raise on a queue
+  // that moved. `synced_at` is written only by a real delivery, so it is what
+  // separates "this report has not moved" from "this report moved and came
+  // back". The anchor cannot do it: `recordNothingToSend` clears it and the
+  // next tick re-stamps it, so a report looping through that path presents a
+  // fresh anchor every reading and would go permanently unreported, which is
+  // the failure this watchdog is for.
   const sameHeadFor =
     reading.headReportId !== null &&
-    reading.headReportId === state.lastHeadReportId
+    reading.headReportId === state.lastHeadReportId &&
+    syncedAtMs === state.lastHeadSyncedAtMs
       ? state.sameHeadFor + 1
       : 1;
 
@@ -343,15 +414,20 @@ export function decideQueueHealth(
       jobType: "dropbox_queue_not_draining",
       message:
         "the Dropbox queue has not moved: the same report has been at its head across every recent check",
+      // NO `unchangedForChecks` HERE. It was written, and a review showed it
+      // can only ever equal the threshold: the latch clears only after the run
+      // resets, so the alarm always fires on the first reading that crosses. A
+      // field that reports the same number for a queue stuck fifteen minutes
+      // and one stuck ten hours is worse than absent, because an operator reads
+      // it as duration.
       detail: {
         // Non-null whenever `stalled` is true: `sameHeadFor` cannot reach the
         // run length on a null head, because a null head resets it.
         reportId: reading.headReportId as number,
-        unchangedForChecks: sameHeadFor,
-        // Depth, so a reader can tell one stuck report from a backlog that is
-        // draining past it. A drain changes the head, so depth alone never
-        // raises this; it is here to shorten the diagnosis, not to decide.
+        // Depth, so a reader can tell one stuck report from a backlog draining
+        // past it. A drain changes the head, so depth alone never raises this.
         serviceableCount: reading.serviceableCount,
+        behindCount: reading.behindCount,
         behindForMs:
           reading.headBehindSince === null
             ? -1
@@ -368,29 +444,116 @@ export function decideQueueHealth(
   // tidy either. `syncOne` dead-letters an oversized PDF with a `logger.error`
   // and NO `captureJobError`, so that report leaves the queue for ever with
   // nothing reaching Sentry. This is the only thing that reports it.
+  // NOTHING HAS REACHED THE CLIENT AT ALL. Measured over the unfiltered
+  // population, so a queue entirely parked behind backoffs, which is what a
+  // revoked token or a Dropbox outage looks like, is visible here and nowhere
+  // else. The window is long because a legitimate deep backoff is half an hour
+  // wide; see QUEUE_OUTAGE_CHECKS.
+  const oldestSyncedAtMs =
+    reading.oldestSyncedAt === null ? null : reading.oldestSyncedAt.getTime();
+  const sameOldestFor =
+    reading.oldestReportId !== null &&
+    reading.oldestReportId === state.lastOldestReportId &&
+    oldestSyncedAtMs === state.lastOldestSyncedAtMs
+      ? state.sameOldestFor + 1
+      : 1;
+  const stopped = sameOldestFor >= QUEUE_OUTAGE_CHECKS;
+  let outageReported = state.outageReported;
+  if (stopped && !outageReported) {
+    outageReported = true;
+    alarms.push({
+      jobType: "dropbox_delivery_stopped",
+      message:
+        "nothing has reached the client's Dropbox for a long time; the oldest undelivered report has not changed across every recent check",
+      detail: {
+        reportId: reading.oldestReportId as number,
+        unchangedForChecks: sameOldestFor,
+        behindCount: reading.behindCount,
+        // Zero here beside a positive behind count is the signature of the
+        // outage this alarm exists for: everything is parked, so the sweeper
+        // sees nothing to do while nothing is being delivered.
+        serviceableCount: reading.serviceableCount,
+      },
+    });
+  } else if (!stopped) {
+    outageReported = false;
+  }
+
+  //
+  // LATCHED ON THE COUNT, NOT ON A BOOLEAN. A boolean re-arms only at zero, so
+  // once one report is dead-lettered every LATER one is silent until somebody
+  // clears the first: report B could join A and nobody would hear. Latching on
+  // the count means a rise always speaks, and a steady state still says it once.
   let undeliverableReported = state.undeliverableReported;
-  if (reading.undeliverableCount > 0 && !undeliverableReported) {
-    undeliverableReported = true;
+  if (reading.undeliverableCount > undeliverableReported) {
     alarms.push({
       jobType: "dropbox_undeliverable",
       message:
         "reports are at the permanent Dropbox failure cap and will not be retried; the client will not receive them",
-      detail: { undeliverableCount: reading.undeliverableCount },
+      detail: {
+        undeliverableCount: reading.undeliverableCount,
+        newlyUndeliverable: reading.undeliverableCount - undeliverableReported,
+      },
     });
-  } else if (reading.undeliverableCount === 0) {
-    undeliverableReported = false;
+    undeliverableReported = reading.undeliverableCount;
+  } else if (reading.undeliverableCount < undeliverableReported) {
+    // Fell back, so re-arm at the lower mark rather than only at zero: a repair
+    // that takes the count from three to one must leave the next rise audible.
+    undeliverableReported = reading.undeliverableCount;
   }
 
   return {
     next: {
       lastHeadReportId: reading.headReportId,
+      lastHeadSyncedAtMs: syncedAtMs,
       sameHeadFor,
+      lastOldestReportId: reading.oldestReportId,
+      lastOldestSyncedAtMs: oldestSyncedAtMs,
+      sameOldestFor,
+      outageReported,
       stallReported,
       undeliverableReported,
-      // A reading that arrived is a reading that worked.
+      // A reading that arrived is a reading that worked, so both halves reset.
       consecutiveFailures: 0,
+      checkFailureReported: false,
     },
     alarms,
+  };
+}
+
+/**
+ * What a FAILED reading means, as a pure function for the same reason
+ * `decideQueueHealth` is one.
+ *
+ * It was inline in the poller, where the only way to reach it was wall-clock
+ * timing, and a review showed the constant was therefore unpinned in the
+ * direction that matters: setting `QUEUE_CHECK_FAILURES_BEFORE_ALARM` to 1
+ * still produced exactly one alarm, so nothing distinguished "alarm after three
+ * consecutive failures" from "alarm on the first". That difference is the whole
+ * purpose of the constant, and it is the difference between silence through a
+ * deploy blip and a page.
+ *
+ * The capture is decided HERE and performed by the caller BEFORE it logs. Doing
+ * it the other way round had a hole: `logger.warn` throwing carried the counter
+ * past an equality that could never match again, losing the one alarm that says
+ * the monitor itself is broken, exactly when something is broken enough to
+ * break the logger.
+ */
+export function noteQueueCheckFailure(state: QueueWatchState): {
+  next: QueueWatchState;
+  report: boolean;
+} {
+  const consecutiveFailures = state.consecutiveFailures + 1;
+  const report =
+    consecutiveFailures >= QUEUE_CHECK_FAILURES_BEFORE_ALARM &&
+    !state.checkFailureReported;
+  return {
+    next: {
+      ...state,
+      consecutiveFailures,
+      checkFailureReported: state.checkFailureReported || report,
+    },
+    report,
   };
 }
 
@@ -2145,6 +2308,19 @@ export function startDropboxSyncPoller(
   // finishes against a stale generation and writes nothing: without it, a
   // reading started by the old poller can land after a new one has started and
   // stamp its latch, which is a real alarm suppressed by a dead timer.
+  //
+  // REACHABLE FROM TESTS ONLY, TODAY, and saying so is more useful than
+  // implying otherwise: `index.ts` discards what `startDropboxSync` returns, so
+  // nothing in production ever calls `stop()`. It is here because the suite
+  // starts and stops pollers constantly and because the day something does wire
+  // a shutdown, this is not a hazard anyone would think to look for.
+  //
+  // IT FENCES THIS POLLER ONLY. Two pollers in one process, or two processes
+  // across a deploy, each hold their own latches and will each report the same
+  // database state once. Deduplicating that needs state outside the process,
+  // which is a different card and buys little: a restart re-announcing a state
+  // that is STILL broken is not wrong, and Sentry groups by job type. Nothing
+  // starts two today, and the header on this file says not to.
   let generation = 0;
 
   const runQueueCheck = () => {
@@ -2167,17 +2343,16 @@ export function startDropboxSyncPoller(
         // right; swallowing alone deletes the monitor, which is not. The read
         // most likely to fail is a database the queue also depends on, so this
         // is quiet at exactly the wrong moment unless it says so itself.
-        watch = {
-          ...watch,
-          consecutiveFailures: watch.consecutiveFailures + 1,
-        };
+        const failure = noteQueueCheckFailure(watch);
+        watch = failure.next;
+        // The alarm BEFORE the log line: see `noteQueueCheckFailure`.
+        if (failure.report) {
+          captureJobError(err, "dropbox_queue_check_failed");
+        }
         logger.warn(
           { err, consecutiveFailures: watch.consecutiveFailures },
           "could not read the Dropbox queue's health",
         );
-        if (watch.consecutiveFailures === QUEUE_CHECK_FAILURES_BEFORE_ALARM) {
-          captureJobError(err, "dropbox_queue_check_failed");
-        }
       })
       .finally(() => {
         // IN `finally`, so a rejected read cannot wedge the flag true and
