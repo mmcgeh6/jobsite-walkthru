@@ -937,7 +937,8 @@ second and concurrent callers share one probe.
 
 **The bound is bracketed at both ends by something real**, which is the reason
 to trust it: above the longest blocking burst the render caps allow, and below
-the host's own five second per-request timeout. Its own margin is thin, about
-240ms, and deliberately not the thing carrying it. What prevents a false restart
+the host's own five second per-request timeout. That leaves about 2.1 seconds
+over the worst burst those caps allow, and it is deliberately not the thing
+carrying the guarantee. What prevents a false restart
 is that the host needs 60 seconds of CONSECUTIVE failures, so one probe landing
 inside a render burst costs nothing.

@@ -291,6 +291,38 @@ describe("the cache, the single flight, and the abandoned query", () => {
    * the stale value lands in the cache stamped with the CURRENT time, which is
    * how one test's probe decides another test's assertion.
    */
+  /**
+   * The same guard one branch further on, which a review found missing.
+   *
+   * THE PROBE MUST STILL BE IN FLIGHT WHEN THE RESET HAPPENS, and the first
+   * version of this test awaited it first, so the write it exists to catch had
+   * already happened and the reset simply cleared it. Measured: the mutation
+   * survived. The handler runs when the RACE resolves, so the reset has to land
+   * inside that window.
+   *
+   * Unguarded, the pre-reset probe re-arms the abandonment flag behind the
+   * reset, and the next call answers `wedged` off that flag without probing at
+   * all: a fresh probe against a perfectly healthy database never runs.
+   */
+  it("does not let a probe from before a reset re-arm the abandonment guard", async () => {
+    const { deps } = deferredDeps(30);
+    const wedging = probeDatabase(deps);
+    resetDatabaseHealthCache();
+    expect(await wedging).toBe("wedged");
+    // Let the pre-reset probe's own bookkeeping run.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const healthy = { calls: 0 };
+    const fresh: DatabaseProbeDeps = {
+      timeoutMs: 50,
+      query: async () => {
+        healthy.calls += 1;
+      },
+    };
+    expect(await probeDatabase(fresh)).toBe("ok");
+    expect(healthy.calls).toBe(1);
+  });
+
   it("does not let a probe from before a reset write the cache after it", async () => {
     const { deps, settle } = deferredDeps(5_000);
     const stale = probeDatabase(deps);

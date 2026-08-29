@@ -87,12 +87,14 @@ const TOO_MANY_CONNECTIONS = "53300";
  * answer that arm was going to give.
  *
  * Three seconds is a little over three times the floor and a little under two
- * thirds of the ceiling. THE PER-PROBE MARGIN IS THE WEAKER OF THE TWO THINGS
- * STOPPING A FALSE RESTART, and it is thin on purpose rather than by accident:
- * about 240ms over the worst burst those caps allow. What actually carries it
- * is that the host restarts only after 60 SECONDS of CONSECUTIVE failures, so
- * a single probe landing inside a render burst costs nothing, and a false
- * restart needs the loop blocked for essentially a minute unbroken.
+ * thirds of the ceiling, leaving about 2.1 seconds over the worst burst those
+ * caps allow.
+ *
+ * THE PER-PROBE MARGIN IS STILL THE WEAKER OF THE TWO THINGS STOPPING A FALSE
+ * RESTART, and saying so is the point rather than hedging: what actually
+ * carries it is that the host restarts only after 60 SECONDS of CONSECUTIVE
+ * failures, so a single probe landing inside a render burst costs nothing, and
+ * a false restart needs the loop blocked for essentially a minute unbroken.
  *
  * It is NOT a second statement bound. The pool already aborts any statement at
  * 30 seconds server-side, and `select 1` measured at 0.25ms is not a statement
@@ -285,6 +287,11 @@ export async function probeDatabase(
   const settled = attempt.settled;
   void inFlight.then((value) => {
     if (value !== "wedged") return;
+    // Generation-guarded like the two writes above, and for the same reason one
+    // branch further on: this handler runs when the race resolves, which can be
+    // AFTER a reset, and an unguarded write then re-arms `abandoned` behind it.
+    // The next call would answer `wedged` off that flag without probing at all.
+    if (generation !== mine) return;
     abandoned = settled;
     void settled.finally(() => {
       if (abandoned === settled) abandoned = undefined;
