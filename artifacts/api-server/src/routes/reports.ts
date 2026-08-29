@@ -46,6 +46,7 @@ import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { parsePathId } from "../lib/route-params";
 import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
+import { isAcceptableVideoUpload } from "@workspace/video-upload";
 import {
   canRequestDropboxPush,
   deriveDropboxSyncStatus,
@@ -158,8 +159,27 @@ const upload = multer({
     // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.
     fieldSize: 4096,
   },
+  // The same verdict the front end reaches, from the same module, because the
+  // two used to read `startsWith("video/")` separately and a phone that labels
+  // nothing had to get past both. Relaxing one alone is the slow failure: half a
+  // gigabyte crosses site cellular before the other end refuses it.
+  //
+  // The message string is NOT free to change. `error-handler.ts` matches it
+  // exactly to answer 400 and to keep Sentry from alerting on a PM's everyday
+  // mistake; a different string falls through to a generic 500.
+  //
+  // multer runs this before storage._handleFile, so a refused file still never
+  // reaches the disk. `file.originalname` cannot be empty here, and MULTER is
+  // what guarantees it: make-middleware drops a part with no filename before
+  // this runs. busboy would emit one, so a multer bump is the thing to watch.
+  // busboy does apply basename(), which is what rules out traversal.
   fileFilter: (_req, file, cb) => {
-    if (file.mimetype.startsWith("video/")) {
+    if (
+      isAcceptableVideoUpload({
+        filename: file.originalname,
+        mimeType: file.mimetype,
+      })
+    ) {
       cb(null, true);
     } else {
       cb(new Error("Only video files are accepted"));

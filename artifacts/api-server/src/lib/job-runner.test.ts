@@ -2392,6 +2392,16 @@ describe("the heartbeat that says a run is still here", () => {
     expect(runReportPipeline).toHaveBeenCalledWith(
       expect.objectContaining({ jobId: 45, jobAttempts: 1 }),
     );
+
+    // The row's ORIGINAL filename and label, not the stored video path. Since
+    // the upload gates accept a walkthrough whose phone attached no type label,
+    // the filename decides the MIME type declared to Gemini, and this hop was
+    // asserted by nothing: measured, replacing `job.originalFilename` with
+    // `job.videoPath` here left the entire api-server suite green.
+    const call = vi.mocked(runReportPipeline).mock.calls.at(-1)?.[0];
+    expect(call?.originalFilename).toBe("walk.mov");
+    expect(call?.mimeType).toBe("video/quicktime");
+    expect(call?.originalFilename).not.toBe(call?.videoPath);
   });
 
   it("stamps a claimed row so the window between the claim and the first beat belongs to somebody", async () => {

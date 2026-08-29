@@ -18,6 +18,7 @@
     "@sentry/node": "^10.69.0",
     "@workspace/api-zod": "workspace:*",
     "@workspace/db": "workspace:*",
+    "@workspace/video-upload": "workspace:*",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "drizzle-orm": "catalog:",

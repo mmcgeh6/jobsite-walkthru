@@ -1,5 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
+import {
+  isAcceptableVideoUpload,
+  VIDEO_ACCEPT_ATTRIBUTE,
+} from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -134,22 +138,43 @@ export function Home() {
   // Both ways a file enters the page run through here, so they agree on what
   // counts as a video and say the same thing when it is not one.
   //
-  // The picker path used to skip this check entirely: `accept="video/*"` is a
-  // filter the OS dialog offers, not a rule it enforces, and every file dialog
+  // The picker path used to skip this check entirely: the `accept` attribute is
+  // a filter the OS dialog offers, not a rule it enforces, and every file dialog
   // has an "All files" escape. So choosing a .txt through the picker was
   // accepted silently, uploaded, and rejected by the API's own multer
   // fileFilter, which a PM sees as a failed upload rather than as "wrong file".
   // Dropping the same .txt raised an immediate toast. Same mistake, two
   // outcomes, and the slower one was on the path most people use.
+  //
+  // The rule itself lives in `@workspace/video-upload` because the API's filter
+  // has to reach the same verdict, and these two share nothing else. It falls
+  // back to the file's extension when the phone attached no label at all, which
+  // several Android pickers do not.
   const acceptVideoFile = useCallback(
     (candidate: File): boolean => {
-      if (candidate.type.startsWith("video/")) {
+      if (
+        isAcceptableVideoUpload({
+          filename: candidate.name,
+          mimeType: candidate.type,
+        })
+      ) {
         setFile(candidate);
         return true;
       }
+      // Deliberately does NOT tell the PM to rename the file, and that is the
+      // whole point of this wording. The files that reach here with a generic
+      // label are the ones whose extension we do not take, and the headline
+      // member of that set is .mkv, kept out precisely because there is no
+      // truthful type to declare for it. "Rename it to .mov" would walk the PM
+      // straight through the gate and into a failure minutes later at the
+      // analysis, with the product's own copy as the instruction.
+      //
+      // It also names no extensions, so it cannot be wrong about nine of the
+      // eleven that are accepted, and it stays short enough for a phone.
       toast({
         title: "Invalid file type",
-        description: "Please upload a video file (.mp4, .mov, etc.)",
+        description:
+          "We could not read this as a video. Please upload the walkthrough straight from your camera roll.",
         variant: "destructive",
       });
       return false;
@@ -373,11 +398,23 @@ export function Home() {
                   nested in a button, which is invalid; keeping it outside means
                   one input serves both states and the ref never changes.
                 */}
+                {/*
+                  `accept` carries the explicit extensions as well as the
+                  wildcard, and that is load-bearing rather than belt and
+                  braces. The attribute does not ENFORCE anything, which the
+                  comment on acceptVideoFile already says, but on Android it
+                  HIDES: the picker filters by the OS's own type determination,
+                  and that determination failing is the entire reason this file
+                  gained an extension fallback. With `video/*` alone a PM whose
+                  .mov carries no label cannot select it in the first place, so
+                  relaxing the two gates would change nothing for them. Dropping
+                  a file is desktop only; the picker is the path on a phone.
+                */}
                 <input
                   type="file"
                   ref={fileInputRef}
                   onChange={handleFileSelect}
-                  accept="video/*"
+                  accept={VIDEO_ACCEPT_ATTRIBUTE}
                   className="hidden"
                 />
 

@@ -611,6 +611,31 @@ describe("POST /generate, queueing instead of generating", () => {
     expect(insertedValues.find((v) => "summary" in v)).toBeUndefined();
   });
 
+  it("persists the ORIGINAL filename and label, which the analysis reads back", async () => {
+    currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
+
+    // Since the upload gates accept a walkthrough whose phone attached no type
+    // label, the stored filename is no longer cosmetic: its extension is what
+    // decides the MIME type declared to Gemini for that file. multer's own
+    // stored name is a random extensionless token, so a hop that persisted
+    // THAT, or videoPath, would send an unlabelled .mov up as mp4 while every
+    // pure test of the resolver stayed green.
+    await request(app)
+      .post("/generate")
+      .field("new_project_name", "Perry's - Katy")
+      .attach("video", Buffer.from("not a real video"), {
+        filename: "walk.mov",
+        contentType: "application/octet-stream",
+      });
+
+    const job = insertedValues.find((v) => "videoPath" in v);
+    expect(job).toBeDefined();
+    expect(job!.originalFilename).toBe("walk.mov");
+    expect(job!.mimeType).toBe("application/octet-stream");
+    // Not the path: that is the token multer chose, and it carries no extension.
+    expect(job!.originalFilename).not.toBe(job!.videoPath);
+  });
+
   it("puts the session user on the job, not on a report", async () => {
     currentUser = { id: 3, email: "garrett@tmeco.com", name: "Garrett Harman" };
 

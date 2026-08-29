@@ -24,6 +24,7 @@ lib/db                     @workspace/db                Drizzle schema + Postgre
 lib/api-spec               @workspace/api-spec          openapi.yaml — the API contract, source of truth
 lib/api-zod                @workspace/api-zod           generated Zod schemas — do NOT hand-edit
 lib/api-client-react       @workspace/api-client-react  generated React Query hooks — do NOT hand-edit
+lib/video-upload           @workspace/video-upload       what counts as an uploadable walkthrough, shared by BOTH ends
 ```
 
 ## Commands
@@ -188,7 +189,11 @@ wholesale on every spec change.
   `lib/api-client-react/src/generated/**`. Change `lib/api-spec/openapi.yaml` and
   run the codegen command instead.
 - **A spec change and its regenerated output go in the same commit.** CI runs
-  codegen and fails if the result differs from what is committed. Nothing about
+  codegen and fails if the result differs from what is committed. Bump
+  `info.version` BEFORE running codegen, not after: the version is stamped into
+  the header of every generated file, so a late bump leaves all fifty-eight of
+  them stale and the failure names each one rather than the one line that caused
+  it. Nothing about
   a stale client is a type error: the spec and every consumer generated from it
   can disagree while `typecheck` and `test` stay green, which is exactly how it
   got through review before the gate existed.
@@ -386,6 +391,23 @@ those eleven were 65% of it.
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
+
+- **An upload is judged by its type label, and by its FILE NAME when the phone
+  supplied no label.** One rule in `lib/video-upload`, read by three places that
+  must agree: the picker gate in `home.tsx`, the multer `fileFilter` in
+  `reports.ts`, and `resolveVideoMimeType`, which reads the name to decide what
+  the analysis is told the file is. Two consequences that are invisible from any
+  one of them. `report_jobs.original_filename` is NOT cosmetic any more:
+  truncating or normalising that column changes what is declared to Gemini for a
+  file whose phone labelled nothing. And `VIDEO_EXTENSION_MIME_TYPES` must stay a
+  subset of `SUPPORTED_VIDEO_MIME_TYPES`, which lives in a different package;
+  `video-upload.test.ts` fails if it drifts, and that closure is what keeps
+  `.mkv` out rather than mapped to a container it is not.
+
+  **The `accept` attribute half is UNVERIFIED on Android** and is written up in
+  that module: the wildcard is first so the attribute can never be narrower than
+  before, but whether the extension tokens make an unlabelled file selectable in
+  the picker needs one run on a real handset.
 
 - **The video upload is bounded only by the SDK, and nothing in CI checks that.**
   `gemini.ts` hands `ai.files.upload` the file _path_ rather than bytes, because

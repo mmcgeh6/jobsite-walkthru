@@ -32,6 +32,7 @@ A field inspection tool for Texas Metal Equipment. Project managers upload a nar
 - `lib/db/src/schema/reports.ts` — DB schema (reports + findings tables)
 - `artifacts/api-server/src/routes/reports.ts` — core report generation route
 - `artifacts/api-server/src/lib/gemini.ts` — Gemini Files API + video analysis
+- `lib/video-upload/src/index.ts` — the one rule for which uploads are walkthroughs, read by the front end, the API upload filter and the Gemini MIME resolution
 - `artifacts/api-server/src/lib/pdf-generator.ts` — PDF report generation (pdfkit)
 - `artifacts/api-server/src/lib/frame-extractor.ts` — ffmpeg frame extraction
 - `artifacts/site-readiness/src/` — React frontend (upload, report history, report detail)
