@@ -188,6 +188,19 @@ describe("the Retry on a failed upload", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Starting Perry's - Katy again…" }),
     );
+
+    // A BARRIER, not a bare assertion. Asserting the absence of a request the
+    // instant after the click measures nothing: the request would be issued a
+    // tick later and the count would still read one. Pressing the OTHER row and
+    // waiting for ITS request to arrive puts a real ordering point after the
+    // refused one, because both take the same scheduling path. Measured: the
+    // synchronous version let the guard be deleted and stayed green.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Try Buc-ee's - Luling again" }),
+    );
+    await waitFor(() =>
+      expect(fetch.callsTo("/api/jobs/6/retry")).toHaveLength(1),
+    );
     expect(fetch.callsTo("/api/jobs/5/retry")).toHaveLength(1);
   });
 
