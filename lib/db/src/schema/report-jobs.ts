@@ -98,8 +98,15 @@ export const reportJobsTable = pgTable(
     // different filesystems and different lifetimes. Deleted when the job
     // reaches a terminal state, because these are up to 500MB on a 10GB disk.
     videoPath: text("video_path").notNull(),
-    // Only used as a display name for the Gemini upload, same as before.
+    // A display name for the Gemini upload, and NOT only that any more: since
+    // the upload gates accept a walkthrough whose phone attached no type label,
+    // this column's extension decides the MIME type declared to Gemini for those
+    // files. Truncating or normalizing it would silently change analysis.
     originalFilename: text("original_filename").notNull(),
+    // Whatever the client sent, which since that same change can be
+    // application/octet-stream rather than a video/ type. Every reader was
+    // checked and none assumes the prefix. No CHECK constraint, deliberately:
+    // the label is a client-supplied header and was never trustworthy.
     mimeType: text("mime_type").notNull(),
 
     // The report this job produced. cascade so deleting a report does not

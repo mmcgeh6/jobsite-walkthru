@@ -1,5 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { useSearchParams } from "wouter";
+import {
+  isAcceptableVideoUpload,
+  VIDEO_ACCEPT_ATTRIBUTE,
+} from "@workspace/video-upload";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -141,15 +145,25 @@ export function Home() {
   // fileFilter, which a PM sees as a failed upload rather than as "wrong file".
   // Dropping the same .txt raised an immediate toast. Same mistake, two
   // outcomes, and the slower one was on the path most people use.
+  //
+  // The rule itself lives in `@workspace/video-upload` because the API's filter
+  // has to reach the same verdict, and these two share nothing else. It falls
+  // back to the file's extension when the phone attached no label at all, which
+  // several Android pickers do not.
   const acceptVideoFile = useCallback(
     (candidate: File): boolean => {
-      if (candidate.type.startsWith("video/")) {
+      if (isAcceptableVideoUpload(candidate.name, candidate.type)) {
         setFile(candidate);
         return true;
       }
+      // The refusal is about the NAME now, not only the type, and the message
+      // has to say so. A phone that labels nothing hands over a file this page
+      // can only judge by its extension, so "please upload a video file" would
+      // be telling the PM to do the thing they just did.
       toast({
         title: "Invalid file type",
-        description: "Please upload a video file (.mp4, .mov, etc.)",
+        description:
+          "Please upload a video. If your phone did not label the file, its name has to end in .mp4, .mov or another video extension.",
         variant: "destructive",
       });
       return false;
@@ -373,11 +387,23 @@ export function Home() {
                   nested in a button, which is invalid; keeping it outside means
                   one input serves both states and the ref never changes.
                 */}
+                {/*
+                  `accept` carries the explicit extensions as well as the
+                  wildcard, and that is load-bearing rather than belt and
+                  braces. The attribute does not ENFORCE anything, which the
+                  comment on acceptVideoFile already says, but on Android it
+                  HIDES: the picker filters by the OS's own type determination,
+                  and that determination failing is the entire reason this file
+                  gained an extension fallback. With `video/*` alone a PM whose
+                  .mov carries no label cannot select it in the first place, so
+                  relaxing the two gates would change nothing for them. Dropping
+                  a file is desktop only; the picker is the path on a phone.
+                */}
                 <input
                   type="file"
                   ref={fileInputRef}
                   onChange={handleFileSelect}
-                  accept="video/*"
+                  accept={VIDEO_ACCEPT_ATTRIBUTE}
                   className="hidden"
                 />
 

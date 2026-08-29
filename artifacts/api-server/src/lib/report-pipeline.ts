@@ -27,7 +27,10 @@ import { logger } from "./logger";
 export interface PipelineInput {
   videoPath: string;
   mimeType: string;
-  /** Only used as the Gemini display name, same as before. */
+  /**
+   * The Gemini display name, and also an input to the MIME type declared for
+   * the upload when the phone attached no label. Not cosmetic any more.
+   */
   originalFilename: string;
   /** Exactly one of these two is set, mirroring the /generate contract. */
   projectId: number | null;

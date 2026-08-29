@@ -1,0 +1,148 @@
+import { describe, it, expect, vi } from "vitest";
+import {
+  GENERIC_MIME_TYPES,
+  VIDEO_ACCEPT_ATTRIBUTE,
+  VIDEO_EXTENSION_MIME_TYPES,
+  isAcceptableVideoUpload,
+  normalizeMimeType,
+  videoExtensionOf,
+  videoMimeTypeForFilename,
+} from "@workspace/video-upload";
+import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/cases";
+
+/**
+ * Unit coverage for the shared upload rule.
+ *
+ * It lives in the API package rather than in lib/video-upload on purpose. This
+ * package's tsconfig is `include: ["src"]` with no `exclude`, so a .test.ts here
+ * is already typechecked. Putting these in the lib would drag them into
+ * `tsc --build`, make vitest a devDependency of a library, and need a `test`
+ * script in that package or the root `pnpm -r --if-present run test` would never
+ * run them at all.
+ *
+ * The two gate files assert that the CONSUMERS call this. This file asserts what
+ * it answers.
+ */
+
+// The set the extension map must stay inside. Imported from gemini.ts rather
+// than copied, which is the whole point of the assertion below.
+vi.mock("@google/genai", () => ({ GoogleGenAI: vi.fn(() => ({})) }));
+
+describe("normalizeMimeType", () => {
+  it("drops a parameter suffix", () => {
+    expect(normalizeMimeType("video/webm; codecs=vp9")).toBe("video/webm");
+  });
+
+  it("lowercases, so a non-browser client shouting a type still matches", () => {
+    expect(normalizeMimeType("VIDEO/MP4")).toBe("video/mp4");
+  });
+
+  it("trims, because a parameter split leaves whitespace behind", () => {
+    expect(normalizeMimeType("  video/mp4  ")).toBe("video/mp4");
+  });
+
+  it("leaves an empty label empty rather than inventing one", () => {
+    expect(normalizeMimeType("")).toBe("");
+  });
+});
+
+describe("videoExtensionOf", () => {
+  it("reads the extension after the LAST dot", () => {
+    expect(videoExtensionOf("site walk 2026.08.28.mov")).toBe("mov");
+  });
+
+  it("lowercases it, because phones shout filenames", () => {
+    expect(videoExtensionOf("WALKTHROUGH.MOV")).toBe("mov");
+  });
+
+  it("returns null for a name with no dot at all", () => {
+    expect(videoExtensionOf("walkthrough")).toBeNull();
+  });
+
+  it("returns null for a trailing dot, there is no extension after it", () => {
+    expect(videoExtensionOf("walkthrough.mov.")).toBeNull();
+  });
+
+  it("returns null when the name is ONLY an extension", () => {
+    // The case where node:path and a naive lastIndexOf slice disagree:
+    // path.extname(".mov") is "" while the slice is "mov". Decided here so the
+    // two ends cannot answer it differently.
+    expect(videoExtensionOf(".mov")).toBeNull();
+  });
+
+  it("returns null for an extension that is not on the list", () => {
+    expect(videoExtensionOf("walkthrough.exe")).toBeNull();
+  });
+});
+
+describe("the extension map stays inside what Gemini documents", () => {
+  it("maps every extension to a type the analysis call can declare", async () => {
+    process.env.GEMINI_API_KEY ??= "test-key";
+    const { SUPPORTED_VIDEO_MIME_TYPES } = await import("./gemini");
+
+    // Load-bearing rather than tidy. This map feeds resolveVideoMimeType, so a
+    // value outside the supported set would change what is DECLARED for files
+    // that already work. `.mkv -> video/x-matroska` is the mapping this refuses:
+    // matroska is absent from Gemini's list, so .mkv maps to video/mp4, exactly
+    // what the resolver's fallback already does for a labelled one.
+    for (const [extension, mimeType] of Object.entries(
+      VIDEO_EXTENSION_MIME_TYPES,
+    )) {
+      expect(
+        SUPPORTED_VIDEO_MIME_TYPES.has(mimeType),
+        `.${extension} maps to ${mimeType}, which Gemini does not document`,
+      ).toBe(true);
+    }
+  });
+});
+
+describe("isAcceptableVideoUpload, over the shared table", () => {
+  for (const testCase of VIDEO_UPLOAD_CASES) {
+    it(`${testCase.accept ? "takes" : "refuses"} ${testCase.filename} labelled "${testCase.label}" — ${testCase.why}`, () => {
+      expect(isAcceptableVideoUpload(testCase.filename, testCase.label)).toBe(
+        testCase.accept,
+      );
+    });
+  }
+});
+
+describe("the rule itself", () => {
+  it("takes any video/ label whatever the name, exactly as before", () => {
+    // The old behaviour, unchanged: this is not a content check and the card
+    // does not make it one.
+    expect(isAcceptableVideoUpload("notes.txt", "video/mp4")).toBe(true);
+  });
+
+  it("refuses a label that is wrong rather than missing", () => {
+    // text/plain is not in the generic set, so there is no fall-through to the
+    // extension. A wrong label is a different thing from an absent one.
+    expect(isAcceptableVideoUpload("walkthrough.mov", "text/plain")).toBe(
+      false,
+    );
+  });
+
+  it("treats every generic spelling the same way", () => {
+    for (const generic of GENERIC_MIME_TYPES) {
+      expect(isAcceptableVideoUpload("walkthrough.mov", generic)).toBe(true);
+    }
+  });
+});
+
+describe("videoMimeTypeForFilename", () => {
+  it("gives Gemini's spelling for an iPhone container, not the browser's", () => {
+    expect(videoMimeTypeForFilename("walkthrough.mov")).toBe("video/mov");
+  });
+
+  it("gives null when there is nothing to read", () => {
+    expect(videoMimeTypeForFilename("walkthrough")).toBeNull();
+  });
+});
+
+describe("VIDEO_ACCEPT_ATTRIBUTE", () => {
+  it("keeps the wildcard and adds every extension", () => {
+    expect(VIDEO_ACCEPT_ATTRIBUTE.split(",")[0]).toBe("video/*");
+    for (const extension of Object.keys(VIDEO_EXTENSION_MIME_TYPES)) {
+      expect(VIDEO_ACCEPT_ATTRIBUTE).toContain(`.${extension}`);
+    }
+  });
+});

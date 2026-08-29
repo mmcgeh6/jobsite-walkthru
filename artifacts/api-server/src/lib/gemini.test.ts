@@ -138,38 +138,104 @@ vi.mock("node:fs/promises", fsReads.promisesFactory);
 // timers rather than waited out. An earlier version of this comment said the
 // opposite, and pointed at a planning directory this repository does not track.
 describe("resolveVideoMimeType", () => {
+  // Every case below passes a filename because the parameter is required, and
+  // required is the point: a blank-labelled .mov has to be declared video/mov
+  // rather than mp4, and an optional parameter would have left the last two
+  // tests in this block green while pinning a call shape production no longer
+  // makes. The first six pass "walkthrough.mp4" to prove the LABEL wins: if the
+  // name were ever consulted for a recognized label, video/quicktime would come
+  // back as mp4 and they would go red.
   it("passes video/mp4 through unchanged (the common case)", () => {
-    expect(resolveVideoMimeType("video/mp4")).toBe("video/mp4");
+    expect(resolveVideoMimeType("video/mp4", "walkthrough.mp4")).toBe(
+      "video/mp4",
+    );
   });
 
   it("maps the browser's video/quicktime to Gemini's video/mov (the iPhone case this fixes)", () => {
-    expect(resolveVideoMimeType("video/quicktime")).toBe("video/mov");
-  });
-
-  it("passes video/mov through — it is already Gemini's documented spelling", () => {
-    expect(resolveVideoMimeType("video/mov")).toBe("video/mov");
-  });
-
-  it("keeps video/webm (Android/Chrome capture)", () => {
-    expect(resolveVideoMimeType("video/webm")).toBe("video/webm");
-  });
-
-  it("strips a codec parameter suffix before matching (video/webm; codecs=vp9)", () => {
-    expect(resolveVideoMimeType("video/webm; codecs=vp9")).toBe("video/webm");
-  });
-
-  it("strips a parameter suffix and still resolves the alias (video/quicktime; ...)", () => {
-    expect(resolveVideoMimeType("video/quicktime; charset=binary")).toBe(
+    expect(resolveVideoMimeType("video/quicktime", "walkthrough.mp4")).toBe(
       "video/mov",
     );
   });
 
+  it("passes video/mov through — it is already Gemini's documented spelling", () => {
+    expect(resolveVideoMimeType("video/mov", "walkthrough.mp4")).toBe(
+      "video/mov",
+    );
+  });
+
+  it("keeps video/webm (Android/Chrome capture)", () => {
+    expect(resolveVideoMimeType("video/webm", "walkthrough.mp4")).toBe(
+      "video/webm",
+    );
+  });
+
+  it("strips a codec parameter suffix before matching (video/webm; codecs=vp9)", () => {
+    expect(
+      resolveVideoMimeType("video/webm; codecs=vp9", "walkthrough.mp4"),
+    ).toBe("video/webm");
+  });
+
+  it("strips a parameter suffix and still resolves the alias (video/quicktime; ...)", () => {
+    expect(
+      resolveVideoMimeType(
+        "video/quicktime; charset=binary",
+        "walkthrough.mp4",
+      ),
+    ).toBe("video/mov");
+  });
+
+  // These two keep their ORIGINAL meaning, which was "an unrecognized label and
+  // nothing else to go on falls back rather than throwing". The extensionless
+  // name is what preserves it: with a .mov name the answer is now video/mov, so
+  // leaving the filename off would have been a test pinning the old world.
   it("falls back to video/mp4 for an unrecognized type without throwing", () => {
-    expect(resolveVideoMimeType("application/octet-stream")).toBe("video/mp4");
+    expect(
+      resolveVideoMimeType("application/octet-stream", "walkthrough"),
+    ).toBe("video/mp4");
   });
 
   it("falls back to video/mp4 for an empty string without throwing", () => {
-    expect(resolveVideoMimeType("")).toBe("video/mp4");
+    expect(resolveVideoMimeType("", "walkthrough")).toBe("video/mp4");
+  });
+
+  // The third end of this card. The gates can agree perfectly and this still
+  // send a blank-labelled .mov up as mp4, which is the failure the whole change
+  // exists to avoid moving downstream.
+  it("reads the extension when the phone attached no label at all", () => {
+    expect(resolveVideoMimeType("", "walkthrough.mov")).toBe("video/mov");
+  });
+
+  it("reads the extension for the generic label a browser substitutes", () => {
+    expect(
+      resolveVideoMimeType("application/octet-stream", "walkthrough.mov"),
+    ).toBe("video/mov");
+  });
+
+  it("reads the extension through a parameter suffix on the generic label", () => {
+    expect(
+      resolveVideoMimeType(
+        "application/octet-stream; charset=binary",
+        "walkthrough.3gp",
+      ),
+    ).toBe("video/3gpp");
+  });
+
+  it("lets a RECOGNIZED label win over a conflicting extension", () => {
+    expect(resolveVideoMimeType("video/mp4", "walkthrough.mov")).toBe(
+      "video/mp4",
+    );
+  });
+
+  it("ignores the extension for a label that is wrong rather than missing", () => {
+    // text/plain is not generic, so there is no fall-through: this keeps the
+    // mp4 fallback rather than reading .mov off the name.
+    expect(resolveVideoMimeType("text/plain", "walkthrough.mov")).toBe(
+      "video/mp4",
+    );
+  });
+
+  it("falls back when the label is generic and the extension is not one we take", () => {
+    expect(resolveVideoMimeType("", "walkthrough.exe")).toBe("video/mp4");
   });
 });
 

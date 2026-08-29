@@ -2,6 +2,11 @@ import { GoogleGenAI } from "@google/genai";
 import { z } from "zod/v4";
 import { logger } from "./logger";
 import { SITE_STATUSES } from "./status-vocabulary";
+import {
+  GENERIC_MIME_TYPES,
+  normalizeMimeType,
+  videoMimeTypeForFilename,
+} from "@workspace/video-upload";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 if (!GEMINI_API_KEY) {
@@ -215,7 +220,11 @@ export const CLEANUP_TIMEOUT_MS = 10_000;
 // 2026-07-24). Note Gemini uses "video/mov", not "video/quicktime", and does not
 // list MKV. This will still drift — correct it from real upload logs when field
 // testing (86bb0vkrm) runs.
-const SUPPORTED_VIDEO_MIME_TYPES = new Set([
+// Exported so video-upload.test.ts can assert that EVERY value of the shared
+// extension map is a member of this set. That closure is what stops the obvious
+// `.mkv -> video/x-matroska` mapping, which would newly declare a type Gemini
+// does not document for files that work today.
+export const SUPPORTED_VIDEO_MIME_TYPES = new Set([
   "video/mp4",
   "video/mpeg",
   "video/mov",
@@ -247,14 +256,37 @@ const FALLBACK_VIDEO_MIME_TYPE = "video/mp4";
  * today. The browser value is a hint about intent, not content, so this never
  * throws — if it ever gates a security decision it must be replaced with content
  * sniffing (see plans/004).
+ *
+ * `originalFilename` is REQUIRED rather than optional, and that is deliberate.
+ * Since the upload gates accept a video whose phone attached no label, this
+ * function is the third place the label is read: without the name, a blank
+ * labelled .mov would be DECLARED to Gemini as mp4, which just moves the failure
+ * from the upload to the analysis. An optional parameter would also have left
+ * the two single-argument tests below green while pinning a call shape
+ * production no longer makes. Required compile-forces the one call site.
+ *
+ * ORDER IS THE CONTRACT: alias, then the supported set, then the extension, then
+ * the fallback. The extension is consulted ONLY for a generic label, so a
+ * recognized label still wins and an mp4-labelled .mov is unchanged.
  */
-export function resolveVideoMimeType(received: string): string {
+export function resolveVideoMimeType(
+  received: string,
+  originalFilename: string,
+): string {
   // Drop any parameter suffix (e.g. "video/webm; codecs=vp9") — browsers may
   // send one, and it would otherwise miss the supported-set match and fall back.
-  const normalized = received.split(";")[0].trim().toLowerCase();
+  // Shared with the upload gates: two normalizers that can drift would let a
+  // file in at the door and mislabel it here.
+  const normalized = normalizeMimeType(received);
   const resolved = MIME_ALIASES[normalized] ?? normalized;
   if (SUPPORTED_VIDEO_MIME_TYPES.has(resolved)) {
     return resolved;
+  }
+  if (GENERIC_MIME_TYPES.has(normalized)) {
+    const fromName = videoMimeTypeForFilename(originalFilename);
+    if (fromName !== null) {
+      return fromName;
+    }
   }
   logger.warn(
     { receivedMimeType: received },
@@ -281,14 +313,22 @@ export interface AnalyzeVideoInput {
   videoPath: string;
   /** MIME type as reported by the upload, e.g. "video/quicktime". */
   mimeType: string;
-  /** The uploader's original filename, used only as a Gemini display name. */
+  /**
+   * The uploader's original filename. A Gemini display name, and since the
+   * upload gates accept a video its phone did not label, ALSO an input to the
+   * MIME type declared above. Truncating or normalizing this value changes what
+   * is declared for a blank-labelled file.
+   */
   displayName: string;
 }
 
 export async function analyzeVideo(
   input: AnalyzeVideoInput,
 ): Promise<GeminiReportResult> {
-  const resolvedMimeType = resolveVideoMimeType(input.mimeType);
+  const resolvedMimeType = resolveVideoMimeType(
+    input.mimeType,
+    input.displayName,
+  );
   logger.info(
     { videoPath: input.videoPath, mimeType: resolvedMimeType },
     "Uploading video to Gemini Files API",
