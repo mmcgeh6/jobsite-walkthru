@@ -20,8 +20,11 @@ export const PDFS_DIR = path.join(UPLOADS_DIR, "pdfs");
 // filesystems with different lifetimes. Writing here directly also avoids
 // moving the file afterwards, which would hit EXDEV on a cross-device rename.
 //
-// These are up to 500MB each on a 10GB disk, so the runner deletes a job's video
-// the moment that job reaches a terminal state.
+// These are up to 500MB each on a 10GB disk. The runner deletes a job's video
+// the moment that job SUCCEEDS; a failed one is kept so a project manager can
+// retry it, bounded by the byte budget in `failed-video-retention.ts` rather
+// than by the row's status. This comment said "any terminal state" until the
+// retry control existed.
 export const VIDEOS_DIR = path.join(UPLOADS_DIR, "videos");
 
 // Where multer lands a manually uploaded photo, before it has been identified.

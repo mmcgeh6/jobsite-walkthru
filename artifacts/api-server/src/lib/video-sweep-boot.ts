@@ -12,10 +12,28 @@ import { sweepOrphanedVideos, VIDEO_SWEEP_GRACE_MS } from "./job-runner";
  * walkthrough survived until somebody deployed, which on this project is a
  * cadence rather than a guarantee.
  *
- * That mattered little while exactly one failure kept a video. It matters now
- * that every terminal failure does, which is the change this constant exists
- * to make safe: the ceiling on a kept file is this interval plus the grace,
- * about two hours, instead of however long until the next deploy.
+ * That mattered little while exactly one failure kept a video. This sentence
+ * then read "it matters now that every terminal failure does", and that was
+ * wrong when it was written: the runner kept a file only for a failure
+ * `isRetryableRunFailure` could name. It is true today, for a different reason
+ * than the one it claimed: every terminal failure keeps its walkthrough so a
+ * project manager can retry it, bounded by the byte budget in
+ * `failed-video-retention.ts` rather than by which error arrived.
+ *
+ * WHAT THIS INTERVAL BOUNDS IS THEREFORE NOT THE DISK, and reading it as a
+ * disk bound is the mistake to avoid. The budget is the disk bound; this is how
+ * long a walkthrough already past it can sit before a pass is guaranteed to
+ * have looked.
+ *
+ * That population is not empty and naming it is the point. The runner enforces
+ * the budget itself when IT records a failure, but `reconcileInterruptedJobs`
+ * also writes terminal failures, on its own timer and at boot, and it does not:
+ * calling a deleter from the reclaim would be the first exception to that
+ * function's own rule that it never deletes a video on a stale-heartbeat
+ * suspicion. So a reclaim that fails several capped rows can leave the disk
+ * over budget until this timer fires. An earlier version of this paragraph said
+ * the budget was enforced at the moment of every failure, which was true of one
+ * of the two writers.
  *
  * An hour rather than the six the artifact sweep uses, because the unit here
  * is different. A walkthrough is up to 500MB on a 10GB disk, so a handful of
@@ -86,9 +104,12 @@ export function startVideoSweep(deps: VideoSweepBootDeps = {}): void {
  * It exists so the bound can be asserted somewhere rather than living only in
  * prose, and it is said out loud because an exported constant nothing reads is
  * otherwise the kind of thing a later reader deletes as dead. What it bounds
- * is real: `job-runner.ts` keeps the file for a failure it can name, and this
- * is how long that file can sit before a pass is guaranteed to have looked
- * at it.
+ * is real: `job-runner.ts` keeps a failed job's walkthrough so it can be
+ * retried, and this is how long one already past the retention budget can sit
+ * before a pass is guaranteed to have looked at it.
+ *
+ * It is NOT the ceiling on how long a walkthrough is retained. That is a byte
+ * budget, not a duration, and a busy day evicts a file long before this.
  */
 export const KEPT_VIDEO_CEILING_MS =
   VIDEO_SWEEP_INTERVAL_MS + VIDEO_SWEEP_GRACE_MS;

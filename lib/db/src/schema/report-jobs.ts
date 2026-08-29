@@ -95,8 +95,14 @@ export const reportJobsTable = pgTable(
 
     // Absolute path to the uploaded video on the mounted disk. NOT in the OS
     // temp directory: the job outlives its request, and on Render those are
-    // different filesystems and different lifetimes. Deleted when the job
-    // reaches a terminal state, because these are up to 500MB on a 10GB disk.
+    // different filesystems and different lifetimes.
+    //
+    // Deleted on SUCCESS. This used to say "when the job reaches a terminal
+    // state", which stopped being true when a failed walkthrough started being
+    // kept so a project manager can retry it. What bounds a failed one now is a
+    // byte budget rather than the row's status; two rows never name the same
+    // path, because a retry links the file under a new name and the route
+    // unlinks the old one after it commits.
     videoPath: text("video_path").notNull(),
     // A display name for the Gemini upload, and NOT only that any more: since
     // the upload gates accept a walkthrough whose phone attached no type label,

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2, AlertCircle, X } from "lucide-react";
+import { Loader2, AlertCircle, RotateCcw, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useListReportJobs,
   useDismissReportJob,
+  useRetryReportJob,
   getListReportJobsQueryKey,
   getListReportsQueryKey,
   getListProjectsQueryKey,
@@ -14,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { RetryButton } from "@/components/retry-button";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
+import { isConflict } from "@/lib/api-errors";
 import { useToast } from "@/hooks/use-toast";
 
 const ACTIVE_POLL_MS = 3000;
@@ -73,6 +75,26 @@ export function JobStatusPanel() {
   const isLoading = jobsQuery.isLoading && !showFailure;
 
   const dismissMutation = useDismissReportJob();
+  const retryMutation = useRetryReportJob();
+  /**
+   * WHICH row is being retried, not WHETHER one is.
+   *
+   * One mutation instance serves every failed row, so its `isPending` is true
+   * for all of them the moment any one is pressed. Two failed uploads is not a
+   * rare shape here: a bad afternoon on a jobsite produces exactly that, and
+   * disabling the second PM's control with no explanation is a button that
+   * looks broken.
+   */
+  const retryingJobId = retryMutation.isPending
+    ? retryMutation.variables?.jobId
+    : undefined;
+  // The same question for dismiss, which had the same defect and was harder to
+  // see while it was the only control on the row. Fixing one and leaving the
+  // other is worse than either: the two sit side by side, so a PM would watch
+  // one of them behave per row and the other not.
+  const dismissingJobId = dismissMutation.isPending
+    ? dismissMutation.variables?.jobId
+    : undefined;
 
   // Which jobs were in flight last time we looked. A job leaving this set is the
   // only signal we get that it finished, because a succeeded job drops out of
@@ -143,6 +165,51 @@ export function JobStatusPanel() {
     // jobs is the only real input; the rest are stable references.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobs]);
+
+  /**
+   * Run a failed upload again over the walkthrough already on the server.
+   *
+   * THE JOBS LIST IS INVALIDATED ON FAILURE TOO, and that is not defensive
+   * tidying. The server's commit can land and its acknowledgement be lost, so a
+   * 500 here can mean the retry is already queued and the failed row this panel
+   * is still drawing no longer exists. Refetching is the only way the panel
+   * finds out; without it the row sits there offering a button that will now
+   * answer 404.
+   *
+   * A 409 gets its own words because it is the one outcome the project manager
+   * can act on: the walkthrough has been reclaimed and the only way forward is
+   * another upload. Everything else is "try again".
+   */
+  const handleRetry = (job: ReportJob) => {
+    retryMutation.mutate(
+      { jobId: job.id },
+      {
+        onSuccess: () => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
+          });
+          toast({
+            title: "Processing again",
+            description: `${job.project_name} is back in the queue.`,
+          });
+        },
+        onError: (err) => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
+          });
+          toast({
+            title: isConflict(err)
+              ? "The video is no longer stored"
+              : "Could not start it again",
+            description: isConflict(err)
+              ? "Upload the walkthrough again to process it."
+              : "Check your signal and try again.",
+            variant: "destructive",
+          });
+        },
+      },
+    );
+  };
 
   const handleDismiss = (job: ReportJob) => {
     dismissMutation.mutate(
@@ -257,24 +324,107 @@ export function JobStatusPanel() {
               <p className="text-xs text-destructive break-words">
                 {job.error ?? "The upload could not be processed."}
               </p>
+              {/* WHAT TO DO LIVES HERE, NOT IN THE STORED MESSAGE. The server
+                  writes the failure sentence once, at the moment it fails, and
+                  whether a retry is possible depends on whether the walkthrough
+                  is still stored, which changes afterwards. So the row says
+                  what happened and this line says what is left to do, and it
+                  appears only when the button does not. */}
+              {/* NOT muted. This is the only thing on the screen telling the
+                  PM what is left to do, read on a phone in daylight on a
+                  jobsite, and the lowest-contrast token in the theme is the
+                  wrong place for the one actionable sentence in the row. */}
+              {!job.can_retry && (
+                <p className="text-xs text-foreground break-words">
+                  Upload the walkthrough again to try.
+                </p>
+              )}
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => handleDismiss(job)}
-              disabled={dismissMutation.isPending}
-              // 44px, not the 32px an h-8 icon button would give. This is tapped
-              // with a thumb, in a glove, on a jobsite, and it sits directly
-              // beside nothing else, so an undersized target is a mis-tap that
-              // permanently clears the only record of why the upload failed.
-              className="shrink-0 h-11 w-11 p-0 rounded-none touch-manipulation"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-              <span className="sr-only">
-                Dismiss the failed upload for {job.project_name}
-              </span>
-            </Button>
+            {/* THE TWO CONTROLS ARE SEPARATED, and the gap is the safety
+                feature. They do opposite things: one runs the walkthrough
+                again, one permanently clears the only record of why it failed
+                and releases the walkthrough itself. Touching at the edges makes
+                a mis-tap on a gloved thumb land on the destructive one, and
+                Dismiss has no confirmation and no undo. */}
+            <div className="flex shrink-0 items-start gap-2">
+              {/* ONLY WHEN THE SERVER SAYS THE WALKTHROUGH IS STILL THERE.
+                  A retry with nothing to run is a button that fails every time
+                  it is pressed, which teaches a PM to distrust the one control
+                  that saves them a drive back to the site. The server answers
+                  this per row rather than the client guessing from the age of
+                  the failure. */}
+              {job.can_retry && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    // The guard that replaces `disabled`. pointer-events-none
+                    // stops a second tap, but a keyboard Enter reaches this
+                    // handler regardless, so the refusal has to be here too.
+                    if (retryingJobId === job.id) return;
+                    handleRetry(job);
+                  }}
+                  // aria-disabled, NOT disabled, and the repository enforces
+                  // this: a disabled element cannot hold focus, so switching
+                  // this off with the tap that pressed it hands focus back to
+                  // the top of the document for the whole request. The same
+                  // reasoning `retry-button.tsx` sets out at length.
+                  //
+                  // PER ROW, not per mutation. One `useRetryReportJob` serves
+                  // every failed row, so `retryMutation.isPending` alone
+                  // switches off the control on rows nobody pressed, with
+                  // nothing on screen saying why. Reading the variables of the
+                  // call in flight is what keeps it where the press was.
+                  aria-disabled={retryingJobId === job.id}
+                  aria-busy={retryingJobId === job.id}
+                  // 44px, and the pair of controls is the reason it matters
+                  // more here than on a lone button: an undersized target is
+                  // not a missed tap but the wrong one, on the button that
+                  // throws the upload away.
+                  className={`h-11 w-11 p-0 rounded-none touch-manipulation ${
+                    retryingJobId === job.id ? "pointer-events-none" : ""
+                  }`}
+                >
+                  {/* A SPINNER RATHER THAN A GREYED ICON. A disabled icon with
+                      no other change reads as broken on a phone, and this
+                      request can take a moment on a jobsite connection. Same
+                      motion-reduce treatment as the in-flight rows above. */}
+                  {retryingJobId === job.id ? (
+                    <Loader2
+                      className="w-4 h-4 animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span className="sr-only">
+                    {retryingJobId === job.id
+                      ? `Starting ${job.project_name} again…`
+                      : `Try ${job.project_name} again`}
+                  </span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => handleDismiss(job)}
+                disabled={dismissingJobId === job.id}
+                // 44px, not the 32px an h-8 icon button would give. This is
+                // tapped with a thumb, in a glove, on a jobsite, and a mis-tap
+                // permanently clears the only record of why the upload failed.
+                // It used to say this button sat beside nothing else, which
+                // stopped being true when Retry landed next to it; what
+                // replaced that argument is the gap on the wrapper above.
+                className="h-11 w-11 p-0 rounded-none touch-manipulation"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+                <span className="sr-only">
+                  Dismiss the failed upload for {job.project_name}
+                </span>
+              </Button>
+            </div>
           </li>
         ))}
       </ul>

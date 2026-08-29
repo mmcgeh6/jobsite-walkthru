@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.19.1
+ * OpenAPI spec version: 0.20.0
  */
 import * as zod from 'zod';
 
@@ -111,7 +111,8 @@ export const RenameProjectResponse = zod.object({
 /**
  * For the jobsite left behind after its reports were removed. That is the only state this can reach, and it is a real one: reports can be deleted now, and doing so is what strands a jobsite in the picker with nothing under it.
 REFUSED, never cascading, while a report or an unfinished upload points at it. Both relationships are RESTRICT in the schema, so the database is the thing enforcing this and the operation only turns its refusal into a sentence a project manager can act on. Archiving was considered and rejected: it would mean a schema change plus a filter on every read path, for a jobsite nobody would ever see again anyway, and the case it was proposed for is the typo, which renameProject fixes.
-Uploads that FAILED are removed along with the jobsite, inside the same transaction. They are debris rather than work: nothing can retry one, and the endpoint that dismisses them is scoped to the PM who created it and to a status of failed, so an upload that failed before this product had accounts can be dismissed by nobody at all. Without this sweep, one such row would make its jobsite permanently undeletable, and one PM's failed upload would block every other PM, which contradicts this API having no ownership rules anywhere else. Uploads that are QUEUED or RUNNING still refuse, because those are live work with a report coming.
+Uploads that FAILED are removed along with the jobsite, inside the same transaction. Deleting the jobsite is a decision about all of it, so a failed upload's own retry going with it is the intended outcome rather than a side effect; its walkthrough is then reclaimed by the ordinary sweep, since no row names it any more. This paragraph used to say nothing could retry a failed upload, which was true before retryReportJob and is not the reason these rows are removed.
+The endpoint that dismisses them is scoped to the PM who created it and to a status of failed, so an upload that failed before this product had accounts can be dismissed by nobody at all. Without this sweep, one such row would make its jobsite permanently undeletable, and one PM's failed upload would block every other PM, which contradicts this API having no ownership rules anywhere else. Uploads that are QUEUED or RUNNING still refuse, because those are live work with a report coming.
 Nothing is sent to Dropbox and nothing is removed from it. A jobsite this operation will accept has no reports, so by construction it has no delivered documents; the folder named after it in the client's Dropbox, if one was ever created, stays.
 ANY signed-in user may delete ANY empty jobsite. Same reasoning as deleteReport, and a narrower blast radius: there is nothing filed under it to lose.
 
@@ -135,7 +136,8 @@ export const ListReportJobsResponseItem = zod.object({
   "report_id": zod.number().nullable().describe('Set once the job succeeds. Null in every other state.'),
   "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
   "created_at": zod.coerce.date(),
-  "updated_at": zod.coerce.date()
+  "updated_at": zod.coerce.date(),
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
 }).describe('One upload on its way to becoming a report.')
 export const ListReportJobsResponse = zod.array(ListReportJobsResponseItem)
 
@@ -157,7 +159,8 @@ export const GetReportJobResponse = zod.object({
   "report_id": zod.number().nullable().describe('Set once the job succeeds. Null in every other state.'),
   "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
   "created_at": zod.coerce.date(),
-  "updated_at": zod.coerce.date()
+  "updated_at": zod.coerce.date(),
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
 }).describe('One upload on its way to becoming a report.')
 
 
@@ -169,6 +172,32 @@ export const GetReportJobResponse = zod.object({
 export const DismissReportJobParams = zod.object({
   "jobId": zod.coerce.number()
 })
+
+
+/**
+ * The recovery from a failed report that does not cost a second drive to the jobsite or a 500MB upload over cellular. Only a failed job, and only the caller's own.
+
+It creates a NEW job over the same walkthrough and removes the failed one, so the answer carries a different id from the one in the path. A client holding the old id has nothing to poll; use the returned job.
+
+The new job gets ONE run rather than a fresh budget of automatic attempts. A person pressing this is evidence to try once more, not evidence to replay a whole incident's worth of retries on a worker that processes one report at a time.
+
+ * @summary Run a failed job again over the walkthrough already uploaded
+ */
+export const RetryReportJobParams = zod.object({
+  "jobId": zod.coerce.number()
+})
+
+export const RetryReportJobResponse = zod.object({
+  "id": zod.number(),
+  "status": zod.enum(['queued', 'running', 'succeeded', 'failed']),
+  "stage": zod.enum(['analyzing', 'extracting', 'rendering']).nullable().describe('Progress only, and only while running. Nothing branches on it, so a client must treat an unrecognised value as \"still working\" rather than as an error.\n'),
+  "project_name": zod.string().describe('The existing project, or the name the job will create when it succeeds. Present either way so the PM can tell two uploads apart while both are processing.\n'),
+  "report_id": zod.number().nullable().describe('Set once the job succeeds. Null in every other state.'),
+  "error": zod.string().nullable().describe('A sentence to show the PM. Never carries internals; the server keeps the real error in its own logs.\n'),
+  "created_at": zod.coerce.date(),
+  "updated_at": zod.coerce.date(),
+  "can_retry": zod.boolean().describe('Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.\n')
+}).describe('One upload on its way to becoming a report.')
 
 
 /**
