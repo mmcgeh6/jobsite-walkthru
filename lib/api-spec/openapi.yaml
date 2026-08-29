@@ -704,8 +704,14 @@ paths:
         was proposed for is the typo, which renameProject fixes.
 
         Uploads that FAILED are removed along with the jobsite, inside the same
-        transaction. They are debris rather than work: nothing can retry one,
-        and the endpoint that dismisses them is scoped to the PM who created it
+        transaction. Deleting the jobsite is a decision about all of it, so a
+        failed upload's own retry going with it is the intended outcome rather
+        than a side effect; its walkthrough is then reclaimed by the ordinary
+        sweep, since no row names it any more. This paragraph used to say
+        nothing could retry a failed upload, which was true before
+        retryReportJob and is not the reason these rows are removed.
+
+        The endpoint that dismisses them is scoped to the PM who created it
         and to a status of failed, so an upload that failed before this product
         had accounts can be dismissed by nobody at all. Without this sweep, one
         such row would make its jobsite permanently undeletable, and one PM's

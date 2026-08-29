@@ -265,18 +265,30 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
     return;
   }
 
-  // TWO. THE FENCE, and it is a hard link rather than a check.
+  // TWO. THE FENCE. A hard link, and then a fresh mtime, and BOTH halves are
+  // load-bearing. A first version had only the link and did not fence anything.
   //
-  // A stat here would prove only that the file existed at this instant. The
-  // video sweep takes its keep set and then unlinks in a separate step, so a
-  // pass that snapshotted before this request can unlink AFTER any check we
-  // make, and the requeued job would find nothing. A second link to the same
-  // inode cannot lose that race: once it exists the bytes survive the old path
-  // being unlinked, by this process or by an older image still serving during a
-  // deploy. It costs no disk.
+  // A stat would prove only that the file existed at this instant. The video
+  // sweep takes its keep set and then unlinks in a separate step, so a pass
+  // that snapshotted before this request can unlink AFTER any check we make.
+  // A second link to the same inode survives the OLD path being unlinked, by
+  // this process or by an older image still serving during a deploy.
   //
-  // It is also the honest answer to "is the walkthrough still there". ENOENT
-  // here is a 409 with nothing written, rather than a repair after a commit.
+  // It does not, on its own, survive the NEW path being unlinked, and that is
+  // the hole the mtime closes. The sweep enumerates the directory, so the new
+  // name is a candidate the moment it exists; it is in neither keep set until
+  // the transaction below commits; and a hard link INHERITS the inode's mtime,
+  // which is upload time and therefore already past the sweep's grace. So the
+  // sweep would enumerate a brand new link and delete it as an hour-old orphan.
+  // Stamping it now puts it back inside the grace, which is exactly the
+  // protection that grace exists to give a file that has just appeared.
+  //
+  // Touching the inode also refreshes the OLD path's mtime, which is harmless
+  // in the only direction it can move: a file the sweep will now leave alone
+  // for an hour is a file we are about to make a row point at.
+  //
+  // ENOENT is the honest answer to "is the walkthrough still there", with
+  // nothing written, rather than a repair after a commit.
   //
   // The new name is a bare uuid, matching what multer writes: nothing derives
   // anything from a video's filename (the analysis reads original_filename),
@@ -284,6 +296,8 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
   const retryVideoPath = path.join(VIDEOS_DIR, randomUUID());
   try {
     await fs.link(existing.job.videoPath, retryVideoPath);
+    const now = new Date();
+    await fs.utimes(retryVideoPath, now, now);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       res.status(409).json({
@@ -292,6 +306,12 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
       });
       return;
     }
+    // Everything else is a 500 and the log names it. `can_retry` answered a
+    // question about existence and cannot promise a link will succeed: ENOSPC,
+    // EPERM on a filesystem without hard links, and EXDEV on a path from
+    // before this directory existed all land here. A directory entry is also
+    // not free, which matters in precisely the ENOSPC case, so this is not the
+    // costs-nothing operation an earlier version of this comment claimed.
     req.log.error(
       { err, jobId, videoPath: existing.job.videoPath },
       "Failed to claim a walkthrough for retry",
@@ -367,23 +387,30 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
       return inserted;
     });
   } catch (err) {
-    // Best effort, and it is allowed to be: the link is inside VIDEOS_DIR with
-    // no row pointing at it, which is exactly the population the orphan sweep
-    // exists to reclaim. Leaving it costs one file for up to an hour.
-    await fs.unlink(retryVideoPath).catch(() => {});
-
+    // THE LINK IS ONLY REMOVED ON A REFUSAL WE THREW OURSELVES, and the
+    // asymmetry is the point rather than caution.
+    //
+    // `RetryRaceLost` comes from inside the callback, so the transaction
+    // definitely rolled back and the link definitely has no row. Anything else
+    // is an UNKNOWN outcome: a commit can fail after Postgres applied it, so
+    // the replacement row may exist and may already name this file. Unlinking
+    // there deletes the walkthrough of a job that is about to be claimed, and
+    // the run fails on ENOENT having spent its one attempt.
+    //
+    // Leaving it on the unknown path costs one file until the orphan sweep,
+    // which is exactly the population that sweep exists for. A leaked file for
+    // an hour against a destroyed upload is not a close trade.
     if (err instanceof RetryRaceLost) {
+      await fs.unlink(retryVideoPath).catch(() => {});
       res.status(404).json({ error: "Job not found" });
       return;
     }
 
-    // A COMMIT CAN FAIL AFTER POSTGRES APPLIED IT, so this arm is not
-    // necessarily a rollback: the acknowledgement can be lost with the
-    // replacement row already committed. Kick the runner anyway. Against a real
-    // rollback that costs one query which finds nothing; against a commit that
-    // landed, skipping it would leave the retry sitting until an unrelated
-    // upload or a restart. The client is told to refetch by the 500 itself,
-    // because the panel invalidates on error as well as on success.
+    // Kick anyway, for the same unknown outcome. Against a real rollback that
+    // costs one query which finds nothing; against a commit that landed,
+    // skipping it would leave the retry sitting until an unrelated upload or a
+    // restart. The client is told to refetch by the 500 itself, because the
+    // panel invalidates on error as well as on success.
     kickJobRunner();
     req.log.error({ err, jobId }, "Failed to retry report job");
     res.status(500).json({ error: "Failed to retry job" });
@@ -394,6 +421,23 @@ router.post("/:jobId/retry", async (req: Request, res: Response) => {
   // row that is not there yet, which is the lost wakeup the runner's own
   // `wakeRequested` flag exists to describe.
   kickJobRunner();
+
+  // AND THE OLD PATH GOES, because nothing points at it any more and leaving it
+  // is not free. The bytes survive under the new link; what the old name costs
+  // while it lingers is the retention budget's accounting, which stats a path
+  // per failed row and would count one inode twice across a retry, and reports
+  // bytes freed that another link still holds.
+  //
+  // After the commit and best effort, in that order and for that reason: before
+  // it, a rollback would leave a failed row pointing at a file this request
+  // deleted, and a failure to unlink here is a plain orphan, which is what the
+  // sweep reclaims.
+  await fs.unlink(existing.job.videoPath).catch((err) => {
+    req.log.warn(
+      { err, jobId, videoPath: existing.job.videoPath },
+      "could not remove the retried job's old walkthrough link",
+    );
+  });
 
   // The project cannot have changed: the new row copies project_id and
   // new_project_name, so the name resolved for the old row is still the right

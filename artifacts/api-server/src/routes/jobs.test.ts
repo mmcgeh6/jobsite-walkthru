@@ -28,6 +28,15 @@ let deleteReturns: unknown[] = [];
 // retry's concurrency argument and is invisible to a fake that executes no SQL,
 // so the request for it is recorded and asserted instead.
 const rowLocks: string[] = [];
+/**
+ * The ORDER of the operations, which is what the retry's design actually is.
+ *
+ * Recording that a lock was requested somewhere is not enough: a version that
+ * locked AFTER inserting would leave `rowLocks` identical and be wrong, since
+ * the second press would have already read the row and inserted its own
+ * replacement by then. The sequence is the assertion.
+ */
+const operations: string[] = [];
 // The VALUES of every INSERT, in order.
 const inserts: Record<string, unknown>[] = [];
 let insertReturns: unknown[] = [];
@@ -87,22 +96,24 @@ vi.mock("@workspace/db", () => {
     [k: string]: (...args: unknown[]) => unknown;
     then: (resolve: (v: unknown) => void) => void;
   };
-  for (const m of [
-    "select",
-    "from",
-    "leftJoin",
-    "orderBy",
-    "limit",
-    "delete",
-  ]) {
+  for (const m of ["from", "leftJoin", "orderBy", "limit"]) {
     c[m] = () => c;
   }
+  c.select = () => {
+    operations.push("select");
+    return c;
+  };
+  c.delete = () => {
+    operations.push("delete");
+    return c;
+  };
   c.where = (cond: unknown) => {
     conditions.push(describeCondition(cond));
     return c;
   };
   c.for = (mode: unknown) => {
     rowLocks.push(String(mode));
+    operations.push(`for(${String(mode)})`);
     return c;
   };
   // An INSERT's RETURNING and a DELETE's RETURNING answer from different
@@ -112,6 +123,7 @@ vi.mock("@workspace/db", () => {
   let insertPending = false;
   c.insert = () => {
     insertPending = true;
+    operations.push("insert");
     return c;
   };
   c.values = (values: unknown) => {
@@ -220,6 +232,7 @@ beforeEach(() => {
   conditions.length = 0;
   deleteReturns = [];
   rowLocks.length = 0;
+  operations.length = 0;
   inserts.length = 0;
   insertReturns = [];
   insertThrows = null;
@@ -423,10 +436,13 @@ describe("POST /:jobId/retry", () => {
 
     // THE FENCE. A second link to the same bytes, taken before any write, so a
     // sweep that snapshotted before this request cannot leave the requeued job
-    // with nothing to read. The new row points at the link, not the old path.
-    expect(videosOnDisk()).toHaveLength(2);
+    // with nothing to read. The new row points at the link, not the old path,
+    // and the old name is gone once the commit landed: one name per inode, or
+    // the retention budget stats the same bytes twice.
     expect(inserts[0].videoPath).not.toBe(original);
     expect(fs.existsSync(String(inserts[0].videoPath))).toBe(true);
+    expect(videosOnDisk()).toHaveLength(1);
+    expect(fs.existsSync(original)).toBe(false);
 
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
   });
@@ -444,8 +460,88 @@ describe("POST /:jobId/retry", () => {
     // insert a replacement, and only one delete matches: two queued jobs over
     // one walkthrough, and the first run to finish deletes the file under the
     // second. What Postgres does with the lock is Postgres's; that it is asked
-    // for is this file's to prove, because a fake executes no SQL.
-    expect(rowLocks).toEqual(["update"]);
+    // for, and WHERE, is this file's to prove, because a fake executes no SQL.
+    //
+    // THE SEQUENCE, not the presence. A version that locked after inserting
+    // would leave `rowLocks` identical and still be wrong: by then the second
+    // press has read the row and written its own replacement. The first select
+    // is the unlocked preflight, which writes nothing; the second is the locked
+    // read inside the transaction, and everything that writes follows it.
+    expect(operations).toEqual([
+      "select",
+      "select",
+      "for(update)",
+      "insert",
+      "delete",
+    ]);
+  });
+
+  /**
+   * THE FENCE IS THE SAME BYTES, not a copy of them.
+   *
+   * "A different path that exists" passes against an implementation that
+   * copied the file, which would double 500MB on a 10GB disk on every press,
+   * and against one that wrote an empty placeholder. Comparing the inode is
+   * what makes it a hard link, and the link count is what makes it a SECOND
+   * name for it rather than a rename.
+   */
+  it("links the same inode rather than copying the walkthrough", async () => {
+    const original = walkthrough("inode.mov");
+    queryResults = [[failedRow(original)], [{ id: 5 }]];
+    insertReturns = [{ ...failedRow(original).job, id: 99 }];
+    deleteReturns = [{ id: 5 }];
+
+    // Read BEFORE the request, because the route unlinks this name once it has
+    // committed and there would be nothing left to compare against.
+    const before = fs.statSync(original);
+
+    await request(app).post("/5/retry");
+
+    const linked = fs.statSync(String(inserts[0].videoPath));
+    expect(linked.ino).toBe(before.ino);
+    expect(linked.dev).toBe(before.dev);
+    // And the bytes really are reachable through the new name, which a stat
+    // alone would not say.
+    expect(fs.readFileSync(String(inserts[0].videoPath), "utf8")).toBe(
+      "not a real video",
+    );
+  });
+
+  /**
+   * A hard link inherits the inode's mtime, which is UPLOAD time, so a brand
+   * new link is born older than the video sweep's one hour grace and would be
+   * enumerated and deleted as an orphan before the transaction commits. The
+   * route stamps it, and this is the assertion that stamp is not decoration.
+   */
+  it("stamps the new link so the sweep's grace protects it", async () => {
+    const original = walkthrough("old-mtime.mov");
+    const longAgo = new Date(Date.now() - 6 * 60 * 60 * 1000);
+    fs.utimesSync(original, longAgo, longAgo);
+    queryResults = [[failedRow(original)], [{ id: 5 }]];
+    insertReturns = [{ ...failedRow(original).job, id: 99 }];
+    deleteReturns = [{ id: 5 }];
+
+    await request(app).post("/5/retry");
+
+    const mtime = fs.statSync(String(inserts[0].videoPath)).mtimeMs;
+    expect(Date.now() - mtime).toBeLessThan(60 * 1000);
+  });
+
+  /**
+   * ONE NAME AT A TIME. The old path is unlinked after the commit, because two
+   * names for one inode make the retention budget stat the same bytes twice
+   * and report freeing bytes another link still holds.
+   */
+  it("removes the old walkthrough name once the new row is committed", async () => {
+    const original = walkthrough("superseded.mov");
+    queryResults = [[failedRow(original)], [{ id: 5 }]];
+    insertReturns = [{ ...failedRow(original).job, id: 99 }];
+    deleteReturns = [{ id: 5 }];
+
+    await request(app).post("/5/retry");
+
+    expect(fs.existsSync(original)).toBe(false);
+    expect(videosOnDisk()).toHaveLength(1);
   });
 
   it("scopes the retry to the caller's own failed job", async () => {
@@ -522,11 +618,19 @@ describe("POST /:jobId/retry", () => {
 
   /**
    * A COMMIT CAN FAIL AFTER POSTGRES APPLIED IT, so a 500 here does not mean
-   * the retry is not queued. Kicking anyway costs one query against a real
-   * rollback; skipping it leaves a committed retry sitting until an unrelated
-   * upload or a restart.
+   * the retry is not queued, and TWO things follow from that one fact.
+   *
+   * The runner is kicked, because skipping it leaves a committed retry sitting
+   * until an unrelated upload or a restart, while a kick against a real
+   * rollback costs one query that finds nothing.
+   *
+   * And the link is KEPT. This is the arm an earlier version got backwards: it
+   * unlinked on every failure, so a lost acknowledgement over a committed row
+   * left a queued job pointing at a walkthrough this request had just deleted,
+   * and the run spent its one attempt discovering that. A leaked file until the
+   * orphan sweep is the cheaper side of an outcome nothing here can resolve.
    */
-  it("kicks the runner even when the transaction fails, because the commit may have landed", async () => {
+  it("keeps the link and kicks the runner when the outcome is unknown", async () => {
     const original = walkthrough("ambiguous.mov");
     queryResults = [[failedRow(original)], [{ id: 5 }]];
     insertThrows = new Error("connection terminated during commit");
@@ -536,9 +640,8 @@ describe("POST /:jobId/retry", () => {
     expect(res.status).toBe(500);
     expect(lastTransactionCommitted).toBe(false);
     expect(kickJobRunner).toHaveBeenCalledTimes(1);
-    // And the link goes, because this arm cannot tell a rollback from a lost
-    // acknowledgement and leaving it would cost 500MB on every one.
-    expect(videosOnDisk()).toEqual(["ambiguous.mov"]);
+    expect(videosOnDisk()).toHaveLength(2);
+    expect(fs.existsSync(original)).toBe(true);
   });
 
   it("rejects a non-numeric id before touching anything", async () => {

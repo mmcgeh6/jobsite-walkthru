@@ -21,11 +21,19 @@ import { sweepOrphanedVideos, VIDEO_SWEEP_GRACE_MS } from "./job-runner";
  * `failed-video-retention.ts` rather than by which error arrived.
  *
  * WHAT THIS INTERVAL BOUNDS IS THEREFORE NOT THE DISK, and reading it as a
- * disk bound is the mistake to avoid. The budget is the disk bound and it is
- * also enforced at the moment of each failure. This is how long a walkthrough
- * already past that budget can sit before a pass is guaranteed to have looked
- * at it, which matters for the population no failure write covers: a row the
- * reclaim failed at the cap.
+ * disk bound is the mistake to avoid. The budget is the disk bound; this is how
+ * long a walkthrough already past it can sit before a pass is guaranteed to
+ * have looked.
+ *
+ * That population is not empty and naming it is the point. The runner enforces
+ * the budget itself when IT records a failure, but `reconcileInterruptedJobs`
+ * also writes terminal failures, on its own timer and at boot, and it does not:
+ * calling a deleter from the reclaim would be the first exception to that
+ * function's own rule that it never deletes a video on a stale-heartbeat
+ * suspicion. So a reclaim that fails several capped rows can leave the disk
+ * over budget until this timer fires. An earlier version of this paragraph said
+ * the budget was enforced at the moment of every failure, which was true of one
+ * of the two writers.
  *
  * An hour rather than the six the artifact sweep uses, because the unit here
  * is different. A walkthrough is up to 500MB on a 10GB disk, so a handful of

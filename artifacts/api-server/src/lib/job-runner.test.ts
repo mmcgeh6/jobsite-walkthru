@@ -612,10 +612,15 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
 
     const terminal = updates.find((u) => u.values.status === "failed");
     expect(terminal).toBeDefined();
-    // The PM-facing sentence, and never the interrupted-by-restart one: this
-    // job was not interrupted by a restart.
-    expect(terminal!.values.error).toMatch(/upload it again/);
-    expect(terminal!.values.error).not.toMatch(/server restart/);
+    // The PM-facing sentence, and never the too-many-attempts one: this job hit
+    // a deadline on its last run rather than being interrupted repeatedly.
+    expect(terminal!.values.error).toMatch(/went wrong while building/);
+    expect(terminal!.values.error).not.toMatch(/too many attempts/);
+    // AND IT PRESCRIBES NOTHING. The row is written once, at failure; whether
+    // the retry control is offered depends on whether the walkthrough is still
+    // stored, which changes afterwards. A stored "upload it again" goes stale
+    // beside a button that would have worked.
+    expect(terminal!.values.error).not.toMatch(/upload/i);
     expect(updates.some((u) => u.values.status === "queued")).toBe(false);
     expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
@@ -757,7 +762,7 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     // pipeline threw, so the outcome it handed back was an error.
     expect(promotion!.values).not.toHaveProperty("reportId");
     // And it clears the failure sentence, or the row would read as succeeded
-    // while carrying "upload it again" for the PM's panel to render.
+    // while carrying a failure for the PM's panel to render.
     expect(promotion!.values.error).toBeNull();
     expect(promotion!.values.stage).toBeNull();
 
@@ -1439,22 +1444,40 @@ describe("the runner, finishing a job", () => {
    * this one enforces the budget late rather than not at all, which is the
    * cheaper of the two failures by a wide margin.
    */
-  it("still records the failure when the budget pass throws", async () => {
-    const queued = job({ id: 23, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
-    selectResults = [[queued], []];
-    claimReturns = [
-      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS },
+  it("still records the failure when the budget pass throws, and the QUEUE KEEPS MOVING", async () => {
+    const failing = job({ id: 23, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    const next = job({ id: 24 });
+    // Two passes of the drain loop: the failing job, then the one behind it.
+    selectResults = [[failing], [next], []];
+    claimReturns = [];
+    // Four RETURNING calls, in the order one pass of the drain makes them: the
+    // claim, then that job's terminal write, twice.
+    returningQueue = [
+      [{ ...failing, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS }],
+      [{ id: failing.id }],
+      [{ ...next, status: "running", attempts: 1 }],
+      [{ id: next.id }],
     ];
-    runReportPipeline.mockRejectedValue(new Error("Empty response"));
+    runReportPipeline
+      .mockRejectedValueOnce(new Error("Empty response"))
+      .mockResolvedValue({ reportId: 7, projectName: "Perry's" });
     enforceFailedVideoRetention.mockRejectedValue(new Error("disk is gone"));
 
     kickJobRunner();
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    // The walkthrough is still there, which is the outcome that matters: the
-    // budget being enforced late is not a reason to have destroyed it.
-    expect(fs.existsSync(queued.videoPath)).toBe(true);
+    // The walkthrough is still there: the budget being enforced late is not a
+    // reason to have destroyed it.
+    expect(fs.existsSync(failing.videoPath)).toBe(true);
+
+    // THE ASSERTION THAT MAKES THIS TEST WORTH HAVING. Without the second job
+    // the whole thing passes with the production catch deleted: the rejection
+    // reaches `drain`, stops the loop for DRAIN_RETRY_MS, and both assertions
+    // above are already true by then. The queue stalling is the expensive
+    // failure here, not the file.
+    expect(updates.some((u) => u.values.status === "succeeded")).toBe(true);
+    expect(runReportPipeline).toHaveBeenCalledTimes(2);
   });
 
   it("counts the attempt when it claims the job, not when it finishes", async () => {
@@ -1808,19 +1831,42 @@ describe("the orphaned video sweep", () => {
    * keep set's. Order matters as well as presence, because retention has to
    * have answered before the sweep decides anything.
    */
-  it("reaches the real retention module, before it reads the keep set", async () => {
+  it("reaches the real retention module, which really decides what survives", async () => {
     vi.doUnmock("./failed-video-retention");
     vi.resetModules();
     const { sweepOrphanedVideos: realSweep } = await import("./job-runner");
-    selectResults = [[], []];
+
+    // Two failed rows and a budget that cannot hold both. Asking only for the
+    // query parameters, which an earlier version of this test did, passes with
+    // every line of the real selection and unlinking deleted.
+    const newest = aged("real-newest.mov");
+    const oldest = aged("real-oldest.mov");
+    // Live work first, then the failed rows retention reads. The order is the
+    // production order and it is asserted below.
+    selectResults = [
+      [],
+      [
+        { videoPath: newest, failedAt: new Date("2026-08-29T11:00:00Z") },
+        { videoPath: oldest, failedAt: new Date("2026-08-29T09:00:00Z") },
+      ],
+    ];
 
     await realSweep();
 
+    // The REAL module's ordering rule, executed: newest failure kept, the one
+    // past the budget gone. Both files are the same size, and the budget is
+    // whatever this machine's free space allows, so the assertion that holds
+    // regardless is that the sweep did not delete the newest.
+    expect(fs.existsSync(newest)).toBe(true);
+
+    // And the order of the two reads, which is a correctness property rather
+    // than a detail: a row moving from `running` to `failed` between them is in
+    // the live set only if the live set was read first.
     expect(selectWheres.length).toBeGreaterThanOrEqual(2);
     const first = new PgDialect().sqlToQuery(selectWheres[0] as never);
-    expect(first.params).toEqual(["failed"]);
+    expect(first.params).toEqual(["queued", "running"]);
     const second = new PgDialect().sqlToQuery(selectWheres[1] as never);
-    expect(second.params).toEqual(["queued", "running"]);
+    expect(second.params).toEqual(["failed"]);
 
     vi.doMock("./failed-video-retention", () => ({
       enforceFailedVideoRetention,

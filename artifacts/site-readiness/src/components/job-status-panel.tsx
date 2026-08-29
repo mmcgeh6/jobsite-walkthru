@@ -305,6 +305,17 @@ export function JobStatusPanel() {
               <p className="text-xs text-destructive break-words">
                 {job.error ?? "The upload could not be processed."}
               </p>
+              {/* WHAT TO DO LIVES HERE, NOT IN THE STORED MESSAGE. The server
+                  writes the failure sentence once, at the moment it fails, and
+                  whether a retry is possible depends on whether the walkthrough
+                  is still stored, which changes afterwards. So the row says
+                  what happened and this line says what is left to do, and it
+                  appears only when the button does not. */}
+              {!job.can_retry && (
+                <p className="text-xs text-muted-foreground break-words">
+                  Upload the walkthrough again to try.
+                </p>
+              )}
             </div>
             {/* ONLY WHEN THE SERVER SAYS THE WALKTHROUGH IS STILL THERE.
                 A retry with nothing to run is a button that fails every time it

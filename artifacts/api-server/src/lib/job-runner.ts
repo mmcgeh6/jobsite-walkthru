@@ -438,16 +438,23 @@ export const VIDEO_SWEEP_GRACE_MS = 60 * 60 * 1000;
  * Shown to the PM in the browser, so it must never carry an exception message,
  * a file path, a database string or anything from Gemini. Every sibling route
  * already returns a fixed 500 for the same reason.
+ *
+ * IT NO LONGER TELLS THEM WHAT TO DO, and that is the change rather than a
+ * shortening. Both of these used to end in "upload the video again", which was
+ * the only recovery there was. There is a Retry control now, and whether it is
+ * offered depends on whether the walkthrough is still stored, which is a fact
+ * about NOW and this sentence is written once, at the moment of failure. A
+ * stored instruction cannot stay true across that, so the row states what
+ * happened and the panel states what to do.
  */
 const GENERIC_FAILURE =
-  "Something went wrong while building this report. Your video is still on your phone, so you can upload it again.";
+  "Something went wrong while building this report from your walkthrough.";
 
 // Deliberately does NOT name a restart any more. Since a Gemini deadline spends
 // the same `attempts` budget, this sentence is reachable for a job that a
 // restart interrupted exactly once, and telling a PM their upload failed for a
 // reason that did not happen is worse than telling them less.
-const INTERRUPTED_FAILURE =
-  "Processing was stopped after too many attempts. Please upload the video again.";
+const INTERRUPTED_FAILURE = "Processing was stopped after too many attempts.";
 
 // One Sentry event per drain-loop OUTAGE, not per 30s retry; cleared by the
 // next clean drain. See the capture in kickJobRunner.
@@ -922,9 +929,15 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // run that failed because the volume was full sheds its 500MB when the
       // budget evicts it, rather than because we recognised the error.
       //
-      // `isRetryableRunFailure` is untouched and still decides the branch
-      // ABOVE: whether an unfinished run is requeued. Only the terminal file
-      // decision left.
+      // `isRetryableRunFailure` NOW DECIDES NOTHING, and saying so is the
+      // point. A first version of this comment claimed it still chose the
+      // branch above; it does not. Requeue versus terminal is
+      // `canRetryJob(job.attempts)` alone, and has been since any failure under
+      // the cap started being retried. The classifier's only remaining reader
+      // is the `reason` field on the requeue's log line, which is worth keeping
+      // because it is the one place an operator can tell a bound from a data
+      // failure. A reader who deletes it as dead will lose that and nothing
+      // else.
       outcome = { error: GENERIC_FAILURE };
     }
   }
@@ -1706,21 +1719,36 @@ export async function reconcileInterruptedJobs(): Promise<{
  * an operator reading one number cannot tell which happened.
  */
 export async function sweepOrphanedVideos(): Promise<number> {
-  // FIRST, AND ITS RESULT IS THE KEEP SET, not a second opinion about one.
-  // Retention decides what a failed walkthrough's lifetime is; asking it here
-  // and then re-deriving the same answer below would be two rules able to
-  // disagree, and the direction they would disagree in is this pass deleting
-  // what retention just chose to keep.
+  // THE LIVE WORK IS READ FIRST, AND THE ORDER IS THE CORRECTNESS ARGUMENT.
+  //
+  // These are two snapshots, not one, so a row can change status between them
+  // and land in neither set, and a file in neither set older than the grace is
+  // deleted. Only one of the two transitions is reachable, and this order makes
+  // it safe:
+  //
+  //   running -> failed, which every job that fails at the cap makes and the
+  //   reclaim makes on its own timer. Read live work FIRST and such a row is in
+  //   this set; read it second and it is in neither, and a walkthrough is
+  //   destroyed at the instant its retry became available.
+  //
+  //   failed -> queued is the retry, and it does not go through this window at
+  //   all: it points the new row at a NEW link whose mtime the route stamps, so
+  //   the grace protects it until it is committed and visible here.
+  const unfinished = await db
+    .select({ videoPath: reportJobsTable.videoPath })
+    .from(reportJobsTable)
+    .where(inArray(reportJobsTable.status, ["queued", "running"]));
+
+  // AND ITS RESULT IS PART OF THE KEEP SET, not a second opinion about one.
+  // Retention decides what a failed walkthrough's lifetime is; re-deriving that
+  // here would be two rules able to disagree, and the direction they would
+  // disagree in is this pass deleting what retention just chose to keep.
   //
   // It is allowed to throw. A pass that cannot read what it protects must
   // delete nothing, and an empty keep set is permission to delete everything.
   // `startVideoSweep` catches and logs, and the boot caller does the same.
   const retention = await enforceFailedVideoRetention();
 
-  const unfinished = await db
-    .select({ videoPath: reportJobsTable.videoPath })
-    .from(reportJobsTable)
-    .where(inArray(reportJobsTable.status, ["queued", "running"]));
   const keep = new Set([
     ...unfinished.map((row) => row.videoPath),
     ...retention.retained,
