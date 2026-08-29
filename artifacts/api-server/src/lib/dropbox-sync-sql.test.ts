@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db/schema";
 import {
   DB_NOW_EPOCH_MS,
   DB_NOW_NAIVE,
@@ -9,6 +10,8 @@ import {
   MAX_RETRY_AFTER_MS,
   retryAfterFromDbNow,
   assertRecoveryBounds,
+  sweeperMayServe,
+  undeliverable,
 } from "./dropbox-sync-sql";
 
 /**
@@ -233,5 +236,68 @@ describe("reportIsBehind", () => {
     expect(text).not.toContain(" s.");
     expect(text).not.toContain(" r.");
     expect(text).not.toContain(" p.");
+  });
+});
+
+describe("sweeperMayServe", () => {
+  it("renders the whole predicate, both clauses and both operators", () => {
+    const { sql: text, params } = render(sweeperMayServe(sql.raw("s")));
+
+    // THE WHOLE STRING, for the reason at the top of this file. `toContain`
+    // cannot see `<` become `<=`, which would let a report one failure past the
+    // cap back into the queue for ever, and it cannot see `retry_after`'s
+    // comparison flip, which would serve only the reports that are parked.
+    expect(text).toBe(
+      "(\n       coalesce(s.permanent_failures, 0) < $1\n   AND coalesce(s.retry_after, '-infinity'::timestamp) < (now() AT TIME ZONE 'UTC')\n  )",
+    );
+    // The cap arrives as a bound parameter, from the schema, not inlined.
+    expect(params).toEqual([MAX_PERMANENT_SYNC_FAILURES]);
+  });
+
+  it("takes the alias it is given, so two statements can use two aliases", () => {
+    expect(render(sweeperMayServe(sql.raw("x"))).sql).toContain(
+      "coalesce(x.permanent_failures, 0)",
+    );
+  });
+
+  it("coalesces the failure count, which is what makes a missing sync row visible", () => {
+    // The watchdog LEFT JOINs the sync row so it can see a report that has none,
+    // which is what a broken marking statement leaves behind. Without the
+    // coalesce that comparison is NULL, the row is filtered out, and the one
+    // state with no other signal anywhere becomes invisible here too. Asserted
+    // rather than left to the whole-string pin so the reason travels with it.
+    expect(render(sweeperMayServe(sql.raw("s"))).sql).toContain(
+      "coalesce(s.permanent_failures, 0)",
+    );
+  });
+});
+
+describe("undeliverable", () => {
+  it("renders the whole predicate", () => {
+    const { sql: text, params } = render(undeliverable(sql.raw("s")));
+
+    expect(text).toBe("(\n    coalesce(s.permanent_failures, 0) >= $1\n  )");
+    expect(params).toEqual([MAX_PERMANENT_SYNC_FAILURES]);
+  });
+
+  it("is NOT the negation of sweeperMayServe, and that is the point", () => {
+    // `sweeperMayServe` is also false for a report merely sitting out a
+    // backoff, which is a healthy state. An alarm built on its negation would
+    // fire on every ordinary retry. These two are asked separately because the
+    // middle ground, waiting correctly, belongs to neither.
+    const served = render(sweeperMayServe(sql.raw("s"))).sql;
+    const terminal = render(undeliverable(sql.raw("s"))).sql;
+
+    expect(served).toContain("retry_after");
+    expect(terminal).not.toContain("retry_after");
+  });
+
+  it("agrees with the cap the schema and the writer both use", () => {
+    // A RELATIONSHIP, not two literals. `deadLetter` writes exactly this value
+    // into the column, so a fragment carrying a different one would classify a
+    // freshly dead-lettered report as still serviceable.
+    expect(render(undeliverable(sql.raw("s"))).params).toEqual(
+      render(sweeperMayServe(sql.raw("s"))).params,
+    );
   });
 });

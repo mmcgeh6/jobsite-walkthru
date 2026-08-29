@@ -5,6 +5,7 @@ import {
   instantFromEpochMs,
   mapCandidateRow,
   nullableInstantFromEpochMs,
+  mapQueueHealthRow,
 } from "./dropbox-sync-row";
 
 describe("instantFromEpochMs", () => {
@@ -390,5 +391,93 @@ describe("whole-number columns get the same plain-decimal rule", () => {
 
   it("still accepts an integer sent as text, which pg does for bigint", () => {
     expect(mapCandidateRow({ ...row, report_id: "11" }).reportId).toBe(11);
+  });
+});
+
+describe("mapQueueHealthRow", () => {
+  const row = () => ({
+    head_report_id: "7",
+    head_behind_since_ms: "1787900000000.123",
+    serviceable_count: "4",
+    undeliverable_count: "0",
+    now_ms: "1787900600000.456",
+  });
+
+  it("converts the two counts, which arrive as bigint TEXT", () => {
+    // `count(*)` is bigint and `pg` hands bigint over as a string rather than
+    // risk losing precision above 2^53. `as number` compiles here, does not
+    // throw, and makes `serviceableCount + 1` evaluate to "41": the alarm then
+    // reports a queue depth that is a lie, in a shape nothing downstream can
+    // catch because it never becomes NaN.
+    const mapped = mapQueueHealthRow(row());
+
+    expect(mapped.serviceableCount).toBe(4);
+    expect(typeof mapped.serviceableCount).toBe("number");
+    expect(mapped.undeliverableCount).toBe(0);
+  });
+
+  it("converts the clock, fraction and all", () => {
+    // `EXTRACT(EPOCH FROM now()) * 1000` keeps Postgres's sub-millisecond
+    // fraction, so the value is not a whole number. Routing it through the
+    // whole-number converter would reject the ordinary case outright.
+    expect(mapQueueHealthRow(row()).now.getTime()).toBe(1787900600000);
+  });
+
+  it("keeps a missing anchor as null rather than inventing an instant", () => {
+    const mapped = mapQueueHealthRow({
+      ...row(),
+      head_behind_since_ms: null,
+    });
+
+    expect(mapped.headBehindSince).toBeNull();
+  });
+
+  it("keeps an empty queue as null, which is the ordinary state", () => {
+    const mapped = mapQueueHealthRow({
+      ...row(),
+      head_report_id: null,
+      head_behind_since_ms: null,
+    });
+
+    expect(mapped.headReportId).toBeNull();
+  });
+
+  it("throws when the statement returns NO row, rather than reporting a healthy queue", () => {
+    // The statement is written to return one row always, including when
+    // nothing is behind. If it is ever edited into one that can return none,
+    // `rows[0]` is undefined and every field reads undefined: the watchdog
+    // would then see an empty queue for ever, on a queue it can no longer see.
+    // The watchdog swallows its own failures, so this throw is what makes that
+    // edit loud instead of silent.
+    expect(() => mapQueueHealthRow(undefined)).toThrow(/returned no row/);
+  });
+
+  it("throws when a column is dropped from the statement, per column", () => {
+    // `undefined` means the alias is gone, which is a different fault from a
+    // SQL NULL and must not be folded into one: read as "no anchor" or "empty
+    // queue", a renamed alias would look like a healthy queue for ever.
+    for (const column of [
+      "head_report_id",
+      "head_behind_since_ms",
+      "serviceable_count",
+      "undeliverable_count",
+      "now_ms",
+    ]) {
+      const broken: Record<string, unknown> = row();
+      delete broken[column];
+
+      expect(() => mapQueueHealthRow(broken)).toThrow();
+    }
+  });
+
+  it("refuses a count that is not a plain decimal", () => {
+    // Same rule the rest of this module enforces. `Number("")` is 0 and
+    // `Number("0x10")` is 16, both finite, both wrong.
+    expect(() =>
+      mapQueueHealthRow({ ...row(), serviceable_count: "" }),
+    ).toThrow();
+    expect(() =>
+      mapQueueHealthRow({ ...row(), undeliverable_count: "0x10" }),
+    ).toThrow();
   });
 });

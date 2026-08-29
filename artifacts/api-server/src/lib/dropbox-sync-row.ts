@@ -3,7 +3,7 @@
 // kept where its per-field documentation already lives; a second copy here
 // would have to be maintained by hand, and structural typing would not flag a
 // field added to only one of them.
-import type { SyncCandidate } from "./dropbox-sync-store";
+import type { QueueHealthReading, SyncCandidate } from "./dropbox-sync-store";
 
 /**
  * Reading a timestamp out of a raw `db.execute()` row, safely.
@@ -299,4 +299,57 @@ export function candidateBatchNow(rows: RawCandidateRow[]): Date {
   return first === undefined
     ? new Date()
     : instantFromEpochMs(first["db_now_ms"], "db_now");
+}
+
+/**
+ * The watchdog's single row, mapped.
+ *
+ * Here rather than in the store for the reason the whole module exists: nothing
+ * under `pnpm run test` can import `dropbox-sync-store.ts`, so a conversion
+ * written inline there is a conversion no assertion reaches, and putting
+ * `as Date` back into one of those is what took delivery down for a day.
+ *
+ * THE TWO COUNTS COME BACK AS STRINGS. `count(*)` is `bigint`, and `pg` hands
+ * `bigint` over as text rather than risk a silent precision loss above 2^53. So
+ * `as number` compiles, does not throw, and makes `serviceableCount + 1` read
+ * `"31"`: the alarm then reports a queue depth that is a lie in a shape nothing
+ * else in the pipeline would catch. `wholeNumber` converts and refuses anything
+ * that is not a plain decimal.
+ *
+ * `row` is typed as possibly missing on purpose. The statement is written to
+ * return exactly one row always, and this is the assertion of that rather than
+ * a defence against it: if the statement is ever edited into one that can
+ * return none, this throws with a sentence naming the cause instead of handing
+ * the watchdog an object full of undefined that its own catch would swallow.
+ */
+export function mapQueueHealthRow(
+  row: Record<string, unknown> | undefined,
+): QueueHealthReading {
+  if (row === undefined) {
+    throw new TypeError(
+      "the queue health statement returned no row; it is written to return one always, including when nothing is behind",
+    );
+  }
+  return {
+    headReportId: nullableWholeNumber(row["head_report_id"], "head_report_id"),
+    headBehindSince: nullableInstantFromEpochMs(
+      row["head_behind_since_ms"],
+      "head_behind_since_ms",
+    ),
+    serviceableCount: wholeNumber(
+      row["serviceable_count"],
+      "serviceable_count",
+    ),
+    undeliverableCount: wholeNumber(
+      row["undeliverable_count"],
+      "undeliverable_count",
+    ),
+    // `instantFromEpochMs`, NOT `wholeNumber`, and the difference is not style.
+    // `EXTRACT(EPOCH FROM now()) * 1000` carries the sub-millisecond fraction
+    // Postgres keeps, so the value arrives as "1787975643123.456" and the
+    // whole-number check rejects it outright. Every read of a clock in this
+    // module goes through the converter that expects that fraction; only the
+    // two `count(*)` columns are whole, and those are bigint text.
+    now: instantFromEpochMs(row["now_ms"], "now_ms"),
+  };
 }
