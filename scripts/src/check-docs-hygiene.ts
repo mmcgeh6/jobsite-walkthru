@@ -548,6 +548,63 @@ export const RULES: readonly Rule[] = [
       /(?:\bepic\b|\bsiz(?:e|ed|ing)\b|\bscored?\b|\bestimat|\bstory\b|\bfibonacci\b|\bt-shirt\b|\bvelocity\b|\bsprint\b|\bbacklog\b|\b\d+\s*(?:SP|pts)\b|\bSP\s?=\s?\d+|\b\d+-pointer\b)/i,
     message: "planning estimate; it belongs in the planning tool, not the repo",
   },
+  {
+    id: "effort-sizing",
+    docsOnly: false,
+    // THE OTHER SCALE. The rule above catches effort written as a number; this
+    // catches it written as a size. They are separate because the shapes share
+    // nothing: there is no digit to key on here, only a label sitting on a letter,
+    // so the gate that makes the rule above safe has nothing to work with.
+    //
+    // THE BINDING IS THE WHOLE RULE. `best effort` is what this codebase calls
+    // work it attempts and abandons after the commit, across the API server, the
+    // frontend and their tests. A rule matching the bare word reports all of it
+    // and is turned off the same week, so the label has to sit directly on a size.
+    //
+    // TWO SHAPES AND NOTHING WIDER: a labelled field (`- **Effort**: M`,
+    // `Effort:  XL`) and a table column that declares itself in its header
+    // (`| Effort |`), which is the only line a per-line scan can see a column
+    // from. This repository was already clean of both when the rule landed; it
+    // ships here so it stays that way, since the shape arrives with a document
+    // written elsewhere rather than by drift.
+    //
+    // ONE LIMIT, STATED: the size letters are matched case-sensitively, so
+    // `EFFORT: M` in a shouting heading escapes. Case-insensitive, the `S` arm
+    // reads `Best effort: some platforms refuse to open a file`, which is a real
+    // comment in this repository, and a rule that reports a comment about file
+    // handling is a rule somebody deletes.
+    pattern:
+      /\|\s*[Ee]ffort\s*\||\b[Ee]ffort\*{0,2}\s*:\s*\*{0,2}\s*(?:XS|S|M|L|XL|XXL)(?:\s*[\u2013\u2014-]\s*(?:XS|S|M|L|XL|XXL))?\b/,
+    message:
+      "how big the work was expected to be, on a t-shirt scale; keep what made it large",
+  },
+  {
+    id: "process-scale",
+    docsOnly: false,
+    // HOW MUCH MACHINERY WAS POINTED AT THE WORK. `reviewer-voices` catches a
+    // tally of which reviewers agreed; this catches the count of how many ran at
+    // all: `45 agents`, `3 independent skeptics`, `4 specialist reviews`. Nobody
+    // inheriting this repository can act on any of it, and it dates the moment
+    // the method changes.
+    //
+    // THE DIGIT AND THE PLURAL ARE THE NARROWING. A number bound to a plural
+    // actor is a scale claim; the same words without both are ordinary prose.
+    // `2 agent turns are persisted` and `4 specialist tools are configured` stay
+    // legal, and a singular is admitted only when a review word settles the sense
+    // (`4 specialist reviews`).
+    //
+    // DELIBERATELY ABSENT: `adversarial`. It reads as our method in "adversarial
+    // review of an earlier draft flagged this" and as the software's own threat
+    // model in "quadratic backtracking on adversarial strings", and this
+    // repository carries both, in the same files. A rule cannot separate them,
+    // so it would report legitimate lines and then be deleted. The attribution
+    // sense is left to `reviewer-credit`, which requires the credit to stand
+    // alone inside brackets.
+    pattern:
+      /\b\d+\s+(?:parallel\s+|independent\s+)?(?:(?:sub-?)?agents|skeptics|reviewers|critics|specialists|(?:agent|reviewer|specialist)\s+(?:reviews?|passes))\b/i,
+    message:
+      "a count of the reviewers or passes that were run; state what was found",
+  },
 ];
 
 /** Should this tracked path be read at all? Exported so the filter is testable. */

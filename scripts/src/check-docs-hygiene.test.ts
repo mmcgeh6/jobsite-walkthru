@@ -1391,6 +1391,65 @@ describe("our-tooling-name: a stack nobody inheriting this repository has", () =
   });
 });
 
+describe("effort-sizing: how big the work was expected to be", () => {
+  it("catches a size bound to the label, as a field or a table column", () => {
+    for (const line of [
+      "- **Effort**: M",
+      "- **Effort**: S\u2013M",
+      "  Effort:  XL      Risk: High (the credentials do not exist yet)",
+      "| # | Expansion | Effort | Decision |",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toContain("effort-sizing");
+    }
+  });
+
+  // THE NEGATIVE HALF, AND IT IS WHY THE LABEL HAS TO SIT ON THE SIZE. This
+  // repository calls work it attempts and abandons "best effort", in the API
+  // server, the frontend and their tests. A rule matching the bare word reports
+  // every one of those lines and is deleted the same week.
+  it("allows the word without a size beside it", () => {
+    for (const line of [
+      "  // safe. Best effort: some platforms refuse to open a file",
+      "  // best effort and runs after the commit, so a 204 carries no meaning",
+      " * Everything is best effort. A report is gone once the transaction commits.",
+      "the effort to reach the roof is why this is scheduled",
+      "| Measure | Owner | Due | Status |",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+});
+
+describe("process-scale: how many reviewers or passes were run", () => {
+  it("catches a count bound to a plural actor", () => {
+    for (const line of [
+      "Finding refutation: 45 agents, 3 skeptics each",
+      "every finding was checked by 3 independent skeptics",
+      "8 parallel agents across 9 categories",
+      "a cross-model pass, 4 specialist reviews and a red team",
+      "design approved, reviewed by 2 subagents",
+    ]) {
+      expect(patternRulesFor("a.md", line), line).toContain("process-scale");
+    }
+  });
+
+  // The digit and the plural are the narrowing. Without both this reads ordinary
+  // sentences about the software rather than about who reviewed it, and the word
+  // this rule deliberately never touches is "adversarial": both senses are live
+  // in this repository, in the same files.
+  it("allows a count of something that is not a reviewer", () => {
+    for (const line of [
+      "2 agent turns are persisted per conversation",
+      "4 specialist tools are configured for the client",
+      "the agent router exposes an endpoint per tool",
+      "quadratic backtracking on adversarial strings",
+      "stays linear on a token run next to a URL",
+    ]) {
+      expect(patternRulesFor("src/x.ts", line), line).toEqual([]);
+    }
+  });
+});
+
 describe("reviewer-credit: a credit standing alone in brackets", () => {
   it("catches a credit appended to a line that carries the finding", () => {
     for (const line of [
