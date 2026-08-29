@@ -163,7 +163,7 @@ export function Home() {
       toast({
         title: "Invalid file type",
         description:
-          "Please upload a video. If your phone did not label the file, its name has to end in .mp4, .mov or another video extension.",
+          "Please upload a video. If your phone did not label it, its file name must end in .mp4 or .mov.",
         variant: "destructive",
       });
       return false;
