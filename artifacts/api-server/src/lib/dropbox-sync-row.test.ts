@@ -441,6 +441,36 @@ describe("mapQueueHealthRow", () => {
     expect(mapQueueHealthRow(row()).now.getTime()).toBe(1787900600000);
   });
 
+  it("keeps a NEVER DELIVERED report's last delivery as null, on both heads", () => {
+    // The ordinary case for the alarm that matters most: during an outage the
+    // oldest report has never been delivered, so `synced_at` is null. A
+    // mutation proved this unguarded, because every fixture here supplied a
+    // value. Read non-nullably it throws, the watchdog's own catch swallows the
+    // throw, and the monitor is dead in exactly the incident it exists for.
+    const mapped = mapQueueHealthRow({
+      ...row(),
+      head_synced_at_ms: null,
+      oldest_synced_at_ms: null,
+    });
+
+    expect(mapped.headSyncedAt).toBeNull();
+    expect(mapped.oldestSyncedAt).toBeNull();
+  });
+
+  it("keeps a never-delivered OLDEST report readable when the head has been delivered", () => {
+    // The two are independent: the serviceable head can have been delivered
+    // while the oldest report in the whole population never has.
+    const mapped = mapQueueHealthRow({
+      ...row(),
+      oldest_report_id: "11",
+      oldest_synced_at_ms: null,
+    });
+
+    expect(mapped.oldestReportId).toBe(11);
+    expect(mapped.oldestSyncedAt).toBeNull();
+    expect(mapped.headSyncedAt).not.toBeNull();
+  });
+
   it("keeps a missing anchor as null rather than inventing an instant", () => {
     const mapped = mapQueueHealthRow({
       ...row(),

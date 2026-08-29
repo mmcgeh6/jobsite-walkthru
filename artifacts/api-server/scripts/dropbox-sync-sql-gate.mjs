@@ -797,6 +797,57 @@ section("0. the statements here still match the ones the server runs");
 // subquery beside it. That is the same failure this file already records for
 // the frame picker, and a drift check that answers about the wrong statement is
 // worse than none, because it gets quoted as coverage.
+// THE CANDIDATE READ'S SHARED-FRAGMENT USE, IN ITS OWN SLICE.
+//
+// Section 0's copy of this check is in the shared haystack, and a mutation
+// proved it blind: reverting `listCandidates` to two hand-written clauses left
+// it GREEN, because `readQueueHealth` in the same file still contains the
+// identical fragment call and the pile cannot tell which statement it found it
+// in. That is the same failure this file already records for the frame picker,
+// reproduced here, and it matters more than it looks: two hand-written copies
+// of that predicate are two chances for the sweeper and its watchdog to
+// disagree about which reports the client is owed.
+section("0a. the candidate read still asks the shared population fragment");
+{
+  const store = fs.readFileSync(STORE, "utf8");
+  const squash = (s) => s.replace(/\s+/g, " ").trim();
+  const from = store.indexOf("async function listCandidates");
+  const to = store.indexOf("async function claim", from);
+  // COMMENTS STRIPPED FIRST, and the negative checks below are why. This
+  // function's body explains in prose why the backoff clause has to live in
+  // this statement, so a scan of the raw text finds the words it is looking for
+  // inside the sentence that says where they should be. Measured: the check
+  // failed on correct code for exactly that reason. Same lesson this repository
+  // has recorded once already about a scan counting its own documentation.
+  const code = squash(
+    store
+      .slice(from, to)
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/^\s*\/\/.*$/gm, " "),
+  );
+  check(
+    "the candidate read is where this gate expects to find it",
+    from !== -1 && to > from,
+    `from=${from} to=${to}`,
+  );
+  // AND THE STRIPPER LEFT REAL CODE BEHIND. A stripper that ate everything
+  // would satisfy both negative checks below and prove nothing at all.
+  check(
+    "and stripping its comments left the statement itself",
+    code.length > 400 && code.includes("FROM report_dropbox_syncs s"),
+    `length=${code.length}`,
+  );
+  check(
+    "it filters on the shared fragment, not a hand-written copy",
+    code.includes(squash('AND ${sweeperMayServe(sql.raw("s"))}')),
+  );
+  check(
+    "and carries no second spelling of the cap beside it",
+    !code.includes("permanent_failures <"),
+  );
+  check("nor of the backoff", !code.includes("retry_after, '-infinity'"));
+}
+
 section("0b. the queue watchdog's own statement has not drifted");
 {
   const store = fs.readFileSync(STORE, "utf8");
