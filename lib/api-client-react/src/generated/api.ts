@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.19.1
+ * OpenAPI spec version: 0.20.0
  */
 import {
   useMutation,
@@ -904,6 +904,82 @@ export const useDismissReportJob = <TError = ErrorType<ErrorResponse | Unauthori
         TContext
       > => {
       return useMutation(getDismissReportJobMutationOptions(options));
+    }
+
+export const getRetryReportJobUrl = (jobId: number,) => {
+
+
+
+
+  return `/api/jobs/${jobId}/retry`
+}
+
+/**
+ * The recovery from a failed report that does not cost a second drive to the jobsite or a 500MB upload over cellular. Only a failed job, and only the caller's own.
+
+It creates a NEW job over the same walkthrough and removes the failed one, so the answer carries a different id from the one in the path. A client holding the old id has nothing to poll; use the returned job.
+
+The new job gets ONE run rather than a fresh budget of automatic attempts. A person pressing this is evidence to try once more, not evidence to replay a whole incident's worth of retries on a worker that processes one report at a time.
+
+ * @summary Run a failed job again over the walkthrough already uploaded
+ */
+export const retryReportJob = async (jobId: number, options?: RequestInit): Promise<ReportJob> => {
+
+  return customFetch<ReportJob>(getRetryReportJobUrl(jobId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+export const getRetryReportJobMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext> => {
+
+const mutationKey = ['retryReportJob'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof retryReportJob>>, {jobId: number}> = (props) => {
+          const {jobId} = props ?? {};
+
+          return  retryReportJob(jobId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RetryReportJobMutationResult = NonNullable<Awaited<ReturnType<typeof retryReportJob>>>
+
+    export type RetryReportJobMutationError = ErrorType<ErrorResponse | UnauthorizedResponse>
+
+    /**
+ * @summary Run a failed job again over the walkthrough already uploaded
+ */
+export const useRetryReportJob = <TError = ErrorType<ErrorResponse | UnauthorizedResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryReportJob>>, TError,{jobId: number}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof retryReportJob>>,
+        TError,
+        {jobId: number},
+        TContext
+      > => {
+      return useMutation(getRetryReportJobMutationOptions(options));
     }
 
 export const getListReportsUrl = (params?: ListReportsParams,) => {

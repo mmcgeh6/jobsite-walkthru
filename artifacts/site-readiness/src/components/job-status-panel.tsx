@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2, AlertCircle, X } from "lucide-react";
+import { Loader2, AlertCircle, RotateCcw, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useListReportJobs,
   useDismissReportJob,
+  useRetryReportJob,
   getListReportJobsQueryKey,
   getListReportsQueryKey,
   getListProjectsQueryKey,
@@ -14,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { RetryButton } from "@/components/retry-button";
 import { isRetryingAfterFailure } from "@/lib/query-retry";
+import { isConflict } from "@/lib/api-errors";
 import { useToast } from "@/hooks/use-toast";
 
 const ACTIVE_POLL_MS = 3000;
@@ -73,6 +75,7 @@ export function JobStatusPanel() {
   const isLoading = jobsQuery.isLoading && !showFailure;
 
   const dismissMutation = useDismissReportJob();
+  const retryMutation = useRetryReportJob();
 
   // Which jobs were in flight last time we looked. A job leaving this set is the
   // only signal we get that it finished, because a succeeded job drops out of
@@ -143,6 +146,51 @@ export function JobStatusPanel() {
     // jobs is the only real input; the rest are stable references.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobs]);
+
+  /**
+   * Run a failed upload again over the walkthrough already on the server.
+   *
+   * THE JOBS LIST IS INVALIDATED ON FAILURE TOO, and that is not defensive
+   * tidying. The server's commit can land and its acknowledgement be lost, so a
+   * 500 here can mean the retry is already queued and the failed row this panel
+   * is still drawing no longer exists. Refetching is the only way the panel
+   * finds out; without it the row sits there offering a button that will now
+   * answer 404.
+   *
+   * A 409 gets its own words because it is the one outcome the project manager
+   * can act on: the walkthrough has been reclaimed and the only way forward is
+   * another upload. Everything else is "try again".
+   */
+  const handleRetry = (job: ReportJob) => {
+    retryMutation.mutate(
+      { jobId: job.id },
+      {
+        onSuccess: () => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
+          });
+          toast({
+            title: "Processing again",
+            description: `${job.project_name} is back in the queue.`,
+          });
+        },
+        onError: (err) => {
+          queryClient.invalidateQueries({
+            queryKey: getListReportJobsQueryKey(),
+          });
+          toast({
+            title: isConflict(err)
+              ? "The video is no longer stored"
+              : "Could not start it again",
+            description: isConflict(err)
+              ? "Upload the walkthrough again to process it."
+              : "Check your signal and try again.",
+            variant: "destructive",
+          });
+        },
+      },
+    );
+  };
 
   const handleDismiss = (job: ReportJob) => {
     dismissMutation.mutate(
@@ -258,6 +306,30 @@ export function JobStatusPanel() {
                 {job.error ?? "The upload could not be processed."}
               </p>
             </div>
+            {/* ONLY WHEN THE SERVER SAYS THE WALKTHROUGH IS STILL THERE.
+                A retry with nothing to run is a button that fails every time it
+                is pressed, which teaches a PM to distrust the one control that
+                saves them a drive back to the site. The server answers this
+                per row rather than the client guessing from the age of the
+                failure. */}
+            {job.can_retry && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => handleRetry(job)}
+                disabled={retryMutation.isPending}
+                // 44px, and the pair of controls is the reason it matters more
+                // here than on a lone button: Retry and Dismiss sit next to
+                // each other and do opposite things, so an undersized target is
+                // not a missed tap but the wrong one, permanently clearing the
+                // upload the PM meant to run again.
+                className="shrink-0 h-11 w-11 p-0 rounded-none touch-manipulation"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                <span className="sr-only">Try {job.project_name} again</span>
+              </Button>
+            )}
             <Button
               type="button"
               variant="ghost"

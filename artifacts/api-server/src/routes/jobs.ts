@@ -1,6 +1,16 @@
+import fs from "fs/promises";
+import path from "path";
+import { randomUUID } from "crypto";
 import { Router, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, or } from "drizzle-orm";
-import { db, reportJobsTable, projectsTable } from "@workspace/db";
+import {
+  db,
+  reportJobsTable,
+  projectsTable,
+  MAX_REPORT_JOB_ATTEMPTS,
+} from "@workspace/db";
+import { VIDEOS_DIR } from "../lib/storage-paths";
+import { kickJobRunner } from "../lib/job-runner";
 
 const router = Router();
 
@@ -15,10 +25,13 @@ const FAILED_VISIBLE_MS = 24 * 60 * 60 * 1000;
  * A job carries either an existing project or the name of one that will be
  * created when it succeeds, so this is a coalesce rather than a join alone.
  */
-function jobShape(row: {
-  job: typeof reportJobsTable.$inferSelect;
-  projectName: string | null;
-}) {
+function jobShape(
+  row: {
+    job: typeof reportJobsTable.$inferSelect;
+    projectName: string | null;
+  },
+  canRetry: boolean,
+) {
   return {
     id: row.job.id,
     status: row.job.status,
@@ -29,7 +42,37 @@ function jobShape(row: {
     error: row.job.error,
     created_at: row.job.createdAt.toISOString(),
     updated_at: row.job.updatedAt.toISOString(),
+    can_retry: canRetry,
   };
+}
+
+/**
+ * Can this job be retried right now?
+ *
+ * TWO FACTS, and neither of them is the retention policy. The row has failed,
+ * and the walkthrough is still on disk. Restating the budget here would be a
+ * second copy of a rule that lives in `failed-video-retention.ts`, and the two
+ * would drift in the direction of a control that is offered and then refuses.
+ *
+ * It touches the filesystem, which is why it is a function rather than a
+ * column: the file can go at any time, and the answer has to be about this
+ * instant. It is also only ever asked about the caller's own failed jobs inside
+ * a 24 hour window, so the number of stats per response is small.
+ *
+ * It is NOT a lock, and the route does not treat it as one. Between this answer
+ * and the press, the sweep can reclaim the file, which is what the retry's 409
+ * is for.
+ */
+async function canRetryJob(
+  job: typeof reportJobsTable.$inferSelect,
+): Promise<boolean> {
+  if (job.status !== "failed") return false;
+  try {
+    await fs.stat(job.videoPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const baseSelect = () =>
@@ -73,7 +116,11 @@ router.get("/", async (req: Request, res: Response) => {
       )
       .orderBy(desc(reportJobsTable.createdAt));
 
-    res.json(rows.map(jobShape));
+    res.json(
+      await Promise.all(
+        rows.map(async (row) => jobShape(row, await canRetryJob(row.job))),
+      ),
+    );
   } catch (err) {
     req.log.error({ err }, "Failed to list report jobs");
     res.status(500).json({ error: "Failed to list jobs" });
@@ -117,7 +164,7 @@ router.get("/:jobId", async (req: Request, res: Response) => {
       return;
     }
 
-    res.json(jobShape(row));
+    res.json(jobShape(row, await canRetryJob(row.job)));
   } catch (err) {
     req.log.error({ err }, "Failed to get report job");
     res.status(500).json({ error: "Failed to get job" });
@@ -164,6 +211,199 @@ router.delete("/:jobId", async (req: Request, res: Response) => {
     req.log.error({ err }, "Failed to delete report job");
     res.status(500).json({ error: "Failed to delete job" });
   }
+});
+
+/**
+ * The failed row went away between the select and the delete.
+ *
+ * A SENTINEL THROWN, never a refusal returned, and this is the trap the class
+ * exists to make impossible to forget. A drizzle transaction callback COMMITS
+ * when it returns and rolls back only when it throws, so returning a 404 from
+ * inside would commit the replacement row it was refusing, leaving two jobs
+ * over one walkthrough. Mapped to the response outside the transaction.
+ */
+class RetryRaceLost extends Error {}
+
+// POST /api/jobs/:jobId/retry — run a failed job again over the same upload.
+//
+// THE ORDER OF THE FOUR STEPS IS THE WHOLE DESIGN. Read them before changing
+// any of them, because each one is load-bearing against a different writer.
+router.post("/:jobId/retry", async (req: Request, res: Response) => {
+  const jobId = Number(req.params.jobId);
+  if (!Number.isInteger(jobId) || jobId <= 0) {
+    res.status(400).json({ error: "Invalid job ID" });
+    return;
+  }
+
+  const owner = req.user;
+  if (!owner) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+
+  // ONE. Read, and write nothing. A miss here is the only 404 this operation
+  // can answer without having touched anything.
+  let existing: Awaited<ReturnType<typeof baseSelect>>[number] | undefined;
+  try {
+    [existing] = await baseSelect()
+      .where(
+        and(
+          eq(reportJobsTable.id, jobId),
+          eq(reportJobsTable.createdBy, owner.id),
+          eq(reportJobsTable.status, "failed"),
+        ),
+      )
+      .limit(1);
+  } catch (err) {
+    req.log.error({ err, jobId }, "Failed to read a job for retry");
+    res.status(500).json({ error: "Failed to retry job" });
+    return;
+  }
+
+  if (!existing) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  // TWO. THE FENCE, and it is a hard link rather than a check.
+  //
+  // A stat here would prove only that the file existed at this instant. The
+  // video sweep takes its keep set and then unlinks in a separate step, so a
+  // pass that snapshotted before this request can unlink AFTER any check we
+  // make, and the requeued job would find nothing. A second link to the same
+  // inode cannot lose that race: once it exists the bytes survive the old path
+  // being unlinked, by this process or by an older image still serving during a
+  // deploy. It costs no disk.
+  //
+  // It is also the honest answer to "is the walkthrough still there". ENOENT
+  // here is a 409 with nothing written, rather than a repair after a commit.
+  //
+  // The new name is a bare uuid, matching what multer writes: nothing derives
+  // anything from a video's filename (the analysis reads original_filename),
+  // and a directory of one shape is easier to reason about than two.
+  const retryVideoPath = path.join(VIDEOS_DIR, randomUUID());
+  try {
+    await fs.link(existing.job.videoPath, retryVideoPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      res.status(409).json({
+        error:
+          "That walkthrough is no longer stored, so it cannot be processed again. Please upload the video again.",
+      });
+      return;
+    }
+    req.log.error(
+      { err, jobId, videoPath: existing.job.videoPath },
+      "Failed to claim a walkthrough for retry",
+    );
+    res.status(500).json({ error: "Failed to retry job" });
+    return;
+  }
+
+  // THREE. One transaction: lock, insert, delete.
+  let created: typeof reportJobsTable.$inferSelect | undefined;
+  try {
+    created = await db.transaction(async (tx) => {
+      // FOR UPDATE, and it is not decoration. This is READ COMMITTED, so every
+      // statement takes a fresh snapshot: without the lock two presses both see
+      // the failed row, both insert a replacement, and only one delete matches.
+      // That leaves two queued jobs over one walkthrough, and the first run to
+      // finish deletes the file under the second. The lock makes the second
+      // request wait and then find nothing, which is the 404 it deserves.
+      //
+      // It is also what serialises this against a concurrent dismiss and
+      // against a project delete, both of which remove failed rows.
+      const [locked] = await tx
+        .select({ id: reportJobsTable.id })
+        .from(reportJobsTable)
+        .where(
+          and(
+            eq(reportJobsTable.id, jobId),
+            eq(reportJobsTable.createdBy, owner.id),
+            eq(reportJobsTable.status, "failed"),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!locked) throw new RetryRaceLost("the failed job is gone");
+
+      // A NEW ROW, not the old one reopened, and the reason is the runner's
+      // fencing token. Every writer in `job-runner.ts` is guarded on
+      // (id, attempts), so lowering `attempts` on a live row hands a still
+      // running abandoned attempt a token it can match again, and it could then
+      // write a stage or a terminal state over a run it has nothing to do with.
+      // A new id leaves that fence intact by construction.
+      //
+      // ONE RUN, not a fresh budget of four. `attempts` starts one below the
+      // cap, so the claim spends the last one and no automatic retry follows. A
+      // person pressing this is evidence to try once more; replaying a whole
+      // incident's budget would cost up to four analyses and about forty
+      // minutes of a worker that processes one report at a time, which is time
+      // taken from every other project manager's upload.
+      const [inserted] = await tx
+        .insert(reportJobsTable)
+        .values({
+          status: "queued",
+          attempts: MAX_REPORT_JOB_ATTEMPTS - 1,
+          projectId: existing.job.projectId,
+          newProjectName: existing.job.newProjectName,
+          videoPath: retryVideoPath,
+          originalFilename: existing.job.originalFilename,
+          mimeType: existing.job.mimeType,
+          createdBy: existing.job.createdBy,
+        })
+        .returning();
+
+      // RETURNING, because a delete that matches nothing succeeds silently and
+      // this one has already written. Under the lock above it cannot miss; the
+      // check is here because a future edit that drops the lock would otherwise
+      // fail by leaving two rows rather than by failing.
+      const removed = await tx
+        .delete(reportJobsTable)
+        .where(eq(reportJobsTable.id, jobId))
+        .returning({ id: reportJobsTable.id });
+      if (removed.length !== 1) throw new RetryRaceLost("the failed job moved");
+
+      return inserted;
+    });
+  } catch (err) {
+    // Best effort, and it is allowed to be: the link is inside VIDEOS_DIR with
+    // no row pointing at it, which is exactly the population the orphan sweep
+    // exists to reclaim. Leaving it costs one file for up to an hour.
+    await fs.unlink(retryVideoPath).catch(() => {});
+
+    if (err instanceof RetryRaceLost) {
+      res.status(404).json({ error: "Job not found" });
+      return;
+    }
+
+    // A COMMIT CAN FAIL AFTER POSTGRES APPLIED IT, so this arm is not
+    // necessarily a rollback: the acknowledgement can be lost with the
+    // replacement row already committed. Kick the runner anyway. Against a real
+    // rollback that costs one query which finds nothing; against a commit that
+    // landed, skipping it would leave the retry sitting until an unrelated
+    // upload or a restart. The client is told to refetch by the 500 itself,
+    // because the panel invalidates on error as well as on success.
+    kickJobRunner();
+    req.log.error({ err, jobId }, "Failed to retry report job");
+    res.status(500).json({ error: "Failed to retry job" });
+    return;
+  }
+
+  // FOUR. Only after the commit. Kicking earlier would race a drain against a
+  // row that is not there yet, which is the lost wakeup the runner's own
+  // `wakeRequested` flag exists to describe.
+  kickJobRunner();
+
+  // The project cannot have changed: the new row copies project_id and
+  // new_project_name, so the name resolved for the old row is still the right
+  // one and a second join would only be another chance to read a moved row.
+  //
+  // `can_retry` is false here and that is correct rather than a shortcut: the
+  // row is `queued`, and a queued job has a run coming.
+  res.json(
+    jobShape({ job: created, projectName: existing.projectName }, false),
+  );
 });
 
 export default router;

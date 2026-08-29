@@ -165,6 +165,29 @@ const logger = vi.hoisted(() => ({
 }));
 vi.mock("./logger", () => ({ logger }));
 
+/**
+ * Retention, stubbed, and the stub is what makes this file honest again.
+ *
+ * The real module issues its own SELECT, and the recording fake answers every
+ * SELECT from one queue in call order. With it live, `selectResults` entries
+ * written for the sweep were consumed by retention instead, and the sweep test
+ * that proves a queued job's upload survives PASSED FOR THE WRONG REASON: the
+ * file was protected as a retained failure rather than as live work. Measured
+ * before the stub went in.
+ *
+ * What this file still owns, and asserts below, is the job runner's half of the
+ * contract: that a recorded failure calls this, that the sweep unions what it
+ * returns into its keep set, and that a throw out of it stops the sweep
+ * deleting anything. The module's own rules (the budget, the ordering, the
+ * containment refusal) are `failed-video-retention.test.ts`, and the fact that
+ * the DEFAULT is the real module rather than the stub is the last test in the
+ * sweep block.
+ */
+const enforceFailedVideoRetention = vi.hoisted(() =>
+  vi.fn(async () => ({ retained: new Set<string>(), removed: 0 })),
+);
+vi.mock("./failed-video-retention", () => ({ enforceFailedVideoRetention }));
+
 let tempDir: string;
 const priorDataDir = process.env.DATA_DIR;
 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "job-runner-test-"));
@@ -288,6 +311,15 @@ beforeEach(() => {
   thenErrors = [];
   runReportPipeline.mockReset();
   captureJobError.mockReset();
+  // mockReset, then restore the implementation. `mockClear` alone would leave a
+  // rejection armed by the fail-closed test for every case after it, and a
+  // reset with no implementation returns undefined, which the sweep then reads
+  // `.retained` off.
+  enforceFailedVideoRetention.mockReset();
+  enforceFailedVideoRetention.mockResolvedValue({
+    retained: new Set<string>(),
+    removed: 0,
+  });
   logger.warn.mockReset();
   logger.info.mockReset();
   logger.error.mockReset();
@@ -432,13 +464,14 @@ describe("the runner, when the database aborts a statement at its bound", () => 
    * about a bound. It must stay TERMINAL, which is what this proves: without
    * it, "anything wrapped is retryable" passes every test above.
    *
-   * It no longer asserts the file is deleted, and that is the change rather
-   * than a weakening. Terminal and discarded used to be the same decision;
-   * they are now separate, because nothing can tell a data failure from an
+   * It asserts the file SURVIVES, and that is the change rather than a
+   * weakening. Terminal and discarded used to be the same decision; they are
+   * separate now, because nothing can tell a data failure from an
    * infrastructure one mechanically and the guess was being made where being
-   * wrong destroys a walkthrough. The reclaimer bounds the cost instead.
+   * wrong destroys a walkthrough. `failed-video-retention.ts` bounds the cost
+   * in bytes instead, and a project manager can press retry on what it kept.
    */
-  it("gives up at the cap and frees the file when the code is a data failure", async () => {
+  it("gives up at the cap and KEEPS the file when the code is a data failure", async () => {
     const queued = job({ id: 45, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -459,10 +492,11 @@ describe("the runner, when the database aborts a statement at its bound", () => 
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    // FREED. At the cap nothing will read this video again, and an error we
-    // cannot name might be the disk itself, which is exactly when holding
-    // 500MB hurts. A failure we CAN name keeps its file (the tests above).
-    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    // KEPT, and this is the assertion the retry control rests on. A data
+    // failure and an infrastructure failure arrive here identically, so a
+    // discard keyed on which one we think it is destroys a walkthrough on a
+    // guess. Retention decides how long it lives, in bytes.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 });
 
@@ -591,10 +625,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
   //
   // What stops this becoming "never delete anything" is no longer this test.
   // It is the successful path, which still discards the moment a report exists
-  // (see "marks a job succeeded"), plus the reclaimer now running on a timer
-  // rather than only at boot. Those two are what bound the disk; this one
+  // (see "marks a job succeeded"), plus the byte budget in
+  // `failed-video-retention.ts`. Those two are what bound the disk; this one
   // bounds the retries.
-  it("gives up at the cap and frees the file when it is not a bound", async () => {
+  it("gives up at the cap and KEEPS the file when it is not a bound", async () => {
     const queued = job({ id: 21, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     const claimed = {
       ...queued,
@@ -611,10 +645,10 @@ describe("the runner, when Gemini's shared budget passes its deadline", () => {
     await settle();
 
     expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
-    // FREED. At the cap nothing will read this video again, and an error we
-    // cannot name might be the disk itself, which is exactly when holding
-    // 500MB hurts. A failure we CAN name keeps its file (the tests above).
-    expect(fs.existsSync(claimed.videoPath)).toBe(false);
+    // KEPT. An unnamed failure is the population this most matters for: it is
+    // the biggest one, and before the retry control existed it was the one
+    // whose walkthrough was destroyed on no evidence at all.
+    expect(fs.existsSync(claimed.videoPath)).toBe(true);
   });
 
   /**
@@ -1340,7 +1374,7 @@ describe("the runner, finishing a job", () => {
 
   // AT THE CAP, because that is the only way to reach a terminal row now: a
   // failure under the cap is retried whatever it is.
-  it("marks a job failed without leaking the real error, and frees the video", async () => {
+  it("marks a job failed without leaking the real error, and keeps the video", async () => {
     const queued = job({ id: 2, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
     selectResults = [[queued], []];
     claimReturns = [
@@ -1363,7 +1397,64 @@ describe("the runner, finishing a job", () => {
     expect(message).not.toContain("gemini");
     expect(message.length).toBeGreaterThan(0);
 
-    expect(fs.existsSync(queued.videoPath)).toBe(false);
+    // The walkthrough stays, so the PM's recovery is a button rather than a
+    // second drive to the jobsite. Paired with the succeeded case above, which
+    // still discards: that pair is what stops "keep on failure" becoming "never
+    // delete anything".
+    expect(fs.existsSync(queued.videoPath)).toBe(true);
+    // AND THE BUDGET IS ENFORCED HERE, not only on the hourly pass. Without
+    // this call several worst-case failures can land between two passes and
+    // the disk is over budget for up to an hour, which is the window a full
+    // disk takes the whole service down in.
+    expect(enforceFailedVideoRetention).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * A SUCCESS DOES NOT ENFORCE, and this is the control for the assertion
+   * above rather than a second version of it.
+   *
+   * `toHaveBeenCalled` on the failure path alone passes if the call is made
+   * unconditionally, and an unconditional call means every finished report
+   * pays for a scan of the failed population. The pairing is what pins the
+   * branch.
+   */
+  it("does not enforce the walkthrough budget when a job succeeds", async () => {
+    const queued = job({ id: 22 });
+    selectResults = [[queued], []];
+    claimReturns = [{ ...queued, status: "running", attempts: 1 }];
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "succeeded")).toBeDefined();
+    expect(enforceFailedVideoRetention).not.toHaveBeenCalled();
+  });
+
+  /**
+   * ENFORCEMENT CANNOT BREAK THE QUEUE, and the cost of getting this wrong is
+   * not the file, it is every report behind this one.
+   *
+   * A rejection out of the cleanup reaches `drain`'s catch, which stops the
+   * loop for DRAIN_RETRY_MS. The hourly sweep runs the same pass, so losing
+   * this one enforces the budget late rather than not at all, which is the
+   * cheaper of the two failures by a wide margin.
+   */
+  it("still records the failure when the budget pass throws", async () => {
+    const queued = job({ id: 23, attempts: MAX_REPORT_JOB_ATTEMPTS - 1 });
+    selectResults = [[queued], []];
+    claimReturns = [
+      { ...queued, status: "running", attempts: MAX_REPORT_JOB_ATTEMPTS },
+    ];
+    runReportPipeline.mockRejectedValue(new Error("Empty response"));
+    enforceFailedVideoRetention.mockRejectedValue(new Error("disk is gone"));
+
+    kickJobRunner();
+    await settle();
+
+    expect(updates.find((u) => u.values.status === "failed")).toBeDefined();
+    // The walkthrough is still there, which is the outcome that matters: the
+    // budget being enforced late is not a reason to have destroyed it.
+    expect(fs.existsSync(queued.videoPath)).toBe(true);
   });
 
   it("counts the attempt when it claims the job, not when it finishes", async () => {
@@ -1653,6 +1744,88 @@ describe("the orphaned video sweep", () => {
     );
     expect(text).toBe('"report_jobs"."status" in ($1, $2)');
     expect(params).toEqual(["queued", "running"]);
+    // STILL TWO, not three. Retention holds the failed walkthroughs and hands
+    // this pass its answer; adding "failed" here as well would make every kept
+    // file permanent by putting it outside the budget's reach.
+  });
+
+  /**
+   * THE THIRD CLASS IN THE KEEP SET, and it is the retry control's whole
+   * foundation on this side.
+   *
+   * `queued` and `running` are live work. This one is a walkthrough retention
+   * chose to hold so a project manager can press retry on it, and the sweep
+   * has to take that answer rather than forming its own. Deleting the union
+   * from the keep set leaves every other test in this block green while the
+   * next hourly pass removes every file the retry control offers.
+   */
+  it("keeps a failed walkthrough that retention chose to hold", async () => {
+    const retained = aged("retained-failure.mov");
+    const evicted = aged("evicted-failure.mov");
+    enforceFailedVideoRetention.mockResolvedValue({
+      retained: new Set([retained]),
+      removed: 0,
+    });
+    selectResults = [[]];
+
+    const removed = await sweepOrphanedVideos();
+
+    expect(fs.existsSync(retained)).toBe(true);
+    // The control, and it is what stops this passing with the sweep disabled
+    // outright: a file retention did NOT hold is still reclaimed.
+    expect(fs.existsSync(evicted)).toBe(false);
+    expect(removed).toBe(1);
+  });
+
+  /**
+   * A PASS THAT CANNOT READ WHAT IT PROTECTS DELETES NOTHING.
+   *
+   * An empty keep set is permission to delete everything, so retention throwing
+   * has to abort this pass rather than be caught and treated as "nothing is
+   * retained". That is the same rule the artifact sweeper states for its own
+   * population, and the direction of the mistake is a project manager's
+   * walkthrough.
+   */
+  it("deletes nothing when retention cannot answer", async () => {
+    const orphan = aged("orphan-during-outage.mov");
+    enforceFailedVideoRetention.mockRejectedValue(
+      new Error("database is gone"),
+    );
+    selectResults = [[]];
+
+    await expect(sweepOrphanedVideos()).rejects.toThrow("database is gone");
+
+    expect(fs.existsSync(orphan)).toBe(true);
+  });
+
+  /**
+   * THE DEFAULT IS THE REAL MODULE, asked without the stub in the way.
+   *
+   * Everything above drives a stub, so all of it would pass with the import
+   * removed and the union deleted. This imports the production module and
+   * asserts the sweep reaches it, by the one effect visible through the
+   * recording fake: retention's own SELECT, on `failed`, arriving BEFORE the
+   * keep set's. Order matters as well as presence, because retention has to
+   * have answered before the sweep decides anything.
+   */
+  it("reaches the real retention module, before it reads the keep set", async () => {
+    vi.doUnmock("./failed-video-retention");
+    vi.resetModules();
+    const { sweepOrphanedVideos: realSweep } = await import("./job-runner");
+    selectResults = [[], []];
+
+    await realSweep();
+
+    expect(selectWheres.length).toBeGreaterThanOrEqual(2);
+    const first = new PgDialect().sqlToQuery(selectWheres[0] as never);
+    expect(first.params).toEqual(["failed"]);
+    const second = new PgDialect().sqlToQuery(selectWheres[1] as never);
+    expect(second.params).toEqual(["queued", "running"]);
+
+    vi.doMock("./failed-video-retention", () => ({
+      enforceFailedVideoRetention,
+    }));
+    vi.resetModules();
   });
 
   /**

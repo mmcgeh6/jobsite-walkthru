@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.19.1
+ * OpenAPI spec version: 0.20.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -94,6 +94,9 @@ export interface ReportJob {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Whether pressing retry on this job can work: it has failed and its walkthrough is still stored. A failed job whose walkthrough has been reclaimed reads false, and a client must not offer the control then. It is a fact about this instant, not a promise: the answer can turn false between reading it and pressing, which is why the retry operation can still answer 409.
+   */
+  can_retry: boolean;
 }
 
 /**

@@ -13,6 +13,7 @@ import {
 import { runReportPipeline } from "./report-pipeline";
 import { GeminiDeadlineError } from "./gemini-errors";
 import { isRetryableRunFailure } from "./retryable-run-failure";
+import { enforceFailedVideoRetention } from "./failed-video-retention";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -729,10 +730,7 @@ async function runJob(job: ReportJob): Promise<void> {
 }
 
 async function runJobInner(job: ReportJob): Promise<void> {
-  let outcome:
-    | { reportId: number }
-    | { error: string; keepVideo?: boolean }
-    | { requeue: true };
+  let outcome: { reportId: number } | { error: string } | { requeue: true };
   try {
     const { reportId } = await runReportPipeline({
       videoPath: job.videoPath,
@@ -795,9 +793,12 @@ async function runJobInner(job: ReportJob): Promise<void> {
     // about seven minutes. That is the fix, not a deferral.
     //
     // What it does NOT fix, and the honest limit of the trade: at the cap the
-    // row still goes `failed`, and `keepVideo` buys nothing there because
-    // nothing consumes a kept file. The reclaim only looks at `running` rows
-    // and there is no retry control in the product.
+    // row still goes `failed`. This paragraph used to add that keeping the file
+    // there bought nothing, because nothing consumed it and the product had no
+    // retry control. Both halves have since moved: the walkthrough is kept
+    // under a byte budget (`failed-video-retention.ts`) and a project manager
+    // can press retry on it, so the cap costs a press rather than a second
+    // drive to the jobsite.
     //
     // The reason this matters more than it reads. Gemini was already bounded,
     // so before the pool was, a run could stall inside any statement and stay
@@ -901,55 +902,37 @@ async function runJobInner(job: ReportJob): Promise<void> {
       // destroyed, and the promise that a budget set too low costs an attempt
       // rather than the PM's upload is true at the cap as well as before it.
       //
-      // This used to say the file was reclaimed "within VIDEO_SWEEP_GRACE_MS",
-      // and that was false. The grace bounds nothing on its own: it only stops
-      // a pass deleting a file younger than an hour, and the pass ran at boot
-      // alone, so what actually bounded a kept video was the next deploy. It is
-      // true now, because `startVideoSweep` runs the reclaimer on a timer as
-      // well; the ceiling is `KEPT_VIDEO_CEILING_MS`.
-      // A PARAGRAPH DESCRIBING AN UNCONDITIONAL KEEP USED TO SIT HERE, and it
-      // described code this branch has never run. It argued that both
-      // populations arrive as plain errors with no code, that any list
-      // deciding between them is therefore a guess, and that the walkthrough
-      // should survive whatever went wrong. The line below has always kept the
-      // file only for a failure `isRetryableRunFailure` can NAME, so a reader
-      // taking that paragraph at its word believed an upload was safe at the
-      // cap when it was about to be deleted. It is corrected rather than
-      // deleted because the observation inside it is still true and still
-      // matters: a dead connection really does arrive indistinguishable from a
-      // data failure, so what the split below rests on is not the error's shape
-      // but the two costs, which the paragraph after this one weighs.
-      // AT THE CAP THE FILE GOES, and the deadline is the one exception.
+      // AT THE CAP THE FILE NOW STAYS, WHATEVER KILLED THE RUN, and this
+      // outcome carries no opinion about that any more.
       //
-      // Reaching here means every attempt is spent, so nothing will read this
-      // video again: the reclaim looks only at `running` rows and there is no
-      // retry control in the product. Keeping it would be a hoard rather than
-      // caution, and the concrete case is a run that failed because the disk
-      // was full, which needs its 500MB back rather than held for hours.
+      // Two paragraphs used to sit here arguing the split. The first claimed an
+      // unconditional keep and described code this branch never ran; the second
+      // corrected it to say the file survived only a failure
+      // `isRetryableRunFailure` could NAME, and that the rest went because
+      // nothing would ever read them. The observation under both is still true
+      // and is why the split is gone rather than inverted: a dead socket
+      // arrives indistinguishable from a data failure, so any list telling the
+      // two apart is a guess, and a guess that decides whether a project
+      // manager keeps their walkthrough is the wrong place for one.
       //
-      // A failure we can NAME keeps its file, and that split is the point.
+      // What changed underneath is that something reads a kept file now.
+      // `failed-video-retention.ts` bounds the whole population in BYTES rather
+      // than by which error arrived, and a retry control spends it. That
+      // answers the objection the old split was built on, which was the disk: a
+      // run that failed because the volume was full sheds its 500MB when the
+      // budget evicts it, rather than because we recognised the error.
       //
-      // AND THIS DECIDES THE DECISION, not the file's fate. A run that already
-      // committed a report reaches the discard with the outcome it actually
-      // had: its failure write is refused by the guard in `writeTerminalState`,
-      // the promotion there records `succeeded`, and this branch then frees the
-      // walkthrough a committed report no longer needs. An earlier version of
-      // this comment said such a run never reached the discard, which was true
-      // of the shape where the refusal threw and left the row `running`.
-      // The deadline and the statement bound are both ways the LAST attempt
-      // dies unfairly, and neither says anything about the work, so the upload
-      // survives them. Anything we cannot name might be the disk itself, which
-      // is the case where holding 500MB is actively harmful, so it goes.
-      outcome = {
-        error: GENERIC_FAILURE,
-        keepVideo: isRetryableRunFailure(err),
-      };
+      // `isRetryableRunFailure` is untouched and still decides the branch
+      // ABOVE: whether an unfinished run is requeued. Only the terminal file
+      // decision left.
+      outcome = { error: GENERIC_FAILURE };
     }
   }
 
+  let recorded: RecordedTerminalState | undefined;
   try {
     if ("requeue" in outcome) await requeueForRetry(job);
-    else await writeTerminalState(job, outcome);
+    else recorded = await writeTerminalState(job, outcome);
   } catch (err) {
     // The work is done and its outcome is not recorded. Leaving the row as
     // `running` is the safe failure: the reclaim promotes a running job that
@@ -986,12 +969,36 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // requeue path. Keeping the video is the point of that path, so the decision
   // is written where a reader looks for it.
   //
-  // `keepVideo` is the second way to reach that same decision, and it is set
-  // only where a deadline ended the last attempt. A successful run still
-  // discards, which is what stops this becoming a disk leak dressed as
-  // caution.
-  const keepVideo = "keepVideo" in outcome && outcome.keepVideo === true;
-  if (!("requeue" in outcome) && !keepVideo) discardVideo(job);
+  // ON WHAT WAS RECORDED, never on the outcome this function asked for, and
+  // that distinction is the whole of it. `writeTerminalState` promotes a
+  // failure write to `succeeded` when the row already carries a report, so a
+  // run that threw after committing arrives here having asked for `failed` and
+  // recorded `succeeded`. Branching on the request would hand that finished
+  // report's walkthrough to retention, which only ever looks at `failed` rows,
+  // so nothing would free it again.
+  //
+  // A FAILURE NO LONGER DISCARDS. `keepVideo` used to sit here, keeping the
+  // file only for a failure `isRetryableRunFailure` could name, and it is gone
+  // rather than inverted: retention owns a failed walkthrough's lifetime now,
+  // bounded in bytes rather than by which error arrived, so a second rule here
+  // could only disagree with it. What that buys the project manager is a retry
+  // instead of a second drive to the jobsite.
+  if (recorded === "succeeded") discardVideo(job);
+
+  // The queue is not waiting on this and it must not be able to break it: a
+  // rejection out of here reaches `drain`'s catch, which stops the loop for
+  // `DRAIN_RETRY_MS`. The hourly sweep runs the same pass, so the cost of
+  // losing this one is that the budget is enforced late rather than not at all.
+  if (recorded === "failed") {
+    try {
+      await enforceFailedVideoRetention();
+    } catch (err) {
+      logger.warn(
+        { err, jobId: job.id },
+        "could not enforce the failed walkthrough budget after a failure; the sweep will",
+      );
+    }
+  }
 }
 
 /**
@@ -1091,7 +1098,7 @@ async function runJobInner(job: ReportJob): Promise<void> {
 async function writeTerminalState(
   job: Pick<ReportJob, "id" | "attempts">,
   outcome: { reportId: number } | { error: string },
-): Promise<void> {
+): Promise<RecordedTerminalState> {
   const succeeding = "reportId" in outcome;
   // ONE `owned` expression composed two ways, rather than two calls. The arms
   // now differ by exactly the clause that is the point, and each is pinned
@@ -1103,7 +1110,7 @@ async function writeTerminalState(
     ? owned
     : and(owned, isNull(reportJobsTable.reportId));
 
-  await withDbRetry(async () => {
+  return await withDbRetry(async (): Promise<RecordedTerminalState> => {
     // BUILT INSIDE THE ATTEMPT, for the reason `requeueForRetry` states about
     // its own clock reading: a write that lands on the third attempt should
     // date from when it landed, not from up to 750ms earlier. It was hoisted
@@ -1175,7 +1182,7 @@ async function writeTerminalState(
     // A WHERE that matches nothing succeeds, so without reading the result
     // this write could not report its own miss. Same shape, and the same
     // reason, as the requeue's check below.
-    if (rows.length === 1) return;
+    if (rows.length === 1) return succeeding ? "succeeded" : "failed";
 
     // The success arm has one way to miss: this run lost its row. Nothing here
     // can repair that, and the caller's catch is the right landing.
@@ -1232,8 +1239,25 @@ async function writeTerminalState(
         ? "a writer reached the failure write past its own guard and the database refused it; recorded as succeeded rather than failed"
         : "a run failed after committing its report; recorded as succeeded rather than failed",
     );
+    return "succeeded";
   });
 }
+
+/**
+ * What the terminal write actually RECORDED, which is not what it was asked to.
+ *
+ * The caller has to branch on this rather than on the outcome it handed in, and
+ * the reason is the promotion twenty lines above: a run whose pipeline threw
+ * after its report committed asks for `failed` and gets `succeeded`. Reading
+ * the request instead of the answer means the walkthrough of a finished report
+ * is kept for ever by retention, and retention is then asked to judge a row
+ * whose status is not `failed` at all, so nothing would ever free it.
+ *
+ * Narrow, and worth a return type rather than a comment: the population is a
+ * failed SELECT in `readPdfState` after the pipeline's own commit, which is
+ * exactly the shape that gets found in production rather than in a suite.
+ */
+type RecordedTerminalState = "succeeded" | "failed";
 
 /** How many times a job-state write is retried, and the base of its backoff. */
 const DB_WRITE_ATTEMPTS = 3;
@@ -1247,12 +1271,11 @@ const DB_RETRY_BASE_MS = 250;
  * loops with two copies of both numbers, twenty lines apart, which is how the
  * next person tuning this edits one and leaves the other.
  */
-async function withDbRetry(op: () => Promise<unknown>): Promise<void> {
+async function withDbRetry<T>(op: () => Promise<T>): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= DB_WRITE_ATTEMPTS; attempt++) {
     try {
-      await op();
-      return;
+      return await op();
     } catch (err) {
       lastErr = err;
       if (attempt < DB_WRITE_ATTEMPTS) await sleep(DB_RETRY_BASE_MS * attempt);
@@ -1668,15 +1691,40 @@ export async function reconcileInterruptedJobs(): Promise<{
  * It also covers a smaller case: a failed job whose video could not be unlinked,
  * and which was then dismissed from the UI, taking the last pointer with it.
  *
+ * THE KEEP SET HAS THREE CLASSES NOW, not two. `queued` and `running` are the
+ * live work; the third is the failed walkthroughs `failed-video-retention.ts`
+ * chose to keep, so a project manager can retry them. That module is also what
+ * evicts the ones past its budget, and this pass takes its answer rather than
+ * forming its own.
+ *
  * Must run AFTER reconcileInterruptedJobs, so that requeued jobs are back in
  * `queued` and their videos are protected. Raised by cross-model review.
+ *
+ * The count it returns is ORPHANS, not total deletions. Retention logs its own
+ * evictions under their own sentence, because a walkthrough removed for being
+ * past a budget and a file nothing has ever pointed at are different events and
+ * an operator reading one number cannot tell which happened.
  */
 export async function sweepOrphanedVideos(): Promise<number> {
+  // FIRST, AND ITS RESULT IS THE KEEP SET, not a second opinion about one.
+  // Retention decides what a failed walkthrough's lifetime is; asking it here
+  // and then re-deriving the same answer below would be two rules able to
+  // disagree, and the direction they would disagree in is this pass deleting
+  // what retention just chose to keep.
+  //
+  // It is allowed to throw. A pass that cannot read what it protects must
+  // delete nothing, and an empty keep set is permission to delete everything.
+  // `startVideoSweep` catches and logs, and the boot caller does the same.
+  const retention = await enforceFailedVideoRetention();
+
   const unfinished = await db
     .select({ videoPath: reportJobsTable.videoPath })
     .from(reportJobsTable)
     .where(inArray(reportJobsTable.status, ["queued", "running"]));
-  const keep = new Set(unfinished.map((row) => row.videoPath));
+  const keep = new Set([
+    ...unfinished.map((row) => row.videoPath),
+    ...retention.retained,
+  ]);
 
   let entries: string[];
   try {
