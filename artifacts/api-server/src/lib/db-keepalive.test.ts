@@ -202,7 +202,21 @@ describe("the pool's connections", () => {
     server.onQuery = "reset";
 
     const client = await pool.connect();
+
+    // BOTH OF THESE, and the second one is why the first is not enough.
+    //
+    // Killing the socket for real is the honest exercise, but it does not
+    // ASSERT anything about survival: when the arming is removed, the throw
+    // comes out of a socket event handler, vitest reports it under "Unhandled
+    // Errors" and fails the RUN with exit 1 while still counting all six tests
+    // as passed. Measured, by building that mutant with this line deleted. A
+    // battery reading test counts, or anyone reading the summary line, would
+    // call that a survivor.
+    //
+    // So the property is named directly as well. It is exactly the one that
+    // makes a dead socket survivable: an `error` emit with no listener throws.
     expect(client.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => client.emit("error", new Error("probe"))).not.toThrow();
 
     const err = await client.query("select 1").then(
       () => null,
