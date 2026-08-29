@@ -1,6 +1,10 @@
 import { decideSyncEligibility } from "./dropbox-sync-eligibility";
 import { RENDER_YIELDED } from "./ensure-fresh-pdf";
 import type { EnsureFreshPdfOutcome } from "./ensure-fresh-pdf";
+// Read for ONE comparison: whether the file the render left on disk was drawn
+// by this build. Never recorded as a `synced_*` value; see the store's import
+// note for the line between the two uses.
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { slugifyProjectName } from "./report-filenames";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -1799,7 +1803,21 @@ async function syncOne(
       stored.pdfProjectName != null &&
       stored.pdfProjectName === candidate.syncedProjectName
     ) {
-      await store.recordNothingToSend(reportId);
+      // TWO WAYS TO SETTLE, told apart by who drew the file on disk. Drawn by
+      // this build: the plain bookkeeping, nothing was offered and refused.
+      // Drawn by anything else: the render this pass just awaited was this
+      // build's OFFER of a rebuild, and it came back with the old file, a
+      // deliberate decline or a fault fallback, the runner cannot tell which.
+      // Without the stamp, the proactive clause in `reportIsBehind` re-marks
+      // this row on the very next tick and burns a render every thirty
+      // seconds to reach this same branch, for ever. The stamp settles it for
+      // this renderer version; the next version re-offers exactly once.
+      const declined = stored.pdfLayoutVersion !== PDF_LAYOUT_VERSION;
+      if (declined) {
+        await store.recordRendererDecline(reportId, PDF_LAYOUT_VERSION);
+      } else {
+        await store.recordNothingToSend(reportId);
+      }
       // A landed write, so it clears the un-recorded-failure counter for the
       // same reason the success and failure paths do. See
       // `noteRowAcceptedAWrite`: the rule is that any write this row accepts
@@ -1813,6 +1831,10 @@ async function syncOne(
           // The axis this branch gained last, and the one a production read
           // would otherwise have no way to see.
           projectName: stored.pdfProjectName,
+          // True when the settle was the decline stamp rather than the plain
+          // already-delivered case, so a report parked at an older rendering
+          // is findable in the logs by this field alone.
+          rendererDeclined: declined,
         },
         "skipped a Dropbox sync because the delivered file is the file on disk",
       );

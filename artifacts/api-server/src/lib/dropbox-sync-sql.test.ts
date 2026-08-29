@@ -187,33 +187,55 @@ describe("assertRecoveryBounds", () => {
 
 describe("reportIsBehind", () => {
   const rendered = () =>
-    render(reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p")));
+    render(
+      reportIsBehind(
+        sql.raw("s"),
+        sql.raw("r"),
+        sql.raw("p"),
+        sql.raw("a"),
+        "process-constant",
+      ),
+    );
 
-  it("renders three independent reasons, aliased", () => {
+  it("renders four independent reasons, aliased, with the fence bound", () => {
     const { sql: text, params } = rendered();
 
-    // THE WHOLE STATEMENT, for the reason this file's header gives. The three
-    // clauses each have exactly one correct spelling, and every plausible
-    // rewrite of them is invisible to a substring check: OR becoming AND
-    // narrows the test to the intersection and starves reports silently, and
-    // `IS DISTINCT FROM` becoming `<>` makes every comparison against a null
-    // UNKNOWN, which a WHERE clause treats as false. Both of those are a
-    // deliverable that stops reaching a general contractor with nothing in the
-    // logs, which is the failure mode this module was rewritten to make loud.
+    // THE WHOLE STATEMENT, for the reason this file's header gives. Each
+    // clause has exactly one correct spelling, and every plausible rewrite of
+    // them is invisible to a substring check: OR becoming AND narrows the test
+    // to the intersection and starves reports silently, and `IS DISTINCT
+    // FROM` becoming `<>` makes every comparison against a null UNKNOWN,
+    // which a WHERE clause treats as false. Both of those are a deliverable
+    // that stops reaching a general contractor with nothing in the logs,
+    // which is the failure mode this module was rewritten to make loud.
+    //
+    // The fourth clause's own three sub-conditions are each load bearing and
+    // pinned here whole: the fence equality (the bound constant against the
+    // active row, which is what stops two overlapping builds alternating
+    // overwrites), the `IS NOT NULL` scope (without it a legacy null-layout
+    // report whose render declines re-uploads every thirty seconds for ever),
+    // and the decline settle (without it every declined rebuild re-marks on
+    // the next tick).
     expect(text.replace(/\s+/g, " ").trim()).toBe(
       "( coalesce(s.synced_revision, -1) <> r.revision " +
         "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version " +
-        "OR s.synced_project_name IS DISTINCT FROM p.name )",
+        "OR s.synced_project_name IS DISTINCT FROM p.name " +
+        "OR (a.layout_version = $1 " +
+        "AND r.pdf_layout_version IS NOT NULL " +
+        "AND r.pdf_layout_version IS DISTINCT FROM a.layout_version " +
+        "AND s.declined_layout_version IS DISTINCT FROM a.layout_version) )",
     );
-    // NO PARAMETERS, and that is the assertion that pins the removed clause
-    // out. The third clause compared the stored renderer against this
-    // process's own constant, which is what made two builds overlapping during
-    // a deploy alternate uploads into the client's folder. A parameter
-    // appearing here means it came back.
-    expect(params).toEqual([]);
+    // EXACTLY ONE PARAMETER, the caller's own constant, and it lands inside
+    // the fence equality and nowhere else. The bare form of this clause,
+    // comparing the stored renderer against the process constant with no
+    // active row to agree on, is what made two builds overlapping during a
+    // deploy alternate uploads into the client's folder; a second parameter
+    // appearing here means somebody inlined the constant into a comparison
+    // the fence does not guard.
+    expect(params).toEqual(["process-constant"]);
   });
 
-  it("takes both aliases from its arguments, so the two arms can differ", () => {
+  it("takes every alias from its arguments, so the two arms can differ", () => {
     // The marking statement asks this question twice about the same row under
     // two different names: `s` joined to `r` in the INSERT arm, and the bare
     // table name correlated to `r2` inside the ON CONFLICT arm. A fragment that
@@ -226,16 +248,21 @@ describe("reportIsBehind", () => {
         sql.raw("report_dropbox_syncs"),
         sql.raw("r2"),
         sql.raw("p2"),
+        sql.raw("a2"),
+        "process-constant",
       ),
     );
 
     expect(text).toContain("report_dropbox_syncs.synced_layout_version");
     expect(text).toContain("report_dropbox_syncs.synced_project_name");
+    expect(text).toContain("report_dropbox_syncs.declined_layout_version");
     expect(text).toContain("r2.pdf_layout_version");
     expect(text).toContain("p2.name");
+    expect(text).toContain("a2.layout_version");
     expect(text).not.toContain(" s.");
     expect(text).not.toContain(" r.");
     expect(text).not.toContain(" p.");
+    expect(text).not.toContain(" a.");
   });
 });
 

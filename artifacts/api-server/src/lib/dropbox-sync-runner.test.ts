@@ -26,6 +26,7 @@ import {
   type SyncTickResult,
 } from "./dropbox-sync-runner";
 import { RENDER_YIELDED } from "./ensure-fresh-pdf";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import {
   SYNC_QUIET_PERIOD_MS,
   SYNC_CEILING_MS,
@@ -234,6 +235,8 @@ function makeHarness(
     recordDropboxPath: track("recordDropboxPath", undefined),
     recordSuccess: track("recordSuccess", undefined),
     recordNothingToSend: track("recordNothingToSend", undefined),
+    recordRendererDecline: track("recordRendererDecline", undefined),
+    recordActiveRenderer: track("recordActiveRenderer", undefined),
     recordPermanentFailure: track("recordPermanentFailure", undefined),
     deadLetter: track("deadLetter", undefined),
     recordTransientFailure: track("recordTransientFailure", undefined),
@@ -862,19 +865,17 @@ describe("runDropboxSyncTick", () => {
     );
   });
 
-  it("sends nothing when the file on disk is the file already delivered", async () => {
-    // THE CONVERGENCE CASE, and the reason `render_attempted_layout_version`
-    // exists at all. This report was selected by the renderer clause: its
-    // stored PDF was drawn by an older build, so the sweeper picked it up and
-    // asked for a rebuild. The rebuild was declined because it would have lost
-    // a picture, which deliberately stamps nothing, so the file on disk is byte
-    // for byte the one the general contractor already has.
+  it("stamps a decline when the delivered file was drawn by another build", async () => {
+    // THE CONVERGENCE CASE for the proactive renderer clause. This report was
+    // selected because its stored PDF was drawn by an older build; the sweeper
+    // picked it up and asked for a rebuild. The rebuild was declined, which
+    // deliberately stamps nothing, so the file on disk is byte for byte the
+    // one the general contractor already has.
     //
-    // Without the memo the same report is claimed, rendered and re-uploaded on
-    // every thirty second tick, for ever, rewriting a document somebody may
-    // already be reading. `recordSuccess` clears `behind_since`, the lease and
-    // both counters, and the quiet period is anchored on an edit timestamp an
-    // upload does not move, so nothing else in this system stops it.
+    // Without the stamp the same report is re-marked by the fourth clause,
+    // claimed, rendered and walked back to this same branch on every thirty
+    // second tick, for ever, burning a render each time. The stamp settles it
+    // for this renderer version; the next version re-offers it exactly once.
     const h = makeHarness({
       candidates: [
         makeCandidate({
@@ -893,9 +894,47 @@ describe("runDropboxSyncTick", () => {
     expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
     expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
     expect(h.store.recordSuccess).not.toHaveBeenCalled();
+    // The stamp carries the RUNNING build's constant, which is what the
+    // predicate compares against the active row. STORED_LAYOUT here would
+    // compare the delivered digest against itself and never settle.
+    expect(h.store.recordRendererDecline).toHaveBeenCalledWith(
+      7,
+      PDF_LAYOUT_VERSION,
+    );
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
+    // Not a failure. Nothing went wrong, so scoring it would burn the permanent
+    // cap on a report behaving exactly as designed.
+    expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when the file on disk is the file already delivered", async () => {
+    // The PLAIN settle, distinguished from the decline above by who drew the
+    // file: this build did, so nothing was offered and refused, and the stamp
+    // must NOT be written. A stamp here would be cleared by the next delivery
+    // anyway, but writing it records a decline that never happened.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: PDF_LAYOUT_VERSION,
+          syncedProjectName: STORED_PROJECT_NAME,
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
     // Released, and nothing durable recorded. The predicate is already false
     // for this row, because the two sides being equal is what brought us here.
     expect(h.store.recordNothingToSend).toHaveBeenCalledWith(7);
+    expect(h.store.recordRendererDecline).not.toHaveBeenCalled();
     // Not a failure. Nothing went wrong, so scoring it would burn the permanent
     // cap on a report behaving exactly as designed.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
@@ -2662,11 +2701,12 @@ describe("a tick whose first attempt does something", () => {
         makeCandidate({
           reportId: 7,
           syncedRevision: 3,
-          syncedLayoutVersion: STORED_LAYOUT,
+          syncedLayoutVersion: PDF_LAYOUT_VERSION,
           syncedProjectName: STORED_PROJECT_NAME,
         }),
         makeCandidate({ reportId: 8, projectId: 9, behindSince: t(BASE + 1) }),
       ],
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
     });
 
     const result = await runDropboxSyncTick(h.deps);

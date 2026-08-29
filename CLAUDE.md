@@ -248,10 +248,10 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
 
 ## Gotchas
 
-The short entries are here in full. The eleven that run long are one line each,
+The short entries are here in full. The ones that run long are one line each,
 linking to the full entry in [`docs/GOTCHAS.md`](docs/GOTCHAS.md): same words, moved
 rather than cut, because this file is read in full at the start of every session and
-those eleven were 65% of it.
+the long entries were 65% of it when the split was made.
 
 - **`ffmpeg` / `ffprobe` may be missing locally.** Without `ffmpeg`, reports still
   generate but every finding comes out with no screenshot. Missing _only_ `ffprobe`
@@ -390,6 +390,8 @@ those eleven were 65% of it.
 - **`/api/healthz` decides whether a RESTART would help, not whether the database is up.** [Full entry](docs/GOTCHAS.md#the-health-check-asks-two-questions)
 
 - **No age threshold can be right for the Dropbox queue, so the watchdog measures whether it MOVES.** [Full entry](docs/GOTCHAS.md#no-age-threshold-can-be-right-for-the-dropbox-queue-so-the-watchdog-measures-whether-it-moves)
+
+- **A renderer improvement reaches Dropbox through a fence, and the fence is a database row.** [Full entry](docs/GOTCHAS.md#a-renderer-improvement-reaches-dropbox-through-a-fence-and-the-fence-is-a-database-row)
 
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).

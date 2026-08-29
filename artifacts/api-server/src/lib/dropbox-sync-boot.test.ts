@@ -13,6 +13,7 @@ vi.mock("./ensure-fresh-pdf", () => ({
 }));
 
 import { startDropboxSync } from "./dropbox-sync-boot";
+import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
 import {
   activeDropboxSyncEpoch,
@@ -37,14 +38,24 @@ const FULL = {
 
 type StartArgs = Parameters<typeof startDropboxSyncPoller>;
 
-const boot = (env: NodeJS.ProcessEnv) => {
+const boot = (
+  env: NodeJS.ProcessEnv,
+  recordActiveRenderer: (v: string) => Promise<void> = vi.fn(async () => {}),
+) => {
   // Typed off the real starter rather than as a bare vi.fn(), so reading
   // `config` back below is checked against the shape the poller actually takes
   // instead of against `any`.
   const start = vi.fn<(...args: StartArgs) => () => void>(() => vi.fn());
   const logger = log();
-  const result = startDropboxSync({ env, start, log: logger });
-  return { result, start, logger };
+  // The upsert is ALWAYS injected here, never defaulted: the default is the
+  // real store, whose import graph opens a pool this suite must not touch.
+  const result = startDropboxSync({
+    env,
+    start,
+    log: logger,
+    recordActiveRenderer,
+  });
+  return { result, start, logger, recordActiveRenderer };
 };
 
 describe("startDropboxSync", () => {
@@ -55,6 +66,40 @@ describe("startDropboxSync", () => {
     expect(result.started).toBe(true);
     expect(start).toHaveBeenCalledTimes(1);
     expect(typeof result.stop).toBe("function");
+  });
+
+  it("claims the active renderer with this build's own constant", () => {
+    // The fence in `reportIsBehind` only opens for the build whose constant
+    // matches the recorded row, so a boot that records anything else, or
+    // nothing, leaves renderer improvements undeliverable by this process.
+    const { recordActiveRenderer } = boot(FULL);
+    expect(recordActiveRenderer).toHaveBeenCalledWith(PDF_LAYOUT_VERSION);
+  });
+
+  it("does not claim the active renderer when the sweeper stays off", () => {
+    // A build that will not deliver must not claim the right to: recording it
+    // would park the proactive clause on a process that never ticks.
+    const { recordActiveRenderer } = boot({} as NodeJS.ProcessEnv);
+    expect(recordActiveRenderer).not.toHaveBeenCalled();
+  });
+
+  it("starts the poller even when the active-renderer write rejects", async () => {
+    // Delivery of content edits must never depend on this row. The write is
+    // fire-and-forget: a rejection is logged, nothing throws out of this
+    // synchronous function, and the poller starts.
+    const failing = vi.fn(async () => {
+      throw new Error("database said no");
+    });
+    const { result, start, logger } = boot(FULL, failing);
+    expect(result.started).toBe(true);
+    expect(start).toHaveBeenCalledTimes(1);
+    // The rejection lands asynchronously; give the microtask queue one turn.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ layoutVersion: PDF_LAYOUT_VERSION }),
+      expect.stringContaining("active renderer"),
+    );
   });
 
   it("passes the configured folder and epoch through unchanged", () => {

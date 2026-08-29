@@ -17,6 +17,7 @@
 //   export type InsertPost = z.infer<typeof insertPostSchema>;
 //   export type Post = typeof postsTable.$inferSelect;
 
+export * from "./dropbox-active-renderer";
 export * from "./projects";
 export * from "./report-dropbox-syncs";
 export * from "./report-jobs";

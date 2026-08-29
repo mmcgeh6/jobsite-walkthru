@@ -1038,3 +1038,76 @@ and Dropbox credentials must not ride an error event. The three columns a later
 storage, and `last_error` holds Dropbox response bodies, which is why
 `sanitiseStoredError` exists before it is written. A report id is enough to look
 any of them up on a machine that is allowed to.
+
+## A renderer improvement reaches Dropbox through a fence, and the fence is a database row.
+
+`reportIsBehind` in `dropbox-sync-sql.ts` has a fourth clause: a delivered
+report whose stored PDF was drawn by a renderer other than the ACTIVE one is
+behind, so the sweeper rebuilds and re-delivers it without anyone opening the
+report. The active renderer is the single row of `dropbox_active_renderer`,
+upserted at boot by `dropbox-sync-boot.ts` with the booting build's own
+`PDF_LAYOUT_VERSION`, last successful boot wins.
+
+**Why the clause needs the fence at all.** The obvious form, comparing the
+stored digest against the running build's constant with no row to agree on,
+was written, reviewed and pulled once already: during a deploy two builds
+overlap for minutes, each considers the other's rendering stale, and they
+alternate a full render and a full overwrite of the general contractor's file
+every thirty seconds. A digest of source cannot be ordered, so no process can
+tell an improvement from a revert. The clause therefore requires the reader's
+own BOUND constant to equal the active row, so at most one of two overlapping
+builds ever sees renderer-only work, and the loser learns it on a live read
+the moment the winner boots. What remains accepted is bounded: a candidate
+listed before the fence flipped costs at most one extra overwrite, the same
+acceptance the synced-versus-stored clause already carries for download-path
+renders.
+
+**Three sub-conditions, each load-bearing, each with a mutation-killed check.**
+The fence equality is what stops the two-build fight. The
+`pdf_layout_version IS NOT NULL` scope keeps legacy files out: null is
+"cannot tell", not "improvable", and without the scope a null-layout report
+whose rebuild declines re-uploads every thirty seconds for ever, because the
+decline stamp is only reachable when the drawn version is known. The
+`declined_layout_version` settle is what makes a declined rebuild cost one
+render per renderer version instead of one per tick: `syncOne` stamps it when
+the render came back with a file drawn by anything other than the running
+build, and `recordSuccess` clears it when a delivery carried the build's own
+rendering (a standing stamp would suppress a rollback's re-delivery for ever)
+and sets it when the delivery carried older bytes.
+
+**The predicate has FOUR embedding sites, and all four carry the fence.** The
+marking statement's two arms, `listCandidates`, and the watchdog's
+`readQueueHealth`. The last one is easy to miss and expensive to skip: the
+watchdog monitors exactly the population the sweeper can serve, and a fence
+present in three sites out of four makes the starvation alarm blind on
+precisely the renderer axis. The SQL gate's drift list pins all of it, and
+section 17 executes the fence with two different build constants against one
+fixture.
+
+**What last-boot-wins costs, deliberately.** A new instance that writes the
+row and then fails its health check, or an old instance restarting during the
+overlap, parks the proactive clause until the next successful deploy: nobody
+matches the row, nothing renderer-only is marked, and reactive delivery
+(content, rename) is untouched because those clauses never read the fence. A
+transient render fault is stamped identically to a deliberate decline, because
+the runner cannot tell them apart; the report then waits for the next renderer
+version or for a download to render it, which moves `pdf_layout_version` and
+delivers through the second clause. Both are bounded and visible (the settle
+logs `rendererDeclined: true`), and the alternative in each case was a loop
+into the client's own storage. On a ROLLBACK the rolled-back build becomes
+active at boot and re-delivers its own rendering: coherence with the running
+app wins, ordering being impossible.
+
+**Two operational notes, measured against the bounds rather than feared.** A
+renderer deploy wakes every delivered report at once, and the walk pays up to
+three renders per thirty-second tick until that population drains: at today's
+scale that is one or two ticks, but it grows linearly with the report count,
+and each new renderer version also re-offers every previously DECLINED report
+exactly once. And a fence flip can remove a report from the behind population
+with its `behind_since` anchor still set (build A marks it, build B boots and
+B's constant matches the stored file), so that report's NEXT real behind-life
+starts with an ancient anchor and the ceiling delivers it on the first tick,
+skipping the quiet period once. That exit-without-a-write class predates the
+fence (a rename and a rename-back does the same), is bounded to one early
+upload, and self-heals on delivery; it is recorded here rather than fixed
+because the fix is an anchor-reconcile statement with its own race surface.

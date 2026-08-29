@@ -89,6 +89,8 @@ function makeDeps(options: {
     recordDropboxPath: vi.fn(async () => {}),
     recordSuccess: vi.fn(async () => {}),
     recordNothingToSend: vi.fn(async () => {}),
+    recordRendererDecline: vi.fn(async () => {}),
+    recordActiveRenderer: vi.fn(async () => {}),
     recordPermanentFailure: vi.fn(async () => {}),
     deadLetter: vi.fn(async () => {}),
     recordTransientFailure: vi.fn(async () => {}),

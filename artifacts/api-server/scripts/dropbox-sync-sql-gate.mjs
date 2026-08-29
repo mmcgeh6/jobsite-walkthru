@@ -179,10 +179,25 @@ const BUILD = "build-under-test";
 // project, because the marking statement asks it twice under different names.
 // The project alias is the one the whole rename clause turns on, and it is why
 // both arms of that statement had to gain a join.
-const behindOn = (syncAlias, reportAlias, projectAlias) => `(
+// Parameterised on FIVE things now: the three row aliases, the active-renderer
+// alias, and the PLACEHOLDER the process constant is bound at ("$2" and so on,
+// per statement). The placeholder is what lets this copy execute with the
+// fixture's own build strings, which is precisely what the two-constant
+// scenario in section 17 needs.
+const behindOn = (
+  syncAlias,
+  reportAlias,
+  projectAlias,
+  activeAlias,
+  constRef,
+) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
     OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
+    OR (${activeAlias}.layout_version = ${constRef}
+        AND ${reportAlias}.pdf_layout_version IS NOT NULL
+        AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version
+        AND ${syncAlias}.declined_layout_version IS DISTINCT FROM ${activeAlias}.layout_version)
   )`;
 
 const MARK_UNGUARDED = `
@@ -191,7 +206,8 @@ const MARK_UNGUARDED = `
       FROM reports r
       JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${behindOn("s", "r", "p")}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${behindOn("s", "r", "p", "a", "$2")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND (s.report_id IS NULL OR s.behind_since IS NULL)
     ON CONFLICT (report_id) DO UPDATE
@@ -203,8 +219,9 @@ const MARK = `${MARK_UNGUARDED}
        AND EXISTS (
              SELECT 1 FROM reports r2
               JOIN projects p2 ON p2.id = r2.project_id
+              LEFT JOIN dropbox_active_renderer a2 ON a2.id = 1
               WHERE r2.id = report_dropbox_syncs.report_id
-                AND ${behindOn("report_dropbox_syncs", "r2", "p2")})`;
+                AND ${behindOn("report_dropbox_syncs", "r2", "p2", "a2", "$2")})`;
 
 const CANDIDATES = `
     SELECT s.report_id,
@@ -223,7 +240,8 @@ const CANDIDATES = `
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
       JOIN projects p ON p.id = r.project_id
-     WHERE ${behindOn("s", "r", "p")}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${behindOn("s", "r", "p", "a", "$4")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
        AND s.permanent_failures < $2
        AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
@@ -254,7 +272,8 @@ const queueScope = `
       FROM reports r
       JOIN projects p ON p.id = r.project_id
       LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
-     WHERE ${behindOn("s", "r", "p")}
+      LEFT JOIN dropbox_active_renderer a ON a.id = 1
+     WHERE ${behindOn("s", "r", "p", "a", "$3")}
        AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')`;
 
 const QUEUE_HEALTH = `
@@ -298,6 +317,18 @@ const CLAIM = `
      WHERE report_id = $1
        AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW}
     RETURNING report_id`;
+
+// The boot-time active-renderer upsert, copied like everything else here. The
+// product's call is fire-and-forget with a catch that only logs, so a defect
+// in this statement is swallowed at every boot and the fence simply never
+// opens: renderer improvements stop being delivered with nothing red anywhere.
+// That makes THIS the one statement whose only execution is this gate.
+const ACTIVE_RENDERER_UPSERT = `
+    INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
+    VALUES (1, $1, ${DB_NOW})
+    ON CONFLICT (id) DO UPDATE
+       SET layout_version = EXCLUDED.layout_version,
+           activated_at   = ${DB_NOW}`;
 
 let failures = 0;
 let checksRun = 0;
@@ -369,7 +400,7 @@ section("0. the statements here still match the ones the server runs");
       // subqueries drifting independently, so it became an EXISTS over the same
       // joined row and both arms now interpolate one fragment.
       "marking: the guard re-checks under the lock, over the same joined row",
-      'AND EXISTS ( SELECT 1 FROM reports r2 JOIN projects p2 ON p2.id = r2.project_id WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"))})',
+      'AND EXISTS ( SELECT 1 FROM reports r2 JOIN projects p2 ON p2.id = r2.project_id LEFT JOIN dropbox_active_renderer a2 ON a2.id = 1 WHERE r2.id = report_dropbox_syncs.report_id AND ${reportIsBehind(sql.raw("report_dropbox_syncs"), sql.raw("r2"), sql.raw("p2"), sql.raw("a2"), PDF_LAYOUT_VERSION)})',
     ],
     [
       // ONE FRAGMENT PER STATEMENT, WITH THE JOIN THAT DISTINGUISHES THEM.
@@ -387,11 +418,11 @@ section("0. the statements here still match the ones the server runs");
       // The preceding join line is what makes each one unique, so each fragment
       // now fails on its own.
       "marking: behind is the shared predicate, over the outer-joined row",
-      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+      'LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id LEFT JOIN dropbox_active_renderer a ON a.id = 1 WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}',
     ],
     [
       "candidates: the same predicate, over the inner-joined row",
-      'JOIN projects p ON p.id = r.project_id WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+      'JOIN projects p ON p.id = r.project_id LEFT JOIN dropbox_active_renderer a ON a.id = 1 WHERE ${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}',
     ],
     [
       // THE JOIN THE THIRD CLAUSE REQUIRES, pinned in the marking statement on
@@ -442,6 +473,36 @@ section("0. the statements here still match the ones the server runs");
       // the only difference is which report never reaches the client.
       "behind: the jobsite has been renamed since we last sent it",
       "OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name",
+    ],
+    [
+      // THE FENCE, whole. Each sub-condition has its own way of going quietly
+      // wrong: dropping the equality restores the two-build alternating
+      // overwrite, dropping IS NOT NULL re-uploads a legacy declined report
+      // every thirty seconds for ever, and dropping the decline settle burns a
+      // render per tick on every declined rebuild. Searched as one block
+      // because the three only mean anything together.
+      "behind: the renderer moved, fenced to the active build, scoped, settled",
+      "OR (${activeAlias}.layout_version = ${processLayoutVersion} AND ${reportAlias}.pdf_layout_version IS NOT NULL AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version AND ${syncAlias}.declined_layout_version IS DISTINCT FROM ${activeAlias}.layout_version)",
+    ],
+    [
+      // The boot upsert. Fire-and-forget in the product, so this fragment plus
+      // the executed copy in section 17 are the only things standing between a
+      // typo here and a fence that never opens.
+      "active renderer: the boot upsert, last boot wins",
+      "INSERT INTO dropbox_active_renderer (id, layout_version, activated_at) VALUES (1, ${layoutVersion}, ${DB_NOW_NAIVE}) ON CONFLICT (id) DO UPDATE SET layout_version = EXCLUDED.layout_version, activated_at = ${DB_NOW_NAIVE}",
+    ],
+    [
+      // The decline settle's write set, because section 17 SIMULATES it with a
+      // hand UPDATE: this fragment is what refuses to run the gate when the
+      // simulation no longer matches the store.
+      "decline settle: the stamp plus the full behind-life close",
+      "declinedLayoutVersion, retryAfter: null, behindSince: null, transientFailures: 0,",
+    ],
+    [
+      // The stamp derivation inside recordSuccess, simulated the same way in
+      // section 17's delivered-improvement step.
+      "delivery: the stamp clears on own-render bytes and sets on anything else",
+      "syncedLayoutVersion === PDF_LAYOUT_VERSION ? null : PDF_LAYOUT_VERSION",
     ],
     [
       "candidates: the delivered set the runner compares against",
@@ -902,6 +963,14 @@ section("0b. the queue watchdog's own statement has not drifted");
       "LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id",
     ],
     [
+      // The fence's join, in the watchdog too. Without it the watchdog's
+      // population silently diverges from the sweeper's on exactly the
+      // renderer axis, and the one alarm built for starvation-on-any-cause
+      // cannot see a report parked behind the fence.
+      "queue watch: the active-renderer join the fence reads from",
+      "LEFT JOIN dropbox_active_renderer a ON a.id = 1",
+    ],
+    [
       // The lateral's join predicate. `ON true` becoming `ON false` makes every
       // production reading report a null head beside a positive count, and this
       // gate runs its own copy so section 16 would stay green through it.
@@ -927,7 +996,7 @@ section("0b. the queue watchdog's own statement has not drifted");
     ],
     [
       "queue watch: the population is the behind predicate itself",
-      '${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"))}',
+      '${reportIsBehind(sql.raw("s"), sql.raw("r"), sql.raw("p"), sql.raw("a"), PDF_LAYOUT_VERSION)}',
     ],
     [
       // The mapper delegation. Restoring an inline cast here is invisible to
@@ -1039,14 +1108,14 @@ await q(`INSERT INTO projects (name) VALUES ('Willow Bend')`);
 section("2. a report's normal life");
 await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc)
          VALUES (1, 's', 'NOT READY', '[]'::jsonb)`);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 let row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check("a never-synced report is given an anchor", row?.behind_since != null);
 
 const firstAnchor = String(row.behind_since);
 await new Promise((r) => setTimeout(r, 20));
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1071,7 +1140,7 @@ await q(
   [BUILD],
 );
 await q(`UPDATE reports SET pdf_layout_version = $1 WHERE id = 1`, [BUILD]);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check("an in-sync report is not given an anchor", row.behind_since === null);
@@ -1084,7 +1153,7 @@ check("an in-sync report is not given an anchor", row.behind_since === null);
 await q(
   `UPDATE reports SET pdf_layout_version = 'a-newer-renderer' WHERE id = 1`,
 );
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1099,7 +1168,7 @@ await q(
           synced_layout_version = 'a-newer-renderer'
     WHERE report_id = 1`,
 );
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1123,7 +1192,7 @@ await q(
       SET synced_project_name = NULL, behind_since = NULL
     WHERE report_id = 1`,
 );
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1146,7 +1215,7 @@ await q(
 // `r.pdf_project_name` instead of `p.name`, is valid SQL that runs clean and
 // silently never anchors.
 await q(`UPDATE projects SET name = 'Willow Bend East' WHERE id = 1`);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1165,7 +1234,7 @@ await q(
   `UPDATE report_dropbox_syncs SET behind_since = NULL WHERE report_id = 1`,
 );
 await q(`UPDATE reports SET pdf_project_name = 'Willow Bend' WHERE id = 1`);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1182,7 +1251,7 @@ await q(
           synced_project_name = 'Willow Bend East'
     WHERE report_id = 1`,
 );
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1216,7 +1285,7 @@ await q(
     WHERE report_id = 1`,
 );
 await q(`UPDATE reports SET pdf_layout_version = NULL WHERE id = 1`);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1225,7 +1294,7 @@ check(
 );
 
 await q(`UPDATE reports SET revision = 2, updated_at = ${DB_NOW} WHERE id = 1`);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1271,8 +1340,9 @@ const GUARD = `WHERE report_dropbox_syncs.behind_since IS NULL
                  AND EXISTS (
                        SELECT 1 FROM reports r2
                         JOIN projects p2 ON p2.id = r2.project_id
+                        LEFT JOIN dropbox_active_renderer a2 ON a2.id = 1
                         WHERE r2.id = report_dropbox_syncs.report_id
-                          AND ${behindOn("report_dropbox_syncs", "r2", "p2")})`;
+                          AND ${behindOn("report_dropbox_syncs", "r2", "p2", "a2", `'${BUILD}'`)})`;
 
 await q(`UPDATE reports SET revision = 5 WHERE id = 1`);
 // IN SYNC ON EVERY AXIS, not just the revision. The delivered renderer has to
@@ -1310,7 +1380,7 @@ check("WITH the guard, the same write is refused", row.behind_since === null);
 
 // And the real statement, on the real state, still does the right thing.
 await forceConflict(GUARD);
-await q(MARK, [EPOCH]);
+await q(MARK, [EPOCH, BUILD]);
 row = (await q(`SELECT * FROM report_dropbox_syncs WHERE report_id = 1`))
   .rows[0];
 check(
@@ -1321,14 +1391,14 @@ check(
 section("4. the epoch filter is on updated_at, not created_at");
 await q(`INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, created_at, updated_at)
          VALUES (1, 's', 'NOT READY', '[]'::jsonb, '2020-01-01', '2020-01-01')`);
-await q(MARK, [new Date("2025-01-01")]);
+await q(MARK, [new Date("2025-01-01"), BUILD]);
 check(
   "a report untouched since before the epoch stays out",
   (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
     .length === 0,
 );
 await q(`UPDATE reports SET updated_at = ${DB_NOW} WHERE id = 2`);
-await q(MARK, [new Date("2025-01-01")]);
+await q(MARK, [new Date("2025-01-01"), BUILD]);
 check(
   "the same pre-launch report enters the moment a PM edits it",
   (await q(`SELECT 1 FROM report_dropbox_syncs WHERE report_id = 2`)).rows
@@ -1368,7 +1438,7 @@ await q(
 );
 await q(`UPDATE reports SET revision = 9 WHERE id = 1`);
 
-let candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+let candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
 check(
   "oldest-behind sorts first",
   candidates[0]?.report_id === 2,
@@ -1400,7 +1470,7 @@ check(
 await q(
   `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 2`,
 );
-candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
 check(
   "a dead-lettered report is not a candidate",
   !candidates.some((c) => c.report_id === 2),
@@ -1409,7 +1479,7 @@ check(
 await q(
   `UPDATE report_dropbox_syncs SET permanent_failures = 0, retry_after = ${DB_NOW} + interval '5 minutes' WHERE report_id = 2`,
 );
-candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25])).rows;
+candidates = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
 check(
   "a report inside its backoff, or under a live lease, is not a candidate",
   !candidates.some((c) => c.report_id === 2),
@@ -1897,7 +1967,7 @@ section("10. deleting a report takes everything that hangs off it");
      VALUES ('succeeded', 1, '/data/uploads/videos/v.mov', 'v.mov', 'video/quicktime', $1)`,
     [reportId],
   );
-  await q(MARK, [EPOCH]);
+  await q(MARK, [EPOCH, BUILD]);
 
   const countsFor = async (id) => ({
     findings: Number(
@@ -3054,7 +3124,7 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
     `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9413`,
   );
 
-  let health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows;
+  let health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD])).rows;
 
   check(
     "it returns exactly one row",
@@ -3131,13 +3201,15 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
     `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9415`,
   );
   // Capped, behind, and BEFORE the epoch. It must not be counted either.
-  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0];
+  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "a capped report that is IN SYNC is not counted as undeliverable",
     Number(withDecoys.undeliverable_count) === 1,
     `undeliverable=${withDecoys.undeliverable_count}`,
   );
-  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT])).rows[0];
+  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "and the pre-epoch capped report appears only once the epoch is moved back",
     Number(widened.undeliverable_count) === 2,
@@ -3163,7 +3235,8 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
   await q(
     `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '9 minutes' WHERE report_id IN (9410, 9411, 9412)`,
   );
-  const onlyOrphan = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0];
+  const onlyOrphan = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "a report with no sync row at all is inside the population, and can be its head",
     Number(onlyOrphan.head_report_id) === 9414 &&
@@ -3194,7 +3267,7 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
   for (let i = 0; i < 5; i += 1) {
     heads.push(
       Number(
-        (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows[0]
+        (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD])).rows[0]
           .head_report_id,
       ),
     );
@@ -3220,7 +3293,7 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
     [BUILD],
   );
   await q(`DELETE FROM reports WHERE id = 9414`);
-  health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT])).rows;
+  health = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD])).rows;
   check(
     "an empty queue still returns exactly one row",
     health.length === 1,
@@ -3239,6 +3312,175 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
   );
   await q(`DELETE FROM reports WHERE project_id = $1`, [projectQ]);
   await q(`DELETE FROM projects WHERE id = $1`, [projectQ]);
+}
+
+// ------------------------------------------------------- the renderer fence
+section(
+  "17. the renderer fence: one build acts, declines settle, the next version re-offers",
+);
+{
+  const OLD_BUILD = "older-build";
+  const NEW_BUILD = "newer-build";
+  const projectF = (
+    await q(`INSERT INTO projects (name) VALUES ('Fence Jobsite') RETURNING id`)
+  ).rows[0].id;
+  const reportF = (
+    await q(
+      `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+       VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, 'Fence Jobsite') RETURNING id`,
+      [projectF, OLD_BUILD],
+    )
+  ).rows[0].id;
+  // Delivered, current on every axis the first three clauses can see: the
+  // ONLY thing standing between this report and the client is the renderer.
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, synced_at, updated_at)
+     VALUES ($1, 1, $2, 'Fence Jobsite', ${DB_NOW}, ${DB_NOW})`,
+    [reportF, OLD_BUILD],
+  );
+  const behindNow = async () =>
+    (
+      await q(
+        `SELECT behind_since FROM report_dropbox_syncs WHERE report_id = $1`,
+        [reportF],
+      )
+    ).rows[0]?.behind_since != null;
+
+  // (a) No active row at all: the fence is closed for everybody.
+  await q(MARK, [EPOCH, BUILD]);
+  check(
+    "with no active row recorded, the renderer clause marks nothing",
+    !(await behindNow()),
+  );
+
+  // (b) Somebody ELSE is the active renderer. This is the deploy overlap as
+  // the old build experiences it: the row exists, it is not ours, and the
+  // clause must be false however stale the delivered rendering is.
+  await q(ACTIVE_RENDERER_UPSERT, [BUILD]);
+  await q(MARK, [EPOCH, OLD_BUILD]);
+  check(
+    "a build that is not the active renderer marks nothing on the renderer axis",
+    !(await behindNow()),
+  );
+  const notMine = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, OLD_BUILD]))
+    .rows;
+  check(
+    "and lists no candidate for it either",
+    !notMine.some((r) => r.report_id === reportF),
+  );
+
+  // (c) The ACTIVE build sees the same database state as work.
+  await q(MARK, [EPOCH, BUILD]);
+  check(
+    "the active build marks the renderer-only difference behind",
+    await behindNow(),
+  );
+  const mine = (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 25, BUILD])).rows;
+  check(
+    "and lists it as a candidate",
+    mine.some((r) => r.report_id === reportF),
+  );
+  // The watchdog counts the same population, in the same process, with the
+  // same constant: a renderer-only-behind report is real deliverable work and
+  // the starvation alarm must be able to see it.
+  const fenceHealth = (await q(QUEUE_HEALTH, [EPOCH, MAX_PERMANENT, BUILD]))
+    .rows[0];
+  check(
+    "the watchdog counts the renderer-only-behind report",
+    Number(fenceHealth?.behind_count) >= 1 &&
+      fenceHealth?.head_report_id === reportF,
+    JSON.stringify(fenceHealth),
+  );
+
+  // (d) The improvement is rendered and delivered: `pdf_layout_version` moves
+  // to the active constant and the delivery records what was drawn. Every
+  // clause is now false for every constant, which is the sustained-alternation
+  // check: the OLD build, still ticking mid-overlap, finds nothing to act on.
+  await q(`UPDATE reports SET pdf_layout_version = $1 WHERE id = $2`, [
+    BUILD,
+    reportF,
+  ]);
+  await q(
+    `UPDATE report_dropbox_syncs
+        SET synced_layout_version = $1, behind_since = NULL, declined_layout_version = NULL
+      WHERE report_id = $2`,
+    [BUILD, reportF],
+  );
+  await q(MARK, [EPOCH, BUILD]);
+  check(
+    "a delivered improvement settles for the active build",
+    !(await behindNow()),
+  );
+  await q(MARK, [EPOCH, OLD_BUILD]);
+  check(
+    "and the old build finds nothing to overwrite it with, so the two cannot alternate",
+    !(await behindNow()),
+  );
+
+  // (e) A NEW renderer version arrives and its rebuild DECLINES. The decline
+  // stamp is what separates "offered once" from "offered every thirty
+  // seconds for ever".
+  // Through the REAL upsert's conflict arm, not a hand UPDATE: last boot
+  // winning IS the fence's deploy story, and this is its only execution.
+  await q(ACTIVE_RENDERER_UPSERT, [NEW_BUILD]);
+  const activeAfter = (
+    await q(`SELECT layout_version FROM dropbox_active_renderer WHERE id = 1`)
+  ).rows[0];
+  check(
+    "a later boot's upsert overwrites the active row (last boot wins)",
+    activeAfter?.layout_version === NEW_BUILD,
+    JSON.stringify(activeAfter),
+  );
+  await q(MARK, [EPOCH, NEW_BUILD]);
+  check("the next renderer version re-offers the report", await behindNow());
+  // The decline settle, exactly as `recordRendererDecline` writes it.
+  await q(
+    `UPDATE report_dropbox_syncs
+        SET declined_layout_version = $1, behind_since = NULL, retry_after = NULL, transient_failures = 0
+      WHERE report_id = $2`,
+    [NEW_BUILD, reportF],
+  );
+  await q(MARK, [EPOCH, NEW_BUILD]);
+  check(
+    "a declined rebuild is not re-offered at the same renderer version",
+    !(await behindNow()),
+  );
+  // A LEGACY report with no recorded renderer must stay out of the clause
+  // entirely: null is "cannot tell", not "improvable", and without the
+  // IS NOT NULL scope a declining legacy report re-uploads every tick.
+  await q(`UPDATE reports SET pdf_layout_version = NULL WHERE id = $1`, [
+    reportF,
+  ]);
+  await q(
+    `UPDATE report_dropbox_syncs SET synced_layout_version = NULL, declined_layout_version = NULL WHERE report_id = $1`,
+    [reportF],
+  );
+  await q(MARK, [EPOCH, NEW_BUILD]);
+  check(
+    "a null stored renderer is outside the clause, however stale it may be",
+    !(await behindNow()),
+  );
+
+  // The single-row CHECK is a property of the database, not a habit of the
+  // writers, and only an attempted violation proves it survived the migration.
+  let secondRowError = null;
+  try {
+    await q(
+      `INSERT INTO dropbox_active_renderer (id, layout_version) VALUES (2, 'x')`,
+    );
+  } catch (err) {
+    secondRowError = err;
+  }
+  check(
+    "the database refuses a second active-renderer row (SQLSTATE 23514)",
+    secondRowError?.code === "23514",
+    secondRowError ? String(secondRowError.code) : "insert was ACCEPTED",
+  );
+
+  await q(`DELETE FROM dropbox_active_renderer WHERE id = 1`);
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportF]);
+  await q(`DELETE FROM reports WHERE id = $1`, [reportF]);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectF]);
 }
 
 // A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.

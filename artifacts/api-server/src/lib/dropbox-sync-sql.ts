@@ -115,44 +115,74 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * inequality would miss every transition into or out of null, which is to say
  * the entire existing population on the deploy that adds the column.
  *
- * WHAT THIS DELIBERATELY DOES NOT ASK, and why the RENDERER-IMPROVEMENT clause
- * was pulled before it ever shipped. Named rather than numbered on purpose:
- * there is a third clause in the predicate now, and it is not this one.
- *
- * The obvious next question is "could our file be BETTER", comparing
+ * THE FOURTH CLAUSE IS THE RENDERER-IMPROVEMENT CLAUSE, AND ITS FENCE IS WHY
+ * IT COULD SHIP AFTER BEING PULLED ONCE. The obvious form, comparing
  * `reports.pdf_layout_version` against this process's own `PDF_LAYOUT_VERSION`
- * so that a renderer improvement reaches the client without waiting for someone
- * to open the report. That clause was written, reviewed, and removed, and the
- * reason is worth keeping because it will occur to the next person too.
+ * alone, was written, reviewed, and removed: for a few minutes of every deploy
+ * TWO PROCESSES RUN, on different builds, ticking this predicate every thirty
+ * seconds against one database. `isFresh` in `ensure-fresh-pdf.ts` is exact
+ * equality against the running build's constant, so each process considers the
+ * OTHER's rendering stale, and with the bare clause live they alternate a full
+ * render and a full overwrite of the general contractor's file on every tick
+ * until the old process exits. Found independently by two reviewers in the
+ * same pass. A digest of the renderer's source cannot be ORDERED, so neither
+ * process can tell "improve" from "revert"; no clause can pick a winner on its
+ * own.
  *
- * For a few minutes of every deploy TWO PROCESSES RUN, on different builds,
- * ticking this predicate every thirty seconds against one database. `isFresh`
- * in `ensure-fresh-pdf.ts` is exact equality against the running build's
- * constant, so each process considers the OTHER's rendering stale. With that
- * clause live: the new build renders and uploads, the old build sees a digest
- * that is not its own, re-renders the file back down, uploads the older
- * drawing, and the two alternate a full render and a full overwrite of the
- * general contractor's file on every tick until the old process exits. Found
- * independently by two reviewers in the same pass.
+ * The fence is `dropbox_active_renderer`: one row, written at boot by
+ * `dropbox-sync-boot.ts` with the booting process's own constant, last
+ * successful boot wins. The clause requires the reader's own BOUND constant to
+ * equal that row, so at most one of two overlapping builds can ever see a
+ * renderer-only difference as work, and the loser learns it on a live read
+ * the moment the winner boots. That turns the sustained alternation into a
+ * bounded convergence: a candidate already listed when the fence flips costs
+ * at most one extra overwrite, which is the same acceptance the second clause
+ * already carries for download-path renders.
  *
- * `ensure-fresh-pdf.ts` accepts the same two-build disagreement on the download
- * path, and its written argument for accepting it rests on the sweeper not
- * being able to see a renderer change. That clause would have made that
- * argument false.
+ * Three sub-conditions, and each is load bearing:
  *
- * A digest of the renderer's source cannot be ORDERED, so neither process can
- * tell "improve" from "revert". Closing that gap needs a fence deciding which
- * build may act, which is its own piece of work rather than a third clause
- * here.
+ *   - `${'a'}.layout_version = <bound constant>`: the fence itself. False for
+ *     a process that is not the active renderer, and NULL (treated as false)
+ *     when the row has never been written, so the clause is inert until the
+ *     first boot of a build that has it.
+ *   - `pdf_layout_version IS NOT NULL`: null means the stored file predates
+ *     the layout column, which is "cannot tell", not "improvable".
+ *     `regenerate` reads the same null the same way. Without this scope a
+ *     legacy report whose render DECLINES re-uploads every thirty seconds for
+ *     ever, because the decline stamp below is only reachable when the drawn
+ *     version is known. Both reviewers of this clause found that loop
+ *     independently. A null-layout report keeps the pre-fence behaviour: the
+ *     first three clauses deliver it on its next edit, and the successful
+ *     render that comes with that stamps the column.
+ *   - `declined_layout_version IS DISTINCT FROM ${'a'}.layout_version`: the
+ *     settle. A rebuild the running build was offered and did not improve
+ *     (declined, or fell back to the stored file) stamps this column, and the
+ *     report stops being re-offered every tick. A NEW renderer version
+ *     differs from the stamp and re-offers exactly once. Only this proactive
+ *     clause reads the stamp: anything that ACTUALLY moved, content, renderer
+ *     on disk, name, still delivers through the first three.
+ *
+ * The bound constant is a PARAMETER of this fragment rather than an import of
+ * `PDF_LAYOUT_VERSION`, so `dropbox-sync-sql.test.ts` can render the fragment
+ * with a known value and pin where the bind lands. Each RENDERING of this
+ * fragment binds the constant exactly once; `markReportsBehind` interpolates
+ * the fragment twice, in its WHERE and in the ON CONFLICT guard, so that
+ * statement carries two binds of the same value.
  */
 export const reportIsBehind = (
   syncAlias: ReturnType<typeof sql.raw>,
   reportAlias: ReturnType<typeof sql.raw>,
   projectAlias: ReturnType<typeof sql.raw>,
+  activeAlias: ReturnType<typeof sql.raw>,
+  processLayoutVersion: string,
 ) => sql`(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
     OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
+    OR (${activeAlias}.layout_version = ${processLayoutVersion}
+        AND ${reportAlias}.pdf_layout_version IS NOT NULL
+        AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version
+        AND ${syncAlias}.declined_layout_version IS DISTINCT FROM ${activeAlias}.layout_version)
   )`;
 
 /**

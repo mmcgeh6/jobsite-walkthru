@@ -212,6 +212,29 @@ export const reportDropboxSyncsTable = pgTable(
     // the traffic pattern most likely to make the outage ours.
     transientFailures: integer("transient_failures").notNull().default(0),
 
+    // The renderer version the RUNNING BUILD offered this report a rebuild at,
+    // and did not produce its own rendering: `regenerate` declined (a rebuild
+    // that would lose a picture, a state it cannot vouch for) or the render
+    // fell back to the stored file. Compared by the proactive clause in
+    // `reportIsBehind` with IS DISTINCT FROM against the active renderer, so a
+    // stamped report stops being re-offered every tick and is re-offered
+    // EXACTLY ONCE by the next renderer version.
+    //
+    // This is the one column here that MAY be written from the process's own
+    // `PDF_LAYOUT_VERSION`, and the difference from the `synced_*` rule two
+    // columns up is the fact being recorded: those record what was UPLOADED,
+    // this records what the running build DECLINED to draw. Recording the
+    // stored file's version here instead would make the clause compare the
+    // delivered digest against itself and never settle.
+    //
+    // Cleared by `recordSuccess` when the delivered bytes were drawn by the
+    // recording process's own constant: a delivery of the build's own
+    // rendering ends the life the stamp described, and leaving it standing is
+    // what would suppress a rollback's re-delivery for ever. Set by the same
+    // statement when the delivered bytes were drawn by something else, which
+    // is the same decline arriving through the upload path.
+    declinedLayoutVersion: text("declined_layout_version"),
+
     // Operator-facing, never shown to a PM. Card 86bb8k2f8 is what puts sync
     // state in front of a person; until it ships, this column and the logs are
     // the only way anyone learns a client deliverable stopped reaching the
