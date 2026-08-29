@@ -448,6 +448,32 @@ describe("analyzeVideo: how the video reaches Gemini", () => {
     genai.delete.mockResolvedValue(undefined);
   });
 
+  it("carries the extension-derived type all the way to the SDK when the phone labelled nothing", async () => {
+    // The end-to-end half of the third end. resolveVideoMimeType's own tests
+    // are pure, so every one of them would stay green if an intermediate hop
+    // started passing multer's extensionless stored filename, or videoPath, in
+    // place of the original name. This is the call that actually reaches
+    // Gemini, so it is the only place that regression is visible.
+    await analyzeVideo({
+      videoPath: VIDEO_PATH,
+      mimeType: "application/octet-stream",
+      displayName: "walkthrough.mov",
+    });
+
+    expect(genai.upload).toHaveBeenCalledWith({
+      file: VIDEO_PATH,
+      config: {
+        // video/mov, NOT the video/mp4 fallback. An unlabelled walkthrough that
+        // the gates now accept would otherwise be declared as the wrong
+        // container, which is the failure this card exists to avoid moving from
+        // the upload onto the analysis.
+        mimeType: "video/mov",
+        displayName: "walkthrough.mov",
+        abortSignal: expect.any(AbortSignal),
+      },
+    });
+  });
+
   it("hands the SDK the file path, not the file's bytes", async () => {
     await analyzeVideo({
       videoPath: VIDEO_PATH,

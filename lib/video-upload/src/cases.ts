@@ -133,4 +133,50 @@ export const VIDEO_UPLOAD_CASES: readonly VideoUploadCase[] = [
     accept: false,
     why: "the allowlist is an allowlist; this case dies if it is ever generated",
   },
+  {
+    filename: "walkthrough.constructor",
+    label: "application/octet-stream",
+    accept: false,
+    why: "every object inherits it, so `in` would take this and hand on a function",
+  },
+  {
+    filename: "walkthrough.mkv",
+    label: "application/octet-stream",
+    accept: false,
+    why: "Gemini documents no matroska type; refuse rather than declare a false one",
+  },
+  {
+    filename: "walkthrough.3g2",
+    label: "",
+    accept: false,
+    why: "3GPP2 is not 3GPP; same rule as mkv",
+  },
 ];
+
+/**
+ * Every extension the product takes, and the MIME type it must resolve to,
+ * WRITTEN OUT BY HAND and asserted to equal `VIDEO_EXTENSION_MIME_TYPES`
+ * exactly, in both directions.
+ *
+ * Without this the coverage is circular: an assertion that iterates the
+ * production map and checks each value against itself stays green when an
+ * extension is deleted from the map, and green when one is repointed at a
+ * different-but-still-supported type. This table is the only thing in the
+ * repository that can disagree with that map.
+ *
+ * Each value here is the container's TRUE type, not merely one Gemini accepts.
+ * That is why `.mkv` and `.3g2` are absent rather than mapped to a near neighbour.
+ */
+export const EXPECTED_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/mov",
+  qt: "video/mov",
+  avi: "video/avi",
+  webm: "video/webm",
+  mpg: "video/mpg",
+  mpeg: "video/mpeg",
+  wmv: "video/wmv",
+  flv: "video/x-flv",
+  "3gp": "video/3gpp",
+};

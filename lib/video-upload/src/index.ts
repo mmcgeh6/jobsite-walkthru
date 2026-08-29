@@ -62,12 +62,18 @@ export const GENERIC_MIME_TYPES: ReadonlySet<string> = new Set([
  * value outside the supported set would change what is declared for files that
  * work today.
  *
- * `.mkv` is the case that makes the rule visible. Gemini documents no matroska
- * type, so mapping it to the obvious `video/x-matroska` would newly declare an
- * unsupported type for every mkv. It maps to `video/mp4` instead, which is
- * precisely what the resolver's fallback already does for a labelled `.mkv`, so
- * this file changes nothing for those. Whether that fallback is right for mkv at
- * all is a pre-existing question on the LABEL path and is carded separately.
+ * Every entry also maps to its TRUE type, which is the stronger rule and the one
+ * that decides membership. `.mkv` and `.3g2` are therefore ABSENT: Gemini
+ * documents no matroska type and no 3GPP2 type, so the only way to include them
+ * would be to declare matroska as mp4 and 3GPP2 as 3GPP. Those files are refused
+ * at the door with a clear message instead, because accepting a file we can only
+ * mislabel is precisely the "move the failure downstream" this card exists to
+ * stop: it was refused before, and queuing it to fail after a 500MB upload and
+ * an analysis attempt is a worse answer than refusing it.
+ *
+ * A LABELLED `.mkv` still behaves exactly as it does today, accepted and sent as
+ * mp4 by the resolver's fallback. That asymmetry is pre-existing, not introduced
+ * here, and is carded separately.
  */
 export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
   mp4: "video/mp4",
@@ -81,8 +87,6 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
   wmv: "video/wmv",
   flv: "video/x-flv",
   "3gp": "video/3gpp",
-  "3g2": "video/3gpp",
-  mkv: "video/mp4",
 };
 
 /**
@@ -100,7 +104,13 @@ export function videoExtensionOf(filename: string): string | null {
     return null;
   }
   const extension = match[1].toLowerCase();
-  return extension in VIDEO_EXTENSION_MIME_TYPES ? extension : null;
+  // Object.hasOwn, never `in`: every object inherits "constructor", "toString"
+  // and the rest, so `"constructor" in map` is true and a file called
+  // walkthrough.constructor would be accepted, with videoMimeTypeForFilename
+  // then handing a FUNCTION to the Gemini call as its MIME type.
+  return Object.hasOwn(VIDEO_EXTENSION_MIME_TYPES, extension)
+    ? extension
+    : null;
 }
 
 /** The MIME type a filename's extension implies, or null when it implies none. */

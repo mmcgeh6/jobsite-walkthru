@@ -8,7 +8,10 @@ import {
   videoExtensionOf,
   videoMimeTypeForFilename,
 } from "@workspace/video-upload";
-import { VIDEO_UPLOAD_CASES } from "@workspace/video-upload/cases";
+import {
+  EXPECTED_EXTENSION_MIME_TYPES,
+  VIDEO_UPLOAD_CASES,
+} from "@workspace/video-upload/cases";
 
 /**
  * Unit coverage for the shared upload rule.
@@ -75,16 +78,35 @@ describe("videoExtensionOf", () => {
   });
 });
 
-describe("the extension map stays inside what Gemini documents", () => {
+describe("the extension map is pinned, not merely self-consistent", () => {
+  it("is exactly the hand-written table, in both directions", () => {
+    // Both directions on purpose. Iterating the production map and checking it
+    // against itself stays green when an extension is DELETED, and green when
+    // one is repointed at a different-but-still-supported type. Only an
+    // independent table can catch either.
+    expect(VIDEO_EXTENSION_MIME_TYPES).toEqual(EXPECTED_EXTENSION_MIME_TYPES);
+    expect(Object.keys(VIDEO_EXTENSION_MIME_TYPES).sort()).toEqual(
+      Object.keys(EXPECTED_EXTENSION_MIME_TYPES).sort(),
+    );
+  });
+
+  it("declares no container as a type it is not", () => {
+    // The rule that keeps .mkv and .3g2 out. Every entry is the container's
+    // true type, so a future extension cannot be admitted by pointing it at a
+    // near neighbour that happens to be on Gemini's list.
+    expect(VIDEO_EXTENSION_MIME_TYPES).not.toHaveProperty("mkv");
+    expect(VIDEO_EXTENSION_MIME_TYPES).not.toHaveProperty("3g2");
+  });
+
   it("maps every extension to a type the analysis call can declare", async () => {
     process.env.GEMINI_API_KEY ??= "test-key";
     const { SUPPORTED_VIDEO_MIME_TYPES } = await import("./gemini");
 
     // Load-bearing rather than tidy. This map feeds resolveVideoMimeType, so a
     // value outside the supported set would change what is DECLARED for files
-    // that already work. `.mkv -> video/x-matroska` is the mapping this refuses:
-    // matroska is absent from Gemini's list, so .mkv maps to video/mp4, exactly
-    // what the resolver's fallback already does for a labelled one.
+    // that already work. Together with the true-type rule above this is what
+    // leaves .mkv and .3g2 out: their real types are absent from Gemini's list,
+    // and the only way in would be to declare them as something they are not.
     for (const [extension, mimeType] of Object.entries(
       VIDEO_EXTENSION_MIME_TYPES,
     )) {
