@@ -213,6 +213,37 @@ vi.mock("@workspace/db", () => {
   };
 });
 
+/**
+ * Every filesystem call the route made, in order.
+ *
+ * The fence's ORDER is the whole of it and no outcome assertion can see it.
+ * `link(2)` does not touch the inode's mtime, so stamping the new name
+ * afterwards leaves a window where the link exists carrying upload time, hours
+ * past the video sweep's grace, and that sweep reads a directory and unlinks in
+ * one synchronous block. Both orderings leave the same mtime on the same inode
+ * at the end, so the only thing that separates them is which syscall went
+ * first. Measured as a mutation survivor before this existed.
+ */
+const fsCalls: string[] = [];
+vi.mock("fs/promises", async () => {
+  const actual =
+    await vi.importActual<typeof import("fs/promises")>("fs/promises");
+  const record =
+    (name: string, fn: (...a: never[]) => unknown) =>
+    (...args: never[]) => {
+      fsCalls.push(name);
+      return fn(...args);
+    };
+  const wrapped = {
+    ...actual,
+    link: record("link", actual.link),
+    utimes: record("utimes", actual.utimes),
+    unlink: record("unlink", actual.unlink),
+    stat: record("stat", actual.stat),
+  };
+  return { ...wrapped, default: wrapped };
+});
+
 // The runner is a module with a live drain loop and its own database import.
 // Only the kick matters here, and it is asserted: a retry that commits a queued
 // row without waking anything sits until an unrelated upload arrives.
@@ -267,6 +298,7 @@ beforeEach(() => {
   conditions.length = 0;
   deleteReturns = [];
   rowLocks.length = 0;
+  fsCalls.length = 0;
   operations.length = 0;
   inserts.length = 0;
   insertReturns = [];
@@ -576,6 +608,56 @@ describe("POST /:jobId/retry", () => {
    * enumerated and deleted as an orphan before the transaction commits. The
    * route stamps it, and this is the assertion that stamp is not decoration.
    */
+  /**
+   * THE STAMP GOES FIRST, and the order is the assertion because nothing else
+   * can tell the two apart.
+   *
+   * Stamping the new name afterwards leaves a window in which the link exists
+   * carrying the inode's old mtime, which is upload time and past the sweep's
+   * grace; the sweep's readdir, stat and unlink are one synchronous block, so a
+   * tick landing there deletes the brand new link, and the route then unlinks
+   * the old name after its commit. Both gone. Both orderings end with the same
+   * fresh mtime on the same inode, so the mtime assertion below cannot see it.
+   */
+  it("stamps the walkthrough before it links it, leaving no window", async () => {
+    const original = walkthrough("ordered.mov");
+    queryResults = [[failedRow(original)], [{ id: 5 }]];
+    insertReturns = [{ ...failedRow(original).job, id: 99 }];
+    deleteReturns = [{ id: 5 }];
+
+    await request(app).post("/5/retry");
+
+    expect(fsCalls.filter((c) => c === "utimes" || c === "link")).toEqual([
+      "utimes",
+      "link",
+    ]);
+  });
+
+  /**
+   * CONTAINMENT ON THE COLUMN, which the retention module three files away
+   * already asks about the same column.
+   *
+   * `video_path` is unrestricted text. No writer today puts anything unexpected
+   * there, which is exactly why the guard is cheap now: without it, any future
+   * writer of that column turns a Retry press into a hard link to an arbitrary
+   * readable file, which the pipeline sends to Gemini and renders into a PDF
+   * delivered to the client's Dropbox, plus an unlink of that path afterwards.
+   */
+  it("refuses a job whose walkthrough is not in the video directory", async () => {
+    const outside = path.join(tempRoot, "not-in-videos.mov");
+    fs.writeFileSync(outside, "not a real video");
+    queryResults = [[failedRow(outside)]];
+
+    const res = await request(app).post("/5/retry");
+
+    expect(res.status).toBe(409);
+    expect(inserts).toHaveLength(0);
+    expect(fsCalls).not.toContain("link");
+    // And the file it refused to judge is untouched.
+    expect(fs.existsSync(outside)).toBe(true);
+    expect(videosOnDisk()).toEqual([]);
+  });
+
   it("stamps the new link so the sweep's grace protects it", async () => {
     const original = walkthrough("old-mtime.mov");
     const longAgo = new Date(Date.now() - 6 * 60 * 60 * 1000);

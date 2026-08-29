@@ -108,12 +108,20 @@ describe("selectRetainedVideos", () => {
    * fits, fits.
    */
   it("keeps a file that exactly fills the budget", () => {
+    // TWO candidates, and one is not a stylistic choice: with a single one the
+    // newest-survives floor puts back the file `>=` just rejected, so the
+    // mutation is masked by a rule three lines below it. Measured, as a
+    // survivor of the battery. With two that exactly fill the budget together,
+    // `>=` keeps only the first and the floor never fires.
     expect(
       selectRetainedVideos(
-        [candidate("/exact", "2026-08-29T10:00:00Z", 500 * MB)],
+        [
+          candidate("/newer", "2026-08-29T11:00:00Z", 250 * MB),
+          candidate("/older", "2026-08-29T10:00:00Z", 250 * MB),
+        ],
         500 * MB,
       ),
-    ).toEqual(["/exact"]);
+    ).toEqual(["/newer", "/older"]);
   });
 
   /**

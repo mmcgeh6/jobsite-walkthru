@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { JobStatusPanel } from "@/components/job-status-panel";
 import { Toaster } from "@/components/ui/toaster";
@@ -150,7 +150,7 @@ describe("the Retry on a failed upload", () => {
       id: 6,
       project_name: "Buc-ee's - Luling",
     };
-    stubFetch((url, init) => {
+    const fetch = stubFetch((url, init) => {
       if (url.endsWith("/api/jobs/5/retry") && init?.method === "POST") {
         // Never answers, so the in-flight state is a state rather than a race.
         return new Promise<Response>(() => {});
@@ -177,6 +177,18 @@ describe("the Retry on a failed upload", () => {
     expect(
       screen.getByRole("button", { name: "Try Buc-ee's - Luling again" }),
     ).toHaveAttribute("aria-disabled", "false");
+
+    // AND IT ACTUALLY REFUSES. `aria-disabled` is advice to assistive
+    // technology and stops nothing on its own, and `pointer-events-none` stops
+    // a tap but not a keyboard Enter, which reaches the handler regardless. So
+    // the guard inside the handler is the only thing between a second press and
+    // a second job over one walkthrough. fireEvent rather than userEvent
+    // because userEvent refuses to click through pointer-events-none, which is
+    // the pointer path this assertion is not about.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Starting Perry's - Katy again…" }),
+    );
+    expect(fetch.callsTo("/api/jobs/5/retry")).toHaveLength(1);
   });
 
   /**
