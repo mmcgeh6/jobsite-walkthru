@@ -230,6 +230,49 @@ const CANDIDATES = `
      ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
      LIMIT $3`;
 
+// The queue watchdog's read, copied like the rest. `$1` is the epoch, `$2` the
+// permanent-failure cap.
+//
+// The shape is the assertion here as much as the WHERE clauses are. It returns
+// exactly ONE row always, including when nothing is behind, because the
+// ordinary production state is an empty queue and the mapper it feeds throws on
+// a missing row by contract. A plain `ORDER BY ... LIMIT 1` returns none there,
+// and the watchdog swallows its own failures, so that throw would kill the
+// monitor silently on the most common state there is.
+const QUEUE_HEALTH = `
+    SELECT head.report_id                        AS head_report_id,
+           head.behind_since_ms                  AS head_behind_since_ms,
+           (SELECT count(*)
+              FROM reports r
+              JOIN projects p ON p.id = r.project_id
+              LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+             WHERE ${behindOn("s", "r", "p")}
+               AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+               AND coalesce(s.permanent_failures, 0) < $2
+               AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}) AS serviceable_count,
+           (SELECT count(*)
+              FROM reports r
+              JOIN projects p ON p.id = r.project_id
+              LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+             WHERE ${behindOn("s", "r", "p")}
+               AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+               AND coalesce(s.permanent_failures, 0) >= $2)                     AS undeliverable_count,
+           (EXTRACT(EPOCH FROM now()) * 1000)                                   AS now_ms
+      FROM (SELECT 1) AS one
+      LEFT JOIN LATERAL (
+        SELECT r.id                                                          AS report_id,
+               (EXTRACT(EPOCH FROM (s.behind_since AT TIME ZONE 'UTC')) * 1000) AS behind_since_ms
+          FROM reports r
+          JOIN projects p ON p.id = r.project_id
+          LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+         WHERE ${behindOn("s", "r", "p")}
+           AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+           AND coalesce(s.permanent_failures, 0) < $2
+           AND coalesce(s.retry_after, '-infinity'::timestamp) < ${DB_NOW}
+         ORDER BY s.behind_since ASC NULLS LAST, r.id ASC
+         LIMIT 1
+      ) AS head ON true`;
+
 const CLAIM = `
     UPDATE report_dropbox_syncs
        SET retry_after = ${DB_NOW} + make_interval(secs => $2),
@@ -239,7 +282,9 @@ const CLAIM = `
     RETURNING report_id`;
 
 let failures = 0;
+let checksRun = 0;
 const check = (name, ok, detail = "") => {
+  checksRun += 1;
   console.log(
     `${ok ? "  ok  " : "  FAIL"}  ${name}${detail ? `  (${detail})` : ""}`,
   );
@@ -490,6 +535,42 @@ section("0. the statements here still match the ones the server runs");
     // clause"; two reviewers independently found that the missing one was
     // `ctid`, which is the clause with the largest blast radius in the file.
     // That is the failure this list's own header calls worse than none.
+    // The queue watchdog, which section 14 executes against this file's own
+    // copy. One fragment per clause that can change behaviour, for the reason
+    // the recovery block above states: a clause with no fragment can change in
+    // the source with section 14 still green and still measuring the old shape.
+    [
+      "queue watch: the population is the sweeper's own, via the shared fragment",
+      'AND ${sweeperMayServe(sql.raw("s"))}',
+    ],
+    [
+      "queue watch: the terminal count is a separate question, not a negation",
+      'AND ${undeliverable(sql.raw("s"))})   AS undeliverable_count,',
+    ],
+    [
+      // NULLS LAST and the id tiebreak. NULLS FIRST would put a report whose
+      // anchor has not been re-stamped yet at the head, which is normal for up
+      // to one tick after every delivery, and it cannot be served by this
+      // table's only index. The tiebreak is not defensive: the marking
+      // statement stamps ONE now() for its whole run, so ties are the common
+      // case and without it the head flaps between two healthy reports.
+      "queue watch: ordering, nulls last and the id tiebreak",
+      "ORDER BY s.behind_since ASC NULLS LAST, r.id ASC",
+    ],
+    [
+      // The LATERAL over `(SELECT 1)`. Without it the statement returns no rows
+      // on an empty queue, the mapper throws, and the watchdog's own catch
+      // swallows it: dead monitor, ordinary state, no signal.
+      "queue watch: totality, so an empty queue still returns one row",
+      "FROM (SELECT 1) AS one",
+    ],
+    [
+      // LEFT JOIN from reports, not an inner join from the sync rows. A report
+      // with no sync row at all is what a broken marking statement leaves, and
+      // an inner join cannot see the one state with no other signal anywhere.
+      "queue watch: left joined from reports, so a missing sync row is visible",
+      "LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id",
+    ],
     [
       "recovery: only rows FURTHER OUT than a lease can be, which is the discriminator",
       "WHERE retry_after > ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds})",
@@ -2728,6 +2809,204 @@ section("15. a report job recorded as failed may not hold a report");
   await q(`DELETE FROM report_jobs WHERE id >= 9500 AND id <= 9599`);
   await q(`DELETE FROM reports WHERE id = $1`, [reportJ]);
   await q(`DELETE FROM projects WHERE id = $1`, [projectJ]);
+}
+
+// ------------------------------------------- 14. the queue watchdog's read
+section("14. the queue watchdog: what it counts, and what it refuses to count");
+{
+  // A jobsite of its own, so nothing above leaks in and nothing here leaks out.
+  const projectQ = 9401;
+  await q(`INSERT INTO projects (id, name) VALUES ($1, 'Queue Watch')`, [
+    projectQ,
+  ]);
+
+  // Six reports, one per population. `updated_at` is set explicitly on every
+  // one: it is half of what decides scope, and a default would make the epoch
+  // check below untestable.
+  const mk = async (id, updatedAgo) =>
+    q(
+      `INSERT INTO reports (id, project_id, revision, pdf_layout_version, updated_at)
+       VALUES ($1, $2, 3, $3, ${DB_NOW} - $4::interval)`,
+      [id, projectQ, BUILD, updatedAgo],
+    );
+
+  await mk(9410, "20 minutes"); // healthy, serviceable, the expected head
+  await mk(9411, "15 minutes"); // in a backoff
+  await mk(9412, "12 minutes"); // holding a live lease
+  await mk(9413, "3 hours"); // dead-lettered, and the OLDEST live row
+  await mk(9414, "10 minutes"); // no sync row at all
+  await mk(9415, "400 days"); // before the epoch, and older than everything
+
+  const anchor = async (reportId, behindAgo, extra = "") =>
+    q(
+      `INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at${extra ? ", " + extra.split("=")[0].trim() : ""})
+       VALUES ($1, ${DB_NOW} - $2::interval, ${DB_NOW}${extra ? ", " + extra.split("=")[1].trim() : ""})`,
+      [reportId, behindAgo],
+    );
+
+  await anchor(9410, "20 minutes");
+  await anchor(9411, "15 minutes");
+  await anchor(9412, "12 minutes");
+  await anchor(9413, "3 hours");
+  await anchor(9415, "400 days");
+  // 9414 deliberately gets NO row. That is what a broken marking statement
+  // leaves behind, and it is the state with no other signal anywhere.
+
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '5 minutes' WHERE report_id = 9411`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '4 minutes' WHERE report_id = 9412`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9413`,
+  );
+
+  let health = (await q(QUEUE_HEALTH, [EPOCH, MAX_PERMANENT])).rows;
+
+  check(
+    "it returns exactly one row",
+    health.length === 1,
+    `rows=${health.length}`,
+  );
+
+  const row = health[0] ?? {};
+
+  // THE DEAD-LETTERED ROW IS SEEDED OLDEST ON PURPOSE. Seeded younger than the
+  // head, deleting the cap clause from the statement changes no output and this
+  // check passes either way. That is the exact defect already recorded in this
+  // file for `clearDeepTransientBackoff`, whose three limit fixtures were all
+  // seeded at the same depth.
+  check(
+    "the head is the oldest SERVICEABLE report, not the oldest undelivered one",
+    Number(row.head_report_id) === 9410,
+    `head=${row.head_report_id}`,
+  );
+
+  // Same reasoning for the epoch. 9415 is 400 days old, so without the filter
+  // it would be the head and would stay the head for ever.
+  check(
+    "a report from before the epoch is not the head",
+    Number(row.head_report_id) !== 9415,
+    `head=${row.head_report_id}`,
+  );
+
+  check(
+    "the anchor comes back as epoch milliseconds, matching the head",
+    row.head_behind_since_ms !== null &&
+      Math.abs(
+        Number(row.now_ms) - Number(row.head_behind_since_ms) - 20 * 60_000,
+      ) < 60_000,
+    `now=${row.now_ms} behind=${row.head_behind_since_ms}`,
+  );
+
+  // 9410 plus 9414, the one with no sync row. NOT 9411 or 9412, which are
+  // waiting correctly, NOT 9413, which is terminal, NOT 9415, pre-epoch.
+  check(
+    "the serviceable count is the reports the sweeper could take right now",
+    Number(row.serviceable_count) === 2,
+    `serviceable=${row.serviceable_count}`,
+  );
+
+  check(
+    "the terminal count is separate, and counts the report at the cap",
+    Number(row.undeliverable_count) === 1,
+    `undeliverable=${row.undeliverable_count}`,
+  );
+
+  // A REPORT WITH NO SYNC ROW IS VISIBLE. The `coalesce` on the cap is what
+  // does it: without it the comparison is NULL for that report and it drops
+  // out, taking the broken-marking-statement signal with it.
+  const noRow = (
+    await q(
+      `SELECT count(*) AS n
+         FROM reports r
+         JOIN projects p ON p.id = r.project_id
+         LEFT JOIN report_dropbox_syncs s ON s.report_id = r.id
+        WHERE ${behindOn("s", "r", "p")}
+          AND r.updated_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+          AND coalesce(s.permanent_failures, 0) < $2
+          AND s.report_id IS NULL`,
+      [EPOCH, MAX_PERMANENT],
+    )
+  ).rows[0];
+  check(
+    "a report with no sync row at all is inside the population",
+    Number(noRow.n) === 1,
+    `n=${noRow.n}`,
+  );
+
+  // TIES ARE THE COMMON CASE, not the edge: the marking statement stamps one
+  // now() for its whole run, so every report it marks shares a byte-identical
+  // anchor. Without `r.id ASC` the head can differ between two executions of
+  // the same statement, and the watchdog's latch then flaps between two healthy
+  // reports and alarms on every check for ever.
+  await q(
+    `UPDATE report_dropbox_syncs SET behind_since = (SELECT behind_since FROM report_dropbox_syncs WHERE report_id = 9410) WHERE report_id = 9411`,
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET retry_after = NULL WHERE report_id = 9411`,
+  );
+  const heads = [];
+  for (let i = 0; i < 5; i += 1) {
+    heads.push(
+      Number(
+        (await q(QUEUE_HEALTH, [EPOCH, MAX_PERMANENT])).rows[0].head_report_id,
+      ),
+    );
+  }
+  check(
+    "two reports sharing one anchor resolve to the same head every time",
+    heads.every((h) => h === heads[0]) && heads[0] === 9410,
+    heads.join(","),
+  );
+
+  // THE EMPTY QUEUE, which is the ordinary production state and the one the
+  // fixtures above cannot reach. A statement that returns no rows here hands
+  // the mapper `undefined`, the mapper throws by contract, and the watchdog's
+  // own catch swallows it: a dead monitor with nothing in the logs.
+  await q(`UPDATE reports SET revision = 0 WHERE project_id = $1`, [projectQ]);
+  await q(
+    `UPDATE report_dropbox_syncs SET synced_revision = 0, synced_layout_version = $1, synced_project_name = 'Queue Watch', permanent_failures = 0 WHERE report_id >= 9410 AND report_id <= 9415`,
+    [BUILD],
+  );
+  await q(`DELETE FROM reports WHERE id = 9414`);
+  health = (await q(QUEUE_HEALTH, [EPOCH, MAX_PERMANENT])).rows;
+  check(
+    "an empty queue still returns exactly one row",
+    health.length === 1,
+    `rows=${health.length}`,
+  );
+  check(
+    "and that row says the queue is empty rather than saying nothing",
+    health[0]?.head_report_id === null &&
+      Number(health[0]?.serviceable_count) === 0 &&
+      health[0]?.now_ms !== null,
+    JSON.stringify(health[0]),
+  );
+
+  await q(
+    `DELETE FROM report_dropbox_syncs WHERE report_id >= 9410 AND report_id <= 9415`,
+  );
+  await q(`DELETE FROM reports WHERE project_id = $1`, [projectQ]);
+  await q(`DELETE FROM projects WHERE id = $1`, [projectQ]);
+}
+
+// A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.
+//
+// The exit line below reads the failure counter only, so a script that reached
+// it having executed no checks at all would exit 0 and be read as clean. The
+// PGlite-absent path already exits 2 for that reason; this is the same rule
+// applied to the case where the script RAN and measured nothing, which is what
+// a bad refactor of the sections above would produce. The floor is deliberately
+// a floor rather than an exact count: an exact one is churn on every added
+// check, and what is being guarded against is zero, not drift.
+const MIN_CHECKS = 100;
+if (checksRun < MIN_CHECKS) {
+  console.log(
+    `\nSKIPPED: only ${checksRun} checks ran, expected at least ${MIN_CHECKS}. A gate that checked nothing is not a gate that passed.`,
+  );
+  process.exit(2);
 }
 
 console.log(

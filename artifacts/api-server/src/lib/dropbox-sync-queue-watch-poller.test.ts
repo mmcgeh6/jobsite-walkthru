@@ -176,6 +176,34 @@ describe("cadence", () => {
   });
 });
 
+describe("at most one read in flight", () => {
+  it("does not start a second read while a slow one is still running", async () => {
+    // The cadence test cannot see this: with a fast read, the guard and no
+    // guard behave identically, because the interval counter alone spaces them.
+    // It only matters when a read outlives its own cadence, which is exactly
+    // when starting another would pile onto the pool the sweeper needs.
+    let started = 0;
+    let release: (value: QueueHealthReading) => void = () => {};
+    const pending = new Promise<QueueHealthReading>((resolve) => {
+      release = resolve;
+    });
+    const { deps } = makeDeps({
+      readQueueHealth: () => {
+        started += 1;
+        return pending;
+      },
+    });
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    // Long enough for several cadences to come round while the first read hangs.
+    await wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * 4 + 60);
+    stop();
+    release(healthy());
+
+    expect(started).toBe(1);
+  });
+});
+
 describe("the watchdog's own failures", () => {
   it("keeps the sweeper ticking when the read rejects", async () => {
     const { deps } = makeDeps({
@@ -217,6 +245,33 @@ describe("the watchdog's own failures", () => {
     expect(attempts).toBeGreaterThan(1);
   });
 
+  it("keeps checking even when the failure handling itself throws", async () => {
+    // This is what makes the clear a `finally` rather than a trailing `then`.
+    // While the catch is total the two are equivalent, and a mutation proved
+    // it: swapping them changed nothing. They diverge when the catch itself
+    // throws, which is reachable, because reporting the failure is the thing
+    // most likely to be broken during the incident that caused it.
+    let attempts = 0;
+    const { deps } = makeDeps({
+      readQueueHealth: async () => {
+        attempts += 1;
+        throw new Error("database went away");
+      },
+    });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {
+      throw new Error("the logger is broken too");
+    });
+
+    const stop = startDropboxSyncPoller(deps, INTERVAL_MS);
+    await wait(INTERVAL_MS * QUEUE_CHECK_EVERY_INTERVALS * 3 + 60);
+    stop();
+    warn.mockRestore();
+
+    // Without the `finally`, the first throw inside the catch leaves the
+    // in-flight flag set and the watchdog never reads again.
+    expect(attempts).toBeGreaterThan(1);
+  });
+
   it("says so itself once the reads keep failing", async () => {
     // Swallowing protects delivery, which is right. Swallowing ALONE deletes
     // the monitor, which is not: the failure most likely to strand the queue is
@@ -253,10 +308,16 @@ describe("shutdown", () => {
 
     captureJobError.mockClear();
     const error = vi.spyOn(logger, "error");
-    release(stalled());
+    // A TERMINAL reading, not a stalled one, and the difference is what makes
+    // this test able to fail. A stalled reading needs a full run of readings
+    // before it alarms, so one arriving late changes nothing whether it is
+    // fenced or not: the first version of this test released a stalled reading
+    // and passed with the fence deleted. The terminal alarm fires on a single
+    // reading, so it can see the fence.
+    release({ ...healthy(), undeliverableCount: 1 });
     await wait(30);
 
-    expect(countOf("dropbox_queue_not_draining")).toBe(0);
+    expect(countOf("dropbox_undeliverable")).toBe(0);
     expect(error).not.toHaveBeenCalled();
   });
 });

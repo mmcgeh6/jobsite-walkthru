@@ -327,11 +327,15 @@ export function decideQueueHealth(
       ? state.sameHeadFor + 1
       : 1;
 
-  // A head that has not moved across enough readings. `headReportId === null`
-  // means an empty queue, which resets rather than accumulates: nothing waiting
-  // is the healthy state, not a stalled one.
-  const stalled =
-    reading.headReportId !== null && sameHeadFor >= QUEUE_STALL_CHECKS;
+  // A head that has not moved across enough readings.
+  //
+  // NO NULL CHECK HERE, and its absence is deliberate rather than an omission.
+  // `sameHeadFor` above already resets to 1 on a null head, so an empty queue
+  // can never accumulate towards this and a second guard would be unreachable
+  // by construction. It was written, and a mutation proved nothing could tell
+  // the code with it from the code without it. An unfalsifiable line reads as a
+  // second defence while being none, which is worse than the line not existing.
+  const stalled = sameHeadFor >= QUEUE_STALL_CHECKS;
   let stallReported = state.stallReported;
   if (stalled && !stallReported) {
     stallReported = true;
@@ -340,6 +344,8 @@ export function decideQueueHealth(
       message:
         "the Dropbox queue has not moved: the same report has been at its head across every recent check",
       detail: {
+        // Non-null whenever `stalled` is true: `sameHeadFor` cannot reach the
+        // run length on a null head, because a null head resets it.
         reportId: reading.headReportId as number,
         unchangedForChecks: sameHeadFor,
         // Depth, so a reader can tell one stuck report from a backlog that is
@@ -2180,7 +2186,15 @@ export function startDropboxSyncPoller(
         // leaves `connectionTimeoutMillis` unset on purpose, so waiting for a
         // free connection is bounded only by the statements holding them.
         if (startedIn === generation) queueCheckInFlight = false;
-      });
+      })
+      // TERMINAL, and it is not belt and braces. A throw inside the catch above
+      // leaves the chain rejected, `finally` re-raises it, and nothing is
+      // listening: that is an unhandled rejection, which Node can be configured
+      // to treat as fatal and which would take the whole API down over a
+      // monitoring read. Reaching it means reporting the failure was itself
+      // broken, so there is nowhere left to report to; the in-flight flag has
+      // already been cleared above, which is what matters.
+      .catch(() => {});
   };
 
   const timer = setInterval(() => {
