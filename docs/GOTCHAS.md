@@ -942,3 +942,71 @@ over the worst burst those caps allow, and it is deliberately not the thing
 carrying the guarantee. What prevents a false restart
 is that the host needs 60 seconds of CONSECUTIVE failures, so one probe landing
 inside a render burst costs nothing.
+
+## No age threshold can be right for the Dropbox queue, so the watchdog measures whether it MOVES.
+
+The obvious way to notice that the client has stopped receiving documents is to
+alarm when the oldest undelivered report passes some age. That cannot be made to
+work here, and the reason is worth keeping, because the derivation looks sound
+right up until it is measured against the real constants.
+
+Three independent paths let a report age without anything being wrong:
+
+- **The transient ladder has no end.** `transientBackoffMs` doubles from a
+  minute to a thirty minute ceiling and stays there, and NOTHING caps the number
+  of transient failures. `SYNC_FAILURES_BEFORE_NOT_RECOVERING` is 6 and the
+  schema says it "caps NOTHING, it decides only what the panel SAYS", so it is a
+  label on a project manager's screen and not a stop. A report retrying exactly
+  per policy passes an hour at around minute 66 and keeps going.
+- **There is a second ladder.** `recordPermanentFailure` spaces its own retries
+  by `5 * (permanent_failures + 1)` minutes, so 5 + 10 + 15 + 20 minutes elapse
+  before a row even reaches the cap. A report failing normally, and destined to
+  be dead-lettered normally, is 55 to 62 minutes old when it gets there.
+- **Drain rate is one report per tick.** `endsTheTick` returns true on `synced`,
+  so a backlog past about 120 reports puts its own tail beyond an hour with
+  nothing wrong anywhere. That is what the queue looks like the moment a long
+  Dropbox outage clears.
+
+An invariant of the form `THRESHOLD > SYNC_CEILING_MS + BACKOFF_CEILING_MS` was
+written and is worse than a bare literal, because it reads like a derivation
+while being blind to two of the three paths: raising
+`MAX_PERMANENT_SYNC_FAILURES` from 5 to 6 grows the second ladder by 25 minutes
+and that assertion stays green.
+
+**So the watchdog asks whether the head of the queue CHANGES.** It reads the
+sweeper's own population through `sweeperMayServe`, the fragment `listCandidates`
+also filters on, so a report waiting correctly behind a backoff or a lease is
+never counted as stalled and no ladder enters the arithmetic. A draining queue
+serves oldest-first and therefore changes its head; one that does not change
+across `QUEUE_STALL_CHECKS` readings is starved, whatever the cause. Queue depth
+cannot trip it either, because a deep queue that is draining still moves.
+
+Two things about it are load-bearing beyond that:
+
+**The ordering needs `r.id ASC` and it is not defensive.** `markReportsBehind`
+stamps one `now()` for its whole statement, so every report it marks in a tick
+carries a byte-identical `behind_since` and ties are the common case rather than
+the edge. Without the tiebreak Postgres may return either row on either
+execution, the head appears to flap between two healthy reports, and the alarm
+fires on every check for ever. `NULLS LAST` matters for a different reason: a
+null anchor is NORMAL for up to one tick after any delivery, because
+`recordSuccess` and `recordNothingToSend` both clear it and leave the row, so
+sorting nulls first would put an ordinary report at the head. It also matches
+the only index on the table, which is a default btree and cannot serve
+`NULLS FIRST` from an ordered scan.
+
+**The second alarm is not tidiness.** `syncOne` dead-letters an oversized PDF
+with a `logger.error` and no `captureJobError`, so pino carries it and Sentry
+never does: a report the client will never receive could leave the queue with
+nothing raised anywhere. The terminal count is the only thing that reports it,
+and it needs no threshold because nothing in the sweeper moves a row back out of
+the permanent cap.
+
+**The payload is ids, epoch milliseconds and counts, and that is a rule.**
+`observability.ts` states the contract these events live under: jobsite media
+and Dropbox credentials must not ride an error event. The three columns a later
+"make the alarm more useful" edit would reach for are all disqualified.
+`projects.name` is a client's jobsite, `dropbox_path` names a folder in their own
+storage, and `last_error` holds Dropbox response bodies, which is why
+`sanitiseStoredError` exists before it is written. A report id is enough to look
+any of them up on a machine that is allowed to.
