@@ -391,6 +391,8 @@ those eleven were 65% of it.
 
 - **No age threshold can be right for the Dropbox queue, so the watchdog measures whether it MOVES.** [Full entry](docs/GOTCHAS.md#no-age-threshold-can-be-right-for-the-dropbox-queue-so-the-watchdog-measures-whether-it-moves)
 
+- **A renderer improvement reaches Dropbox through a fence, and the fence is a database row.** [Full entry](docs/GOTCHAS.md#a-renderer-improvement-reaches-dropbox-through-a-fence-and-the-fence-is-a-database-row)
+
 - **Gemini wants `video/mov`, not `video/quicktime`**, for `.mov` uploads
   (`gemini.ts` `resolveVideoMimeType`).
 

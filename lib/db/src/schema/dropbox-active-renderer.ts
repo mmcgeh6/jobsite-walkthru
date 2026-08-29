@@ -41,7 +41,9 @@ export const dropboxActiveRendererTable = pgTable(
     layoutVersion: text("layout_version").notNull(),
     activatedAt: timestamp("activated_at").notNull().defaultNow(),
   },
-  (table) => [check("dropbox_active_renderer_single_row", sql`${table.id} = 1`)],
+  (table) => [
+    check("dropbox_active_renderer_single_row", sql`${table.id} = 1`),
+  ],
 );
 
 export type DropboxActiveRenderer =

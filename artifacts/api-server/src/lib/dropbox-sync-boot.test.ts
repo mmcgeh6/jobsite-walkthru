@@ -40,9 +40,7 @@ type StartArgs = Parameters<typeof startDropboxSyncPoller>;
 
 const boot = (
   env: NodeJS.ProcessEnv,
-  recordActiveRenderer: (v: string) => Promise<void> = vi.fn(
-    async () => {},
-  ),
+  recordActiveRenderer: (v: string) => Promise<void> = vi.fn(async () => {}),
 ) => {
   // Typed off the real starter rather than as a bare vi.fn(), so reading
   // `config` back below is checked against the shape the poller actually takes

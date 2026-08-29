@@ -184,7 +184,13 @@ const BUILD = "build-under-test";
 // per statement). The placeholder is what lets this copy execute with the
 // fixture's own build strings, which is precisely what the two-constant
 // scenario in section 17 needs.
-const behindOn = (syncAlias, reportAlias, projectAlias, activeAlias, constRef) => `(
+const behindOn = (
+  syncAlias,
+  reportAlias,
+  projectAlias,
+  activeAlias,
+  constRef,
+) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
     OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
     OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
@@ -3163,13 +3169,15 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
     `UPDATE report_dropbox_syncs SET permanent_failures = ${MAX_PERMANENT} WHERE report_id = 9415`,
   );
   // Capped, behind, and BEFORE the epoch. It must not be counted either.
-  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD])).rows[0];
+  const withDecoys = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "a capped report that is IN SYNC is not counted as undeliverable",
     Number(withDecoys.undeliverable_count) === 1,
     `undeliverable=${withDecoys.undeliverable_count}`,
   );
-  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT, BUILD])).rows[0];
+  const widened = (await q(QUEUE_HEALTH, [new Date(0), MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "and the pre-epoch capped report appears only once the epoch is moved back",
     Number(widened.undeliverable_count) === 2,
@@ -3195,7 +3203,8 @@ section("16. the queue watchdog: what it counts, and what it refuses to count");
   await q(
     `UPDATE report_dropbox_syncs SET retry_after = ${DB_NOW} + interval '9 minutes' WHERE report_id IN (9410, 9411, 9412)`,
   );
-  const onlyOrphan = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD])).rows[0];
+  const onlyOrphan = (await q(QUEUE_HEALTH, [EPOCH_Q, MAX_PERMANENT, BUILD]))
+    .rows[0];
   check(
     "a report with no sync row at all is inside the population, and can be its head",
     Number(onlyOrphan.head_report_id) === 9414 &&
@@ -3281,9 +3290,7 @@ section(
   const OLD_BUILD = "older-build";
   const NEW_BUILD = "newer-build";
   const projectF = (
-    await q(
-      `INSERT INTO projects (name) VALUES ('Fence Jobsite') RETURNING id`,
-    )
+    await q(`INSERT INTO projects (name) VALUES ('Fence Jobsite') RETURNING id`)
   ).rows[0].id;
   const reportF = (
     await q(
@@ -3372,7 +3379,10 @@ section(
     [BUILD, reportF],
   );
   await q(MARK, [EPOCH, BUILD]);
-  check("a delivered improvement settles for the active build", !(await behindNow()));
+  check(
+    "a delivered improvement settles for the active build",
+    !(await behindNow()),
+  );
   await q(MARK, [EPOCH, OLD_BUILD]);
   check(
     "and the old build finds nothing to overwrite it with, so the two cannot alternate",
@@ -3403,10 +3413,9 @@ section(
   // A LEGACY report with no recorded renderer must stay out of the clause
   // entirely: null is "cannot tell", not "improvable", and without the
   // IS NOT NULL scope a declining legacy report re-uploads every tick.
-  await q(
-    `UPDATE reports SET pdf_layout_version = NULL WHERE id = $1`,
-    [reportF],
-  );
+  await q(`UPDATE reports SET pdf_layout_version = NULL WHERE id = $1`, [
+    reportF,
+  ]);
   await q(
     `UPDATE report_dropbox_syncs SET synced_layout_version = NULL, declined_layout_version = NULL WHERE report_id = $1`,
     [reportF],
