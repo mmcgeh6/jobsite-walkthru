@@ -636,20 +636,24 @@ through `cause`, because **drizzle wraps the driver error** and the top-level
 `code` is undefined; a classifier reading the top level silently deletes the
 video. It walks a bounded depth, since a `cause` chain can be cyclic.
 
-**Two neighbouring bounds were considered and REJECTED, and that is the most
-useful part of this entry.** A failure this runner cannot RECOGNISE is
-terminal, and terminal deletes the walkthrough, so a bound whose failure
-carries no code is worse than the hang it replaces.
+**Two neighbouring bounds were considered here, one is still rejected and one
+is now SET, and that is the most useful part of this entry.** Both were
+rejected originally on one argument: a failure this runner could not RECOGNISE
+was terminal, and terminal deletes the walkthrough, so a bound whose failure
+carries no code was worse than the hang it replaced. That argument has since
+weakened for one of them and not the other.
 
 `idle_in_transaction_session_timeout` would bound the gap between two
 statements of one transaction. Three routes in `reports.ts` do filesystem and
 sharp work in that gap while holding `FOR UPDATE`: turning a screenshot,
 restoring the original, adopting a chosen frame. Measured, that work is
 15.7ms and 78.2ms, so a 30 second bound has nothing to catch. Against that,
-when it fires Postgres TERMINATES the session, and a checked-out pool client
-has no `error` listener attached, so `emit("error")` throws with no
-`uncaughtException` handler anywhere in the api-server: the process dies,
-taking every in-flight request with it.
+when it fires Postgres TERMINATES the session, and that used to kill the
+process: a checked-out pool client had no `error` listener attached, so
+`emit("error")` threw with no `uncaughtException` handler anywhere in the
+api-server, taking every in-flight request with it. That half is fixed now
+(see below), so what remains against this bound is simply that it has nothing
+to catch, which is reason enough to leave it off.
 
 `keepAlive` WAS the second rejected bound and it is SET now, so what follows
 is the correction rather than the rejection. Two of the three reasons for

@@ -122,8 +122,10 @@ const poolMax = Number.parseInt(process.env.DATABASE_POOL_MAX ?? "", 10);
  *   managed failover; and the hole was answered elsewhere anyway. The first
  *   stopped being true when `job-runner.ts` broadened its requeue to ANY
  *   failure under the attempt cap, keeping the video. The second cannot happen
- *   in this deployment: measured against the live instance, high availability
- *   is off and there are no read replicas. The third was simply false, and
+ *   in this deployment: measured against the live instance on 2026-08-29, high
+ *   availability is off and there are no read replicas, and nothing re-checks
+ *   that, so it is a dated reading rather than a standing fact. The third was
+ *   simply false, and
  *   `db-health.ts` says so in its own docblock: it cannot see one poisoned
  *   connection in a pool that still hands out working ones, which is exactly
  *   the case here. It reaps a wedged INSTANCE; nothing reaped a wedged
@@ -199,21 +201,37 @@ export const STATEMENT_TIMEOUT_MS = 30_000;
  *
  * WHY 30 SECONDS.
  *
- *   The floor is the longest legitimate quiet gap on a checked-out connection.
- *   The three routes that hold a client across local image work measure 15.7ms
- *   and 78.2ms, the same figures the rejected `idle_in_transaction` bound was
- *   weighed against. Nothing legitimate is within three orders of magnitude.
+ *   THE FLOOR IS NOT WHAT IT LOOKS LIKE, and the first version of this
+ *   paragraph named the wrong thing. It said the floor was the longest
+ *   legitimate quiet gap on a checked-out connection, the 15.7ms and 78.2ms
+ *   the rejected `idle_in_transaction` bound was weighed against. A live
+ *   peer's KERNEL answers probes whatever its backend is doing, so no quiet
+ *   gap of any length can trip this, including a statement running the full
+ *   thirty seconds under the bound above.
+ *
+ *   What the floor actually buys is tolerance of a transient blip, and there
+ *   is less of it than the numbers suggest. Once probing starts, libuv's
+ *   pinned one second and ten retries mean TEN SECONDS of continuous packet
+ *   loss ends the connection, where the kernel's own 75s x 9 would have
+ *   ridden it out. This delay is what keeps a connection doing ordinary work
+ *   out of that train. A false reap is cheap rather than free: the run spends
+ *   one attempt, keeps its walkthrough and requeues.
  *
  *   IT IS NOT AN EVENT-LOOP BOUND, unlike the health probe's, and that is why
  *   it needs no headroom over a burst of synchronous PDF rendering. These
  *   timers live in the kernel; a blocked loop cannot make them fire early. It
  *   only delays our observation of a socket that is already gone.
  *
- *   The ceiling is `HEARTBEAT_STALE_AFTER_MS`, 90 seconds. Detection has to
- *   land inside it so the run's own failure and requeue happen BEFORE the
- *   watchdog would call the row ownerless, rather than the two racing over the
- *   same job. 30 + 10 = 40 leaves 50 seconds of margin, and
- *   `database-bounds.test.ts` asserts that relationship against the real
+ *   The ceiling is `HEARTBEAT_STALE_AFTER_MS`, 90 seconds. Detection lands
+ *   inside it so the run reaches its OWN failure before the watchdog would
+ *   call the row ownerless. Say exactly what that covers, because it is per
+ *   DETECTION and the failure handling that follows is not free: the requeue
+ *   is itself a write, through `withDbRetry`, and a fresh connect against a
+ *   black-holed peer is bounded by the kernel's SYN retries rather than by
+ *   anything here. So the two can still overlap on a long enough outage, and
+ *   the run token is what makes that safe, exactly as it is for the statement
+ *   bound's own three-attempt caveat above. 30 + 10 = 40 leaves 50 seconds,
+ *   and `database-bounds.test.ts` asserts the relationship against the real
  *   constants rather than restating either literal.
  *
  * WHAT IT DOES NOT DO. It does not reap dead IDLE connections: pg-pool
@@ -264,6 +282,14 @@ export function createDatabasePool(connectionString: string): pg.Pool {
 
   return created;
 }
+
+/**
+ * Re-exported so a consumer can name a checked-out client without taking a
+ * direct dependency on the driver. `pg` is this package's dependency, not the
+ * api-server's, and a test that reached for it directly would compile here and
+ * break the moment the two disagree on a version.
+ */
+export type DatabasePoolClient = pg.PoolClient;
 
 export const pool = createDatabasePool(process.env.DATABASE_URL);
 /**
@@ -319,10 +345,19 @@ function reportIdleClientError(err: Error): void {
  * for the client's whole life would double-report every idle death against the
  * handler above.
  *
- * IT SWALLOWS NOTHING. The in-flight query is already rejected by the time this
- * runs, so the caller still sees the failure and still decides what it means.
- * This exists so the emit is survivable, and so the death is on the record for
- * a connection nobody was querying through.
+ * IT SWALLOWS NOTHING, and the ordering is worth stating precisely because an
+ * earlier version of this sentence had it backwards. `_errorAllQueries`
+ * SCHEDULES the caller's rejection on `process.nextTick` and the emit below
+ * runs synchronously after that, so this handler runs BEFORE the caller hears
+ * anything. The rejection is already queued and cannot be intercepted from
+ * here; the caller still sees the failure and still decides what it means.
+ *
+ * AND IT IS THE ONLY RECORD OF WHAT ACTUALLY HAPPENED, on the population this
+ * exists for. The query builder rolls back inside its own catch, and on a dead
+ * connection that rollback rejects first, so its error REPLACES the socket's:
+ * the runner reports, and Sentry groups, a failed `rollback` with no trace of
+ * `ECONNRESET` anywhere in the cause chain. `db-keepalive.test.ts` pins that.
+ * Without the line below, a wedge would leave nothing at all saying why.
  *
  * `console.error` for the same reason as the handler above: this package is a
  * dependency of the one that owns logging.

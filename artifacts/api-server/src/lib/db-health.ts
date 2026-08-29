@@ -48,11 +48,16 @@ import { driverError } from "./pg-error";
  * docblock claimed the answer was here and it was not. A single connection
  * whose peer went silent is reaped by the pool's keepalive, not by this probe:
  * this one reaps a wedged INSTANCE and that one reaps a wedged CONNECTION. The
- * two are complementary and neither substitutes for the other. That also
- * settles something in this file's own favour further down: the query this
- * module abandons and cannot cancel is now ended by the same reaper, so the
- * `abandoned` latch clears itself instead of holding a `wedged` answer open on
- * a socket that will never speak again.
+ * two are complementary and neither substitutes for the other.
+ *
+ * That helps the `abandoned` latch further down, in ONE of its cases rather
+ * than generally, and the distinction matters because the general claim was
+ * written here first. For the ordinary wedge, a live backend blocked on a
+ * statement, keepalive cannot fire at all: the peer's kernel answers every
+ * probe, and what ends that query is the pool's own thirty second statement
+ * bound raising `57014`. What keepalive ends is the abandoned query on a
+ * socket whose peer stopped answering, which is the one case nothing else
+ * could reach.
  */
 
 /**

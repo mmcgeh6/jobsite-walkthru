@@ -140,6 +140,29 @@ describe("the pool's bounds", () => {
   });
 
   /**
+   * AND IT NEEDS A FLOOR, which the ceiling above cannot supply: a delay of one
+   * millisecond satisfies every other assertion in this file. What a floor buys
+   * is tolerance of a transient blip, and the tolerance is smaller than it
+   * looks. Once probing starts, libuv's pinned one-second interval and ten
+   * retries mean TEN SECONDS of continuous loss ends the connection, where the
+   * kernel's own 75s x 9 would have ridden it out. The delay is what keeps a
+   * connection out of that train while it is doing ordinary work.
+   *
+   * Measured against the longest a checked-out client is held across local
+   * work in this product, 78.2ms for a 12MP phone photo, the same figure the
+   * pool's rejected `idle_in_transaction` bound was weighed against. Two orders
+   * of magnitude, and stated as a ratio for the same reason the statement
+   * bound's headroom is: a literal passes on the day someone moves the other
+   * number.
+   */
+  it("leaves ordinary work orders of magnitude short of the probe train", () => {
+    const MEASURED_LONGEST_CLIENT_HOLD_MS = 78.2;
+    expect(
+      DB_KEEPALIVE_INITIAL_DELAY_MS / MEASURED_LONGEST_CLIENT_HOLD_MS,
+    ).toBeGreaterThan(100);
+  });
+
+  /**
    * A ZERO WOULD NOT DISABLE IT, IT WOULD HIDE IT. Node reads a zero delay as
    * "leave the idle threshold alone", which is the kernel's two hours, so the
    * option stays enabled, every assertion about its presence stays green, and

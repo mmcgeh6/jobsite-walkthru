@@ -16,11 +16,17 @@ import { driverError, MAX_CAUSE_DEPTH_FOR_TESTS } from "./pg-error";
  * and it is held as a CODE rather than a message: the wording is a third
  * party's and changes between server versions, while the SQLSTATE is a
  * documented contract. That distinction is load-bearing rather than stylistic.
- * It is the reason the pool bounds only the statement: the neighbouring bounds
- * that were considered all fail with a bare `Error` carrying no code at all,
- * and a failure this module cannot recognise is treated as terminal, which
- * deletes a walkthrough that cannot be re-filmed. The pool's own comment
- * carries that reasoning in full.
+ *
+ * THIS PARAGRAPH USED TO CONCLUDE THAT THE POOL BOUNDS ONLY THE STATEMENT, on
+ * the reasoning that the neighbouring bounds fail with a bare `Error` carrying
+ * no code and that a failure this module cannot recognise is terminal. Both
+ * halves have since moved. The runner requeues ANY failure under the attempt
+ * cap, named or not, and the pool now carries a keepalive as well, whose
+ * failure this module deliberately does NOT name: a socket death is a system
+ * error code rather than a SQLSTATE, and this set is built from SQLSTATEs.
+ * What that costs is one thing and it is real: at the attempt cap `keepVideo`
+ * is false for it, so a persistent socket fault discards the walkthrough like
+ * any other unnamed failure. The pool's own comment carries the rest.
  */
 const RESOURCE_BOUND_SQLSTATES = new Set(["57014"]);
 
