@@ -26,7 +26,17 @@ tone_instructions: >-
 reviews:
   profile: quiet
   request_changes_workflow: false
-  high_level_summary: true
+  # Default is `true`, which appends the summary to the pull request DESCRIPTION.
+  # The description is one of the three surfaces `check:pr-hygiene` reads inside
+  # `verify`, so a summary written into it after that check last ran either fails
+  # the next re-run on text the author never wrote, or lands unscanned, because
+  # the check only sees the body as of the event that triggered it. The summary
+  # itself is kept: `in_walkthrough` puts it at the top of the walkthrough
+  # comment, a surface that is not gated and never enters history. Docs caveat:
+  # even with `false`, a literal `@coderabbitai summary` placeholder typed into
+  # a description is still replaced.
+  high_level_summary: false
+  high_level_summary_in_walkthrough: true
   poem: false
   review_status: true
 
