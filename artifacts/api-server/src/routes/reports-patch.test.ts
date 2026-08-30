@@ -728,6 +728,56 @@ describe("GET /:reportId/pdf", () => {
     expect(res.body).toEqual({ error: "PDF not found" });
   });
 
+  // /proc is Linux only, and the production image is Debian. Skipping loudly
+  // beats a weaker assertion that passes everywhere and proves nothing.
+  it.skipIf(!fs.existsSync("/proc/self/fd"))(
+    "closes the descriptor it opened, on every download",
+    async () => {
+      // The mutation battery is why this exists. Swapping the descriptor stream
+      // back for an open-by-name left every other test in this file green,
+      // because the refusal above comes from the open and the open is still
+      // there. What changes is that the handle this route opened is then never
+      // closed and the file is opened a SECOND time by name.
+      //
+      // That is a descriptor leaked per download, and the ceiling is EMFILE for
+      // the whole process: a PM pulling reports on a jobsite is the ordinary
+      // case, not an adversarial one. Counting descriptors is the only thing
+      // that separates the two implementations from outside, since both serve
+      // identical bytes.
+      const served = path.join(tempDataDir, "fd-count.pdf");
+      fs.writeFileSync(served, "%PDF-1.4 fresh");
+      const open = () => fs.readdirSync("/proc/self/fd").length;
+
+      // The fake reads `queryResults` by an index that keeps advancing across
+      // requests, so one entry serves exactly one request. Re-assigning it per
+      // iteration without resetting the index hands the second request
+      // `undefined`, which is a 404 that looks like the route refusing.
+      queryResults = Array.from({ length: 20 }, () => [
+        { id: 5, projectName: "Perry's - Katy" },
+      ]);
+      queryIndex = 0;
+      vi.mocked(ensureFreshPdf).mockResolvedValue(served);
+
+      // Warm up first: the first requests through supertest open sockets and
+      // module files that have nothing to do with this route, and counting
+      // those would make the assertion pass for the wrong reason.
+      for (let i = 0; i < 3; i++) await request(app).get("/5/pdf");
+
+      const before = open();
+      for (let i = 0; i < 12; i++) {
+        const res = await request(app).get("/5/pdf");
+        expect(res.status).toBe(200);
+      }
+      vi.mocked(ensureFreshPdf).mockReset();
+
+      // Not "equal": supertest's own sockets move this number around by a
+      // couple either way. Twelve downloads leaking a descriptor each cannot
+      // hide under that, and a real leak grows without bound while this does
+      // not.
+      expect(open() - before).toBeLessThan(6);
+    },
+  );
+
   it("404s an unknown report without attempting a render", async () => {
     queryResults = [[]];
 
