@@ -365,6 +365,40 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * switched off is the reason it exists.)
    */
   const linkEnabled = Boolean(sync?.synced_at) && sync?.state !== "off";
+
+  /**
+   * WHICH CONTROL IS FILLED, and it is at most one of them.
+   *
+   * The two controls in this panel were told apart by the word inside them and
+   * nothing else: same width, same height, same border, same uppercase
+   * treatment. A fill is the strongest difference two controls can have and it
+   * survives direct sunlight where a 1px border does not, so one of them gets
+   * it. WHICH one cannot be a constant, and the first attempt at this change
+   * got that wrong in a way every measurement then missed.
+   *
+   * `linkEnabled` above turns on whenever a report was EVER delivered, because
+   * `synced_at` records the last delivery rather than the current one. So this
+   * row, and its Retry, also render on a panel whose header reads "Not
+   * delivered" or "Keeps failing": the contractor is holding last week's
+   * version, and the thing that mends that is Send again, not a link lookup.
+   * Filling the Retry there puts the loudest control on screen on the smallest
+   * problem, and the browser gate's own fixture is that state, so a fill that
+   * was wrong in it would still have measured green.
+   *
+   * So the rule is about what is BROKEN rather than about which row this is:
+   *
+   *   delivered, only the lookup failed  -> the Retry is the fix, fill it
+   *   not delivered and a push will help -> Send again is the fix, fill that
+   *   not delivered and nothing helps yet -> neither, both stay outline
+   *
+   * They stay distinguishable in every arm, which is the requirement this whole
+   * change exists for. An outline Retry never sits beside an ENABLED outline
+   * Send again, because the only state that enables Send again is the state
+   * that gives it the fill; everywhere else Send again is natively disabled and
+   * carries the primitive's own dimming, which the Retry does not.
+   */
+  const pushIsTheFix = Boolean(sync?.can_push);
+  const lookupIsTheOnlyProblem = sync?.state === "synced";
   const folderLink = useQuery({
     queryKey: ["dropboxFolderLink", report.id],
     // `signal` is React Query's, forwarded so that leaving the report actually
@@ -417,9 +451,12 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * `folderLinkMessage`, that means the sentence changes the instant Retry is
    * pressed: measured, "Nothing has reached Dropbox for this jobsite yet."
    * became "Could not get a link to the folder just now." while the retry was
-   * still in flight. Three things go wrong at once, all on the channel this row
-   * now leans on. The live region announces a finished failure for an attempt
-   * that has not finished. A reason-specific claim about the client's delivery
+   * still in flight. Two things go wrong at once, both on the channel this row
+   * now leans on. (A third used to be listed here, that the live region
+   * announces a finished failure for an unfinished attempt. It described the
+   * paragraph below, which is no longer a live region, and it does not carry
+   * over to the announcement above: with the hold gone that region has no
+   * reason to name and falls silent rather than announcing the wrong thing.) A reason-specific claim about the client's delivery
    * is swapped for a different one, on the panel whose whole purpose is not
    * lying about delivery. And the Retry's `aria-describedby` target, which is
    * what actually delivers the reason, starts describing a failure that did not
@@ -501,10 +538,15 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * again" is true whether the repeat lookup came from the Retry or from some
    * later caller refetching this key, so the sentence cannot become a lie.
    *
-   * It is the THIRD expression in this file mirroring this row's arm
-   * conditions, after the markup and `retryRendered` below. That cost is real
-   * and is carded; consolidating them touches the focus expression whose bug
-   * shipped twice, which is not a ride-along inside this change.
+   * There are TWO predicates over this row, each written twice, and this is the
+   * second copy of the cheaper one. The ROW predicate, `linkEnabled &&
+   * linkFailed`, is here and in the markup. The RETRY predicate adds
+   * `folderLinkRetryable` and lives in the markup and in `retryRendered` below.
+   * This mirrors the row, so consolidating it would not go near the focus
+   * expression whose bug shipped twice, and the drift it can cause is a
+   * misplaced announcement rather than stolen focus. Carded rather than done
+   * here, and the cost is smaller than an earlier version of this note
+   * claimed.
    */
   const folderLinkAnnouncement = !linkEnabled
     ? ""
@@ -530,9 +572,10 @@ export function DropboxDelivery({ report }: { report: Report }) {
    *
    * The successor here is the folder link, and it is the ideal one: same box,
    * same 44px, and it is the thing the PM was reaching for in the first place.
-   * Moving focus to it is also the whole announcement, so no live region is
-   * added: a screen reader reads the newly focused control, whose accessible
-   * name already says the folder link is here.
+   * Moving focus to it is also the whole announcement, so the region above
+   * deliberately EMPTIES on success rather than adding a second announcement
+   * behind the focus move: a screen reader reads the newly focused control,
+   * whose accessible name already says the folder link is here.
    *
    * `onFocus`/`onBlur` rather than `onClick`, copied from `report-detail.tsx`
    * for the reason stated there: a keyboard user can arrive on this control by
@@ -626,8 +669,10 @@ export function DropboxDelivery({ report }: { report: Report }) {
         {label}
       </p>
 
-      {/* Not aria-live. This is the state on load, not an announcement; the
-          live region below is only for what changes when the button is used. */}
+      {/* Not aria-live. This is the state on load, not an announcement. The
+          live regions below carry what CHANGES: the folder-link lookup, which
+          moves on its own and has no control at all in one of its arms, and the
+          outcome of Send again, which waits on a press. */}
       <p className="text-muted-foreground font-normal leading-relaxed">
         {detail(sync)}
       </p>
@@ -722,10 +767,13 @@ export function DropboxDelivery({ report }: { report: Report }) {
           at all, and the tests pin that there are exactly two of it so it
           cannot silently drift to one or three.
 
-          `data-live` NAMES it. This page already carries `finding-deleted` and
-          `report-refreshed`, and this panel has its own unnamed push-outcome
-          region below, so a selector on `[aria-live]` matches four elements and
-          throws, which reads as "not measured" rather than as a failure. */}
+          `data-live` NAMES it. A bare `[aria-live]` selector on the page this
+          panel renders in matches SEVERAL elements and throws, which reads as
+          "not measured" rather than as a failure: the page carries
+          `finding-deleted` and `report-refreshed`, the findings filter count,
+          the jobsite rename announcement from the sidebar, this panel's own
+          unnamed push outcome below, and now this. No count is written here,
+          because the next region added would make it stale. */}
       <p data-live="dropbox-folder-link" aria-live="polite" className="sr-only">
         {folderLinkAnnouncement}
       </p>
@@ -851,16 +899,32 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   // paints its own ground, so its label does not depend on the
                   // colour of the panel around it; `report-detail.tsx` records
                   // the same reasoning with the numbers behind it, and the
-                  // browser gate measures this one.
-                  variant="default"
-                  size="sm"
-                  // `rounded-none` explicitly, or `size="sm"` brings its own
-                  // `rounded-md` and this becomes the only rounded control on a
-                  // square page. `min-h-11` and `touch-manipulation` for the
-                  // reason every other call site on this page carries them:
-                  // components/ui is a vendored fork and these lines are what
-                  // holds the floor the day someone re-vendors it.
-                  className="w-full min-h-11 rounded-none touch-manipulation font-mono text-xs uppercase"
+                  // browser gate measures the contrast of whichever variant is
+                  // on screen.
+                  //
+                  // Filled ONLY where the lookup is the one broken thing. The
+                  // reasoning, and the state that makes a constant wrong, sit
+                  // where the flag is derived.
+                  variant={lookupIsTheOnlyProblem ? "default" : "outline"}
+                  // IDENTICAL TO SEND AGAIN IN EVERY OTHER RESPECT, on purpose,
+                  // so the fill is the only difference between them and reads
+                  // as rank rather than as two unrelated controls. An earlier
+                  // version carried `size="sm"` and `text-xs` without the
+                  // weight or the tracking, which made the control being
+                  // PROMOTED the smaller and lighter of the two: every
+                  // typographic signal ran opposite to the fill. That size prop
+                  // was also inert here, since `w-full`, `min-h-11` and
+                  // `rounded-none` cancel everything it sets except the type
+                  // scale.
+                  //
+                  // `rounded-none` because the shared base string is
+                  // `rounded-md` at EVERY size and this is a square page, which
+                  // is why Send again carries it too at the default size.
+                  // `min-h-11` and `touch-manipulation` for the reason every
+                  // other call site on this page carries them: components/ui is
+                  // a vendored fork and these lines are what holds the floor
+                  // the day someone re-vendors it.
+                  className="w-full min-h-11 rounded-none touch-manipulation font-bold uppercase tracking-widest"
                   // A HANDLE OF ITS OWN, for the gate. It measures this label's
                   // contrast against its own fill, and its helper takes a CSS
                   // selector rather than a role. Looking it up by name page-wide
@@ -926,7 +990,15 @@ export function DropboxDelivery({ report }: { report: Report }) {
       <div className="space-y-2">
         <Button
           type="button"
-          variant="outline"
+          // FILLED WHEN IT IS THE FIX, outline otherwise, which is the same rule
+          // the folder-link Retry above follows and the reason neither is a
+          // constant. This control is pressable in exactly one delivery state,
+          // and that state is the one where the contractor does not have the
+          // report: there, this is the thing that mends it and it should be the
+          // loudest control in the panel. Everywhere else it is natively
+          // disabled, and filling a control nobody can press would be the
+          // louder version of a lie.
+          variant={pushIsTheFix ? "default" : "outline"}
           // min-h-11 is redundant against the primitive, which carries it on
           // every size, and it is here for the reason the other ~35 call sites
           // on this page carry it: components/ui is a vendored fork, and these

@@ -1834,29 +1834,96 @@ describe("DropboxDelivery, the folder link", () => {
    * it is the differentiator, and it is asserted on the emitted classes because
    * jsdom paints nothing: the browser gate measures the contrast.
    */
-  it("is filled where the delivery control is outlined", async () => {
+  /**
+   * WHICH CONTROL IS FILLED, in both directions.
+   *
+   * A single case here would have shipped the defect this pair exists to
+   * prevent. The row renders whenever a report was EVER delivered, so it is on
+   * screen in states where the contractor does NOT have the current version,
+   * and the browser gate's own fixture is one of those. Asserting the fill in
+   * the delivered case alone measures the one state where a constant would have
+   * looked right.
+   */
+  const failingLookup = () =>
     stubFetch((url) =>
       url.includes("dropbox-folder-link")
         ? jsonResponse({ error: "nope" }, { status: 502 })
         : jsonResponse({}),
     );
+
+  // `bg-primary` is asserted rather than the absence of the old variant: it is
+  // what the filled variant emits and what the outline one never does.
+  const FILL = "bg-primary";
+
+  it("fills the Retry when the lookup is the only thing broken", async () => {
+    failingLookup();
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     const retry = await screen.findByRole("button", { name: /retry/i });
     const push = screen.getByRole("button", { name: /send again/i });
 
-    // The fill is the whole point, so it is asserted rather than the absence of
-    // the old variant: `bg-primary` is what the filled variant emits and what
-    // the outline one never does.
-    expect(retry.className).toContain("bg-primary");
-    expect(push.className).not.toContain("bg-primary");
-    // NOT narrower, deliberately. A content-width control doubles between
-    // "Retry" and "Retrying…" because the base string's icon sizing outranks
-    // the spinner's own, so it would grow under the finger that pressed it.
-    expect(retry.className).toContain("w-full");
-    // The floor and the square corner survive `size="sm"`, which brings its own
-    // `rounded-md` and would otherwise make this the only rounded control here.
-    expect(retry.className).toContain("min-h-11");
-    expect(retry.className).toContain("rounded-none");
+    expect(retry.className).toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+
+    // Identical in every other respect, so the fill reads as rank rather than
+    // as two unrelated controls. An earlier version made the promoted control
+    // the smaller and lighter of the two, which ran every typographic signal
+    // opposite to the fill.
+    for (const shared of [
+      "w-full",
+      "min-h-11",
+      "rounded-none",
+      "font-bold",
+      "tracking-widest",
+    ]) {
+      expect(retry.className).toContain(shared);
+      expect(push.className).toContain(shared);
+    }
+    expect(retry.className).not.toContain("text-xs");
+  });
+
+  it("gives the fill to Send again when the contractor is the one missing out", async () => {
+    failingLookup();
+    // `stuck` with a previous delivery: the row still renders because a version
+    // reached Dropbox once, but THIS one has not, and the push is the only
+    // control that mends that. It is also the one state the push is pressable
+    // in, and the state the browser gate drives.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({
+          state: "stuck",
+          has_stale_copy: true,
+          can_push: true,
+        })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(push.className).toContain(FILL);
+    expect(retry.className).not.toContain(FILL);
+    // And the loud one is the one a PM can actually press.
+    expect(push).toBeEnabled();
+  });
+
+  it("never fills both, and leaves them tellable apart when it fills neither", async () => {
+    failingLookup();
+    // Queued: nothing is broken enough to act on, so neither is promoted. They
+    // are still distinguishable, because the push is natively disabled here and
+    // carries the primitive's dimming while the Retry does not.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({ state: "pending", can_push: false })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(retry.className).not.toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+    expect(push).toBeDisabled();
+    expect(retry).not.toBeDisabled();
   });
 });
