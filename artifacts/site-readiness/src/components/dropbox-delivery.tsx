@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useRequestDropboxPush,
@@ -396,8 +396,11 @@ export function DropboxDelivery({ report }: { report: Report }) {
    * Send again, because the only state that enables Send again is the state
    * that gives it the fill; everywhere else Send again is natively disabled and
    * carries the primitive's own dimming, which the Retry does not.
+   *
+   * ONLY HALF THE RULE IS HERE. The other flag needs the push mutation's own
+   * state, which is declared much further down, so it is derived beside it.
+   * Keeping this one here is deliberate: it depends on nothing but the report.
    */
-  const pushIsTheFix = Boolean(sync?.can_push);
   const lookupIsTheOnlyProblem = sync?.state === "synced";
   const folderLink = useQuery({
     queryKey: ["dropboxFolderLink", report.id],
@@ -496,6 +499,28 @@ export function DropboxDelivery({ report }: { report: Report }) {
   });
 
   /**
+   * The sentence, resolved ONCE per failure rather than on every render.
+   *
+   * `folderLinkMessage` reads `navigator.onLine`, which is a mutable global. The
+   * held failure above freezes the ERROR so this row cannot start explaining a
+   * different one, and left this half unfrozen: a lookup that failed while the
+   * phone was offline said "check your signal", and the moment signal returned,
+   * any unrelated re-render (the report query refetches on reconnect) swapped it
+   * for the generic sentence. That was invisible while this text was only read
+   * at focus. Now that it also feeds a live region, it becomes an announcement
+   * about a lookup that was never repeated, on a query that deliberately does
+   * not refetch on reconnect.
+   *
+   * The failure object is a stable reference for as long as the failure stands,
+   * so keying on it means the words change when the failure changes and at no
+   * other time.
+   */
+  const folderFailureSentence = useMemo(
+    () => folderLinkMessage(folderFailure),
+    [folderFailure],
+  );
+
+  /**
    * WHAT A SCREEN READER IS TOLD ABOUT THIS ROW, which nothing told it before.
    *
    * The visible sentence below carries `aria-describedby` and is read AT FOCUS,
@@ -553,7 +578,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
     : linkFailed && folderLink.isFetching && folderFailure !== undefined
       ? "Trying the jobsite folder link again."
       : linkFailed && !folderLink.isFetching
-        ? `Jobsite folder link: ${folderLinkMessage(folderFailure)}`
+        ? `Jobsite folder link: ${folderFailureSentence}`
         : "";
 
   /**
@@ -641,6 +666,46 @@ export function DropboxDelivery({ report }: { report: Report }) {
       },
     },
   });
+
+  /**
+   * The other half of the fill rule, derived here because it needs the push
+   * mutation above and not merely the report.
+   *
+   * MUTUALLY EXCLUSIVE BY CONSTRUCTION, not by trusting the server. The two
+   * flags were independent, so a payload carrying `synced` together with a
+   * truthy `can_push` would have filled BOTH controls and left the panel with
+   * two equally loud commands. Today's server only sets `can_push` on `stuck`,
+   * but this bundle validates none of that and its own neighbouring comments
+   * say a newer server is expected; a rule that holds only while a remote
+   * service behaves is not a rule. Leading with the negation makes the
+   * both-filled state unrepresentable.
+   *
+   * THE FILL FOLLOWS THE AFFORDANCE, and an earlier version of this line got
+   * that wrong in a way worth recording. It also excluded `push.isSuccess`, to
+   * avoid promoting the control in the window between a push landing and the
+   * report refetch that corrects `can_push`. But a mutation's success flag is a
+   * LATCH: React Query never clears it and nothing here calls `reset`, so that
+   * turned the fill off for the life of the component instance. This panel is
+   * re-rendered rather than remounted when the report changes, which the held
+   * failure above depends on, so pushing one report and then opening a cached
+   * `stuck` one left the second report's Send again ENABLED AND UNFILLED,
+   * sitting beside an outline Retry: the exact pair this change exists to
+   * separate.
+   *
+   * So the rule is simply that the fill agrees with what is pressable. Filled
+   * means "this is the thing to press"; a control that cannot be pressed right
+   * now is never filled, and the invariant above is then provable rather than
+   * hopeful. If Send again is enabled it carries the fill, unless the lookup is
+   * the only problem, in which case the Retry has it.
+   *
+   * That leaves the moment after a push lands and before the refetch, where the
+   * prop still says the push is available. The control is genuinely pressable
+   * there, because the same stale prop drives `disabled`; the fill states that
+   * honestly rather than disagreeing with the affordance beside it. The stale
+   * window itself is older than this change, and the browser check records it.
+   */
+  const pushIsTheFix =
+    !lookupIsTheOnlyProblem && Boolean(sync?.can_push) && !push.isPending;
 
   // Absent on a server that predates this field rather than meaning anything.
   // Rendering a panel that says nothing is worse than rendering none.
@@ -975,7 +1040,7 @@ export function DropboxDelivery({ report }: { report: Report }) {
                 data-folder-reason=""
                 className="text-muted-foreground font-normal text-xs"
               >
-                {folderLinkMessage(folderFailure)}
+                {folderFailureSentence}
               </p>
             </div>
           )}

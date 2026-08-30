@@ -741,6 +741,52 @@ describe("DropboxDelivery, the folder link", () => {
     }
   });
 
+  /**
+   * A FAILURE KEEPS THE WORDS IT FAILED WITH.
+   *
+   * `folderLinkMessage` reads `navigator.onLine`, a mutable global. The held
+   * failure freezes the ERROR so this row cannot start explaining a different
+   * one; the sentence needs the same treatment, and did not have it. A lookup
+   * that failed while offline said "check your signal", and the moment signal
+   * returned any unrelated re-render swapped it for the generic sentence, on a
+   * query that deliberately does not refetch on reconnect.
+   *
+   * That was invisible while the text was only read at focus. It is audible now
+   * that the same string feeds a live region, where it becomes an announcement
+   * about a lookup nobody repeated. Deleting the memo, or keying it on
+   * connectivity, turns this red.
+   */
+  it("keeps the sentence it failed with when the signal comes back", async () => {
+    const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({}),
+      );
+      const { rerenderWithClient } = renderWithClient(
+        <DropboxDelivery report={delivered()} />,
+      );
+      await screen.findByText(/check your signal/i, VISIBLE_REASON);
+      expect(announcement()).toHaveTextContent(/check your signal/i);
+
+      // Signal returns, and something unrelated re-renders the panel. No new
+      // request is made, so nothing has learned anything about the folder link.
+      onLine.mockReturnValue(true);
+      rerenderWithClient(<DropboxDelivery report={delivered()} />);
+
+      expect(
+        screen.getByText(/check your signal/i, VISIBLE_REASON),
+      ).toBeInTheDocument();
+      expect(announcement()).toHaveTextContent(/check your signal/i);
+      expect(
+        screen.queryByText(/could not get a link to the folder/i),
+      ).toBeNull();
+    } finally {
+      onLine.mockRestore();
+    }
+  });
+
   it("refuses a 200 whose url is not a Dropbox address", async () => {
     stubFetch((url) =>
       url.includes("dropbox-folder-link")
@@ -1829,7 +1875,8 @@ describe("DropboxDelivery, the folder link", () => {
    * WHAT TELLS THE TWO CONTROLS APART, which was the word inside them and
    * nothing else.
    *
-   * Send again is a full-width outline bar. In the failure arm this Retry was
+   * Send again is a full-width bar, outline unless the push is itself the fix.
+   * In the failure arm this Retry was
    * the same width, the same height, the same border and the same uppercase
    * treatment, and unlike the resolved arm's link it carries no glyph. Filling
    * it is the differentiator, and it is asserted on the emitted classes because
@@ -1913,7 +1960,83 @@ describe("DropboxDelivery, the folder link", () => {
     expect(push).toBeEnabled();
   });
 
-  it("never fills both, and leaves them tellable apart when it fills neither", async () => {
+  it("refuses to fill both, even if the server says both apply", async () => {
+    failingLookup();
+    // A payload today's server does not send: delivered AND pushable. The rule
+    // has to hold anyway, because this bundle validates none of it and the file
+    // next door says a newer server is expected. Making the flags independent
+    // would render two equally loud commands here and pass every other test.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({ state: "synced", can_push: true })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(retry.className).toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+  });
+
+  /**
+   * THE FILL FOLLOWS THE AFFORDANCE, asserted in both directions.
+   *
+   * A control that cannot be pressed right now is never the loud one. Asserted
+   * WHILE the request is open rather than after it settles: an earlier version
+   * read the class straight after the click, which two different clauses could
+   * satisfy in adjacent moments, so which one it killed was decided by where
+   * the polling helper landed. This file rejects that pattern thirty lines up
+   * and then committed it.
+   */
+  it("drops the promotion while the push is in flight, and takes it back after", async () => {
+    let release: () => void = () => {
+      throw new Error("the push never reached the stub");
+    };
+    stubFetch((url) => {
+      if (url.includes("dropbox-folder-link"))
+        return jsonResponse({ error: "nope" }, { status: 502 });
+      if (url.includes("dropbox-sync"))
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(jsonResponse({ state: "stuck", can_push: true }));
+        });
+      return jsonResponse({});
+    });
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({
+          state: "stuck",
+          has_stale_copy: true,
+          can_push: true,
+        })}
+      />,
+    );
+
+    const push = await screen.findByRole("button", { name: /send again/i });
+    expect(push.className).toContain(FILL);
+
+    await userEvent.click(push);
+
+    // In flight: not pressable, so not promoted. Deleting the in-flight clause
+    // leaves a filled control that refuses the next press.
+    await waitFor(() => expect(push).toBeDisabled());
+    expect(push.className).not.toContain(FILL);
+
+    release();
+
+    // And it comes back, because the fill tracks the affordance rather than
+    // latching. An earlier version suppressed this permanently through a
+    // mutation success flag that nothing ever clears, which left a later report
+    // enabled and unfilled beside an outline Retry.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /send again/i }).className,
+      ).toContain(FILL),
+    );
+  });
+
+  it("leaves them tellable apart when it fills neither", async () => {
     failingLookup();
     // Queued: nothing is broken enough to act on, so neither is promoted. They
     // are still distinguishable, because the push is natively disabled here and

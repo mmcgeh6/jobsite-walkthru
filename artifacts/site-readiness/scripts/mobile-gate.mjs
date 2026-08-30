@@ -2776,17 +2776,24 @@ check(
         .first()
         .textContent()
         .catch(() => null)) ?? "";
-    // THE ATTRIBUTE, NOT ONLY THE TEXT. An earlier version of this check
-    // counted the element and read its words, which a plain paragraph
-    // satisfies: deleting `aria-live` left it green while nothing was
-    // announced at all. "Announced" has to mean the thing that announces.
+    // THE ATTRIBUTE, NOT ONLY THE TEXT. An earlier version counted the element
+    // and read its words, which a plain paragraph satisfies: deleting
+    // `aria-live` left it green while nothing was announced at all.
+    //
+    // NAMED FOR WHAT IT PROVES, which is less than "the failure is announced".
+    // This reads a settled page, so a region mounted already carrying its first
+    // message would satisfy it while breaking the one property that makes an
+    // announcement happen. Node continuity across the transition is the unit
+    // tests' job and they do it directly, by holding the same element across an
+    // empty-to-failed change; what this adds is that the thing in the real
+    // browser is a live region at all, and that there is exactly one of it.
     const regionLive = await page
       .locator(ANNOUNCEMENT)
       .first()
       .getAttribute("aria-live")
       .catch(() => null);
     check(
-      `${shape.label}: the failure is announced, not only described at focus`,
+      `${shape.label}: the reason reaches exactly one polite live region`,
       regionCount === 1 &&
         regionLive === "polite" &&
         shape.sentence.test(regionText),
@@ -3024,8 +3031,8 @@ check(
       .locator(sel)
       .evaluate((el, p) => getComputedStyle(el)[p], prop)
       .catch(() => null);
-  // ONE SPELLING. This predicate is already written twice elsewhere in this
-  // file, and a third variant is how the three drift apart.
+  // ONE SPELLING. This predicate is already written once elsewhere in this
+  // file, and a second variant is how the pair drifts apart.
   const unpainted = (c) =>
     c === null || /rgba\(0, 0, 0, 0\)|transparent/.test(c);
 
@@ -3057,23 +3064,48 @@ check(
     // EXACT, NOT SAMPLED, and the sampled version is why. `paintedTextContrast`
     // hunts the pixel furthest in luminance from the ground across a 9x5 grid,
     // which is enough ink for a paragraph and not enough for a short
-    // letter-spaced label: the samples land between strokes. Measured on this
-    // very row, with both controls carrying `rgb(250, 250, 250)` on
-    // `rgb(23, 23, 23)`, whose true ratio is about 16.7 -> "Send again" came
-    // back 12.519 and "Retry" came back 2.828, a FAIL on a label that is in
-    // fact the most legible thing in the panel. Both readings understate it;
-    // only the short one crossed the floor. The helper's own guard catches a
-    // total miss and cannot see a partial one.
+    // letter-spaced label: the samples land between strokes. Measured here on
+    // the FILLED control of each rank, one reading per fixture rather than two
+    // controls at once, which the panel no longer produces: the ten-character
+    // label came back 12.519 and the five-character one 2.828, against a true
+    // ratio of 17.176 for the `rgb(250, 250, 250)` on `rgb(23, 23, 23)` both of
+    // them carry. Both understate it; only the short one crossed the floor and
+    // failed on the most legible thing in the panel. The helper's own guard
+    // catches a total miss and cannot see a partial one.
     //
-    // So the ratio is computed from the two solid colours instead. That is only
-    // honest because the check above has ALREADY proved this control paints its
-    // own ground: the reason painted sampling exists here is that a computed
-    // colour can describe a fill nothing rendered, and that hazard is closed
-    // before this line runs. Deterministic, and it cannot drift with the label.
+    // So the ratio is computed from the two solid colours instead, and ONE REAL
+    // PIXEL is read first to earn that. An earlier version of this comment said
+    // the arithmetic was safe because the paint check above had already proved
+    // the fill was rendered; that was false, because both readings come from
+    // `getComputedStyle` and neither touches the page. `opacity: 0`, a filter,
+    // an overlay or a zero-height box all leave the computed colours intact and
+    // every check here green, which is the exact hazard painted sampling exists
+    // to close. Sampling one pixel inside the control and requiring it to match
+    // the computed fill closes it without inheriting the grid's blind spot.
     const rgbOf = (c) =>
       (c ?? "").match(/\d+/g)?.slice(0, 3).map(Number) ?? null;
     const ink = rgbOf(await styleOf(promoted, "color"));
     const ground = rgbOf(paints.promoted);
+    // The pixel that makes the arithmetic mean something. 2px inside the
+    // corner, the same offset the sampling helper uses for its own ground.
+    const box = await page
+      .locator(promoted)
+      .boundingBox()
+      .catch(() => null);
+    const painted = box
+      ? await pixelAtPoint(page, box.x + 2, box.y + 2).catch(() => null)
+      : null;
+    const paintedMatchesComputed =
+      painted &&
+      ground &&
+      painted.slice(0, 3).every((c, i) => Math.abs(c - ground[i]) <= 2);
+    check(
+      `${label}: the fill the arithmetic uses is the fill on the screen`,
+      Boolean(paintedMatchesComputed),
+      painted && ground
+        ? `(painted ${painted.slice(0, 3).join(",")}, computed ${ground.join(",")})`
+        : "(not measured)",
+    );
     const contrast = ink && ground ? ratio(ink, ground) : null;
     check(
       `${label}: the filled label clears the floor on its own fill`,
