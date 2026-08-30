@@ -1732,12 +1732,13 @@ describe("DropboxDelivery, the folder link", () => {
       // turning the refetch off would satisfy the one below by removing the
       // situation rather than by handling it.
       await waitFor(() => expect(linkCalls(fetchStub)).toHaveLength(2));
-      // Read WHILE the refetch is open, which is the only commit where the
-      // error is cleared, the error count survives and no reason is known.
-      // Nobody pressed anything, so nothing may say they did.
-      expect(announcement()).not.toHaveTextContent(
-        /trying the jobsite folder/i,
-      );
+      // SILENCE, not the absence of one phrase. Forbidding only the word
+      // "trying" pinned one of the two clauses guarding this window and left
+      // the other tested by nothing: dropping `!isFetching` from the arm below
+      // announced a FABRICATED generic reason for a lookup still in flight, and
+      // passed every test in the package. There is no reason to give here, so
+      // the only correct output is nothing at all.
+      expect(announcement()).toHaveTextContent("");
       release();
       // And once it settles it says the reason, so the silence above was the
       // guard doing its job rather than the region being broken outright.
@@ -1864,6 +1865,11 @@ describe("DropboxDelivery, the folder link", () => {
 
     expect(retry.className).toContain(FILL);
     expect(push.className).not.toContain(FILL);
+    // The browser check's ONLY handle on this control, and nothing else in the
+    // suite notices if it goes. Losing it degrades that check to "not
+    // measured", which this project treats as noise rather than as a failure,
+    // on a check that is manual and easy to skip.
+    expect(retry).toHaveAttribute("data-dropbox-folder-retry");
 
     // Identical in every other respect, so the fill reads as rank rather than
     // as two unrelated controls. An earlier version made the promoted control
