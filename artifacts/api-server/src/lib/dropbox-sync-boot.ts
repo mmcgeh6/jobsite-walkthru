@@ -4,7 +4,10 @@ import {
   createDropboxClient,
 } from "./dropbox-client";
 import { dropboxSyncStore } from "./dropbox-sync-store";
-import { startDropboxSyncPoller } from "./dropbox-sync-runner";
+import {
+  MAX_SYNC_PDF_BYTES,
+  startDropboxSyncPoller,
+} from "./dropbox-sync-runner";
 import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { captureJobError } from "./observability";
@@ -34,6 +37,15 @@ export interface DropboxSyncBootDeps {
    * real store method.
    */
   recordActiveRenderer?: (layoutVersion: string) => Promise<void>;
+  /**
+   * Injected so a test can prove ONE resolved ceiling reaches BOTH the client
+   * and the runner's config. Nothing else can see that pairing: the client keeps
+   * its ceiling in a private field, and every harness in the runner's own suite
+   * injects a fake uploader, so the two halves only ever meet here.
+   *
+   * Defaults to the real factory.
+   */
+  createClient?: typeof createDropboxClient;
 }
 
 export interface DropboxSyncBootResult {
@@ -143,6 +155,17 @@ export function startDropboxSync(
     return { started: false, reason, stop: null };
   }
 
+  const createClient = deps.createClient ?? createDropboxClient;
+
+  // ONE BINDING, TWO CONSUMERS. Two reads of one constant would agree today and
+  // drift the moment somebody parameterises one of them, and nothing downstream
+  // can see the pair: the client's copy is private and the runner's suite always
+  // injects a fake uploader. This function is where both halves are in scope, so
+  // this is where they are bound, exactly as the render yield below is. Why both
+  // halves exist, and why no environment variable feeds this, are on
+  // `DropboxClientOptions.maxPdfBytes`.
+  const maxPdfBytes = MAX_SYNC_PDF_BYTES;
+
   // CLAIM THE ACTIVE RENDERER, fire-and-forget, before the poller's first
   // tick can ask the predicate anything. Not awaited: this function is
   // synchronous by design (`index.ts` starts it before the health check is
@@ -184,7 +207,7 @@ export function startDropboxSync(
     // with a wrapper or a second implementation, would have turned the folder
     // link into a permanent "delivery is off" with no type error, no failing
     // test and no log line.
-    uploader: createDropboxClient(credentials),
+    uploader: createClient(credentials, { maxPdfBytes }),
     // THE YIELD IS BOUND HERE, and this is the only place both halves are in
     // scope. The sweeper renders on a timer nobody is waiting on, so it stands
     // aside for a person's render; the renderer asks this hook synchronously at
@@ -199,7 +222,7 @@ export function startDropboxSync(
     // immediately after a render it awaited, so the file is local and present,
     // and the async version buys nothing on a path that already holds a lease.
     pdfSizeBytes: async (localPath: string) => statSync(localPath).size,
-    config: { rootFolder, syncEpoch },
+    config: { rootFolder, syncEpoch, maxPdfBytes },
   });
 
   log.warn(

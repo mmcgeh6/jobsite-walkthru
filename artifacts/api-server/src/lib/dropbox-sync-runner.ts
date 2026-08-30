@@ -700,12 +700,78 @@ export function sanitiseStoredError(message: string): string {
 }
 
 /**
- * Single-shot `files/upload` tops out at 150MB. A report PDF is normally well
- * under a megabyte, so anything near this is a bug rather than a big report, and
- * it is refused as a PERMANENT fault so it dead-letters immediately with its own
+ * The largest rendered PDF this sweeper will deliver, and the largest one the
+ * client will read into memory. 100 MiB, and CHOSEN rather than inherited.
+ *
+ * It is an ABSURDITY BACKSTOP, not a memory budget, and reading it as the latter
+ * is the mistake this docblock exists to prevent. It refuses a report that is
+ * broken rather than big. The buffer the uploader allocates is the file's ACTUAL
+ * size, never this number, so lowering it would reduce the bytes allocated for a
+ * real report by exactly nothing.
+ *
+ * MEASURED against production, every stored report PDF, n=8:
+ *
+ *     120262, 351281, 2618887, 2698584, 2772730, 2951437, 3243525, 5918142
+ *
+ * min 0.11 MiB, median 2.61 MiB, max 5.64 MiB. MiB throughout, matching this
+ * constant's own units; the median is the mean of the middle two of an even
+ * sample rather than the upper one. Re-run it with:
+ *
+ *     select r.id, (select count(*) from findings f where f.report_id = r.id)
+ *     from reports r where r.pdf_path is not null order by r.id;
+ *
+ * and read the sizes off the download route, because no column stores them.
+ *
+ * TWO CAVEATS ON THAT SAMPLE, because the number is only as good as they are.
+ * Those eight are the reports that SURVIVED the disk reclamation sweep, so
+ * 5.64 MiB is the largest surviving report rather than the largest ever
+ * rendered. And the per-finding cost, 257 KiB against 120 KiB of chrome, is
+ * derived from two of the eight rows rather than fitted across all of them.
+ *
+ * WHAT WOULD MOVE THE SLOPE is not in this repository, which is the argument for
+ * leaving this much headroom. Candidate frames are extracted at `-q:v 2` with no
+ * scale filter and the winner is renamed into place unmodified, so an embedded
+ * screenshot is whatever resolution the project manager's phone was filming at.
+ * The measured footage is 1080p, and a PM turning on 4K needs no deploy and
+ * tells nobody.
+ *
+ * How much that costs is BOUNDED RATHER THAN KNOWN, and the honest range is what
+ * belongs here. 4K is four times the pixels, but JPEG bytes do not scale with
+ * pixel count, so the per-finding figure lands somewhere between roughly 2.5x
+ * and 4x: call it 700 KiB to 1.0 MiB. At this ceiling that is still 99 to 144
+ * findings, far past anything a walkthrough produces. At 32 MiB it would be 31
+ * to 46, which overlaps what a long walkthrough plausibly produces, and the
+ * failure would arrive months later as a refused client deliverable. That
+ * overlap, not the memory, is why the ceiling stays here.
+ *
+ * Refused as a PERMANENT fault so it dead-letters immediately with its own
  * message instead of burning the retry budget one attempt at a time.
  */
 export const MAX_SYNC_PDF_BYTES = 100 * 1024 * 1024;
+
+/**
+ * The ceiling this tick will actually use, guarded rather than defaulted.
+ *
+ * `config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES` is what this used to be inline, and
+ * `??` is nullish-only: `NaN` passes through it and `bytes > NaN` is false for
+ * every report, so the ceiling would be silently gone. Zero and negatives fail
+ * the other way and refuse every report. Both are refused here rather than
+ * accepted, on the same reasoning as `maxAttemptsOf`: a bound that quietly
+ * becomes a constant is worse than one that throws.
+ *
+ * Unreachable from configuration in production, because boot passes the constant
+ * itself. It stands against a future caller and against a test fixture, which is
+ * where every other bad value in this file has come from.
+ */
+function maxPdfBytesOf(config: DropboxSyncConfig): number {
+  const maxPdfBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
+  if (!Number.isFinite(maxPdfBytes) || maxPdfBytes <= 0) {
+    throw new RangeError(
+      `maxPdfBytes must be a finite number above 0; got ${maxPdfBytes}`,
+    );
+  }
+  return maxPdfBytes;
+}
 
 /**
  * Why an upload failed, as the uploader sees it.
@@ -858,6 +924,14 @@ export interface DropboxSyncConfig {
    * clamped, and why the ceiling follows the window rather than the constant.
    */
   maxAttemptsPerTick?: number;
+  /**
+   * Overrides `MAX_SYNC_PDF_BYTES`. Supplied by `dropbox-sync-boot.ts` from the
+   * same binding it hands the client, so the sweeper's pre-filter and the
+   * client's allocation guard cannot describe different numbers.
+   *
+   * Must be a finite number above 0; `maxPdfBytesOf` throws otherwise rather
+   * than letting `NaN` turn the comparison into a constant false.
+   */
   maxPdfBytes?: number;
   /**
    * How long the folder call and the upload get, together, before they are
@@ -1050,6 +1124,15 @@ export async function runDropboxSyncTick(
   const leaseSeconds = leaseSecondsOf(deps);
   const window = config.candidateWindow ?? SYNC_CANDIDATE_WINDOW;
   const maxAttempts = maxAttemptsOf(config, window);
+  // VALIDATED HERE, BEFORE ANY REPORT IS TOUCHED, and the placement is the whole
+  // guard rather than tidiness. `syncOne` runs its body inside a try that turns
+  // anything thrown into a per-report TRANSIENT failure, so validating only at
+  // the use site would turn a misconfigured ceiling into every report failing
+  // transiently for ever: each one stays behind, the oldest never changes, and
+  // the delivery-stopped alarm latches on and then suppresses the real outage.
+  // Out here it is what it actually is, a configuration error that stops the
+  // tick and says so. Same reason `maxAttemptsOf` is on the line above.
+  maxPdfBytesOf(config);
 
   // NO BLANKET YIELD HERE, and its removal is the point of this change.
   //
@@ -1842,7 +1925,12 @@ async function syncOne(
     }
 
     const bytes = await deps.pdfSizeBytes(localPath);
-    const maxBytes = config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES;
+    // The cheap pre-filter half of the pair; see `DropboxClientOptions.maxPdfBytes`
+    // for why both halves exist. This one refuses without a folder round trip and
+    // dead-letters with no network call at all.
+    //
+    // The tick already made this call as its gate, so it cannot throw here.
+    const maxBytes = maxPdfBytesOf(config);
     if (bytes > maxBytes) {
       // Dead-lettered in ONE write, not counted towards the cap one tick at a
       // time. Retrying cannot make a file smaller, so the increment path would
@@ -1876,7 +1964,20 @@ async function syncOne(
       // An abort is about the world, not about this report, so it takes the
       // backoff curve rather than the cap. Rethrown as a classified error so
       // the catch below does not have to guess.
-      if (deadline.signal.aborted) {
+      //
+      // A CLASSIFIED ERROR OUTRANKS THE TIMER, because this branch asks whether
+      // the SIGNAL fired and not whether the signal caused THIS error. The two
+      // come apart: `ensureFolder` can spend nearly the whole deadline, leaving
+      // the timer to fire while `uploadPdf` is doing its local open and size
+      // check, and the oversized report would then be relabelled transient. That
+      // matters more than it sounds, because a transient oversize never leaves
+      // the queue: it stays the oldest undelivered report and latches the
+      // delivery-stopped alarm on for every other report behind it.
+      //
+      // A real abort cannot be hidden by this. The client raises `signal.reason`
+      // for a cancelled refresh and `fetch` throws its own AbortError, and
+      // neither is a `DropboxSyncError`, so both still take the branch below.
+      if (deadline.signal.aborted && !(err instanceof DropboxSyncError)) {
         throw new DropboxSyncError(
           `Dropbox did not respond within ${deadlineMs}ms`,
           "transient",

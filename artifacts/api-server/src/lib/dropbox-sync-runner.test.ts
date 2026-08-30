@@ -1269,6 +1269,50 @@ describe("runDropboxSyncTick", () => {
     // The incrementing path would take five ticks and four more pdfkit renders
     // to reach the same answer.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
+    // AND IT IS NOT RECORDED AS DELIVERED. Asserted separately from the
+    // dead-letter because they are different writes and only this one is a lie
+    // to the client: `recordSuccess` clears `behind_since` and stamps the
+    // revision, so a refused report would read as delivered on the panel and in
+    // the watchdog's population while nothing had reached the contractor.
+    expect(h.store.recordSuccess).not.toHaveBeenCalled();
+  });
+
+  it("refuses a maxPdfBytes that would disable the ceiling", async () => {
+    // `config.maxPdfBytes ?? MAX_SYNC_PDF_BYTES` was the inline spelling, and
+    // `??` is nullish-only: NaN passes through it and `bytes > NaN` is false for
+    // every report, so the ceiling would be gone with nothing failing. Zero and
+    // negatives fail the other way and refuse every report. Neither is a value
+    // any caller means, so both throw rather than quietly becoming a constant.
+    for (const bad of [NaN, Infinity, 0, -1]) {
+      const h = makeHarness({ sizeBytes: 500 * 1024 * 1024 });
+      h.deps.config.maxPdfBytes = bad;
+      await expect(
+        runDropboxSyncTick(h.deps),
+        `maxPdfBytes ${bad} must be refused`,
+      ).rejects.toThrow(RangeError);
+      // BEFORE ANY REPORT IS TOUCHED, which the throw alone does not say. A
+      // check moved below the claim still rejects, having already claimed a row
+      // and taken its lease, and the placement is the whole reason the call sits
+      // at the top of the tick rather than at the use site.
+      expect(
+        h.order,
+        `maxPdfBytes ${bad} must stop the tick before it reads the queue`,
+      ).toEqual([]);
+    }
+  });
+
+  it("delivers a report exactly ON the ceiling", async () => {
+    // The boundary, in the direction that costs a client deliverable. The guard
+    // is `>`, so a report of exactly the ceiling must be delivered; `>=` would
+    // dead-letter it permanently and nothing else here would notice.
+    const h = makeHarness({ sizeBytes: 1024 });
+    h.deps.config.maxPdfBytes = 1024;
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toMatchObject({ kind: "synced", reportId: 7 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalledTimes(1);
+    expect(h.store.deadLetter).not.toHaveBeenCalled();
   });
 
   it("still uses the counting path for a fault that might not recur", async () => {
@@ -1638,6 +1682,46 @@ describe("runDropboxSyncTick", () => {
    * stall one report, it stalls the sweeper: the tick never settles, the
    * poller's guard never clears, and nothing throws or logs.
    */
+  it("keeps a permanent refusal permanent when the deadline also fired", async () => {
+    // THE DEADLINE ASKS THE WRONG QUESTION UNLESS IT DEFERS TO A CLASSIFIED
+    // ERROR. Its branch tests whether the SIGNAL fired, not whether the signal
+    // caused the failure, and the two come apart exactly as staged here: the
+    // folder call spends the whole budget, so the timer has already fired by the
+    // time the uploader raises an oversized-file refusal that has nothing to do
+    // with it.
+    //
+    // Relabelling that report transient is not a cosmetic misfile. A transient
+    // oversize never leaves the queue, so it becomes the oldest undelivered
+    // report and latches the delivery-stopped alarm on for every report behind
+    // it. Found as a surviving mutant: the guard was added without a test.
+    const h = makeHarness({
+      config: { uploadDeadlineMs: 5 },
+      ensureFolder: vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }),
+      uploadPdf: vi.fn(async (_path: string, _local: string) => {
+        throw new DropboxSyncError(
+          "report-7.pdf is 999 bytes, above the 100 byte delivery ceiling",
+          "permanent",
+        );
+      }),
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({
+      kind: "failed",
+      reportId: 7,
+      classification: "permanent",
+    });
+    expect(h.store.recordPermanentFailure).toHaveBeenCalledWith(
+      7,
+      expect.stringContaining("delivery ceiling"),
+    );
+    // And NOT on the backoff curve, which is where the timer would have put it.
+    expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
+  });
+
   it("aborts an upload that outlives its deadline, and calls it transient", async () => {
     const h = makeHarness({
       config: { uploadDeadlineMs: 20 },

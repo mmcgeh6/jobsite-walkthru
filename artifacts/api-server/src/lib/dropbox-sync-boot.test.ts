@@ -18,9 +18,14 @@ import { ensureFreshPdf, isRenderInFlight } from "./ensure-fresh-pdf";
 import {
   activeDropboxSyncEpoch,
   isDropboxDeliveryRunning,
+  MAX_SYNC_PDF_BYTES,
   startDropboxSyncPoller as realStarter,
 } from "./dropbox-sync-runner";
 import type { startDropboxSyncPoller } from "./dropbox-sync-runner";
+import type {
+  DropboxClientOptions,
+  DropboxCredentials,
+} from "./dropbox-client";
 
 // What this file protects: the decision to start writing into a client's own
 // Dropbox. Every assertion here is about a REFUSAL, because the expensive
@@ -41,6 +46,19 @@ type StartArgs = Parameters<typeof startDropboxSyncPoller>;
 const boot = (
   env: NodeJS.ProcessEnv,
   recordActiveRenderer: (v: string) => Promise<void> = vi.fn(async () => {}),
+  // UNDEFINED BY DEFAULT, so every other test in this file still runs the
+  // production `?? createDropboxClient` branch. Injecting a fake unconditionally
+  // would mean nothing here ever constructs the real client, and a change that
+  // broke the default factory, or made the injection required, would leave the
+  // whole file green. Only the pairing test below passes one, and it is typed
+  // off the real factory's parameters so the options it reads back are checked
+  // against the shape the client actually takes rather than collapsing to
+  // `never`. Same reasoning as `start`.
+  createClient?: ReturnType<
+    typeof vi.fn<
+      (creds: DropboxCredentials, opts?: DropboxClientOptions) => never
+    >
+  >,
 ) => {
   // Typed off the real starter rather than as a bare vi.fn(), so reading
   // `config` back below is checked against the shape the poller actually takes
@@ -54,8 +72,11 @@ const boot = (
     start,
     log: logger,
     recordActiveRenderer,
+    // Spread rather than passed as undefined, so the deps object a test without
+    // a fake hands over is the same shape production hands over.
+    ...(createClient ? { createClient } : {}),
   });
-  return { result, start, logger, recordActiveRenderer };
+  return { result, start, logger, recordActiveRenderer, createClient };
 };
 
 describe("startDropboxSync", () => {
@@ -109,6 +130,31 @@ describe("startDropboxSync", () => {
     const config = start.mock.calls[0]![0].config;
     expect(config.rootFolder).toBe("/TME - Houston Sales Folder/_Site Visits");
     expect(config.syncEpoch.toISOString()).toBe("2026-08-11T00:00:00.000Z");
+  });
+
+  it("hands ONE delivery ceiling to both the client and the poller", () => {
+    // THE ONLY PLACE THIS PAIRING IS VISIBLE. The sweeper refuses above the
+    // ceiling by name before it opens anything; the client refuses above it on
+    // its own descriptor before it allocates. Nothing downstream can compare
+    // them: the client keeps its copy in a private field, and every harness in
+    // the runner's suite injects a fake uploader, so the ceiling is invisible to
+    // that whole file. Passing the number to one side and not the other compiles
+    // and leaves the entire suite green.
+    const fake = vi.fn(
+      (_creds: DropboxCredentials, _opts?: DropboxClientOptions) =>
+        ({}) as never,
+    );
+    const { start } = boot(FULL, undefined, fake);
+
+    const config = start.mock.calls[0]![0].config;
+    const clientOpts = fake.mock.calls[0]![1];
+
+    // BY VALUE AND AGAINST THE CONSTANT, not merely that both were called with
+    // something. Asserting only that each received a number would pass against a
+    // boot that handed out two different ones.
+    expect(config.maxPdfBytes).toBe(MAX_SYNC_PDF_BYTES);
+    expect(clientOpts?.maxPdfBytes).toBe(MAX_SYNC_PDF_BYTES);
+    expect(config.maxPdfBytes).toBe(clientOpts?.maxPdfBytes);
   });
 
   it("binds the stand-aside hook onto the renderer it hands the poller", async () => {
