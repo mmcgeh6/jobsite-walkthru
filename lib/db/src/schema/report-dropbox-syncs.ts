@@ -109,6 +109,58 @@ export const reportDropboxSyncsTable = pgTable(
     // already-delivered report on the deploy that adds it.
     syncedProjectName: text("synced_project_name"),
 
+    // WHEN A WRITER THAT KNEW THE COLUMN ABOVE IT LAST WROTE IT. One per
+    // described column, and the names are the best available compromise: they
+    // read as "when the value was synced" and they mean "when a writer that
+    // KNEW THIS COLUMN EXISTS last set it".
+    //
+    // THE HOLE THEY CLOSE. The two columns above are written by `recordSuccess`
+    // and by nothing else. A build that PREDATES one of them does not name it in
+    // its UPDATE, so its delivery moves `synced_at` and leaves the column
+    // holding the PREVIOUS delivery's answer. The row then states which renderer
+    // drew, and which jobsite name is printed on, a file that is no longer the
+    // one in the client's folder. `synced_layout_version` has carried this since
+    // 0017 and `synced_project_name` since 0018; both headers name it and defer
+    // it, and this is the deferred fix.
+    //
+    // A description is trustworthy exactly when its stamp matches `synced_at`,
+    // because `recordSuccess` writes the value, the stamp and `synced_at` in one
+    // statement from ONE bound `Date`. An older build moves `synced_at` and not
+    // the stamp, so the two disagree and the description reads as unknown, which
+    // the eligibility clause already handles: the report is re-delivered once and
+    // then settles.
+    //
+    // ONE STAMP PER COLUMN, not one shared between them, and a shared one was
+    // written and reversed. A single stamp LAUNDERS the next column added on this
+    // pattern: the build that adds it writes `synced_at` and the shared stamp
+    // together, so the row reads VOUCHED while the new column sits stale. With no
+    // stamp at all that column would read as unknown and heal. The shared version
+    // does not merely fail to protect a future column, it converts an unvouched
+    // value into a vouched one.
+    //
+    // "VOUCHED" MEANS WRITTEN BY A KNOWING WRITER. It does NOT mean KNOWN.
+    // `recordSuccess` legitimately stamps over a NULL description, when the
+    // render that produced the delivered bytes predates the column, and that row
+    // is vouched with an unknown description. The distinction matters because the
+    // names suggest otherwise.
+    //
+    // A REPAIR RUN BY HAND MUST NULL THE STAMP IT INVALIDATES. Nothing can
+    // enforce this: an `UPDATE ... SET synced_layout_version = '...'` leaves the
+    // stamp matching `synced_at`, so the changed value stays vouched even though
+    // no delivery wrote it. Application writers are held by a source rule in
+    // `dropbox-sync-store-sql-shape.test.ts`; SQL typed at a prompt is held by
+    // this paragraph.
+    //
+    // NOT EXTENDED TO `declined_layout_version`, which has the identical hole and
+    // a worse consequence, because its WRITER SET IS DIFFERENT.
+    // `recordRendererDecline` writes it without a delivery, so it never moves
+    // `synced_at`; under this rule a row whose last delivery was unvouched would
+    // be re-offered, decline, keep its unvouched stamp, and be re-offered again
+    // on the next tick, for ever. It needs a second mechanism, and it has its own
+    // card.
+    syncedLayoutVersionAt: timestamp("synced_layout_version_at"),
+    syncedProjectNameAt: timestamp("synced_project_name_at"),
+
     // The first tick that observed this report behind. Cleared by whatever ENDS
     // that behind-life, which is a delivery or a sweep that found nothing worth
     // delivering. It used to say "cleared on success", and that was accurate

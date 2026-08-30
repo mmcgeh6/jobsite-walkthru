@@ -104,6 +104,13 @@ function makeCandidate(over: Partial<SyncCandidate> = {}): SyncCandidate {
     syncedRevision: null,
     syncedLayoutVersion: null,
     syncedProjectName: null,
+    // TRUE by default, and the direction is the point. This field gates the
+    // settle branch, so a `false` default would put every fixture in this file
+    // down the unvouched path at once: the tests asserting an upload would keep
+    // passing for the wrong reason, and the only red one would be the control
+    // proving the runner still settles, which then reads as the test to fix.
+    // True means a test that cares about the unvouched path has to say so.
+    deliveryDescriptionVouched: true,
     ...over,
   };
 }
@@ -939,6 +946,114 @@ describe("runDropboxSyncTick", () => {
     // cap on a report behaving exactly as designed.
     expect(h.store.recordPermanentFailure).not.toHaveBeenCalled();
     expect(h.store.recordTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("uploads rather than settling when nothing can vouch for the description", async () => {
+    // THE CARD. A build that predates one of the described columns delivers,
+    // moves `synced_at` and leaves the description holding the PREVIOUS
+    // delivery's answer, so the row says the client holds a file drawn by a
+    // renderer and named a jobsite that are no longer the ones in their folder.
+    //
+    // Every axis below MATCHES, deliberately, and that is the whole point: this
+    // is the shape of all four rows in production, so on the deploy that adds
+    // the columns every one of them arrives here with the values equal. Without
+    // the vouched term this settles through `recordNothingToSend`, which writes
+    // no stamp, so the marking statement re-marks the row on the next pass and
+    // the sweeper burns a full render every thirty seconds, for ever.
+    //
+    // The descriptions are PRESENT, not null. An earlier version of this test
+    // nulled them, which tested an implicit design that was rejected: the
+    // candidate carries the raw values and a separate flag, so a fixture with
+    // null descriptions would pass for a runner that never reads the flag.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: PDF_LAYOUT_VERSION,
+          syncedProjectName: STORED_PROJECT_NAME,
+          deliveryDescriptionVouched: false,
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toMatchObject({ kind: "synced", reportId: 7 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
+    expect(h.store.recordSuccess).toHaveBeenCalled();
+    // Both settle writers, because either one leaves the row unvouched and
+    // therefore behind on the next pass.
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
+    expect(h.store.recordRendererDecline).not.toHaveBeenCalled();
+  });
+
+  it("uploads an unvouched report drawn by another build, as fixture diversity", async () => {
+    // WHAT THIS DOES AND DOES NOT PROVE, stated because an earlier name claimed
+    // more. It does NOT exercise the `recordRendererDecline` branch: the vouched
+    // term is first in the conjunction, so it short-circuits before `declined`
+    // is ever computed, and no mutation of the shipped source kills this test
+    // while sparing the one above it. The guard it was written to protect
+    // against, applying the term to only one of the two settle writers, is a
+    // restructure rather than a mutation, and the source-shape scan next door
+    // is what catches that.
+    //
+    // It stays as fixture diversity: an unvouched report whose bytes were drawn
+    // by something other than this build still uploads, and still records the
+    // renderer that actually drew the file rather than the running constant.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: "an-older-renderer",
+          syncedProjectName: STORED_PROJECT_NAME,
+          deliveryDescriptionVouched: false,
+        }),
+      ],
+      pdfRevision: 3,
+      // Drawn by something that is not this build, which is what makes the
+      // settle above choose the decline writer rather than the plain one.
+      pdfLayoutVersion: "an-older-renderer",
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toMatchObject({ kind: "synced", reportId: 7 });
+    expect(h.uploader.uploadPdf).toHaveBeenCalled();
+    expect(h.store.recordRendererDecline).not.toHaveBeenCalled();
+    expect(h.store.recordNothingToSend).not.toHaveBeenCalled();
+  });
+
+  it("still settles a report whose description IS vouched, so the guard is not a no-op", async () => {
+    // THE CONTROL. Without it the two tests above pass for a runner that has
+    // stopped settling anything at all, which would rewrite the general
+    // contractor's file on every tick for every report: a worse defect than
+    // the one being fixed, reached by over-applying its fix.
+    //
+    // Identical to the first test except for the flag. That is what makes the
+    // pair prove the TERM rather than the fixture.
+    const h = makeHarness({
+      candidates: [
+        makeCandidate({
+          reportRevision: 3,
+          syncedRevision: 3,
+          syncedLayoutVersion: PDF_LAYOUT_VERSION,
+          syncedProjectName: STORED_PROJECT_NAME,
+          deliveryDescriptionVouched: true,
+        }),
+      ],
+      pdfRevision: 3,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+    });
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "nothing-newer", reportId: 7 });
+    expect(h.uploader.uploadPdf).not.toHaveBeenCalled();
+    expect(h.store.recordNothingToSend).toHaveBeenCalledWith(7);
   });
 
   it("still uploads when only the RENDERER moved and the revision stands still", async () => {

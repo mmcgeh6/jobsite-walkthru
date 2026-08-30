@@ -1879,7 +1879,30 @@ async function syncOne(
     // halves are the post-render read above. None of them is
     // `PDF_LAYOUT_VERSION` or the live project name, because the question is
     // what the two FILES are, not what this process would draw.
+    //
+    // THE VOUCHED TERM COMES FIRST, and it is not a null check in disguise. The
+    // three comparisons below ask whether the file on disk matches the file the
+    // ROW SAYS was delivered. That question is only worth asking when the row's
+    // description was written by a build that knew those columns existed; when
+    // it was not, the description belongs to an OLDER delivery and the equality
+    // can be satisfied by a coincidence.
+    //
+    // Without this term the failure is not a wrong answer, it is a loop. An
+    // unvouched row is behind by construction, so it is selected; if the values
+    // happen to match, this branch settles it through `recordNothingToSend` or
+    // `recordRendererDecline`, NEITHER of which writes a stamp. The row is still
+    // unvouched, `markReportsBehind` re-marks it on the next pass, and the
+    // sweeper burns a full render every thirty seconds, for ever. Measured
+    // against production: all four delivered rows match on every axis, so all
+    // four would take that path on the deploy that adds the columns.
+    //
+    // An EXPLICIT term rather than reading a nulled value, deliberately. Nulling
+    // the description in the SELECT would also work today, and it would put the
+    // whole invariant in an implicit agreement between the predicate, the
+    // SELECT, the mapper and the shape of this conjunction, which no single test
+    // can see. Named, it is one term, one test and one mutant.
     if (
+      candidate.deliveryDescriptionVouched &&
       pdfRevision === candidate.syncedRevision &&
       stored?.pdfLayoutVersion != null &&
       stored.pdfLayoutVersion === candidate.syncedLayoutVersion &&

@@ -4,6 +4,13 @@
 // would have to be maintained by hand, and structural typing would not flag a
 // field added to only one of them.
 import type { QueueHealthReading, SyncCandidate } from "./dropbox-sync-store";
+// A VALUE import, and deliberately so. This is the one column name the
+// statement and this mapper must agree on, and nothing else in the repository
+// compares the two spellings: the gate executes the statement without ever
+// running this file, and the runner tests set the field by hand without ever
+// running the statement. Sharing the constant turns a rename on one side alone
+// from a sweeper that stops delivering into a compile error.
+import { DELIVERY_DESCRIPTION_VOUCHED } from "./dropbox-sync-sql";
 
 /**
  * Reading a timestamp out of a raw `db.execute()` row, safely.
@@ -241,6 +248,38 @@ export function nullableText(value: unknown, column: string): string | null {
   return value === null ? null : text(value, column);
 }
 
+/**
+ * A boolean column, converted rather than coerced, and NULL is a fault here.
+ *
+ * The failure direction is what makes this the strictest converter in the file.
+ * `delivery_description_vouched` gates the runner's settle branch, so anything
+ * that makes it falsy makes EVERY candidate look unvouched: nothing ever
+ * settles, and the sweeper renders and overwrites the general contractor's
+ * entire delivered archive every thirty seconds, for ever, with a green suite.
+ * `Boolean(row[...])`, `as boolean` and `?? false` all do exactly that when the
+ * alias is dropped and the value arrives as `undefined`.
+ *
+ * NULL THROWS TOO, and that is not the usual reflex. The expression producing
+ * this column is built to be TOTAL: `IS NOT NULL` and `IS NOT DISTINCT FROM`
+ * are both two-valued, so the conjunction cannot be NULL. A null arriving here
+ * means somebody rewrote it into a form with three-valued logic, which is a fact
+ * about the statement rather than about this row, so it fails loudly instead of
+ * being read as "not vouched" and silently disabling every settle.
+ */
+export function boolean(value: unknown, column: string): boolean {
+  if (value === undefined) {
+    throw new TypeError(
+      `${column} was not in the row at all; the statement no longer selects it`,
+    );
+  }
+  if (typeof value !== "boolean") {
+    throw new TypeError(
+      `${column} should be a boolean, got ${value === null ? "null" : typeof value}`,
+    );
+  }
+  return value;
+}
+
 export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
   const dropboxPath = row["dropbox_path"];
   if (dropboxPath !== null && typeof dropboxPath !== "string") {
@@ -282,6 +321,10 @@ export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
     syncedProjectName: nullableText(
       row["synced_project_name"],
       "synced_project_name",
+    ),
+    deliveryDescriptionVouched: boolean(
+      row[DELIVERY_DESCRIPTION_VOUCHED],
+      DELIVERY_DESCRIPTION_VOUCHED,
     ),
   };
 }

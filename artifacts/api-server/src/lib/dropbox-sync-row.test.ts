@@ -155,6 +155,7 @@ describe("mapCandidateRow", () => {
     // the store each spend a paragraph warning about it. This is also the state
     // the column exists for: the jobsite has been renamed since the delivery.
     synced_project_name: "Willow Bend",
+    delivery_description_vouched: true,
   };
 
   it("converts both timestamps to the instants they name", () => {
@@ -217,6 +218,62 @@ describe("mapCandidateRow", () => {
     expect(mapped.syncedProjectName).toBe(null);
     expect("syncedLayoutVersion" in mapped).toBe(true);
     expect("syncedProjectName" in mapped).toBe(true);
+  });
+
+  it("refuses a vouched flag the statement stopped selecting", () => {
+    // THE WORST FAILURE DIRECTION IN THIS FILE. The runner requires this flag
+    // to settle, so anything that makes a dropped alias FALSY makes every
+    // candidate read unvouched: nothing ever settles, and the sweeper
+    // re-renders and overwrites the general contractor's entire delivered
+    // archive every thirty seconds, for ever, under a green suite.
+    // `Boolean(undefined)`, `undefined as boolean` and `?? false` all do
+    // exactly that.
+    const { delivery_description_vouched: _dropped, ...withoutFlag } = row;
+    // The SPECIFIC message, not just the column name. Both refusals in this
+    // converter name the column, so asserting the name alone cannot tell the
+    // dropped-alias guard from the type guard below it, and a battery proved
+    // that: deleting the `undefined` branch left this assertion green because
+    // the type check threw next and said the column name too. The two states
+    // are different faults with different causes, and the message is the only
+    // thing that separates them.
+    expect(() => mapCandidateRow(withoutFlag)).toThrow(
+      /delivery_description_vouched was not in the row at all/,
+    );
+  });
+
+  it("refuses a NULL vouched flag rather than reading it as not-vouched", () => {
+    // Not the usual reflex, and it is deliberate. The expression producing this
+    // column is built to be TOTAL: `IS NOT NULL` and `IS NOT DISTINCT FROM` are
+    // both two-valued. A null here means somebody rewrote it into a form with
+    // three-valued logic, which is a fact about the STATEMENT rather than about
+    // this row, so it fails loudly instead of silently disabling every settle.
+    expect(() =>
+      mapCandidateRow({ ...row, delivery_description_vouched: null }),
+    ).toThrow(/delivery_description_vouched should be a boolean, got null/);
+  });
+
+  it("refuses the truthy junk a coercing mapper would have accepted", () => {
+    // `Boolean("false")` is true, which would vouch for a description nothing
+    // vouched for: the exact wrong answer this column was added to prevent,
+    // arriving through the mapper.
+    for (const bad of ["false", "true", 0, 1, "", "t"]) {
+      expect(() =>
+        mapCandidateRow({ ...row, delivery_description_vouched: bad }),
+      ).toThrow(/delivery_description_vouched/);
+    }
+  });
+
+  it("carries a real boolean through in both directions", () => {
+    // The positive control. Without it every assertion above is satisfied by a
+    // converter that throws on everything.
+    expect(
+      mapCandidateRow({ ...row, delivery_description_vouched: true })
+        .deliveryDescriptionVouched,
+    ).toBe(true);
+    expect(
+      mapCandidateRow({ ...row, delivery_description_vouched: false })
+        .deliveryDescriptionVouched,
+    ).toBe(false);
   });
 
   it("throws when the statement stops selecting a delivered column", () => {
@@ -326,6 +383,7 @@ describe("columns that are not timestamps", () => {
     synced_revision: null,
     synced_layout_version: null,
     synced_project_name: null,
+    delivery_description_vouched: false,
   };
 
   it("refuses a missing id instead of carrying NaN into the claim", () => {
@@ -376,6 +434,7 @@ describe("whole-number columns get the same plain-decimal rule", () => {
     synced_revision: null,
     synced_layout_version: null,
     synced_project_name: null,
+    delivery_description_vouched: false,
   };
 
   it.each(["", "   ", "0x10", "1e3", "1.5"])(

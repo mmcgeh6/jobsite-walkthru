@@ -162,6 +162,13 @@
       "when": 1787983909888,
       "tag": "0022_dropbox_active_renderer",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1788075009712,
+      "tag": "0023_dropbox_delivery_description_stamps",
+      "breakpoints": true
     }
   ]
 }

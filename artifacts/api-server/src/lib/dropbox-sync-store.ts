@@ -15,6 +15,8 @@ import {
 import {
   DB_NOW_EPOCH_MS,
   DB_NOW_NAIVE,
+  DELIVERY_DESCRIPTION_VOUCHED,
+  deliveryDescriptionVouched,
   epochMs,
   reportIsBehind,
   retryAfterFromDbNow,
@@ -182,6 +184,22 @@ export interface SyncCandidate {
   syncedRevision: number | null;
   syncedLayoutVersion: string | null;
   syncedProjectName: string | null;
+
+  /**
+   * Can the two described columns above be trusted at all?
+   *
+   * False when the delivery that wrote them was recorded by a build that did not
+   * know one of those columns existed, so it moved `synced_at` and left the
+   * description holding the PREVIOUS delivery's answer. See
+   * `deliveryDescriptionVouched` in `dropbox-sync-sql.ts`.
+   *
+   * REQUIRED, never optional, and the difference is the whole guard.
+   * `undefined` is falsy, so an optional field would let every test fixture that
+   * was not updated silently exercise the unvouched path while the only failing
+   * test is the control proving the runner still settles, which then looks like
+   * the test to fix. Required makes the compiler name every construction site.
+   */
+  deliveryDescriptionVouched: boolean;
 }
 
 /**
@@ -499,6 +517,10 @@ async function listCandidates(
            s.synced_revision                     AS synced_revision,
            s.synced_layout_version               AS synced_layout_version,
            s.synced_project_name                 AS synced_project_name,
+           -- The RAW values above, deliberately, so a log line reports what was
+           -- actually recorded. Whether they can be trusted is a separate,
+           -- NAMED question rather than a null the reader has to interpret.
+           ${deliveryDescriptionVouched(sql.raw("s"))} AS ${sql.raw(DELIVERY_DESCRIPTION_VOUCHED)},
            ${DB_NOW_EPOCH_MS}                    AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
@@ -707,6 +729,22 @@ async function recordSuccess(
   // desynchronise the stamp from the delivery it describes.
   const declinedLayoutVersion =
     syncedLayoutVersion === PDF_LAYOUT_VERSION ? null : PDF_LAYOUT_VERSION;
+  // ONE `Date`, BOUND ONCE, for `synced_at` and BOTH stamps. Separate
+  // `new Date()` calls can straddle a millisecond, and a stamp one millisecond
+  // from its own `synced_at` is permanently unvouched: that row is behind on
+  // every tick, so the sweeper renders it and overwrites the general
+  // contractor's file every thirty seconds, for ever. It type checks, and every
+  // behavioural test passes, because the values are equal often enough.
+  //
+  // `updatedAt` below is deliberately NOT this value and is a decoy for anyone
+  // reading quickly: it is bookkeeping about the row, not about the delivery,
+  // and nothing compares it to anything.
+  //
+  // A source rule in `dropbox-sync-store-sql-shape.test.ts` pins that all three
+  // are this identifier, and that this is the ONLY `syncedAt` assignment in the
+  // file. Both halves matter: a second writer of `synced_at` that omits the
+  // stamps makes every row it touches permanently unvouched.
+  const deliveredAt = new Date();
   await db
     .update(reportDropboxSyncsTable)
     .set({
@@ -724,7 +762,13 @@ async function recordSuccess(
       // suppress the correction for ever. `syncOne` refuses to upload when the
       // two disagree, which is what makes this pair converge.
       syncedProjectName,
-      syncedAt: new Date(),
+      // Each stamp is written in THIS statement, beside the value it vouches
+      // for, from the one bound `Date` above. A build that predates a column
+      // omits the pair, so its delivery moves `synced_at` alone and the
+      // description reads as unknown until this build re-delivers it once.
+      syncedLayoutVersionAt: deliveredAt,
+      syncedProjectNameAt: deliveredAt,
+      syncedAt: deliveredAt,
       behindSince: null,
       retryAfter: null,
       permanentFailures: 0,

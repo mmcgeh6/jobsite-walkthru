@@ -192,8 +192,8 @@ const behindOn = (
   constRef,
 ) => `(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
-    OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
-    OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
+    OR (CASE WHEN (${syncAlias}.synced_layout_version_at IS NOT DISTINCT FROM ${syncAlias}.synced_at) THEN ${syncAlias}.synced_layout_version END) IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+    OR (CASE WHEN (${syncAlias}.synced_project_name_at IS NOT DISTINCT FROM ${syncAlias}.synced_at) THEN ${syncAlias}.synced_project_name END) IS DISTINCT FROM ${projectAlias}.name
     OR (${activeAlias}.layout_version = ${constRef}
         AND ${reportAlias}.pdf_layout_version IS NOT NULL
         AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version
@@ -236,6 +236,9 @@ const CANDIDATES = `
            s.synced_revision                     AS synced_revision,
            s.synced_layout_version               AS synced_layout_version,
            s.synced_project_name                 AS synced_project_name,
+           (s.synced_at IS NOT NULL
+            AND (s.synced_layout_version_at IS NOT DISTINCT FROM s.synced_at)
+            AND (s.synced_project_name_at IS NOT DISTINCT FROM s.synced_at)) AS delivery_description_vouched,
            (EXTRACT(EPOCH FROM now()) * 1000)                               AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id
@@ -461,7 +464,31 @@ section("0. the statements here still match the ones the server runs");
       // plain inequality misses every transition into or out of null. That is
       // the entire existing population on the deploy that adds these columns.
       "behind: our file is not the file they have",
-      "OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version",
+      'OR ${vouchedText(syncAlias, sql.raw("synced_layout_version"), sql.raw("synced_layout_version_at"))} IS DISTINCT FROM ${reportAlias}.pdf_layout_version',
+    ],
+    [
+      // ONE FRAGMENT PER SUB-CONDITION of the vouching CASE, not one for the
+      // whole thing, and the reason is that this file HAND-TYPES its own copy
+      // of the predicate above. A single coarse fragment matching
+      // "vouchedText(...)" would still match while this copy said `=` instead
+      // of `IS NOT DISTINCT FROM`, or read the layout stamp for the name axis,
+      // and then every section below would report green about SQL that
+      // production does not run. Each of these is a spelling that can go
+      // wrong on its own.
+      "vouching: the stamp is compared to synced_at on the same row",
+      "sql`(${syncAlias}.${stampColumn} IS NOT DISTINCT FROM ${syncAlias}.synced_at)`",
+    ],
+    [
+      "vouching: an unvouchable value is nulled, never defaulted",
+      "sql`(CASE WHEN ${describedBySameWriter(syncAlias, stampColumn)} THEN ${syncAlias}.${valueColumn} END)`",
+    ],
+    [
+      // The flag the runner's settle branch requires. AND, never OR: either
+      // axis being unvouchable makes the whole description untrustworthy.
+      // `synced_at IS NOT NULL` is also what keeps the expression TOTAL, so
+      // the row mapper never sees a null boolean.
+      "vouching: the flag requires a delivery and BOTH stamps",
+      'sql`(${syncAlias}.synced_at IS NOT NULL AND ${describedBySameWriter(syncAlias, sql.raw("synced_layout_version_at"))} AND ${describedBySameWriter(syncAlias, sql.raw("synced_project_name_at"))})`',
     ],
     [
       // THE ONE CLAUSE THAT READS OUTSIDE THE REPORT ROW, and the alias is the
@@ -472,7 +499,7 @@ section("0. the statements here still match the ones the server runs");
       // apart from the outside, because the statement is valid either way and
       // the only difference is which report never reaches the client.
       "behind: the jobsite has been renamed since we last sent it",
-      "OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name",
+      'OR ${vouchedText(syncAlias, sql.raw("synced_project_name"), sql.raw("synced_project_name_at"))} IS DISTINCT FROM ${projectAlias}.name',
     ],
     [
       // THE FENCE, whole. Each sub-condition has its own way of going quietly
@@ -507,6 +534,21 @@ section("0. the statements here still match the ones the server runs");
     [
       "candidates: the delivered set the runner compares against",
       "s.synced_revision AS synced_revision, s.synced_layout_version AS synced_layout_version, s.synced_project_name AS synced_project_name,",
+    ],
+    [
+      // The RAW values are selected, and trustworthiness travels as its own
+      // named column. The runner requires this flag before it will settle, so
+      // a statement that stops producing it makes the mapper throw on every
+      // batch rather than silently reading an absent alias as false.
+      "candidates: the vouched flag the runner's settle branch requires",
+      '${deliveryDescriptionVouched(sql.raw("s"))} AS ${sql.raw(DELIVERY_DESCRIPTION_VOUCHED)},',
+    ],
+    [
+      // Written in the SAME statement as the delivery, from ONE bound Date.
+      // Separate clock reads can straddle a millisecond, and a stamp one
+      // millisecond from its own synced_at is permanently unvouched.
+      "delivery: synced_at and both stamps come from one bound Date",
+      "syncedLayoutVersionAt: deliveredAt, syncedProjectNameAt: deliveredAt, syncedAt: deliveredAt,",
     ],
     [
       "marking: the epoch is on updated_at, never created_at",
@@ -3334,8 +3376,12 @@ section(
   // Delivered, current on every axis the first three clauses can see: the
   // ONLY thing standing between this report and the client is the renderer.
   await q(
-    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, synced_at, updated_at)
-     VALUES ($1, 1, $2, 'Fence Jobsite', ${DB_NOW}, ${DB_NOW})`,
+    // The stamps are set here so this row stays VOUCHED and this section keeps
+    // testing the renderer fence. Without them the row is unvouchable, which is
+    // a different reason to be behind, and every check below would pass while
+    // proving nothing about the fence.
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, synced_at, synced_layout_version_at, synced_project_name_at, updated_at)
+     VALUES ($1, 1, $2, 'Fence Jobsite', ${DB_NOW}, ${DB_NOW}, ${DB_NOW}, ${DB_NOW})`,
     [reportF, OLD_BUILD],
   );
   const behindNow = async () =>
@@ -3481,6 +3527,391 @@ section(
   await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportF]);
   await q(`DELETE FROM reports WHERE id = $1`, [reportF]);
   await q(`DELETE FROM projects WHERE id = $1`, [projectF]);
+}
+
+/**
+ * The two ALTER statements of migration 0023, read from the file via the journal.
+ *
+ * Same contract as the two readers above: a migration the journal does not list
+ * is a migration production never applies, and a file reshaped past this reader
+ * must fail the gate rather than let section 18 report green about statements it
+ * never ran. READ, never retyped, because a copy is a second thing that can
+ * drift and this section's whole subject is what the real migration does to a
+ * populated table.
+ */
+function descriptionStampMigration() {
+  const journal = JSON.parse(
+    fs.readFileSync(path.join(DRIZZLE, "meta/_journal.json"), "utf8"),
+  );
+  const entry = journal.entries.find((e) =>
+    e.tag.endsWith("dropbox_delivery_description_stamps"),
+  );
+  if (!entry) {
+    throw new Error(
+      "no migration for the delivery description stamps is listed in the journal; section 18 would measure nothing",
+    );
+  }
+  const text = fs.readFileSync(path.join(DRIZZLE, `${entry.tag}.sql`), "utf8");
+  const statements = text
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n")
+    .split("--> statement-breakpoint")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (statements.length !== 2) {
+    throw new Error(
+      `expected 2 statements in the description-stamp migration, found ${statements.length}`,
+    );
+  }
+  return statements;
+}
+
+section(
+  "18. the delivery description stamps: what a build that could not vouch leaves behind",
+);
+{
+  const BUILD_S = "stamp-section-build";
+
+  // ---- the column shape, read from the catalogue rather than from behaviour.
+  //
+  // NO BEHAVIOURAL TEST CAN SEE THIS. If a stamp were declared `timestamptz`,
+  // or with a different precision, `IS NOT DISTINCT FROM` becomes a cross-type
+  // comparison Postgres resolves through the SESSION TIMEZONE. It then fails
+  // for EVERY row, permanently, and the sweeper re-renders and overwrites the
+  // client's entire delivered archive every thirty seconds. A fixture that
+  // writes both columns in one statement compares equal either way, so only the
+  // catalogue can answer this.
+  const shape = (
+    await q(
+      `SELECT column_name, data_type, datetime_precision
+         FROM information_schema.columns
+        WHERE table_name = 'report_dropbox_syncs'
+          AND column_name IN ('synced_at','synced_layout_version_at','synced_project_name_at')
+        ORDER BY column_name`,
+    )
+  ).rows;
+  check(
+    "all three delivery timestamps exist",
+    shape.length === 3,
+    `found ${shape.length}: ${shape.map((r) => r.column_name).join(", ")}`,
+  );
+  check(
+    "every stamp has the same data_type as synced_at",
+    new Set(shape.map((r) => r.data_type)).size === 1,
+    shape.map((r) => `${r.column_name}=${r.data_type}`).join(" "),
+  );
+  check(
+    "every stamp has the same datetime_precision as synced_at",
+    new Set(shape.map((r) => String(r.datetime_precision))).size === 1,
+    shape.map((r) => `${r.column_name}=${r.datetime_precision}`).join(" "),
+  );
+
+  // ---- the staged migration: what 0023 does to rows that ALREADY EXIST.
+  //
+  // THE ORDERING THIS SECTION EXISTS FOR. Every other fixture in this file is
+  // created AFTER the whole journal has been applied, so nothing here could
+  // otherwise see what a migration does to a populated table, and an unsafe
+  // backfill inside 0023 would pass every check in this script. Production runs
+  // the migration BEFORE the new image goes live, against rows written by the
+  // build that is still serving.
+  await q(
+    `ALTER TABLE report_dropbox_syncs DROP COLUMN synced_layout_version_at`,
+  );
+  await q(
+    `ALTER TABLE report_dropbox_syncs DROP COLUMN synced_project_name_at`,
+  );
+
+  const projectS = (
+    await q(`INSERT INTO projects (name) VALUES ('Stamp Jobsite') RETURNING id`)
+  ).rows[0].id;
+  const reportS = (
+    await q(
+      `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+       VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, 'Stamp Jobsite') RETURNING id`,
+      [projectS, BUILD_S],
+    )
+  ).rows[0].id;
+  // A delivery recorded by the OUTGOING build: it writes the description and
+  // `synced_at`, because it knows those columns, and cannot write the stamps
+  // because they do not exist yet.
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, synced_revision, synced_layout_version, synced_project_name, synced_at, updated_at)
+     VALUES ($1, 1, $2, 'Stamp Jobsite', ${DB_NOW}, ${DB_NOW})`,
+    [reportS, BUILD_S],
+  );
+
+  for (const statement of descriptionStampMigration()) {
+    await q(statement);
+  }
+
+  const afterMigration = (
+    await q(
+      `SELECT synced_layout_version_at, synced_project_name_at, synced_layout_version
+         FROM report_dropbox_syncs WHERE report_id = $1`,
+      [reportS],
+    )
+  ).rows[0];
+  check(
+    "0023 leaves an existing delivery's stamps NULL, so it cannot vouch for it",
+    afterMigration.synced_layout_version_at === null &&
+      afterMigration.synced_project_name_at === null,
+    `layout=${afterMigration.synced_layout_version_at} name=${afterMigration.synced_project_name_at}`,
+  );
+  check(
+    "and it does not touch the descriptions themselves",
+    afterMigration.synced_layout_version === BUILD_S,
+    String(afterMigration.synced_layout_version),
+  );
+
+  // THE SHAPE AGAIN, AFTER the replay. The check at the top of this section ran
+  // against the columns the journal created; these are the ones the replayed
+  // statements created, and they are not the same event. Without this the drop
+  // and re-add above could silently give the stamps a different type or
+  // precision and every check below would still pass, because a fixture that
+  // writes both columns in one statement compares equal either way.
+  const reshaped = (
+    await q(
+      `SELECT column_name, data_type, datetime_precision
+         FROM information_schema.columns
+        WHERE table_name = 'report_dropbox_syncs'
+          AND column_name IN ('synced_at','synced_layout_version_at','synced_project_name_at')`,
+    )
+  ).rows;
+  // THE NO-LOOP ARGUMENT RESTS ON THIS, and nothing else asserted it. An
+  // unvouched row is "behind by construction" only because the name clause
+  // compares a NULLed description against `projects.name`, and that is TRUE for
+  // every row only while that column is NOT NULL. If it ever became nullable, a
+  // project with a null name would leave an unvouched row NOT behind, so it
+  // would never be selected, never re-delivered and never stamped: the client
+  // keeps a file the row cannot vouch for, silently and for ever.
+  const nameNullability = (
+    await q(
+      `SELECT is_nullable FROM information_schema.columns
+        WHERE table_name = 'projects' AND column_name = 'name'`,
+    )
+  ).rows[0];
+  check(
+    "projects.name is NOT NULL, which is what makes an unvouched row behind",
+    nameNullability?.is_nullable === "NO",
+    String(nameNullability?.is_nullable),
+  );
+
+  check(
+    "the replayed migration restores all three, with one shared type and precision",
+    reshaped.length === 3 &&
+      new Set(reshaped.map((r) => r.data_type)).size === 1 &&
+      new Set(reshaped.map((r) => String(r.datetime_precision))).size === 1,
+    reshaped
+      .map((r) => `${r.column_name}=${r.data_type}(${r.datetime_precision})`)
+      .join(" "),
+  );
+
+  await q(
+    `INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
+     VALUES (1, $1, ${DB_NOW}) ON CONFLICT (id) DO UPDATE SET layout_version = EXCLUDED.layout_version`,
+    [BUILD_S],
+  );
+
+  const candidateFor = async (id) =>
+    (await q(CANDIDATES, [EPOCH, MAX_PERMANENT, 50, BUILD_S])).rows.find(
+      (r) => Number(r.report_id) === Number(id),
+    );
+
+  // The row that the outgoing build delivered, seen by the INCOMING build.
+  const staged = await candidateFor(reportS);
+  check(
+    "the incoming build selects the row the outgoing build delivered",
+    staged !== undefined,
+    staged === undefined ? "not a candidate" : "selected",
+  );
+  check(
+    "and reports its description as one nothing can vouch for",
+    staged?.delivery_description_vouched === false,
+    String(staged?.delivery_description_vouched),
+  );
+  check(
+    "while still carrying the RAW delivered values, not nulls",
+    staged?.synced_layout_version === BUILD_S &&
+      staged?.synced_project_name === "Stamp Jobsite",
+    `layout=${staged?.synced_layout_version} name=${staged?.synced_project_name}`,
+  );
+
+  // One delivery by the new build, written the way `recordSuccess` writes it:
+  // description, both stamps and synced_at in ONE statement.
+  await q(
+    `UPDATE report_dropbox_syncs
+        SET synced_revision = 1, synced_layout_version = $2,
+            synced_project_name = 'Stamp Jobsite',
+            synced_layout_version_at = ${DB_NOW},
+            synced_project_name_at = ${DB_NOW},
+            synced_at = ${DB_NOW}, behind_since = NULL
+      WHERE report_id = $1`,
+    [reportS, BUILD_S],
+  );
+  check(
+    "one delivery by the new build settles it",
+    (await candidateFor(reportS)) === undefined,
+    "still a candidate after being re-delivered",
+  );
+  // TWICE, because "re-delivered once and then settles" is the acceptance
+  // criterion and a mechanism that re-marks on the following pass would satisfy
+  // a single read.
+  await q(MARK, [EPOCH, BUILD_S]);
+  check(
+    "and it STAYS settled through another marking pass",
+    (await candidateFor(reportS)) === undefined,
+    "re-marked on the next pass, which is the loop this column prevents",
+  );
+
+  // ---- the four-state wiring matrix.
+  //
+  // `recordSuccess` always stamps both axes with the same value, so an
+  // all-vouched or all-unvouched fixture cannot tell correct per-axis wiring
+  // from a version that reads the layout stamp for both. These four can. Every
+  // row holds RAW VALUES EQUAL to the live and stored ones, so the stamps are
+  // the only variable.
+  const matrix = [
+    ["both stamped", true, true, false],
+    ["layout stamped, name not", true, false, true],
+    ["name stamped, layout not", false, true, true],
+    ["neither stamped", false, false, true],
+  ];
+  // THE SKEWED ROW, which the four above cannot express and which is the one
+  // state the executed layer would otherwise never see. Every row above sets a
+  // stamp to exactly `synced_at` or leaves it NULL, so the only variable is
+  // present-versus-absent. Under that alphabet
+  // `stamp IS NOT DISTINCT FROM synced_at` and a bare `stamp IS NOT NULL` are
+  // indistinguishable, and the second one makes the whole "one bound Date"
+  // invariant decorative: three separate clock reads become harmless here, and
+  // the millisecond skew the store spends a paragraph on stops being visible to
+  // anything that EXECUTES this SQL. Only the exact-text assertion in the unit
+  // test would catch it, which is text rather than behaviour.
+  const SKEW_LABEL = "stamped one millisecond off";
+  for (const [label, layoutStamped, nameStamped, expectBehind] of matrix) {
+    const projectM = (
+      await q(`INSERT INTO projects (name) VALUES ($1) RETURNING id`, [
+        `Matrix ${label}`,
+      ])
+    ).rows[0].id;
+    const reportM = (
+      await q(
+        `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+         VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, $3) RETURNING id`,
+        [projectM, BUILD_S, `Matrix ${label}`],
+      )
+    ).rows[0].id;
+    await q(
+      `INSERT INTO report_dropbox_syncs
+         (report_id, synced_revision, synced_layout_version, synced_project_name,
+          synced_at, synced_layout_version_at, synced_project_name_at, updated_at)
+       VALUES ($1, 1, $2, $3, ${DB_NOW},
+               CASE WHEN $4::boolean THEN ${DB_NOW} END,
+               CASE WHEN $5::boolean THEN ${DB_NOW} END, ${DB_NOW})`,
+      [reportM, BUILD_S, `Matrix ${label}`, layoutStamped, nameStamped],
+    );
+
+    const row = await candidateFor(reportM);
+    check(
+      `matrix: ${label} is ${expectBehind ? "behind" : "not behind"}`,
+      (row !== undefined) === expectBehind,
+      row === undefined ? "not a candidate" : "selected",
+    );
+    if (row !== undefined) {
+      check(
+        `matrix: ${label} reports the flag as false`,
+        row.delivery_description_vouched === false,
+        String(row.delivery_description_vouched),
+      );
+    }
+    await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportM]);
+    await q(`DELETE FROM reports WHERE id = $1`, [reportM]);
+    await q(`DELETE FROM projects WHERE id = $1`, [projectM]);
+  }
+
+  {
+    const projectK = (
+      await q(`INSERT INTO projects (name) VALUES ($1) RETURNING id`, [
+        SKEW_LABEL,
+      ])
+    ).rows[0].id;
+    const reportK = (
+      await q(
+        `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+         VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, $3) RETURNING id`,
+        [projectK, BUILD_S, SKEW_LABEL],
+      )
+    ).rows[0].id;
+    // Present, non-null, and ONE MILLISECOND from `synced_at`. Everything else
+    // matches the live and stored values, so the skew is the only variable.
+    await q(
+      `INSERT INTO report_dropbox_syncs
+         (report_id, synced_revision, synced_layout_version, synced_project_name,
+          synced_at, synced_layout_version_at, synced_project_name_at, updated_at)
+       VALUES ($1, 1, $2, $3, ${DB_NOW},
+               ${DB_NOW} + interval '1 millisecond', ${DB_NOW}, ${DB_NOW})`,
+      [reportK, BUILD_S, SKEW_LABEL],
+    );
+
+    const skewed = await candidateFor(reportK);
+    check(
+      `matrix: ${SKEW_LABEL} is behind`,
+      skewed !== undefined,
+      "not a candidate, so a present-but-wrong stamp is being read as vouched",
+    );
+    check(
+      `matrix: ${SKEW_LABEL} reports the flag as false`,
+      skewed?.delivery_description_vouched === false,
+      String(skewed?.delivery_description_vouched),
+    );
+
+    await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportK]);
+    await q(`DELETE FROM reports WHERE id = $1`, [reportK]);
+    await q(`DELETE FROM projects WHERE id = $1`, [projectK]);
+  }
+
+  // ---- inertness for a row that has never been delivered.
+  //
+  // Most of the table. The eligibility half must be unchanged, because the
+  // description is null either way; the FLAG is honestly false, because there
+  // is no delivery to vouch for. Both halves asserted, because the second one
+  // reads like a defect until the reason is written down.
+  const projectN = (
+    await q(
+      `INSERT INTO projects (name) VALUES ('Never Delivered') RETURNING id`,
+    )
+  ).rows[0].id;
+  const reportN = (
+    await q(
+      `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+       VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, 'Never Delivered') RETURNING id`,
+      [projectN, BUILD_S],
+    )
+  ).rows[0].id;
+  await q(
+    `INSERT INTO report_dropbox_syncs (report_id, behind_since, updated_at)
+     VALUES ($1, ${DB_NOW}, ${DB_NOW})`,
+    [reportN],
+  );
+  const never = await candidateFor(reportN);
+  check(
+    "a never-delivered report is still a candidate, exactly as before",
+    never !== undefined,
+    "not selected",
+  );
+  check(
+    "and its flag is false, because there is no delivery to vouch for",
+    never?.delivery_description_vouched === false,
+    String(never?.delivery_description_vouched),
+  );
+
+  await q(`DELETE FROM report_dropbox_syncs WHERE report_id IN ($1, $2)`, [
+    reportS,
+    reportN,
+  ]);
+  await q(`DELETE FROM reports WHERE id IN ($1, $2)`, [reportS, reportN]);
+  await q(`DELETE FROM projects WHERE id IN ($1, $2)`, [projectS, projectN]);
+  await q(`DELETE FROM dropbox_active_renderer WHERE id = 1`);
 }
 
 // A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.

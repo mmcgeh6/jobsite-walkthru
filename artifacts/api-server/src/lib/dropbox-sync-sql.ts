@@ -54,14 +54,27 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * IS OUR COPY OF THIS REPORT DIFFERENT FROM THE ONE THE CLIENT HOLDS?
  *
  * The one predicate that decides what reaches the client, in one place, because
- * it appears in three statements: the marking statement's SELECT, that same
- * statement's `ON CONFLICT DO UPDATE ... WHERE`, and `listCandidates`. Three
- * hand written copies of a condition is three chances for one of them to drift,
+ * it is interpolated FOUR times across three statements and one monitor: the
+ * marking statement's SELECT, that same statement's `ON CONFLICT DO UPDATE ...
+ * WHERE`, `listCandidates`, and the queue watchdog's `inScope`. This said
+ * "three statements" until the watchdog was added, which is worth knowing as a
+ * general caution about a count in a comment: the fourth reader arrived without
+ * anything making the sentence false out loud.
+ *
+ * Hand written copies of a condition are chances for one of them to drift,
  * and a copy that drifts LOOSE uploads mid-edit while a copy that drifts TIGHT
  * starves a report silently. It is here rather than in the store for this
  * module's stated reason: `dropbox-sync-sql.test.ts` renders it through the real
  * dialect and pins the text, and nothing in `pnpm run test` can import the
  * store.
+ *
+ * THE SECOND AND THIRD CLAUSES READ THEIR VALUE THROUGH `vouchedText`, so a
+ * description written by a build that could not vouch for it reads as unknown
+ * rather than as current. The first clause is not wrapped, because every build
+ * that has ever run knows `synced_revision` and so it has no unvouchable
+ * population. The fourth is not wrapped, because `declined_layout_version` is a
+ * memo about an offer that was refused rather than a description of the
+ * delivered file, and its writer set differs; see the schema column header.
  *
  * Three independent reasons, and none implies another:
  *
@@ -169,6 +182,122 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * the fragment twice, in its WHERE and in the ON CONFLICT guard, so that
  * statement carries two binds of the same value.
  */
+/**
+ * WAS THIS DESCRIPTION WRITTEN BY A WRITER THAT KNEW THE COLUMN EXISTS?
+ *
+ * `recordSuccess` writes a described column, its stamp and `synced_at` in one
+ * statement from one bound `Date`. A build that predates the column omits it
+ * from its UPDATE, so its delivery moves `synced_at` and leaves both the value
+ * and the stamp behind: the two disagree, and the description is not one this
+ * system can vouch for.
+ *
+ * `IS NOT DISTINCT FROM`, and the honest statement of why is narrower than an
+ * earlier version of this paragraph claimed. That version said the OUTPUT is
+ * identical for every row that can exist, and then said the strict form would
+ * re-classify twelve gate fixtures. Both cannot be true: those fixtures are rows
+ * that exist, in the only instrument that executes this SQL.
+ *
+ * What is actually true. The two spellings differ only when `synced_at` is NULL.
+ * In PRODUCTION no such row carries a description, because the delivery writer
+ * writes both or neither, so the CASE yields NULL either way and the output is
+ * identical. In the GATE twelve fixtures do carry a description with no
+ * `synced_at`, including the one that sets up the EMPTY QUEUE and then asserts
+ * it is empty, and under the strict form those stop testing their own subject.
+ *
+ * So the reason for the loose spelling here is that the strict form buys nothing
+ * on any reachable row and would rewrite what the executable instrument tests.
+ * That is a fixture argument, and it is stated as one rather than dressed up as
+ * a semantics argument.
+ *
+ * The delivery requirement belongs on the FLAG instead, where it is honest and
+ * free: see `deliveryDescriptionVouched`.
+ *
+ * TWO SEPARATE STAMPS, NOT ONE SHARED. A shared stamp launders the next column
+ * added on this pattern, converting an unvouched value into a vouched one. The
+ * schema column headers carry the worked example.
+ *
+ * ACCEPTED AND NOT ENGINEERED AGAINST: this identifies a writer by the instant
+ * of its write, so two deliveries of one report landing on the same millisecond
+ * would defeat it. The sweeper delivers at most one report per thirty second
+ * tick, so two deliveries of the SAME row are at least a tick apart and the
+ * collision needs the process clock to return an identical millisecond across
+ * that gap. Stated as a probabilistic bound rather than claimed as an invariant,
+ * because an earlier draft claimed the latter.
+ */
+export const describedBySameWriter = (
+  syncAlias: ReturnType<typeof sql.raw>,
+  stampColumn: ReturnType<typeof sql.raw>,
+) =>
+  sql`(${syncAlias}.${stampColumn} IS NOT DISTINCT FROM ${syncAlias}.synced_at)`;
+
+/**
+ * A described column's value, or NULL when nothing can vouch for it.
+ *
+ * NULL already means "unknown" to every consumer of these columns, so nulling an
+ * unvouchable value needs no new vocabulary downstream.
+ *
+ * ONLY EVER APPLIED TO `synced_layout_version` AND `synced_project_name`. That
+ * set is pinned by a source rule, deliberately: the rule this expresses fits a
+ * column written ONLY alongside a delivery, and `declined_layout_version` is
+ * written by `recordRendererDecline` without one. Passing it here builds a
+ * re-offer loop that renders every thirty seconds for ever.
+ *
+ * NOT SARGABLE, and neither was the comparison before it: `IS DISTINCT FROM`
+ * against another column already prevented an index scan, so nothing is lost.
+ * Noted because it is cheap now and expensive to rediscover.
+ */
+export const vouchedText = (
+  syncAlias: ReturnType<typeof sql.raw>,
+  valueColumn: ReturnType<typeof sql.raw>,
+  stampColumn: ReturnType<typeof sql.raw>,
+) =>
+  sql`(CASE WHEN ${describedBySameWriter(syncAlias, stampColumn)} THEN ${syncAlias}.${valueColumn} END)`;
+
+/**
+ * IS THIS ROW'S WHOLE DELIVERY DESCRIPTION ONE THIS SYSTEM CAN VOUCH FOR?
+ *
+ * Selected onto the candidate row and required by the runner's settle branch.
+ * The runner needs this as an EXPLICIT term rather than inferring it from a
+ * nulled value: nulling launders "deliberately suppressed" into "unknown", and
+ * the correctness of the whole mechanism then rests on an implicit agreement
+ * between the predicate, the SELECT, the row mapper and the runner's equality
+ * structure, which no single instrument can see. As a named boolean it is one
+ * term, one test and one mutant.
+ *
+ * TOTAL, never NULL, and that is asserted rather than assumed. `IS NOT NULL` is
+ * two-valued and `IS NOT DISTINCT FROM` is two-valued, so the conjunction cannot
+ * yield NULL. The strict spelling of the halves would: `stamp IS NOT NULL AND
+ * stamp = synced_at` is NULL when `synced_at` is NULL, which reaches the mapper
+ * as a null boolean and takes the whole candidate batch down.
+ *
+ * `synced_at IS NOT NULL` is the half that is NOT in the CASE above. A row that
+ * has never been delivered has no description to vouch for, so the flag is
+ * false, which is honest and costs nothing: the settle branch it guards already
+ * fails such a row on the revision comparison.
+ */
+/**
+ * The output alias of that expression, as ONE constant.
+ *
+ * The seam it closes: the statement names this column and the row mapper reads
+ * it back by key, in two different files. Written as two independent string
+ * literals, nothing in the repository asserts they are the same string, and the
+ * two instruments that could notice are on opposite sides of it. The gate
+ * executes the SQL and never runs the mapper, because the mapper is TypeScript
+ * and the gate is a plain script with no loader; the runner tests set the field
+ * by hand and never see the statement.
+ *
+ * So a rename on one side alone reaches production, where the mapper finds no
+ * such key, throws on the first candidate batch, and the sweeper stops
+ * delivering. One constant read by both ends makes that a compile error.
+ */
+export const DELIVERY_DESCRIPTION_VOUCHED = "delivery_description_vouched";
+
+export const deliveryDescriptionVouched = (
+  syncAlias: ReturnType<typeof sql.raw>,
+) => sql`(${syncAlias}.synced_at IS NOT NULL
+    AND ${describedBySameWriter(syncAlias, sql.raw("synced_layout_version_at"))}
+    AND ${describedBySameWriter(syncAlias, sql.raw("synced_project_name_at"))})`;
+
 export const reportIsBehind = (
   syncAlias: ReturnType<typeof sql.raw>,
   reportAlias: ReturnType<typeof sql.raw>,
@@ -177,8 +306,8 @@ export const reportIsBehind = (
   processLayoutVersion: string,
 ) => sql`(
        coalesce(${syncAlias}.synced_revision, -1) <> ${reportAlias}.revision
-    OR ${syncAlias}.synced_layout_version IS DISTINCT FROM ${reportAlias}.pdf_layout_version
-    OR ${syncAlias}.synced_project_name IS DISTINCT FROM ${projectAlias}.name
+    OR ${vouchedText(syncAlias, sql.raw("synced_layout_version"), sql.raw("synced_layout_version_at"))} IS DISTINCT FROM ${reportAlias}.pdf_layout_version
+    OR ${vouchedText(syncAlias, sql.raw("synced_project_name"), sql.raw("synced_project_name_at"))} IS DISTINCT FROM ${projectAlias}.name
     OR (${activeAlias}.layout_version = ${processLayoutVersion}
         AND ${reportAlias}.pdf_layout_version IS NOT NULL
         AND ${reportAlias}.pdf_layout_version IS DISTINCT FROM ${activeAlias}.layout_version

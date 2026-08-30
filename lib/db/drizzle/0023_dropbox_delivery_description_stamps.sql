@@ -1,0 +1,81 @@
+-- When a writer that KNEW each described column last wrote it.
+--
+-- `synced_layout_version` (0017) and `synced_project_name` (0018) describe the
+-- file that is in the client's Dropbox right now, and `recordSuccess` is the
+-- only writer of either. A build that PREDATES one of them does not name it in
+-- its UPDATE, so that build's delivery moves `synced_at` and leaves the column
+-- holding the PREVIOUS delivery's answer: the row then states which renderer
+-- drew, and which jobsite name is printed on, a file that is no longer the one
+-- in the client's folder. Both headers name this hole and defer it; this is the
+-- deferred fix.
+--
+-- A description is trustworthy exactly when its stamp equals `synced_at`,
+-- because `recordSuccess` writes value, stamp and `synced_at` in one statement
+-- from one bound timestamp. An older build moves `synced_at` alone, the two
+-- disagree, and the eligibility clause reads the description as unknown, which
+-- it already knows how to do: the report is re-delivered once and then settles.
+--
+-- ONE STAMP PER COLUMN. A single shared stamp was written and reversed, because
+-- it LAUNDERS the next column added on this pattern: the build that adds that
+-- column writes `synced_at` and the shared stamp together, so the row reads
+-- vouched while the new column sits stale. With no stamp at all the new column
+-- reads as unknown and heals. The shared form does not merely fail to protect
+-- it, it converts an unvouched value into a vouched one.
+--
+-- NO BACKFILL, deliberately, and the reasoning is 0017's and 0018's rather than
+-- new. Setting these from `synced_at` would assert that the descriptions
+-- already in the table were written by the writer of their delivery, which is
+-- exactly the claim these columns exist to stop anyone making. It cannot be made
+-- safe by a WHERE clause either: a build between 0017 and 0018 writes the layout
+-- version and leaves a non-null STALE name, so "both descriptions non-null"
+-- passes any such filter while vouching for the stale one. Null reads as not in
+-- sync and heals on the first tick.
+--
+-- MEASURED COST OF THAT CHOICE, against production before merging, the way 0017
+-- and 0018 recorded theirs. Four rows carry a `synced_at` inside the epoch
+-- window, all four are current on every axis, and the sweeper delivers at most
+-- one report per thirty second tick. So this deploy rewrites four files in the
+-- client's folder with byte-identical content over about two minutes, and for
+-- those two minutes the four project managers who own them see a stale-copy
+-- warning that is not true. The cost is linear in the delivered population, so
+-- the count is re-read immediately before merge rather than trusted from here.
+--
+-- NO CHECK CONSTRAINT, and this is a refusal rather than an omission. The
+-- obvious way to make the invariant structural is
+-- `CHECK (synced_layout_version IS NULL OR synced_layout_version_at IS NOT NULL)`.
+-- Migrations run BEFORE the new image goes live, so for the whole deploy window,
+-- and for the entire duration of any rollback, that constraint would make the
+-- OLD image's `recordSuccess` throw and stop delivery to the client completely.
+-- The invariant is held by a source rule instead.
+--
+-- NOT EXTENDED TO `declined_layout_version` (0022), which has the identical hole
+-- and a worse consequence: a stale value equal to the active renderer makes the
+-- proactive clause false for ever, so a general contractor keeps an older
+-- rendering and nothing anywhere says so. It is excluded because its WRITER SET
+-- IS DIFFERENT. `recordRendererDecline` writes it without a delivery, so it
+-- never moves `synced_at`, and under this rule an unvouched row would be
+-- re-offered, decline, keep its unvouched stamp and be re-offered again on the
+-- next tick, for ever. It needs a second mechanism and it has its own card.
+--
+-- A REPAIR RUN BY HAND MUST NULL THE STAMP IT INVALIDATES. An
+-- `UPDATE ... SET synced_layout_version = '...'` leaves the stamp still equal to
+-- `synced_at`, so the changed value stays vouched even though no delivery wrote
+-- it. Nothing can enforce that against SQL typed at a prompt.
+--
+-- ROLLBACK: do nothing. The previous image names these columns nowhere, in its
+-- INSERT column lists, its SELECT lists or its drizzle schema object, so rolling
+-- the image back leaves a working system carrying two columns nobody reads.
+--
+-- DO NOT DROP THEM AS PART OF AN IMAGE ROLLBACK, for the reason 0017 and 0018
+-- both spell out: the ledger row survives a DROP and drizzle picks migrations by
+-- the journal timestamp rather than by hash, so this file sits at the high-water
+-- mark and will never be offered again. With the columns gone and the newer
+-- image live, the candidate query names them and the success writer sets them,
+-- so every sweeper tick throws and no report reaches the client. Recovery would
+-- be a new migration or hand-written SQL against production.
+--
+-- EXPAND-SAFE across the deploy window. The old image names these columns
+-- nowhere, so its uploads leave them null, which the new image reads as "cannot
+-- vouch for this" and corrects on the first tick.
+ALTER TABLE "report_dropbox_syncs" ADD COLUMN "synced_layout_version_at" timestamp;--> statement-breakpoint
+ALTER TABLE "report_dropbox_syncs" ADD COLUMN "synced_project_name_at" timestamp;
