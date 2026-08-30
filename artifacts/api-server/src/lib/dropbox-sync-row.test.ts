@@ -229,8 +229,15 @@ describe("mapCandidateRow", () => {
     // `Boolean(undefined)`, `undefined as boolean` and `?? false` all do
     // exactly that.
     const { delivery_description_vouched: _dropped, ...withoutFlag } = row;
+    // The SPECIFIC message, not just the column name. Both refusals in this
+    // converter name the column, so asserting the name alone cannot tell the
+    // dropped-alias guard from the type guard below it, and a battery proved
+    // that: deleting the `undefined` branch left this assertion green because
+    // the type check threw next and said the column name too. The two states
+    // are different faults with different causes, and the message is the only
+    // thing that separates them.
     expect(() => mapCandidateRow(withoutFlag)).toThrow(
-      /delivery_description_vouched/,
+      /delivery_description_vouched was not in the row at all/,
     );
   });
 
@@ -242,7 +249,7 @@ describe("mapCandidateRow", () => {
     // this row, so it fails loudly instead of silently disabling every settle.
     expect(() =>
       mapCandidateRow({ ...row, delivery_description_vouched: null }),
-    ).toThrow(/delivery_description_vouched/);
+    ).toThrow(/delivery_description_vouched should be a boolean, got null/);
   });
 
   it("refuses the truthy junk a coercing mapper would have accepted", () => {

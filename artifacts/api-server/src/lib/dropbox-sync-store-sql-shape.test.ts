@@ -124,9 +124,36 @@ function recordSuccessSetObject(): string {
   throw new Error("unbalanced braces walking recordSuccess's .set object");
 }
 
+/**
+ * The KEYS of that object, as exact identifiers.
+ *
+ * A `toContain` over the raw text is not good enough here and that is MEASURED,
+ * not fastidious. Every described column now has a stamp whose name STARTS WITH
+ * the column's own name, so `syncedProjectNameAt: deliveredAt,` contains the
+ * string `syncedProjectName`. A substring check therefore passes for an object
+ * that has stopped writing the value entirely and writes only its stamp, which
+ * is the worst state this mechanism has: the row reads VOUCHED FOR A STALE
+ * VALUE, which is strictly worse than the defect the stamps were added to fix.
+ *
+ * A mutation battery found exactly that. Deleting the bare `syncedProjectName,`
+ * line left every assertion below green; the matching deletion on the layout
+ * axis was caught only by an unrelated test next door, which is luck rather
+ * than coverage.
+ */
+function recordSuccessSetKeys(): Set<string> {
+  const setObject = recordSuccessSetObject();
+  const keys = new Set<string>();
+  for (const match of setObject.matchAll(
+    /(?:[{,])\s*([A-Za-z_$][\w$]*)\s*(?=[:,}])/g,
+  )) {
+    keys.add(match[1]);
+  }
+  return keys;
+}
+
 describe("what the store records as delivered", () => {
   it("writes every part of the delivered set, not just the ones with a test", () => {
-    const setObject = recordSuccessSetObject();
+    const keys = recordSuccessSetKeys();
 
     // Each of these is a column whose absence is silent: the row simply keeps
     // its previous value, which reads as a truthful record of a delivery that
@@ -146,10 +173,27 @@ describe("what the store records as delivered", () => {
       "syncedProjectNameAt",
     ]) {
       expect(
-        setObject,
+        [...keys].sort(),
         `recordSuccess no longer writes ${column}; the row will keep its old value and the eligibility clause will stay true for ever`,
       ).toContain(column);
     }
+  });
+
+  it("reads the keys as identifiers, so a longer name cannot stand in for a shorter one", () => {
+    // The instrument check for the parser above. If the regex matched nothing,
+    // or matched whole lines, every assertion in this describe would pass by
+    // finding nothing to contradict it.
+    const keys = recordSuccessSetKeys();
+
+    expect(keys.size).toBeGreaterThan(8);
+    expect(keys.has("syncedProjectName")).toBe(true);
+    expect(keys.has("syncedProjectNameAt")).toBe(true);
+    // Both present AND distinct: the pair is what the substring form conflated.
+    expect(keys.has("syncedLayoutVersion")).toBe(true);
+    expect(keys.has("syncedLayoutVersionAt")).toBe(true);
+    // And it is not simply accepting anything it is asked about.
+    expect(keys.has("syncedProjectNameAtAt")).toBe(false);
+    expect(keys.has("deliveredAt")).toBe(false);
   });
 
   it("read the real object, rather than an empty string", () => {
