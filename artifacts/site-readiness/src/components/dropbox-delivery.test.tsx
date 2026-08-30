@@ -41,7 +41,16 @@ import type { FetchStub } from "@/test/utils";
  */
 const VISIBLE_REASON = { selector: "[data-folder-reason]" } as const;
 
-/** The announcement region, which is the half a screen reader hears. */
+/**
+ * The announcement region, which is the half a screen reader hears.
+ *
+ * `toHaveTextContent("")` on it is deliberate and it does discriminate, which
+ * is worth recording because a reviewer read it as vacuous and asked for
+ * `toBeEmptyDOMElement()` instead. Probed against the installed jest-dom v7:
+ * the matcher PASSES on an empty element and FAILS on a non-empty one. It is
+ * not a matcher that accepts anything, so the emptiness assertions here are
+ * real. Left as it is rather than changed on a premise that measured false.
+ */
 const announcement = () =>
   document.querySelector<HTMLElement>('[data-live="dropbox-folder-link"]');
 
@@ -1495,6 +1504,45 @@ describe("DropboxDelivery, the folder link", () => {
       expect(announcement()).toHaveTextContent("");
     });
 
+    /**
+     * THE TRANSITION THE WHOLE FEATURE RESTS ON, and the one the identity
+     * assertion further down does NOT cover.
+     *
+     * That one captures the region after the first failure has already landed,
+     * so it proves the node survives failure to retry to failure. It says
+     * nothing about empty to FIRST failure, which is the announcement a PM
+     * actually gets. Keying the region on whether the lookup has failed would
+     * remount it already populated exactly there, killing the first
+     * announcement, and every other test in this file would stay green.
+     */
+    it("is the same node before the news and after it", async () => {
+      // The FIRST request is held open, so the resolving arm is observable,
+      // and then it is failed. One mount, one query, one real transition.
+      let fail: () => void = () => {
+        throw new Error("the lookup never reached the stub");
+      };
+      stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        return new Promise<Response>((resolve) => {
+          fail = () =>
+            resolve(jsonResponse({ error: "nope" }, { status: 502 }));
+        });
+      });
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      await screen.findByText("Looking up the folder…");
+      const before = announcement();
+      expect(before).toHaveTextContent("");
+
+      fail();
+      await waitFor(() =>
+        expect(announcement()).toHaveTextContent(/could not get a link/i),
+      );
+      // The node that was empty is the node that now carries the reason. A
+      // remount here would have announced nothing.
+      expect(announcement()).toBe(before);
+    });
+
     it("carries the reason, with a lead-in, once the lookup fails", async () => {
       stubFetch((url) =>
         url.includes("dropbox-folder-link")
@@ -1643,11 +1691,28 @@ describe("DropboxDelivery, the folder link", () => {
      * Deleting the `folderFailure !== undefined` clause turns this red.
      */
     it("does not claim a retry when a remount refetches on its own", async () => {
-      stubFetch((url) =>
-        url.includes("dropbox-folder-link")
-          ? jsonResponse({ error: "nope" }, { status: 502 })
-          : jsonResponse({}),
-      );
+      // THE SECOND LOOKUP IS HELD OPEN, and that is what makes this a reliable
+      // test rather than a lucky one. The commit under test is the first one
+      // after the remount, where the error has been optimistically cleared and
+      // no reason is known yet. If the refetch is allowed to settle, the panel
+      // is back in its ordinary failed state by the time anything is read, and
+      // whether the assertion lands inside the in-flight window is left to how
+      // `waitFor` happens to poll. Measured: the mutation IS caught that way
+      // today, which is worse than it sounds, because a kill that depends on
+      // timing is a kill that stops happening on a slower machine.
+      let release: () => void = () => {
+        throw new Error("the remount refetch never reached the stub");
+      };
+      let calls = 0;
+      const fetchStub = stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        calls += 1;
+        const answer = () => jsonResponse({ error: "nope" }, { status: 502 });
+        if (calls === 1) return answer();
+        return new Promise<Response>((resolve) => {
+          release = () => resolve(answer());
+        });
+      });
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
       });
@@ -1656,12 +1721,28 @@ describe("DropboxDelivery, the folder link", () => {
         client,
       );
       await screen.findByRole("button", { name: /retry/i });
+      expect(linkCalls(fetchStub)).toHaveLength(1);
       first.unmount();
 
       renderWithClient(<DropboxDelivery report={delivered()} />, client);
-      // Read on the FIRST commit after the remount, before the refetch settles.
+      // THE REFETCH HAS TO ACTUALLY HAPPEN, or this proves nothing. A failed
+      // query holds no data and is therefore always stale, so it is loaded
+      // again on mount and the error is optimistically cleared while the error
+      // count survives. That is the state under test. Without this assertion,
+      // turning the refetch off would satisfy the one below by removing the
+      // situation rather than by handling it.
+      await waitFor(() => expect(linkCalls(fetchStub)).toHaveLength(2));
+      // Read WHILE the refetch is open, which is the only commit where the
+      // error is cleared, the error count survives and no reason is known.
+      // Nobody pressed anything, so nothing may say they did.
       expect(announcement()).not.toHaveTextContent(
         /trying the jobsite folder/i,
+      );
+      release();
+      // And once it settles it says the reason, so the silence above was the
+      // guard doing its job rather than the region being broken outright.
+      await waitFor(() =>
+        expect(announcement()).toHaveTextContent(/could not get a link/i),
       );
     });
 
@@ -1722,6 +1803,21 @@ describe("DropboxDelivery, the folder link", () => {
       // The visible half stopped claiming to announce. Two polite regions
       // carrying the same sentence is the double-read this split avoids.
       expect(visible.closest("[aria-live]")).toBeNull();
+      // AND THE OTHER HALF POSITIVELY IS ONE. Asserting only the negative above
+      // left the whole feature unguarded: deleting `aria-live` from the region
+      // is the difference between announcing and not announcing anything at
+      // all, and it passed the entire file. A mutation battery is what caught
+      // that, which is the argument for running one.
+      expect(announcement()).toHaveAttribute("aria-live", "polite");
+      // Hidden, or it is a duplicate sentence on screen rather than an
+      // announcement.
+      expect(announcement()).toHaveClass("sr-only");
+      // BEFORE the row, so a linear reader meets the lead-in as an
+      // introduction rather than as an echo of a sentence already read.
+      expect(
+        announcement()!.compareDocumentPosition(visible) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
       // And it is still what the control describes itself with, which is the
       // job it was actually doing.
       expect(visible.id).toBe(retry.getAttribute("aria-describedby"));

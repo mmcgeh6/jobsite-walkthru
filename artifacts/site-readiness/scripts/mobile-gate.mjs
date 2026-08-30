@@ -545,6 +545,17 @@ const DROPBOX_SYNC_QUEUED = {
  * exercise the same rendering, and the `&` is the character most likely to
  * expose an escaping mistake.
  */
+/**
+ * The two halves of the folder-link failure, addressed by handle.
+ *
+ * They carry the same sentence on purpose: one is read at focus as the Retry's
+ * description, the other is announced. Every lookup here has to say which, or
+ * it matches both and throws.
+ */
+const VISIBLE_REASON = "[data-folder-reason]";
+const ANNOUNCEMENT = '[data-live="dropbox-folder-link"]';
+const FOLDER_RETRY = "[data-dropbox-folder-retry]";
+
 const DROPBOX_FOLDER_URL =
   "https://www.dropbox.com/scl/fo/2bwfz31jyag6zaw/AIfZMo9qVNjHPXi7FVY6oLA?rlkey=a34wbotzifpwolv1p1cbwa7oi&dl=0";
 
@@ -2718,15 +2729,63 @@ check(
     failFolderLink = { status: shape.status, body: shape.body };
     openDeliberateWindow(shape.status);
     await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+    // BY HANDLE, NOT BY WORDS, and this is not a style preference. The failure
+    // sentence is deliberately on screen twice since the row began announcing
+    // itself: once here and once in the permanently mounted region a screen
+    // reader hears. `getByText` matches both, which is a strict-mode violation,
+    // and the `.catch(() => null)` below turns that into "not found" rather
+    // than into a failure anyone can read. Worse, the wait above would stop
+    // waiting for this arm to paint at all, and every geometric reading after
+    // it would be taken against a row that may still be resolving.
     await page
-      .getByText(shape.sentence)
+      .locator(VISIBLE_REASON)
       .waitFor({ state: "visible", timeout: 5000 })
       .catch(() => {});
     const failed = await readPanel();
     const reason = await page
-      .getByText(shape.sentence)
+      .locator(VISIBLE_REASON)
       .boundingBox()
       .catch(() => null);
+    // The words are still checked, just separately from the geometry, so
+    // moving to a handle did not quietly stop asserting what it says.
+    const reasonText = await page
+      .locator(VISIBLE_REASON)
+      .textContent()
+      .catch(() => null);
+    check(
+      `${shape.label}: the visible reason says what this failure means`,
+      Boolean(reasonText && shape.sentence.test(reasonText)),
+      reasonText ? `("${reasonText.trim().slice(0, 60)}")` : "(not found)",
+    );
+
+    // WHAT A SCREEN READER IS TOLD, in the arm where it is told anything at
+    // all. COUNTED rather than read off a null box: a null comes back for an
+    // absent element, a present-but-unlaid-out one, and a selector that matched
+    // more than one and threw, and an assertion on null goes green for all
+    // three. A count separates absence from a failure to measure.
+    const regionCount = await page.locator(ANNOUNCEMENT).count();
+    const regionText =
+      (await page
+        .locator(ANNOUNCEMENT)
+        .first()
+        .textContent()
+        .catch(() => null)) ?? "";
+    // THE ATTRIBUTE, NOT ONLY THE TEXT. An earlier version of this check
+    // counted the element and read its words, which a plain paragraph
+    // satisfies: deleting `aria-live` left it green while nothing was
+    // announced at all. "Announced" has to mean the thing that announces.
+    const regionLive = await page
+      .locator(ANNOUNCEMENT)
+      .first()
+      .getAttribute("aria-live")
+      .catch(() => null);
+    check(
+      `${shape.label}: the failure is announced, not only described at focus`,
+      regionCount === 1 &&
+        regionLive === "polite" &&
+        shape.sentence.test(regionText),
+      `(${regionCount} region(s), aria-live=${regionLive ?? "MISSING"}, "${regionText.trim().slice(0, 60)}")`,
+    );
 
     check(
       `${shape.label}: the panel above the row did not move, so the two readings compare`,
@@ -2754,6 +2813,25 @@ check(
     );
 
     if (shape.expectRetry) {
+      // AND IT IS STILL A FULL-WIDTH BAR, which is the half of this row's
+      // appearance that did NOT change and is load-bearing for everything
+      // above. Narrowing it was considered and measured out: the label morphs
+      // from Retry to Retrying… and the base string's icon sizing outranks the
+      // spinner's own, so a content-width control would roughly double under
+      // the finger that just pressed it. Fill is what tells it apart from Send
+      // again; width is what keeps it still.
+      check(
+        `${shape.label}: the Retry still spans the row, so it cannot resize under a thumb`,
+        Boolean(
+          failed.retry &&
+          resolved.push &&
+          Math.abs(failed.retry.width - resolved.push.width) < 2,
+        ),
+        failed.retry && resolved.push
+          ? `(retry ${failed.retry.width.toFixed(0)}px, send again ${resolved.push.width.toFixed(0)}px)`
+          : "(not found)",
+      );
+
       check(
         `${shape.label}: the Retry is a full-size target that fits the width`,
         Boolean(
@@ -2795,6 +2873,11 @@ check(
       const retryCount = await page
         .getByRole("button", { name: /^retry$/i })
         .count();
+      // THE ARM THE ANNOUNCEMENT MATTERS MOST IN. No Retry means no
+      // `aria-describedby`, so before the region existed this reason reached a
+      // screen reader through nothing at all, permanently, with no control to
+      // discover. The generic check above already asserts it; this records why
+      // this shape is the one that proves the feature rather than decorates it.
       check(
         `${shape.label}: offers no control at all, so nothing can move under a thumb`,
         retryCount === 0,
@@ -2916,6 +2999,69 @@ check(
     return { ...box, y: box.y + scrollY };
   };
   const pressedBox = await docBox(pressed);
+
+  // THE CONTRAST OF THE THING THAT CHANGED, measured here rather than in the
+  // shape loop above because it has to SCROLL and every reading in that loop
+  // asserts the page is still at the top. This block already works in document
+  // coordinates for exactly that reason, so a scroll costs nothing here.
+  //
+  // Why it is worth a check at all: this control used to be the outline
+  // variant, which paints no fill, so its label sat on whatever colour the
+  // panel behind it happened to be. It is filled now precisely so its
+  // legibility stops depending on that, and a filled variant is only worth
+  // having if the label clears the floor against its own ground. Nothing in
+  // the unit tests can see a painted pixel.
+  //
+  // By its own handle rather than by the name "Retry", which this file already
+  // records as unsafe page-wide: a second Retry on this page threw a
+  // strict-mode violation once, and a throw reads as "not measured" rather
+  // than as a failure.
+  await page
+    .locator(FOLDER_RETRY)
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  const retryContrast = await paintedTextContrast(page, FOLDER_RETRY).catch(
+    () => null,
+  );
+  check(
+    "the filled Retry's label clears the floor on its own fill",
+    retryContrast !== null && retryContrast >= LABEL_FLOOR,
+    retryContrast === null
+      ? "(not measured)"
+      : `contrast ${retryContrast.toFixed(3)} (floor ${LABEL_FLOOR})`,
+  );
+  // THE FILL ITSELF, which the contrast reading above does NOT prove. That
+  // reading measures a label against whatever ground it happens to sit on, and
+  // the OUTLINE variant this card replaced puts dark text on the pale panel,
+  // which clears the same floor comfortably. So the contrast check on its own
+  // would report green on the exact regression it was added for. What actually
+  // separates these two controls is that one paints a ground and the other
+  // does not, so that is what gets measured.
+  const paints = await page.evaluate(
+    ([retrySel, pushSel]) => {
+      const read = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? getComputedStyle(el).backgroundColor : null;
+      };
+      return { retry: read(retrySel), push: read(pushSel) };
+    },
+    [FOLDER_RETRY, "[data-dropbox-push]"],
+  );
+  const unpainted = (c) =>
+    c === null || c === "transparent" || /rgba\(0,\s*0,\s*0,\s*0\)/.test(c);
+  check(
+    "the Retry paints its own ground, and the delivery control does not",
+    Boolean(
+      paints.retry &&
+      paints.push &&
+      !unpainted(paints.retry) &&
+      paints.retry !== paints.push,
+    ),
+    `(retry ${paints.retry ?? "not found"}, send again ${paints.push ?? "not found"})`,
+  );
+
+  await page.evaluate(() => window.scrollTo(0, 0));
+
   failFolderLink = false;
   await pressed.click().catch(() => {});
   const recovered = page.getByRole("link", {
