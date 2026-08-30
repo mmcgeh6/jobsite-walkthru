@@ -67,3 +67,7 @@ artifacts/site-readiness/src/components/ui
 # this creates: the root `typecheck` and `build` scripts still cover this
 # package, only formatting is exempt.
 artifacts/mockup-sandbox
+# Generated diagram viewer HTML (docs/architecture): a renderer rewrites it
+# wholesale from the .architecture.json beside it, same reason as the other
+# generator output above. The .json is NOT exempt: it is the hand-edited source.
+docs/architecture/*.architecture.html
