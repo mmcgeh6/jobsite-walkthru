@@ -331,11 +331,34 @@ describe("PATCH /reports/:reportId/project", () => {
     queueMove({ syncedAt: null, retryAfter: null, dropboxPath: "old/x.pdf" });
     await request(app).patch("/5/project").send({ project_id: 9 });
 
-    expect(builderCalls).toContain("tx:delete:report_dropbox_syncs");
-    // eslint-disable-next-line no-console
-    console.log(
-      "TAGS",
-      JSON.stringify(builderCalls.filter((c) => c.includes("dropbox"))),
+    // The delete and its WHERE asserted as an ADJACENT PAIR, never as two
+    // memberships. `toContain` twice passes for a delete carrying no WHERE at
+    // all, because the lock read three lines above filtered the same table and
+    // left its own where-tag in the list. A delete with no WHERE empties the
+    // delivery table for every report in the product, so this is the assertion
+    // that has to be exact.
+    const at = builderCalls.indexOf("tx:delete:report_dropbox_syncs");
+    expect(at).toBeGreaterThan(-1);
+    expect(builderCalls[at + 1]).toBe(
+      "tx:where:report_dropbox_syncs.reportId = 5",
+    );
+  });
+
+  it("re-parents this report's upload rows, and only the stamped ones", async () => {
+    queueMove(null);
+    await request(app).patch("/5/project").send({ project_id: 9 });
+
+    // Same adjacency argument as the delete above, and the same blast radius:
+    // an update with no WHERE re-parents every upload row in the database to
+    // one jobsite. The `is not null` term is load bearing too, and invisible to
+    // any assertion that only checks the update happened: a report generated
+    // through new_project_name carries a null project_id and the typed name
+    // instead, and the schema says exactly one of the two holds the jobsite.
+    const at = builderCalls.indexOf("tx:update:report_jobs");
+    expect(at).toBeGreaterThan(-1);
+    expect(builderCalls[at + 1]).toBe("tx:set");
+    expect(builderCalls[at + 2]).toBe(
+      "tx:where:(report_jobs.reportId = 5 and report_jobs.projectId is not null)",
     );
   });
 
