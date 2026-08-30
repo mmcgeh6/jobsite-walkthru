@@ -2057,15 +2057,38 @@ function streamHandle(
   res: Response,
   handle: FileHandle,
   filePath: string,
+  message = "Failed to serve frame",
 ): void {
+  // THE RESPONSE MAY ALREADY BE GONE, and this is the first thing to check
+  // rather than a defensive nicety. The listener below is attached AFTER the
+  // caller's awaits, so a client that disconnected during them has already
+  // fired `close` and nothing will ever run it. `pipe` into a destroyed
+  // writable then leaves the source paused and undestroyed, and the descriptor
+  // stays open until the garbage collector takes it, which Node warns about and
+  // has announced it will eventually make an error.
+  //
+  // Measured on a real server aborting during the pre-open await: thirty
+  // aborted requests held twelve descriptors on one file at once, all of them
+  // reclaimed only by a forced GC. The window is the whole of the caller's
+  // work, which for the PDF route is a database read plus a possible pdfkit
+  // render, and an aborted download of a multi-megabyte deliverable on a
+  // jobsite cellular connection is the ordinary case rather than the
+  // adversarial one.
+  //
+  // All four callers get this, not just the one whose card found it.
+  if (res.closed || res.destroyed) {
+    void handle.close().catch(() => {});
+    return;
+  }
+
   const stream = handle.createReadStream({ autoClose: true });
   stream.on("error", (err) => {
-    req.log.error({ err, filePath }, "Failed to serve frame");
+    req.log.error({ err, filePath }, message);
     if (res.headersSent) {
       res.destroy();
       return;
     }
-    res.status(500).json({ error: "Failed to serve frame" });
+    res.status(500).json({ error: message });
   });
   // DESTROYED WHEN THE RESPONSE CLOSES, and `pipe` does not do this for you.
   // It unpipes on close and leaves the source paused, so a descriptor this
@@ -2073,6 +2096,13 @@ function streamHandle(
   // thumbnails cancelling as a strip scrolls, on a connection that drops, is
   // the ordinary case rather than the adversarial one, and the ceiling is
   // EMFILE for the whole process.
+  //
+  // A SECOND CHECK HERE WOULD BE DEAD CODE, and it was written before being
+  // measured. `createReadStream` and `pipe` are two synchronous statements with
+  // no await between them, so the loop cannot run a `close` handler in that
+  // gap: re-checking `res.destroyed` on this line survives every test in the
+  // suite because nothing can reach it. The guard that matters is at the top of
+  // this function, where the caller's awaits really have let close fire.
   res.on("close", () => stream.destroy());
   stream.pipe(res);
 }
@@ -2714,14 +2744,73 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       return;
     }
 
-    const downloadName = pdfDownloadFilename(row.id, row.projectName);
+    // OPENED BEFORE A SINGLE HEADER IS SET, and the order is the assertion.
+    // Setting the PDF content type first and discovering the refusal second
+    // answers 404 with `Content-Type: application/pdf` on it, which is a
+    // response that lies about what it carries. A test asserts the header on
+    // the refusal rather than the body, because the body is identical either
+    // way.
+    //
+    // `openRegularFile` rather than opening by name, for three separate
+    // reasons, and only the first is this card's:
+    //
+    //  1. O_NOFOLLOW refuses a symlinked final component at OPEN time. The
+    //     containment check in ensure-fresh-pdf and this open are still two
+    //     calls, so the check alone leaves a window; this closes the final
+    //     component of it. What stays open is a link swapped into an
+    //     intermediate directory between the two, which open-regular-file.ts
+    //     documents and accepts.
+    //  2. It hands back the DESCRIPTOR. The orphan sweep runs in this same
+    //     process on its own hour and can unlink a PDF mid-response; streaming
+    //     from a descriptor already held finishes the transfer instead of
+    //     erroring on an entirely ordinary race.
+    //  3. `streamHandle` destroys the stream when the response closes.
+    //     `streamFile`'s `pipe` does not, so an aborted download of a
+    //     multi-megabyte deliverable, which is what a jobsite cellular
+    //     connection produces, left the source paused until garbage collection
+    //     with the descriptor open. The ceiling on that was EMFILE for the
+    //     whole process.
+    const opened = await openRegularFile(pdfPath);
+    if (!opened.ok) {
+      // Logged at error even for `missing`, and that is the difference from
+      // the frame routes, which fold this into a silent 404. Those serve a
+      // path read straight from a row. This one has just been through a guard
+      // that said the file is a plain file inside the PDF directory, so
+      // reaching here at all means it stopped being one in between.
+      req.log.error(
+        { pdfPath, reason: opened.reason },
+        "refusing to serve a report PDF the guard had just accepted",
+      );
+      res.status(404).json({ error: "PDF not found" });
+      return;
+    }
 
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${downloadName}"`,
-    );
-    streamFile(req, res, pdfPath, "Failed to serve PDF");
+    // From here the descriptor is owned by this block until `streamHandle`
+    // takes it, and everything in between has to hand it back on the way out.
+    // Nothing here can throw today: `slugifyProjectName` strips the name to
+    // `[a-zA-Z0-9-_ ]`, so `setHeader` cannot raise ERR_INVALID_CHAR. That is a
+    // property of a function two modules away rather than of this one, and the
+    // catch below would answer 500 with the descriptor still open.
+    try {
+      const downloadName = pdfDownloadFilename(row.id, row.projectName);
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${downloadName}"`,
+      );
+      // Free here and not before: the size comes from the `fstat` the open
+      // already did, on the descriptor being served, so it cannot disagree with
+      // the bytes. Without it a multi-megabyte deliverable goes out chunked,
+      // which means no progress in the browser and a connection dropped
+      // mid-transfer that looks exactly like a complete file. The frame route
+      // above already does this.
+      res.setHeader("Content-Length", String(opened.size));
+    } catch (err) {
+      await opened.handle.close().catch(() => {});
+      throw err;
+    }
+    streamHandle(req, res, opened.handle, pdfPath, "Failed to serve PDF");
   } catch (err) {
     req.log.error({ err }, "Failed to serve PDF");
     res.status(500).json({ error: "Failed to serve PDF" });

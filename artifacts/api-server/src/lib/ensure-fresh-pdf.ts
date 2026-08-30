@@ -8,6 +8,7 @@ import { loadReportDocument } from "./report-document";
 import { pdfStorageFilename } from "./report-filenames";
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 import { PDFS_DIR } from "./storage-paths";
+import { containedIn } from "./report-artifacts";
 import { logger } from "./logger";
 
 /**
@@ -44,7 +45,7 @@ import { logger } from "./logger";
  * `regenerate` renames the file and updates the row in two separate awaits. The
  * two orderings are independent, so with builds X and Y both rendering one
  * report: X renames, Y renames, Y updates, X updates. Disk holds Y's bytes, the
- * row claims X's digest. If X is the build that survives the deploy, `isFresh`
+ * row claims X's digest. If X is the build that survives the deploy, the freshness check
  * reads its own digest and never rebuilds.
  *
  * An earlier version of this comment claimed two column-aware builds could not
@@ -250,9 +251,9 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
  * render has happened at all; pdfRevision matching revision says the content
  * has not changed since; pdfLayoutVersion matching says the renderer has not
  * changed since; pdfProjectName matching says the JOBSITE NAME has not changed
- * since; and existsSync says the file survived, which it has not when a
- * report was created before the mounted disk existed or someone cleaned up by
- * hand.
+ * since; and the servability check says the file survived AND is a plain file
+ * inside the PDF directory, which it has not when a report was created before
+ * the mounted disk existed or someone cleaned up by hand.
  *
  * The name is a fourth axis because it is the one value on the deliverable that
  * this row does not own. It lives on `projects`, is joined in above, is drawn
@@ -280,16 +281,29 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
  * the old image during a deploy window is null, and both mean the same thing:
  * built by a renderer this process cannot vouch for. Rebuilding is the only
  * answer to that, and it costs one render.
+ *
+ * THE FIFTH CONDITION LEFT THIS PREDICATE and is now asked separately, at the
+ * two call sites, as `await servableStoredFile(...)`. The four above are pure
+ * comparisons between columns this function was handed; the fifth is a question
+ * for the filesystem, and it stopped being answerable synchronously when it
+ * grew from one `existsSync` into real containment. Both call sites were
+ * already async, so the split costs two lines each and buys the whole check off
+ * the event loop.
+ *
+ * It stays a TYPE GUARD rather than a boolean, and the honest reason is
+ * narrower than the one written here first. Nothing consumes the narrowing:
+ * both call sites hand `state.pdfPath` straight to a function that accepts
+ * null. It is a guard so that a future caller which does something else with
+ * the path gets `string` rather than `string | null`, and it costs nothing.
  */
-function isFresh(state: ReportPdfState): state is ReportPdfState & {
+function isFreshRow(state: ReportPdfState): state is ReportPdfState & {
   pdfPath: string;
 } {
   return (
     state.pdfPath !== null &&
     state.pdfRevision === state.revision &&
     state.pdfLayoutVersion === PDF_LAYOUT_VERSION &&
-    state.pdfProjectName === state.projectName &&
-    servableStoredFile(state.pdfPath) !== null
+    state.pdfProjectName === state.projectName
   );
 }
 
@@ -307,19 +321,48 @@ function isFresh(state: ReportPdfState): state is ReportPdfState & {
  * two modules away, not of this one. The next writer of that column (a data
  * import, a backfill, the Dropbox sync in Epic 6) inherits the guarantee only
  * if something here checks. Raised by the security review.
+ *
+ * IT ASKS THE FILESYSTEM NOW, and the version that compared strings was not
+ * enough. `path.resolve` normalises `..` and never leaves the process, so a
+ * link at an intermediate component passed it while `rename` followed that link
+ * and landed the render outside the tree. Measured, both directions: `rename`
+ * through a symlinked PARENT writes outside; `rename` onto a symlinked TARGET
+ * replaces the link rather than following it, which is why the final component
+ * needs no equivalent guard here and why a linked stored path repairs itself on
+ * the next render.
+ *
+ * `absent` throws like the rest. On this side the parent is the directory the
+ * rename is about to land in, so a parent that cannot be resolved is a write
+ * that was going to fail anyway, and failing here names the reason.
  */
-function isInsidePdfsDir(candidate: string): boolean {
-  const resolved = path.resolve(candidate);
-  const root = path.resolve(PDFS_DIR);
-  return resolved !== root && resolved.startsWith(root + path.sep);
-}
-
-function assertInsidePdfsDir(candidate: string): void {
-  if (!isInsidePdfsDir(candidate)) {
+async function assertInsidePdfsDir(candidate: string): Promise<void> {
+  const contained = await containedIn(PDFS_DIR, candidate);
+  if (contained.kind !== "inside") {
     throw new Error(
       `refusing to write a report PDF outside ${path.resolve(PDFS_DIR)}`,
     );
   }
+}
+
+/** Why a stored path was refused. For the log; every caller gets null. */
+type StoredFileRefusal =
+  | "outside-pdfs-dir"
+  | "resolves-elsewhere"
+  | "symbolic-link"
+  | "not-a-regular-file"
+  | "unreadable"
+  | "pdfs-dir-unresolvable";
+
+function refuseStoredFile(
+  pdfPath: string,
+  reason: StoredFileRefusal,
+  err?: unknown,
+): null {
+  logger.error(
+    { storedPath: pdfPath, pdfsDir: path.resolve(PDFS_DIR), reason, err },
+    "refusing to serve a stored report PDF that is not a plain file inside the PDF directory",
+  );
+  return null;
 }
 
 /**
@@ -334,24 +377,127 @@ function assertInsidePdfsDir(candidate: string): void {
  *
  * Nothing can produce such a row today. This is for the next writer of the
  * column, which is the same audience assertInsidePdfsDir was added for.
+ *
+ * TWO QUESTIONS, AND NEITHER ANSWERS THE OTHER. `containedIn` asks whether the
+ * path really sits in the tree, walking the parent chain; it deliberately never
+ * inspects the final component, because its first caller is about to unlink
+ * something that may already be gone. The `lstat` here asks what the final
+ * component IS. Reusing the shipped helper rather than writing a second one is
+ * not tidiness: its position comparison is what refuses a link that stays
+ * INSIDE the tree, and a hand-rolled parent check misses that shape completely.
+ * Measured, with `<pdfs>/alias` pointing at `<pdfs>`: the parent resolves into
+ * the root and `lstat` reports an ordinary regular file, so report 5's row
+ * hands out report 9's bytes and every check but that one passes it.
+ *
+ * IT NEVER THROWS, and that is load-bearing rather than defensive. `existsSync`
+ * swallowed every errno; `realpath` and `lstat` do not. Four of the six call
+ * sites sit outside any try, and one of them is the LAST EXPRESSION of the
+ * catch block whose whole stated purpose is that a download never fails for
+ * content reasons. A propagated EACCES there would turn that guarantee into a
+ * 500 on a client deliverable. So every errno is mapped, and the log carries
+ * the reason and the error so an EIO is never read as an attack.
+ *
+ * ENOTDIR IS MISSING, NOT A REFUSAL, matching `openRegularFile` next door and
+ * matching what this function did before: `existsSync` on
+ * `<pdfs>/report-5.pdf/child.pdf` quietly answered false.
+ *
+ * The one case that is louder than before is a PDF directory that cannot be
+ * resolved at all. `containedIn` answers `absent` for ENOENT on EITHER side, so
+ * a lost mount would 404 every download and every delivery while saying
+ * nothing, which is the failure report-artifacts.ts records as silent in the
+ * worst way. It was equally silent through `existsSync`; it costs one syscall
+ * on the missing path to stop being.
+ *
+ * WHICH SHAPES HEAL AND WHICH WEDGE, because they are indistinguishable from
+ * the row and behave oppositely, and an operator reading the refusal line needs
+ * to know whether to go and touch the disk:
+ *
+ *  - A link at the FINAL component heals. The refusal makes the row unfresh,
+ *    the render targets that same path, and `rename` replaces a symlinked
+ *    target rather than following it, so the next download is a real file and
+ *    nothing outside was read or written.
+ *  - A link at an INTERMEDIATE directory wedges. The read refuses, the write
+ *    guard throws, the fallback refuses again, and the orphan sweep will not
+ *    reclaim a non-file either, so nothing but this log line will ever mention
+ *    it.
+ *  - A DIRECTORY at the stored path wedges too, for a different reason:
+ *    `rename` onto one fails, so the repair that saves the first case cannot
+ *    run.
+ *
+ * WHAT IT DOES NOT SEE, stated rather than implied. A HARD link inside the
+ * directory is a second name for an inode, indistinguishable from an ordinary
+ * file to `lstat` and to `fstat` alike, so no path check can refuse one. It is
+ * bounded rather than open: hard links cannot cross a filesystem, so the
+ * reachable set is whatever else lives on the mounted disk, and creating one
+ * needs the same write access to this directory that planting a symlink does.
+ * That is the same residual `open-regular-file.ts` accepts for an intermediate
+ * component swapped between the check and the open.
  */
-function servableStoredFile(pdfPath: string | null): string | null {
+async function servableStoredFile(
+  pdfPath: string | null,
+): Promise<string | null> {
   if (pdfPath === null) return null;
-  if (!isInsidePdfsDir(pdfPath)) {
-    logger.error(
-      { storedPath: pdfPath, pdfsDir: path.resolve(PDFS_DIR) },
-      "refusing to serve a stored report PDF from outside the PDF directory",
+
+  const contained = await containedIn(PDFS_DIR, pdfPath);
+  if (contained.kind === "outside") {
+    // TWO POPULATIONS WEAR THIS ONE ANSWER, and only the log can tell them
+    // apart. `containedIn` returns `outside` for a genuinely foreign path AND
+    // for any non-ENOENT realpath failure on a path that really is inside, so
+    // an EACCES or an EIO under the PDF directory arrives here looking exactly
+    // like `/etc/passwd`. Both are refused, which is right, but calling a disk
+    // fault "outside the PDF directory" sends an operator looking for an
+    // attacker. The lexical test is what separates them, and it needs no
+    // syscall: a path that is not even spelled inside the root was never a
+    // resolution failure.
+    const root = path.resolve(PDFS_DIR);
+    const lexicallyInside = path.resolve(pdfPath).startsWith(root + path.sep);
+    return refuseStoredFile(
+      pdfPath,
+      lexicallyInside ? "unreadable" : "outside-pdfs-dir",
     );
+  }
+  if (contained.kind === "relocated") {
+    return refuseStoredFile(pdfPath, "resolves-elsewhere");
+  }
+  if (contained.kind === "absent") {
+    // The candidate's parent is gone. Ordinarily that is the report's own
+    // directory being cleaned up by hand, which is a missing file and not an
+    // incident. A root that cannot be resolved is infrastructure.
+    try {
+      await fs.promises.realpath(PDFS_DIR);
+    } catch (err) {
+      return refuseStoredFile(pdfPath, "pdfs-dir-unresolvable", err);
+    }
     return null;
   }
-  return fs.existsSync(pdfPath) ? pdfPath : null;
+
+  let entry: fs.Stats;
+  try {
+    entry = await fs.promises.lstat(contained.path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    return refuseStoredFile(pdfPath, "unreadable", err);
+  }
+  if (entry.isSymbolicLink()) {
+    return refuseStoredFile(pdfPath, "symbolic-link");
+  }
+  if (!entry.isFile()) {
+    return refuseStoredFile(pdfPath, "not-a-regular-file");
+  }
+
+  // The LEXICAL path `containedIn` handed back, never the realpathed one. That
+  // module's own docblock is thirty lines on why: the realpathed spelling
+  // matches nothing in the database, and wherever DATA_DIR is a mounted disk
+  // it is a different string from what every row holds.
+  return contained.path;
 }
 
 /**
  * Reports THIS PROCESS has already rendered and then declined to store.
  *
  * WITHOUT THIS, A DECLINE IS UNBOUNDED. The decline deliberately stamps nothing,
- * so `isFresh` keeps answering false, so the next download renders again and
+ * so `isFreshRow` and the servability check keep answering false, so the next download renders again and
  * discards that too. Under the old design that repetition cost one `existsSync`
  * per finding; now it is a whole pdfkit render, measured in this file at 88ms
  * for ten findings and 184ms for twenty-five with photographs, synchronous, on
@@ -423,7 +569,7 @@ async function regenerate(
   const targetPath =
     state.pdfPath ??
     path.join(PDFS_DIR, pdfStorageFilename(reportId, state.projectName));
-  assertInsidePdfsDir(targetPath);
+  await assertInsidePdfsDir(targetPath);
 
   // Answered before the document is even loaded, because the answer cannot have
   // changed. See `declinedRenders`: this build already rendered this exact
@@ -433,7 +579,7 @@ async function regenerate(
   // decline was recorded, the memo is describing a comparison that no longer has
   // a second side, so it is dropped and the render happens for real.
   if (declinedRenders.get(reportId) === declineKey(state)) {
-    const stored = servableStoredFile(state.pdfPath);
+    const stored = await servableStoredFile(state.pdfPath);
     if (stored !== null) return stored;
     declinedRenders.delete(reportId);
   }
@@ -464,12 +610,12 @@ async function regenerate(
   // on the cover of a document going to a general contractor. So a rename must
   // re-render even at the cost of the missing images, exactly as a content edit
   // does, and only a renderer change on its own still declines. Getting this
-  // wrong is not a near miss: `isFresh` would refuse this file for ever while
+  // wrong is not a near miss: the freshness check would refuse this file for ever while
   // this branch refused to replace it, so every download would re-read the
   // document, stat every screenshot and log a warning, permanently, and the
   // report would keep the old name anyway. Card 86bb4p7af.
   //
-  // NULL IS "CANNOT TELL", NOT "CHANGED", and only here. `isFresh` above reads
+  // NULL IS "CANNOT TELL", NOT "CHANGED", and only here. the freshness check above reads
   // null strictly, as "built by a renderer this process cannot vouch for", and
   // rebuilds. This branch must not, because null is what EVERY report in
   // production holds the moment this ships: reading it as a rename would make
@@ -509,11 +655,11 @@ async function regenerate(
   // loop that also answers the health check. What it must NOT do is stand aside
   // for a render that was never going to happen: every exit above this line
   // returns without drawing anything, and the one that matters most is the
-  // cheap `isFresh` path at the top of `ensureFreshPdf`, which is the state the
+  // cheap freshness path at the top of `ensureFreshPdf`, which is the state the
   // Dropbox sweeper finds a report in almost every time it delivers one.
   //
   // ASKED HERE RATHER THAN BY THE CALLER, and that is the whole design. A
-  // caller-side predicate can only be `!isFresh`, which is an upper bound: it
+  // caller-side predicate can only be "not fresh", which is an upper bound: it
   // is also true for a memoized decline, for a waiter on somebody else's
   // render, and for a report whose document will not load, none of which draws
   // anything. It is also read at a different moment from the render it
@@ -554,7 +700,7 @@ async function regenerate(
   // this branch RETURNS the path to a route that will stream it.
   const storedFile =
     outcome.omittedPhotos.length > 0 && contentUnchanged
-      ? servableStoredFile(state.pdfPath)
+      ? await servableStoredFile(state.pdfPath)
       : null;
 
   if (storedFile !== null) {
@@ -641,7 +787,7 @@ async function regenerate(
   // stale and rebuilds on the next request.
   //
   // The RAW value, never `.trim()`. pdf-generator draws the trimmed form, but
-  // `isFresh` compares this against the stored jobsite name, so trimming here
+  // the freshness check compares this against the stored jobsite name, so trimming here
   // would make any name with surrounding whitespace permanently unfresh and put
   // a full render on every single download.
   //
@@ -690,7 +836,10 @@ async function renderOnce(
   // waiting on.
   const current = await readPdfState(reportId);
   if (!current) return null;
-  if (isFresh(current)) return current.pdfPath;
+  if (isFreshRow(current)) {
+    const servable = await servableStoredFile(current.pdfPath);
+    if (servable !== null) return servable;
+  }
 
   try {
     return await regenerate(reportId, current, yieldIfRendering);
@@ -730,7 +879,7 @@ async function renderOnce(
       },
       "could not regenerate report PDF; serving the stale file if one exists",
     );
-    return servableStoredFile(current.pdfPath);
+    return await servableStoredFile(current.pdfPath);
   }
 }
 
@@ -773,11 +922,17 @@ export async function ensureFreshPdf(
     const state = await readPdfState(reportId);
     if (!state) return null;
 
-    // Cheap path first, outside the lock: one query and one stat. Without this,
-    // every download of every report would queue behind any regeneration of the
-    // same report, including the overwhelmingly common case where there is
-    // nothing to regenerate.
-    if (isFresh(state)) return state.pdfPath;
+    // Cheap path first, outside the lock: one query, four column comparisons
+    // and the containment check. Without this, every download of every report
+    // would queue behind any regeneration of the same report, including the
+    // overwhelmingly common case where there is nothing to regenerate.
+    //
+    // It used to be "one query and one stat", and the check that replaced that
+    // stat is why this whole call is off the loop rather than synchronous.
+    if (isFreshRow(state)) {
+      const servable = await servableStoredFile(state.pdfPath);
+      if (servable !== null) return servable;
+    }
 
     const running = inFlight.get(reportId);
     if (running) {
@@ -822,7 +977,7 @@ export async function ensureFreshPdf(
   // labelled with its own revision, which is exactly the case that line exists
   // for.
   const settled = await readPdfState(reportId);
-  const servable = servableStoredFile(settled?.pdfPath ?? null);
+  const servable = await servableStoredFile(settled?.pdfPath ?? null);
   if (servable) {
     logger.warn(
       { reportId, attempts: MAX_RENDER_ATTEMPTS },

@@ -25,7 +25,25 @@ import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
 // this one was waiting", which is the case the double-check inside the lock
 // exists for.
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-pdf-"));
+const realTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-pdf-"));
+
+// DATA_DIR is a SYMLINK to the real directory, for the whole file, copied
+// deliberately from report-artifacts.test.ts rather than invented here.
+//
+// On Render DATA_DIR is a mounted disk. A containment guard that compares a
+// REALPATHED parent against an UNRESOLVED root refuses every legitimate file
+// there, which is a 404 on every download and every Dropbox delivery, and it is
+// invisible against a bare mkdtemp because Linux /tmp has no link in it.
+// Measured: with the root reached through a link, the real parent and the
+// lexical root are different strings and a naive comparison refuses a file that
+// is perfectly fine. Routing the root through a link means every test in this
+// file exercises that shape, so the defect goes red as a whole rather than in
+// one test somebody could delete.
+const tempDir = path.join(
+  path.dirname(realTempDir),
+  `${path.basename(realTempDir)}-link`,
+);
+fs.symlinkSync(realTempDir, tempDir, "dir");
 process.env.DATA_DIR = tempDir;
 
 interface Store {
@@ -208,8 +226,30 @@ function resetModuleState(): void {
   fs.mkdirSync(pdfsDir, { recursive: true });
   for (const entry of fs.readdirSync(pdfsDir)) {
     const full = path.join(pdfsDir, entry);
-    if (fs.statSync(full).isFile()) fs.unlinkSync(full);
+    // lstat and `!isDirectory`, and BOTH halves were wrong before the symlink
+    // fixtures below existed. `statSync` FOLLOWS, so a dangling link makes it
+    // throw and every later test in the file dies in `beforeEach` rather than
+    // in the test that caused it. And `lstat(...).isFile()` is FALSE for a
+    // link, so checking that instead leaves the link in place: the next test's
+    // `writeFileSync(storedPath, ...)` then follows it and writes THROUGH to
+    // whatever it points at, outside this temp directory entirely. Measured,
+    // both.
+    const stat = fs.lstatSync(full);
+    if (!stat.isDirectory()) fs.unlinkSync(full);
+    else fs.rmSync(full, { recursive: true, force: true });
   }
+}
+
+/**
+ * A file OUTSIDE the PDF directory, for a link to point at.
+ *
+ * Inside `realTempDir` rather than somewhere real, so a guard that fails open
+ * damages a fixture instead of a machine.
+ */
+function outsideFile(name: string, contents: string): string {
+  const target = path.join(realTempDir, name);
+  fs.writeFileSync(target, contents);
+  return target;
 }
 
 beforeEach(() => {
@@ -217,6 +257,7 @@ beforeEach(() => {
 });
 
 afterAll(() => {
+  fs.rmSync(realTempDir, { recursive: true, force: true });
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -650,6 +691,398 @@ describe("never writing onto the file someone might be downloading", () => {
     expect(result).toBeNull();
   });
 
+  it("serves an ordinary regular file, which is the control for every refusal below", async () => {
+    // The control has to sit beside the refusals, and it is not a formality.
+    // A guard that refuses EVERYTHING passes every test in the block below and
+    // 404s every download in production. report-artifacts.ts records that exact
+    // failure as "silent in the worst way", and with DATA_DIR routed through a
+    // symlink for this whole file, this is the assertion that catches it.
+    fs.writeFileSync(storedPath, "%PDF ordinary");
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+
+    expect(await ensureFreshPdf(5)).toBe(storedPath);
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stored path that is a symbolic link, and repairs it on the render", async () => {
+    // The shape the card is named for. `existsSync` FOLLOWED the link, so the
+    // download route streamed the target to any signed-in user and the Dropbox
+    // sweeper pushed it into the client's own storage.
+    //
+    // It ends in a 200 rather than a 404, and that is the contract rather than
+    // a compromise: never serve linked bytes, but repair when it can be done
+    // safely. The refusal makes the row unfresh, the render goes to the same
+    // path, and `rename` REPLACES a symlinked target rather than following it
+    // (measured), so the link becomes a real file and the outside file is never
+    // touched. An earlier version of this plan expected a 404 here, which is
+    // only reachable with the renderer mocked out.
+    const secret = outsideFile("secret.pdf", "SECRET OUTSIDE THE TREE");
+    fs.symlinkSync(secret, storedPath);
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+
+    const result = await ensureFreshPdf(5);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "symbolic-link" }),
+      expect.stringContaining("refusing to serve"),
+    );
+    // Never the target's bytes, on either the refusal or the repair.
+    expect(fs.readFileSync(secret, "utf8")).toBe("SECRET OUTSIDE THE TREE");
+    expect(result).toBe(storedPath);
+    expect(fs.lstatSync(storedPath).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(storedPath, "utf8")).toBe("%PDF-1.4 rendered");
+  });
+
+  it("refuses a stored path reached through a linked directory, and does not write through it", async () => {
+    // The shape `lstat` alone cannot see. The link is in the MIDDLE, so the
+    // final component really is a regular file and the entry check reports
+    // nothing wrong. Only resolving the parent catches it.
+    //
+    // Both halves are asserted because they fail differently: the read would
+    // stream a file from outside the tree, and the write would land a render
+    // out there, since `rename` FOLLOWS a symlinked parent (measured).
+    const outsideDir = path.join(realTempDir, "elsewhere");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const victim = path.join(outsideDir, "victim.pdf");
+    fs.writeFileSync(victim, "SOMEBODY ELSE'S FILE");
+    fs.symlinkSync(outsideDir, path.join(pdfsDir, "sub"), "dir");
+    store = {
+      pdfPath: path.join(pdfsDir, "sub", "victim.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 2,
+      projectName: documentProjectName,
+    };
+    documentRevision = 2;
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBeNull();
+    expect(generatePdf).not.toHaveBeenCalled();
+    expect(fs.readFileSync(victim, "utf8")).toBe("SOMEBODY ELSE'S FILE");
+  });
+
+  it("refuses a link that stays INSIDE the tree, which containment alone accepts", async () => {
+    // The one that motivated reusing the shipped containment helper instead of
+    // writing a second one. Measured against a hand-rolled parent check:
+    //
+    //   <pdfs>/alias -> <pdfs>            the link points at its own root
+    //   column value: <pdfs>/alias/report-9.pdf
+    //
+    // The parent resolves INTO the root, so containment passes, and `lstat`
+    // reports an ordinary regular file, so the entry check passes. Report 5's
+    // row hands out report 9's bytes and every check but the position
+    // comparison lets it through.
+    const other = path.join(pdfsDir, "report-9.pdf");
+    fs.writeFileSync(other, "REPORT NINE, NOT FIVE");
+    fs.symlinkSync(pdfsDir, path.join(pdfsDir, "alias"), "dir");
+    store = {
+      pdfPath: path.join(pdfsDir, "alias", "report-9.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+
+    const result = await ensureFreshPdf(5);
+
+    expect(result).toBeNull();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "resolves-elsewhere" }),
+      expect.stringContaining("refusing to serve"),
+    );
+    expect(fs.readFileSync(other, "utf8")).toBe("REPORT NINE, NOT FIVE");
+  });
+
+  it("refuses a stored path that is a directory, and cannot repair that one", async () => {
+    // The contrast with the symlink case above, and it is worth a test because
+    // the two look identical from the row and behave oppositely. A link at the
+    // final component HEALS: the render goes to the same path and `rename`
+    // replaces it. A directory WEDGES: `rename` onto one fails, so the render
+    // throws, the fallback asks the guard again, and the guard refuses again.
+    //
+    // Null is the right answer rather than a disappointment. The alternative is
+    // serving a directory as a PDF. An operator gets the refusal line naming
+    // what it actually is, which is what tells them this one needs a hand.
+    fs.mkdirSync(storedPath, { recursive: true });
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+
+    expect(await ensureFreshPdf(5)).toBeNull();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "not-a-regular-file" }),
+      expect.stringContaining("refusing to serve"),
+    );
+    // Still a directory: nothing tried to write over it.
+    expect(fs.lstatSync(storedPath).isDirectory()).toBe(true);
+  });
+
+  it("answers a missing file as missing, and says NOTHING about it", async () => {
+    // Acceptance criterion 3, and the only mechanical expression of it. A file
+    // cleaned up by hand is ordinary and reaches this check on every download
+    // of an old report; a link is an operator emergency. Folding them into one
+    // error line puts a loud message in front of the ordinary case, which is
+    // how a real line stops being read.
+    //
+    // The absence assertion is the whole test. Without it, an implementation
+    // that logs a refusal for every missing file passes.
+    store = {
+      pdfPath: path.join(pdfsDir, "never-written.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.anything() }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
+  it("answers a path whose parent is a FILE as missing rather than as a refusal", async () => {
+    // ENOTDIR. `existsSync` answered false for this quietly, and
+    // `openRegularFile` next door folds ENOTDIR into `missing` for the same
+    // reason, so this stays where it was rather than becoming a new error line.
+    fs.writeFileSync(storedPath, "%PDF a file, not a directory");
+    store = {
+      pdfPath: path.join(storedPath, "child.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.anything() }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
+  it("refuses an empty stored path without pretending it is inside the tree", async () => {
+    // "" resolves to the working directory, which is not the PDF directory, so
+    // it is refused as foreign rather than as unreadable. One assertion so it
+    // stays a refusal instead of becoming a crash the day somebody writes a
+    // default of "" into that column.
+    store = {
+      pdfPath: "",
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "outside-pdfs-dir" }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
+  // As root the chmod below is ignored and every syscall succeeds, so the test
+  // would pass while proving nothing. That is a false pass rather than a
+  // limitation, which is why it skips loudly instead of asserting something
+  // weaker.
+  // TWO tests, because an unreadable path reaches the refusal by two different
+  // routes and the first version of this only covered one of them. Measured
+  // against a directory at mode 000: `realpath` on that directory SUCCEEDS
+  // (resolving it needs execute on its parent, not on itself), so a file
+  // directly inside reaches the entry `lstat` and fails there, while a file one
+  // level deeper fails in the parent resolution instead. They land in different
+  // arms and a single test leaves the other arm free to be mutated away.
+  //
+  // As root the chmod is ignored and every syscall succeeds, so both would pass
+  // while proving nothing. That is a false pass rather than a limitation, which
+  // is why they skip loudly instead of asserting something weaker.
+  it.skipIf(process.getuid?.() === 0)(
+    "answers a path whose ENTRY cannot be read as unreadable, and does not throw",
+    async () => {
+      // It must NOT throw. This function is the last expression of the catch
+      // block whose whole purpose is that a download never fails for content
+      // reasons, so a propagated EACCES there turns that guarantee into a 500
+      // on a client deliverable.
+      const locked = path.join(pdfsDir, "locked");
+      fs.mkdirSync(locked, { recursive: true });
+      fs.writeFileSync(path.join(locked, "report-5.pdf"), "%PDF unreachable");
+      fs.chmodSync(locked, 0o000);
+      store = {
+        pdfPath: path.join(locked, "report-5.pdf"),
+        pdfRevision: 1,
+        pdfLayoutVersion: PDF_LAYOUT_VERSION,
+        pdfProjectName: documentProjectName,
+        revision: 1,
+        projectName: documentProjectName,
+      };
+      documentRevision = 1;
+
+      try {
+        await expect(ensureFreshPdf(5)).resolves.not.toThrow();
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ reason: "unreadable" }),
+          expect.stringContaining("refusing to serve"),
+        );
+      } finally {
+        // Restored here rather than in the reset, so a failure above does not
+        // leave a directory the next `beforeEach` cannot clean up.
+        fs.chmodSync(locked, 0o755);
+      }
+    },
+  );
+
+  it.skipIf(process.getuid?.() === 0)(
+    "does not call a path it cannot RESOLVE foreign, which would send somebody hunting an attacker",
+    async () => {
+      // The arm the lexical test exists for. `containedIn` answers `outside`
+      // for a genuinely foreign path AND for any non-ENOENT resolution failure
+      // on a path that really is inside, so a disk fault under the PDF
+      // directory arrives looking exactly like /etc/passwd. Both are refused,
+      // which is right; calling this one "outside the PDF directory" is what
+      // is wrong.
+      const locked = path.join(pdfsDir, "locked");
+      fs.mkdirSync(path.join(locked, "sub"), { recursive: true });
+      fs.writeFileSync(path.join(locked, "sub", "r.pdf"), "%PDF unreachable");
+      fs.chmodSync(locked, 0o000);
+      store = {
+        pdfPath: path.join(locked, "sub", "r.pdf"),
+        pdfRevision: 1,
+        pdfLayoutVersion: PDF_LAYOUT_VERSION,
+        pdfProjectName: documentProjectName,
+        revision: 1,
+        projectName: documentProjectName,
+      };
+      documentRevision = 1;
+
+      try {
+        await expect(ensureFreshPdf(5)).resolves.not.toThrow();
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ reason: "unreadable" }),
+          expect.stringContaining("refusing to serve"),
+        );
+        expect(logger.error).not.toHaveBeenCalledWith(
+          expect.objectContaining({ reason: "outside-pdfs-dir" }),
+          expect.anything(),
+        );
+      } finally {
+        fs.chmodSync(locked, 0o755);
+      }
+    },
+  );
+
+  it("calls a genuinely foreign path foreign", async () => {
+    // The control for the test above: the same refusal, the other reason. With
+    // only one of the two, an implementation that answers "unreadable" for
+    // everything, or "outside-pdfs-dir" for everything, still passes.
+    const outside = outsideFile("elsewhere.pdf", "%PDF somewhere else");
+    store = {
+      pdfPath: outside,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "outside-pdfs-dir" }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
+  it("stays silent when the file's own directory is gone but the root is fine", async () => {
+    // The pair to the test below, and without it that one is only half a test.
+    // Both reach the same arm: the containment helper answers `absent` for a
+    // resolution failure on EITHER side, so a removed subdirectory and a lost
+    // mount arrive identically and only a second question separates them.
+    //
+    // This is the ordinary half. A report whose directory was cleaned up by
+    // hand is an expected state that every download of an old report walks
+    // through, and it must not put an error line in front of an operator.
+    // Without this test, an implementation that logs "the PDF directory cannot
+    // be resolved" for every missing file passes the whole suite.
+    store = {
+      pdfPath: path.join(pdfsDir, "removed-subdir", "report-5.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.anything() }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
+  it("says so when the PDF directory itself cannot be resolved", async () => {
+    // A lost mount. Every download and every delivery 404s, and through
+    // `existsSync` it did that in complete silence, which is the failure
+    // report-artifacts.ts records as silent in the worst way. One line is the
+    // difference between an operator seeing a storage fault and seeing nothing.
+    const moved = `${pdfsDir}.moved`;
+    fs.renameSync(pdfsDir, moved);
+    store = {
+      pdfPath: storedPath,
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    try {
+      expect(await ensureFreshPdf(5)).toBeNull();
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: "pdfs-dir-unresolvable" }),
+        expect.stringContaining("refusing to serve"),
+      );
+    } finally {
+      fs.rmSync(pdfsDir, { recursive: true, force: true });
+      fs.renameSync(moved, pdfsDir);
+    }
+  });
+
   it("declines a renderer-only rebuild that would drop screenshots", async () => {
     // 0007's reason 1, arriving at a new door. That migration killed a mass
     // invalidation because a re-render of a report whose frames were cleaned up
@@ -698,7 +1131,7 @@ describe("never writing onto the file someone might be downloading", () => {
     // contractor, which is the file "saying something the app does not" that
     // the decline above exists to distinguish from a renderer change.
     //
-    // Getting it wrong is not a near miss. `isFresh` would refuse this file
+    // Getting it wrong is not a near miss. the freshness check would refuse this file
     // for ever while this branch refused to replace it, so every download
     // would re-read the document, stat every screenshot and log a warning,
     // permanently, and the report would keep the old name anyway.
@@ -728,7 +1161,7 @@ describe("never writing onto the file someone might be downloading", () => {
     // this is the common case rather than an edge one. Reading null as a rename
     // would re-render the first time anybody downloads such a report, dropping
     // images the stored file still has, to correct a name that may never have
-    // changed. `isFresh` still refuses the file, so it rebuilds properly once
+    // changed. the freshness check still refuses the file, so it rebuilds properly once
     // the frames are back.
     fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
     store = {
@@ -1206,7 +1639,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
   // protect a resource it was never going to touch.
   //
   // The fix could have been a predicate the sweeper consults first, and that is
-  // the design two reviews rejected: `!isFresh` is only an UPPER BOUND on
+  // the design two reviews rejected: "not fresh" is only an UPPER BOUND on
   // whether a render happens. It is true for a report whose decline is already
   // memoized, for one whose render is in flight for somebody else, and for one
   // whose document cannot be loaded, and none of those three renders anything.
@@ -1309,7 +1742,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
       renders: false,
       setUp: async () => {
         // The memo is what makes this row impossible for a predicate to get
-        // right: the row stays permanently stale on purpose, so `!isFresh`
+        // right: the row stays permanently stale on purpose, so "not fresh"
         // answers true for ever while nothing renders again.
         fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
         store = {

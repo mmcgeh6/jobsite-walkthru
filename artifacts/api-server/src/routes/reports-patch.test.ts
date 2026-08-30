@@ -206,7 +206,21 @@ let app: express.Express;
 let tempDataDir: string;
 
 beforeAll(async () => {
-  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-test-"));
+  // DATA_DIR reached THROUGH A SYMLINK, the same way ensure-fresh-pdf.test.ts
+  // does it, and for a reason this file learned the hard way rather than
+  // inherited. The descriptor counts below compare against /proc/self/fd, which
+  // reports the REAL path of an open file. On a host where the temp directory
+  // is itself a link, which is macOS and any TMPDIR pointing through one, a
+  // lexical comparison matches nothing and every count is zero, so the
+  // assertions pass with a descriptor leaking on every download. Routing the
+  // root through a link means that mistake fails here, on Linux, instead of
+  // waiting for somebody else's machine.
+  const realTempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-test-"));
+  tempDataDir = path.join(
+    path.dirname(realTempDataDir),
+    `${path.basename(realTempDataDir)}-link`,
+  );
+  fs.symlinkSync(realTempDataDir, tempDataDir, "dir");
   process.env.DATA_DIR = tempDataDir;
   const router = (await import("./reports")).default;
   app = express();
@@ -634,6 +648,82 @@ describe("PATCH /:reportId/findings/:findingId", () => {
   });
 });
 
+/**
+ * Descriptors this process currently holds on one file.
+ *
+ * Only that file: counting every entry in /proc/self/fd also counts the
+ * listening socket and the socket pair each request creates, which forces a
+ * loose threshold that absorbs churn the test does not control.
+ */
+function openFdsFor(target: string): number {
+  // THE REAL PATH, and the lexical spelling makes this whole test vacuous.
+  // /proc/self/fd/N resolves to the real path of the open file, while `target`
+  // is built from os.tmpdir(), which is a symlink on macOS (/var -> /private/var)
+  // and on any host whose TMPDIR points through one. Measured with a linked
+  // temp directory: the lexical comparison counted ZERO descriptors for a file
+  // that was demonstrably open, so every assertion below would pass with a
+  // descriptor leaking on every download.
+  //
+  // This is the same defect the symlinked DATA_DIR in ensure-fresh-pdf.test.ts
+  // exists to catch, arriving in the file that did not have one.
+  const real = fs.realpathSync(target);
+  return fs.readdirSync("/proc/self/fd").filter((fd) => {
+    try {
+      return fs.readlinkSync(`/proc/self/fd/${fd}`) === real;
+    } catch {
+      // The entry went away between the listing and the read, which is
+      // ordinary: /proc/self/fd includes the descriptor the listing itself
+      // opened.
+      return false;
+    }
+  }).length;
+}
+
+/**
+ * Wait for every descriptor on a file to close, rather than sampling once.
+ *
+ * `autoClose` closes the handle when the source stream finishes, which happens
+ * on a later tick than the response supertest is awaiting. Sampling immediately
+ * catches the last request mid-close and reports a leak that is really a lag:
+ * measured, one descriptor, intermittently. A real leak never reaches zero, so
+ * polling separates the two instead of hiding both under a threshold.
+ */
+/**
+ * Prove the instrument can SEE a descriptor before trusting it to report none.
+ *
+ * Every assertion built on `openFdsFor` is `toBe(0)`, so an instrument that can
+ * never match anything passes all of them while a descriptor leaks on every
+ * request. That is not hypothetical: comparing `/proc/self/fd` link targets
+ * against the lexical path does exactly this whenever the temp directory is
+ * reached through a symlink, and this suite now reaches it through one on
+ * purpose. Measured, the lexical spelling counts zero descriptors for a file
+ * that is demonstrably open.
+ *
+ * So each test opens the file itself first and requires a non-zero count. A
+ * broken instrument fails here, loudly, instead of reporting success forever.
+ */
+function assertFdCounterWorks(target: string): void {
+  const probe = fs.openSync(target, "r");
+  try {
+    expect(openFdsFor(target)).toBeGreaterThan(0);
+  } finally {
+    fs.closeSync(probe);
+  }
+}
+
+async function waitForNoOpenFds(
+  target: string,
+  budgetMs = 2000,
+): Promise<number> {
+  const deadline = Date.now() + budgetMs;
+  let count = openFdsFor(target);
+  while (count > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+    count = openFdsFor(target);
+  }
+  return count;
+}
+
 describe("GET /:reportId/pdf", () => {
   // The route the whole feature lands on, and it had no test: its behaviour
   // changed (the fs.existsSync 404 was replaced by ensureFreshPdf) with nothing
@@ -678,6 +768,155 @@ describe("GET /:reportId/pdf", () => {
     expect(res.status).toBe(404);
     expect(res.body).toEqual({ error: "PDF not found" });
   });
+
+  it("refuses to stream a path that turned out to be a symbolic link", async () => {
+    // The route's own half of the guard, and it is not redundant with the one
+    // in ensure-fresh-pdf. That check and this open are two separate calls, so
+    // the check alone leaves a window; opening with O_NOFOLLOW closes the final
+    // component of it. Here the guard is mocked out entirely, which is the only
+    // way to reach this branch: unmocked, a linked stored path is refused and
+    // then REPAIRED by the render, and the route answers 200 with real bytes.
+    const secret = path.join(tempDataDir, "secret.txt");
+    fs.writeFileSync(secret, "SECRET");
+    const linked = path.join(tempDataDir, "linked.pdf");
+    fs.rmSync(linked, { force: true });
+    fs.symlinkSync(secret, linked);
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(linked);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+    // THE HEADER, not just the body. The open has to happen BEFORE the two
+    // setHeader calls, and a mutant that moves it back after them still emits
+    // exactly this body, with a PDF content type sitting on a 404 that carries
+    // no PDF. The body cannot tell the two apart; this can.
+    expect(res.headers["content-type"]).not.toMatch(/application\/pdf/);
+    expect(res.headers["content-disposition"]).toBeUndefined();
+    // Serialized rather than `Buffer.from(res.body)`: supertest only hands back
+    // a Buffer for the binary content type, and the whole point here is that
+    // this response does not have one.
+    expect(JSON.stringify(res.body)).not.toContain("SECRET");
+    expect(fs.readFileSync(secret, "utf8")).toBe("SECRET");
+  });
+
+  it("404s rather than 500s when the file vanishes between the guard and the open", async () => {
+    // The ordinary race, not an attack: the orphan sweep runs in this same
+    // process on its own hour and can remove a PDF between ensureFreshPdf
+    // answering and this route opening. Before, `createReadStream` failed
+    // asynchronously after the headers were already out, which destroys the
+    // connection mid-transfer. Now it is a clean refusal.
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(
+      path.join(tempDataDir, "swept-away.pdf"),
+    );
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+  });
+
+  // /proc is Linux only, and the production image is Debian. Skipping loudly
+  // beats a weaker assertion that passes everywhere and proves nothing.
+  it.skipIf(!fs.existsSync("/proc/self/fd"))(
+    "closes the descriptor it opened, on every download",
+    async () => {
+      // The mutation battery is why this exists. Swapping the descriptor stream
+      // back for an open-by-name left every other test in this file green,
+      // because the refusal above comes from the open and the open is still
+      // there. What changes is that the handle this route opened is then never
+      // closed and the file is opened a SECOND time by name.
+      //
+      // That is a descriptor leaked per download, and the ceiling is EMFILE for
+      // the whole process: a PM pulling reports on a jobsite is the ordinary
+      // case, not an adversarial one. Counting descriptors is the only thing
+      // that separates the two implementations from outside, since both serve
+      // identical bytes.
+      const served = path.join(tempDataDir, "fd-count.pdf");
+      fs.writeFileSync(served, "%PDF-1.4 fresh");
+      // Only the descriptors pointing at THIS file. Counting every entry in
+      // /proc/self/fd works, but it also counts the listening socket and the
+      // socket pair that each supertest request creates, so the threshold has
+      // to be loose enough to absorb churn the test does not control. Reading
+      // the link target makes the count exact, which means the assertion can be
+      // zero and the warm-up is unnecessary.
+      assertFdCounterWorks(served);
+
+      // The fake reads `queryResults` by an index that keeps advancing across
+      // requests, so one entry serves exactly one request. Re-assigning it per
+      // iteration without resetting the index hands the second request
+      // `undefined`, which is a 404 that looks like the route refusing.
+      queryResults = Array.from({ length: 20 }, () => [
+        { id: 5, projectName: "Perry's - Katy" },
+      ]);
+      queryIndex = 0;
+      vi.mocked(ensureFreshPdf).mockResolvedValue(served);
+
+      // try/finally, because this is the one test in the file that installs a
+      // PERSISTENT mock implementation rather than a `...Once` value, and
+      // `beforeEach` uses mockClear, which does not remove implementations. A
+      // failed assertion below would otherwise leave every later test in the
+      // file resolving to this fixture. They would mostly survive, since a
+      // queued `...Once` takes precedence, which makes it latent rather than
+      // loud and therefore worse.
+      try {
+        for (let i = 0; i < 12; i++) {
+          const res = await request(app).get("/5/pdf");
+          expect(res.status).toBe(200);
+        }
+      } finally {
+        vi.mocked(ensureFreshPdf).mockReset();
+      }
+
+      expect(await waitForNoOpenFds(served)).toBe(0);
+    },
+  );
+
+  it.skipIf(!fs.existsSync("/proc/self/fd"))(
+    "closes the descriptor when the client disconnects before the bytes flow",
+    async () => {
+      // The path the count above cannot see, and the one both reviews found by
+      // probe rather than by reading. The close listener is attached AFTER the
+      // route's awaits, so a client that gives up during them has already fired
+      // it and nothing will ever run it: the pipe writes into a destroyed
+      // response, the source is left paused, and the descriptor survives until
+      // garbage collection.
+      //
+      // The window is the whole of `ensureFreshPdf`, which for a stale report
+      // is a database read plus a full render. A PM on a jobsite cellular
+      // connection cancelling a multi-megabyte download is the ordinary case.
+      const served = path.join(tempDataDir, "abort-fd.pdf");
+      fs.writeFileSync(served, "%PDF-1.4 fresh");
+      assertFdCounterWorks(served);
+      // Gate the render so the abort lands squarely inside it rather than
+      // racing it.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      vi.mocked(ensureFreshPdf).mockImplementationOnce(async () => {
+        await gate;
+        return served;
+      });
+      queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+      try {
+        const req = request(app)
+          .get("/5/pdf")
+          .end(() => {});
+        // Let the handler reach the gate, then hang up.
+        await new Promise((r) => setTimeout(r, 20));
+        req.abort();
+        await new Promise((r) => setTimeout(r, 20));
+        release();
+        await new Promise((r) => setTimeout(r, 60));
+
+        expect(await waitForNoOpenFds(served)).toBe(0);
+      } finally {
+        vi.mocked(ensureFreshPdf).mockReset();
+      }
+    },
+  );
 
   it("404s an unknown report without attempting a render", async () => {
     queryResults = [[]];

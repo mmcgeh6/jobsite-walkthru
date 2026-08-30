@@ -1242,6 +1242,57 @@ describe("uploadPdf", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("refuses to upload a local path that is a symbolic link", async () => {
+    // The client's own half of the containment guard. `ensure-fresh-pdf`
+    // refuses a linked stored path, but that answer is several awaits and a
+    // network round trip old by the time this runs, and nothing enforced it
+    // here: a `stat` by name and a `readFile` by name are two follows and two
+    // lookups, so the size that was checked and the bytes that were sent could
+    // come from different files. Opening once with O_NOFOLLOW makes this side
+    // enforce it rather than trust it.
+    //
+    // What it prevents is specific: this method pushes into the CLIENT'S OWN
+    // Dropbox with `mode: overwrite`, so following a link puts a file from
+    // outside the PDF directory in front of a general contractor, under a
+    // report's name.
+    const outside = path.join(dir, "outside-the-tree.txt");
+    fs.writeFileSync(outside, "NOT A REPORT");
+    const linked = path.join(dir, "linked.pdf");
+    fs.rmSync(linked, { force: true });
+    fs.symlinkSync(outside, linked);
+    const { impl, calls } = fakeFetch([...beforeUpload()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+
+    const err = await uploader
+      .uploadPdf("/root/x.pdf", linked, new AbortController().signal)
+      .catch((e: DropboxSyncError) => e);
+
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    // Never reached the network, like the empty-file refusal above. Asserting
+    // only "no upload call" would still pass if the open were moved after the
+    // account lookup.
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a local path that has gone, as transient rather than as a crash", async () => {
+    // The ordinary race rather than an attack: the reclamation sweep runs in
+    // this same process and can remove a PDF between the render and the upload.
+    // Transient is the right kind, because the sweeper's own retry is the fix.
+    const { impl, calls } = fakeFetch([...beforeUpload()]);
+    const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+
+    const err = await uploader
+      .uploadPdf(
+        "/root/x.pdf",
+        path.join(dir, "never-existed.pdf"),
+        new AbortController().signal,
+      )
+      .catch((e: DropboxSyncError) => e);
+
+    expect((err as DropboxSyncError).kind).toBe("transient");
+    expect(calls).toHaveLength(0);
+  });
+
   it("propagates an abort that fires on the upload itself", async () => {
     // Aborting on the FIRST call would only prove the token request honours the
     // signal, which is the easy half. The deadline the runner sets exists for a
