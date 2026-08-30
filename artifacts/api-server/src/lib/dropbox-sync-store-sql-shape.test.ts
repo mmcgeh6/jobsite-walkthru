@@ -224,41 +224,139 @@ describe("what the store records as delivered", () => {
  * `clearDeepTransientBackoff` all leave the column alone, which is what makes
  * the comparison mean anything at all.
  */
-function syncedAtAssignments(): string[] {
-  const lines = source.split("\n");
+function allSetObjects(): string[] {
+  // EVERY `.set({...})` in the file, brace-walked, comments stripped.
+  //
+  // Scoped to the write objects rather than to the whole file, because a
+  // whole-file scan for `field:` also matches the interface declarations and
+  // the function signatures, where `syncedLayoutVersion: string | null` is a
+  // TYPE and not a writer.
+  //
+  // NOT LINE-ANCHORED, and that is the correction this helper exists for. A
+  // line-anchored scan only sees writers prettier has exploded onto their own
+  // line, and this file already carries `.set({ dropboxPath, updatedAt: new
+  // Date() })` on ONE line, so the escaping spelling is established precedent
+  // rather than a hypothetical. A battery proved it: adding a `synced_at` write
+  // to that one-line object left the count at 1 and every assertion here green,
+  // while every path write moved `synced_at` without its stamps and made that
+  // row permanently unvouched, permanently behind, and re-uploaded to the
+  // client every thirty seconds.
+  const objects: string[] = [];
+  let from = 0;
+  for (;;) {
+    const setAt = source.indexOf(".set({", from);
+    if (setAt === -1) break;
+    let depth = 0;
+    let end = -1;
+    for (let i = source.indexOf("{", setAt); i < source.length; i++) {
+      if (source[i] === "{") depth++;
+      else if (source[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) throw new Error("unbalanced braces walking a .set object");
+    objects.push(
+      source
+        .slice(setAt, end + 1)
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/[^\n]*/g, "")
+        .replace(/\s+/g, " "),
+    );
+    from = end + 1;
+  }
+  return objects;
+}
+
+function assignmentsOf(field: string): string[] {
   const found: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const match = /^\s*syncedAt:\s*(.*)$/.exec(lines[i]);
-    if (!match) continue;
-    let value = match[1];
-    if (value.trim() === "") value = lines[i + 1] ?? "";
-    found.push(value.trim().replace(/,$/, ""));
+  const pattern = new RegExp(`[{,]\\s*${field}\\s*(?=[:,}])`);
+  for (const object of allSetObjects()) {
+    if (pattern.test(object)) found.push(object);
   }
   return found;
 }
 
+function rawColumnWrites(column: string): string[] {
+  const flattened = source.replace(/\s+/g, " ");
+  const pattern = new RegExp(`\\b${column}\\s*=`, "g");
+  return [...flattened.matchAll(pattern)].map((m) => m[0]);
+}
+
 describe("a delivery and its description are stamped by one writer", () => {
-  it("has exactly ONE writer of synced_at, and the count is the instrument", () => {
+  it("has exactly ONE writer of each delivery column, and the count is the instrument", () => {
     // Exact rather than a floor, for the reason the retryAfter scan below
     // gives: a floor leaves the NEWEST writer, the one most likely to be
     // wrong, as the one member the instrument does not require.
-    const assignments = syncedAtAssignments();
-
-    expect(
-      assignments,
-      "a second writer of synced_at appeared; unless it also writes both stamps in the same statement, every row it touches is permanently unvouched and re-uploads on every tick",
-    ).toHaveLength(1);
+    //
+    // ALL SIX, not just `synced_at`. The schema header claims application
+    // writers of these columns are held by a source rule in this file, and
+    // until this test existed that claim was FALSE: only `synced_at` was
+    // counted. A `.set` appended to any other writer that stamped the two
+    // stamp columns from `synced_at` would vouch for a description no delivery
+    // wrote, which the schema calls strictly worse than the defect the stamps
+    // were added to fix.
+    for (const field of [
+      "syncedAt",
+      "syncedLayoutVersion",
+      "syncedProjectName",
+      "syncedLayoutVersionAt",
+      "syncedProjectNameAt",
+      "syncedRevision",
+    ]) {
+      expect(
+        assignmentsOf(field),
+        `${field} has more than one writer; unless every writer also writes the whole delivery set in the same statement, the rows it touches are vouched for a description no delivery wrote, or permanently unvouched and re-uploading on every tick`,
+      ).toHaveLength(1);
+    }
   });
 
-  it("finds no raw SQL write to synced_at either", () => {
-    // The spelling the object-literal scan above cannot see. `claim` already
-    // writes `SET retry_after = ...` in a raw statement, so this shape is
-    // established precedent in this very file rather than a hypothetical.
-    const rawWrites = source
-      .split("\n")
-      .filter((line) => /SET\s+synced_at\s*=/.test(line));
+  it("finds the writers it is looking for, so the count above cannot pass by matching nothing", () => {
+    // The instrument check. Every assertion above is a count, and a regex that
+    // matched nothing would report zero rather than one and fail loudly, but a
+    // regex that matched the WRONG thing could report one by accident. This
+    // pins the value it found.
+    const objects = allSetObjects();
+    expect(objects.length, "no .set objects were found at all").toBeGreaterThan(
+      5,
+    );
+    // The one-line object, which is the spelling the previous line-anchored
+    // version of this scan was blind to. Finding it is what proves the scan
+    // covers the shape a second `synced_at` writer would most easily hide in.
+    expect(
+      objects.some((o) => o.includes("dropboxPath") && o.includes("updatedAt")),
+      "the one-line .set object was not seen, so the counts above are blind to that spelling",
+    ).toBe(true);
+    // And the delivery writer's own object carries all three bound to one Date.
+    const delivery = assignmentsOf("syncedAt")[0];
+    expect(delivery).toContain("syncedAt: deliveredAt");
+    expect(delivery).toContain("syncedLayoutVersionAt: deliveredAt");
+    expect(delivery).toContain("syncedProjectNameAt: deliveredAt");
+  });
 
-    expect(rawWrites).toEqual([]);
+  it("finds no raw SQL write to synced_at or to either stamp", () => {
+    // A ZERO-ASSERTION NEEDS A POSITIVE CONTROL. `[]` is what a working scan
+    // returns for a clean file and what a broken one returns for any file, so
+    // the control comes first: `retry_after` has two known raw writers, and a
+    // scanner that cannot find those two is not trusted to report zero here.
+    expect(
+      rawColumnWrites("retry_after").length,
+      "the raw-column scanner found neither known retry_after writer, so its zero below means nothing",
+    ).toBeGreaterThanOrEqual(2);
+
+    for (const column of [
+      "synced_at",
+      "synced_layout_version_at",
+      "synced_project_name_at",
+    ]) {
+      expect(
+        rawColumnWrites(column),
+        `${column} gained a raw SQL writer`,
+      ).toEqual([]);
+    }
   });
 
   it("binds synced_at and BOTH stamps to the same identifier, never to a call", () => {
@@ -328,7 +426,11 @@ describe("a delivery and its description are stamped by one writer", () => {
     // stops producing it the mapper throws on every batch, which is loud, but
     // this says so at the layer that can be read.
     expect(source).toContain('deliveryDescriptionVouched(sql.raw("s"))');
-    expect(source).toContain("AS delivery_description_vouched");
+    // Through the SHARED CONSTANT, which is what makes a rename a compile error
+    // rather than a sweeper that stops delivering. Asserting the literal string
+    // would defeat that, so this asserts the constant reaches the statement.
+    expect(source).toContain("AS ${sql.raw(DELIVERY_DESCRIPTION_VOUCHED)}");
+    expect(source).not.toContain("AS delivery_description_vouched");
   });
 });
 

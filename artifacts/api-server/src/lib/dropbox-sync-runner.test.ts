@@ -990,12 +990,19 @@ describe("runDropboxSyncTick", () => {
     expect(h.store.recordRendererDecline).not.toHaveBeenCalled();
   });
 
-  it("uploads an unvouched report whose rebuild was DECLINED, not just a current one", async () => {
-    // The second settle writer, and it needs its own fixture. The test above
-    // takes the `recordNothingToSend` branch; this one takes
-    // `recordRendererDecline`, reached when the bytes on disk were drawn by
-    // something other than this build. A guard applied to only one of the two
-    // leaves the other looping, and one fixture cannot tell the difference.
+  it("uploads an unvouched report drawn by another build, as fixture diversity", async () => {
+    // WHAT THIS DOES AND DOES NOT PROVE, stated because an earlier name claimed
+    // more. It does NOT exercise the `recordRendererDecline` branch: the vouched
+    // term is first in the conjunction, so it short-circuits before `declined`
+    // is ever computed, and no mutation of the shipped source kills this test
+    // while sparing the one above it. The guard it was written to protect
+    // against, applying the term to only one of the two settle writers, is a
+    // restructure rather than a mutation, and the source-shape scan next door
+    // is what catches that.
+    //
+    // It stays as fixture diversity: an unvouched report whose bytes were drawn
+    // by something other than this build still uploads, and still records the
+    // renderer that actually drew the file rather than the running constant.
     const h = makeHarness({
       candidates: [
         makeCandidate({

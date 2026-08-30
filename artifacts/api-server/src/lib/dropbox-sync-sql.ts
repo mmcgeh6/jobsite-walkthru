@@ -191,15 +191,23 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * and the stamp behind: the two disagree, and the description is not one this
  * system can vouch for.
  *
- * `IS NOT DISTINCT FROM`, and the choice is measured rather than stylistic. The
- * stricter `stamp IS NOT NULL AND stamp = synced_at` looks more honest and costs
- * more than it buys. It differs from this one only when `synced_at` is NULL, and
- * a row with no delivery has a NULL description anyway, so the CASE below yields
- * NULL under either spelling: the OUTPUT is identical for every row that can
- * exist. What the strict form additionally does is re-classify twelve fixtures
- * in the manual SQL gate that write a description with no `synced_at`, one of
- * which sets up the EMPTY QUEUE and then asserts it is empty. That is not a
- * fixture edit; it is a rewrite of what the only executable instrument tests.
+ * `IS NOT DISTINCT FROM`, and the honest statement of why is narrower than an
+ * earlier version of this paragraph claimed. That version said the OUTPUT is
+ * identical for every row that can exist, and then said the strict form would
+ * re-classify twelve gate fixtures. Both cannot be true: those fixtures are rows
+ * that exist, in the only instrument that executes this SQL.
+ *
+ * What is actually true. The two spellings differ only when `synced_at` is NULL.
+ * In PRODUCTION no such row carries a description, because the delivery writer
+ * writes both or neither, so the CASE yields NULL either way and the output is
+ * identical. In the GATE twelve fixtures do carry a description with no
+ * `synced_at`, including the one that sets up the EMPTY QUEUE and then asserts
+ * it is empty, and under the strict form those stop testing their own subject.
+ *
+ * So the reason for the loose spelling here is that the strict form buys nothing
+ * on any reachable row and would rewrite what the executable instrument tests.
+ * That is a fixture argument, and it is stated as one rather than dressed up as
+ * a semantics argument.
  *
  * The delivery requirement belongs on the FLAG instead, where it is honest and
  * free: see `deliveryDescriptionVouched`.
@@ -267,6 +275,23 @@ export const vouchedText = (
  * false, which is honest and costs nothing: the settle branch it guards already
  * fails such a row on the revision comparison.
  */
+/**
+ * The output alias of that expression, as ONE constant.
+ *
+ * The seam it closes: the statement names this column and the row mapper reads
+ * it back by key, in two different files. Written as two independent string
+ * literals, nothing in the repository asserts they are the same string, and the
+ * two instruments that could notice are on opposite sides of it. The gate
+ * executes the SQL and never runs the mapper, because the mapper is TypeScript
+ * and the gate is a plain script with no loader; the runner tests set the field
+ * by hand and never see the statement.
+ *
+ * So a rename on one side alone reaches production, where the mapper finds no
+ * such key, throws on the first candidate batch, and the sweeper stops
+ * delivering. One constant read by both ends makes that a compile error.
+ */
+export const DELIVERY_DESCRIPTION_VOUCHED = "delivery_description_vouched";
+
 export const deliveryDescriptionVouched = (
   syncAlias: ReturnType<typeof sql.raw>,
 ) => sql`(${syncAlias}.synced_at IS NOT NULL

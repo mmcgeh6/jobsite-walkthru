@@ -541,7 +541,7 @@ section("0. the statements here still match the ones the server runs");
       // a statement that stops producing it makes the mapper throw on every
       // batch rather than silently reading an absent alias as false.
       "candidates: the vouched flag the runner's settle branch requires",
-      '${deliveryDescriptionVouched(sql.raw("s"))} AS delivery_description_vouched,',
+      '${deliveryDescriptionVouched(sql.raw("s"))} AS ${sql.raw(DELIVERY_DESCRIPTION_VOUCHED)},',
     ],
     [
       // Written in the SAME statement as the delivery, from ONE bound Date.
@@ -3664,6 +3664,49 @@ section(
     String(afterMigration.synced_layout_version),
   );
 
+  // THE SHAPE AGAIN, AFTER the replay. The check at the top of this section ran
+  // against the columns the journal created; these are the ones the replayed
+  // statements created, and they are not the same event. Without this the drop
+  // and re-add above could silently give the stamps a different type or
+  // precision and every check below would still pass, because a fixture that
+  // writes both columns in one statement compares equal either way.
+  const reshaped = (
+    await q(
+      `SELECT column_name, data_type, datetime_precision
+         FROM information_schema.columns
+        WHERE table_name = 'report_dropbox_syncs'
+          AND column_name IN ('synced_at','synced_layout_version_at','synced_project_name_at')`,
+    )
+  ).rows;
+  // THE NO-LOOP ARGUMENT RESTS ON THIS, and nothing else asserted it. An
+  // unvouched row is "behind by construction" only because the name clause
+  // compares a NULLed description against `projects.name`, and that is TRUE for
+  // every row only while that column is NOT NULL. If it ever became nullable, a
+  // project with a null name would leave an unvouched row NOT behind, so it
+  // would never be selected, never re-delivered and never stamped: the client
+  // keeps a file the row cannot vouch for, silently and for ever.
+  const nameNullability = (
+    await q(
+      `SELECT is_nullable FROM information_schema.columns
+        WHERE table_name = 'projects' AND column_name = 'name'`,
+    )
+  ).rows[0];
+  check(
+    "projects.name is NOT NULL, which is what makes an unvouched row behind",
+    nameNullability?.is_nullable === "NO",
+    String(nameNullability?.is_nullable),
+  );
+
+  check(
+    "the replayed migration restores all three, with one shared type and precision",
+    reshaped.length === 3 &&
+      new Set(reshaped.map((r) => r.data_type)).size === 1 &&
+      new Set(reshaped.map((r) => String(r.datetime_precision))).size === 1,
+    reshaped
+      .map((r) => `${r.column_name}=${r.data_type}(${r.datetime_precision})`)
+      .join(" "),
+  );
+
   await q(
     `INSERT INTO dropbox_active_renderer (id, layout_version, activated_at)
      VALUES (1, $1, ${DB_NOW}) ON CONFLICT (id) DO UPDATE SET layout_version = EXCLUDED.layout_version`,
@@ -3734,6 +3777,17 @@ section(
     ["name stamped, layout not", false, true, true],
     ["neither stamped", false, false, true],
   ];
+  // THE SKEWED ROW, which the four above cannot express and which is the one
+  // state the executed layer would otherwise never see. Every row above sets a
+  // stamp to exactly `synced_at` or leaves it NULL, so the only variable is
+  // present-versus-absent. Under that alphabet
+  // `stamp IS NOT DISTINCT FROM synced_at` and a bare `stamp IS NOT NULL` are
+  // indistinguishable, and the second one makes the whole "one bound Date"
+  // invariant decorative: three separate clock reads become harmless here, and
+  // the millisecond skew the store spends a paragraph on stops being visible to
+  // anything that EXECUTES this SQL. Only the exact-text assertion in the unit
+  // test would catch it, which is text rather than behaviour.
+  const SKEW_LABEL = "stamped one millisecond off";
   for (const [label, layoutStamped, nameStamped, expectBehind] of matrix) {
     const projectM = (
       await q(`INSERT INTO projects (name) VALUES ($1) RETURNING id`, [
@@ -3773,6 +3827,47 @@ section(
     await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportM]);
     await q(`DELETE FROM reports WHERE id = $1`, [reportM]);
     await q(`DELETE FROM projects WHERE id = $1`, [projectM]);
+  }
+
+  {
+    const projectK = (
+      await q(`INSERT INTO projects (name) VALUES ($1) RETURNING id`, [
+        SKEW_LABEL,
+      ])
+    ).rows[0].id;
+    const reportK = (
+      await q(
+        `INSERT INTO reports (project_id, summary, overall_status, action_items_for_gc, revision, pdf_revision, pdf_layout_version, pdf_project_name)
+         VALUES ($1, 's', 'NOT READY', '[]'::jsonb, 1, 1, $2, $3) RETURNING id`,
+        [projectK, BUILD_S, SKEW_LABEL],
+      )
+    ).rows[0].id;
+    // Present, non-null, and ONE MILLISECOND from `synced_at`. Everything else
+    // matches the live and stored values, so the skew is the only variable.
+    await q(
+      `INSERT INTO report_dropbox_syncs
+         (report_id, synced_revision, synced_layout_version, synced_project_name,
+          synced_at, synced_layout_version_at, synced_project_name_at, updated_at)
+       VALUES ($1, 1, $2, $3, ${DB_NOW},
+               ${DB_NOW} + interval '1 millisecond', ${DB_NOW}, ${DB_NOW})`,
+      [reportK, BUILD_S, SKEW_LABEL],
+    );
+
+    const skewed = await candidateFor(reportK);
+    check(
+      `matrix: ${SKEW_LABEL} is behind`,
+      skewed !== undefined,
+      "not a candidate, so a present-but-wrong stamp is being read as vouched",
+    );
+    check(
+      `matrix: ${SKEW_LABEL} reports the flag as false`,
+      skewed?.delivery_description_vouched === false,
+      String(skewed?.delivery_description_vouched),
+    );
+
+    await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportK]);
+    await q(`DELETE FROM reports WHERE id = $1`, [reportK]);
+    await q(`DELETE FROM projects WHERE id = $1`, [projectK]);
   }
 
   // ---- inertness for a row that has never been delivered.

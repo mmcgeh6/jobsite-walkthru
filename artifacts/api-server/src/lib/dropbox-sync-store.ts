@@ -15,6 +15,7 @@ import {
 import {
   DB_NOW_EPOCH_MS,
   DB_NOW_NAIVE,
+  DELIVERY_DESCRIPTION_VOUCHED,
   deliveryDescriptionVouched,
   epochMs,
   reportIsBehind,
@@ -519,7 +520,7 @@ async function listCandidates(
            -- The RAW values above, deliberately, so a log line reports what was
            -- actually recorded. Whether they can be trusted is a separate,
            -- NAMED question rather than a null the reader has to interpret.
-           ${deliveryDescriptionVouched(sql.raw("s"))} AS delivery_description_vouched,
+           ${deliveryDescriptionVouched(sql.raw("s"))} AS ${sql.raw(DELIVERY_DESCRIPTION_VOUCHED)},
            ${DB_NOW_EPOCH_MS}                    AS db_now_ms
       FROM report_dropbox_syncs s
       JOIN reports  r ON r.id = s.report_id

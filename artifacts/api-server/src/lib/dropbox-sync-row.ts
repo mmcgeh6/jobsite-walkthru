@@ -4,6 +4,13 @@
 // would have to be maintained by hand, and structural typing would not flag a
 // field added to only one of them.
 import type { QueueHealthReading, SyncCandidate } from "./dropbox-sync-store";
+// A VALUE import, and deliberately so. This is the one column name the
+// statement and this mapper must agree on, and nothing else in the repository
+// compares the two spellings: the gate executes the statement without ever
+// running this file, and the runner tests set the field by hand without ever
+// running the statement. Sharing the constant turns a rename on one side alone
+// from a sweeper that stops delivering into a compile error.
+import { DELIVERY_DESCRIPTION_VOUCHED } from "./dropbox-sync-sql";
 
 /**
  * Reading a timestamp out of a raw `db.execute()` row, safely.
@@ -316,8 +323,8 @@ export function mapCandidateRow(row: RawCandidateRow): SyncCandidate {
       "synced_project_name",
     ),
     deliveryDescriptionVouched: boolean(
-      row["delivery_description_vouched"],
-      "delivery_description_vouched",
+      row[DELIVERY_DESCRIPTION_VOUCHED],
+      DELIVERY_DESCRIPTION_VOUCHED,
     ),
   };
 }
