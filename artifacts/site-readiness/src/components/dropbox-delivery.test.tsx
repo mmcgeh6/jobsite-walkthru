@@ -23,6 +23,37 @@ import type { FetchStub } from "@/test/utils";
 // class name or a test id. Which colour a state uses is taste; what it claims
 // about the client's deliverable is not, and a PM reads the sentence.
 
+/**
+ * WHICH copy of the reason a lookup means, and why every one of them has to say.
+ *
+ * The failure sentence is deliberately on screen twice: once in the visible
+ * paragraph the Retry describes itself with, and once inside the permanently
+ * mounted announcement region, which is what actually reaches a screen reader.
+ * Testing Library's default matcher reads direct text-node children, so both
+ * paragraphs match and an unscoped `getByText` throws "Found multiple
+ * elements".
+ *
+ * The fix is NOT to relax those lookups to "some element carries these words".
+ * Seven of them assert things about the VISIBLE half specifically: that it sits
+ * below the control, that it is the `aria-describedby` target, that it holds
+ * its words while a retry is in flight. Scoping them keeps the sentence itself
+ * asserted, which a switch to a bare handle would have thrown away.
+ */
+const VISIBLE_REASON = { selector: "[data-folder-reason]" } as const;
+
+/**
+ * The announcement region, which is the half a screen reader hears.
+ *
+ * `toHaveTextContent("")` on it is deliberate and it does discriminate, which
+ * is worth recording because a reviewer read it as vacuous and asked for
+ * `toBeEmptyDOMElement()` instead. Probed against the installed jest-dom v7:
+ * the matcher PASSES on an empty element and FAILS on a non-empty one. It is
+ * not a matcher that accepts anything, so the emptiness assertions here are
+ * real. Left as it is rather than changed on a premise that measured false.
+ */
+const announcement = () =>
+  document.querySelector<HTMLElement>('[data-live="dropbox-folder-link"]');
+
 const report = (sync: Partial<DropboxSync> | null): Report =>
   ({
     id: 7,
@@ -657,7 +688,7 @@ describe("DropboxDelivery, the folder link", () => {
     );
 
     expect(
-      await screen.findByText(/folder link is not available/i),
+      await screen.findByText(/folder link is not available/i, VISIBLE_REASON),
     ).toBeInTheDocument();
     // THE CONTRADICTION THIS AVOIDS. `Last delivered` is on screen, so copy
     // saying nothing has reached Dropbox would deny a delivery the same panel is
@@ -684,7 +715,7 @@ describe("DropboxDelivery, the folder link", () => {
     // per reason precisely so these two cannot be collapsed, and deleting this
     // arm left every other test green.
     expect(
-      await screen.findByText(/nothing has reached dropbox/i),
+      await screen.findByText(/nothing has reached dropbox/i, VISIBLE_REASON),
     ).toBeInTheDocument();
     expect(screen.queryByText(/folder link is not available/i)).toBeNull();
   });
@@ -702,7 +733,55 @@ describe("DropboxDelivery, the folder link", () => {
           : jsonResponse({}),
       );
       renderWithClient(<DropboxDelivery report={delivered()} />);
-      expect(await screen.findByText(/check your signal/i)).toBeInTheDocument();
+      expect(
+        await screen.findByText(/check your signal/i, VISIBLE_REASON),
+      ).toBeInTheDocument();
+    } finally {
+      onLine.mockRestore();
+    }
+  });
+
+  /**
+   * A FAILURE KEEPS THE WORDS IT FAILED WITH.
+   *
+   * `folderLinkMessage` reads `navigator.onLine`, a mutable global. The held
+   * failure freezes the ERROR so this row cannot start explaining a different
+   * one; the sentence needs the same treatment, and did not have it. A lookup
+   * that failed while offline said "check your signal", and the moment signal
+   * returned any unrelated re-render swapped it for the generic sentence, on a
+   * query that deliberately does not refetch on reconnect.
+   *
+   * That was invisible while the text was only read at focus. It is audible now
+   * that the same string feeds a live region, where it becomes an announcement
+   * about a lookup nobody repeated. Deleting the memo, or keying it on
+   * connectivity, turns this red.
+   */
+  it("keeps the sentence it failed with when the signal comes back", async () => {
+    const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({}),
+      );
+      const { rerenderWithClient } = renderWithClient(
+        <DropboxDelivery report={delivered()} />,
+      );
+      await screen.findByText(/check your signal/i, VISIBLE_REASON);
+      expect(announcement()).toHaveTextContent(/check your signal/i);
+
+      // Signal returns, and something unrelated re-renders the panel. No new
+      // request is made, so nothing has learned anything about the folder link.
+      onLine.mockReturnValue(true);
+      rerenderWithClient(<DropboxDelivery report={delivered()} />);
+
+      expect(
+        screen.getByText(/check your signal/i, VISIBLE_REASON),
+      ).toBeInTheDocument();
+      expect(announcement()).toHaveTextContent(/check your signal/i);
+      expect(
+        screen.queryByText(/could not get a link to the folder/i),
+      ).toBeNull();
     } finally {
       onLine.mockRestore();
     }
@@ -740,7 +819,7 @@ describe("DropboxDelivery, the folder link", () => {
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     expect(
-      await screen.findByText(/folder link is not available/i),
+      await screen.findByText(/folder link is not available/i, VISIBLE_REASON),
     ).toBeInTheDocument();
     // The server raises this one as permanent because no retry helps, so a
     // Retry button here is a control whose only effect is another identical
@@ -760,7 +839,10 @@ describe("DropboxDelivery, the folder link", () => {
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     expect(
-      await screen.findByText(/could not get a link to the folder/i),
+      await screen.findByText(
+        /could not get a link to the folder/i,
+        VISIBLE_REASON,
+      ),
     ).toBeInTheDocument();
     // Says nothing about delivery. Anything about Dropbox having or not having
     // the report would contradict the "Delivered" line above it.
@@ -804,7 +886,10 @@ describe("DropboxDelivery, the folder link", () => {
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     const retry = await screen.findByRole("button", { name: /retry/i });
-    const reason = screen.getByText(/could not get a link to the folder/i);
+    const reason = screen.getByText(
+      /could not get a link to the folder/i,
+      VISIBLE_REASON,
+    );
 
     // THE ARM, not the pair. An earlier version of this test asserted only that
     // the reason FOLLOWS the Retry, which is strictly weaker than the invariant
@@ -1130,7 +1215,10 @@ describe("DropboxDelivery, the folder link", () => {
     renderWithClient(<DropboxDelivery report={delivered()} />);
 
     const retry = await screen.findByRole("button", { name: /retry/i });
-    const reason = screen.getByText(/nothing has reached dropbox/i);
+    const reason = screen.getByText(
+      /nothing has reached dropbox/i,
+      VISIBLE_REASON,
+    );
     await userEvent.click(retry);
 
     // Same node, same words, with the request still open.
@@ -1412,5 +1500,559 @@ describe("DropboxDelivery, the folder link", () => {
         screen.getByRole("link", { name: /open the jobsite folder/i }),
       ).toHaveAttribute("href", `${LINK}&other=8`),
     );
+  });
+
+  /**
+   * WHAT A SCREEN READER IS TOLD, which is a different question from what is on
+   * screen and was answered by nothing before this.
+   *
+   * The visible sentence carries `aria-describedby` and is read AT FOCUS. That
+   * is a description, not an announcement, and in the `folder_unknown` arm
+   * there is no control to focus at all, so the reason reached a screen reader
+   * through nothing whatsoever.
+   *
+   * NONE OF THESE ASSERT THAT ANYTHING IS SPOKEN, because jsdom cannot hear.
+   * They assert the three structural properties that decide whether it will be:
+   * the region is present before the news, it is the SAME NODE across the
+   * transition rather than a remount, and the thing that changes is its text.
+   * A region that fails any of those is the one `error-panel.tsx` measured as
+   * announced inconsistently, iOS VoiceOver commonly not at all.
+   */
+  describe("what it announces", () => {
+    it("is mounted and empty before there is any news", async () => {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? pendingForever()
+          : jsonResponse({}),
+      );
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      // Present while the lookup is still running, which is the whole point:
+      // the region has to exist before the message does.
+      await screen.findByText("Looking up the folder…");
+      expect(announcement()).not.toBeNull();
+      expect(announcement()).toHaveTextContent("");
+    });
+
+    it("is mounted and empty for a report that has no folder row at all", () => {
+      stubFetch(() => jsonResponse({}));
+      // Never delivered, so `linkEnabled` is false and the row does not render.
+      // The region still must, or it cannot be there before the news when a
+      // delivery later lands.
+      renderWithClient(
+        <DropboxDelivery report={report({ state: "pending" })} />,
+      );
+
+      expect(
+        screen.queryByText("Looking up the folder…"),
+      ).not.toBeInTheDocument();
+      expect(announcement()).not.toBeNull();
+      expect(announcement()).toHaveTextContent("");
+    });
+
+    /**
+     * THE TRANSITION THE WHOLE FEATURE RESTS ON, and the one the identity
+     * assertion further down does NOT cover.
+     *
+     * That one captures the region after the first failure has already landed,
+     * so it proves the node survives failure to retry to failure. It says
+     * nothing about empty to FIRST failure, which is the announcement a PM
+     * actually gets. Keying the region on whether the lookup has failed would
+     * remount it already populated exactly there, killing the first
+     * announcement, and every other test in this file would stay green.
+     */
+    it("is the same node before the news and after it", async () => {
+      // The FIRST request is held open, so the resolving arm is observable,
+      // and then it is failed. One mount, one query, one real transition.
+      let fail: () => void = () => {
+        throw new Error("the lookup never reached the stub");
+      };
+      stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        return new Promise<Response>((resolve) => {
+          fail = () =>
+            resolve(jsonResponse({ error: "nope" }, { status: 502 }));
+        });
+      });
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      await screen.findByText("Looking up the folder…");
+      const before = announcement();
+      expect(before).toHaveTextContent("");
+
+      fail();
+      await waitFor(() =>
+        expect(announcement()).toHaveTextContent(/could not get a link/i),
+      );
+      // The node that was empty is the node that now carries the reason. A
+      // remount here would have announced nothing.
+      expect(announcement()).toBe(before);
+    });
+
+    it("carries the reason, with a lead-in, once the lookup fails", async () => {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse(
+              { error: "nothing there", reason: "no_folder_yet" },
+              { status: 409 },
+            )
+          : jsonResponse({}),
+      );
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      await screen.findByRole("button", { name: /retry/i });
+      // The lead-in is not decoration. This region is read BEFORE the visible
+      // paragraph, so without it a linear reader meets the same sentence twice
+      // with nothing saying which row either belongs to.
+      await waitFor(() =>
+        expect(announcement()).toHaveTextContent(
+          /^Jobsite folder link: .*nothing has reached dropbox/i,
+        ),
+      );
+    });
+
+    it("speaks the reason on the arm that has no control to describe it", async () => {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse(
+              { error: "cannot work out the folder", reason: "folder_unknown" },
+              { status: 409 },
+            )
+          : jsonResponse({}),
+      );
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      await screen.findByText(/folder link is not available/i, VISIBLE_REASON);
+      // THE ARM THIS FEATURE IS FOR. No Retry, therefore no
+      // `aria-describedby`, therefore this region is the only channel rather
+      // than the belt to the description's braces.
+      expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+      expect(announcement()).toHaveTextContent(
+        /^Jobsite folder link: .*folder link is not available/i,
+      );
+    });
+
+    /**
+     * THE FAILURE THIS WHOLE ARM EXISTS FOR, and the one an end-state
+     * assertion cannot see.
+     *
+     * A second identical failure leaves the same words in the region, so
+     * without an intermediate state the text never changes and a polite live
+     * region announces NOTHING. The PM presses Retry on jobsite cellular,
+     * waits, and hears silence, which is verbatim the defect `retry-button.tsx`
+     * exists to fix on the visual side.
+     *
+     * So the intermediate commit is asserted WHILE THE SECOND REQUEST IS STILL
+     * OPEN, not inferred from the end state. A test that only checked the
+     * final text would pass on the broken implementation and on a React batch
+     * that coalesced the two notifications into one render.
+     */
+    it("announces again when the retry fails the same way", async () => {
+      // Seeded with a THROW rather than null or a no-op. If the second
+      // lookup never reaches the stub, this test would otherwise sail past
+      // the release and assert the end state it was going to reach anyway.
+      let release: () => void = () => {
+        throw new Error("the retry never reached the stub");
+      };
+      let calls = 0;
+      stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        calls += 1;
+        const answer = () =>
+          jsonResponse(
+            { error: "nothing there", reason: "no_folder_yet" },
+            { status: 409 },
+          );
+        if (calls === 1) return answer();
+        return new Promise<Response>((resolve) => {
+          release = () => resolve(answer());
+        });
+      });
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      const retry = await screen.findByRole("button", { name: /retry/i });
+      const region = announcement();
+      await waitFor(() =>
+        expect(region).toHaveTextContent(/nothing has reached dropbox/i),
+      );
+
+      await userEvent.click(retry);
+      // OBSERVED IN FLIGHT. This is the assertion the feature turns on.
+      await waitFor(() =>
+        expect(region).toHaveTextContent(
+          "Trying the jobsite folder link again.",
+        ),
+      );
+
+      release();
+      await waitFor(() =>
+        expect(region).toHaveTextContent(/nothing has reached dropbox/i),
+      );
+      // SAME NODE THROUGHOUT. A region that unmounted and came back would have
+      // satisfied every text assertion above and announced nothing at all.
+      expect(announcement()).toBe(region);
+      expect(region).toBeInTheDocument();
+    });
+
+    /**
+     * SUCCESS SAYS NOTHING, and that is a decision this file already made.
+     *
+     * The component moves focus to the recovered link on purpose, and a screen
+     * reader reads the newly focused control, whose accessible name already
+     * says the folder link is here. A second polite announcement would either
+     * queue behind that or interrupt it.
+     */
+    it("says nothing when the lookup recovers, because the focus already does", async () => {
+      let calls = 0;
+      stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        calls += 1;
+        return calls === 1
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({ url: LINK });
+      });
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      const retry = await screen.findByRole("button", { name: /retry/i });
+      const region = announcement();
+      await userEvent.click(retry);
+
+      const link = await screen.findByRole("link", {
+        name: /open the jobsite folder/i,
+      });
+      await waitFor(() => expect(link).toHaveFocus());
+      expect(region).toHaveTextContent("");
+    });
+
+    /**
+     * A REMOUNT MUST NOT CLAIM SOMEBODY RETRIED.
+     *
+     * `heldFailure` is component state and dies with the unmount, while
+     * `errorUpdateCount` survives in the query cache and this query holds no
+     * data when it fails. So the first commit after returning to a report
+     * inside `gcTime` has `linkFailed` true, `isFetching` true, and no reason
+     * at all. Announcing there would mount the region already populated, which
+     * announces nothing, AND assert a lookup nobody asked for.
+     *
+     * Deleting the `folderFailure !== undefined` clause turns this red.
+     */
+    it("does not claim a retry when a remount refetches on its own", async () => {
+      // THE SECOND LOOKUP IS HELD OPEN, and that is what makes this a reliable
+      // test rather than a lucky one. The commit under test is the first one
+      // after the remount, where the error has been optimistically cleared and
+      // no reason is known yet. If the refetch is allowed to settle, the panel
+      // is back in its ordinary failed state by the time anything is read, and
+      // whether the assertion lands inside the in-flight window is left to how
+      // `waitFor` happens to poll. Measured: the mutation IS caught that way
+      // today, which is worse than it sounds, because a kill that depends on
+      // timing is a kill that stops happening on a slower machine.
+      let release: () => void = () => {
+        throw new Error("the remount refetch never reached the stub");
+      };
+      let calls = 0;
+      const fetchStub = stubFetch((url) => {
+        if (!url.includes("dropbox-folder-link")) return jsonResponse({});
+        calls += 1;
+        const answer = () => jsonResponse({ error: "nope" }, { status: 502 });
+        if (calls === 1) return answer();
+        return new Promise<Response>((resolve) => {
+          release = () => resolve(answer());
+        });
+      });
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+      });
+      const first = renderWithClient(
+        <DropboxDelivery report={delivered()} />,
+        client,
+      );
+      await screen.findByRole("button", { name: /retry/i });
+      expect(linkCalls(fetchStub)).toHaveLength(1);
+      first.unmount();
+
+      renderWithClient(<DropboxDelivery report={delivered()} />, client);
+      // THE REFETCH HAS TO ACTUALLY HAPPEN, or this proves nothing. A failed
+      // query holds no data and is therefore always stale, so it is loaded
+      // again on mount and the error is optimistically cleared while the error
+      // count survives. That is the state under test. Without this assertion,
+      // turning the refetch off would satisfy the one below by removing the
+      // situation rather than by handling it.
+      await waitFor(() => expect(linkCalls(fetchStub)).toHaveLength(2));
+      // SILENCE, not the absence of one phrase. Forbidding only the word
+      // "trying" pinned one of the two clauses guarding this window and left
+      // the other tested by nothing: dropping `!isFetching` from the arm below
+      // announced a FABRICATED generic reason for a lookup still in flight, and
+      // passed every test in the package. There is no reason to give here, so
+      // the only correct output is nothing at all.
+      expect(announcement()).toHaveTextContent("");
+      release();
+      // And once it settles it says the reason, so the silence above was the
+      // guard doing its job rather than the region being broken outright.
+      await waitFor(() =>
+        expect(announcement()).toHaveTextContent(/could not get a link/i),
+      );
+    });
+
+    it("empties when delivery is switched off under a live failure", async () => {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({}),
+      );
+      // `rerenderWithClient`, not testing-library's bare `rerender`: the bare
+      // one replaces the provider too, remounting every hook, which is a
+      // different transition from the one under test.
+      const { rerenderWithClient } = renderWithClient(
+        <DropboxDelivery report={delivered()} />,
+      );
+      await screen.findByRole("button", { name: /retry/i });
+      expect(announcement()).toHaveTextContent(/could not get a link/i);
+
+      // The row goes, but the region lives outside it and the observer still
+      // holds the cached error, so without `linkEnabled` as the FIRST branch
+      // this would keep announcing a reason for a row nobody can see.
+      rerenderWithClient(
+        <DropboxDelivery report={delivered({ state: "off" })} />,
+      );
+      expect(
+        screen.queryByRole("button", { name: /retry/i }),
+      ).not.toBeInTheDocument();
+      expect(announcement()).toHaveTextContent("");
+    });
+
+    /**
+     * THE DUPLICATION IS THE ACCEPTED COST, SO IT IS PINNED.
+     *
+     * Announcing the reason means it exists twice: once visible, once in the
+     * region. Left unpinned it drifts silently in either direction. One would
+     * mean the region emptied and nothing is announced any more; three would
+     * mean a reader meets it a third time.
+     */
+    it("puts the sentence on screen exactly twice, and only one is a live region", async () => {
+      stubFetch((url) =>
+        url.includes("dropbox-folder-link")
+          ? jsonResponse({ error: "nope" }, { status: 502 })
+          : jsonResponse({}),
+      );
+      renderWithClient(<DropboxDelivery report={delivered()} />);
+
+      const retry = await screen.findByRole("button", { name: /retry/i });
+      await waitFor(() =>
+        expect(
+          screen.getAllByText(/could not get a link to the folder/i),
+        ).toHaveLength(2),
+      );
+
+      const visible = screen.getByText(
+        /could not get a link to the folder/i,
+        VISIBLE_REASON,
+      );
+      // The visible half stopped claiming to announce. Two polite regions
+      // carrying the same sentence is the double-read this split avoids.
+      expect(visible.closest("[aria-live]")).toBeNull();
+      // AND THE OTHER HALF POSITIVELY IS ONE. Asserting only the negative above
+      // left the whole feature unguarded: deleting `aria-live` from the region
+      // is the difference between announcing and not announcing anything at
+      // all, and it passed the entire file. A mutation battery is what caught
+      // that, which is the argument for running one.
+      expect(announcement()).toHaveAttribute("aria-live", "polite");
+      // Hidden, or it is a duplicate sentence on screen rather than an
+      // announcement.
+      expect(announcement()).toHaveClass("sr-only");
+      // BEFORE the row, so a linear reader meets the lead-in as an
+      // introduction rather than as an echo of a sentence already read.
+      expect(
+        announcement()!.compareDocumentPosition(visible) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // And it is still what the control describes itself with, which is the
+      // job it was actually doing.
+      expect(visible.id).toBe(retry.getAttribute("aria-describedby"));
+    });
+  });
+
+  /**
+   * WHAT TELLS THE TWO CONTROLS APART, which was the word inside them and
+   * nothing else.
+   *
+   * Send again is a full-width bar, outline unless the push is itself the fix.
+   * In the failure arm this Retry was
+   * the same width, the same height, the same border and the same uppercase
+   * treatment, and unlike the resolved arm's link it carries no glyph. Filling
+   * it is the differentiator, and it is asserted on the emitted classes because
+   * jsdom paints nothing: the browser gate measures the contrast.
+   */
+  /**
+   * WHICH CONTROL IS FILLED, in both directions.
+   *
+   * A single case here would have shipped the defect this pair exists to
+   * prevent. The row renders whenever a report was EVER delivered, so it is on
+   * screen in states where the contractor does NOT have the current version,
+   * and the browser gate's own fixture is one of those. Asserting the fill in
+   * the delivered case alone measures the one state where a constant would have
+   * looked right.
+   */
+  const failingLookup = () =>
+    stubFetch((url) =>
+      url.includes("dropbox-folder-link")
+        ? jsonResponse({ error: "nope" }, { status: 502 })
+        : jsonResponse({}),
+    );
+
+  // `bg-primary` is asserted rather than the absence of the old variant: it is
+  // what the filled variant emits and what the outline one never does.
+  const FILL = "bg-primary";
+
+  it("fills the Retry when the lookup is the only thing broken", async () => {
+    failingLookup();
+    renderWithClient(<DropboxDelivery report={delivered()} />);
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(retry.className).toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+    // The browser check's ONLY handle on this control, and nothing else in the
+    // suite notices if it goes. Losing it degrades that check to "not
+    // measured", which this project treats as noise rather than as a failure,
+    // on a check that is manual and easy to skip.
+    expect(retry).toHaveAttribute("data-dropbox-folder-retry");
+
+    // Identical in every other respect, so the fill reads as rank rather than
+    // as two unrelated controls. An earlier version made the promoted control
+    // the smaller and lighter of the two, which ran every typographic signal
+    // opposite to the fill.
+    for (const shared of [
+      "w-full",
+      "min-h-11",
+      "rounded-none",
+      "font-bold",
+      "tracking-widest",
+    ]) {
+      expect(retry.className).toContain(shared);
+      expect(push.className).toContain(shared);
+    }
+    expect(retry.className).not.toContain("text-xs");
+  });
+
+  it("gives the fill to Send again when the contractor is the one missing out", async () => {
+    failingLookup();
+    // `stuck` with a previous delivery: the row still renders because a version
+    // reached Dropbox once, but THIS one has not, and the push is the only
+    // control that mends that. It is also the one state the push is pressable
+    // in, and the state the browser gate drives.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({
+          state: "stuck",
+          has_stale_copy: true,
+          can_push: true,
+        })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(push.className).toContain(FILL);
+    expect(retry.className).not.toContain(FILL);
+    // And the loud one is the one a PM can actually press.
+    expect(push).toBeEnabled();
+  });
+
+  it("refuses to fill both, even if the server says both apply", async () => {
+    failingLookup();
+    // A payload today's server does not send: delivered AND pushable. The rule
+    // has to hold anyway, because this bundle validates none of it and the file
+    // next door says a newer server is expected. Making the flags independent
+    // would render two equally loud commands here and pass every other test.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({ state: "synced", can_push: true })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(retry.className).toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+  });
+
+  /**
+   * THE FILL FOLLOWS THE AFFORDANCE, asserted in both directions.
+   *
+   * A control that cannot be pressed right now is never the loud one. Asserted
+   * WHILE the request is open rather than after it settles: an earlier version
+   * read the class straight after the click, which two different clauses could
+   * satisfy in adjacent moments, so which one it killed was decided by where
+   * the polling helper landed. This file rejects that pattern thirty lines up
+   * and then committed it.
+   */
+  it("drops the promotion while the push is in flight, and takes it back after", async () => {
+    let release: () => void = () => {
+      throw new Error("the push never reached the stub");
+    };
+    stubFetch((url) => {
+      if (url.includes("dropbox-folder-link"))
+        return jsonResponse({ error: "nope" }, { status: 502 });
+      if (url.includes("dropbox-sync"))
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(jsonResponse({ state: "stuck", can_push: true }));
+        });
+      return jsonResponse({});
+    });
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({
+          state: "stuck",
+          has_stale_copy: true,
+          can_push: true,
+        })}
+      />,
+    );
+
+    const push = await screen.findByRole("button", { name: /send again/i });
+    expect(push.className).toContain(FILL);
+
+    await userEvent.click(push);
+
+    // In flight: not pressable, so not promoted. Deleting the in-flight clause
+    // leaves a filled control that refuses the next press.
+    await waitFor(() => expect(push).toBeDisabled());
+    expect(push.className).not.toContain(FILL);
+
+    release();
+
+    // And it comes back, because the fill tracks the affordance rather than
+    // latching. An earlier version suppressed this permanently through a
+    // mutation success flag that nothing ever clears, which left a later report
+    // enabled and unfilled beside an outline Retry.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /send again/i }).className,
+      ).toContain(FILL),
+    );
+  });
+
+  it("leaves them tellable apart when it fills neither", async () => {
+    failingLookup();
+    // Queued: nothing is broken enough to act on, so neither is promoted. They
+    // are still distinguishable, because the push is natively disabled here and
+    // carries the primitive's dimming while the Retry does not.
+    renderWithClient(
+      <DropboxDelivery
+        report={delivered({ state: "pending", can_push: false })}
+      />,
+    );
+
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    const push = screen.getByRole("button", { name: /send again/i });
+
+    expect(retry.className).not.toContain(FILL);
+    expect(push.className).not.toContain(FILL);
+    expect(push).toBeDisabled();
+    expect(retry).not.toBeDisabled();
   });
 });
