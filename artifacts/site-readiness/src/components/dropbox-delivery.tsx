@@ -459,6 +459,62 @@ export function DropboxDelivery({ report }: { report: Report }) {
   });
 
   /**
+   * WHAT A SCREEN READER IS TOLD ABOUT THIS ROW, which nothing told it before.
+   *
+   * The visible sentence below carries `aria-describedby` and is read AT FOCUS,
+   * which is not an announcement. It also used to carry `aria-live`, and could
+   * not deliver one: it is mounted already populated inside a subtree that
+   * appears at the same moment, and `error-panel.tsx` records the measurement
+   * that a region inserted already populated is announced inconsistently, iOS
+   * VoiceOver commonly not at all. So the region here is permanently mounted
+   * and starts EMPTY, the shape `report-detail.tsx` and `rename-project.tsx`
+   * already use, and the visible sentence has stopped claiming to be a live
+   * region so the same words are not announced twice.
+   *
+   * THE ARM THAT MATTERS MOST IS `folder_unknown`. It offers no Retry at all,
+   * so it has no `aria-describedby` either, and until this region existed the
+   * reason that folder cannot be shown reached a screen reader through NOTHING,
+   * permanently, with no control to discover. Everywhere else this is the belt
+   * to the description's braces; there it is the only channel.
+   *
+   * `linkEnabled` IS THE FIRST BRANCH, not a decoration. This region sits
+   * outside the row, so when delivery is switched off after a failure the
+   * observer still holds the cached error and `linkFailed` stays true. Without
+   * this clause the panel would announce a reason for a row that is not on
+   * screen.
+   *
+   * `folderFailure !== undefined` IS WHAT MAKES A REMOUNT HONEST. `heldFailure`
+   * is component state and dies with the unmount, while `errorUpdateCount`
+   * survives in the query cache and this query holds no data when it fails. So
+   * the first commit after returning to a report inside `gcTime` has
+   * `linkFailed` true, `isFetching` true, and no reason at all. Announcing
+   * there would both mount the region already populated, which announces
+   * nothing, and claim a lookup somebody had asked for. The row's own behaviour
+   * on that path is wrong in three further ways and is carded, not fixed here.
+   *
+   * "TRYING AGAIN" RATHER THAN "RETRYING", and the wording is doing a state
+   * machine's job. This arm exists so that a second identical failure is a
+   * CHANGE and therefore announced: without it the text is the same before and
+   * after, and a PM who presses Retry on jobsite cellular hears nothing at all,
+   * which is the exact defect `retry-button.tsx` exists to fix. But "retrying"
+   * asserts that the PM acted, and this expression cannot know that. "Trying
+   * again" is true whether the repeat lookup came from the Retry or from some
+   * later caller refetching this key, so the sentence cannot become a lie.
+   *
+   * It is the THIRD expression in this file mirroring this row's arm
+   * conditions, after the markup and `retryRendered` below. That cost is real
+   * and is carded; consolidating them touches the focus expression whose bug
+   * shipped twice, which is not a ride-along inside this change.
+   */
+  const folderLinkAnnouncement = !linkEnabled
+    ? ""
+    : linkFailed && folderLink.isFetching && folderFailure !== undefined
+      ? "Trying the jobsite folder link again."
+      : linkFailed && !folderLink.isFetching
+        ? `Jobsite folder link: ${folderLinkMessage(folderFailure)}`
+        : "";
+
+  /**
    * WHERE THE FOCUS GOES WHEN THE RETRY WORKS, which is not the same question as
    * where it goes when the Retry is PRESSED.
    *
@@ -621,6 +677,14 @@ export function DropboxDelivery({ report }: { report: Report }) {
           message this row grows later, none of which is true of a reserved
           height.
 
+          THE POSITION WAS ONLY EVER HALF OF IT. Retry sat exactly where the
+          resolved link sat and was still, in the failed arm, indistinguishable
+          from the Send again bar below: same width, same height, same border,
+          same uppercase treatment, and no glyph on this side where the resolved
+          arm has one. Position stopped the mis-tap; appearance still invited
+          it. That is fixed on the control itself, by filling it, and the
+          reasoning is at the call site.
+
           THE BOUND, because the stronger claim is false and was written here
           first. This is a guarantee about THIS ARM's own growth, which is the
           reflow the defect came from, and not about absolute position. Measured
@@ -636,6 +700,36 @@ export function DropboxDelivery({ report }: { report: Report }) {
           The browser gate measures it in the FAILED state rather than only the
           resolving and resolved ones, which is what the shipped version left
           unmeasured and is why this reached production. */}
+      {/* PERMANENTLY MOUNTED, OUTSIDE THE ROW, AND BEFORE IT. All three are
+          decisions.
+
+          Mounted and outside, because it has to exist before the news does: a
+          live region inserted along with its first message is frequently not
+          announced, the reader having nothing to compare against. The row it
+          reports on is conditional, so the region cannot live inside it.
+
+          It costs no layout, and the reason is `sr-only` being
+          `position:absolute` rather than merely being outside the row. An
+          in-flow element outside the row would still land in the panel's flow
+          and move Send again, which is the accounting the browser gate's growth
+          assertion measures and the geometry the other half of this change
+          owns.
+
+          BEFORE the row rather than after, so that for anyone reading the panel
+          linearly the lead-in introduces the reason instead of echoing one they
+          have already met. The sentence is deliberately duplicated between here
+          and the visible paragraph, which is the accepted cost of announcing it
+          at all, and the tests pin that there are exactly two of it so it
+          cannot silently drift to one or three.
+
+          `data-live` NAMES it. This page already carries `finding-deleted` and
+          `report-refreshed`, and this panel has its own unnamed push-outcome
+          region below, so a selector on `[aria-live]` matches four elements and
+          throws, which reads as "not measured" rather than as a failure. */}
+      <p data-live="dropbox-folder-link" aria-live="polite" className="sr-only">
+        {folderLinkAnnouncement}
+      </p>
+
       {linkEnabled && (
         <div className="min-h-11 flex items-center">
           {folderLink.isPending && !linkFailed && (
@@ -713,17 +807,69 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   there: that control is natively `disabled`, so its own
                   description is unreachable by focus.
 
-                  MUTED, never destructive. In direct sunlight, red under a
-                  green Delivered check reads at a glance as delivery being
-                  broken. A link lookup failing is not a stop.
+                  MUTED, never destructive, and that is about the COLOUR rather
+                  than the prominence. In direct sunlight, red under a green
+                  Delivered check reads at a glance as delivery being broken,
+                  and a link lookup failing is not a stop. The control above is
+                  filled and therefore the loudest thing in this arm, which is a
+                  different claim and the correct one: the report IS delivered,
+                  so the only thing broken here is the link, and the only
+                  control that mends it should lead.
 
                   It also says nothing about delivery, deliberately: any mention
                   of Dropbox having or not having the report would contradict the
                   status line three rows above. */}
               {folderLinkRetryable(folderFailure) && (
                 <RetryButton
-                  variant="outline"
-                  className="w-full min-h-11 touch-manipulation rounded-none font-bold uppercase tracking-widest"
+                  // FILLED, AND THAT IS THE WHOLE DIFFERENTIATOR. Send again
+                  // below is a full-width outline bar with the same height, the
+                  // same border and the same uppercase treatment, and in the
+                  // failure arm this control had no glyph either, so the two
+                  // differed by the word inside them and nothing else. Read
+                  // one-handed, in sunlight, sometimes gloved, a 1px border is
+                  // the weakest signal a control has; a fill is the strongest.
+                  //
+                  // NOT NARROWER, which was the other option and was measured
+                  // out. `size="sm"` on the mono face gives a resting `Retry`
+                  // of about 62px and an in-flight `Retrying…` of about 123px,
+                  // because the base string's `[&_svg]:size-4` outranks the
+                  // spinner's own `w-3` and both `gap-2` and `mr-2` apply. A
+                  // content-width control therefore DOUBLES under the finger
+                  // that just pressed it, and pinning it needs either a magic
+                  // number or a width-reservation slot on the shared control.
+                  // Full width has no such state.
+                  //
+                  // AND IT IS THE RIGHT HIERARCHY, which the narrow version had
+                  // backwards. In this arm the report IS delivered and only the
+                  // link lookup failed, so this is the only control on screen
+                  // that fixes anything, while Send again would re-queue a
+                  // delivery the client already has.
+                  //
+                  // `variant` is passed because `RetryButton` requires it and
+                  // supplies no default, precisely so a shared component cannot
+                  // silently re-decide a measured choice. The filled variant
+                  // paints its own ground, so its label does not depend on the
+                  // colour of the panel around it; `report-detail.tsx` records
+                  // the same reasoning with the numbers behind it, and the
+                  // browser gate measures this one.
+                  variant="default"
+                  size="sm"
+                  // `rounded-none` explicitly, or `size="sm"` brings its own
+                  // `rounded-md` and this becomes the only rounded control on a
+                  // square page. `min-h-11` and `touch-manipulation` for the
+                  // reason every other call site on this page carries them:
+                  // components/ui is a vendored fork and these lines are what
+                  // holds the floor the day someone re-vendors it.
+                  className="w-full min-h-11 rounded-none touch-manipulation font-mono text-xs uppercase"
+                  // A HANDLE OF ITS OWN, for the gate. It measures this label's
+                  // contrast against its own fill, and its helper takes a CSS
+                  // selector rather than a role. Looking it up by name page-wide
+                  // is what this file already records as unsafe: a second Retry
+                  // on the same page threw a strict-mode violation once, and a
+                  // throw reads as "not measured" rather than as a failure.
+                  // `RetryButton` bakes in no shared attribute on purpose, so it
+                  // arrives through the rest props.
+                  data-dropbox-folder-retry=""
                   isRetrying={folderLink.isFetching}
                   label="Retry"
                   onRetry={() => void folderLink.refetch()}
@@ -736,30 +882,33 @@ export function DropboxDelivery({ report }: { report: Report }) {
                   }}
                 />
               )}
-              {/* POLITE, because this row appears asynchronously. A sighted PM
-                  watches the resolving line become a failure. Polite rather
-                  than assertive: nothing here interrupts, and the panel's push
-                  outcome below uses the same politeness for the same reason.
+              {/* NOT A LIVE REGION ANY MORE, and that is the fix rather than a
+                  removal. This paragraph carried `aria-live="polite"` and could
+                  never deliver on it: it is mounted ALREADY POPULATED inside a
+                  subtree that appears at the same moment, and `error-panel.tsx`
+                  records the measurement that a region inserted already
+                  populated is announced inconsistently, iOS VoiceOver commonly
+                  not at all.
 
-                  WHAT IT DOES NOT DO, stated because an earlier version of this
-                  comment credited it with the whole guarantee. This paragraph
-                  is mounted ALREADY POPULATED, inside a subtree that appears at
-                  the same moment, and `error-panel.tsx` records the measurement
-                  that a live region inserted already populated is announced
-                  inconsistently, iOS VoiceOver commonly not at all. So the
-                  thing that actually delivers the reason is the
-                  `aria-describedby` above, at the control. The live region is
-                  the belt, not the braces.
+                  The announcement now comes from the permanently mounted region
+                  at the top of this panel, which is the shape that works. Two
+                  polite regions carrying the same sentence would be announced
+                  twice by any reader that handles either, so this one keeps the
+                  job it was actually doing: it is the `aria-describedby` target
+                  above, read at focus, which is a description and not an
+                  announcement.
 
-                  The shape that WOULD announce reliably is the push outcome
-                  below: permanently mounted, only its children changing. Doing
-                  that here means a paragraph present in every arm of this row,
-                  which changes the row's height accounting, and the row's
-                  height is the whole subject of this card. It is deliberately a
-                  separate change rather than a ride-along. */}
+                  `data-folder-reason` because the sentence now appears twice in
+                  the document, here and in that region, so every selector that
+                  used to find it by its words matches two elements. In the
+                  browser gate that throws a strict-mode violation which its own
+                  `.catch(() => null)` converts into "not found", so the gate
+                  would stop waiting for this arm to paint and go on to measure
+                  a row that may still be resolving. The handle is what keeps
+                  both instruments pointed at the visible half. */}
               <p
                 id={folderReasonId}
-                aria-live="polite"
+                data-folder-reason=""
                 className="text-muted-foreground font-normal text-xs"
               >
                 {folderLinkMessage(folderFailure)}
