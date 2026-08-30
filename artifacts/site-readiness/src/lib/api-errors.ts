@@ -110,3 +110,31 @@ export function isServerError(error: unknown): boolean {
 export function isNotFound(error: unknown): boolean {
   return statusOf(error) === 404;
 }
+
+/**
+ * The stable reason a refusal carried, or undefined if it carried none.
+ *
+ * Read off `data`, which is where the generated client parks the parsed body of
+ * a failed response. STRUCTURALLY, like `statusOf` above and for the same
+ * reason: the client does not re-export its error class.
+ *
+ * A refusal that says why is not the same as one that does not, and the
+ * difference matters most where the status alone is ambiguous. The re-filing
+ * route answers 404 for three different things (the report is gone, the
+ * destination jobsite is gone, or this bundle is newer than the server it
+ * reached) and 409 for four, and a caller shown "check your connection" for any
+ * of them is being told something untrue: the request arrived, the server
+ * decided, and it said which decision it made.
+ *
+ * Callers must tolerate a reason they have not heard of. A deployed bundle
+ * outlives the server it talks to in this product, in both directions, so an
+ * unknown value has to fall through to the generic sentence rather than render
+ * nothing.
+ */
+export function reasonOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const data = (error as { data?: unknown }).data;
+  if (typeof data !== "object" || data === null) return undefined;
+  const reason = (data as { reason?: unknown }).reason;
+  return typeof reason === "string" ? reason : undefined;
+}

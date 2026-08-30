@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/select";
 import { RetryButton } from "@/components/retry-button";
 import { disambiguatorsFor } from "@/lib/duplicate-project-names";
-import { isNotFound } from "@/lib/api-errors";
+import { reasonOf } from "@/lib/api-errors";
 import {
   useMoveReportToProject,
   useListProjects,
@@ -23,6 +23,51 @@ import {
   getListReportJobsQueryKey,
   type Report,
 } from "@workspace/api-client-react";
+
+/**
+ * What to say about a refusal, keyed off the server's own reason.
+ *
+ * Every one of these responses is a DECISION, not a lost answer: the
+ * transaction rolled back and the server said which rule stopped it. Rendering
+ * "we could not confirm whether the report moved" for all of them is worse than
+ * vague, it is false, and it is most wrong on the likeliest one: a delivery
+ * holding the report is a wait of about a minute, and the generic sentence
+ * tells the PM to go and check whether their move landed.
+ *
+ * The fallback stays for a reason nothing here recognises. A bundle outlives
+ * the server it talks to in this product, so an unknown value must degrade to
+ * the honest uncertainty rather than to silence.
+ */
+const REFUSAL_COPY: Record<string, string> = {
+  report_gone: "This report is no longer there. Go back to the dashboard.",
+  project_gone:
+    "That jobsite no longer exists. Refresh to see the current list, then pick again.",
+  same_project: "This report is already filed under that jobsite.",
+  already_delivered:
+    "Dropbox already has this report, so it cannot be re-filed yet. Nothing changed.",
+  delivery_in_progress:
+    "A delivery is working on this report right now. Nothing changed. Try again in a few minutes.",
+  moved_meanwhile:
+    "Somebody else re-filed this report while you were looking at it. Refresh to see where it is now.",
+};
+
+/**
+ * The delivery states this bundle knows will actually send something.
+ *
+ * A SET rather than a negation of the two that do not, because the negation
+ * answers "yes" for a state this bundle has never heard of and for a report
+ * carrying no delivery record at all. The API's own docs say this vocabulary is
+ * appended to and never narrowed, so a consumer has to tolerate a value it does
+ * not know rather than assume the set is closed.
+ */
+/** Said in two places, so it is written once. */
+const ALREADY_DELIVERED =
+  "Dropbox already has this report, so it cannot be re-filed yet.";
+
+const DELIVERS = new Set(["pending", "retrying", "synced", "stuck", "failing"]);
+
+const UNKNOWN_REFUSAL =
+  "We could not confirm whether the report moved. Refresh the report and check its jobsite before trying again.";
 
 /**
  * Re-file a report under a different jobsite, from the report itself.
@@ -57,10 +102,12 @@ export function MoveReportSection({ report }: { report: Report }) {
   const [movedNote, setMovedNote] = useState<string | null>(null);
   const openRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const reviewRef = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
   const selectId = useId();
   const consequencesId = useId();
   const errorId = useId();
+  const reasonId = useId();
 
   const {
     data: projects,
@@ -80,10 +127,16 @@ export function MoveReportSection({ report }: { report: Report }) {
   const disambiguators = useMemo(() => disambiguatorsFor(all), [all]);
   const choices = all.filter((p) => p.id !== report.project_id);
 
+  // "added" is not decoration. Without it the confirmation reads
+  // "Perry's (Aug 3, 2026)" with nothing saying what the date IS, at the step
+  // this file calls the one that cannot be undone. manage-projects.tsx already
+  // writes it that way.
   const labelFor = (id: number, name: string) => {
     const extra = disambiguators.get(id);
-    return extra ? `${name} (${extra})` : name;
+    return extra ? `${name} (added ${extra})` : name;
   };
+
+  const chosen = choices.find((p) => String(p.id) === target) ?? null;
 
   const { mutate, isPending, isError, error, reset } = useMoveReportToProject({
     mutation: {
@@ -102,7 +155,6 @@ export function MoveReportSection({ report }: { report: Report }) {
         queryClient.invalidateQueries({
           queryKey: getListReportJobsQueryKey(),
         });
-        const chosen = choices.find((p) => String(p.id) === target);
         setMovedNote(
           chosen
             ? `Report moved to ${labelFor(chosen.id, chosen.name)}.`
@@ -126,13 +178,24 @@ export function MoveReportSection({ report }: { report: Report }) {
     if (confirming) confirmRef.current?.focus();
   }, [confirming]);
 
+  // Leaving the confirm step destroys the button under the finger, and without
+  // this focus falls to <body>. delete-report.tsx carries the same effect for
+  // the same transition; rename-project.tsx states the cost in this product's
+  // terms, that on a phone the next swipe scrolls the page instead of moving
+  // through the form.
+  const wasConfirming = useRef(false);
+  useEffect(() => {
+    if (wasConfirming.current && !confirming && !isPending) {
+      reviewRef.current?.focus();
+    }
+    wasConfirming.current = confirming;
+  }, [confirming, isPending]);
+
   const delivered = report.dropbox_sync?.synced_at ?? null;
   const state = report.dropbox_sync?.state ?? null;
 
-  const chosen = choices.find((p) => String(p.id) === target) ?? null;
-
   const blocked = delivered
-    ? "Dropbox already has this report, so it cannot be re-filed yet."
+    ? ALREADY_DELIVERED
     : choices.length === 0 && !projectsPending && !projectsFailed
       ? "No other jobsite to move this to. A jobsite is created with its first walkthrough."
       : null;
@@ -183,9 +246,7 @@ export function MoveReportSection({ report }: { report: Report }) {
           </Button>
           {/* A disabled control always says why. */}
           {delivered && (
-            <p className="text-xs text-muted-foreground">
-              Dropbox already has this report, so it cannot be re-filed yet.
-            </p>
+            <p className="text-xs text-muted-foreground">{ALREADY_DELIVERED}</p>
           )}
         </div>
       </>
@@ -208,19 +269,27 @@ export function MoveReportSection({ report }: { report: Report }) {
           // fails soft because the list only sharpens a sentence; here the list
           // IS the operation, so a failed load is a dead end rather than a
           // degraded view.
-          <div className="border-2 border-border bg-muted/40 p-3 space-y-2">
-            <p className="text-xs font-mono">
+          <div className="border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2">
+            <p className="text-xs font-mono text-destructive">
               Could not load the jobsites. Check your signal.
             </p>
             <RetryButton
-              // `variant` is passed because RetryButton requires it and
-              // supplies no default: its header records the ghost variant
-              // measuring 4.00:1 on a tinted surface like this one, below the
-              // floor index.css pins. The picker's own failed-list panel takes
-              // outline here for the same reason.
+              // The picker's failed-list panel, copied whole rather than
+              // approximated: same border, same tint, same text colour, same
+              // variant. RetryButton requires `variant` and supplies no
+              // default, deliberately, so that a call site cannot silently
+              // land on a pairing nobody measured.
+              //
+              // An earlier version of this comment cited the 4.00:1 figure in
+              // error-panel.tsx as the reason. That measurement is of the
+              // OUTLINE variant on the DESTRUCTIVE box, rgb(230,195,195) under
+              // a press, and this control was on `bg-muted/40` at the time, so
+              // the citation named the wrong variant and a surface it was not
+              // taken on. Matching the picker means this pairing is the one
+              // already on screen next door rather than a third invention.
               variant="outline"
               size="sm"
-              label="Try again"
+              label="Retry"
               // `isFetching`, not a pending flag: a list that had data once
               // never returns to pending, and this surface is exactly the one a
               // PM is most likely looking at when the retry does nothing
@@ -287,15 +356,21 @@ export function MoveReportSection({ report }: { report: Report }) {
               send it anywhere.
             </p>
           )}
-          {state !== "excluded" && state !== "off" && (
-            // No clock. The wait is the quiet period measured from the report's
-            // last edit, which a move deliberately does not touch, so a freshly
-            // generated report waits out the rest of its own. "In thirty
-            // seconds" was in an earlier draft of this and was simply false.
+          {DELIVERS.has(state ?? "") && (
+            // POSITIVE membership, never a negation of the two states above.
+            // `state` is null for a report whose sync record is absent, and a
+            // negation lets that fall through to a promise this bundle cannot
+            // make. The same negation would silently swallow any state a newer
+            // server adds, and the delivery vocabulary is documented as
+            // appended to rather than closed.
+            //
+            // No clock in the copy. The wait is the quiet period measured from
+            // the report's last edit, which a move deliberately does not touch,
+            // so a freshly generated report waits out the rest of its own. "In
+            // thirty seconds" was in an earlier draft and was simply false.
             <p className="text-muted-foreground">
               Dropbox gets it under the new jobsite, a few minutes after your
-              last edit. A delivery already under way still lands under the old
-              one.
+              last edit.
             </p>
           )}
         </div>
@@ -306,17 +381,19 @@ export function MoveReportSection({ report }: { report: Report }) {
             role="alert"
             className="text-xs font-mono text-destructive"
           >
-            {isNotFound(error)
-              ? "That jobsite or report is no longer there. Refresh to see the current list."
-              : // NOT "try again". A move that committed and lost its answer
-                // reaches the same-jobsite refusal on a second tap, so the
-                // operation is not idempotent from the PM's side even though
-                // its effect is.
-                "We could not confirm whether the report moved. Refresh the report and check its jobsite before trying again."}
+            {REFUSAL_COPY[reasonOf(error) ?? ""] ?? UNKNOWN_REFUSAL}
           </p>
         )}
 
-        {blocked && <p className="text-xs text-muted-foreground">{blocked}</p>}
+        {/* A switched-off control always says why, and this one is rendered
+            rather than revealed by a tap: the button carries
+            pointer-events-none, so a press cannot be answered by focusing a
+            reason the way the rename form's Save does. */}
+        {(blocked || !chosen) && (
+          <p id={reasonId} className="text-xs text-muted-foreground">
+            {blocked ?? "Choose a jobsite first."}
+          </p>
+        )}
 
         {confirming && chosen ? (
           <div className="space-y-2 border-t-2 border-border pt-3">
@@ -350,9 +427,22 @@ export function MoveReportSection({ report }: { report: Report }) {
                   // The half aria-disabled cannot do on its own: it is advice
                   // to assistive technology and stops no press.
                   if (isPending) return;
+                  // `blocked` is read from the report, which refetches on window
+                  // focus with no staleTime. A PM who primes this, switches
+                  // apps and comes back can return to a report that has since
+                  // been delivered, so the second step has to re-check the
+                  // condition the first step checked.
+                  if (blocked) return;
                   mutate({
                     reportId: report.id,
-                    data: { project_id: chosen.id },
+                    data: {
+                      project_id: chosen.id,
+                      // The jobsite this panel NAMED one line above. The server
+                      // refuses if the report has left it since, because the
+                      // sentence the PM confirmed would otherwise have been a
+                      // lie by the time it was honoured.
+                      expected_project_id: report.project_id,
+                    },
                   });
                 }}
                 className={`rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation ${
@@ -389,17 +479,24 @@ export function MoveReportSection({ report }: { report: Report }) {
           <div className="flex flex-col sm:flex-row gap-2">
             <Button
               type="button"
+              ref={reviewRef}
               size="sm"
               // aria-disabled rather than disabled, so the control keeps its
-              // name and its reason for a screen reader, and so a tap on it
-              // still reaches the handler that says why.
+              // name and its reason for a screen reader.
               aria-disabled={!chosen || Boolean(blocked)}
+              // ALWAYS pointed at the reason, which is always rendered while
+              // this is switched off. An earlier version dimmed nothing and
+              // said nothing in the state every PM starts in, with no jobsite
+              // chosen: a full-contrast 44px control that answers a tap with
+              // absolute silence. `index.css` excludes aria-disabled from both
+              // press utilities, so there is not even a tint to go on.
+              aria-describedby={!chosen || blocked ? reasonId : undefined}
               onClick={() => {
                 if (!chosen || blocked) return;
                 setConfirming(true);
               }}
               className={`rounded-none font-mono text-xs uppercase min-h-11 touch-manipulation ${
-                !chosen || blocked ? "pointer-events-none" : ""
+                !chosen || blocked ? "pointer-events-none opacity-50" : ""
               }`}
             >
               Review move

@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { and, eq, isNotNull } from "drizzle-orm";
@@ -34,11 +36,19 @@ import {
  * defect here.
  *
  * These builders are a COPY of the route's, which is the known weakness of this
- * instrument and is why the behavioural file asserts the tags as well. What
- * this catches that nothing else can is a WHERE or a lock strength that never
- * reaches the database, and a copy is enough for that: the two are compared by
- * a reader, and the route's own statements are pinned by shape in
- * reports-move-project.test.ts.
+ * instrument: a copy whose original is edited leaves this file green while
+ * asserting SQL that nothing executes. The repo's answer to that is a DRIFT
+ * REFUSAL, the way `frame-strip-ffmpeg-gate.mjs` refuses to run when its copy
+ * of the argv has moved, "because a gate measuring something the product no
+ * longer does reports green about code that is not running". The last test in
+ * this file is that refusal: it reads the route and fails when the fragments
+ * below are no longer the ones it ships.
+ *
+ * The claim this header used to make, that the route's statements are
+ * generally "pinned by shape" next door, was too strong and is withdrawn. The
+ * tag fake sees a table, a lock mode and a rendered condition; it does not see
+ * a SET payload or a parameter order. Those are covered by explicit assertions
+ * in the behavioural file rather than by this one.
  */
 function render(query: {
   getSQL: () => Parameters<PgDialect["sqlToQuery"]>[0];
@@ -166,5 +176,39 @@ describe("the re-filing statements, as SQL", () => {
     );
     expect(text).not.toContain("for share");
     expect(text).not.toContain("for update");
+  });
+});
+
+/**
+ * The drift refusal.
+ *
+ * Everything above renders builders written out a second time in this file, so
+ * every assertion here is about a lookalike. That is tolerable only while the
+ * lookalike is known to still look alike, and nothing but this test checks it.
+ *
+ * Fragments rather than whole statements, deliberately: whole ones would fail
+ * on a reformat and get deleted the first time prettier moved a bracket, which
+ * is how a guard stops guarding. Each fragment below is a term whose ABSENCE is
+ * a defect this file claims to catch.
+ */
+describe("this file still describes the route", () => {
+  const route = readFileSync(path.join(__dirname, "reports.ts"), "utf8");
+
+  it.each([
+    ["the report lock", '.for("update")'],
+    ["the destination lock", '.for("key share")'],
+    ["the delivery record delete", "delete(reportDropboxSyncsTable)"],
+    ["the guarded move", "eq(reportsTable.projectId, before.projectId)"],
+    ["the upload row's own filter", "isNotNull(reportJobsTable.projectId)"],
+  ])("still ships %s", (_label, fragment) => {
+    expect(route).toContain(fragment);
+  });
+
+  it("can tell that it is actually reading the route", () => {
+    // The positive control. A path that resolved to nothing would make every
+    // assertion above vacuous, which is the failure this whole file exists to
+    // refuse in the product.
+    expect(route).toContain('router.patch(\n  "/:reportId/project"');
+    expect(route.length).toBeGreaterThan(50_000);
   });
 });

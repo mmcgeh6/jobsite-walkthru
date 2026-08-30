@@ -1,4 +1,12 @@
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeAll,
+  afterAll,
+  beforeEach,
+} from "vitest";
 import express from "express";
 import request from "supertest";
 import fs from "fs";
@@ -153,8 +161,17 @@ vi.mock("@workspace/db", async () => {
       return c;
     };
     c.returning = () => returningResults[returningIndex++] ?? [];
-    c.then = (resolve: (v: unknown) => void) =>
+    c.then = (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => {
+      // The seam for a driver failure. Without it nothing in this file can
+      // drive the route's own catch, and the two exits below it are unreachable
+      // from any test.
+      if (globalThis.__moveThrowNext === true) {
+        globalThis.__moveThrowNext = false;
+        (reject ?? (() => {}))(new Error("connection terminated"));
+        return;
+      }
       resolve(queryResults[queryIndex++] ?? []);
+    };
     return c;
   };
 
@@ -200,15 +217,34 @@ vi.mock("@workspace/db", async () => {
 
 let app: express.Express;
 let tempDataDir: string;
+let previousDataDir: string | undefined;
+let signedOut = false;
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __moveThrowNext: boolean | undefined;
+}
+
+/** Make the next awaited statement reject, as a dropped connection would. */
+function setThrowOnNextQuery(on: boolean) {
+  globalThis.__moveThrowNext = on;
+}
 const logged: Array<Record<string, unknown>> = [];
 
 beforeAll(async () => {
   tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "move-project-test-"));
+  previousDataDir = process.env.DATA_DIR;
   process.env.DATA_DIR = tempDataDir;
   const router = (await import("./reports")).default;
   app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
+    // A session, because `movedBy` is the route's only forensic record of an
+    // operation that can aim a client deliverable at a different contractor's
+    // folder, and a harness that never sets `req.user` cannot assert it at all.
+    if (!signedOut) {
+      (req as unknown as { user?: { id: number } }).user = { id: 3 };
+    }
     (req as unknown as { log: Record<string, (o?: unknown) => void> }).log = {
       info: (o?: unknown) => {
         logged.push(o as Record<string, unknown>);
@@ -222,7 +258,15 @@ beforeAll(async () => {
   app.use(router);
 });
 
+afterAll(() => {
+  if (previousDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = previousDataDir;
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+});
+
 beforeEach(() => {
+  signedOut = false;
+  setThrowOnNextQuery(false);
   queryResults = [];
   queryIndex = 0;
   returningResults = [];
@@ -261,7 +305,12 @@ const responseRows = () => [
 function queueMove(
   sync: {
     syncedAt: Date | null;
-    retryAfter: Date | null;
+    /**
+     * What the DATABASE says about the lease, not a timestamp this process
+     * compares. The route selects a boolean computed by Postgres against its
+     * own clock, so the fixture supplies the answer rather than the input.
+     */
+    leaseHeld: boolean;
     dropboxPath: string | null;
   } | null,
 ) {
@@ -279,7 +328,9 @@ function queueMove(
 describe("PATCH /reports/:reportId/project", () => {
   it("re-files the report and answers with it", async () => {
     queueMove(null);
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(200);
     expect(res.body.id).toBe(5);
@@ -287,7 +338,9 @@ describe("PATCH /reports/:reportId/project", () => {
 
   it("writes project_id and NOTHING else on the report", async () => {
     queueMove(null);
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     // A positive control, not an absence. "revision is unchanged" as a
     // not.toHaveProperty passes for any mutant that bails at 400 or 404 before
@@ -299,8 +352,10 @@ describe("PATCH /reports/:reportId/project", () => {
   });
 
   it("does every write inside one transaction", async () => {
-    queueMove({ syncedAt: null, retryAfter: null, dropboxPath: "old/x.pdf" });
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    queueMove({ syncedAt: null, leaseHeld: false, dropboxPath: "old/x.pdf" });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(builderCalls[0]).toBe("transaction");
     // Every mutating call is on the tx chain. A write on the bare `db` chain
@@ -316,8 +371,10 @@ describe("PATCH /reports/:reportId/project", () => {
   });
 
   it("locks the report, the destination and the delivery record", async () => {
-    queueMove({ syncedAt: null, retryAfter: null, dropboxPath: null });
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    queueMove({ syncedAt: null, leaseHeld: false, dropboxPath: null });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     const locks = builderCalls.filter((c) => c.startsWith("tx:for"));
     expect(locks).toEqual([
@@ -328,8 +385,10 @@ describe("PATCH /reports/:reportId/project", () => {
   });
 
   it("removes the delivery record when one exists", async () => {
-    queueMove({ syncedAt: null, retryAfter: null, dropboxPath: "old/x.pdf" });
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    queueMove({ syncedAt: null, leaseHeld: false, dropboxPath: "old/x.pdf" });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     // The delete and its WHERE asserted as an ADJACENT PAIR, never as two
     // memberships. `toContain` twice passes for a delete carrying no WHERE at
@@ -346,7 +405,9 @@ describe("PATCH /reports/:reportId/project", () => {
 
   it("re-parents this report's upload rows, and only the stamped ones", async () => {
     queueMove(null);
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     // Same adjacency argument as the delete above, and the same blast radius:
     // an update with no WHERE re-parents every upload row in the database to
@@ -364,7 +425,9 @@ describe("PATCH /reports/:reportId/project", () => {
 
   it("issues no delete when the sweeper has never seen the report", async () => {
     queueMove(null);
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(
       builderCalls.some((c) => c.includes("delete:report_dropbox_syncs")),
@@ -374,10 +437,12 @@ describe("PATCH /reports/:reportId/project", () => {
   it("logs the abandoned Dropbox path, which the delete just orphaned", async () => {
     queueMove({
       syncedAt: null,
-      retryAfter: null,
+      leaseHeld: false,
       dropboxPath: "perrys-4/perrys-report-5.pdf",
     });
-    await request(app).patch("/5/project").send({ project_id: 9 });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     const line = logged.find((l) => "abandonedDropboxPath" in l);
     expect(line).toMatchObject({
@@ -391,10 +456,12 @@ describe("PATCH /reports/:reportId/project", () => {
   it("refuses a report Dropbox already has", async () => {
     queueMove({
       syncedAt: new Date("2026-02-02T00:00:00Z"),
-      retryAfter: null,
+      leaseHeld: false,
       dropboxPath: "perrys-4/perrys-report-5.pdf",
     });
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(409);
     expect(res.body.reason).toBe("already_delivered");
@@ -414,10 +481,12 @@ describe("PATCH /reports/:reportId/project", () => {
     // lease is what makes the refusal correct.
     queueMove({
       syncedAt: null,
-      retryAfter: new Date(Date.now() + 60_000),
+      leaseHeld: true,
       dropboxPath: "perrys-4/perrys-report-5.pdf",
     });
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(409);
     expect(res.body.reason).toBe("delivery_in_progress");
@@ -425,19 +494,21 @@ describe("PATCH /reports/:reportId/project", () => {
   });
 
   it("allows the move once a lease has expired", async () => {
-    queueMove({
-      syncedAt: null,
-      retryAfter: new Date(Date.now() - 60_000),
-      dropboxPath: null,
-    });
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    queueMove({ syncedAt: null, leaseHeld: false, dropboxPath: null });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(200);
   });
 
   it("refuses a move to the jobsite it is already filed under", async () => {
     queryResults = [[{ projectId: 9 }]];
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      // Expected 9 and asked for 9. The stale-intent guard is satisfied, so
+      // this reaches the same-jobsite refusal rather than being caught by it.
+      .send({ project_id: 9, expected_project_id: 9 });
 
     expect(res.status).toBe(409);
     expect(res.body.reason).toBe("same_project");
@@ -447,7 +518,9 @@ describe("PATCH /reports/:reportId/project", () => {
 
   it("answers 404 with its own reason when the destination is gone", async () => {
     queryResults = [[{ projectId: 4 }], []];
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     // A 404 rather than the 500 an unguarded foreign key violation would
     // produce: drizzle wraps the driver error and puts the code on `.cause`,
@@ -458,7 +531,9 @@ describe("PATCH /reports/:reportId/project", () => {
 
   it("answers 404 with a DIFFERENT reason when the report is gone", async () => {
     queryResults = [[]];
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(404);
     // Not the same value as the destination being gone: one is recoverable by
@@ -469,7 +544,9 @@ describe("PATCH /reports/:reportId/project", () => {
   it("refuses when somebody else re-filed it first", async () => {
     queueMove(null);
     returningResults = [[]]; // the guarded update matched no row
-    const res = await request(app).patch("/5/project").send({ project_id: 9 });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
 
     expect(res.status).toBe(409);
     expect(res.body.reason).toBe("moved_meanwhile");
@@ -483,7 +560,7 @@ describe("PATCH /reports/:reportId/project", () => {
   ])("answers 400, not 500, for %s project id", async (_label, value) => {
     const res = await request(app)
       .patch("/5/project")
-      .send({ project_id: value });
+      .send({ project_id: value, expected_project_id: 4 });
 
     // The generator emits a bare `zod.number()` for `type: integer`, so every
     // value here passes validation and reaches the query, where Postgres raises
@@ -492,10 +569,105 @@ describe("PATCH /reports/:reportId/project", () => {
     expect(res.status).toBe(400);
   });
 
+  it("re-parents the upload row to the NEW jobsite, not the old one", async () => {
+    queueMove(null);
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    // The VALUE, not just that a write happened. Setting this to the previous
+    // jobsite leaves the report under the new one while its upload row keeps
+    // the old, which is exactly the RESTRICT breakage step FIVE exists to
+    // prevent, and every shape assertion in this file survives it.
+    const writes = setValues.filter((v) => v.chain === "tx:");
+    expect(writes).toHaveLength(2);
+    expect(writes[0].values).toEqual({ projectId: 9 });
+    expect(writes[1].values).toEqual({ projectId: 9 });
+  });
+
+  it("records WHO moved it", async () => {
+    queueMove(null);
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    // The route's own comment calls this line the only forensic record of an
+    // operation that, with no ownership rules anywhere in this API, lets any
+    // signed-in caller aim any report at any jobsite.
+    expect(logged.find((l) => "movedBy" in l)).toMatchObject({ movedBy: 3 });
+  });
+
+  it("records an unowned move rather than failing without a session", async () => {
+    signedOut = true;
+    queueMove(null);
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    expect(logged.find((l) => "movedBy" in l)).toMatchObject({ movedBy: null });
+  });
+
+  it("refuses when the report has left the jobsite the caller named", async () => {
+    // The report is under 7; the caller's confirmation named 4. Somebody
+    // re-filed it while that panel was open, so the sentence the PM confirmed
+    // is no longer true and the tap must not be honoured.
+    queryResults = [[{ projectId: 7 }]];
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("moved_meanwhile");
+    expect(setValues).toEqual([]);
+  });
+
+  it("prefers already_delivered over the lease when both are true", async () => {
+    // A delivered report being re-delivered after an edit holds a lease AND
+    // has a synced_at. Answering "try again in a minute" there would be false:
+    // it is refused until the copy in the old folder is accounted for, not
+    // until the sweeper finishes. Swapping the two branches survives every
+    // other test in this file.
+    queueMove({
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
+      leaseHeld: true,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.body.reason).toBe("already_delivered");
+  });
+
+  it("answers 500, with no reason, when the transaction fails outright", async () => {
+    // A throw that is NOT a MoveRefusal must reach the catch. Dropping the
+    // rethrow in the demultiplexer makes `outcome instanceof MoveRefusal`
+    // false for a rolled-back transaction, and the route then answers 200 with
+    // a full report body for a move that never happened.
+    queryResults = [[{ projectId: 4 }], [{ id: 9 }], []];
+    setThrowOnNextQuery(true);
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(500);
+    // The absence of `reason` is what tells a client a server fault apart from
+    // a refusal, so it is asserted rather than assumed.
+    expect(res.body.reason).toBeUndefined();
+    // AND the success line was never written. The status alone does not
+    // discriminate: swallowing the driver error as a refusal sends the route
+    // down the success path, where `buildReportResponse` then throws on the
+    // exhausted fixture and answers 500 anyway. Only the audit line separates
+    // "the transaction failed" from "the transaction succeeded and something
+    // after it failed", and that difference is the whole point of the rethrow.
+    expect(logged.find((l) => "previousProjectId" in l)).toBeUndefined();
+  });
+
   it("answers 400 for a report id that is not a plain integer", async () => {
     const res = await request(app)
       .patch("/5abc/project")
-      .send({ project_id: 9 });
+      .send({ project_id: 9, expected_project_id: 4 });
     expect(res.status).toBe(400);
   });
 });

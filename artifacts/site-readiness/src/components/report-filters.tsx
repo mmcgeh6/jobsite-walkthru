@@ -58,6 +58,11 @@ const PROJECT_ANY = "all";
  * report. Both operations invalidate listProjects themselves, which is what
  * keeps this staleTime safe. Do not add a third writer without doing the same;
  * this comment said "only when created" for exactly one card too long.
+ *
+ * The third writer arrived on card 86bb0vkvw: a report can be RE-FILED under a
+ * different jobsite, which changes each project's report count and can empty a
+ * jobsite entirely. It invalidates listProjects too, so the rule above still
+ * holds; this line is the sentence above being obeyed rather than repeated.
  */
 const OPTIONS_STALE_TIME_MS = 5 * 60 * 1000;
 

@@ -1522,7 +1522,18 @@ async function attemptOne(
   now: Date,
 ): Promise<SyncTickResult> {
   reportWhy(candidate, now);
-  if (!(await deps.store.claim(candidate.reportId, leaseSeconds))) {
+  // The candidate's OWN jobsite is passed, so the claim can refuse a snapshot
+  // that has gone stale. `syncOne` freezes the Dropbox destination from these
+  // fields rather than re-reading them, and a report re-filed since this batch
+  // was listed would otherwise be delivered into the previous general
+  // contractor's folder. See `claim`.
+  if (
+    !(await deps.store.claim(
+      candidate.reportId,
+      candidate.projectId,
+      leaseSeconds,
+    ))
+  ) {
     return { kind: "raced", reportId: candidate.reportId };
   }
   return await syncOne(candidate, deps);

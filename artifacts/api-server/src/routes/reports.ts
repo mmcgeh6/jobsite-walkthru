@@ -48,6 +48,7 @@ import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { parsePathId } from "../lib/route-params";
 import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
+import { DB_NOW_NAIVE } from "../lib/dropbox-sync-sql";
 import { isAcceptableVideoUpload } from "@workspace/video-upload";
 import {
   canRequestDropboxPush,
@@ -1162,8 +1163,13 @@ function isUsableProjectId(value: number): boolean {
  * re-filing a months-old report send it to a general contractor for the first
  * time, silently, as a side effect of tidying up.
  *
- * ONLY a report Dropbox has not received. The refusal is on the sync row, and
- * the whole reason it is not `synced_at IS NULL` alone is below.
+ * ONLY a report this system has no record of having delivered, which is a
+ * narrower claim than "the general contractor does not have it" and is stated
+ * that way on purpose. The refusal reads two facts, and the reason it is not
+ * `synced_at IS NULL` alone is below. What neither fact can see is a delivery
+ * that uploaded and then died before recording that it had: nothing here
+ * carries a trace of it, and closing that window needs somebody to ask Dropbox
+ * what it actually holds.
  */
 router.patch(
   "/:reportId/project",
@@ -1178,7 +1184,11 @@ router.patch(
     try {
       const body = readValidatedBody(req, MoveReportToProjectBody);
       const targetProjectId = body.project_id;
-      if (!isUsableProjectId(targetProjectId)) {
+      const expectedProjectId = body.expected_project_id;
+      if (
+        !isUsableProjectId(targetProjectId) ||
+        !isUsableProjectId(expectedProjectId)
+      ) {
         res.status(400).json({ error: "Invalid project ID" });
         return;
       }
@@ -1205,6 +1215,20 @@ router.patch(
             .for("update");
 
           if (!before) throw new MoveRefusal("report_gone");
+          // THE CALLER'S EXPECTATION, not the value just read. Comparing the
+          // freshly read jobsite against itself can never fail, which is what
+          // an earlier version of this route did: the guard was tautological
+          // and the refusal it named was unreachable.
+          //
+          // What it protects is the confirmation step. That panel names both
+          // jobsites before the tap, and it is the whole safety of an operation
+          // whose likeliest mistake is picking the wrong one of two rows that
+          // read alike. If somebody re-files the report while that panel is
+          // open, the sentence the PM confirmed has become false, so the tap
+          // must not be honoured.
+          if (before.projectId !== expectedProjectId) {
+            throw new MoveRefusal("moved_meanwhile");
+          }
           if (before.projectId === targetProjectId) {
             throw new MoveRefusal("same_project");
           }
@@ -1217,10 +1241,17 @@ router.patch(
           // concurrent delete of the jobsite: the foreign key check on step
           // FOUR takes its own KEY SHARE on this row regardless.
           //
-          // KEY SHARE rather than SHARE, so a PM renaming this same jobsite at
-          // the same moment is not serialized behind a re-filing. The rename
-          // route takes FOR UPDATE, which SHARE would conflict with and KEY
-          // SHARE does not.
+          // KEY SHARE rather than SHARE because it is the WEAKEST lock that
+          // still blocks a delete, and it is the same mode the foreign key
+          // check on step FIVE takes by itself.
+          //
+          // An earlier version of this comment claimed KEY SHARE avoids
+          // serializing behind the rename route's FOR UPDATE. That is false:
+          // FOR UPDATE conflicts with every other row lock, KEY SHARE
+          // included, so a concurrent rename of this jobsite blocks this
+          // transaction either way. What the weaker mode does buy is that two
+          // re-filings into the same jobsite, and any plain non-key UPDATE of
+          // it, do not block each other.
           const [target] = await tx
             .select({ id: projectsTable.id })
             .from(projectsTable)
@@ -1262,18 +1293,33 @@ router.patch(
           const [sync] = await tx
             .select({
               syncedAt: reportDropboxSyncsTable.syncedAt,
-              retryAfter: reportDropboxSyncsTable.retryAfter,
               dropboxPath: reportDropboxSyncsTable.dropboxPath,
+              // EVALUATED BY THE DATABASE, not compared against `new Date()`
+              // here. `claim` writes this column as `now() AT TIME ZONE 'UTC'`
+              // and tests it against the same expression, so a lease is a fact
+              // in the database's clock. Reading the timestamp back and
+              // comparing it with this process's clock introduces skew between
+              // two machines into a decision about whether a delivery is
+              // running, and the failure it buys is the one this refusal
+              // exists to prevent: a lease that is live in the database
+              // looking expired here, so the move proceeds while an upload is
+              // in flight to the old jobsite's folder.
+              leaseHeld: sql<boolean>`coalesce(${reportDropboxSyncsTable.retryAfter}, '-infinity'::timestamp) >= ${DB_NOW_NAIVE}`,
             })
             .from(reportDropboxSyncsTable)
             .where(eq(reportDropboxSyncsTable.reportId, reportId))
             .for("update");
 
           if (sync) {
+            // ORDER MATTERS. A delivered report being re-delivered after an
+            // edit holds a lease AND has a `synced_at`, and telling that PM to
+            // try again in a minute would be false: it is refused for as long
+            // as the copy in the old folder is unaccounted for, not until the
+            // sweeper finishes.
             if (sync.syncedAt !== null) {
               throw new MoveRefusal("already_delivered");
             }
-            if (sync.retryAfter !== null && sync.retryAfter >= new Date()) {
+            if (sync.leaseHeld) {
               throw new MoveRefusal("delivery_in_progress");
             }
 

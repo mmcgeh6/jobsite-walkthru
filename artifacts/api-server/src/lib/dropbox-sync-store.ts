@@ -320,7 +320,11 @@ export interface DropboxSyncStore {
    * sweeper writes and writes nothing at all.
    */
   readQueueHealth(epoch: Date): Promise<QueueHealthReading>;
-  claim(reportId: number, leaseSeconds: number): Promise<boolean>;
+  claim(
+    reportId: number,
+    projectId: number,
+    leaseSeconds: number,
+  ): Promise<boolean>;
   readStoredPdfRender(reportId: number): Promise<StoredPdfRender | null>;
   recordDropboxPath(reportId: number, dropboxPath: string): Promise<void>;
   recordSuccess(
@@ -582,13 +586,42 @@ async function listCandidates(
  * simply expires and the row returns on a later tick. `mode: overwrite` is what
  * makes that retry idempotent rather than a second file.
  */
-async function claim(reportId: number, leaseSeconds: number): Promise<boolean> {
+/**
+ * Take the lease, and REVALIDATE THE JOBSITE THE CANDIDATE WAS READ UNDER.
+ *
+ * The project term is not belt-and-braces. `listCandidates` snapshots
+ * `reports.project_id` and `projects.name`, and `syncOne` freezes the Dropbox
+ * destination from that snapshot, not from a fresh read. The gap between the
+ * two is a whole tick's work: every report attempted before this one has to
+ * render and upload first, so it is minutes rather than milliseconds.
+ *
+ * A report re-filed inside that gap is the case this closes. Without the term,
+ * the sweeper uploads a document into the jobsite folder it read BEFORE the
+ * move, freezes `dropbox_path` there for ever, and stamps `synced_at`, after
+ * which the re-filing route refuses the report as already delivered and the
+ * mistake cannot be undone from the product. Worse, the jobsite-name clause
+ * then marks it behind again and re-uploads a PDF titled with the NEW jobsite
+ * into the OLD general contractor's folder.
+ *
+ * A dropped claim costs nothing: the row keeps its `behind_since`, the tick
+ * moves on, and the next tick reads a candidate carrying the current jobsite.
+ */
+async function claim(
+  reportId: number,
+  projectId: number,
+  leaseSeconds: number,
+): Promise<boolean> {
   const result = await db.execute(sql`
     UPDATE report_dropbox_syncs
        SET retry_after = ${DB_NOW_NAIVE} + make_interval(secs => ${leaseSeconds}),
            updated_at  = ${DB_NOW_NAIVE}
      WHERE report_id = ${reportId}
        AND coalesce(retry_after, '-infinity'::timestamp) < ${DB_NOW_NAIVE}
+       AND EXISTS (
+             SELECT 1 FROM reports r
+              WHERE r.id = ${reportId}
+                AND r.project_id = ${projectId}
+           )
     RETURNING report_id
   `);
   return (result.rowCount ?? 0) > 0;

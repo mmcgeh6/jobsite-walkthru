@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.21.0
+ * OpenAPI spec version: 0.23.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -134,10 +134,12 @@ export interface DropboxFolderLinkUnavailable {
 export interface ReportProjectMoveInput {
   /** Must differ from the report's current jobsite. Same int4 ceiling as every other id in this API, enforced in the route. */
   project_id: number;
+  /** The jobsite the caller believed the report was filed under when it asked. The optimistic-locking token for this operation, and the reason it exists is the confirmation step: the control names BOTH jobsites before the tap, so a source that changed underneath would make that sentence a lie. Without it the guard is tautological, because the route reads the current jobsite under its own lock and can only ever compare that value against itself. */
+  expected_project_id: number;
 }
 
 /**
- * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means somebody else re-filed it first.
+ * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
  */
 export type ReportMoveRefusedReason = typeof ReportMoveRefusedReason[keyof typeof ReportMoveRefusedReason];
 
@@ -156,7 +158,7 @@ export const ReportMoveRefusedReason = {
  */
 export interface ReportMoveRefused {
   error: string;
-  /** `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means somebody else re-filed it first. */
+  /** `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap. */
   reason: ReportMoveRefusedReason;
 }
 

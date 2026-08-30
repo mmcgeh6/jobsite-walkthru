@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.21.0
+ * OpenAPI spec version: 0.23.0
  */
 import * as zod from 'zod';
 
@@ -433,6 +433,7 @@ export const DeleteReportBody = zod.object({
  * For a walkthrough filed against the wrong jobsite. Until this existed the only recoveries were renaming the jobsite, which relabels every other report under it, and deleting the report and uploading again, which needs a video the pipeline deletes on success.
 Separate from patchReport, and deliberately so. That operation increments the revision, which is the optimistic-locking token an open editor is holding, and re-filing a report changes none of its words. A move therefore moves neither `revision` nor `updated_at`; the second matters because `updated_at` is what brings a report older than the delivery cutoff back into scope, and a move must not send a months-old document to a general contractor for the first time.
 The report's Dropbox delivery record is removed, so the sweeper computes a fresh destination under the new jobsite instead of the frozen one it recorded for the old. This also clears the delivery's failure counters: for a report that had given up, the move is treated as the intervention that may have fixed it.
+Refused for a report this system has RECORDED as delivered, or one a delivery currently holds. Those two are what it can know; they are not quite "the general contractor does not have it". A delivery that uploaded and then died before recording the fact leaves no trace here, so the narrow window between the upload and its record is not covered by anything short of asking Dropbox what it actually holds.
 
  * @summary Re-file a report under a different jobsite
  */
@@ -441,7 +442,8 @@ export const MoveReportToProjectParams = zod.object({
 })
 
 export const MoveReportToProjectBody = zod.object({
-  "project_id": zod.number().describe('Must differ from the report\'s current jobsite. Same int4 ceiling as every other id in this API, enforced in the route.')
+  "project_id": zod.number().describe('Must differ from the report\'s current jobsite. Same int4 ceiling as every other id in this API, enforced in the route.'),
+  "expected_project_id": zod.number().describe('The jobsite the caller believed the report was filed under when it asked. The optimistic-locking token for this operation, and the reason it exists is the confirmation step: the control names BOTH jobsites before the tap, so a source that changed underneath would make that sentence a lie. Without it the guard is tautological, because the route reads the current jobsite under its own lock and can only ever compare that value against itself.')
 }).describe('The jobsite to re-file this report under. An existing one: a jobsite is created only by the upload that first names it, so there is nothing to create from here.')
 
 export const moveReportToProjectResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');

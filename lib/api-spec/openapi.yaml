@@ -426,7 +426,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.21.0
+  version: 0.23.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1361,6 +1361,13 @@ paths:
         recorded for the old. This also clears the delivery's failure counters:
         for a report that had given up, the move is treated as the intervention
         that may have fixed it.
+
+        Refused for a report this system has RECORDED as delivered, or one a
+        delivery currently holds. Those two are what it can know; they are not
+        quite "the general contractor does not have it". A delivery that
+        uploaded and then died before recording the fact leaves no trace here,
+        so the narrow window between the upload and its record is not covered by
+        anything short of asking Dropbox what it actually holds.
       parameters:
         - name: reportId
           in: path
@@ -1409,6 +1416,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReportMoveRefused"
+        "500":
+          description: >
+            The transaction failed and rolled back, so nothing was written. It
+            carries no `reason`, and that absence is the difference a caller
+            reads: a refusal says the server decided, this says it could not.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /reports/{reportId}/findings:
     post:
@@ -2650,8 +2666,19 @@ components:
           description: >-
             Must differ from the report's current jobsite. Same int4 ceiling as
             every other id in this API, enforced in the route.
+        expected_project_id:
+          type: integer
+          description: >-
+            The jobsite the caller believed the report was filed under when it
+            asked. The optimistic-locking token for this operation, and the
+            reason it exists is the confirmation step: the control names BOTH
+            jobsites before the tap, so a source that changed underneath would
+            make that sentence a lie. Without it the guard is tautological,
+            because the route reads the current jobsite under its own lock and
+            can only ever compare that value against itself.
       required:
         - project_id
+        - expected_project_id
       additionalProperties: false
 
     ReportMoveRefused:
@@ -2676,7 +2703,9 @@ components:
             a delivery holds the report right now; it is a wait, not a refusal
             of the operation, and it also fires while a failed delivery is
             inside its backoff, because nothing distinguishes the two.
-            `moved_meanwhile` means somebody else re-filed it first.
+            `moved_meanwhile` means the report is no longer under the jobsite
+            the caller named in `expected_project_id`, so somebody else re-filed
+            it between the confirmation appearing and the tap.
           enum:
             - report_gone
             - project_gone

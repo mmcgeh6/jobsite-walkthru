@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.21.0
+ * OpenAPI spec version: 0.23.0
  */
 import {
   useMutation,
@@ -1475,6 +1475,7 @@ export const getMoveReportToProjectUrl = (reportId: number,) => {
  * For a walkthrough filed against the wrong jobsite. Until this existed the only recoveries were renaming the jobsite, which relabels every other report under it, and deleting the report and uploading again, which needs a video the pipeline deletes on success.
 Separate from patchReport, and deliberately so. That operation increments the revision, which is the optimistic-locking token an open editor is holding, and re-filing a report changes none of its words. A move therefore moves neither `revision` nor `updated_at`; the second matters because `updated_at` is what brings a report older than the delivery cutoff back into scope, and a move must not send a months-old document to a general contractor for the first time.
 The report's Dropbox delivery record is removed, so the sweeper computes a fresh destination under the new jobsite instead of the frozen one it recorded for the old. This also clears the delivery's failure counters: for a report that had given up, the move is treated as the intervention that may have fixed it.
+Refused for a report this system has RECORDED as delivered, or one a delivery currently holds. Those two are what it can know; they are not quite "the general contractor does not have it". A delivery that uploaded and then died before recording the fact leaves no trace here, so the narrow window between the upload and its record is not covered by anything short of asking Dropbox what it actually holds.
 
  * @summary Re-file a report under a different jobsite
  */
