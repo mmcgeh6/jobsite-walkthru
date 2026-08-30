@@ -24,6 +24,7 @@ import {
   or,
   ilike,
   isNull,
+  isNotNull,
   sql,
 } from "drizzle-orm";
 import {
@@ -36,6 +37,7 @@ import {
   ProofreadTextResponse,
   ChooseFindingFrameBody,
   RotateFindingScreenshotBody,
+  MoveReportToProjectBody,
 } from "@workspace/api-zod";
 import {
   validateQuery,
@@ -1066,6 +1068,329 @@ router.patch(
     } catch (err) {
       req.log.error({ err }, "Failed to update report");
       res.status(500).json({ error: "Failed to update report" });
+    }
+  },
+);
+
+/**
+ * Why a re-filing was refused, and the reason it is NOT `RollbackWith`.
+ *
+ * That class is shared with the finding routes, and the delete route discharges
+ * it with `typeof outcome === "string"`, whose own comment warns that a second
+ * outcome added to it "would fall in here and answer 409 silently rather than
+ * failing to compile". Every value below needs its own answer, so they get a
+ * type nothing else catches.
+ *
+ * Thrown rather than returned, which is the load-bearing half: drizzle commits
+ * a transaction whose callback returns normally, so a refusal that returns a
+ * value has already written the rows it meant to refuse.
+ */
+type MoveRefusalReason =
+  | "report_gone"
+  | "project_gone"
+  | "same_project"
+  | "already_delivered"
+  | "delivery_in_progress"
+  | "moved_meanwhile";
+
+class MoveRefusal extends Error {
+  constructor(readonly reason: MoveRefusalReason) {
+    super(reason);
+  }
+}
+
+const MOVE_REFUSALS: Record<
+  MoveRefusalReason,
+  { status: number; error: string }
+> = {
+  report_gone: { status: 404, error: "Report not found" },
+  project_gone: {
+    status: 404,
+    error: "That jobsite no longer exists. Refresh to see the current list.",
+  },
+  same_project: {
+    status: 409,
+    error: "This report is already filed under that jobsite.",
+  },
+  already_delivered: {
+    status: 409,
+    error:
+      "This report has already gone to Dropbox, so it cannot be re-filed yet.",
+  },
+  delivery_in_progress: {
+    status: 409,
+    error: "A delivery is working on this report. Try again in a minute.",
+  },
+  moved_meanwhile: {
+    status: 409,
+    error: "Somebody else re-filed this report. Refresh to see where it is.",
+  },
+};
+
+/**
+ * Is this a project id an int4 column can actually hold?
+ *
+ * The same argument `isUsableRevision` makes, applied to the one number this
+ * route takes from a caller. orval emits `zod.number()` with no `.int()` for a
+ * field declared `type: integer`, so 3.5, 1e30 and 2147483648 all pass
+ * validation, reach the query as a bound parameter, and make Postgres raise on
+ * the int4 comparison rather than match zero rows. That error is not a
+ * MoveRefusal, so it would escape to the catch below and be answered as a 500:
+ * a malformed request recorded as a server fault.
+ */
+function isUsableProjectId(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && value <= 2147483647;
+}
+
+/**
+ * PATCH /api/reports/:reportId/project — card 86bb0vkvw.
+ *
+ * Re-file a walkthrough that was filed under the wrong jobsite. The recoveries
+ * before this were renaming the jobsite, which relabels every other report
+ * under it, and deleting the report and uploading again, which needs a video
+ * the pipeline deletes on success.
+ *
+ * NOT a field on `PATCH /:reportId`, and that is the whole reason this route
+ * exists separately. That handler writes `revision + 1` unconditionally, and
+ * `routes/projects.ts` documents why a re-filing must not: the revision is the
+ * optimistic-locking token an open editor is holding, so moving a report would
+ * hand another PM a 409 on words this operation never touched.
+ *
+ * It does not write `updated_at` either, and that is a second deliberate
+ * omission rather than the same one twice. `updated_at` is what lifts a report
+ * older than the delivery cutoff back into scope, so writing it here would make
+ * re-filing a months-old report send it to a general contractor for the first
+ * time, silently, as a side effect of tidying up.
+ *
+ * ONLY a report Dropbox has not received. The refusal is on the sync row, and
+ * the whole reason it is not `synced_at IS NULL` alone is below.
+ */
+router.patch(
+  "/:reportId/project",
+  validateBody(MoveReportToProjectBody),
+  async (req: Request, res: Response) => {
+    const reportId = parsePathId(req.params.reportId);
+    if (reportId === null) {
+      res.status(400).json({ error: "Invalid report ID" });
+      return;
+    }
+
+    try {
+      const body = readValidatedBody(req, MoveReportToProjectBody);
+      const targetProjectId = body.project_id;
+      if (!isUsableProjectId(targetProjectId)) {
+        res.status(400).json({ error: "Invalid project ID" });
+        return;
+      }
+
+      // READ COMMITTED, which is the default and is what this file's other
+      // WRITE paths take. Deliberately NOT `repeatable read`, which the read
+      // paths above use: this transaction waits on row locks, and under
+      // repeatable read a wait that resolves against a changed row aborts with
+      // a serialization failure instead of proceeding.
+      const outcome = await db
+        .transaction(async (tx) => {
+          // ONE. The report, locked, and READ rather than relied on afterwards.
+          //
+          // `RETURNING` cannot stand in for this: it yields the row AFTER the
+          // update, and `routes/projects.ts` records that same trap costing a
+          // comment that was simply false. The previous jobsite is needed twice
+          // and is gone the moment the update lands: once to refuse a move that
+          // changes nothing, and once for the log line that is the only record
+          // of where this report used to be filed.
+          const [before] = await tx
+            .select({ projectId: reportsTable.projectId })
+            .from(reportsTable)
+            .where(eq(reportsTable.id, reportId))
+            .for("update");
+
+          if (!before) throw new MoveRefusal("report_gone");
+          if (before.projectId === targetProjectId) {
+            throw new MoveRefusal("same_project");
+          }
+
+          // TWO. The destination, locked with KEY SHARE.
+          //
+          // What the lock buys is the clean 404 below instead of a foreign key
+          // violation, whose code drizzle puts on `.cause` and which would
+          // otherwise be answered as a 500. It does NOT buy protection from a
+          // concurrent delete of the jobsite: the foreign key check on step
+          // FOUR takes its own KEY SHARE on this row regardless.
+          //
+          // KEY SHARE rather than SHARE, so a PM renaming this same jobsite at
+          // the same moment is not serialized behind a re-filing. The rename
+          // route takes FOR UPDATE, which SHARE would conflict with and KEY
+          // SHARE does not.
+          const [target] = await tx
+            .select({ id: projectsTable.id })
+            .from(projectsTable)
+            .where(eq(projectsTable.id, targetProjectId))
+            .for("key share");
+
+          if (!target) throw new MoveRefusal("project_gone");
+
+          // THREE. The delivery record, locked, and the refusal that makes this
+          // operation safe.
+          //
+          // `synced_at IS NULL` DOES NOT MEAN NOTHING HAS BEEN SENT. It is
+          // written by `recordSuccess` alone, which runs after the upload
+          // returns, so throughout the whole render-and-upload window the row
+          // still reads null. Refusing on that column by itself would allow a
+          // move in exactly that window: the sweeper uploads to the jobsite
+          // folder it froze before the move, this statement deletes the row
+          // that recorded the path, and a document about one jobsite is left in
+          // another contractor's folder with nothing pointing at it.
+          //
+          // So the second half of the refusal is the LEASE. `claim` is
+          // `UPDATE ... WHERE report_id = $1 AND coalesce(retry_after,
+          // '-infinity') < now()`, a bare UPDATE that takes this row's lock, so
+          // holding it here makes the two mutually exclusive in both
+          // directions: a claim already held is visible as a future
+          // `retry_after` and refused, and a claim attempted after this commits
+          // matches zero rows and skips the tick.
+          //
+          // The cost, said out loud rather than hidden: `retry_after` carries
+          // three meanings and nothing distinguishes a live lease from a
+          // backoff, so this also refuses while a failed delivery is waiting to
+          // try again. The push route on the same screen documents the same
+          // ambiguity.
+          //
+          // NO ROW is the ordinary case and needs no lock. Postgres does not
+          // gap-lock an absent row, and that is harmless here: the only writer
+          // that can insert one concurrently is `markReportsBehind`, whose row
+          // is pristine, which is the state this delete is trying to reach.
+          const [sync] = await tx
+            .select({
+              syncedAt: reportDropboxSyncsTable.syncedAt,
+              retryAfter: reportDropboxSyncsTable.retryAfter,
+              dropboxPath: reportDropboxSyncsTable.dropboxPath,
+            })
+            .from(reportDropboxSyncsTable)
+            .where(eq(reportDropboxSyncsTable.reportId, reportId))
+            .for("update");
+
+          if (sync) {
+            if (sync.syncedAt !== null) {
+              throw new MoveRefusal("already_delivered");
+            }
+            if (sync.retryAfter !== null && sync.retryAfter >= new Date()) {
+              throw new MoveRefusal("delivery_in_progress");
+            }
+
+            // DELETED, not nulled column by column, and the schema argues both
+            // halves. Its "ONE STAMP PER COLUMN" note describes how an UPDATE
+            // that fails to name a newly added column launders it from
+            // unvouched to vouched; a delete can omit nothing. And
+            // `dropbox-sync-store-sql-shape.test.ts` pins that `synced_at` has
+            // exactly one writer, which a reset here would break.
+            //
+            // The pristine row `markReportsBehind` recreates on the next tick
+            // is `(report_id, behind_since, updated_at)`, so this lands in a
+            // state every statement in the sweeper already handles.
+            //
+            // It also zeroes the give-up counter, which revives a report the
+            // sweeper had abandoned. That is deliberate: the alternative traps
+            // a report under the wrong jobsite with no way out, and a PM
+            // re-filing it is exactly the intervention that may have fixed the
+            // delivery.
+            await tx
+              .delete(reportDropboxSyncsTable)
+              .where(eq(reportDropboxSyncsTable.reportId, reportId));
+          }
+
+          // FOUR. The move, guarded on the jobsite it was read under.
+          //
+          // The `project_id` term is not redundant with the row lock above. The
+          // lock serializes two moves; it does not reject one whose intent was
+          // formed against a jobsite the report has since left. Zero rows here
+          // is that case, and it is a refusal rather than a silent success.
+          const moved = await tx
+            .update(reportsTable)
+            .set({ projectId: targetProjectId })
+            .where(
+              and(
+                eq(reportsTable.id, reportId),
+                eq(reportsTable.projectId, before.projectId),
+              ),
+            )
+            .returning({ id: reportsTable.id });
+
+          if (moved.length !== 1) throw new MoveRefusal("moved_meanwhile");
+
+          // FIVE. The upload row follows its report.
+          //
+          // `report_jobs.project_id` is RESTRICT and is stamped at enqueue, and
+          // the project delete route clears only FAILED jobs, on the stated
+          // assumption that succeeded ones cascade with their report under the
+          // same jobsite. Moving the report alone breaks that assumption and
+          // leaves a jobsite showing no reports that can never be deleted.
+          //
+          // `IS NOT NULL` is load bearing rather than defensive. A report
+          // generated through `new_project_name` carries a null `project_id`
+          // and the typed name instead, and the schema says exactly one of the
+          // two holds the jobsite. A blanket update would set both, and no
+          // check constraint would catch it.
+          await tx
+            .update(reportJobsTable)
+            .set({ projectId: targetProjectId })
+            .where(
+              and(
+                eq(reportJobsTable.reportId, reportId),
+                isNotNull(reportJobsTable.projectId),
+              ),
+            );
+
+          return {
+            previousProjectId: before.projectId,
+            abandonedDropboxPath: sync?.dropboxPath ?? null,
+          };
+        })
+        .catch((err: unknown) => {
+          if (err instanceof MoveRefusal) return err;
+          throw err;
+        });
+
+      if (outcome instanceof MoveRefusal) {
+        const answer = MOVE_REFUSALS[outcome.reason];
+        res
+          .status(answer.status)
+          .json({ error: answer.error, reason: outcome.reason });
+        return;
+      }
+
+      // `info`, on the commit path, and it is the only forensic record of this
+      // operation. Every other route in this API writes a report into its own
+      // jobsite's folder; this is the first field through which a caller can
+      // aim one somewhere else, and with no ownership rules anywhere in this
+      // API that reach is a property of the product rather than a defect. The
+      // line is what makes it answerable afterwards.
+      req.log.info(
+        {
+          reportId,
+          previousProjectId: outcome.previousProjectId,
+          newProjectId: targetProjectId,
+          movedBy: req.user?.id ?? null,
+          // The path the sweeper had frozen for the old jobsite, which the
+          // delete above removed. Null in the ordinary case, since a report
+          // that has never been picked up has none. Logged for the same reason
+          // the report delete route logs the files it is about to orphan: the
+          // column was the only thing pointing at them.
+          abandonedDropboxPath: outcome.abandonedDropboxPath,
+        },
+        "moved a report to another project",
+      );
+
+      const report = await buildReportResponse(reportId);
+      if (!report) {
+        res
+          .status(404)
+          .json({ error: "Report not found", reason: "report_gone" });
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      req.log.error({ err, reportId }, "Failed to move report");
+      res.status(500).json({ error: "Failed to move report" });
     }
   },
 );

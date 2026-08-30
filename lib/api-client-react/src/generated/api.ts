@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.20.0
+ * OpenAPI spec version: 0.21.0
  */
 import {
   useMutation,
@@ -44,7 +44,9 @@ import type {
   ReportGenerateInput,
   ReportJob,
   ReportJobAccepted,
+  ReportMoveRefused,
   ReportOwners,
+  ReportProjectMoveInput,
   ReportStats,
   ReportSummary,
   ReportUpdateInput,
@@ -1459,6 +1461,82 @@ export const useDeleteReport = <TError = ErrorType<ErrorResponse | UnauthorizedR
         TContext
       > => {
       return useMutation(getDeleteReportMutationOptions(options));
+    }
+
+export const getMoveReportToProjectUrl = (reportId: number,) => {
+
+
+
+
+  return `/api/reports/${reportId}/project`
+}
+
+/**
+ * For a walkthrough filed against the wrong jobsite. Until this existed the only recoveries were renaming the jobsite, which relabels every other report under it, and deleting the report and uploading again, which needs a video the pipeline deletes on success.
+Separate from patchReport, and deliberately so. That operation increments the revision, which is the optimistic-locking token an open editor is holding, and re-filing a report changes none of its words. A move therefore moves neither `revision` nor `updated_at`; the second matters because `updated_at` is what brings a report older than the delivery cutoff back into scope, and a move must not send a months-old document to a general contractor for the first time.
+The report's Dropbox delivery record is removed, so the sweeper computes a fresh destination under the new jobsite instead of the frozen one it recorded for the old. This also clears the delivery's failure counters: for a report that had given up, the move is treated as the intervention that may have fixed it.
+
+ * @summary Re-file a report under a different jobsite
+ */
+export const moveReportToProject = async (reportId: number,
+    reportProjectMoveInput: ReportProjectMoveInput, options?: RequestInit): Promise<Report> => {
+
+  return customFetch<Report>(getMoveReportToProjectUrl(reportId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      reportProjectMoveInput,)
+  }
+);}
+
+
+
+
+export const getMoveReportToProjectMutationOptions = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportMoveRefused>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof moveReportToProject>>, TError,{reportId: number;data: BodyType<ReportProjectMoveInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof moveReportToProject>>, TError,{reportId: number;data: BodyType<ReportProjectMoveInput>}, TContext> => {
+
+const mutationKey = ['moveReportToProject'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof moveReportToProject>>, {reportId: number;data: BodyType<ReportProjectMoveInput>}> = (props) => {
+          const {reportId,data} = props ?? {};
+
+          return  moveReportToProject(reportId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type MoveReportToProjectMutationResult = NonNullable<Awaited<ReturnType<typeof moveReportToProject>>>
+    export type MoveReportToProjectMutationBody = BodyType<ReportProjectMoveInput>
+    export type MoveReportToProjectMutationError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportMoveRefused>
+
+    /**
+ * @summary Re-file a report under a different jobsite
+ */
+export const useMoveReportToProject = <TError = ErrorType<ErrorResponse | UnauthorizedResponse | ReportMoveRefused>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof moveReportToProject>>, TError,{reportId: number;data: BodyType<ReportProjectMoveInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof moveReportToProject>>,
+        TError,
+        {reportId: number;data: BodyType<ReportProjectMoveInput>},
+        TContext
+      > => {
+      return useMutation(getMoveReportToProjectMutationOptions(options));
     }
 
 export const getCreateFindingUrl = (reportId: number,) => {

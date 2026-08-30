@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.20.0
+ * OpenAPI spec version: 0.21.0
  */
 import * as zod from 'zod';
 
@@ -427,6 +427,76 @@ export const DeleteReportParams = zod.object({
 export const DeleteReportBody = zod.object({
   "expected_revision": zod.number().min(1).describe('The revision the caller was looking at when they chose to delete. REQUIRED. The delete is refused with 409 if the report has moved on since, so a report somebody else edited after the caller loaded it cannot be destroyed by a stale screen.')
 }).describe('Everything a report delete needs, which is only the guard.\nShaped exactly like FindingDeleteInput and for the same reasons: the report named in the path is what is being removed, and the revision is what says the caller was looking at it as it stands. A body carrying nothing but expected_revision is the entire request rather than a 400, which is the opposite of how the patch bodies read it.\nThe guard earns more here than anywhere else in this API. Every other write it protects can be corrected by editing again; this one destroys a report whose source video no longer exists. A caller whose screen is stale is the caller most likely to be looking at a report they did not mean to remove.')
+
+
+/**
+ * For a walkthrough filed against the wrong jobsite. Until this existed the only recoveries were renaming the jobsite, which relabels every other report under it, and deleting the report and uploading again, which needs a video the pipeline deletes on success.
+Separate from patchReport, and deliberately so. That operation increments the revision, which is the optimistic-locking token an open editor is holding, and re-filing a report changes none of its words. A move therefore moves neither `revision` nor `updated_at`; the second matters because `updated_at` is what brings a report older than the delivery cutoff back into scope, and a move must not send a months-old document to a general contractor for the first time.
+The report's Dropbox delivery record is removed, so the sweeper computes a fresh destination under the new jobsite instead of the frozen one it recorded for the old. This also clears the delivery's failure counters: for a report that had given up, the move is treated as the intervention that may have fixed it.
+
+ * @summary Re-file a report under a different jobsite
+ */
+export const MoveReportToProjectParams = zod.object({
+  "reportId": zod.coerce.number()
+})
+
+export const MoveReportToProjectBody = zod.object({
+  "project_id": zod.number().describe('Must differ from the report\'s current jobsite. Same int4 ceiling as every other id in this API, enforced in the route.')
+}).describe('The jobsite to re-file this report under. An existing one: a jobsite is created only by the upload that first names it, so there is nothing to create from here.')
+
+export const moveReportToProjectResponseFindingsItemAddedOnRegExp = new RegExp('^\\d{4}-\\d{2}-\\d{2}$');
+export const moveReportToProjectResponseFindingsItemFramesThreeCountMin = 0;
+
+
+
+export const MoveReportToProjectResponse = zod.object({
+  "id": zod.number(),
+  "dropbox_sync": zod.object({
+  "state": zod.enum(['off', 'excluded', 'synced', 'pending', 'retrying', 'stuck', 'failing']).describe('`off` means this server is not configured to deliver at all, and it is a real state rather than a placeholder: without it every report reads as \"on its way\" on a deployment where nothing is moving them.\n`excluded` means delivery is running but this report is older than its cutoff, so the sweeper will never pick it up. It is a real state for the same reason `off` is: without it such a report reads as queued for a delivery that will never happen. Editing the report brings it back into scope.\n`synced` means Dropbox holds this exact revision. `pending` means it is behind and queued. `retrying` means the last attempt failed on something outside this report. `stuck` means it has been given up on and only an explicit push revives it.\n`failing` is `retrying` that has stopped recovering: the same faults, six times in a row with no success between them. The sweeper is still trying it, and its own next success returns it to `synced`, so it is not a quieter `stuck`; what has changed is that describing it as a wait would be untrue. A reader should treat it as needing a person, not a clock.\nThe list is APPENDED to, never reordered or narrowed. A deployed client outlives the server it talks to, so consumers must tolerate a value they have not heard of rather than assume this set is closed.'),
+  "synced_at": zod.string().nullish().describe('When Dropbox last received this report, or null if it never has. Still set when the state is `pending`, because a report that was delivered and then edited has both a delivery date and a stale copy.'),
+  "has_stale_copy": zod.boolean().describe('True when Dropbox holds an OLDER version rather than nothing. Both are `pending`, and they are different problems for the reader: the contractor holding last week\'s report, against holding none.'),
+  "next_attempt_at": zod.string().nullish().describe('Earliest the sweeper may try again, when it is waiting on a clock. Null for `stuck`, on purpose: nothing will pick it up whatever the clock says, so a time would be an invented promise.\nReachably null for `failing` too, so do not render a countdown from it without handling the null. An earlier draft of this note said \"frequently\", which overstated it: the recovery sweep that clears this column skips any row carrying a permanent failure and runs only after some report delivers successfully, so for the account-wide causes `failing` exists for, where nothing succeeds, the value is in fact always present.'),
+  "can_push": zod.boolean().describe('Whether requestDropboxPush would be accepted right now.'),
+  "push_unavailable_reason": zod.string().nullish().describe('Why the push control is unavailable, in words for a project manager. Null exactly when can_push is true. Present so a disabled control is never unexplained.')
+}).optional().describe('Whether TME\'s Dropbox holds the version of this report the reader is looking at, and when it last did.\nDeliberately says nothing about WHY a delivery failed. The underlying column carries whatever Dropbox replied, which is a third party\'s prose about the client\'s own account; the rest of this API is generic about failure for the same reason.'),
+  "project_id": zod.number(),
+  "project_name": zod.string().describe('Name of the report\'s project, read through the join. Non-null since project_id became mandatory; it is the project\'s current name, not a snapshot, so renaming a jobsite renames it on every past report.'),
+  "walkthrough_date": zod.string().nullish(),
+  "summary": zod.string(),
+  "overall_status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "findings": zod.array(zod.object({
+  "id": zod.number().describe('The finding\'s own database id, stable for the life of the row. This is what patchFinding addresses. It used to be the position within the report; see the 0.5.0 note at the top of this file for why that changed and what display_order is for.'),
+  "display_order": zod.number().describe('Position within the report, 1-based. This is the number the PDF prints as \"#N\" and the only one a reader ever sees. It is NOT an identifier: inserting a finding renumbers everything below it, and so does editing a finding\'s status.\nThe findings array is returned in this order, and that order is grouped by readiness since 0.7.0: every NOT READY finding, then every PARTIALLY READY one, then every COMPLETE one, with the walkthrough sequence preserved inside each group. A client must render the array as given rather than sorting it, or the app and the downloaded PDF describe the same report in two different orders.\nA status a client does not recognise sorts FIRST, above NOT READY, deliberately: an unrecognised grade is a data problem, and burying it under the completed work is how it stays unnoticed.'),
+  "timestamp": zod.string().nullable().describe('Where in the walkthrough video this finding was narrated, MM:SS. Null since 0.6.0, and only ever on a finding a PM added by hand for something they photographed but never filmed. There is no moment to point at, and \"N\/A\" would be a sentinel every reader has to learn. Renderers must drop the separator with it, not print an empty slot.'),
+  "title": zod.string(),
+  "location": zod.string(),
+  "description": zod.string(),
+  "status": zod.enum(['NOT READY', 'PARTIALLY READY', 'COMPLETE']),
+  "trade": zod.string().nullish(),
+  "screenshot_url": zod.string().nullish().describe('URL to the extracted frame screenshot'),
+  "screenshot_rotation": zod.union([zod.literal(0),zod.literal(90),zod.literal(180),zod.literal(270)]).describe('How far this finding\'s picture has already been turned, clockwise, in degrees.\nIt describes what was DONE, not what a reader should do. The bytes behind `screenshot_url` are already the right way up, so a client that ignores this field still shows and prints the correct picture. What it is for is the control: knowing the current angle is what lets one be labelled, and what lets \"put it back\" be offered only when there is something to put back.\nA rotation changes `screenshot_url`, because the turned copy is a new file with its own name. That is deliberate and is the reason this is not a flag: an unchanged URL leaves the browser showing the picture it already cached, and a project manager sees nothing happen.'),
+  "added_on": zod.string().regex(moveReportToProjectResponseFindingsItemAddedOnRegExp).describe('The calendar day this finding entered the report, YYYY-MM-DD. What tells a general contractor which items are new since the copy they already have.\nA DAY, not an instant, and that is deliberate. The server converts the stored timestamp once, in the jobsite\'s timezone (America\/Chicago), so every surface renders the day it was given. If this were an instant each client would pick its own timezone, and two clients picking differently is how the app and the PDF come to name different days for the same finding.\nNOT the same time value as `timestamp` above, and the two must never be merged or substituted. `timestamp` is a position in the walkthrough video, which TME uses to scrub back to the moment in the footage; this is when the item appeared in the document. A finding a PM added by hand has this and has no `timestamp`. Any renderer showing both must label them, or \"11:03\" reads as a time of day.\nFindings that predate this field carry their report\'s creation date, backfilled in migration 0011. That is the closest true answer available, not a guess.'),
+  "frames": zod.union([zod.object({
+  "available": zod.unknown()
+}),zod.object({
+  "available": zod.unknown()
+})]).and(zod.object({
+  "available": zod.boolean().optional(),
+  "count": zod.number().min(moveReportToProjectResponseFindingsItemFramesThreeCountMin).optional().describe('How many alternate frames a PM can currently choose from.'),
+  "reason": zod.enum(['never_captured', 'manual_photo', 'extraction_failed', 'expired', 'chosen']).optional().describe('Present exactly when `available` is false.\n`never_captured`: the report predates this feature. Its walkthrough video was deleted within an hour of generation, so the frames can never be captured retroactively. This is not a failure and should not be worded as one.\n`manual_photo`: the PM photographed this rather than filming it, so there is no moment in a video to choose from. Offering to change the frame of a photograph is nonsense rather than a limitation.\n`extraction_failed`: the finding has no screenshot at all. The missing picture is the visible problem; this is a consequence.\n`expired`: frames were captured and have since been reclaimed. The only one where a PM might have expected something.\n`chosen`: a PM already picked a frame for this finding, and the alternates were purged at that moment. Permanent by instruction: the walkthrough video is deleted within an hour of generation, so nothing can be captured again. Distinct from `expired` deliberately, because a choice reclaims the same rows a sweep does and reporting `expired` here would apologise to somebody for the consequence of their own action.'),
+  "can_restore": zod.boolean().optional().describe('Whether the frame the pipeline originally picked can still be put back. Only ever true alongside `chosen`.\nA SEPARATE FIELD RATHER THAN INFERRED FROM THE REASON, because the reason stays `chosen` after a restore and the two facts then differ. Clearing the choice instead was tried and was worse: it made the finding report `expired`, so the surface apologised for frames released after seven days one tap after the project manager released them, and it destroyed the only record that a choice was ever made.\nIt is also false on a finding whose extraction produced no screenshot at all, where there is genuinely nothing to go back to. Without this field the surface offered a control that always failed for exactly those findings.')
+})).describe('Whether this finding\'s screenshot can be swapped for another moment of the walkthrough, and when it cannot, WHY not.\nCarried on the finding rather than fetched per finding, deliberately. The alternative is one request per finding to discover there is nothing to show, over a jobsite connection, and for every report generated before this feature existed every one of those answers \"none\".\nA REASON RATHER THAN A BARE ZERO, because four completely different facts look identical on a screen and only one of them is worth apologising for. A surface handed a count alone can only say \"no frames available\", which reads as a broken product on the reports where it is simply describing history.')
+})),
+  "action_items_for_gc": zod.array(zod.string()),
+  "created_at": zod.string(),
+  "pdf_url": zod.string().optional().describe('Always present, and non-null since 0.5.0. It used to be null whenever no PDF file had been written yet, which made the download route\'s ability to build one on demand unreachable: a report whose PDF write failed at generation time showed no download control at all and so could never recover. A PDF is now derived from the rows, not a stored artifact that may be missing, so the URL always exists. The request behind it can still 404 if rendering fails outright.'),
+  "created_by": zod.number().nullable().describe('Id of the PM who generated this report. Null for reports created before ownership was recorded, and for reports whose user has since been deleted. Clients must handle null, it is not transitional.'),
+  "created_by_name": zod.string().nullable().describe('Display name of the owner, or null when created_by is null'),
+  "revision": zod.number().describe('Starts at 1 and increments on every edit that changes what the report says. It is printed on the PDF, which is what lets a reader holding two copies of the same report tell which one is current.\nAlso the concurrency token: send it back as expected_revision on a PATCH and the write is refused with 409 if anyone edited in between.'),
+  "updated_by": zod.number().nullable().describe('Id of the PM who last changed what this report says. Distinct from created_by, which is who filmed the walkthrough; both matter and neither substitutes for the other. Null for a report nobody has edited, and for one whose editor has since been deleted.'),
+  "updated_by_name": zod.string().nullable().describe('Display name of the last editor, or null when updated_by is null'),
+  "updated_at": zod.string().describe('When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning \"when the walkthrough was processed\" and must not move.')
+})
 
 
 /**
