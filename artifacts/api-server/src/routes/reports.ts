@@ -2057,15 +2057,16 @@ function streamHandle(
   res: Response,
   handle: FileHandle,
   filePath: string,
+  message = "Failed to serve frame",
 ): void {
   const stream = handle.createReadStream({ autoClose: true });
   stream.on("error", (err) => {
-    req.log.error({ err, filePath }, "Failed to serve frame");
+    req.log.error({ err, filePath }, message);
     if (res.headersSent) {
       res.destroy();
       return;
     }
-    res.status(500).json({ error: "Failed to serve frame" });
+    res.status(500).json({ error: message });
   });
   // DESTROYED WHEN THE RESPONSE CLOSES, and `pipe` does not do this for you.
   // It unpipes on close and leaves the source paused, so a descriptor this
@@ -2714,6 +2715,47 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       return;
     }
 
+    // OPENED BEFORE A SINGLE HEADER IS SET, and the order is the assertion.
+    // Setting the PDF content type first and discovering the refusal second
+    // answers 404 with `Content-Type: application/pdf` on it, which is a
+    // response that lies about what it carries. A test asserts the header on
+    // the refusal rather than the body, because the body is identical either
+    // way.
+    //
+    // `openRegularFile` rather than opening by name, for three separate
+    // reasons, and only the first is this card's:
+    //
+    //  1. O_NOFOLLOW refuses a symlinked final component at OPEN time. The
+    //     containment check in ensure-fresh-pdf and this open are still two
+    //     calls, so the check alone leaves a window; this closes the final
+    //     component of it. What stays open is a link swapped into an
+    //     intermediate directory between the two, which open-regular-file.ts
+    //     documents and accepts.
+    //  2. It hands back the DESCRIPTOR. The orphan sweep runs in this same
+    //     process on its own hour and can unlink a PDF mid-response; streaming
+    //     from a descriptor already held finishes the transfer instead of
+    //     erroring on an entirely ordinary race.
+    //  3. `streamHandle` destroys the stream when the response closes.
+    //     `streamFile`'s `pipe` does not, so an aborted download of a
+    //     multi-megabyte deliverable, which is what a jobsite cellular
+    //     connection produces, left the source paused until garbage collection
+    //     with the descriptor open. The ceiling on that was EMFILE for the
+    //     whole process.
+    const opened = await openRegularFile(pdfPath);
+    if (!opened.ok) {
+      // Logged at error even for `missing`, and that is the difference from
+      // the frame routes, which fold this into a silent 404. Those serve a
+      // path read straight from a row. This one has just been through a guard
+      // that said the file is a plain file inside the PDF directory, so
+      // reaching here at all means it stopped being one in between.
+      req.log.error(
+        { pdfPath, reason: opened.reason },
+        "refusing to serve a report PDF the guard had just accepted",
+      );
+      res.status(404).json({ error: "PDF not found" });
+      return;
+    }
+
     const downloadName = pdfDownloadFilename(row.id, row.projectName);
 
     res.setHeader("Content-Type", "application/pdf");
@@ -2721,7 +2763,7 @@ router.get("/:reportId/pdf", async (req: Request, res: Response) => {
       "Content-Disposition",
       `attachment; filename="${downloadName}"`,
     );
-    streamFile(req, res, pdfPath, "Failed to serve PDF");
+    streamHandle(req, res, opened.handle, pdfPath, "Failed to serve PDF");
   } catch (err) {
     req.log.error({ err }, "Failed to serve PDF");
     res.status(500).json({ error: "Failed to serve PDF" });

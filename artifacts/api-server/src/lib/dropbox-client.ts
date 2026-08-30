@@ -1,4 +1,5 @@
-import { readFile, stat } from "fs/promises";
+import type { FileHandle } from "fs/promises";
+import { openRegularFile } from "./open-regular-file";
 import {
   DropboxSyncError,
   type DropboxUploader,
@@ -780,11 +781,48 @@ class DropboxRestUploader implements DropboxUploader {
     localPath: string,
     signal: AbortSignal,
   ): Promise<void> {
-    // Size checked by `stat` BEFORE the file is read, which is the whole point
-    // of doing it in this order: reading first would pull the oversized file
-    // into memory in order to discover it is too big to send, so the backstop
-    // would cost exactly the thing it exists to prevent.
-    const { size } = await stat(localPath);
+    // ONE DESCRIPTOR FOR THE SIZE AND THE BYTES, opened without following a
+    // link. This used to be a `stat` by name followed by a `readFile` by name,
+    // which is two follows and two lookups: a final component that changed in
+    // between meant the size that was checked and the bytes that were sent
+    // could come from different files, and either could be a link to somewhere
+    // outside the PDF directory. `ensure-fresh-pdf` refuses a linked path, but
+    // that refusal happens several awaits and a network round trip earlier and
+    // nothing enforces it here, which is weaker than what the download route
+    // gets. O_NOFOLLOW plus `fstat` on the descriptor makes this side enforce
+    // it too.
+    //
+    // A missing or non-regular file is TRANSIENT, matching the empty-file
+    // refusal below rather than the size ceiling: the sweeper's own retry is
+    // the right answer to a file the reclamation sweep removed between the
+    // render and the upload.
+    const opened = await openRegularFile(localPath);
+    if (!opened.ok) {
+      throw new DropboxSyncError(
+        `${localPath} is not a readable regular file (${opened.reason}); ` +
+          `refusing to upload it.`,
+        "transient",
+      );
+    }
+
+    try {
+      await this.uploadOpenedPdf(dropboxPath, localPath, opened.handle, signal);
+    } finally {
+      await opened.handle.close().catch(() => {});
+    }
+  }
+
+  private async uploadOpenedPdf(
+    dropboxPath: string,
+    localPath: string,
+    handle: FileHandle,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // Size checked BEFORE the file is read, which is the whole point of doing
+    // it in this order: reading first would pull the oversized file into memory
+    // in order to discover it is too big to send, so the backstop would cost
+    // exactly the thing it exists to prevent.
+    const { size } = await handle.stat();
 
     // A FLOOR as well as a ceiling, and the floor is the one that can destroy
     // something. `mode: overwrite` means a zero-byte upload REPLACES a PDF the
@@ -818,7 +856,12 @@ class DropboxRestUploader implements DropboxUploader {
     // which this endpoint is not documented to accept, and the size is already
     // bounded twice over: by the stat above and by the runner's
     // MAX_SYNC_PDF_BYTES. Real reports are a few MB.
-    const body = await readFile(localPath);
+    //
+    // Off the DESCRIPTOR, so these are the bytes of the inode whose size was
+    // just checked. Whether that buffer should exist at all is a separate
+    // question with its own card; this changes which file is read, not how
+    // much of it is held.
+    const body = await handle.readFile();
 
     // The same refusal `ensureFolder` runs, and running it here too is not
     // belt and braces. The port allows either method to be called on its own,

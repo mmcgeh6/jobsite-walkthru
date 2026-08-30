@@ -679,6 +679,55 @@ describe("GET /:reportId/pdf", () => {
     expect(res.body).toEqual({ error: "PDF not found" });
   });
 
+  it("refuses to stream a path that turned out to be a symbolic link", async () => {
+    // The route's own half of the guard, and it is not redundant with the one
+    // in ensure-fresh-pdf. That check and this open are two separate calls, so
+    // the check alone leaves a window; opening with O_NOFOLLOW closes the final
+    // component of it. Here the guard is mocked out entirely, which is the only
+    // way to reach this branch: unmocked, a linked stored path is refused and
+    // then REPAIRED by the render, and the route answers 200 with real bytes.
+    const secret = path.join(tempDataDir, "secret.txt");
+    fs.writeFileSync(secret, "SECRET");
+    const linked = path.join(tempDataDir, "linked.pdf");
+    fs.rmSync(linked, { force: true });
+    fs.symlinkSync(secret, linked);
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(linked);
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+    // THE HEADER, not just the body. The open has to happen BEFORE the two
+    // setHeader calls, and a mutant that moves it back after them still emits
+    // exactly this body, with a PDF content type sitting on a 404 that carries
+    // no PDF. The body cannot tell the two apart; this can.
+    expect(res.headers["content-type"]).not.toMatch(/application\/pdf/);
+    expect(res.headers["content-disposition"]).toBeUndefined();
+    // Serialized rather than `Buffer.from(res.body)`: supertest only hands back
+    // a Buffer for the binary content type, and the whole point here is that
+    // this response does not have one.
+    expect(JSON.stringify(res.body)).not.toContain("SECRET");
+    expect(fs.readFileSync(secret, "utf8")).toBe("SECRET");
+  });
+
+  it("404s rather than 500s when the file vanishes between the guard and the open", async () => {
+    // The ordinary race, not an attack: the orphan sweep runs in this same
+    // process on its own hour and can remove a PDF between ensureFreshPdf
+    // answering and this route opening. Before, `createReadStream` failed
+    // asynchronously after the headers were already out, which destroys the
+    // connection mid-transfer. Now it is a clean refusal.
+    vi.mocked(ensureFreshPdf).mockResolvedValueOnce(
+      path.join(tempDataDir, "swept-away.pdf"),
+    );
+    queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+    const res = await request(app).get("/5/pdf");
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "PDF not found" });
+  });
+
   it("404s an unknown report without attempting a render", async () => {
     queryResults = [[]];
 
