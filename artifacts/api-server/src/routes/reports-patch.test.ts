@@ -206,7 +206,21 @@ let app: express.Express;
 let tempDataDir: string;
 
 beforeAll(async () => {
-  tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-test-"));
+  // DATA_DIR reached THROUGH A SYMLINK, the same way ensure-fresh-pdf.test.ts
+  // does it, and for a reason this file learned the hard way rather than
+  // inherited. The descriptor counts below compare against /proc/self/fd, which
+  // reports the REAL path of an open file. On a host where the temp directory
+  // is itself a link, which is macOS and any TMPDIR pointing through one, a
+  // lexical comparison matches nothing and every count is zero, so the
+  // assertions pass with a descriptor leaking on every download. Routing the
+  // root through a link means that mistake fails here, on Linux, instead of
+  // waiting for somebody else's machine.
+  const realTempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-test-"));
+  tempDataDir = path.join(
+    path.dirname(realTempDataDir),
+    `${path.basename(realTempDataDir)}-link`,
+  );
+  fs.symlinkSync(realTempDataDir, tempDataDir, "dir");
   process.env.DATA_DIR = tempDataDir;
   const router = (await import("./reports")).default;
   app = express();
@@ -642,9 +656,20 @@ describe("PATCH /:reportId/findings/:findingId", () => {
  * loose threshold that absorbs churn the test does not control.
  */
 function openFdsFor(target: string): number {
+  // THE REAL PATH, and the lexical spelling makes this whole test vacuous.
+  // /proc/self/fd/N resolves to the real path of the open file, while `target`
+  // is built from os.tmpdir(), which is a symlink on macOS (/var -> /private/var)
+  // and on any host whose TMPDIR points through one. Measured with a linked
+  // temp directory: the lexical comparison counted ZERO descriptors for a file
+  // that was demonstrably open, so every assertion below would pass with a
+  // descriptor leaking on every download.
+  //
+  // This is the same defect the symlinked DATA_DIR in ensure-fresh-pdf.test.ts
+  // exists to catch, arriving in the file that did not have one.
+  const real = fs.realpathSync(target);
   return fs.readdirSync("/proc/self/fd").filter((fd) => {
     try {
-      return fs.readlinkSync(`/proc/self/fd/${fd}`) === target;
+      return fs.readlinkSync(`/proc/self/fd/${fd}`) === real;
     } catch {
       // The entry went away between the listing and the read, which is
       // ordinary: /proc/self/fd includes the descriptor the listing itself
@@ -663,6 +688,29 @@ function openFdsFor(target: string): number {
  * measured, one descriptor, intermittently. A real leak never reaches zero, so
  * polling separates the two instead of hiding both under a threshold.
  */
+/**
+ * Prove the instrument can SEE a descriptor before trusting it to report none.
+ *
+ * Every assertion built on `openFdsFor` is `toBe(0)`, so an instrument that can
+ * never match anything passes all of them while a descriptor leaks on every
+ * request. That is not hypothetical: comparing `/proc/self/fd` link targets
+ * against the lexical path does exactly this whenever the temp directory is
+ * reached through a symlink, and this suite now reaches it through one on
+ * purpose. Measured, the lexical spelling counts zero descriptors for a file
+ * that is demonstrably open.
+ *
+ * So each test opens the file itself first and requires a non-zero count. A
+ * broken instrument fails here, loudly, instead of reporting success forever.
+ */
+function assertFdCounterWorks(target: string): void {
+  const probe = fs.openSync(target, "r");
+  try {
+    expect(openFdsFor(target)).toBeGreaterThan(0);
+  } finally {
+    fs.closeSync(probe);
+  }
+}
+
 async function waitForNoOpenFds(
   target: string,
   budgetMs = 2000,
@@ -794,7 +842,7 @@ describe("GET /:reportId/pdf", () => {
       // to be loose enough to absorb churn the test does not control. Reading
       // the link target makes the count exact, which means the assertion can be
       // zero and the warm-up is unnecessary.
-      const open = () => openFdsFor(served);
+      assertFdCounterWorks(served);
 
       // The fake reads `queryResults` by an index that keeps advancing across
       // requests, so one entry serves exactly one request. Re-assigning it per
@@ -841,6 +889,7 @@ describe("GET /:reportId/pdf", () => {
       // connection cancelling a multi-megabyte download is the ordinary case.
       const served = path.join(tempDataDir, "abort-fd.pdf");
       fs.writeFileSync(served, "%PDF-1.4 fresh");
+      assertFdCounterWorks(served);
       // Gate the render so the abort lands squarely inside it rather than
       // racing it.
       let release!: () => void;
