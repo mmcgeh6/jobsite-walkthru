@@ -2445,7 +2445,7 @@ check(
   check(
     "the rename consequences say what the rename reaches",
     (await page.getByText(/all 3 of its reports/i).isVisible()) &&
-      (await page.getByText(/filed under the wrong project/i).isVisible()) &&
+      (await page.getByText(/filed under the wrong jobsite/i).isVisible()) &&
       (await page.getByText(/dropbox keeps the copy/i).isVisible()),
   );
 
@@ -2500,6 +2500,114 @@ check(
     "cancelling rename closes the editor",
     (await page.getByLabel(/project name/i).count()) === 0,
   );
+}
+
+{
+  // Re-filing a report, card 86bb0vkvw. Nothing else measures this control:
+  // jsdom has no layout, so the component suite proves a class token survives
+  // twMerge and nothing about the geometry a thumb meets.
+  //
+  // TWO fixtures, because the two halves are different product rules. The
+  // detail fixture arrives DELIVERED, which is the state a move is refused in,
+  // and that refusal is worth measuring on its own. The open section then needs
+  // a report Dropbox has not received, so the fixture is flipped and put back,
+  // the same way the folder-link section below borrows and restores it.
+  const openMove = page.getByRole("button", {
+    name: /move the report .* to another jobsite/i,
+  });
+  const openBox = await openMove.boundingBox();
+  check(
+    "the Move control is a real touch target",
+    Boolean(
+      openBox &&
+      openBox.height >= MIN_TOUCH_TARGET_PX &&
+      openBox.x >= 0 &&
+      openBox.x + openBox.width <= VIEWPORT.width,
+    ),
+    openBox
+      ? `(${openBox.width.toFixed(0)}x${openBox.height.toFixed(0)} at x=${openBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+
+  // Told apart from Rename by more than the words inside them, which is the
+  // defect card 86bbhdt30 shipped a fix for on the panel below.
+  const renameBox = await page
+    .getByRole("button", { name: /^rename$/i })
+    .boundingBox();
+  check(
+    "Move and Rename are not two identical chips in one row",
+    Boolean(openBox && renameBox && openBox.width !== renameBox.width),
+    openBox && renameBox
+      ? `(move ${openBox.width.toFixed(0)}, rename ${renameBox.width.toFixed(0)})`
+      : "(not found)",
+  );
+
+  check(
+    "a delivered report refuses the move, and says so on screen",
+    (await openMove.isDisabled()) &&
+      (await page.getByText(/cannot be re-filed yet/i).isVisible()),
+  );
+
+  // Now the undelivered half.
+  const deliveredSync = REPORT_DETAIL.dropbox_sync;
+  REPORT_DETAIL = {
+    ...REPORT_DETAIL,
+    dropbox_sync: {
+      state: "pending",
+      synced_at: null,
+      has_stale_copy: false,
+      next_attempt_at: null,
+      can_push: false,
+      push_unavailable_reason: "Already queued.",
+    },
+  };
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+  await openMove.click();
+  await page.waitForTimeout(200);
+
+  const review = page.getByRole("button", { name: /review move/i });
+  check(
+    "the review control says why it is off before a jobsite is chosen",
+    (await review.getAttribute("aria-disabled")) === "true" &&
+      Boolean(await review.getAttribute("aria-describedby")),
+    `(aria-disabled=${await review.getAttribute("aria-disabled")}, describedby=${(await review.getAttribute("aria-describedby")) ?? "NONE"})`,
+  );
+
+  // The dim is what a sighted PM reads. index.css excludes aria-disabled from
+  // both press utilities, so without it a full-contrast 44px control answers a
+  // tap with nothing at all.
+  check(
+    "the switched-off review control is visibly dimmed",
+    (await review.evaluate((el) => Number(getComputedStyle(el).opacity))) < 1,
+    `(opacity ${await review.evaluate((el) => getComputedStyle(el).opacity)})`,
+  );
+
+  const trigger = page.getByRole("combobox").first();
+  const triggerBox = await trigger.boundingBox();
+  check(
+    "the jobsite selector is a real touch target",
+    Boolean(
+      triggerBox &&
+      triggerBox.height >= MIN_TOUCH_TARGET_PX &&
+      triggerBox.x >= 0 &&
+      triggerBox.x + triggerBox.width <= VIEWPORT.width,
+    ),
+    triggerBox
+      ? `(${triggerBox.width.toFixed(0)}x${triggerBox.height.toFixed(0)})`
+      : "(not found)",
+  );
+
+  check(
+    "opening the move section does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+
+  // Put the fixture back, or every section after this one measures a report
+  // whose delivery state this one invented.
+  REPORT_DETAIL = { ...REPORT_DETAIL, dropbox_sync: deliveredSync };
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
 }
 
 {

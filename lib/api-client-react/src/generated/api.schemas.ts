@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.20.0
+ * OpenAPI spec version: 0.23.0
  */
 export type HealthStatusStatus = typeof HealthStatusStatus[keyof typeof HealthStatusStatus];
 
@@ -126,6 +126,40 @@ export interface DropboxFolderLinkUnavailable {
   error: string;
   /** `delivery_off` means this server is not sending reports to Dropbox at all, so no folder exists yet and the panel already says so. `no_folder_yet` means this report has never been delivered. `folder_unknown` means it HAS been delivered but the recorded path cannot be read, which is why the two are not one value: the panel must not tell a PM nothing has been delivered while a delivery date is on screen two lines above. */
   reason: DropboxFolderLinkUnavailableReason;
+}
+
+/**
+ * The jobsite to re-file this report under. An existing one: a jobsite is created only by the upload that first names it, so there is nothing to create from here.
+ */
+export interface ReportProjectMoveInput {
+  /** Must differ from the report's current jobsite. Same int4 ceiling as every other id in this API, enforced in the route. */
+  project_id: number;
+  /** The jobsite the caller believed the report was filed under when it asked. The optimistic-locking token for this operation, and the reason it exists is the confirmation step: the control names BOTH jobsites before the tap, so a source that changed underneath would make that sentence a lie. Without it the guard is tautological, because the route reads the current jobsite under its own lock and can only ever compare that value against itself. */
+  expected_project_id: number;
+}
+
+/**
+ * `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap.
+ */
+export type ReportMoveRefusedReason = typeof ReportMoveRefusedReason[keyof typeof ReportMoveRefusedReason];
+
+
+export const ReportMoveRefusedReason = {
+  report_gone: 'report_gone',
+  project_gone: 'project_gone',
+  same_project: 'same_project',
+  already_delivered: 'already_delivered',
+  delivery_in_progress: 'delivery_in_progress',
+  moved_meanwhile: 'moved_meanwhile',
+} as const;
+
+/**
+ * Why a re-filing was refused. Its own enum rather than a widening of ErrorResponse's `code`, following the folder-link refusal on the same screen and for the same reason: that field describes itself as the one failure a client reacts to differently.
+ */
+export interface ReportMoveRefused {
+  error: string;
+  /** `report_gone` and `project_gone` are the two 404s, and they are not one value because the second is recoverable by picking again while the first is not. `same_project` means the report is already filed there. `already_delivered` means a general contractor has this report, which needs the copy left in the old folder to be accounted for and is therefore not yet supported. `delivery_in_progress` means a delivery holds the report right now; it is a wait, not a refusal of the operation, and it also fires while a failed delivery is inside its backoff, because nothing distinguishes the two. `moved_meanwhile` means the report is no longer under the jobsite the caller named in `expected_project_id`, so somebody else re-filed it between the confirmation appearing and the tap. */
+  reason: ReportMoveRefusedReason;
 }
 
 export type ErrorResponseCode = typeof ErrorResponseCode[keyof typeof ErrorResponseCode];

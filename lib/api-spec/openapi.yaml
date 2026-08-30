@@ -426,7 +426,7 @@ info:
   # those are three separate things. Keep bumping it when the contract changes: the
   # notes above are a record of every contract revision, breaking or not, and
   # they are only useful if the number still moves with them.
-  version: 0.20.0
+  version: 0.23.0
   description: Site Readiness Report API
 servers:
   - url: /api
@@ -1332,6 +1332,95 @@ paths:
             the artifact sweep, which runs after the commit behind its own catch
             and can only ever leave files behind. So a 500 here means the report
             survived, and a 204 means it did not, with no third outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /reports/{reportId}/project:
+    patch:
+      operationId: moveReportToProject
+      tags: [reports]
+      summary: Re-file a report under a different jobsite
+      description: >
+        For a walkthrough filed against the wrong jobsite. Until this existed the
+        only recoveries were renaming the jobsite, which relabels every other
+        report under it, and deleting the report and uploading again, which needs
+        a video the pipeline deletes on success.
+
+        Separate from patchReport, and deliberately so. That operation increments
+        the revision, which is the optimistic-locking token an open editor is
+        holding, and re-filing a report changes none of its words. A move
+        therefore moves neither `revision` nor `updated_at`; the second matters
+        because `updated_at` is what brings a report older than the delivery
+        cutoff back into scope, and a move must not send a months-old document to
+        a general contractor for the first time.
+
+        The report's Dropbox delivery record is removed, so the sweeper computes a
+        fresh destination under the new jobsite instead of the frozen one it
+        recorded for the old. This also clears the delivery's failure counters:
+        for a report that had given up, the move is treated as the intervention
+        that may have fixed it.
+
+        Refused for a report this system has RECORDED as delivered, or one a
+        delivery currently holds. Those two are what it can know; they are not
+        quite "the general contractor does not have it". A delivery that
+        uploaded and then died before recording the fact leaves no trace here,
+        so the narrow window between the upload and its record is not covered by
+        anything short of asking Dropbox what it actually holds.
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportProjectMoveInput"
+      responses:
+        "200":
+          description: The report as it now stands, in the same shape getReport returns
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "400":
+          description: >
+            `project_id` is not a plain positive integer within int4. Guarded in
+            the route rather than the schema because the generator emits a bare
+            number for `type: integer`, so 3.5 and 2147483648 reach the query and
+            make Postgres raise, which would be answered as a server fault.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: >
+            The report or the destination jobsite is gone. `reason` separates
+            them, and separates both from an old server that has no such route
+            at all, which a status alone cannot do.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportMoveRefused"
+        "409":
+          description: >
+            The move was refused and nothing was written. `reason` says which of
+            the four, because the caller's answer differs for each.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportMoveRefused"
+        "500":
+          description: >
+            The transaction failed and rolled back, so nothing was written. It
+            carries no `reason`, and that absence is the difference a caller
+            reads: a refusal says the server decided, this says it could not.
           content:
             application/json:
               schema:
@@ -2561,6 +2650,69 @@ components:
             must not tell a PM nothing has been delivered while a delivery date
             is on screen two lines above.
           enum: [delivery_off, no_folder_yet, folder_unknown]
+      required:
+        - error
+        - reason
+
+    ReportProjectMoveInput:
+      type: object
+      description: >-
+        The jobsite to re-file this report under. An existing one: a jobsite is
+        created only by the upload that first names it, so there is nothing to
+        create from here.
+      properties:
+        project_id:
+          type: integer
+          description: >-
+            Must differ from the report's current jobsite. Same int4 ceiling as
+            every other id in this API, enforced in the route.
+        expected_project_id:
+          type: integer
+          description: >-
+            The jobsite the caller believed the report was filed under when it
+            asked. The optimistic-locking token for this operation, and the
+            reason it exists is the confirmation step: the control names BOTH
+            jobsites before the tap, so a source that changed underneath would
+            make that sentence a lie. Without it the guard is tautological,
+            because the route reads the current jobsite under its own lock and
+            can only ever compare that value against itself.
+      required:
+        - project_id
+        - expected_project_id
+      additionalProperties: false
+
+    ReportMoveRefused:
+      type: object
+      description: >-
+        Why a re-filing was refused. Its own enum rather than a widening of
+        ErrorResponse's `code`, following the folder-link refusal on the same
+        screen and for the same reason: that field describes itself as the one
+        failure a client reacts to differently.
+      properties:
+        error:
+          type: string
+        reason:
+          type: string
+          description: >-
+            `report_gone` and `project_gone` are the two 404s, and they are not
+            one value because the second is recoverable by picking again while
+            the first is not. `same_project` means the report is already filed
+            there. `already_delivered` means a general contractor has this
+            report, which needs the copy left in the old folder to be accounted
+            for and is therefore not yet supported. `delivery_in_progress` means
+            a delivery holds the report right now; it is a wait, not a refusal
+            of the operation, and it also fires while a failed delivery is
+            inside its backoff, because nothing distinguishes the two.
+            `moved_meanwhile` means the report is no longer under the jobsite
+            the caller named in `expected_project_id`, so somebody else re-filed
+            it between the confirmation appearing and the tap.
+          enum:
+            - report_gone
+            - project_gone
+            - same_project
+            - already_delivered
+            - delivery_in_progress
+            - moved_meanwhile
       required:
         - error
         - reason

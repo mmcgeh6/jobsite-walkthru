@@ -548,7 +548,7 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    expect(h.store.claim).toHaveBeenCalledWith(7, SYNC_LEASE_SECONDS);
+    expect(h.store.claim).toHaveBeenCalledWith(7, 4, SYNC_LEASE_SECONDS);
   });
 
   it("honours a lease override from config", async () => {
@@ -556,7 +556,7 @@ describe("runDropboxSyncTick", () => {
 
     await runDropboxSyncTick(h.deps);
 
-    expect(h.store.claim).toHaveBeenCalledWith(7, 42);
+    expect(h.store.claim).toHaveBeenCalledWith(7, 4, 42);
   });
 
   it("reports idle with nothing behind", async () => {
@@ -593,7 +593,7 @@ describe("runDropboxSyncTick", () => {
 
     expect(result).toEqual({ kind: "synced", reportId: 2, syncedRevision: 3 });
     expect(h.store.claim).toHaveBeenCalledTimes(1);
-    expect(h.store.claim).toHaveBeenCalledWith(2, SYNC_LEASE_SECONDS);
+    expect(h.store.claim).toHaveBeenCalledWith(2, 4, SYNC_LEASE_SECONDS);
     // The claim naming report 2 does not prove the RENDER did. Without these,
     // a runner that claims 2 and then renders and uploads report 1 is green,
     // and the general contractor gets another jobsite's document filed under
@@ -2229,7 +2229,7 @@ describe("recovery after an outage", () => {
     const h = makeHarness({ config: { leaseSeconds: 47 } });
     await runDropboxSyncTick(h.deps);
 
-    expect(h.store.claim).toHaveBeenCalledWith(7, 47);
+    expect(h.store.claim).toHaveBeenCalledWith(7, 4, 47);
     expect(h.store.clearDeepTransientBackoff).toHaveBeenCalledWith(
       47,
       RECOVERY_UNPARK_LIMIT,
@@ -2676,7 +2676,7 @@ describe("a misconfigured lease", () => {
     // for some unrelated reason.
     const h = makeHarness({ config: { leaseSeconds: 47 } });
     expect((await runDropboxSyncTick(h.deps)).kind).toBe("synced");
-    expect(h.store.claim).toHaveBeenCalledWith(7, 47);
+    expect(h.store.claim).toHaveBeenCalledWith(7, 4, 47);
   });
 });
 
@@ -2760,7 +2760,7 @@ describe("a tick whose first attempt does nothing", () => {
 
     // A lost claim costs nothing at all: no render, no write, no counter. It is
     // the cheapest inert outcome and the clearest case for continuing.
-    expect(h.store.claim).toHaveBeenCalledWith(7, SYNC_LEASE_SECONDS);
+    expect(h.store.claim).toHaveBeenCalledWith(7, 4, SYNC_LEASE_SECONDS);
     expect(h.uploader.uploadPdf.mock.calls[0][0]).toContain("report-8.pdf");
     expect(result.kind).toBe("synced");
   });

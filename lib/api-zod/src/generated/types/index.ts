@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.20.0
+ * OpenAPI spec version: 0.23.0
  */
 
 export * from './authUser';
@@ -49,9 +49,12 @@ export * from './reportJobAccepted';
 export * from './reportJobAcceptedStatus';
 export * from './reportJobStage';
 export * from './reportJobStatus';
+export * from './reportMoveRefused';
+export * from './reportMoveRefusedReason';
 export * from './reportOverallStatus';
 export * from './reportOwner';
 export * from './reportOwners';
+export * from './reportProjectMoveInput';
 export * from './reportStats';
 export * from './reportSummary';
 export * from './reportSummaryOverallStatus';

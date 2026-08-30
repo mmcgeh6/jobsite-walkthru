@@ -3,7 +3,7 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.20.0
+ * OpenAPI spec version: 0.23.0
  */
 
 export interface ProjectRenameInput {

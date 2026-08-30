@@ -90,7 +90,7 @@ describe("renaming a project from the report it is wrong on", () => {
     // picker itself warns about, so the one thing worse than not fixing them is
     // not saying so.
     expect(
-      await screen.findByText(/filed under the wrong project/i),
+      await screen.findByText(/filed under the wrong jobsite/i),
     ).toBeInTheDocument();
   });
 
@@ -104,7 +104,7 @@ describe("renaming a project from the report it is wrong on", () => {
       await screen.findByText(/on this report, for everyone/i),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/filed under the wrong project/i),
+      screen.queryByText(/filed under the wrong jobsite/i),
     ).not.toBeInTheDocument();
   });
 

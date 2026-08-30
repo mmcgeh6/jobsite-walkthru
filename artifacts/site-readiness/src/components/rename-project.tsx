@@ -264,10 +264,16 @@ export function RenameProjectSection({ report }: { report: Report }) {
             the picker's own duplicate warning says are expected: filing under
             the wrong jobsite, and creating a near-duplicate of one that already
             existed. Renaming in either case silently relabels somebody else's
-            reports. Only shown when there is somebody else to affect. */}
+            reports. Only shown when there is somebody else to affect.
+
+            A BACKUP POINTER, not the route to Move. This line is gated twice,
+            on this form being open and on the jobsite holding more than one
+            report, so a PM on a single-report jobsite never sees it and
+            everybody else only sees it after reaching for the wrong tool. Move
+            is a control of its own, directly below, for that reason. */}
           {reportCount !== null && reportCount > 1 && (
             <p className="text-muted-foreground">
-              Filed under the wrong project? That cannot be changed yet.
+              Filed under the wrong jobsite? Use Move to another jobsite, below.
             </p>
           )}
           {/* Dropbox, branched on what this report's delivery actually is. A

@@ -35,6 +35,7 @@ import { RotateScreenshot } from "@/components/rotate-screenshot";
 import { DropboxDelivery } from "@/components/dropbox-delivery";
 import { DeleteReportSection } from "@/components/delete-report";
 import { RenameProjectSection } from "@/components/rename-project";
+import { MoveReportSection } from "@/components/move-report";
 import {
   ActionItemsEditor,
   AddFindingSection,
@@ -685,6 +686,7 @@ export function ReportDetail() {
                   because it is the only value in this panel that belongs to
                   something other than this report. */}
               <RenameProjectSection report={report} />
+              <MoveReportSection report={report} />
               <div>
                 <span className="text-muted-foreground uppercase text-xs block mb-1">
                   Walkthrough Date
