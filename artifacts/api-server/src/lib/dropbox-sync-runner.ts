@@ -1716,7 +1716,7 @@ async function syncOne(
     //   1. `ensureFreshPdf` DECLINES. `regenerate` reads a null
     //      `pdf_project_name` as "cannot tell" rather than as a rename, on
     //      purpose, so for a report with an omitted photo and a null name it
-    //      returns the stored file and stamps nothing. `isFresh` refuses that
+    //      returns the stored file and stamps nothing. The freshness check refuses that
     //      same file for ever, so the two never meet.
     //   2. The render THROWS. `renderOnce` falls back to the stored file, whose
     //      name never advances, so a persistent render fault loops the same way.

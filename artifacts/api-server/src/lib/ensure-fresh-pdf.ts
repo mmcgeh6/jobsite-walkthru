@@ -288,8 +288,13 @@ async function readPdfState(reportId: number): Promise<ReportPdfState | null> {
  * for the filesystem, and it stopped being answerable synchronously when it
  * grew from one `existsSync` into real containment. Both call sites were
  * already async, so the split costs two lines each and buys the whole check off
- * the event loop. The predicate is still a type guard, which is what lets a
- * caller hand `state.pdfPath` on as a string.
+ * the event loop.
+ *
+ * It stays a TYPE GUARD rather than a boolean, and the honest reason is
+ * narrower than the one written here first. Nothing consumes the narrowing:
+ * both call sites hand `state.pdfPath` straight to a function that accepts
+ * null. It is a guard so that a future caller which does something else with
+ * the path gets `string` rather than `string | null`, and it costs nothing.
  */
 function isFreshRow(state: ReportPdfState): state is ReportPdfState & {
   pdfPath: string;
@@ -385,7 +390,7 @@ function refuseStoredFile(
  * hands out report 9's bytes and every check but that one passes it.
  *
  * IT NEVER THROWS, and that is load-bearing rather than defensive. `existsSync`
- * swallowed every errno; `realpath` and `lstat` do not. Four of the five call
+ * swallowed every errno; `realpath` and `lstat` do not. Four of the six call
  * sites sit outside any try, and one of them is the LAST EXPRESSION of the
  * catch block whose whole stated purpose is that a download never fails for
  * content reasons. A propagated EACCES there would turn that guarantee into a

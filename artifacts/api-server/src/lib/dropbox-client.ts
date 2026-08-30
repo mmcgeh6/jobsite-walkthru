@@ -805,24 +805,43 @@ class DropboxRestUploader implements DropboxUploader {
       );
     }
 
+    let body: Buffer;
     try {
-      await this.uploadOpenedPdf(dropboxPath, localPath, opened.handle, signal);
+      body = await this.readBoundedPdf(localPath, opened);
     } finally {
+      // Closed the moment the bytes are in memory. Nothing after this point
+      // needs the descriptor, and holding it across the parent check, the
+      // account lookup and the upload itself would keep it open for a network
+      // round trip bounded only by the caller's deadline.
       await opened.handle.close().catch(() => {});
     }
+
+    await this.postPdf(dropboxPath, body, signal);
   }
 
-  private async uploadOpenedPdf(
-    dropboxPath: string,
+  /**
+   * The bytes, with both bounds applied twice.
+   *
+   * ONE DESCRIPTOR IS NOT A SNAPSHOT, which an earlier version of this comment
+   * claimed. `fstat` and `read` are two calls on the same inode, and a writer
+   * truncating or extending it in between defeats a bound checked only before
+   * the read. The floor is the one that destroys something: `mode: overwrite`
+   * plus a zero-byte body replaces the PDF the general contractor already has,
+   * and the runner then records success and never retries.
+   *
+   * So the size is checked BEFORE the read, because reading first would pull an
+   * oversized file into memory in order to discover it is too big to send, and
+   * the length of what was actually read is checked AFTER. A file that changed
+   * under us is `transient`: the next sweep reads whatever it settled into.
+   */
+  private async readBoundedPdf(
     localPath: string,
-    handle: FileHandle,
-    signal: AbortSignal,
-  ): Promise<void> {
-    // Size checked BEFORE the file is read, which is the whole point of doing
-    // it in this order: reading first would pull the oversized file into memory
-    // in order to discover it is too big to send, so the backstop would cost
-    // exactly the thing it exists to prevent.
-    const { size } = await handle.stat();
+    opened: { handle: FileHandle; size: number },
+  ): Promise<Buffer> {
+    // The size the open already measured, from the `fstat` it did on this same
+    // descriptor. A second `fstat` here would be one more chance for the two
+    // numbers to disagree, for no information.
+    const { handle, size } = opened;
 
     // A FLOOR as well as a ceiling, and the floor is the one that can destroy
     // something. `mode: overwrite` means a zero-byte upload REPLACES a PDF the
@@ -830,8 +849,9 @@ class DropboxRestUploader implements DropboxUploader {
     // clears the behind state and never retries. It is the only path in this
     // feature that turns a delivered deliverable into a broken one rather than
     // just failing to deliver. The runner's own guard is upper-bound only, and
-    // `ensure-fresh-pdf` can hand over a stale file it found with `existsSync`,
-    // which is true of an empty file.
+    // `ensure-fresh-pdf` can hand over a stale file that merely EXISTS, which
+    // an empty one does. It refuses a linked or non-regular path now; it has
+    // never had an opinion about length.
     if (size === 0) {
       throw new DropboxSyncError(
         `${localPath} is empty; refusing to overwrite the delivered PDF with ` +
@@ -853,16 +873,45 @@ class DropboxRestUploader implements DropboxUploader {
     }
 
     // Read rather than stream. A streamed body means chunked transfer encoding,
-    // which this endpoint is not documented to accept, and the size is already
-    // bounded twice over: by the stat above and by the runner's
+    // which this endpoint is not documented to accept, and the length is
+    // bounded on both sides of this call as well as by the runner's
     // MAX_SYNC_PDF_BYTES. Real reports are a few MB.
     //
-    // Off the DESCRIPTOR, so these are the bytes of the inode whose size was
-    // just checked. Whether that buffer should exist at all is a separate
-    // question with its own card; this changes which file is read, not how
-    // much of it is held.
+    // Off the DESCRIPTOR, so no second lookup can land on a different file.
+    // Whether that buffer should exist at all is a separate question with its
+    // own card; this changes which file is read, not how much of it is held.
     const body = await handle.readFile();
 
+    // THE BOUND AGAIN, against what was actually read. The check above is about
+    // the file the size described; this one is about the bytes on their way to
+    // the client's storage, and a writer that truncated or extended this inode
+    // between the two calls is the only thing that can separate them.
+    //
+    // UNTESTED, said plainly rather than left to be discovered. Reaching it
+    // needs the file to change between the open and the read, and there is no
+    // seam between those two calls to drive that from a test without adding one
+    // to the client purely for the test's benefit. Nothing in this product
+    // truncates a rendered PDF in place: `regenerate` renames a new file over
+    // the path, which creates a new inode that this held descriptor cannot see.
+    // It is depth against a future writer, in the one place where being wrong
+    // overwrites a delivered document with nothing.
+    if (body.length !== size) {
+      throw new DropboxSyncError(
+        `${localPath} changed while it was being read (${size} bytes when ` +
+          `checked, ${body.length} when read); refusing to upload a file in ` +
+          `motion.`,
+        "transient",
+      );
+    }
+
+    return body;
+  }
+
+  private async postPdf(
+    dropboxPath: string,
+    body: Buffer,
+    signal: AbortSignal,
+  ): Promise<void> {
     // The same refusal `ensureFolder` runs, and running it here too is not
     // belt and braces. The port allows either method to be called on its own,
     // `files/upload` creates missing parents exactly as `create_folder_v2` does,

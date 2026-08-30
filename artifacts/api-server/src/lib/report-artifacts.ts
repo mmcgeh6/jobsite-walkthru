@@ -126,7 +126,7 @@ export interface SweepDeps {
 /**
  * Resolve `candidate` and return it only if it really sits inside `root`.
  *
- * Same shape as `isInsidePdfsDir`, and strict for the same reason: `root`
+ * Same shape as the PDF guard in `ensure-fresh-pdf.ts`, and strict for the same reason: `root`
  * itself must not pass. A screenshot stored directly in SCREENSHOTS_DIR would
  * otherwise nominate the whole screenshots tree as its containing directory.
  *
@@ -157,7 +157,7 @@ export interface SweepDeps {
  * The equality check below does NOT have a test that fails when it is removed,
  * and that is stated rather than left for the next person to discover: it is
  * redundant with the separator test, because a string equal to the root cannot
- * also be longer than it. It stays because it is how `isInsidePdfsDir` is
+ * also be longer than it. It stays because it is how the sibling guard is
  * written, and reading the two side by side is worth more than the line costs.
  */
 export type Containment =

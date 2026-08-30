@@ -1025,6 +1025,35 @@ describe("never writing onto the file someone might be downloading", () => {
     );
   });
 
+  it("stays silent when the file's own directory is gone but the root is fine", async () => {
+    // The pair to the test below, and without it that one is only half a test.
+    // Both reach the same arm: the containment helper answers `absent` for a
+    // resolution failure on EITHER side, so a removed subdirectory and a lost
+    // mount arrive identically and only a second question separates them.
+    //
+    // This is the ordinary half. A report whose directory was cleaned up by
+    // hand is an expected state that every download of an old report walks
+    // through, and it must not put an error line in front of an operator.
+    // Without this test, an implementation that logs "the PDF directory cannot
+    // be resolved" for every missing file passes the whole suite.
+    store = {
+      pdfPath: path.join(pdfsDir, "removed-subdir", "report-5.pdf"),
+      pdfRevision: 1,
+      pdfLayoutVersion: PDF_LAYOUT_VERSION,
+      pdfProjectName: documentProjectName,
+      revision: 1,
+      projectName: documentProjectName,
+    };
+    documentRevision = 1;
+
+    await ensureFreshPdf(5);
+
+    expect(logger.error).not.toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.anything() }),
+      expect.stringContaining("refusing to serve"),
+    );
+  });
+
   it("says so when the PDF directory itself cannot be resolved", async () => {
     // A lost mount. Every download and every delivery 404s, and through
     // `existsSync` it did that in complete silence, which is the failure
@@ -1102,7 +1131,7 @@ describe("never writing onto the file someone might be downloading", () => {
     // contractor, which is the file "saying something the app does not" that
     // the decline above exists to distinguish from a renderer change.
     //
-    // Getting it wrong is not a near miss. `isFresh` would refuse this file
+    // Getting it wrong is not a near miss. the freshness check would refuse this file
     // for ever while this branch refused to replace it, so every download
     // would re-read the document, stat every screenshot and log a warning,
     // permanently, and the report would keep the old name anyway.
@@ -1132,7 +1161,7 @@ describe("never writing onto the file someone might be downloading", () => {
     // this is the common case rather than an edge one. Reading null as a rename
     // would re-render the first time anybody downloads such a report, dropping
     // images the stored file still has, to correct a name that may never have
-    // changed. `isFresh` still refuses the file, so it rebuilds properly once
+    // changed. the freshness check still refuses the file, so it rebuilds properly once
     // the frames are back.
     fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
     store = {
@@ -1610,7 +1639,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
   // protect a resource it was never going to touch.
   //
   // The fix could have been a predicate the sweeper consults first, and that is
-  // the design two reviews rejected: `!isFresh` is only an UPPER BOUND on
+  // the design two reviews rejected: "not fresh" is only an UPPER BOUND on
   // whether a render happens. It is true for a report whose decline is already
   // memoized, for one whose render is in flight for somebody else, and for one
   // whose document cannot be loaded, and none of those three renders anything.
@@ -1713,7 +1742,7 @@ describe("yielding to a person's render, at the boundary and not by prediction",
       renders: false,
       setUp: async () => {
         // The memo is what makes this row impossible for a predicate to get
-        // right: the row stays permanently stale on purpose, so `!isFresh`
+        // right: the row stays permanently stale on purpose, so "not fresh"
         // answers true for ever while nothing renders again.
         fs.writeFileSync(storedPath, "%PDF the good one, with photographs");
         store = {

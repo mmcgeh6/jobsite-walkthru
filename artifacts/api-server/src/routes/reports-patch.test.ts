@@ -634,6 +634,48 @@ describe("PATCH /:reportId/findings/:findingId", () => {
   });
 });
 
+/**
+ * Descriptors this process currently holds on one file.
+ *
+ * Only that file: counting every entry in /proc/self/fd also counts the
+ * listening socket and the socket pair each request creates, which forces a
+ * loose threshold that absorbs churn the test does not control.
+ */
+function openFdsFor(target: string): number {
+  return fs.readdirSync("/proc/self/fd").filter((fd) => {
+    try {
+      return fs.readlinkSync(`/proc/self/fd/${fd}`) === target;
+    } catch {
+      // The entry went away between the listing and the read, which is
+      // ordinary: /proc/self/fd includes the descriptor the listing itself
+      // opened.
+      return false;
+    }
+  }).length;
+}
+
+/**
+ * Wait for every descriptor on a file to close, rather than sampling once.
+ *
+ * `autoClose` closes the handle when the source stream finishes, which happens
+ * on a later tick than the response supertest is awaiting. Sampling immediately
+ * catches the last request mid-close and reports a leak that is really a lag:
+ * measured, one descriptor, intermittently. A real leak never reaches zero, so
+ * polling separates the two instead of hiding both under a threshold.
+ */
+async function waitForNoOpenFds(
+  target: string,
+  budgetMs = 2000,
+): Promise<number> {
+  const deadline = Date.now() + budgetMs;
+  let count = openFdsFor(target);
+  while (count > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+    count = openFdsFor(target);
+  }
+  return count;
+}
+
 describe("GET /:reportId/pdf", () => {
   // The route the whole feature lands on, and it had no test: its behaviour
   // changed (the fs.existsSync 404 was replaced by ensureFreshPdf) with nothing
@@ -746,7 +788,13 @@ describe("GET /:reportId/pdf", () => {
       // identical bytes.
       const served = path.join(tempDataDir, "fd-count.pdf");
       fs.writeFileSync(served, "%PDF-1.4 fresh");
-      const open = () => fs.readdirSync("/proc/self/fd").length;
+      // Only the descriptors pointing at THIS file. Counting every entry in
+      // /proc/self/fd works, but it also counts the listening socket and the
+      // socket pair that each supertest request creates, so the threshold has
+      // to be loose enough to absorb churn the test does not control. Reading
+      // the link target makes the count exact, which means the assertion can be
+      // zero and the warm-up is unnecessary.
+      const open = () => openFdsFor(served);
 
       // The fake reads `queryResults` by an index that keeps advancing across
       // requests, so one entry serves exactly one request. Re-assigning it per
@@ -758,23 +806,66 @@ describe("GET /:reportId/pdf", () => {
       queryIndex = 0;
       vi.mocked(ensureFreshPdf).mockResolvedValue(served);
 
-      // Warm up first: the first requests through supertest open sockets and
-      // module files that have nothing to do with this route, and counting
-      // those would make the assertion pass for the wrong reason.
-      for (let i = 0; i < 3; i++) await request(app).get("/5/pdf");
-
-      const before = open();
-      for (let i = 0; i < 12; i++) {
-        const res = await request(app).get("/5/pdf");
-        expect(res.status).toBe(200);
+      // try/finally, because this is the one test in the file that installs a
+      // PERSISTENT mock implementation rather than a `...Once` value, and
+      // `beforeEach` uses mockClear, which does not remove implementations. A
+      // failed assertion below would otherwise leave every later test in the
+      // file resolving to this fixture. They would mostly survive, since a
+      // queued `...Once` takes precedence, which makes it latent rather than
+      // loud and therefore worse.
+      try {
+        for (let i = 0; i < 12; i++) {
+          const res = await request(app).get("/5/pdf");
+          expect(res.status).toBe(200);
+        }
+      } finally {
+        vi.mocked(ensureFreshPdf).mockReset();
       }
-      vi.mocked(ensureFreshPdf).mockReset();
 
-      // Not "equal": supertest's own sockets move this number around by a
-      // couple either way. Twelve downloads leaking a descriptor each cannot
-      // hide under that, and a real leak grows without bound while this does
-      // not.
-      expect(open() - before).toBeLessThan(6);
+      expect(await waitForNoOpenFds(served)).toBe(0);
+    },
+  );
+
+  it.skipIf(!fs.existsSync("/proc/self/fd"))(
+    "closes the descriptor when the client disconnects before the bytes flow",
+    async () => {
+      // The path the count above cannot see, and the one both reviews found by
+      // probe rather than by reading. The close listener is attached AFTER the
+      // route's awaits, so a client that gives up during them has already fired
+      // it and nothing will ever run it: the pipe writes into a destroyed
+      // response, the source is left paused, and the descriptor survives until
+      // garbage collection.
+      //
+      // The window is the whole of `ensureFreshPdf`, which for a stale report
+      // is a database read plus a full render. A PM on a jobsite cellular
+      // connection cancelling a multi-megabyte download is the ordinary case.
+      const served = path.join(tempDataDir, "abort-fd.pdf");
+      fs.writeFileSync(served, "%PDF-1.4 fresh");
+      // Gate the render so the abort lands squarely inside it rather than
+      // racing it.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      vi.mocked(ensureFreshPdf).mockImplementationOnce(async () => {
+        await gate;
+        return served;
+      });
+      queryResults = [[{ id: 5, projectName: "Perry's - Katy" }]];
+
+      try {
+        const req = request(app)
+          .get("/5/pdf")
+          .end(() => {});
+        // Let the handler reach the gate, then hang up.
+        await new Promise((r) => setTimeout(r, 20));
+        req.abort();
+        await new Promise((r) => setTimeout(r, 20));
+        release();
+        await new Promise((r) => setTimeout(r, 60));
+
+        expect(await waitForNoOpenFds(served)).toBe(0);
+      } finally {
+        vi.mocked(ensureFreshPdf).mockReset();
+      }
     },
   );
 

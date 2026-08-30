@@ -120,7 +120,7 @@ export const epochMs = (column: ReturnType<typeof sql.raw>) =>
  * `reports.pdf_layout_version` against this process's own `PDF_LAYOUT_VERSION`
  * alone, was written, reviewed, and removed: for a few minutes of every deploy
  * TWO PROCESSES RUN, on different builds, ticking this predicate every thirty
- * seconds against one database. `isFresh` in `ensure-fresh-pdf.ts` is exact
+ * seconds against one database. the freshness check in `ensure-fresh-pdf.ts` is exact
  * equality against the running build's constant, so each process considers the
  * OTHER's rendering stale, and with the bare clause live they alternate a full
  * render and a full overwrite of the general contractor's file on every tick
