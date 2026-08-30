@@ -60,6 +60,19 @@ flowchart LR
     SPA -.->|errors| SENTRY
 ```
 
+Diagrams verified against commit `10f0456` (2026-08-30). An interactive,
+source-linked version of the same runtime map lives at
+[docs/architecture/runtime.architecture.html](./docs/architecture/runtime.architecture.html)
+(a single file with no external scripts; fonts load from Google Fonts when
+online and fall back offline; each node links the files and lines behind it). Its typed source is
+[docs/architecture/runtime.architecture.json](./docs/architecture/runtime.architecture.json),
+which pins the commit above and lists every file it cites — regenerate both
+and re-pin whenever a cited file changes. The HTML is generated, never
+hand-edited: it is rendered from the JSON by the Archify CLI (tt-a1i/archify,
+MIT, v2.16), `archify deliver architecture <json> <html> --quality showcase
+--repo-root .`, which validates the JSON and its source references before
+replacing the file.
+
 Report generation is a background job, not a long request. The route answers
 202 after committing the job row; the SPA polls; the runner does the work and
 its PDF render is the same `ensureFreshPdf` call the download route and the

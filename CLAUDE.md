@@ -218,8 +218,9 @@ wholesale on every spec change.
   stays green and never tells you. `-w` forces the workspace root.
 - **Do not format what a generator writes.** `.prettierignore` exempts
   `lib/api-zod`/`lib/api-client-react` generated output, `lib/db/drizzle/meta`,
-  `pnpm-workspace.yaml`, the vendored `components/ui`, `mockup-sandbox`, and
-  `CHANGELOG.md`.
+  `pnpm-workspace.yaml`, the vendored `components/ui`, `mockup-sandbox`,
+  `CHANGELOG.md`, and the generated diagram viewer HTML under
+  `docs/architecture/` (its `.architecture.json` source is NOT exempt).
   Formatting any of those does not stay fixed: the next person to run `db
 generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
   opened. Prettier is also pinned to an exact version, because it changes output

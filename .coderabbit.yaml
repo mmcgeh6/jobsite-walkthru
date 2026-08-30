@@ -59,6 +59,9 @@ reviews:
     - "!lib/db/drizzle/meta/**"
     # Explicitly not part of the product (see CLAUDE.md).
     - "!artifacts/mockup-sandbox/**"
+    # Generated diagram viewer: rendered wholesale from the .architecture.json
+    # beside it, which is hand-edited and stays reviewable.
+    - "!docs/architecture/*.architecture.html"
 
   auto_review:
     enabled: true

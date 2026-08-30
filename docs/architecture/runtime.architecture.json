@@ -1,0 +1,460 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Site Readiness Report — Runtime Map",
+    "quality_profile": "showcase",
+    "viewBox": [1280, 560],
+    "repository": {
+      "url": "https://github.com/The-AI-Consulting-Lab/Texas-Metal-Site-Visit",
+      "revision": "10f045600524cc1ded0c5caa8fadafe2dccc1777"
+    },
+    "views": [
+      {
+        "id": "upload-to-pdf",
+        "label": "Upload to PDF",
+        "focus": [
+          "pm",
+          "spa",
+          "api",
+          "runner",
+          "gemini",
+          "ffmpeg",
+          "pdfgen",
+          "db",
+          "disk"
+        ],
+        "note": "Job row first, 202 back to the PM; the runner then drains: analyze, extract, commit, render."
+      },
+      {
+        "id": "delivery",
+        "label": "Dropbox delivery",
+        "focus": ["db", "disk", "dsync", "dropbox", "pdfgen"],
+        "note": "A 30s sweeper finds behind reports, re-renders stale PDFs and pushes to the client's Dropbox folder."
+      },
+      {
+        "id": "observability",
+        "label": "Observability",
+        "focus": ["spa", "api", "sentry"],
+        "note": "Both ends report errors to Sentry; traces are sampled at zero."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "pm",
+      "type": "external",
+      "label": "Project Manager",
+      "sublabel": "browser, field video",
+      "pos": [30, 280],
+      "size": [130, 60]
+    },
+    {
+      "id": "spa",
+      "type": "frontend",
+      "label": "Site Readiness SPA",
+      "sublabel": "React + Vite, static site",
+      "pos": [210, 280],
+      "size": [140, 60],
+      "sources": [
+        {
+          "path": "render.yaml",
+          "line": 139,
+          "end_line": 143,
+          "label": "static site service"
+        },
+        {
+          "path": "artifacts/site-readiness/src/pages/home.tsx",
+          "line": 126,
+          "label": "upload mutation"
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Express 5 API",
+      "sublabel": "Docker web service",
+      "pos": [410, 280],
+      "size": [140, 60],
+      "tag": "sessions auth",
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/routes/index.ts",
+          "line": 22,
+          "label": "requireAuth on /reports"
+        },
+        {
+          "path": "render.yaml",
+          "line": 76,
+          "end_line": 79,
+          "label": "api service"
+        },
+        {
+          "path": "artifacts/api-server/src/routes/reports.ts",
+          "line": 590,
+          "end_line": 592,
+          "label": "202 on generate"
+        }
+      ]
+    },
+    {
+      "id": "runner",
+      "type": "backend",
+      "label": "Report Job Runner",
+      "sublabel": "in-process, concurrency 1",
+      "pos": [630, 280],
+      "size": [150, 60],
+      "tag": "watchdog + retries",
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/job-runner.ts",
+          "line": 31,
+          "end_line": 35,
+          "label": "concurrency 1, measured"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/job-runner.ts",
+          "line": 38,
+          "label": "draining guard"
+        },
+        {
+          "path": "lib/db/src/schema/report-jobs.ts",
+          "line": 360,
+          "label": "attempt cap"
+        }
+      ]
+    },
+    {
+      "id": "ffmpeg",
+      "type": "backend",
+      "label": "Frame Extractor",
+      "sublabel": "system ffmpeg in prod",
+      "pos": [850, 280],
+      "size": [140, 60],
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/frame-extractor.ts",
+          "line": 284,
+          "end_line": 288,
+          "label": "binary resolution"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/report-pipeline.ts",
+          "line": 222,
+          "label": "frame per finding"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/report-pipeline.ts",
+          "line": 251,
+          "label": "alternate strips"
+        }
+      ]
+    },
+    {
+      "id": "sentry",
+      "type": "external",
+      "label": "Sentry",
+      "sublabel": "errors, no traces",
+      "pos": [210, 120],
+      "size": [130, 60],
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/observability.ts",
+          "line": 525,
+          "label": "traces off (api)"
+        },
+        {
+          "path": "artifacts/site-readiness/src/lib/observability.ts",
+          "line": 521,
+          "label": "traces off (spa)"
+        }
+      ]
+    },
+    {
+      "id": "gemini",
+      "type": "external",
+      "label": "Gemini 2.5 Flash",
+      "sublabel": "Files API video analysis",
+      "pos": [630, 120],
+      "size": [150, 60],
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/gemini.ts",
+          "line": 655,
+          "label": "model"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/gemini.ts",
+          "line": 186,
+          "label": "10 min analysis budget"
+        }
+      ]
+    },
+    {
+      "id": "dropbox",
+      "type": "external",
+      "label": "Dropbox",
+      "sublabel": "client shared folder",
+      "pos": [1050, 120],
+      "size": [130, 60],
+      "tag": "GC reads here",
+      "sources": [
+        {
+          "path": "render.yaml",
+          "line": 120,
+          "end_line": 133,
+          "label": "client-owned folder"
+        }
+      ]
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "Drizzle ORM",
+      "pos": [410, 440],
+      "size": [140, 60],
+      "sources": [
+        {
+          "path": "lib/db/src/schema/users.ts",
+          "line": 22,
+          "end_line": 26,
+          "label": "hashed session rows"
+        },
+        {
+          "path": "render.yaml",
+          "line": 187,
+          "label": "managed instance"
+        }
+      ]
+    },
+    {
+      "id": "pdfgen",
+      "type": "backend",
+      "label": "PDF Generator",
+      "sublabel": "pdfkit, from DB rows",
+      "pos": [630, 440],
+      "size": [140, 60],
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/ensure-fresh-pdf.ts",
+          "line": 747,
+          "label": "atomic rename"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/report-pipeline.ts",
+          "line": 516,
+          "label": "shared renderer call"
+        }
+      ]
+    },
+    {
+      "id": "disk",
+      "type": "database",
+      "label": "Persistent Disk",
+      "sublabel": "videos, frames, PDFs",
+      "pos": [850, 440],
+      "size": [140, 60],
+      "tag": "10 GB",
+      "sources": [
+        {
+          "path": "render.yaml",
+          "line": 97,
+          "label": "/var/data mount"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/storage-paths.ts",
+          "line": 12,
+          "end_line": 28,
+          "label": "directory layout"
+        }
+      ]
+    },
+    {
+      "id": "dsync",
+      "type": "backend",
+      "label": "Dropbox Sync Runner",
+      "sublabel": "30s tick sweeper",
+      "pos": [1050, 440],
+      "size": [150, 60],
+      "sources": [
+        {
+          "path": "artifacts/api-server/src/lib/dropbox-sync-runner.ts",
+          "line": 158,
+          "label": "tick interval"
+        },
+        {
+          "path": "artifacts/api-server/src/lib/dropbox-sync-runner.ts",
+          "line": 2454,
+          "label": "poller entry"
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Render · API + static web + Postgres",
+      "wraps": [
+        "spa",
+        "api",
+        "runner",
+        "ffmpeg",
+        "pdfgen",
+        "db",
+        "disk",
+        "dsync"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "pm-upload",
+      "from": "pm",
+      "to": "spa",
+      "label": "walkthrough video",
+      "variant": "emphasis",
+      "labelDy": 54
+    },
+    {
+      "id": "spa-api",
+      "from": "spa",
+      "to": "api",
+      "label": "HTTPS /api",
+      "variant": "emphasis"
+    },
+    {
+      "id": "api-db",
+      "from": "api",
+      "to": "db",
+      "label": "queue job row",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 24
+    },
+    {
+      "id": "api-kick",
+      "from": "api",
+      "to": "runner",
+      "label": "kick drain",
+      "variant": "emphasis"
+    },
+    {
+      "id": "runner-gemini",
+      "from": "runner",
+      "to": "gemini",
+      "label": "1 · analyze video",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "runner-ffmpeg",
+      "from": "runner",
+      "to": "ffmpeg",
+      "label": "2 · frames + strips",
+      "variant": "emphasis",
+      "labelDy": -24
+    },
+    {
+      "id": "ffmpeg-disk",
+      "from": "ffmpeg",
+      "to": "disk",
+      "label": "screenshots",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 24
+    },
+    {
+      "id": "runner-db",
+      "from": "runner",
+      "to": "db",
+      "label": "3 · commit report + findings",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "right",
+      "labelAt": [620, 396]
+    },
+    {
+      "id": "runner-pdfgen",
+      "from": "runner",
+      "to": "pdfgen",
+      "label": "4 · render PDF",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [712, 420]
+    },
+    {
+      "id": "pdfgen-disk",
+      "from": "pdfgen",
+      "to": "disk",
+      "label": "PDF, atomic rename",
+      "labelDy": -24
+    },
+    {
+      "id": "db-dsync",
+      "from": "db",
+      "to": "dsync",
+      "label": "behind reports",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "bottom"
+    },
+    {
+      "id": "dsync-dropbox",
+      "from": "dsync",
+      "to": "dropbox",
+      "label": "push report",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "api-sentry",
+      "from": "api",
+      "to": "sentry",
+      "label": "errors",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "spa-sentry",
+      "from": "spa",
+      "to": "sentry",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Single service, on purpose",
+      "items": [
+        "No worker split: jobs drain in-process at concurrency 1 (one ffmpeg saturates the CPU quota)",
+        "Watchdog reclaims stale-heartbeat rows; automatic retries capped at 4 attempts"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "State and rendering",
+      "items": [
+        "multer writes the upload to the mounted disk during the request, before the job row exists",
+        "One transaction commits report, findings and frame candidates together",
+        "PDFs re-render from DB rows on demand (download and delivery), replaced by atomic rename"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Boundaries",
+      "items": [
+        "Generate answers 202; Gemini analysis runs as a background job (10 min budget)",
+        "Two Render services + managed Postgres; deploy order is API first, web second",
+        "Proofread and folder-link routes also reach Gemini and Dropbox from the API"
+      ]
+    }
+  ]
+}
