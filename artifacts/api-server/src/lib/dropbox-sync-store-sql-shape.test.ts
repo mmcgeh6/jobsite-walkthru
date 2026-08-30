@@ -135,6 +135,15 @@ describe("what the store records as delivered", () => {
       "syncedRevision",
       "syncedLayoutVersion",
       "syncedProjectName",
+      // The STAMPS, and they are in this list rather than only in the one
+      // below because the omission is silent in the OPPOSITE direction and is
+      // strictly worse than the defect they were added to fix. A value written
+      // without its stamp reads as unvouched, which is loud and heals. A stamp
+      // written without its value reads as VOUCHED FOR A STALE VALUE, which is
+      // the wrong answer this whole mechanism exists to make impossible,
+      // shipped as its own fix.
+      "syncedLayoutVersionAt",
+      "syncedProjectNameAt",
     ]) {
       expect(
         setObject,
@@ -152,6 +161,130 @@ describe("what the store records as delivered", () => {
     expect(setObject.startsWith(".set({")).toBe(true);
     expect(setObject.length).toBeGreaterThan(80);
     expect(setObject).toContain("behindSince");
+  });
+});
+
+/**
+ * Every `syncedAt:` assignment in the file, with its value expression.
+ *
+ * THE INVARIANT THE WHOLE VOUCHING MECHANISM RESTS ON, and nothing else holds
+ * it. A description is trusted when its stamp equals `synced_at`, so a SECOND
+ * writer of `synced_at` that does not also write both stamps makes every row it
+ * touches permanently unvouched: permanently behind, re-rendered and
+ * re-uploaded into the general contractor's folder every thirty seconds, for
+ * ever, with a green suite and nothing in the logs.
+ *
+ * Measured at the time of writing: exactly one assignment exists, in
+ * `recordSuccess`. `recordNothingToSend`, `recordRendererDecline`, `release`,
+ * `recordTransientFailure`, `recordPermanentFailure`, `deadLetter` and
+ * `clearDeepTransientBackoff` all leave the column alone, which is what makes
+ * the comparison mean anything at all.
+ */
+function syncedAtAssignments(): string[] {
+  const lines = source.split("\n");
+  const found: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^\s*syncedAt:\s*(.*)$/.exec(lines[i]);
+    if (!match) continue;
+    let value = match[1];
+    if (value.trim() === "") value = lines[i + 1] ?? "";
+    found.push(value.trim().replace(/,$/, ""));
+  }
+  return found;
+}
+
+describe("a delivery and its description are stamped by one writer", () => {
+  it("has exactly ONE writer of synced_at, and the count is the instrument", () => {
+    // Exact rather than a floor, for the reason the retryAfter scan below
+    // gives: a floor leaves the NEWEST writer, the one most likely to be
+    // wrong, as the one member the instrument does not require.
+    const assignments = syncedAtAssignments();
+
+    expect(
+      assignments,
+      "a second writer of synced_at appeared; unless it also writes both stamps in the same statement, every row it touches is permanently unvouched and re-uploads on every tick",
+    ).toHaveLength(1);
+  });
+
+  it("finds no raw SQL write to synced_at either", () => {
+    // The spelling the object-literal scan above cannot see. `claim` already
+    // writes `SET retry_after = ...` in a raw statement, so this shape is
+    // established precedent in this very file rather than a hypothetical.
+    const rawWrites = source
+      .split("\n")
+      .filter((line) => /SET\s+synced_at\s*=/.test(line));
+
+    expect(rawWrites).toEqual([]);
+  });
+
+  it("binds synced_at and BOTH stamps to the same identifier, never to a call", () => {
+    // THE MILLISECOND TRAP. Three separate `new Date()` calls typecheck, pass
+    // every behavioural test in the repository, and produce values that are
+    // equal often enough to look correct. A stamp one millisecond from its own
+    // `synced_at` is permanently unvouched, which is the same re-upload loop
+    // as above arriving through a door the fix itself opened.
+    //
+    // ALL THREE, and never satisfiable by two of three: a half-bound version,
+    // one stamp on the shared identifier and one on a fresh call, is exactly
+    // the shape a partial check would wave through.
+    const setObject = recordSuccessSetObject();
+    const bound = /const deliveredAt = new Date\(\)/.test(source);
+
+    expect(
+      bound,
+      "recordSuccess no longer binds one Date for the delivery",
+    ).toBe(true);
+    for (const field of [
+      "syncedAt: deliveredAt",
+      "syncedLayoutVersionAt: deliveredAt",
+      "syncedProjectNameAt: deliveredAt",
+    ]) {
+      expect(
+        setObject,
+        `${field} is not bound to the one delivery Date; a stamp that can differ from synced_at by a millisecond is permanently unvouched`,
+      ).toContain(field);
+    }
+    // And no fresh clock read reaches any of the three. `updatedAt: new Date()`
+    // legitimately remains in the same object, so this asserts the absence of
+    // the pairing rather than the absence of the call.
+    expect(setObject).not.toMatch(/syncedAt:\s*new Date\(\)/);
+    expect(setObject).not.toMatch(/syncedLayoutVersionAt:\s*new Date\(\)/);
+    expect(setObject).not.toMatch(/syncedProjectNameAt:\s*new Date\(\)/);
+  });
+
+  it("applies the vouching CASE to EXACTLY the two described columns", () => {
+    // THE PIN THAT STOPS THE NEXT COLUMN INHERITING A RULE THAT DOES NOT FIT.
+    // `vouchedText` expresses "trustworthy when written alongside a delivery",
+    // which is true of these two and FALSE of `declined_layout_version`:
+    // `recordRendererDecline` writes that one without a delivery, so applying
+    // this rule to it builds a re-offer loop that renders every thirty seconds
+    // for ever. Adding a third column here goes red on purpose.
+    const sqlSource = readFileSync(
+      fileURLToPath(new URL("./dropbox-sync-sql.ts", import.meta.url)),
+      "utf8",
+    ).replace(/\/\*[\s\S]*?\*\//g, "");
+
+    const vouched = [
+      ...sqlSource.matchAll(
+        /vouchedText\(\s*[^,]+,\s*sql\.raw\("([a-z_]+)"\)/g,
+      ),
+    ].map((m) => m[1]);
+
+    expect(
+      vouched.length,
+      "the vouchedText scan matched nothing",
+    ).toBeGreaterThan(0);
+    expect(new Set(vouched)).toEqual(
+      new Set(["synced_layout_version", "synced_project_name"]),
+    );
+  });
+
+  it("selects the vouched flag onto the candidate row", () => {
+    // The seam. The runner requires `deliveryDescriptionVouched`; if the SELECT
+    // stops producing it the mapper throws on every batch, which is loud, but
+    // this says so at the layer that can be read.
+    expect(source).toContain('deliveryDescriptionVouched(sql.raw("s"))');
+    expect(source).toContain("AS delivery_description_vouched");
   });
 });
 

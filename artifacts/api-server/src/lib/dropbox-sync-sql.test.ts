@@ -7,6 +7,9 @@ import {
   DB_NOW_NAIVE,
   epochMs,
   reportIsBehind,
+  describedBySameWriter,
+  vouchedText,
+  deliveryDescriptionVouched,
   MAX_RETRY_AFTER_MS,
   retryAfterFromDbNow,
   assertRecoveryBounds,
@@ -185,6 +188,120 @@ describe("assertRecoveryBounds", () => {
   });
 });
 
+describe("the delivery description stamps", () => {
+  const s = () => sql.raw("s");
+
+  it("compares a stamp against synced_at, on the caller's alias, both sides", () => {
+    const { sql: text, params } = render(
+      describedBySameWriter(s(), sql.raw("synced_layout_version_at")),
+    );
+
+    // THE WHOLE STRING, for this file's stated reason. Every plausible rewrite
+    // is invisible to a substring check and each one is a production incident:
+    // `=` for `IS NOT DISTINCT FROM` yields NULL when `synced_at` is null,
+    // which reaches the row mapper as a null boolean and takes down the whole
+    // candidate batch; `IS DISTINCT FROM` inverts the mechanism so every
+    // correctly described row reads as unvouchable and the client's entire
+    // delivered archive is re-uploaded every thirty seconds.
+    expect(text).toBe(
+      "(s.synced_layout_version_at IS NOT DISTINCT FROM s.synced_at)",
+    );
+    // No bind. This asks about one row against itself; a parameter here would
+    // mean somebody compared against a value this process computed, which is
+    // the two-build hazard the fence table exists to contain.
+    expect(params).toEqual([]);
+  });
+
+  it("takes the stamp column from its argument rather than hardcoding one", () => {
+    // Both axes are stamped with the same `Date` by `recordSuccess`, so an
+    // all-vouched or all-unvouched fixture cannot tell a fragment that reads
+    // its argument from one that always reads the layout stamp. This can.
+    const { sql: text } = render(
+      describedBySameWriter(s(), sql.raw("synced_project_name_at")),
+    );
+
+    expect(text).toBe(
+      "(s.synced_project_name_at IS NOT DISTINCT FROM s.synced_at)",
+    );
+  });
+
+  it("nulls a value nothing can vouch for, and returns it otherwise", () => {
+    const { sql: text } = render(
+      vouchedText(
+        s(),
+        sql.raw("synced_layout_version"),
+        sql.raw("synced_layout_version_at"),
+      ),
+    );
+
+    expect(text).toBe(
+      "(CASE WHEN (s.synced_layout_version_at IS NOT DISTINCT FROM s.synced_at) " +
+        "THEN s.synced_layout_version END)",
+    );
+  });
+
+  it("pairs each value with ITS OWN stamp, not with the other axis's", () => {
+    // The mutation this exists for: `vouchedText(s, name, layout_at)`. It
+    // compiles, it renders valid SQL, and it makes the name axis trust the
+    // layout axis's provenance.
+    const { sql: text } = render(
+      vouchedText(
+        s(),
+        sql.raw("synced_project_name"),
+        sql.raw("synced_project_name_at"),
+      ),
+    );
+
+    expect(text).toBe(
+      "(CASE WHEN (s.synced_project_name_at IS NOT DISTINCT FROM s.synced_at) " +
+        "THEN s.synced_project_name END)",
+    );
+  });
+
+  it("requires a delivery AND both stamps, as a TOTAL expression", () => {
+    const { sql: text, params } = render(deliveryDescriptionVouched(s()));
+
+    // `AND`, never `OR`: either axis being unvouchable makes the whole
+    // description untrustworthy, and the runner's settle branch compares them
+    // as a set. `OR` would settle a report on the strength of the axis that
+    // happened to be stamped.
+    expect(text.replace(/\s+/g, " ").trim()).toBe(
+      "(s.synced_at IS NOT NULL " +
+        "AND (s.synced_layout_version_at IS NOT DISTINCT FROM s.synced_at) " +
+        "AND (s.synced_project_name_at IS NOT DISTINCT FROM s.synced_at))",
+    );
+    expect(params).toEqual([]);
+  });
+
+  it("is two-valued in every operand, so it can never render a NULL boolean", () => {
+    // The property the row mapper's refusal to accept null depends on. `IS NOT
+    // NULL` and `IS NOT DISTINCT FROM` are both total; `stamp IS NOT NULL AND
+    // stamp = synced_at` is NOT, and yields NULL for a row with no delivery.
+    const { sql: text } = render(deliveryDescriptionVouched(s()));
+
+    expect(text).toContain("IS NOT NULL");
+    expect(text).toContain("IS NOT DISTINCT FROM");
+    // A bare `=` between two nullable columns is the three-valued form this
+    // expression must never acquire.
+    expect(text).not.toMatch(/synced_at\s*=/);
+    expect(text).not.toMatch(/_at\s*=\s*s\./);
+  });
+
+  it("carries the caller's alias on BOTH sides of every comparison", () => {
+    // The ON CONFLICT arm renders this against the bare table name. A fragment
+    // that hardcoded `s` on the right would be valid SQL comparing two
+    // DIFFERENT rows, which is the failure that reports nothing at all.
+    const { sql: text } = render(
+      deliveryDescriptionVouched(sql.raw("report_dropbox_syncs")),
+    );
+
+    expect(text).toContain("report_dropbox_syncs.synced_layout_version_at");
+    expect(text).toContain("report_dropbox_syncs.synced_project_name_at");
+    expect(text).toContain("report_dropbox_syncs.synced_at");
+    expect(text).not.toContain(" s.");
+  });
+});
+
 describe("reportIsBehind", () => {
   const rendered = () =>
     render(
@@ -218,8 +335,10 @@ describe("reportIsBehind", () => {
     // the next tick).
     expect(text.replace(/\s+/g, " ").trim()).toBe(
       "( coalesce(s.synced_revision, -1) <> r.revision " +
-        "OR s.synced_layout_version IS DISTINCT FROM r.pdf_layout_version " +
-        "OR s.synced_project_name IS DISTINCT FROM p.name " +
+        "OR (CASE WHEN (s.synced_layout_version_at IS NOT DISTINCT FROM s.synced_at) " +
+        "THEN s.synced_layout_version END) IS DISTINCT FROM r.pdf_layout_version " +
+        "OR (CASE WHEN (s.synced_project_name_at IS NOT DISTINCT FROM s.synced_at) " +
+        "THEN s.synced_project_name END) IS DISTINCT FROM p.name " +
         "OR (a.layout_version = $1 " +
         "AND r.pdf_layout_version IS NOT NULL " +
         "AND r.pdf_layout_version IS DISTINCT FROM a.layout_version " +

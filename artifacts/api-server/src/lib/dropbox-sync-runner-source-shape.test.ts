@@ -173,6 +173,25 @@ describe("what the runner records as delivered", () => {
     expect(condition).not.toContain("PDF_LAYOUT_VERSION");
   });
 
+  it("refuses to settle a description nothing can vouch for", () => {
+    // A POSITIVE assertion, and it is here because every other assertion about
+    // this condition is a `not.toContain`. A negative check cannot see a term
+    // being DELETED, and this is the one term whose deletion is silent and
+    // catastrophic: without it an unvouched row settles through a writer that
+    // records no stamp, stays unvouched, is re-marked on the next pass, and the
+    // sweeper re-renders and overwrites the general contractor's file every
+    // thirty seconds, for ever.
+    //
+    // The runner tests drive the behaviour; this pins that the guard is still
+    // written in the branch, because the fixture and the source can drift.
+    const condition = nothingToSendCondition();
+
+    expect(
+      condition,
+      "the settle branch no longer requires a vouched delivery description; an unvouched row will settle without stamping and re-mark on every tick",
+    ).toContain("candidate.deliveryDescriptionVouched");
+  });
+
   it("never records a delivered value taken from the candidate row", () => {
     const args = recordSuccessArguments();
 
