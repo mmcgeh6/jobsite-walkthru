@@ -10,7 +10,7 @@ import {
   proofKey,
   toApiArgHeader,
 } from "./dropbox-client";
-import { DropboxSyncError } from "./dropbox-sync-runner";
+import { DropboxSyncError, MAX_SYNC_PDF_BYTES } from "./dropbox-sync-runner";
 
 // ASSERT THE ARGUMENTS, NOT JUST THE CALL.
 //
@@ -1000,15 +1000,80 @@ describe("uploadPdf", () => {
     expect(JSON.parse(header).path).toBe("/TME – Houston/report.pdf");
   });
 
-  it("refuses a file above Dropbox's single-request limit", async () => {
-    // Permanent here, unlike almost everything else, because it IS a property
-    // of this report: the same file will be too big on every retry. It should
-    // never fire, since the runner's MAX_SYNC_PDF_BYTES is 100MB against
-    // Dropbox's 150MB, and the message says so, because if it ever does fire
-    // the real defect is those two numbers drifting apart.
+  it("refuses a file above the delivery ceiling before reading it", async () => {
+    // THE CARD'S WHOLE POINT. Before this guard the only thing bounding the read
+    // on this side was Dropbox's 150MB single-shot limit, half again above the
+    // ceiling the runner enforces, and the runner's check is a stat BY NAME
+    // several awaits and a network round trip earlier.
+    //
     // Sparse, via truncate: `stat.size` is what the guard reads, so allocating
-    // 151MB of real bytes would cost the RSS and the write for nothing.
+    // 101MB of real bytes would cost the RSS and the write for nothing.
+    const big = path.join(dir, "over-ceiling.pdf");
+    fs.closeSync(fs.openSync(big, "w"));
+    fs.truncateSync(big, 101 * 1024 * 1024);
+    try {
+      const { impl, calls } = fakeFetch([...beforeUpload()]);
+      const uploader = createDropboxUploader(CREDS, { fetchImpl: impl });
+      const err = await uploader
+        .uploadPdf("/root/x.pdf", big, new AbortController().signal)
+        .catch((e: DropboxSyncError) => e);
+      // PERMANENT, and asserted explicitly because this is the call a future
+      // reader is most likely to "correct". Transient would leave the report
+      // behind for ever, make it the oldest undelivered one, and latch the
+      // delivery-stopped alarm on so the real outage could never be reported.
+      expect((err as DropboxSyncError).kind).toBe("permanent");
+      expect((err as DropboxSyncError).message).toContain("delivery ceiling");
+      // The BASENAME, never the absolute container path: this string is stored
+      // in `last_error` and shown to a person.
+      expect((err as DropboxSyncError).message).toContain("over-ceiling.pdf");
+      expect((err as DropboxSyncError).message).not.toContain(dir);
+      // Never reached the network, so no folder was created and no token was
+      // spent on a report that was never going to be sent. NOT order coverage:
+      // `readBoundedPdf` runs to completion before `postPdf` either way, so this
+      // holds for the empty-file refusal and the single-shot backstop too. The
+      // order claim in this test's name is proven next door, in
+      // `dropbox-client-read-order.test.ts`, by spying on the read itself.
+      expect(calls).toHaveLength(0);
+    } finally {
+      fs.rmSync(big, { force: true });
+    }
+  });
+
+  it("refuses a file above Dropbox's single-request limit", async () => {
+    // THE BACKSTOP, and it is only reachable through a ceiling configured above
+    // Dropbox's own limit, which is why this test has to set one. With the
+    // default ceiling the check above fires first and this branch is dead code;
+    // that is stated on the branch itself rather than left to be discovered.
+    //
+    // Keeping this test is what stops the backstop losing its only coverage when
+    // the new ceiling check was put in front of it.
     const big = path.join(dir, "big.pdf");
+    fs.closeSync(fs.openSync(big, "w"));
+    fs.truncateSync(big, 151 * 1024 * 1024);
+    try {
+      const { impl } = fakeFetch([...beforeUpload()]);
+      const uploader = createDropboxUploader(CREDS, {
+        fetchImpl: impl,
+        maxPdfBytes: 200 * 1024 * 1024,
+      });
+      const err = await uploader
+        .uploadPdf("/root/x.pdf", big, new AbortController().signal)
+        .catch((e: DropboxSyncError) => e);
+      expect((err as DropboxSyncError).kind).toBe("permanent");
+      expect((err as DropboxSyncError).message).toContain("single-request");
+    } finally {
+      fs.rmSync(big, { force: true });
+    }
+  });
+
+  it("puts the ceiling check ahead of the single-shot backstop", async () => {
+    // ORDER, not membership. The two tests above each pass on their own branch,
+    // and neither of them pins which check runs first: an implementation that
+    // tested the single-shot limit before the ceiling would satisfy both and
+    // then report the wrong reason for the common case. The same 151MB file
+    // decides it, because it is above BOTH limits, so only the order chooses
+    // which message comes back.
+    const big = path.join(dir, "both.pdf");
     fs.closeSync(fs.openSync(big, "w"));
     fs.truncateSync(big, 151 * 1024 * 1024);
     try {
@@ -1017,8 +1082,73 @@ describe("uploadPdf", () => {
       const err = await uploader
         .uploadPdf("/root/x.pdf", big, new AbortController().signal)
         .catch((e: DropboxSyncError) => e);
-      expect((err as DropboxSyncError).kind).toBe("permanent");
-      expect((err as DropboxSyncError).message).toContain("MAX_SYNC_PDF_BYTES");
+      expect((err as DropboxSyncError).message).toContain("delivery ceiling");
+      expect((err as DropboxSyncError).message).not.toContain("single-request");
+    } finally {
+      fs.rmSync(big, { force: true });
+    }
+  });
+
+  it("delivers a file exactly ON the ceiling", async () => {
+    // The boundary, in the direction that costs a client deliverable. The guard
+    // is `>`, so a report of exactly the ceiling must go out; `>=` would refuse
+    // it, permanently, and no other test in this file would notice.
+    const exact = path.join(dir, "exact.pdf");
+    fs.writeFileSync(exact, Buffer.alloc(64, 0x41));
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "{}" },
+    ]);
+    const uploader = createDropboxUploader(CREDS, {
+      fetchImpl: impl,
+      maxPdfBytes: 64,
+    });
+    await uploader.uploadPdf(
+      "/root/x.pdf",
+      exact,
+      new AbortController().signal,
+    );
+    expect(Buffer.from(calls[3].body as Uint8Array)).toHaveLength(64);
+  });
+
+  it("falls back to the DEFAULT ceiling for a maxPdfBytes it cannot use", async () => {
+    // HALF OF THIS WAS VACUOUS AND THE HALF THAT MATTERED WAS THE MISSING ONE.
+    // Asserting only that the message says "delivery ceiling" cannot fail for a
+    // ceiling of 0 or -1, because 101MB is above those too, so dropping the
+    // `> 0` term from the constructor guard left every test in the repo green
+    // while turning the ceiling into "refuse every report" -- the permanent
+    // dead-letter direction, which nothing in the sweeper walks back.
+    //
+    // So the number is pinned, and the POSITIVE direction is asserted too: an
+    // ordinary report must still go out. That is the assertion 0 and -1 break.
+    const small = path.join(dir, "small.pdf");
+    fs.writeFileSync(small, Buffer.alloc(64, 0x41));
+    const big = path.join(dir, "nan-ceiling.pdf");
+    fs.closeSync(fs.openSync(big, "w"));
+    fs.truncateSync(big, 101 * 1024 * 1024);
+    try {
+      for (const bad of [NaN, Infinity, 0, -1]) {
+        const a = fakeFetch([...beforeUpload()]);
+        const err = await createDropboxUploader(CREDS, {
+          fetchImpl: a.impl,
+          maxPdfBytes: bad,
+        })
+          .uploadPdf("/root/x.pdf", big, new AbortController().signal)
+          .catch((e: DropboxSyncError) => e);
+        expect(
+          (err as DropboxSyncError).message,
+          `maxPdfBytes ${bad} must fall back to the default ceiling`,
+        ).toContain(`${MAX_SYNC_PDF_BYTES} byte delivery ceiling`);
+
+        const b = fakeFetch([...beforeUpload(), { status: 200, body: "{}" }]);
+        await expect(
+          createDropboxUploader(CREDS, {
+            fetchImpl: b.impl,
+            maxPdfBytes: bad,
+          }).uploadPdf("/root/x.pdf", small, new AbortController().signal),
+          `maxPdfBytes ${bad} must not refuse an ordinary report`,
+        ).resolves.toBeUndefined();
+      }
     } finally {
       fs.rmSync(big, { force: true });
     }

@@ -699,6 +699,19 @@ const ffmpegCandidateProducer: CandidateProducer = async ({
       videoPath,
       "-t",
       duration.toFixed(3),
+      // NO SCALE FILTER, and something downstream depends on that. These
+      // candidates come out at the SOURCE video's resolution, and the winner is
+      // renamed into the screenshot path unmodified, so an embedded screenshot
+      // is as large as whatever the project manager's phone was filming at. The
+      // 960px resize in `sharpnessScore` is a scoring buffer that is thrown
+      // away; it does not bound this.
+      //
+      // The dependency runs one way: making these frames LARGER shrinks the
+      // headroom on `MAX_SYNC_PDF_BYTES`, because a report's PDF is roughly its
+      // chrome plus one of these per finding. That ceiling was set against 1080p
+      // footage with enough room for 4K. Adding a scale filter here is safe;
+      // removing the ceiling's headroom is what is not, so re-read its docblock
+      // before raising the capture resolution.
       "-vf",
       `fps=${CANDIDATE_FPS}`,
       "-q:v",

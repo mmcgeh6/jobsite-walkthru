@@ -1,7 +1,9 @@
+import path from "path";
 import type { FileHandle } from "fs/promises";
 import { openRegularFile } from "./open-regular-file";
 import {
   DropboxSyncError,
+  MAX_SYNC_PDF_BYTES,
   type DropboxUploader,
   type DropboxFolderLinkClient,
 } from "./dropbox-sync-runner";
@@ -65,14 +67,16 @@ const PARENT_PROOF_TTL_MS = 10 * 60_000;
  * performance guide puts the single-shot limit at 150MB and directs anything
  * larger to an upload session.
  *
- * This is NOT the sweeper's size limit. The runner's ceiling is, and it is
- * `config.maxPdfBytes` defaulting to `MAX_SYNC_PDF_BYTES` at 100MB. Note the
- * override: `maxPdfBytes` has no upper bound of its own, so a config above 150MB
- * would leave the check below as the only thing standing.
+ * THIS IS NOT THE DELIVERY CEILING. That is `MAX_SYNC_PDF_BYTES`, 100 MiB,
+ * enforced twice: by the sweeper before it opens anything, and by this client on
+ * its own descriptor immediately before the allocation. Both are below this
+ * number, so in production the check that names this constant never runs.
  *
- * The check below is the backstop for those numbers drifting apart, because the
- * failure it catches is otherwise a confusing 400 from Dropbox rather than
- * something that names the real problem.
+ * It is reachable only by raising the ceiling above Dropbox's own limit, either
+ * through `DropboxClientOptions.maxPdfBytes` here or by moving the constant
+ * itself, and neither has an upper bound of its own. That is what this backstop
+ * is for: the failure it catches is otherwise a confusing 400 from Dropbox
+ * rather than a sentence naming the real problem.
  */
 const SINGLE_SHOT_UPLOAD_LIMIT = 150 * 1024 * 1024;
 
@@ -93,6 +97,26 @@ export interface DropboxClientOptions {
   fetchImpl?: typeof fetch;
   /** Injected so a test can assert the expiry skew without waiting. */
   now?: () => number;
+  /**
+   * The largest PDF this client will read into memory, in bytes. Defaults to
+   * `MAX_SYNC_PDF_BYTES`, which is the same number the runner refuses above, so
+   * the two agree unless a caller deliberately separates them.
+   *
+   * SUPPLIED BY `dropbox-sync-boot.ts` IN PRODUCTION, from the same binding it
+   * puts in the runner's config, because that is the only place both halves are
+   * in scope. The runner's check is the cheap pre-filter: it refuses by name
+   * without a folder round trip and dead-letters with no network call. THIS one
+   * is authoritative, because it is the only check standing between a size and
+   * an allocation of that size. Neither is redundant and deleting either one
+   * leaves a real gap, which is worth saying because they read like duplicates.
+   *
+   * There is deliberately NO environment variable behind this. A ceiling an
+   * operator can lower is a ceiling a typo can lower, and the runner's refusal
+   * is a terminal dead-letter: `DROPBOX_MAX_PDF_MB=1` would permanently strand
+   * every report above a megabyte, one per tick, and correcting the value would
+   * not bring any of them back.
+   */
+  maxPdfBytes?: number;
 }
 
 /**
@@ -317,6 +341,7 @@ class DropboxRestUploader implements DropboxUploader {
 
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly maxPdfBytes: number;
 
   constructor(
     private readonly creds: DropboxCredentials,
@@ -324,6 +349,22 @@ class DropboxRestUploader implements DropboxUploader {
   ) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.now = opts.now ?? Date.now;
+    // NOT `?? MAX_SYNC_PDF_BYTES`: that is nullish-only, so `NaN` walks through
+    // it and `size > NaN` is false for every size, which removes the ceiling
+    // silently. `maxPdfBytesOf` in the runner refuses the same set for the same
+    // reason; this half falls back rather than throwing, because a constructor
+    // that threw would take the whole sweeper down for a value production never
+    // supplies.
+    //
+    // READ ONCE INTO A LOCAL, then validate THAT, so an accessor cannot answer
+    // the checks and the assignment differently.
+    const requestedMax = opts.maxPdfBytes;
+    this.maxPdfBytes =
+      typeof requestedMax === "number" &&
+      Number.isFinite(requestedMax) &&
+      requestedMax > 0
+        ? requestedMax
+        : MAX_SYNC_PDF_BYTES;
   }
 
   /**
@@ -799,7 +840,8 @@ class DropboxRestUploader implements DropboxUploader {
     const opened = await openRegularFile(localPath);
     if (!opened.ok) {
       throw new DropboxSyncError(
-        `${localPath} is not a readable regular file (${opened.reason}); ` +
+        `${path.basename(localPath)} is not a readable regular file ` +
+          `(${opened.reason}); ` +
           `refusing to upload it.`,
         "transient",
       );
@@ -807,7 +849,7 @@ class DropboxRestUploader implements DropboxUploader {
 
     let body: Buffer;
     try {
-      body = await this.readBoundedPdf(localPath, opened);
+      body = await this.readBoundedPdf(localPath, opened, signal);
     } finally {
       // Closed the moment the bytes are in memory. Nothing after this point
       // needs the descriptor, and holding it across the parent check, the
@@ -837,6 +879,7 @@ class DropboxRestUploader implements DropboxUploader {
   private async readBoundedPdf(
     localPath: string,
     opened: { handle: FileHandle; size: number },
+    signal: AbortSignal,
   ): Promise<Buffer> {
     // The size the open already measured, from the `fstat` it did on this same
     // descriptor. A second `fstat` here would be one more chance for the two
@@ -854,57 +897,189 @@ class DropboxRestUploader implements DropboxUploader {
     // never had an opinion about length.
     if (size === 0) {
       throw new DropboxSyncError(
-        `${localPath} is empty; refusing to overwrite the delivered PDF with ` +
+        `${path.basename(localPath)} is empty; refusing to overwrite the ` +
+          `delivered PDF with ` +
           `nothing.`,
         "transient",
       );
     }
 
-    if (size > SINGLE_SHOT_UPLOAD_LIMIT) {
-      // The one permanent case this client raises, and it is genuinely a
-      // property of this report: the same file is too big on every retry.
+    // THE CEILING, ON THE DESCRIPTOR THE BYTES WILL COME FROM, and before the
+    // allocation rather than after it. The runner refuses above this same number
+    // a few awaits earlier, but it stats BY NAME and this reads its own `fstat`,
+    // with a folder call, an account lookup and possibly a token refresh in
+    // between. Until this check existed the only thing bounding the read on this
+    // side was the single-shot limit below, which is Dropbox's number and half
+    // again larger.
+    //
+    // PERMANENT, matching the branch below and the runner's dead-letter above,
+    // and the reason is blast radius rather than odds. `permanent` in this
+    // taxonomy means a property of THIS report: an oversized file fails exactly
+    // one report, where a revoked token or a missing root folder fails the whole
+    // population and is transient however hopeless a retry looks.
+    //
+    // Classifying it transient was proposed and rejected, and the honest reason
+    // is narrower than the first draft of this comment claimed. Transient costs
+    // unbounded retries: nothing caps transient failures, so the report would be
+    // re-read and re-refused for ever on a curve topping out at half an hour, and
+    // the transient path raises nothing to Sentry. Permanent bounds it in one
+    // write and puts the report in the population `dropbox_undeliverable`
+    // reports, on a count-based latch that re-arms on every rise.
+    //
+    // WHAT PERMANENT DOES NOT BUY, said plainly because the first version of this
+    // comment asserted the opposite as its main argument: it does not escape the
+    // delivery-stopped latch. `readQueueHealth`'s `oldest` lateral is scoped by
+    // `inScope` alone, deliberately, so dead letters stay in that population and
+    // a dead-lettered report is pinned as the oldest with an unchanging
+    // `synced_at` exactly as a perpetually-retried one would be. Both
+    // classifications reach that latch; only the retry cost separates them.
+    //
+    // The genuinely-changed file is not this case and is already handled: the
+    // `filled !== size` check below observes CHANGE and is transient. This one
+    // observes SIZE. Different predicates, different kinds.
+    //
+    // The BASENAME, not `localPath`. This message is sanitised into
+    // `report_dropbox_syncs.last_error`, which is persisted and reaches the logs
+    // and Sentry. It does NOT reach the API: `deriveDropboxSyncStatus` lets
+    // nothing from that column out, which is worth knowing before treating this
+    // as a client-facing leak. The reason to trim it anyway is that the absolute
+    // path names a container filesystem nobody reading the column can act on.
+    //
+    // NOT A REDACTION, and worth not overselling: the stored filename is
+    // `report-<id>-<jobsite slug>-site-readiness.pdf`, so the basename still
+    // carries the client's project name into that column, the logs and Sentry.
+    // The full path carried it too; this only trims the prefix around it. The catch-all a frame up in the runner still stores a raw
+    // `messageOf(err)`, so a Node `ENOENT` from `pdfSizeBytes` or a rethrow out
+    // of `openRegularFile` still carries a full path into that column. Closing
+    // that properly belongs in `sanitiseStoredError`, where every writer would
+    // get it by construction rather than by each call site remembering.
+    if (size > this.maxPdfBytes) {
       throw new DropboxSyncError(
-        `${localPath} is ${size} bytes, above Dropbox's ` +
+        `${path.basename(localPath)} is ${size} bytes, above the ` +
+          `${this.maxPdfBytes} byte delivery ceiling; refusing to read it into ` +
+          `memory.`,
+        "permanent",
+      );
+    }
+
+    if (size > SINGLE_SHOT_UPLOAD_LIMIT) {
+      // Unreachable in production, said plainly rather than dressed up as live
+      // code: the check above uses a smaller number. See the docblock on
+      // `SINGLE_SHOT_UPLOAD_LIMIT` for what does reach it. Permanent for the
+      // same reason the ceiling is.
+      throw new DropboxSyncError(
+        `${path.basename(localPath)} is ${size} bytes, above Dropbox's ` +
           `${SINGLE_SHOT_UPLOAD_LIMIT} single-request limit; this needs an ` +
-          `upload session. The runner's MAX_SYNC_PDF_BYTES should have caught ` +
-          `this first.`,
+          `upload session. A configured maxPdfBytes above that limit is the ` +
+          `only way to reach this.`,
         "permanent",
       );
     }
 
     // Read rather than stream. A streamed body means chunked transfer encoding,
-    // which this endpoint is not documented to accept, and the length is
-    // bounded on both sides of this call as well as by the runner's
-    // MAX_SYNC_PDF_BYTES. Real reports are a few MB.
+    // which this endpoint is not documented to accept. Real reports are a few MB.
     //
-    // Off the DESCRIPTOR, so no second lookup can land on a different file.
-    // Whether that buffer should exist at all is a separate question with its
-    // own card; this changes which file is read, not how much of it is held.
-    const body = await handle.readFile();
+    // A CAPPED READ INTO A BUFFER WE SIZED, not `handle.readFile()`, and that is
+    // the difference between checking a bound and having one. `fstat` and `read`
+    // are separate calls on the same inode: `readFile` asks the runtime for
+    // "however much is there now", so a writer that extended the file after the
+    // check above is allocated IN FULL and the mismatch check below then reports
+    // it, having already spent the memory. Allocating exactly `size` bytes, a
+    // number that has just been tested against the ceiling, means the allocation
+    // cannot exceed the ceiling no matter what happens to the file underneath.
+    //
+    // Off the DESCRIPTOR throughout, so no second lookup can land on a different
+    // file.
+    // ONE BYTE OF SLACK, and that byte is what makes a single comparison decide
+    // both directions. A buffer of exactly `size` cannot tell a file that grew
+    // from one that did not, because it stops reading at the ceiling it was
+    // sized to, and uploading that truncated read over the PDF the general
+    // contractor already has is the destructive outcome. Reading into `size + 1`
+    // instead lets the same loop overshoot, so `filled` comes back BELOW `size`
+    // for a file that shrank and ABOVE it for one that grew.
+    const buffer = Buffer.allocUnsafeSlow(size + 1);
+    let filled = 0;
+    while (filled < size + 1) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        filled,
+        size + 1 - filled,
+        filled,
+      );
+      // EOF. Break rather than spin: `read` answering 0 for ever is the shape of
+      // an infinite loop, and the length check below turns a short read into the
+      // transient it is.
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+
+      // THE DEADLINE REACHES INSIDE THE LOOP, which is the one phase of the
+      // upload it could not previously end. The runner's whole liveness argument
+      // rests on this signal, and `handle.read` does not observe it: a disk that
+      // stops answering parks the tick here with the timer long since fired,
+      // nothing rejecting and the poller's guard still held. `readFile` had the
+      // same blind spot in a single await; turning it into N awaits is the moment
+      // to close it rather than inherit it.
+      //
+      // Checked AFTER a successful read rather than before, so a signal that is
+      // already aborted cannot stop a file that is about to be read in one go.
+      if (signal.aborted) {
+        throw new DropboxSyncError(
+          `${path.basename(localPath)} was still being read when the upload ` +
+            `deadline expired; abandoning it so the tick can settle.`,
+          "transient",
+        );
+      }
+    }
 
     // THE BOUND AGAIN, against what was actually read. The check above is about
     // the file the size described; this one is about the bytes on their way to
     // the client's storage, and a writer that truncated or extended this inode
-    // between the two calls is the only thing that can separate them.
+    // between the calls is the only thing that can separate them. Both
+    // directions are refused by this ONE comparison, which is what the spare
+    // byte in the buffer buys: `filled` below `size` is a file that shrank,
+    // `filled` above it is one that grew.
     //
-    // UNTESTED, said plainly rather than left to be discovered. Reaching it
-    // needs the file to change between the open and the read, and there is no
-    // seam between those two calls to drive that from a test without adding one
-    // to the client purely for the test's benefit. Nothing in this product
-    // truncates a rendered PDF in place: `regenerate` renames a new file over
-    // the path, which creates a new inode that this held descriptor cannot see.
-    // It is depth against a future writer, in the one place where being wrong
-    // overwrites a delivered document with nothing.
-    if (body.length !== size) {
+    // TRANSIENT, unlike the ceiling above, and the pair is the point. That check
+    // observes SIZE, which is a property of the report and does not change on a
+    // retry. This one observes CHANGE, which is a property of the moment and is
+    // exactly what a retry is for. The next sweep reads whatever the file
+    // settled into.
+    //
+    // TESTED IN BOTH DIRECTIONS, in `dropbox-client-read-order.test.ts`, which
+    // gets the seam by faking `openRegularFile` and handing over a descriptor
+    // whose size disagrees with its contents. This comment used to say the
+    // branch was untested and that no such seam existed; both stopped being true
+    // in the commit that added the capped read, and a comment declaring a branch
+    // untested is an invitation to stop maintaining the tests that cover it.
+    //
+    // Still unreachable in production, which is the part worth keeping: nothing
+    // here truncates a rendered PDF in place, because `regenerate` renames a new
+    // file over the path and that is a new inode this held descriptor cannot
+    // see. It is depth against a future writer, in the one place where being
+    // wrong overwrites a delivered document.
+    if (filled !== size) {
       throw new DropboxSyncError(
-        `${localPath} changed while it was being read (${size} bytes when ` +
-          `checked, ${body.length} when read); refusing to upload a file in ` +
-          `motion.`,
+        `${path.basename(localPath)} changed while it was being read (${size} ` +
+          `bytes when checked, ${filled > size ? "more" : filled} when read); ` +
+          `refusing to upload a file in motion.`,
         "transient",
       );
     }
 
-    return body;
+    // SLICED BACK to the size that was checked against the ceiling. `subarray`
+    // shares the memory rather than copying it, and every byte it exposes was
+    // written by the loop, because reaching here means `filled === size`. The
+    // spare byte is never in view.
+    //
+    // `allocUnsafeSlow`, not `allocUnsafe`, and the difference is the BACKING
+    // STORE rather than the view. Below 4KB `allocUnsafe` serves from a shared
+    // 8KB slab, so the returned view would be a window onto memory holding other
+    // allocations, and this buffer is handed to an injectable `fetchImpl` and
+    // retained across the parent check, the path-root lookup and a possible 401
+    // retry. Real undici copies by `byteOffset`/`byteLength` and never sees the
+    // rest, so nothing is wrong today; an unpooled allocation means nothing has
+    // to stay right about that.
+    return buffer.subarray(0, size);
   }
 
   private async postPdf(
