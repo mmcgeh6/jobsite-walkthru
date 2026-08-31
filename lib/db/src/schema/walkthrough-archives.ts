@@ -74,12 +74,75 @@ export const walkthroughArchivesTable = pgTable(
      */
     sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
 
+    /**
+     * Dropbox's own id for the object that was written, and the revision it was
+     * written at.
+     *
+     * THE FENCING TOKEN THE PURGE DELETES BY, and the reason it exists is that
+     * `dropbox_path` is not an identity. The path above is frozen at upload and
+     * read back a year later, and `render.yaml` says in as many words that these
+     * folders belong to the client to reorganise. A jobsite folder renamed aside
+     * and recreated gets a file at the same generated name, because that name is
+     * deterministic in the report and project ids. Deleting by path would remove
+     * the client's file, mark the row purged, and never retry. `files/delete_v2`
+     * is also recursive, so the same collision against a FOLDER would take
+     * everything under it.
+     *
+     * `id:<file_id>` addresses the object we uploaded and nothing else, and
+     * `parent_rev` makes the delete refuse if that object has changed since. A
+     * later file at the same path is unreachable by construction rather than by
+     * a check somebody has to remember.
+     *
+     * NULLABLE, because two rows written on 2026-08-31 predate these columns and
+     * can never have one. The purge excludes a null fence in SQL rather than in
+     * its loop: a refusal computed after the window is drawn occupies a slot in
+     * a stable ordering for ever, and nothing behind it is ever reached.
+     */
+    dropboxId: text("dropbox_id"),
+    dropboxRev: text("dropbox_rev"),
+
+    /**
+     * Which half of the team account the id above lives in.
+     *
+     * A Dropbox file id is scoped to a namespace, and TME is a team account with
+     * two roots (`dropbox-client.ts` resolves this per session). An `id:` delete
+     * issued against the WRONG root answers `path_lookup/not_found`, which is
+     * character for character what a file that is genuinely gone answers. The
+     * purge treats not_found as a heal and marks the row purged, so without this
+     * column a single regression in root resolution would mark the entire
+     * population purged while every file sat untouched in the client's account.
+     *
+     * Recording the root and comparing it is the only thing that separates "the
+     * file is gone" from "you asked the wrong account". Null means "resolved to
+     * the member's own files", which is what a personal account looks like, so
+     * the comparison is `IS NOT DISTINCT FROM` rather than `=`.
+     */
+    dropboxPathRoot: text("dropbox_path_root"),
+
     archivedAt: timestamp("archived_at").notNull().defaultNow(),
+
+    /**
+     * When the retention purge removed the file, or found it already gone.
+     *
+     * THE ROW IS KEPT RATHER THAN DELETED. Dropping it would free the UNIQUE on
+     * `dropbox_path` above, and a later upload could then reuse a path that once
+     * held different footage with nothing recording that it had. It would also
+     * lose the only evidence the footage ever existed, which is the whole reason
+     * this table has no foreign key.
+     */
+    purgedAt: timestamp("purged_at"),
   },
   (table) => [
     // The purge asks "what is older than the retention period", so the index is
     // on the age. Nothing looks a walkthrough up by job or report today; if
     // something does, it will want its own index and should say why.
+    //
+    // ONE INDEX, not a second partial one on `purged_at IS NULL`. The purge's
+    // predicate is narrower than this index, but the table gains a row per
+    // walkthrough and production ran eight jobs in twenty-four days, so the
+    // whole population is the size of a page. A second index would be the one
+    // part of this migration that can fail, for a scan that was never going to
+    // be measurable.
     index("walkthrough_archives_archived_at_idx").on(table.archivedAt),
   ],
 );

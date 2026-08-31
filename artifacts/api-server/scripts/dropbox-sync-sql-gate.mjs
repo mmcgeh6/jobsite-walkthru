@@ -84,6 +84,7 @@ const FRAME_CANDIDATES = path.join(LIB, "frame-candidates.ts");
  * could not tell which module it had found it in.
  */
 const ORPHAN_SWEEP_BOOT = path.join(LIB, "orphan-artifact-sweep-boot.ts");
+const PURGE_STORE = path.join(LIB, "walkthrough-purge-store.ts");
 // Not a sweeper file. Section 10 holds a copy of the delete route's
 // "is this artifact still somebody else's" predicate, so it is subject to the
 // same staleness this file's section 0 exists to catch.
@@ -335,6 +336,50 @@ const ACTIVE_RENDERER_UPSERT = `
 
 let failures = 0;
 let checksRun = 0;
+// ------------------------------------------- the retention purge's statements
+//
+// Copied the same way and for the same reason as the sweeper's above, and with
+// the same drift anchors in section 0. These three decide which files are
+// removed from the CLIENT'S OWN Dropbox account, which is why executing them
+// rather than only rendering them is worth a gate: walkthrough-purge-sql.test.ts
+// asserts every clause is present, and only Postgres can say what
+// `IS NOT DISTINCT FROM $2` does when `$2` is null. That is not a hypothetical
+// corner: null is what the root resolves to on a personal account, and `= NULL`
+// would silently match nothing, which reads as "no walkthrough has expired".
+
+const PURGE_EXPIRED = `
+  select "id", "dropbox_path", "dropbox_id", "dropbox_rev", "dropbox_path_root"
+    from "walkthrough_archives"
+   where ("walkthrough_archives"."archived_at" < $1
+     and "walkthrough_archives"."purged_at" is null
+     and "walkthrough_archives"."dropbox_id" like 'id:%'
+     and "walkthrough_archives"."dropbox_rev" is not null
+     and "walkthrough_archives"."dropbox_rev" ~ '^[[:alnum:]]+$'
+     and "walkthrough_archives"."dropbox_path_root" is not distinct from $2)
+   order by "walkthrough_archives"."archived_at"
+   limit $3`;
+
+const PURGE_UNFENCED = `
+  select count(*)
+    from "walkthrough_archives"
+   where ("walkthrough_archives"."archived_at" < $1
+     and "walkthrough_archives"."purged_at" is null
+     and ("walkthrough_archives"."dropbox_id" is null
+       or "walkthrough_archives"."dropbox_id" not like 'id:%'
+       or "walkthrough_archives"."dropbox_rev" is null
+       or "walkthrough_archives"."dropbox_rev" !~ '^[[:alnum:]]+$'
+       or "walkthrough_archives"."dropbox_path_root" is distinct from $2))`;
+
+const PURGE_MARK = `
+  update "walkthrough_archives" set "purged_at" = $1
+   where ("walkthrough_archives"."id" = $2
+     and "walkthrough_archives"."dropbox_path" = $3
+     and "walkthrough_archives"."dropbox_id" = $4
+     and "walkthrough_archives"."dropbox_rev" = $5
+     and "walkthrough_archives"."dropbox_path_root" is not distinct from $6
+     and "walkthrough_archives"."purged_at" is null)
+   returning "id"`;
+
 const check = (name, ok, detail = "") => {
   checksRun += 1;
   console.log(
@@ -368,6 +413,10 @@ section("0. the statements here still match the ones the server runs");
   // reformatting the store does not fail the gate but changing its logic does.
   const squash = (s) => s.replace(/\s+/g, " ").trim();
   const route = fs.readFileSync(REPORTS_ROUTE, "utf8");
+  // The purge's own module, searched on its own for the reason the picker's is:
+  // a shared pile cannot say WHICH file a fragment was found in, and these
+  // clauses decide what gets deleted from the client's account.
+  const purgeHaystack = squash(fs.readFileSync(PURGE_STORE, "utf8"));
   const haystack = squash(`${store}\n${helpers}\n${route}`);
   // THE PICKER'S FRAGMENTS ARE SEARCHED IN ITS OWN MODULE, not in the pile.
   //
@@ -763,6 +812,92 @@ section("0. the statements here still match the ones the server runs");
   // push. A fragment for a JS guard this script never reproduces would fail with
   // a message implying the gate holds a stale copy of something, when it holds
   // no copy at all.
+  // The purge's clauses, checked against ITS module. Each of these is a refusal
+  // that lives in the WHERE rather than in the pass's loop, deliberately: a row
+  // refused after the ordered, limited window is drawn occupies a slot in that
+  // window on every tick for ever. Deleting one does not fail a type or a route
+  // test, it silently widens what gets deleted from the client's account.
+  const purgeFragments = [
+    [
+      "purge: the id SHAPE is in the WHERE, so a malformed one cannot wedge the window",
+      "dropboxId} like 'id:%'",
+    ],
+    [
+      "purge: the namespace, so a file id is only used where it was created",
+      "dropboxPathRoot} is not distinct from ${pathRoot}",
+    ],
+    [
+      "purge: already-purged rows are not re-read",
+      "isNull(walkthroughArchivesTable.purgedAt)",
+    ],
+    ["purge: oldest first", ".orderBy(walkthroughArchivesTable.archivedAt)"],
+    // ONE ANCHOR PER ARM, not one contiguous string across all five.
+    //
+    // This was a single fragment spanning the whole OR, and adding a clause in
+    // the MIDDLE of it failed the gate for a product change that was correct:
+    // the executed half agreed, and only the anchor had not caught up. A
+    // contiguous anchor over a list asserts the list's ORDER and its
+    // ADJACENCY, neither of which anyone means to pin, and it breaks on every
+    // insertion. Per-arm anchors say what each is actually for and survive a
+    // sixth arm being added beside them.
+    ["purge: unreachable counts a row with no id", "dropboxId} is null"],
+    [
+      "purge: unreachable counts a row whose id is the wrong shape",
+      "dropboxId} not like 'id:%'",
+    ],
+    ["purge: unreachable counts a row with no revision", "dropboxRev} is null"],
+    [
+      "purge: unreachable counts a row whose revision is not alphanumeric",
+      "dropboxRev} !~ '^[[:alnum:]]+$'",
+    ],
+    [
+      "purge: unreachable counts a row from another namespace",
+      "dropboxPathRoot} is distinct from ${pathRoot}",
+    ],
+    [
+      "purge: the mark is fenced on the frozen path as well as the id",
+      "eq(walkthroughArchivesTable.dropboxPath, row.dropboxPath),",
+    ],
+    [
+      "purge: the mark is fenced on the fence itself",
+      "eq(walkthroughArchivesTable.dropboxId, row.dropboxId),",
+    ],
+    [
+      "purge: the revision is required, so a delete always sends parent_rev",
+      "isNotNull(walkthroughArchivesTable.dropboxRev)",
+    ],
+    [
+      "purge: the revision's shape is refused in the window, not just a null one",
+      "dropboxRev} ~ '^[[:alnum:]]+$'",
+    ],
+    [
+      "purge: the mark is fenced on the revision too",
+      "eq(walkthroughArchivesTable.dropboxRev, row.dropboxRev),",
+    ],
+    [
+      "purge: the mark reports what it changed, so a lost mark is visible",
+      ".returning({ id: walkthroughArchivesTable.id })",
+    ],
+    [
+      "purge: a row count of exactly one is what counts as stamped",
+      "return stamped.length === 1;",
+    ],
+  ];
+  for (const [name, fragment] of purgeFragments) {
+    // THE DETAIL ONLY ON FAILURE. `check` prints it either way, so a
+    // failure-phrased string made eleven PASSING lines read as
+    // "ok ... (not found in ...)", which is exactly the shape a reader scores
+    // as a red gate. The message is worth keeping for a real failure, where the
+    // fragment is the thing you need; the loop above passes none at all and is
+    // harder to act on when it does fail.
+    const found = purgeHaystack.includes(squash(fragment));
+    check(
+      name,
+      found,
+      found ? "" : `not found in walkthrough-purge-store.ts: ${fragment}`,
+    );
+  }
+
   for (const [name, fragment] of fragments) {
     check(name, haystack.includes(squash(fragment)));
   }
@@ -4155,6 +4290,168 @@ section(
   );
 
   await q(`DELETE FROM projects WHERE id IN ($1, $2)`, [projectA, projectB]);
+}
+
+// ---------------------------------------------------------- retention purge
+section(
+  "R. the walkthrough retention purge: what it selects, counts and stamps",
+);
+{
+  const CUT = "2026-08-01T00:00:00Z";
+  const ROOT = '{".tag":"root","root":"3232789171"}';
+  const OTHER = '{".tag":"root","root":"999"}';
+
+  await q(`DELETE FROM walkthrough_archives`);
+
+  // One row per thing that must be true of the window, so a wrong clause moves
+  // exactly one of them. Naming them by what they ARE rather than by number,
+  // because the assertions below read as sentences that way.
+  const rows = [
+    // name, archived_at, dropbox_id, dropbox_rev, path_root, purged_at
+    ["expired-fenced-ours", "2026-01-01", "id:aaa", "rev1", ROOT, null],
+    ["expired-fenced-ours-older", "2025-06-01", "id:bbb", "rev2", ROOT, null],
+    ["inside-retention", "2026-08-30", "id:ccc", "rev3", ROOT, null],
+    ["expired-unfenced", "2026-01-01", null, null, ROOT, null],
+    // A malformed id is refused in SQL rather than by the client, because a row
+    // the client refuses returns at the head of the ordering on every tick.
+    ["expired-malformed-id", "2026-01-01", "/Videos/a.mov", "rev4", ROOT, null],
+    // An id with no revision would delete whatever is at that id now, and
+    // recursively if it names a folder.
+    ["expired-no-revision", "2026-01-01", "id:ggg", null, ROOT, null],
+    // An EMPTY revision passes every null test on the way to the delete, and an
+    // empty parent_rev is the same request as none.
+    ["expired-empty-revision", "2026-01-01", "id:hhh", "", ROOT, null],
+    // A TAB, which `btrim` does not strip and JavaScript's `trim` does. This
+    // row is why the window asks for a positive shape rather than trying to
+    // reproduce the client's whitespace rule: under `btrim` it was selected
+    // here, refused there, and counted by neither.
+    ["expired-tab-revision", "2026-01-01", "id:iii", "\t", ROOT, null],
+    ["expired-other-namespace", "2026-01-01", "id:ddd", "rev5", OTHER, null],
+    [
+      "expired-already-purged",
+      "2026-01-01",
+      "id:eee",
+      "rev6",
+      ROOT,
+      "2026-02-01",
+    ],
+    ["expired-null-namespace", "2026-01-01", "id:fff", "rev7", null, null],
+  ];
+  for (const [name, at, id, rev, root, purged] of rows) {
+    await q(
+      `INSERT INTO walkthrough_archives
+         (job_id, report_id, dropbox_path, size_bytes, dropbox_id, dropbox_rev, dropbox_path_root, archived_at, purged_at)
+       VALUES (1, 1, $1, 100, $2, $3, $4, $5::timestamp, $6::timestamp)`,
+      [`/Videos/${name}.mov`, id, rev, root, at, purged],
+    );
+  }
+
+  const selected = await q(PURGE_EXPIRED, [CUT, ROOT, 5000]);
+  const names = selected.rows.map((r) =>
+    String(r.dropbox_path).replace("/Videos/", "").replace(".mov", ""),
+  );
+
+  // ONE ASSERTION ON THE WHOLE SET, in order, rather than a bag of "includes"
+  // checks. A set assertion fails when a clause is dropped; an includes check
+  // passes for a window that grew to contain everything.
+  check(
+    "purge: exactly the expired, fenced, same-namespace rows, oldest first",
+    JSON.stringify(names) ===
+      JSON.stringify(["expired-fenced-ours-older", "expired-fenced-ours"]),
+    `got ${JSON.stringify(names)}`,
+  );
+
+  // THE REASON THIS SECTION EXISTS. Only Postgres can say what
+  // `IS NOT DISTINCT FROM $2` does with a null parameter, and `= NULL` would
+  // match nothing at all, which reads as "no walkthrough has expired" rather
+  // than as an error. Null is what the root resolves to on a personal account.
+  const nullRoot = await q(PURGE_EXPIRED, [CUT, null, 5000]);
+  check(
+    "purge: a null namespace matches the rows recorded with a null namespace",
+    nullRoot.rows.length === 1 &&
+      String(nullRoot.rows[0].dropbox_path).includes("expired-null-namespace"),
+    `got ${JSON.stringify(nullRoot.rows.map((r) => r.dropbox_path))}`,
+  );
+
+  const unfenced = await q(PURGE_UNFENCED, [CUT, ROOT]);
+  // Unfenced, malformed id, no revision, empty revision, TAB revision, foreign
+  // namespace, and the null-namespace row (a different namespace from ROOT).
+  check(
+    "purge: the unreachable count is every expired row the window refuses",
+    Number(unfenced.rows[0].count) === 7,
+    `got ${unfenced.rows[0].count}`,
+  );
+
+  const target = selected.rows[0];
+  const markArgs = (row, over = {}) => [
+    "2026-08-31T00:00:00Z",
+    over.id ?? row.id,
+    over.path ?? row.dropbox_path,
+    over.dropboxId ?? row.dropbox_id,
+    over.rev ?? row.dropbox_rev,
+    "root" in over ? over.root : row.dropbox_path_root,
+  ];
+
+  const marked = await q(PURGE_MARK, markArgs(target));
+  check("purge: the mark stamps exactly one row", marked.rows.length === 1);
+
+  const again = await q(PURGE_MARK, markArgs(target));
+  check(
+    "purge: a second mark of the same row changes nothing",
+    again.rows.length === 0,
+  );
+
+  // THE FENCE ON THE PATH. `recordSuccess` makes the same argument for the
+  // delivery sweeper: an id alone does not prove this is the row the pass acted
+  // on, because the row can change under a pass that already read it.
+  const moved = selected.rows[1];
+  const wrongPath = await q(
+    PURGE_MARK,
+    markArgs(moved, { path: "/Videos/somebody-renamed-this.mov" }),
+  );
+  check(
+    "purge: a row whose path changed since selection is not stamped",
+    wrongPath.rows.length === 0,
+  );
+
+  const wrongFence = await q(
+    PURGE_MARK,
+    markArgs(moved, { dropboxId: "id:not-the-one-selected" }),
+  );
+  check(
+    "purge: a row whose Dropbox id changed since selection is not stamped",
+    wrongFence.rows.length === 0,
+  );
+
+  // A POSITIVE CONTROL on the two refusals above: the same row, with the values
+  // it was actually selected with, does stamp. Without this a mark that refused
+  // everything would pass both.
+  const wrongRev = await q(PURGE_MARK, markArgs(moved, { rev: "rev-stale" }));
+  check(
+    "purge: a row whose revision changed since selection is not stamped",
+    wrongRev.rows.length === 0,
+  );
+
+  const wrongRoot = await q(PURGE_MARK, markArgs(moved, { root: OTHER }));
+  check(
+    "purge: a row whose namespace changed since selection is not stamped",
+    wrongRoot.rows.length === 0,
+  );
+
+  const rightValues = await q(PURGE_MARK, markArgs(moved));
+  check(
+    "purge: the row does stamp when both fences match",
+    rightValues.rows.length === 1,
+  );
+
+  const after = await q(PURGE_EXPIRED, [CUT, ROOT, 5000]);
+  check(
+    "purge: a stamped row leaves the window",
+    after.rows.length === 0,
+    `got ${JSON.stringify(after.rows.map((r) => r.dropbox_path))}`,
+  );
+
+  await q(`DELETE FROM walkthrough_archives`);
 }
 
 // A GATE THAT CHECKED NOTHING IS NOT A GATE THAT PASSED.

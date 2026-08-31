@@ -29,7 +29,7 @@ Constraints and decisions already documented (07/17 call + repo review):
 - **Async processing** (enqueue + poll) — the current synchronous 2–15 min request
   is fragile on cellular and blocks a single instance.
 - Dropbox archive on **TME's own account**: compressed videos → "site visit videos"
-  (auto-purge, default 6 months, configurable), PDFs → "Site Visits" (kept forever).
+  (auto-purge, default one year, configurable), PDFs → "Site Visits" (kept forever).
 - Repo gotchas: change `openapi.yaml` first then run Orval codegen; keep
   `pdfkit`/`fontkit` in esbuild `external[]`; ffmpeg is invoked from PATH.
 
@@ -259,8 +259,9 @@ controllable.
   `node_modules` with the pnpm store intact so pdfkit can read its `.afm` fonts and
   `@google/genai` resolves at runtime.
 - **R9 — the client's Dropbox plan is a real dependency (not free at volume):** at
-  100 visits/mo × ~100MB, ~10GB/mo of new video accrues; with 6-month retention that
-  is ~60GB standing. Dropbox Basic (2GB) breaks in weeks — TME needs Plus/Business.
+  100 visits/mo × ~100MB, ~10GB/mo of new video accrues; with the one-year retention
+  the client settled on, that is ~120GB standing, twice what this record first sized.
+  Dropbox Basic (2GB) breaks in weeks — TME needs Plus/Business.
   Cost is theirs, but the plan must be confirmed or the auto-save fails. Watch Dropbox
   API rate limits under bursts.
 - **R10 — app-managed auth is a real build cost & security surface:** dropping Supabase
@@ -332,5 +333,8 @@ production matches the file.
    Julie's budget. The pilot figure is what Render actually provisioned on 2026-07-24 (the
    Postgres line is $10.5, not the $6 first quoted); this is a real, billed number. Check
    whether the TME workspace's Pro plan adds a separate workspace fee.
-2. Final video-retention period (Epic 6 default 6 months, "TBC with Julie/Ryan").
-3. **Confirm TME's Dropbox plan** has room for ~60GB of retained video (R9).
+2. ~~Final video-retention period.~~ **Settled 2026-07-28: one year**, superseding the
+   six months floated here. The default and the standing-storage figure in R9 above
+   were both updated when the retention pass was built.
+3. **Confirm TME's Dropbox plan** has room for ~120GB of retained video (R9,
+   at the one-year retention the client settled on).

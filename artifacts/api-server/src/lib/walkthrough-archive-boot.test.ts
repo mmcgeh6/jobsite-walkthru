@@ -6,7 +6,9 @@ import { startWalkthroughArchive } from "./walkthrough-archive-boot";
 import {
   isWalkthroughArchiveRunning,
   setWalkthroughArchiveDestination,
+  walkthroughArchiveDestination,
 } from "./walkthrough-archive";
+import { setWalkthroughPurger, walkthroughPurger } from "./walkthrough-purge";
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
@@ -16,13 +18,20 @@ const credentials = {
   DROPBOX_REFRESH_TOKEN: "refresh",
 };
 
+// The fake carries the PURGE methods too, because the boot registers the same
+// object twice: once as the uploader, once as the deleter. A fake with only the
+// upload half would let the registration assertions below pass against a boot
+// that registered something the purge cannot use.
 const createClient = vi.fn(() => ({
   ensureFolder: vi.fn(),
   uploadLargeFile: vi.fn(),
+  currentPathRoot: vi.fn(),
+  deleteFile: vi.fn(),
 })) as unknown as Parameters<typeof startWalkthroughArchive>[0]["createClient"];
 
 afterEach(() => {
   setWalkthroughArchiveDestination(null);
+  setWalkthroughPurger(null);
   vi.clearAllMocks();
 });
 
@@ -207,6 +216,62 @@ describe("startWalkthroughArchive", () => {
       createClient,
     });
     expect(result.started).toBe(false);
+    expect(isWalkthroughArchiveRunning()).toBe(false);
+  });
+});
+
+/**
+ * THE PURGE'S REGISTRATION, asserted through the real boot.
+ *
+ * `walkthrough-purge.test.ts` exercises the setter and the getter directly,
+ * which proves the pair works and proves nothing about whether anything calls
+ * the setter. Deleting `setWalkthroughPurger(client)` from this boot left that
+ * test green while every production pass returned an idle result: retention
+ * silently switched off, with no failing test and no log line saying so.
+ *
+ * Both directions, because only the pair is meaningful. Arming must register;
+ * every refusal must clear, or a deployment that armed once and was then
+ * misconfigured would keep deleting through a client nothing had re-validated.
+ */
+describe("registering the client the purge deletes through", () => {
+  const armed = {
+    ...credentials,
+    DROPBOX_ROOT_FOLDER: "/Reports",
+    DROPBOX_VIDEO_FOLDER: "/Site Visit Videos",
+  };
+
+  it("registers the SAME object it armed the archiver with", () => {
+    startWalkthroughArchive({ env: armed, log, createClient });
+    const purger = walkthroughPurger();
+    expect(purger).not.toBeNull();
+    // One client, so one access-token cache and one path-root cache. Two would
+    // race the delivery sweeper for the same account rate limit.
+    expect(purger).toBe(walkthroughArchiveDestination()?.upload);
+  });
+
+  it.each([
+    ["no video folder", { ...credentials, DROPBOX_ROOT_FOLDER: "/Reports" }],
+    [
+      "a video folder that is only slashes",
+      { ...credentials, DROPBOX_VIDEO_FOLDER: "///" },
+    ],
+    ["no credentials", { DROPBOX_VIDEO_FOLDER: "/Site Visit Videos" }],
+    [
+      "a folder that collides with the reports folder",
+      {
+        ...credentials,
+        DROPBOX_ROOT_FOLDER: "/Reports",
+        DROPBOX_VIDEO_FOLDER: "/Reports/Videos",
+      },
+    ],
+  ])("clears the registration on %s", (_why, env) => {
+    // Arm first, so the refusal has something to clear. Without this the
+    // assertion passes against a boot that never registers anything at all.
+    startWalkthroughArchive({ env: armed, log, createClient });
+    expect(walkthroughPurger()).not.toBeNull();
+
+    startWalkthroughArchive({ env, log, createClient });
+    expect(walkthroughPurger()).toBeNull();
     expect(isWalkthroughArchiveRunning()).toBe(false);
   });
 });

@@ -39,6 +39,20 @@ async function withVideoFile<T>(
   }
 }
 
+/**
+ * What a real `uploadLargeFile` returns: the size plus the fence the retention
+ * purge deletes by. The fence is not decoration in a fixture, because
+ * `archiveWalkthrough` records it and a row without one can never be purged.
+ */
+function uploaded(sizeBytes: number) {
+  return {
+    sizeBytes,
+    id: "id:abc123",
+    rev: "0123456789ab",
+    pathRoot: '{".tag":"root","root":"3232789171"}',
+  };
+}
+
 function uploaderSpy(calls: string[]) {
   return {
     ensureFolder: vi.fn(async () => {
@@ -46,7 +60,7 @@ function uploaderSpy(calls: string[]) {
     }),
     uploadLargeFile: vi.fn(async () => {
       calls.push("uploadLargeFile");
-      return 1234;
+      return uploaded(1234);
     }),
   };
 }
@@ -180,7 +194,7 @@ describe("archiveWalkthrough", () => {
     await withVideoFile(async (videoPath) => {
       const calls: string[] = [];
       const upload = uploaderSpy(calls);
-      const record = vi.fn(async () => {
+      const record = vi.fn(async (_row: unknown) => {
         calls.push("record");
       });
 
@@ -199,6 +213,19 @@ describe("archiveWalkthrough", () => {
       // check passes for record-before-upload, which is the variant that
       // records footage the client does not have.
       expect(calls).toEqual(["ensureFolder", "uploadLargeFile", "record"]);
+
+      // THE FENCE IS RECORDED, and asserted field by field rather than trusted
+      // to a docblock. The retention purge deletes by `dropbox_id` and refuses
+      // a row without one, so swapping the id and the rev, or dropping the path
+      // root, produces a row that is unpurgeable or addressed in the wrong
+      // account. Every one of those mutations survived until this assertion
+      // existed, because the success check read only the job, report, path and
+      // size.
+      expect(record.mock.calls[0]![0]).toMatchObject({
+        dropboxId: "id:abc123",
+        dropboxRev: "0123456789ab",
+        dropboxPathRoot: '{".tag":"root","root":"3232789171"}',
+      });
       expect(record).toHaveBeenCalledWith(
         expect.objectContaining({
           jobId: 9,
@@ -372,7 +399,7 @@ describe("archiveWalkthrough", () => {
               ensureFolder: async () => {
                 throw new Error("boom");
               },
-              uploadLargeFile: async () => 0,
+              uploadLargeFile: async () => uploaded(0),
             }),
             readJobsite: jobsite,
             record: async () => {},
@@ -479,7 +506,7 @@ describe("archiveWalkthrough", () => {
             },
             uploadLargeFile: async (_p, _l, _m, signal) => {
               seen.push(signal);
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,
@@ -523,7 +550,7 @@ describe("archiveWalkthrough", () => {
                 );
                 setTimeout(resolve, 5_000);
               });
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,
@@ -556,7 +583,7 @@ describe("archiveWalkthrough", () => {
             },
             uploadLargeFile: async (dropboxPath) => {
               order.push(`upload:${dropboxPath}`);
-              return 1;
+              return uploaded(1);
             },
           }),
           readJobsite: jobsite,

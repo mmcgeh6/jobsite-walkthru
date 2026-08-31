@@ -7,6 +7,7 @@ import { openRegularFile } from "./open-regular-file";
 // with a runtime probe; see the comment on `createDropboxClient` in
 // `dropbox-sync-boot.ts` for what that cost the folder link.
 import type { WalkthroughUploader } from "./walkthrough-archive";
+import type { WalkthroughPurger } from "./walkthrough-purge";
 import {
   DropboxSyncError,
   MAX_SYNC_PDF_BYTES,
@@ -302,6 +303,45 @@ export function classifyDropboxFailure(
  * proof cannot quietly satisfy a new namespace. Exported so the property can be
  * asserted directly rather than through a scenario that does not reach it.
  */
+/** Dropbox's own identity for an object it just created. */
+export type WalkthroughFence = { id: string; rev: string };
+
+/**
+ * What one archived walkthrough is, once it is in the client's account.
+ *
+ * The size is what the caller records as the file's weight; the rest is what
+ * lets the retention purge address that exact object a year later. See
+ * `walkthrough_archives`' own columns for why a path cannot do that job.
+ */
+export type WalkthroughUploadResult = WalkthroughFence & {
+  sizeBytes: number;
+  pathRoot: string | null;
+};
+
+/**
+ * A delete that was refused for a reason belonging to THIS object.
+ *
+ * SEPARATE FROM `DropboxSyncError` ON PURPOSE, because that type cannot express
+ * this. `classifyDropboxFailure` returns `transient` on every branch it has, a
+ * choice argued at length where it is defined and correct for delivery: there,
+ * a wrong answer dead-letters a report. Here the population is a queue ordered
+ * by age, so a failure that is really about one row, treated as account-wide,
+ * stops the pass at that row on every tick for ever and nothing behind it is
+ * ever reached.
+ *
+ * So the delete classifies by the SHAPE of Dropbox's tag rather than by a list
+ * of known ones: anything under `path_lookup/` or `path_write/` is a property
+ * of the object named, and everything else (429, 5xx, token, network) is a
+ * property of the account. A list would go stale silently as Dropbox adds
+ * members to the union; the shape does not.
+ */
+export class DropboxRowError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DropboxRowError";
+  }
+}
+
 export function proofKey(pathRoot: string | null, folderPath: string): string {
   return `${pathRoot === null ? "-" : `+${pathRoot}`}\n${folderPath}`;
 }
@@ -823,6 +863,157 @@ class DropboxRestUploader implements DropboxUploader {
     );
   }
 
+  /**
+   * Which namespace this session's bare paths and file ids resolve in.
+   *
+   * Public because the retention purge has to compare the root it would delete
+   * under against the root each archive row was WRITTEN under, and it cannot ask
+   * that question through any other method here. The resolution itself is
+   * cached per session, so asking is close to free.
+   */
+  async currentPathRoot(signal: AbortSignal): Promise<string | null> {
+    return this.resolvePathRoot(signal);
+  }
+
+  /**
+   * Remove one archived walkthrough from the client's account, BY IDENTITY.
+   *
+   * `id:<file_id>` rather than a path, and the difference is the whole safety
+   * argument. See `walkthrough_archives.dropbox_id`: the recorded path is a year
+   * old, the client owns these folders and reorganises them, the archive's file
+   * names are deterministic in the report and project ids, and `delete_v2` is
+   * recursive. Every one of those is fine against an id and unsafe against a
+   * path.
+   *
+   * `parent_rev` is REQUIRED, not optional, and that is a second guard rather
+   * than a nicety. It makes Dropbox refuse if the object changed since it was
+   * archived, so a delete never removes whatever happens to be there now. It
+   * also means this can never remove a FOLDER: `delete_v2` is recursive on one,
+   * a Dropbox id can name one, and `parent_rev` is not valid for folder
+   * deletion, so a row carrying a folder id is refused rather than obeyed. An
+   * earlier version let the revision be undefined, which left both of those
+   * open for any row whose `dropbox_rev` was null.
+   *
+   * THE CALLER MUST HAVE PROVEN THE NAMESPACE. A `not_found` here is reported as
+   * `already-gone`, and asking the wrong root produces exactly that answer, as
+   * `resolvePathRoot`'s own docblock records from a measurement against the real
+   * account. This method cannot tell the two apart and does not try; the purge
+   * compares the recorded root against `pathRoot()` before it believes anything.
+   */
+  async deleteFile(
+    fileId: string,
+    parentRev: string,
+    signal: AbortSignal,
+  ): Promise<"deleted" | "already-gone"> {
+    // THE ONE SHAPE THIS WILL SEND. Dropbox's own file ids already carry the
+    // `id:` prefix, so the recorded value is passed through rather than
+    // decorated. The check is not politeness about format: `DeleteArg.path`
+    // accepts a PATH just as happily as an id, so a `dropbox_id` column holding
+    // anything else would make this delete by path, which is the exact defect
+    // the whole feature exists to prevent. Refusing here means that can only
+    // ever be a loud failure.
+    if (!/^id:[A-Za-z0-9_-]+$/.test(fileId)) {
+      throw new DropboxRowError(
+        `refusing to delete with ${JSON.stringify(fileId)}: it is not a ` +
+          `Dropbox file id, and delete_v2 would read it as a path.`,
+      );
+    }
+
+    // AND THE REVISION, EMPTY AFTER TRIMMING rather than merely falsy.
+    //
+    // Every guard between the archive row and this call tests for NULL: the
+    // window's `dropbox_rev is not null`, the store's own narrowing assertion,
+    // and the required type. An empty string satisfies all three, and an empty
+    // `parent_rev` is the same request as none: a delete of whatever is at that
+    // id now, recursively if it names a folder.
+    //
+    // A mutation battery is what found this. The test named "always sends
+    // parent_rev" supplies a truthy revision, so a version that omitted the
+    // field when it was falsy passed unchanged; the docblock was doing the work
+    // the assertion was not.
+    //
+    // Emptiness rather than a format, because this should not assert a shape
+    // Dropbox is free to change.
+    if (parentRev.trim() === "") {
+      throw new DropboxRowError(
+        `refusing to delete ${fileId} with no revision: without parent_rev, ` +
+          `delete_v2 removes whatever is at that id now.`,
+      );
+    }
+
+    const pathRoot = await this.resolvePathRoot(signal);
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${RPC_URL}/files/delete_v2`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+          },
+          body: JSON.stringify({ path: fileId, parent_rev: parentRev }),
+        }),
+      signal,
+    );
+
+    if (res.ok) {
+      await res.text().catch(() => "");
+      return "deleted";
+    }
+
+    const raw = await res.text().catch(() => "");
+    let parsed: DropboxErrorBody | undefined;
+    try {
+      parsed = JSON.parse(raw) as DropboxErrorBody;
+    } catch {
+      /* text/plain body, notably on a rate limit; raw is still the useful part */
+    }
+
+    // ANCHORED ON THE PARSED TAG, never a substring of the whole body, and here
+    // that is load-bearing rather than tidy. Dropbox echoes the rejected path
+    // back inside its error bodies, so `raw.includes("not_found")` would read a
+    // 429 whose body happens to mention a not-found path as "already gone" and
+    // mark the row purged while the file is still there. `ensureFolder` makes
+    // the same argument at its own branch.
+    const tag = parsed?.error_summary ?? "";
+
+    if (tag.startsWith("path_lookup/not_found")) return "already-gone";
+
+    // ONE CARVE-OUT, AND IT IS NOT A CRACK IN THE SHAPE RULE. Dropbox's
+    // `WriteError` union puts `too_many_write_operations` under a write path,
+    // but it is documented as an account-level retry condition rather than
+    // anything about the object named. Classified by shape alone it would be a
+    // row failure, so the pass would carry on and spend the rest of the window
+    // against an account that has just asked it to slow down. Named here rather
+    // than left to the shape because the shape is genuinely wrong about this
+    // one, which is a different thing from the shape being an unreliable rule.
+    if (tag.includes("too_many_write_operations")) {
+      throw classifyDropboxFailure(
+        res.status,
+        parsed,
+        raw,
+        res.headers.get("retry-after"),
+      );
+    }
+
+    // By SHAPE, not by a list of tags. See `DropboxRowError`.
+    if (tag.startsWith("path_lookup/") || tag.startsWith("path_write/")) {
+      throw new DropboxRowError(
+        `Dropbox refused to remove the archived walkthrough ${fileId}: ` +
+          `${tag}. This is a property of that object, so the rest of the pass ` +
+          `continues.`,
+      );
+    }
+
+    throw classifyDropboxFailure(
+      res.status,
+      parsed,
+      raw,
+      res.headers.get("retry-after"),
+    );
+  }
+
   async uploadPdf(
     dropboxPath: string,
     localPath: string,
@@ -1221,7 +1412,7 @@ class DropboxRestUploader implements DropboxUploader {
     localPath: string,
     maxBytes: number,
     signal: AbortSignal,
-  ): Promise<number> {
+  ): Promise<WalkthroughUploadResult> {
     const opened = await openRegularFile(localPath);
     if (!opened.ok) {
       throw new DropboxSyncError(
@@ -1343,14 +1534,18 @@ class DropboxRestUploader implements DropboxUploader {
         );
       }
 
-      await this.finishUploadSession(
+      const fence = await this.finishUploadSession(
         sessionId,
         offset,
         dropboxPath,
         pathRoot,
         signal,
       );
-      return size;
+      // The path root is returned beside the fence rather than read again by
+      // the caller. A file id is meaningful only inside the namespace it was
+      // created in, so the two are one fact and separating them would let a
+      // caller record an id against whichever root happened to resolve later.
+      return { sizeBytes: size, id: fence.id, rev: fence.rev, pathRoot };
     } finally {
       await opened.handle.close().catch(() => {});
     }
@@ -1468,7 +1663,7 @@ class DropboxRestUploader implements DropboxUploader {
     dropboxPath: string,
     pathRoot: string | null,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<WalkthroughFence> {
     const res = await this.authed(
       (token) =>
         this.fetchImpl(`${CONTENT_URL}/files/upload_session/finish`, {
@@ -1502,8 +1697,15 @@ class DropboxRestUploader implements DropboxUploader {
 
     const raw = await res.text().catch(() => "");
     let landedAt: string | undefined;
+    let fence: { id?: string; rev?: string } = {};
     try {
-      landedAt = (JSON.parse(raw) as { path_lower?: string }).path_lower;
+      const body = JSON.parse(raw) as {
+        path_lower?: string;
+        id?: string;
+        rev?: string;
+      };
+      landedAt = body.path_lower;
+      fence = { id: body.id, rev: body.rev };
     } catch {
       /* an unparseable success body is not proof of anything */
     }
@@ -1519,6 +1721,24 @@ class DropboxRestUploader implements DropboxUploader {
         "transient",
       );
     }
+
+    // THE FENCE IS REQUIRED, not best-effort, and that is the difference between
+    // this and `landedAt` above. A row recorded without an id can never be
+    // purged: the retention pass deletes by `id:` precisely because a path is
+    // not an identity, so it excludes a null fence rather than falling back to
+    // the path. Accepting the upload and recording an unfenced row would file
+    // 500MB in the client's account that nothing is able to remove, for ever,
+    // and it would do it silently. Failing here instead means the archive logs
+    // a failure and the video is discarded as it always was, which is the
+    // outcome the archive is already built to survive.
+    if (!fence.id || !fence.rev) {
+      throw new DropboxSyncError(
+        `Dropbox accepted the walkthrough at ${dropboxPath} but its response ` +
+          `carried no file id, so nothing could ever remove it again.`,
+        "transient",
+      );
+    }
+    return { id: fence.id, rev: fence.rev };
   }
 
   /**
@@ -1960,6 +2180,9 @@ export function createDropboxUploader(
 export function createDropboxClient(
   creds: DropboxCredentials,
   opts: DropboxClientOptions = {},
-): DropboxUploader & DropboxFolderLinkClient & WalkthroughUploader {
+): DropboxUploader &
+  DropboxFolderLinkClient &
+  WalkthroughUploader &
+  WalkthroughPurger {
   return new DropboxRestUploader(creds, opts);
 }

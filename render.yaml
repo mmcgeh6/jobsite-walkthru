@@ -135,6 +135,33 @@ services:
         # The boot REFUSES to arm if this and DROPBOX_ROOT_FOLDER are the same
         # folder, or if either sits inside the other: a general contractor reads
         # the reports folder and has no business receiving raw footage.
+        #
+        # CHANGING THIS STOPS RETENTION. The purge compares each archive row's
+        # recorded path against this value. If EVERY expired row sits outside
+        # this folder the pass deletes nothing and logs an error, because the
+        # configuration has moved rather than the rows being wrong. If only SOME
+        # do, those are skipped and named as strays and the rest are still
+        # purged. Either way the walkthroughs filed under the old folder need
+        # moving with it or removing by hand: nothing here will find them again.
+        sync: false
+      - key: WALKTHROUGH_PURGE_DELETE
+        # THE SWITCH FOR REMOVING ARCHIVED WALKTHROUGHS, and unset is the shipped
+        # state. This is the only setting in the product that lets the server
+        # DELETE from the client's own Dropbox account, so merging arms nothing:
+        # disarmed, the pass logs the paths it would remove and removes none of
+        # them. Set it here, to exactly the string `true`, only after reading one
+        # of those lists against the walkthroughs that should still exist.
+        #
+        # `=false` and `=0` are both truthy strings and neither arms it.
+        sync: false
+      - key: WALKTHROUGH_RETENTION_DAYS
+        # How long an archived walkthrough is kept, in days. Optional; the
+        # default is 365, which is the period the client confirmed on 2026-07-28.
+        #
+        # An armed pass refuses anything below 30 days, because `1` typed over
+        # `365` is a valid positive integer that would empty the archive within a
+        # day. A short value still rehearses, which is how this gets exercised
+        # without waiting a year.
         sync: false
       - key: DROPBOX_SYNC_EPOCH
         # THE SWITCH. The sweeper refuses to start without this, so the service

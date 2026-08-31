@@ -18,6 +18,7 @@ import { startStripSweep } from "./lib/frame-strip-boot";
 import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
 import { startJobWatchdog } from "./lib/job-watchdog-boot";
 import { startOrphanSweep } from "./lib/orphan-artifact-sweep-boot";
+import { startWalkthroughPurge } from "./lib/walkthrough-purge-boot";
 
 const rawPort = process.env["PORT"];
 
@@ -136,6 +137,13 @@ app.listen(port, (err) => {
   // would skip the only thing that reports the disk filling up, on exactly the
   // deploy where somebody is trying to find out why generation stopped.
   startOrphanSweep();
+
+  // Retention on the walkthroughs already filed in the client's account. Its
+  // own start for the same reason as the three above. It schedules the timer
+  // and then runs one pass immediately: see `startWalkthroughPurge`. Ships
+  // disarmed, so that pass rehearses and removes nothing until somebody sets
+  // WALKTHROUGH_PURGE_DELETE in the dashboard.
+  startWalkthroughPurge();
 
   // Every deploy kills whatever was mid-pipeline, and deploys now happen on
   // merge to main, so this is a routine event rather than an exotic one. Without
