@@ -51,7 +51,10 @@ import { pdfDownloadFilename } from "../lib/report-filenames";
 import { parsePathId } from "../lib/route-params";
 import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
 import { DB_NOW_NAIVE } from "../lib/dropbox-sync-sql";
-import { isAcceptableVideoUpload } from "@workspace/video-upload";
+import {
+  isAcceptableVideoUpload,
+  MAX_WALKTHROUGH_BYTES,
+} from "@workspace/video-upload";
 import {
   canRequestDropboxPush,
   deriveDropboxSyncStatus,
@@ -159,7 +162,7 @@ const upload = multer({
   // the mounted disk are different filesystems.
   dest: VIDEOS_DIR,
   limits: {
-    fileSize: 500 * 1024 * 1024,
+    fileSize: MAX_WALKTHROUGH_BYTES,
     // busboy defaults fieldSize to 1MB, which would let a text field carry a
     // megabyte of jobsite name. The route rejects anything over
     // MAX_PROJECT_NAME_LENGTH anyway; this stops the bytes being buffered at all.

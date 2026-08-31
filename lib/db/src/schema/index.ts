@@ -24,3 +24,4 @@ export * from "./report-dropbox-syncs";
 export * from "./report-jobs";
 export * from "./reports";
 export * from "./users";
+export * from "./walkthrough-archives";

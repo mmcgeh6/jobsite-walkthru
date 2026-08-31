@@ -67,7 +67,14 @@ const fakeFetch = (
       url: String(url),
       method: init?.method ?? "GET",
       headers: headersToObject(init?.headers),
-      body: init?.body,
+      // A COPY, not the reference. The chunked uploader reuses ONE buffer for
+      // every chunk, so storing the view handed to us would make every recorded
+      // append alias the same memory and read back as the LAST chunk's bytes. A
+      // byte-for-byte assertion against the source file would then pass for an
+      // implementation that sent the same chunk sixty-three times.
+      body: Buffer.isBuffer(init?.body)
+        ? Buffer.from(init.body as Buffer)
+        : init?.body,
       signal: init?.signal,
     });
     const next = queue.shift();
@@ -2068,5 +2075,487 @@ describe("folderLink", () => {
       "https://api.dropboxapi.com/2/users/get_current_account",
       "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings",
     ]);
+  });
+});
+
+/**
+ * THE CHUNKED SESSION, which carries a walkthrough rather than a report.
+ *
+ * A walkthrough is up to 500MB against `uploadPdf`'s 100 MiB ceiling and
+ * Dropbox's own 150MB single-shot limit, so this is a different endpoint
+ * triplet with a different correctness argument. `uploadPdf` gets its guarantee
+ * from allocating `size + 1` and comparing once; a session never holds the whole
+ * file and declares no total to Dropbox, so `finish` commits whatever was
+ * appended. The running total is what replaces that, and most of what follows
+ * exists to prove it is not decorative.
+ */
+describe("uploadLargeFile", () => {
+  let dir: string;
+
+  const CHUNK = 8 * 1024 * 1024;
+  const sessionStarted = () => ({
+    status: 200,
+    body: JSON.stringify({ session_id: "sess-1" }),
+  });
+  const finished = (pathLower = "/videos/site-1/a.mp4") => ({
+    status: 200,
+    body: JSON.stringify({ path_lower: pathLower }),
+  });
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "dropbox-large-test-"));
+  });
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const write = (name: string, size: number): string => {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, Buffer.alloc(size, 0x41));
+    return p;
+  };
+
+  it("sends one chunk as start then finish for a file under the chunk size", async () => {
+    const file = write("small.mp4", 1024);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    const size = await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      50 * 1024 * 1024,
+      AbortSignal.timeout(5_000),
+    );
+
+    expect(size).toBe(1024);
+    // THE ENDPOINTS IN ORDER, as one list. A bag of "did it call append"
+    // assertions passes for a client that finishes before it appends.
+    expect(calls.map((c) => c.url.replace(/^https:\/\/[^/]+/, ""))).toEqual([
+      "/oauth2/token",
+      "/2/users/get_current_account",
+      "/2/files/get_metadata",
+      "/2/files/upload_session/start",
+      "/2/files/upload_session/finish",
+    ]);
+  });
+
+  it("appends every chunk beyond the first, at the right offsets, in order", async () => {
+    // DISTINCT BYTES PER CHUNK. With every byte the same, an implementation
+    // that re-sent the first chunk, or sent zeroes, produces exactly the right
+    // offsets and exactly the right total, and a length-only assertion cannot
+    // tell it from a correct one.
+    const file = path.join(dir, "big.mp4");
+    const source = Buffer.concat([
+      Buffer.alloc(CHUNK, 0x41),
+      Buffer.alloc(CHUNK, 0x42),
+      Buffer.alloc(100, 0x43),
+    ]);
+    fs.writeFileSync(file, source);
+
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    const size = await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      50 * 1024 * 1024,
+      AbortSignal.timeout(30_000),
+    );
+
+    expect(size).toBe(source.length);
+    const appends = calls.filter((c) => c.url.includes("append_v2"));
+    expect(appends).toHaveLength(2);
+    expect(
+      appends.map(
+        (c) =>
+          (
+            JSON.parse(c.headers["dropbox-api-arg"]) as {
+              cursor: { offset: number };
+            }
+          ).cursor.offset,
+      ),
+    ).toEqual([CHUNK, CHUNK * 2]);
+
+    // THE FILE ITSELF, reassembled from what was actually sent.
+    const sent = Buffer.concat(
+      calls
+        .filter(
+          (c) =>
+            c.url.includes("upload_session/start") ||
+            c.url.includes("append_v2"),
+        )
+        .map((c) => c.body as Buffer),
+    );
+    expect(sent.equals(source)).toBe(true);
+  });
+
+  it("holds one chunk in memory, not the whole file", async () => {
+    const file = write("bounded.mp4", CHUNK * 2 + 100);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      50 * 1024 * 1024,
+      AbortSignal.timeout(30_000),
+    );
+
+    // Dropping the `Math.min` that sizes the buffer would allocate the whole
+    // walkthrough, up to 500MB, inside a queue held at concurrency 1. Nothing
+    // else in these tests can see that: the offsets and the totals are
+    // identical either way.
+    for (const call of calls.filter((c) => c.url.includes("upload_session"))) {
+      if (Buffer.isBuffer(call.body)) {
+        expect(call.body.length).toBeLessThanOrEqual(CHUNK);
+      }
+    }
+  });
+
+  it("commits with add rather than overwrite, so footage is never replaced", async () => {
+    const file = write("commit.mp4", 16);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      1024,
+      AbortSignal.timeout(5_000),
+    );
+
+    const finish = calls.find((c) => c.url.includes("finish"));
+    const arg = JSON.parse(finish!.headers["dropbox-api-arg"]) as {
+      cursor: { session_id: string; offset: number };
+      commit: {
+        path: string;
+        mode: string;
+        autorename: boolean;
+        mute: boolean;
+      };
+    };
+    expect(arg.cursor).toEqual({ session_id: "sess-1", offset: 16 });
+    // `add`, not `overwrite`. A walkthrough is filmed once: overwriting would
+    // let a later row replace real footage, and `autorename` off means a second
+    // upload to the same path is refused rather than quietly duplicated.
+    expect(arg.commit.mode).toBe("add");
+    expect(arg.commit.autorename).toBe(false);
+    expect(arg.commit.mute).toBe(true);
+  });
+
+  it("proves the parent folder before it starts a session", async () => {
+    const file = write("parent.mp4", 16);
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      1024,
+      AbortSignal.timeout(5_000),
+    );
+
+    // WITHOUT THIS, a wrong path root files the footage into the token owner's
+    // personal account and Dropbox answers 200 reporting the path we asked for.
+    const metadata = calls.findIndex((c) => c.url.includes("get_metadata"));
+    const start = calls.findIndex((c) => c.url.includes("session/start"));
+    expect(metadata).toBeGreaterThanOrEqual(0);
+    expect(metadata).toBeLessThan(start);
+    // And the path root travels on every content call.
+    for (const call of calls.filter((c) => c.url.includes("upload_session"))) {
+      expect(call.headers["dropbox-api-path-root"]).toBeDefined();
+    }
+  });
+
+  it("refuses an empty file rather than archiving nothing", async () => {
+    const file = write("empty.mp4", 0);
+    const { impl, calls } = fakeFetch([]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toThrow(/empty/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a file above the ceiling, permanently, before any request", async () => {
+    const file = write("huge.mp4", 4096);
+    const { impl, calls } = fakeFetch([]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    // PERMANENT, not transient. Nothing about retrying changes a file size,
+    // and a transient classification here would retry it for ever.
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toMatchObject({ kind: "permanent" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a missing file permanently, because it will not come back", async () => {
+    const { impl } = fakeFetch([]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        path.join(dir, "not-here.mp4"),
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toMatchObject({ kind: "permanent" });
+  });
+
+  it("names an out-of-sequence append instead of burying it in a generic failure", async () => {
+    const file = write("offset.mp4", CHUNK + 10);
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      {
+        status: 409,
+        body: JSON.stringify({
+          error_summary: "incorrect_offset/...",
+          error: { ".tag": "incorrect_offset", correct_offset: 0 },
+        }),
+      },
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    // Folded into the generic transient, every retry re-appends the same bytes
+    // at the same wrong offset and is refused identically for ever.
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        50 * 1024 * 1024,
+        AbortSignal.timeout(30_000),
+      ),
+    ).rejects.toThrow(/out of\s+sequence/);
+  });
+
+  it("refuses a success body that reports a different landing path", async () => {
+    const file = write("renamed.mp4", 16);
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished("/videos/site-1/a (1).mp4"),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toThrow(/stored it at/);
+  });
+
+  /**
+   * THE GUARANTEE A SESSION DOES NOT GET FOR FREE, and the reason this endpoint
+   * needed its own argument rather than a loop around `postPdf`.
+   *
+   * `fstat` and the reads are separate calls on one inode. `uploadPdf` closes
+   * that with a `size + 1` allocation, so one comparison catches a file that
+   * grew and one that shrank. A session declares no total: `finish` commits
+   * whatever was appended, so a walkthrough truncated underneath would land as
+   * a SHORTER, PERFECTLY VALID file and be recorded as the archived footage.
+   *
+   * Both directions are driven by mutating the file from inside the fake fetch,
+   * which is the only place the two syscalls can be separated.
+   */
+  it("abandons the upload when the file shrinks underneath it", async () => {
+    const file = write("shrinks.mp4", CHUNK * 2);
+    let mutated = false;
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const spying = (async (url: string | URL, init?: RequestInit) => {
+      if (!mutated && String(url).includes("session/start")) {
+        mutated = true;
+        // Truncate to one chunk: the loop reads EOF where a second chunk was
+        // measured, so the running total lands below `size`.
+        fs.truncateSync(file, CHUNK);
+      }
+      return impl(url as string, init);
+    }) as unknown as typeof fetch;
+    const client = createDropboxClient(CREDS, { fetchImpl: spying });
+
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        50 * 1024 * 1024,
+        AbortSignal.timeout(30_000),
+      ),
+    ).rejects.toThrow(/when it was measured/);
+  });
+
+  it("abandons the upload when the file grows underneath it", async () => {
+    const file = write("grows.mp4", CHUNK);
+    let mutated = false;
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const spying = (async (url: string | URL, init?: RequestInit) => {
+      if (!mutated && String(url).includes("session/start")) {
+        mutated = true;
+        fs.appendFileSync(file, Buffer.alloc(CHUNK, 0x42));
+      }
+      return impl(url as string, init);
+    }) as unknown as typeof fetch;
+    const client = createDropboxClient(CREDS, { fetchImpl: spying });
+
+    // REFUSED BEFORE `finish`, which is the part that matters: after finish the
+    // bytes are already in the client's account.
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        50 * 1024 * 1024,
+        AbortSignal.timeout(30_000),
+      ),
+    ).rejects.toThrow(/grew while it was being archived/);
+  });
+
+  /**
+   * THE DEADLINE, forwarded. This file already records the same defect being
+   * found on `folderLink`: deleting `signal,` from the request inits left every
+   * test green while the timeout stopped bounding anything. That fix was not
+   * copied here when the method was written, so it is copied now.
+   */
+  it("carries the caller's signal on every session request", async () => {
+    const file = write("signal.mp4", CHUNK + 10);
+    const controller = new AbortController();
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    await client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      50 * 1024 * 1024,
+      controller.signal,
+    );
+
+    const session = calls.filter((c) => c.url.includes("upload_session"));
+    expect(session).toHaveLength(3);
+    for (const call of session) {
+      expect(call.signal).toBe(controller.signal);
+    }
+    // And NOT on the token mint, which must survive the caller giving up so a
+    // refreshed token is still cached for the next attempt.
+    expect(calls.find((c) => c.url.includes("oauth2/token"))!.signal).not.toBe(
+      controller.signal,
+    );
+  });
+
+  it("stops between chunks when the deadline has already passed", async () => {
+    const file = write("aborted.mp4", CHUNK * 3);
+    const controller = new AbortController();
+    const { impl, calls } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: "{}" },
+      { status: 200, body: "{}" },
+      finished(),
+    ]);
+    const spying = (async (url: string | URL, init?: RequestInit) => {
+      const res = await impl(url as string, init);
+      // Give up the moment the first chunk is away. `handle.read` takes no
+      // signal, so without the per-iteration check the loop would keep reading
+      // and only notice at the next fetch.
+      if (String(url).includes("session/start")) controller.abort();
+      return res;
+    }) as unknown as typeof fetch;
+    const client = createDropboxClient(CREDS, { fetchImpl: spying });
+
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        50 * 1024 * 1024,
+        controller.signal,
+      ),
+    ).rejects.toThrow();
+    expect(calls.some((c) => c.url.includes("finish"))).toBe(false);
+  });
+
+  it("compares the landing path without being fooled by case", async () => {
+    const file = write("case.mp4", 16);
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      finished("/videos/site-1/a.mp4"),
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    // Dropbox answers `path_lower`, so the comparison has to lower the path it
+    // asked for. Without that, every mixed-case jobsite name reports as stored
+    // somewhere else and no walkthrough with a capital letter is ever archived.
+    await expect(
+      client.uploadLargeFile(
+        "/Videos/Site-1/A.mp4",
+        file,
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).resolves.toBe(16);
+  });
+
+  it("refuses when the session start returns no id", async () => {
+    const file = write("nosession.mp4", 16);
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      { status: 200, body: "{}" },
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+
+    await expect(
+      client.uploadLargeFile(
+        "/videos/site-1/a.mp4",
+        file,
+        1024,
+        AbortSignal.timeout(5_000),
+      ),
+    ).rejects.toThrow(/no session id/);
   });
 });

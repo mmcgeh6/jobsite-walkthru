@@ -14,6 +14,10 @@ import { runReportPipeline } from "./report-pipeline";
 import { GeminiDeadlineError } from "./gemini-errors";
 import { isRetryableRunFailure } from "./retryable-run-failure";
 import { enforceFailedVideoRetention } from "./failed-video-retention";
+import {
+  archiveWalkthrough,
+  isWalkthroughArchiveRunning,
+} from "./walkthrough-archive";
 import { VIDEOS_DIR } from "./storage-paths";
 import { logger } from "./logger";
 import { captureJobError } from "./observability";
@@ -1008,7 +1012,47 @@ async function runJobInner(job: ReportJob): Promise<void> {
   // bounded in bytes rather than by which error arrived, so a second rule here
   // could only disagree with it. What that buys the project manager is a retry
   // instead of a second drive to the jobsite.
-  if (recorded === "succeeded") discardVideo(job);
+  if (recorded === "succeeded") {
+    // THE ARCHIVE GOES HERE, one statement before the unlink that has always
+    // removed this file, because this is the last moment the footage exists.
+    //
+    // AWAITED, AND IT CANNOT REJECT. `archiveWalkthrough` returns an outcome
+    // rather than throwing, by contract, for the same reason the sweep below is
+    // wrapped: a rejection out of this function reaches `drain`'s catch and
+    // stops the loop for `DRAIN_RETRY_MS`. The `.catch` is belt and braces
+    // against that contract being broken by a later edit, and it deliberately
+    // does not change the unlink that follows.
+    //
+    // THE REPORT ID COMES FROM THE OUTCOME, NEVER FROM `job.reportId`, and a
+    // test caught this being the other way round. `job` is the row as it was
+    // CLAIMED; the pipeline stamps `report_id` on the database row inside its
+    // own transaction and never writes it back to this object, so
+    // `job.reportId` is null here for every ordinary success. Reading it would
+    // have made the archive dead code that shipped green.
+    //
+    // The one success this misses is the promotion: a run that committed its
+    // report and then threw asks for `failed` and is recorded `succeeded` by
+    // the guard in `writeTerminalState`, which returns the state without the
+    // id. That walkthrough is not archived. It is left rather than chased
+    // because widening the terminal write's return value to carry an id would
+    // reshape the state machine ninety tests are pinned to, for a run that has
+    // already thrown once.
+    const archivableReportId = "reportId" in outcome ? outcome.reportId : null;
+    if (archivableReportId !== null && isWalkthroughArchiveRunning()) {
+      await archiveWalkthrough({
+        jobId: job.id,
+        reportId: archivableReportId,
+        videoPath: job.videoPath,
+        originalFilename: job.originalFilename,
+      }).catch((err: unknown) => {
+        logger.warn(
+          { err, jobId: job.id },
+          "the walkthrough archiver threw, which it is contracted not to do; discarding the video as usual",
+        );
+      });
+    }
+    discardVideo(job);
+  }
 
   // The queue is not waiting on this and it must not be able to break it: a
   // rejection out of here reaches `drain`'s catch, which stops the loop for

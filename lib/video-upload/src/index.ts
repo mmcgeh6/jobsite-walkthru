@@ -112,6 +112,26 @@ export const VIDEO_EXTENSION_MIME_TYPES: Readonly<Record<string, string>> = {
  */
 const EXTENSION_PATTERN = /^.+\.([A-Za-z0-9]+)$/;
 
+/**
+ * The largest walkthrough this product accepts, in bytes.
+ *
+ * ONE CONSTANT FOR TWO GATES THAT MUST AGREE. The multer `fileSize` limit in
+ * `routes/reports.ts` refuses an upload above this, and the Dropbox archiver
+ * refuses to send one above it. Written as a literal in the route until the
+ * archiver needed the same number, at which point two copies would have drifted
+ * the first time either was tuned: an upload ceiling raised without the archive
+ * ceiling means the footage a PM successfully uploads is silently never
+ * archived, which is the direction nothing would report.
+ *
+ * It lives here rather than in the API package because this module is already
+ * the one place that answers "what counts as an uploadable walkthrough", and
+ * both ends read it.
+ *
+ * 500MB against a 10GB disk: see `storage-paths.ts` for what else shares that
+ * volume, and `failed-video-retention.ts` for what happens when it fills.
+ */
+export const MAX_WALKTHROUGH_BYTES = 500 * 1024 * 1024;
+
 /** The lowercased extension of a filename, or null when it has none we accept. */
 export function videoExtensionOf(filename: string): string | null {
   const match = EXTENSION_PATTERN.exec(filename.trim());

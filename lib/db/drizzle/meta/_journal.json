@@ -176,6 +176,13 @@
       "when": 1788137577160,
       "tag": "0024_report_abandoned_deliveries",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1788186841272,
+      "tag": "0025_walkthrough_archives",
+      "breakpoints": true
     }
   ]
 }

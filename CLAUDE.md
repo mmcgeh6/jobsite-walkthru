@@ -239,9 +239,12 @@ generate`, `pnpm add` or codegen gets a red `format:check` for a file they never
   api-server build requires neither. Both are named in `.env.example`, and the
   bare `pnpm run build` does not read that file: see the note under Commands.
 - **Do not replace `dropbox-client.ts` with the official `dropbox` SDK.** It is
-  hand-rolled REST on purpose: both `DropboxUploader` methods take an
-  `AbortSignal`, the runner's whole liveness argument rests on that deadline, and
-  the SDK's generated methods take no per-call request options. The sweeper that
+  hand-rolled REST on purpose: every method on it takes an `AbortSignal`, the
+  runner's whole liveness argument rests on that deadline, and the SDK's
+  generated methods take no per-call request options. This bullet said "both
+  `DropboxUploader` methods" until the walkthrough archive added a third,
+  `uploadLargeFile`, which is the chunked upload session; the count was the part
+  that went stale, never the rule. The sweeper that
   uses it runs in production on a 30 second tick, started from `index.ts` through
   `dropbox-sync-boot.ts`, so a change here writes into the client's own storage.
   This bullet said "not yet wired into `index.ts`" for a day after it was, which
@@ -442,6 +445,28 @@ the long entries were 65% of it when the split was made.
   clear a red suite, without that read, throws the guarantee away. Passing `mimeType` explicitly is also
   required, not defensive: multer's `dest:` writes extensionless filenames, so
   the SDK's inference returns undefined and the upload throws.
+
+- **A finished walkthrough is filed in Dropbox by the JOB, not by a sweeper, and
+  that is a decision rather than an oversight.** `job-runner.ts` deletes the
+  video the instant a job records `succeeded`, so `archiveWalkthrough` runs one
+  statement before that unlink: it is the only moment the footage is both
+  finished and still present. A queue was designed and rejected, because it
+  would mean the local file outliving the job, a fourth class in
+  `sweepOrphanedVideos`'s keep set, a pending population on the 10GB disk, and
+  an old image mid-deploy still deleting what the new one meant to keep. The
+  cost of the shape that shipped is that a walkthrough filmed while Dropbox is
+  unreachable is not archived and is not retried; the full argument is in
+  `walkthrough-archive.ts`'s own docblock, and it is the thing to read before
+  turning this into a sweeper.
+
+  Two consequences worth knowing on their own. The archive is awaited inside a
+  queue whose concurrency is 1, so it holds the next report for up to
+  `ARCHIVE_DEADLINE_MS`. And `DROPBOX_VIDEO_FOLDER` ships UNSET on purpose:
+  merging deploys the code and arms nothing, the way `ORPHAN_SWEEP_DELETE` does,
+  because the first write of 500MB of client media into the client's own storage
+  should be a decision rather than a side effect of a merge. The boot refuses to
+  arm on a folder that collides with `DROPBOX_ROOT_FOLDER` in either direction,
+  because a general contractor reads that folder.
 
 - **The API's 500s are generic on purpose** — a JSON error-contract middleware
   plus per-route fixed messages, so `err.message` never crosses the wire.
