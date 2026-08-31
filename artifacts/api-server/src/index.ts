@@ -13,6 +13,7 @@ import {
 import { startVideoSweep } from "./lib/video-sweep-boot";
 import { findRetiredStatusValues } from "./lib/status-vocabulary-audit";
 import { startDropboxSync } from "./lib/dropbox-sync-boot";
+import { startWalkthroughArchive } from "./lib/walkthrough-archive-boot";
 import { startStripSweep } from "./lib/frame-strip-boot";
 import { startDropboxSyncPoller } from "./lib/dropbox-sync-runner";
 import { startJobWatchdog } from "./lib/job-watchdog-boot";
@@ -105,6 +106,14 @@ app.listen(port, (err) => {
     start: startDropboxSyncPoller,
     log: logger,
   });
+
+  // Decides once whether a finished walkthrough is uploaded before its local
+  // copy is discarded, and refuses to arm on a destination that collides with
+  // the reports folder. Synchronous and starts no timer: the archive is a step
+  // inside the job, not a sweeper, and `walkthrough-archive.ts` says at length
+  // why. Every reason it might refuse lives in `startWalkthroughArchive`, where
+  // a test can reach it.
+  startWalkthroughArchive({ env: process.env, log: logger });
 
   // Its OWN start, not a link in the chain below. That chain begins with a
   // database call, and a blip there rejects the whole thing: everything after

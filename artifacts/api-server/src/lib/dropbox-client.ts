@@ -1,6 +1,12 @@
 import path from "path";
 import type { FileHandle } from "fs/promises";
 import { openRegularFile } from "./open-regular-file";
+// The PORT is declared beside its consumer in `walkthrough-archive.ts`, the same
+// way `DropboxFolderLinkClient` is declared beside the poller. Naming it in this
+// factory's return type is what stops the archiver discovering the capability
+// with a runtime probe; see the comment on `createDropboxClient` in
+// `dropbox-sync-boot.ts` for what that cost the folder link.
+import type { WalkthroughUploader } from "./walkthrough-archive";
 import {
   DropboxSyncError,
   MAX_SYNC_PDF_BYTES,
@@ -1170,6 +1176,326 @@ class DropboxRestUploader implements DropboxUploader {
   }
 
   /**
+   * How many bytes go in one `upload_session/append_v2` call.
+   *
+   * Dropbox's performance guide asks for a multiple of 4 MiB and puts the
+   * practical range at 8 to 150 MiB. 8 MiB is the low end on purpose: this
+   * number IS the memory ceiling of a walkthrough upload, and it is spent while
+   * the report queue is held, so the smallest supported chunk is the right one.
+   * A 500 MB walkthrough is 63 appends, which costs round trips rather than
+   * memory, and round trips are the resource this service has spare.
+   *
+   * One buffer is allocated per upload and reused for every chunk, so this is
+   * the total rather than the per-call cost.
+   */
+  private static readonly UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+  /**
+   * Upload a large local file, in chunks, through a Dropbox upload session.
+   *
+   * SEPARATE FROM `uploadPdf` RATHER THAN A GENERALISATION OF IT, and the
+   * duplication is deliberate. `uploadPdf` reads its file into ONE buffer it
+   * sized itself, and every guarantee in its docblock rests on that: the
+   * `size + 1` allocation is what lets a single comparison catch both a file
+   * that grew and one that shrank. A chunked session cannot have that property,
+   * because it never holds the whole file, so it has to buy the same guarantee
+   * a different way (see the running total below). Folding the two together
+   * would mean one of them silently losing its own argument.
+   *
+   * WHAT IS SHARED IS THE PART THAT MUST NOT DIVERGE: `assertParentExists` and
+   * `resolvePathRoot` on every session, exactly as `postPdf` runs them, for the
+   * reason its comment gives. `files/upload_session/finish` creates missing
+   * parents just as `files/upload` does, so a caller that skipped the folder
+   * step would build a tree in the wrong place and be told 200, and a wrong
+   * path root files the bytes into the token owner's personal account while
+   * reporting the path that was asked for.
+   *
+   * CONTAINMENT IS THE CALLER'S, and it has to be: `O_NOFOLLOW` refuses only a
+   * symlinked final component, and this method is handed a path out of a
+   * `text` column with no constraint on it. `open-regular-file.ts` says the same
+   * thing about its own guarantee. The caller here is `walkthrough-archive.ts`
+   * and it asks `containedIn` first.
+   */
+  async uploadLargeFile(
+    dropboxPath: string,
+    localPath: string,
+    maxBytes: number,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const opened = await openRegularFile(localPath);
+    if (!opened.ok) {
+      throw new DropboxSyncError(
+        `${path.basename(localPath)} is not a readable regular file ` +
+          `(${opened.reason}); refusing to upload it.`,
+        "transient",
+      );
+    }
+
+    try {
+      const { handle, size } = opened;
+
+      // A FLOOR AS WELL AS A CEILING, for the same reason `readBoundedPdf` has
+      // one: a zero-byte upload is a file the client can open and find empty,
+      // recorded by the caller as archived and never attempted again. Unlike
+      // the PDF path this cannot overwrite an existing good file, because a
+      // walkthrough is written once, but the record it produces is a lie either
+      // way.
+      if (size === 0) {
+        throw new DropboxSyncError(
+          `${path.basename(localPath)} is empty; refusing to archive it as a walkthrough.`,
+          "transient",
+        );
+      }
+      if (size > maxBytes) {
+        // PERMANENT. Nothing about retrying changes the size of a file, and the
+        // upload ceiling upstream means this is unreachable for anything this
+        // product wrote. It is reachable by a row naming a file something else
+        // put there, which is exactly the case a retry must not chase.
+        throw new DropboxSyncError(
+          `${path.basename(localPath)} is ${size} bytes, above the ${maxBytes} ` +
+            `byte ceiling for an archived walkthrough.`,
+          "permanent",
+        );
+      }
+
+      await this.assertParentExists(dropboxPath, signal);
+      const pathRoot = await this.resolvePathRoot(signal);
+
+      const chunk = Buffer.allocUnsafeSlow(
+        Math.min(DropboxRestUploader.UPLOAD_CHUNK_BYTES, size),
+      );
+      let sessionId: string | null = null;
+      let offset = 0;
+
+      // READ UNTIL THE DESCRIPTOR IS DONE, not until `size` bytes have been
+      // sent, and the difference is the guarantee this loop exists to keep.
+      //
+      // `fstat` and the reads are separate calls on one inode, so a writer can
+      // extend or truncate the file underneath. A session declares no total to
+      // Dropbox: `finish` commits whatever was appended, so a file that shrank
+      // mid-upload would otherwise land as a SHORTER, PERFECTLY VALID file and
+      // be recorded as the archived footage. Reading to EOF and comparing the
+      // running total against the size that was checked catches both
+      // directions, which is what `readBoundedPdf` buys with its `size + 1`
+      // allocation and what a chunked upload does not get for free.
+      for (;;) {
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+        if (bytesRead === 0) break;
+
+        // Overshooting the ceiling is refused HERE rather than after the loop,
+        // because after the loop the bytes are already in the client's account.
+        if (offset + bytesRead > size) {
+          throw new DropboxSyncError(
+            `${path.basename(localPath)} grew while it was being archived; ` +
+              `abandoning the upload rather than recording a file that is not ` +
+              `the one that was measured.`,
+            "transient",
+          );
+        }
+
+        const body = chunk.subarray(0, bytesRead);
+        if (sessionId === null) {
+          sessionId = await this.startUploadSession(body, pathRoot, signal);
+        } else {
+          await this.appendToUploadSession(
+            sessionId,
+            offset,
+            body,
+            pathRoot,
+            signal,
+          );
+        }
+        offset += bytesRead;
+      }
+
+      if (offset !== size) {
+        throw new DropboxSyncError(
+          `${path.basename(localPath)} was ${size} bytes when it was measured ` +
+            `and ${offset} when it was read; abandoning the upload.`,
+          "transient",
+        );
+      }
+      if (sessionId === null) {
+        // Unreachable given the zero-byte refusal above, and stated rather than
+        // left to a non-null assertion: a `finish` with no session is a request
+        // Dropbox would reject with something far less informative.
+        throw new DropboxSyncError(
+          `${path.basename(localPath)} produced no bytes to upload.`,
+          "transient",
+        );
+      }
+
+      await this.finishUploadSession(
+        sessionId,
+        offset,
+        dropboxPath,
+        pathRoot,
+        signal,
+      );
+      return size;
+    } finally {
+      await opened.handle.close().catch(() => {});
+    }
+  }
+
+  private async startUploadSession(
+    body: Buffer,
+    pathRoot: string | null,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${CONTENT_URL}/files/upload_session/start`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/octet-stream",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+            "Dropbox-API-Arg": toApiArgHeader({ close: false }),
+          },
+          body,
+        }),
+      signal,
+    );
+    if (!res.ok) await this.fail(res);
+
+    const raw = await res.text().catch(() => "");
+    let sessionId: string | undefined;
+    try {
+      sessionId = (JSON.parse(raw) as { session_id?: string }).session_id;
+    } catch {
+      /* handled below */
+    }
+    if (typeof sessionId !== "string" || sessionId === "") {
+      throw new DropboxSyncError(
+        `Dropbox accepted the first chunk but returned no session id, so the ` +
+          `rest of the walkthrough has nowhere to go.`,
+        "transient",
+      );
+    }
+    return sessionId;
+  }
+
+  /**
+   * One append, with `incorrect_offset` told apart from every other failure.
+   *
+   * Dropbox answers a mis-sequenced append with `incorrect_offset` and the
+   * offset it actually expects. Folding that into the generic transient would
+   * dead-end the upload: every retry from the top re-appends the same bytes at
+   * the same wrong offset and is refused identically for ever. Naming it means
+   * the message says what went wrong, and a retry starts a fresh session, which
+   * is the only recovery that terminates.
+   */
+  private async appendToUploadSession(
+    sessionId: string,
+    offset: number,
+    body: Buffer,
+    pathRoot: string | null,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${CONTENT_URL}/files/upload_session/append_v2`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/octet-stream",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+            "Dropbox-API-Arg": toApiArgHeader({
+              cursor: { session_id: sessionId, offset },
+              close: false,
+            }),
+          },
+          body,
+        }),
+      signal,
+    );
+    if (res.ok) return;
+
+    const raw = await res.text().catch(() => "");
+    if (raw.includes("incorrect_offset")) {
+      throw new DropboxSyncError(
+        `Dropbox refused a walkthrough chunk at offset ${offset} as out of ` +
+          `sequence. The session is abandoned; a later attempt starts a new one.`,
+        "transient",
+      );
+    }
+    let parsed: DropboxErrorBody | undefined;
+    try {
+      parsed = JSON.parse(raw) as DropboxErrorBody;
+    } catch {
+      /* text/plain, notably on a rate limit */
+    }
+    throw classifyDropboxFailure(
+      res.status,
+      parsed,
+      raw,
+      res.headers.get("retry-after"),
+    );
+  }
+
+  private async finishUploadSession(
+    sessionId: string,
+    offset: number,
+    dropboxPath: string,
+    pathRoot: string | null,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await this.authed(
+      (token) =>
+        this.fetchImpl(`${CONTENT_URL}/files/upload_session/finish`, {
+          method: "POST",
+          signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/octet-stream",
+            ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
+            "Dropbox-API-Arg": toApiArgHeader({
+              cursor: { session_id: sessionId, offset },
+              commit: {
+                path: dropboxPath,
+                // `add`, NOT the `overwrite` the PDF uses, and the difference is
+                // the point. A PDF is a rendering of a report that changes, so
+                // it is replaced. A walkthrough is the footage: there is exactly
+                // one of it, it is never re-filmed, and overwriting would let a
+                // second run replace the real footage with whatever a later row
+                // happened to name. With `autorename` off, a second upload to
+                // the same path is REFUSED, which is the answer we want.
+                mode: "add",
+                autorename: false,
+                mute: true,
+              },
+            }),
+          },
+        }),
+      signal,
+    );
+    if (!res.ok) await this.fail(res);
+
+    const raw = await res.text().catch(() => "");
+    let landedAt: string | undefined;
+    try {
+      landedAt = (JSON.parse(raw) as { path_lower?: string }).path_lower;
+    } catch {
+      /* an unparseable success body is not proof of anything */
+    }
+    // The same check, and the same known weakness, as `postPdf`: `path_lower`
+    // comes back relative to whichever root resolved, so this cannot see a file
+    // misfiled into another root. `assertParentExists` covers that. What it does
+    // catch is a rename within this root, which for `mode: add` would mean the
+    // footage is not where it is about to be recorded.
+    if (landedAt !== undefined && landedAt !== dropboxPath.toLowerCase()) {
+      throw new DropboxSyncError(
+        `Dropbox accepted the walkthrough but stored it at ${landedAt}, not ` +
+          `${dropboxPath}, so the path recorded for it names nothing.`,
+        "transient",
+      );
+    }
+  }
+
+  /**
    * A team-only, view-only shared link for `folderPath`.
    *
    * The CONTRACT is on `DropboxFolderLinkClient` in `dropbox-sync-runner.ts`,
@@ -1608,6 +1934,6 @@ export function createDropboxUploader(
 export function createDropboxClient(
   creds: DropboxCredentials,
   opts: DropboxClientOptions = {},
-): DropboxUploader & DropboxFolderLinkClient {
+): DropboxUploader & DropboxFolderLinkClient & WalkthroughUploader {
   return new DropboxRestUploader(creds, opts);
 }

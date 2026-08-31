@@ -122,6 +122,20 @@ services:
         # Dropbox. They can reorganise it without asking us, and that must not
         # require a commit here.
         sync: false
+      - key: DROPBOX_VIDEO_FOLDER
+        # THE SWITCH FOR WALKTHROUGH ARCHIVING, and unset is the shipped state.
+        # Absent, the server behaves exactly as it did: a video is deleted the
+        # moment its report is built. Set, every finished walkthrough is uploaded
+        # into the client's Dropbox before that delete, which is 500MB files
+        # landing in their own storage, so the first one is a decision typed here
+        # rather than a side effect of a merge.
+        #
+        # It names a folder inside the client's account, like DROPBOX_ROOT_FOLDER
+        # above, so it is theirs to reorganise and must not require a commit.
+        # The boot REFUSES to arm if this and DROPBOX_ROOT_FOLDER are the same
+        # folder, or if either sits inside the other: a general contractor reads
+        # the reports folder and has no business receiving raw footage.
+        sync: false
       - key: DROPBOX_SYNC_EPOCH
         # THE SWITCH. The sweeper refuses to start without this, so the service
         # can carry every other Dropbox setting and still deliver nothing, which

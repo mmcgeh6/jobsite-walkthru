@@ -1,0 +1,352 @@
+import { eq } from "drizzle-orm";
+import {
+  db,
+  projectsTable,
+  reportsTable,
+  walkthroughArchivesTable,
+} from "@workspace/db";
+import {
+  MAX_WALKTHROUGH_BYTES,
+  videoExtensionOf,
+} from "@workspace/video-upload";
+import { slugifyProjectName } from "./report-filenames";
+import { containedIn } from "./report-artifacts";
+import { VIDEOS_DIR } from "./storage-paths";
+import { logger } from "./logger";
+
+/**
+ * Put the walkthrough behind a finished report into TME's Dropbox, so the
+ * footage survives the server that made it.
+ *
+ * WHY THIS IS A STEP IN THE JOB AND NOT A SWEEPER, which is the shape the rest
+ * of the Dropbox work in this codebase takes and therefore the shape a reader
+ * expects. The sweeper shape was designed, reviewed and rejected, and the
+ * reasons are worth keeping because they are the reasons not to "improve" this
+ * into one later:
+ *
+ *   - A queue means the local file must SURVIVE past the job, which means
+ *     `discardVideo` stops running on success, which means a fourth class in
+ *     `sweepOrphanedVideos`'s keep set. Omission from that keep set is a delete
+ *     order, and the file is the only surviving record of the footage.
+ *   - It means a pending population on a 10GB disk holding files of up to
+ *     500MB. `failed-video-retention.ts` already argues, with numbers, that a
+ *     time window is the wrong bound for exactly this population, and a second
+ *     byte budget beside its own would not compose: pending bytes are invisible
+ *     to `totalFailedBytes` but do reduce `freeBytes`, so under a Dropbox outage
+ *     the archive backlog silently evicts every project manager's Retry.
+ *   - It means the old image, still running through a deploy, calls
+ *     `discardVideo` and sweeps without the fourth class. So does a rollback.
+ *     Both delete pending footage, and neither is a state a test can reach.
+ *
+ * WHAT IT COSTS INSTEAD, said plainly: a walkthrough filmed while Dropbox is
+ * unreachable is NOT archived, and is not retried. That is the whole trade. It
+ * is acceptable because the failure is bounded, loud, and strictly better than
+ * today, where no walkthrough is ever archived at all. Making it survive an
+ * outage is real work with a real disk hazard, and it is a card of its own
+ * rather than a paragraph in this one.
+ *
+ * The report is never at risk. Every path here is best-effort: this module does
+ * not throw, and the job's outcome does not depend on it.
+ */
+
+/**
+ * Where the archiver writes, and whether it is running at all.
+ *
+ * A MODULE-LEVEL RUNTIME SIGNAL, NOT AN ENVIRONMENT READ AT THE CALL SITE, and
+ * that distinction is load-bearing rather than stylistic. `dropbox-sync-runner`
+ * states the same rule for delivery: credentials being present says the server
+ * COULD archive, not that anything is configured to. Reading `process.env`
+ * where the decision is made would let a half-configured deployment answer
+ * "archiving is on" while nothing had ever validated the destination.
+ */
+let destination: WalkthroughArchiveDestination | null = null;
+
+export type WalkthroughArchiveDestination = {
+  /** The folder inside the client's account, already validated. */
+  videoFolder: string;
+  upload: WalkthroughUploader;
+};
+
+/** The one method this needs from the Dropbox client. */
+export interface WalkthroughUploader {
+  ensureFolder(folderPath: string, signal: AbortSignal): Promise<void>;
+  uploadLargeFile(
+    dropboxPath: string,
+    localPath: string,
+    maxBytes: number,
+    signal: AbortSignal,
+  ): Promise<number>;
+}
+
+export function setWalkthroughArchiveDestination(
+  next: WalkthroughArchiveDestination | null,
+): void {
+  destination = next;
+}
+
+/** Whether a finished job's walkthrough will be sent anywhere. */
+export function isWalkthroughArchiveRunning(): boolean {
+  return destination !== null;
+}
+
+/**
+ * How long one walkthrough may spend uploading before it is abandoned.
+ *
+ * THIS IS SPENT INSIDE THE JOB QUEUE, whose concurrency is deliberately 1, so
+ * it is time no other project manager's report is being built. That is what
+ * bounds it, and it is why the number is argued rather than inherited from the
+ * PDF path's 120 seconds.
+ *
+ * Five minutes carries a 500MB worst case at about 14 Mbit/s, and the link
+ * being measured is Render to Dropbox, datacentre to datacentre, not the
+ * cellular link the PM filmed over. A walkthrough that cannot clear that is
+ * abandoned rather than allowed to hold the queue: report generation is the
+ * product, archiving is insurance on it, and insurance does not get to stop the
+ * thing it insures.
+ */
+export const ARCHIVE_DEADLINE_MS = 5 * 60_000;
+
+/**
+ * Refuse a video destination that collides with the report destination.
+ *
+ * BOTH ARE HAND-TYPED INTO THE RENDER DASHBOARD, because the blueprint has never
+ * synced, so a copy-paste that leaves them equal, or that nests one inside the
+ * other, is the expected mistake rather than an exotic one. What it would do is
+ * file 500MB walkthroughs into the folders a general contractor reads, beside
+ * the reports, with every layer reporting success: `ensureFolder` creates the
+ * tree, `finish` returns 200, and the recorded path matches what was asked for.
+ *
+ * PREFIX IN BOTH DIRECTIONS, not just equality, and not a bare `startsWith`.
+ * `/Reports` is not a parent of `/ReportsArchive`, so the comparison is on whole
+ * segments. Equality is checked separately so the message can say which mistake
+ * was made.
+ */
+export function describeFolderCollision(
+  reportFolder: string,
+  videoFolder: string,
+): string | null {
+  const normalise = (value: string): string =>
+    value.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+  const reports = normalise(reportFolder);
+  const videos = normalise(videoFolder);
+
+  if (reports === "" || videos === "") return null;
+  if (reports === videos) {
+    return "DROPBOX_VIDEO_FOLDER is the same folder as DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
+  }
+  if (videos.startsWith(`${reports}/`)) {
+    return "DROPBOX_VIDEO_FOLDER is inside DROPBOX_ROOT_FOLDER, so walkthrough videos would be written among the reports the general contractor reads";
+  }
+  if (reports.startsWith(`${videos}/`)) {
+    return "DROPBOX_ROOT_FOLDER is inside DROPBOX_VIDEO_FOLDER, so the reports the general contractor reads would sit among the walkthrough videos";
+  }
+  return null;
+}
+
+/**
+ * Where one walkthrough goes, RELATIVE to the configured video folder.
+ *
+ * The folder carries the project id for the reason `dropboxRelativePdfPath`
+ * gives at length: `projects.name` has no unique constraint and is created from
+ * a project manager's free text, so "Willow Bend", "willow bend" and
+ * "Willow-Bend" are routinely three separate jobsites, and keying the folder on
+ * the slug alone would silently merge two real sites into one folder.
+ *
+ * THE EXTENSION COMES FROM `videoExtensionOf`, the same closure the upload gate
+ * and the Gemini MIME resolution read, and never from a private list here. That
+ * closure is what keeps `.mkv` out rather than mapped to a container it is not,
+ * and a fourth copy of it is exactly the drift `video-upload.test.ts` exists to
+ * fail on. A name whose extension is not in that set contributes none: guessing
+ * a container is a lie a reader of the folder cannot see.
+ */
+export function walkthroughRelativePath(
+  reportId: number,
+  projectId: number,
+  projectName: string | null,
+  originalFilename: string,
+): string {
+  const slug = slugifyProjectName(projectName).slice(0, MAX_SLUG_SEGMENT);
+  const folder = slug ? `${slug}-${projectId}` : `project-${projectId}`;
+  const stem = slug
+    ? `${slug}-report-${reportId}-walkthrough`
+    : `report-${reportId}-walkthrough`;
+  const extension = videoExtensionOf(originalFilename);
+  return `${folder}/${stem}${extension ? `.${extension}` : ""}`;
+}
+
+/**
+ * The same bound `dropboxRelativePdfPath` applies, for the same reason: Dropbox
+ * caps a path component at 255 characters and nothing upstream bounds a jobsite
+ * name, so a pasted 600 character name would otherwise be a permanently invalid
+ * path.
+ */
+const MAX_SLUG_SEGMENT = 100;
+
+export function joinVideoPath(videoFolder: string, relative: string): string {
+  const root = videoFolder.replace(/^\/+|\/+$/g, "");
+  if (root === "") {
+    throw new Error(
+      "the Dropbox video folder is empty; refusing to write to the top level of the account",
+    );
+  }
+  return `/${root}/${relative}`;
+}
+
+type ArchiveSubject = {
+  jobId: number;
+  reportId: number;
+  videoPath: string;
+  originalFilename: string;
+};
+
+export type WalkthroughArchiveDeps = {
+  destination?: WalkthroughArchiveDestination | null;
+  now?: () => Date;
+  log?: Pick<typeof logger, "warn" | "info">;
+  readJobsite?: (
+    reportId: number,
+  ) => Promise<{ projectId: number; projectName: string | null } | null>;
+  record?: (row: {
+    jobId: number;
+    reportId: number;
+    dropboxPath: string;
+    sizeBytes: number;
+    archivedAt: Date;
+  }) => Promise<void>;
+};
+
+/**
+ * The jobsite a report belongs to, read through the REPORT rather than the job.
+ *
+ * `report_jobs.project_id` is NULL for a "New project" upload: the project is
+ * created inside the report's own transaction and its id lands on `reports`,
+ * never back on the job. Reading the job's column would give a null project id
+ * for exactly the uploads that create a new jobsite, which is a large share of
+ * them, and the anti-collision property above depends on that id.
+ */
+async function readJobsiteFromDb(
+  reportId: number,
+): Promise<{ projectId: number; projectName: string | null } | null> {
+  const rows = await db
+    .select({
+      projectId: reportsTable.projectId,
+      projectName: projectsTable.name,
+    })
+    .from(reportsTable)
+    .innerJoin(projectsTable, eq(reportsTable.projectId, projectsTable.id))
+    .where(eq(reportsTable.id, reportId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * Archive one finished job's walkthrough. NEVER THROWS.
+ *
+ * The caller is `job-runner`'s finalise, one statement before the unlink that
+ * has always removed this file, and it is on the path a project manager is
+ * waiting at the end of. A rejection escaping here would land in `drain`'s catch
+ * and stall the queue for `DRAIN_RETRY_MS`, so every failure is a logged
+ * non-event and the video is discarded exactly as it is today.
+ *
+ * THE RECORD IS WRITTEN AFTER THE UPLOAD AND BEFORE THE CALLER'S UNLINK, and the
+ * order is the only thing standing between a file in the client's account and no
+ * note of it. `mode: add` on the Dropbox side means a second attempt at the same
+ * path is refused rather than silently overwriting the footage, so a crash
+ * between the two leaves a file the purge cannot see; that is the accepted
+ * residue, and it is one file rather than a class of them.
+ */
+export async function archiveWalkthrough(
+  subject: ArchiveSubject,
+  deps: WalkthroughArchiveDeps = {},
+): Promise<"archived" | "skipped" | "failed"> {
+  const target = deps.destination !== undefined ? deps.destination : destination;
+  const log = deps.log ?? logger;
+  if (target === null) return "skipped";
+
+  try {
+    // BEFORE THE OPEN, and refusing anything but `inside`. `video_path` is
+    // unrestricted text on a row as old as this product, and `O_NOFOLLOW`
+    // inside the client refuses only a symlinked FINAL component. Without this
+    // a corrupt row or a support script turns a finished report into an upload
+    // of an arbitrary readable file straight into the client's Dropbox.
+    // `containedIn` also answers non-`inside` for a transient EMFILE on a path
+    // that really is inside, which is why the outcome is "do not archive"
+    // rather than anything that touches the file.
+    const contained = await containedIn(VIDEOS_DIR, subject.videoPath);
+    if (contained.kind !== "inside") {
+      log.warn(
+        { jobId: subject.jobId, containment: contained.kind },
+        "a finished job names a walkthrough outside the video directory; not archiving it",
+      );
+      return "failed";
+    }
+
+    const jobsite = await (deps.readJobsite ?? readJobsiteFromDb)(
+      subject.reportId,
+    );
+    if (jobsite === null) {
+      log.warn(
+        { jobId: subject.jobId, reportId: subject.reportId },
+        "could not read the jobsite for a finished report; not archiving its walkthrough",
+      );
+      return "failed";
+    }
+
+    // FROZEN BEFORE ANY NETWORK CALL, the same discipline the PDF sweeper
+    // applies to its own relative path. Computing it again after the upload
+    // would let a folder edit between the two produce a record naming a
+    // destination the bytes never went to.
+    const relative = walkthroughRelativePath(
+      subject.reportId,
+      jobsite.projectId,
+      jobsite.projectName,
+      subject.originalFilename,
+    );
+    const dropboxPath = joinVideoPath(target.videoFolder, relative);
+    const folderPath = dropboxPath.slice(0, dropboxPath.lastIndexOf("/"));
+
+    const signal = AbortSignal.timeout(ARCHIVE_DEADLINE_MS);
+    await target.upload.ensureFolder(folderPath, signal);
+    const sizeBytes = await target.upload.uploadLargeFile(
+      dropboxPath,
+      subject.videoPath,
+      MAX_WALKTHROUGH_BYTES,
+      signal,
+    );
+
+    const record = deps.record ?? recordArchiveInDb;
+    await record({
+      jobId: subject.jobId,
+      reportId: subject.reportId,
+      dropboxPath,
+      sizeBytes,
+      archivedAt: (deps.now ?? (() => new Date()))(),
+    });
+
+    log.info(
+      { jobId: subject.jobId, reportId: subject.reportId, sizeBytes },
+      "archived a walkthrough to Dropbox",
+    );
+    return "archived";
+  } catch (err) {
+    // Deliberately one branch for every failure. The distinction the Dropbox
+    // client draws between permanent and transient exists to drive a retry, and
+    // there is no retry here: the video is about to be discarded either way, so
+    // the only useful output is a log line an operator can find.
+    log.warn(
+      { err, jobId: subject.jobId, reportId: subject.reportId },
+      "could not archive a walkthrough to Dropbox; the report is unaffected and the video is being discarded as usual",
+    );
+    return "failed";
+  }
+}
+
+async function recordArchiveInDb(row: {
+  jobId: number;
+  reportId: number;
+  dropboxPath: string;
+  sizeBytes: number;
+  archivedAt: Date;
+}): Promise<void> {
+  await db.insert(walkthroughArchivesTable).values(row);
+}
