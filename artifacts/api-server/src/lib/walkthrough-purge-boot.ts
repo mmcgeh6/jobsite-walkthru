@@ -166,7 +166,10 @@ export function reportPass(
 
   if (result.deleted.length > 0 || result.alreadyGone.length > 0) {
     log.warn(
-      { deleted: result.deleted.length, alreadyGone: result.alreadyGone.length },
+      {
+        deleted: result.deleted.length,
+        alreadyGone: result.alreadyGone.length,
+      },
       "removed archived walkthroughs past their retention from the client's Dropbox",
     );
   }

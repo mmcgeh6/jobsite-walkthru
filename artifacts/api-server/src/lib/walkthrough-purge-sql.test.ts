@@ -1,0 +1,166 @@
+import { describe, expect, it } from "vitest";
+import {
+  expiredArchiveQuery,
+  markPurgedQuery,
+  unfencedArchiveCountQuery,
+} from "./walkthrough-purge-store";
+import type { ExpiredArchive } from "./walkthrough-purge";
+
+/**
+ * The purge's SQL, rendered through the real dialect with no database.
+ *
+ * These statements decide which files are removed from the client's Dropbox,
+ * and every one of the conditions below is a refusal that could have been
+ * written in the loop instead. They are in the WHERE clause on purpose: the
+ * pass reads a window ordered by age with a limit on it, so a row refused after
+ * the window is drawn takes a slot in it on every tick for ever and nothing
+ * behind it is ever reached. Deleting a clause here does not break a type or
+ * fail a route test; it silently widens what gets deleted. So the clauses are
+ * asserted directly.
+ *
+ * `dropbox-sync-sql-gate.mjs` EXECUTES these against PGlite, which proves more,
+ * but that gate is manual. This is what CI actually runs.
+ */
+
+const CUTOFF = new Date("2026-08-01T12:00:00Z");
+// Drizzle serialises a Date into the bound parameter, so the rendered params
+// carry the string rather than the object the query was built with.
+const CUTOFF_PARAM = CUTOFF.toISOString();
+const ROOT = '{".tag":"root","root":"3232789171"}';
+
+function sqlOf(query: { toSQL: () => { sql: string; params: unknown[] } }) {
+  return query.toSQL();
+}
+
+const row: ExpiredArchive = {
+  id: 7,
+  dropboxPath: "/Site Visit Videos/willow-4/a.mov",
+  dropboxId: "id:file7",
+  dropboxRev: "rev7",
+};
+
+describe("expiredArchiveQuery", () => {
+  it("reads only rows past the cutoff", () => {
+    const { sql, params } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toMatch(/"archived_at"\s*<\s*\$\d/);
+    expect(params).toContain(CUTOFF_PARAM);
+  });
+
+  it("reads only rows that have not already been purged", () => {
+    const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
+  });
+
+  /**
+   * THE FENCE. A row with no Dropbox id cannot be addressed by identity, and
+   * the only alternative is addressing it by a year-old path, which is the
+   * defect this whole feature is shaped around. Excluded here rather than in
+   * the loop so it cannot occupy the window.
+   */
+  it("reads only rows that carry a Dropbox file id", () => {
+    const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toMatch(/"dropbox_id"\s+is\s+not\s+null/i);
+  });
+
+  /**
+   * A file id means nothing in another namespace, and an `id:` delete there
+   * answers not_found, which the pass heals by marking the row purged. Without
+   * this clause a changed root marks the whole table purged with every file
+   * still in the client's account.
+   *
+   * `IS NOT DISTINCT FROM`, not `=`: the resolved root is null on a personal
+   * account and `null = null` is null, which would exclude every row on exactly
+   * the account where the comparison should trivially pass.
+   */
+  it("reads only rows written under the namespace it was given", () => {
+    const { sql, params } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toMatch(/"dropbox_path_root"\s+is\s+not\s+distinct\s+from/i);
+    expect(sql).not.toMatch(/"dropbox_path_root"\s*=/);
+    expect(params).toContain(ROOT);
+  });
+
+  it("carries a null namespace as a bound parameter rather than inlining it", () => {
+    const { params } = sqlOf(expiredArchiveQuery(CUTOFF, null, 500));
+    expect(params).toContain(null);
+  });
+
+  // Oldest first, so the population drains in the order it expired rather than
+  // in whatever order the planner returns.
+  it("takes the oldest rows first, up to the limit", () => {
+    const { sql, params } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toMatch(/order by\s+(?:"[a-z_]+"\.)?"archived_at"/i);
+    expect(sql).not.toMatch(/order by\s+(?:"[a-z_]+"\.)?"archived_at"\s+desc/i);
+    expect(params).toContain(500);
+  });
+
+  it("selects the fence, not only the path", () => {
+    const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
+    expect(sql).toContain('"dropbox_id"');
+    expect(sql).toContain('"dropbox_rev"');
+  });
+});
+
+describe("unfencedArchiveCountQuery", () => {
+  /**
+   * The complement of the fence clauses above: expired, unpurged, and either
+   * missing an id or written under a different namespace. These are a permanent
+   * leak of the client's storage, so the count is what tells somebody to go and
+   * look.
+   */
+  it("counts expired rows that no pass can ever address", () => {
+    const { sql, params } = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT));
+    expect(sql).toMatch(/"dropbox_id"\s+is\s+null/i);
+    expect(sql).toMatch(/"dropbox_path_root"\s+is\s+distinct\s+from/i);
+    expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
+    expect(sql).toMatch(/"archived_at"\s*<\s*\$\d/);
+    expect(params).toContain(ROOT);
+  });
+
+  // The two conditions are alternatives, not both required. Anded, a row with
+  // no id under the CURRENT namespace would be counted as fine and then
+  // excluded by the select, so it would be invisible in both directions.
+  it("counts a row that fails either condition", () => {
+    const { sql } = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT));
+    expect(sql).toMatch(/is\s+null\s+or\s+/i);
+  });
+});
+
+describe("markPurgedQuery", () => {
+  /**
+   * FENCED ON EVERYTHING THAT SELECTED THE ROW, the way `recordSuccess` fences
+   * the delivery sweeper's own write. An id alone does not prove this is the
+   * row the pass acted on: support code editing `dropbox_path` between the
+   * select and this write would stamp `purged_at` on a row now naming a file
+   * that was never deleted.
+   */
+  it("fences on the id, the frozen path and the fence itself", () => {
+    const { sql, params } = sqlOf(markPurgedQuery(row, CUTOFF));
+    expect(sql).toMatch(/"id"\s*=\s*\$\d/);
+    expect(sql).toMatch(/"dropbox_path"\s*=\s*\$\d/);
+    expect(sql).toMatch(/"dropbox_id"\s*=\s*\$\d/);
+    expect(params).toContain(row.dropboxPath);
+    expect(params).toContain(row.dropboxId);
+  });
+
+  // So a second stamp changes nothing rather than overwriting a timestamp that
+  // already recorded when the file actually went.
+  it("refuses to stamp a row that is already purged", () => {
+    const { sql } = sqlOf(markPurgedQuery(row, CUTOFF));
+    expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
+  });
+
+  /**
+   * THE ROW COUNT IS READ, which is the only reason this returns anything.
+   * Zero rows is reachable and it is not benign: it means a delete happened
+   * that nothing now records.
+   */
+  it("returns the rows it changed", () => {
+    const { sql } = sqlOf(markPurgedQuery(row, CUTOFF));
+    expect(sql).toMatch(/returning/i);
+  });
+
+  it("writes the timestamp it was given", () => {
+    const { params } = sqlOf(markPurgedQuery(row, CUTOFF));
+    expect(params).toContain(CUTOFF_PARAM);
+  });
+});

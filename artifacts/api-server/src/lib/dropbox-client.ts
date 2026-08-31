@@ -900,6 +900,20 @@ class DropboxRestUploader implements DropboxUploader {
     parentRev: string | undefined,
     signal: AbortSignal,
   ): Promise<"deleted" | "already-gone"> {
+    // THE ONE SHAPE THIS WILL SEND. Dropbox's own file ids already carry the
+    // `id:` prefix, so the recorded value is passed through rather than
+    // decorated. The check is not politeness about format: `DeleteArg.path`
+    // accepts a PATH just as happily as an id, so a `dropbox_id` column holding
+    // anything else would make this delete by path, which is the exact defect
+    // the whole feature exists to prevent. Refusing here means that can only
+    // ever be a loud failure.
+    if (!/^id:[A-Za-z0-9_-]+$/.test(fileId)) {
+      throw new DropboxRowError(
+        `refusing to delete with ${JSON.stringify(fileId)}: it is not a ` +
+          `Dropbox file id, and delete_v2 would read it as a path.`,
+      );
+    }
+
     const pathRoot = await this.resolvePathRoot(signal);
     const res = await this.authed(
       (token) =>
@@ -912,7 +926,7 @@ class DropboxRestUploader implements DropboxUploader {
             ...(pathRoot ? { "Dropbox-API-Path-Root": pathRoot } : {}),
           },
           body: JSON.stringify({
-            path: `id:${fileId}`,
+            path: fileId,
             ...(parentRev ? { parent_rev: parentRev } : {}),
           }),
         }),

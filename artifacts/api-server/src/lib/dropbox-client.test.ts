@@ -11,6 +11,7 @@ import {
   toApiArgHeader,
 } from "./dropbox-client";
 import { DropboxSyncError, MAX_SYNC_PDF_BYTES } from "./dropbox-sync-runner";
+import { DropboxRowError } from "./dropbox-client";
 
 // ASSERT THE ARGUMENTS, NOT JUST THE CALL.
 //
@@ -2097,9 +2098,21 @@ describe("uploadLargeFile", () => {
     status: 200,
     body: JSON.stringify({ session_id: "sess-1" }),
   });
+  /**
+   * `upload_session/finish`, carrying the fence the archive records.
+   *
+   * `id` and `rev` are not decoration in a fixture. The retention purge deletes
+   * by id and refuses a row without one, so an upload that returned no id would
+   * file a file nothing can ever remove. The client refuses that response, and
+   * a fixture omitting them is how that refusal gets tested.
+   */
   const finished = (pathLower = "/videos/site-1/a.mp4") => ({
     status: 200,
-    body: JSON.stringify({ path_lower: pathLower }),
+    body: JSON.stringify({
+      path_lower: pathLower,
+      id: "id:aBcDeF123",
+      rev: "0123456789abcdef",
+    }),
   });
 
   beforeAll(() => {
@@ -2122,14 +2135,19 @@ describe("uploadLargeFile", () => {
     ]);
     const client = createDropboxClient(CREDS, { fetchImpl: impl });
 
-    const size = await client.uploadLargeFile(
+    const uploaded = await client.uploadLargeFile(
       "/videos/site-1/a.mp4",
       file,
       50 * 1024 * 1024,
       AbortSignal.timeout(5_000),
     );
 
-    expect(size).toBe(1024);
+    expect(uploaded.sizeBytes).toBe(1024);
+    // THE FENCE COMES BACK, and the path root with it. A file id means nothing
+    // outside the namespace it was created in, so the two are one fact.
+    expect(uploaded.id).toBe("id:aBcDeF123");
+    expect(uploaded.rev).toBe("0123456789abcdef");
+    expect(uploaded.pathRoot).toBe(EXPECTED_PATH_ROOT);
     // THE ENDPOINTS IN ORDER, as one list. A bag of "did it call append"
     // assertions passes for a client that finishes before it appends.
     expect(calls.map((c) => c.url.replace(/^https:\/\/[^/]+/, ""))).toEqual([
@@ -2163,14 +2181,14 @@ describe("uploadLargeFile", () => {
     ]);
     const client = createDropboxClient(CREDS, { fetchImpl: impl });
 
-    const size = await client.uploadLargeFile(
+    const uploaded = await client.uploadLargeFile(
       "/videos/site-1/a.mp4",
       file,
       50 * 1024 * 1024,
       AbortSignal.timeout(30_000),
     );
 
-    expect(size).toBe(source.length);
+    expect(uploaded.sizeBytes).toBe(source.length);
     const appends = calls.filter((c) => c.url.includes("append_v2"));
     expect(appends).toHaveLength(2);
     expect(
@@ -2538,7 +2556,7 @@ describe("uploadLargeFile", () => {
         1024,
         AbortSignal.timeout(5_000),
       ),
-    ).resolves.toBe(16);
+    ).resolves.toMatchObject({ sizeBytes: 16 });
   });
 
   it("refuses when the session start returns no id", async () => {
@@ -2557,5 +2575,237 @@ describe("uploadLargeFile", () => {
         AbortSignal.timeout(5_000),
       ),
     ).rejects.toThrow(/no session id/);
+  });
+});
+
+/**
+ * `upload_session/finish` must return the fence, and the client must refuse a
+ * response without one.
+ *
+ * A row recorded with no Dropbox id can never be purged: the retention pass
+ * deletes by `id:` precisely because a path is not an identity, so it excludes
+ * an unfenced row rather than falling back to the path. Accepting the upload
+ * anyway would file up to 500MB in the client's account that nothing is able to
+ * remove, for ever, and it would do it silently. Failing instead means the
+ * archive logs a failure and discards the video as it always did, which is an
+ * outcome the archive is already built to survive.
+ */
+describe("uploadLargeFile's fence", () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "dropbox-fence-test-"));
+  });
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const sessionStarted = () => ({
+    status: 200,
+    body: JSON.stringify({ session_id: "sess-1" }),
+  });
+
+  const upload = (finishBody: string) => {
+    const file = path.join(dir, `f-${Math.random()}.mp4`);
+    fs.writeFileSync(file, Buffer.alloc(64, 0x41));
+    const { impl } = fakeFetch([
+      ...beforeUpload(),
+      sessionStarted(),
+      { status: 200, body: finishBody },
+    ]);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    return client.uploadLargeFile(
+      "/videos/site-1/a.mp4",
+      file,
+      1024,
+      AbortSignal.timeout(5_000),
+    );
+  };
+
+  it.each([
+    ["no id at all", { path_lower: "/videos/site-1/a.mp4", rev: "r1" }],
+    ["no rev", { path_lower: "/videos/site-1/a.mp4", id: "id:x" }],
+    ["an empty id", { path_lower: "/videos/site-1/a.mp4", id: "", rev: "r1" }],
+    ["neither", { path_lower: "/videos/site-1/a.mp4" }],
+  ])("refuses a finish response with %s", async (_why, body) => {
+    await expect(upload(JSON.stringify(body))).rejects.toThrow(
+      /carried no file id/,
+    );
+  });
+
+  // A POSITIVE CONTROL. Without it, a client that threw on every finish would
+  // pass all four cases above.
+  it("accepts a finish response that carries both", async () => {
+    await expect(
+      upload(
+        JSON.stringify({
+          path_lower: "/videos/site-1/a.mp4",
+          id: "id:x",
+          rev: "r1",
+        }),
+      ),
+    ).resolves.toMatchObject({ id: "id:x", rev: "r1" });
+  });
+});
+
+describe("deleteFile", () => {
+  const deleted = () => ({
+    status: 200,
+    body: JSON.stringify({ metadata: { ".tag": "file", name: "a.mov" } }),
+  });
+  const refusal = (status: number, tag: string, extra: object = {}) => ({
+    status,
+    body: JSON.stringify({ error_summary: tag, error: extra }),
+  });
+
+  // The rev is a positional object field rather than a defaulted parameter,
+  // because a default fires on an explicitly passed `undefined` and the
+  // "omits the revision" case needs to pass exactly that.
+  const call = (
+    responses: Parameters<typeof fakeFetch>[0],
+    { rev }: { rev?: string } = { rev: "rev-1" },
+  ) => {
+    const { impl, calls } = fakeFetch(responses);
+    const client = createDropboxClient(CREDS, { fetchImpl: impl });
+    return {
+      calls,
+      promise: client.deleteFile("id:file7", rev, AbortSignal.timeout(5_000)),
+    };
+  };
+
+  /**
+   * BY IDENTITY, NEVER BY PATH. The recorded path is up to a year old and the
+   * client owns these folders, so a path-addressed delete can remove a file
+   * somebody else put at the same generated name. `delete_v2` is also recursive
+   * on a folder, which the same collision would reach.
+   */
+  it("addresses the file by its Dropbox id, with the revision", async () => {
+    const { calls, promise } = call([tokenOk(), accountOk(), deleted()]);
+    await expect(promise).resolves.toBe("deleted");
+
+    const del = calls.find((c) => c.url.includes("files/delete_v2"))!;
+    expect(JSON.parse(String(del.body))).toEqual({
+      path: "id:file7",
+      parent_rev: "rev-1",
+    });
+  });
+
+  it("omits the revision when there is none", async () => {
+    const { calls, promise } = call([tokenOk(), accountOk(), deleted()], {});
+    await promise;
+    const del = calls.find((c) => c.url.includes("files/delete_v2"))!;
+    expect(JSON.parse(String(del.body))).toEqual({ path: "id:file7" });
+  });
+
+  /**
+   * THE TEAM ROOT. TME is on a team plan, so a request that says nothing
+   * resolves against the member's own files. A delete without this header does
+   * not fail loudly: it answers `not_found`, which the purge treats as "already
+   * gone" and marks the row purged while the file sits untouched.
+   */
+  it("carries the path root, resolved before the delete", async () => {
+    const { calls, promise } = call([tokenOk(), accountOk(), deleted()]);
+    await promise;
+    expect(calls.map((c) => c.url.replace(/^https:\/\/[^/]+/, ""))).toEqual([
+      "/oauth2/token",
+      "/2/users/get_current_account",
+      "/2/files/delete_v2",
+    ]);
+    const del = calls.find((c) => c.url.includes("files/delete_v2"))!;
+    expect(del.headers["dropbox-api-path-root"]).toBe(EXPECTED_PATH_ROOT);
+  });
+
+  it("sends no path root on a personal account", async () => {
+    const { calls, promise } = call([
+      tokenOk(),
+      accountOk({ root: "111", home: "111" }),
+      deleted(),
+    ]);
+    await promise;
+    const del = calls.find((c) => c.url.includes("files/delete_v2"))!;
+    expect(del.headers["dropbox-api-path-root"]).toBeUndefined();
+  });
+
+  /**
+   * `DeleteArg.path` accepts a PATH just as happily as an id, so a
+   * `dropbox_id` column holding anything but an id would silently turn this
+   * into the path-addressed delete the whole feature exists to prevent. It
+   * refuses BEFORE any network call, so a bad value cannot reach Dropbox.
+   */
+  it.each([
+    ["a Dropbox path", "/Site Visit Videos/willow-4/a.mov"],
+    ["a bare id with no prefix", "aBcDeF123"],
+    ["an empty string", ""],
+    ["a path that starts with the prefix", "id:/videos/a.mov"],
+    ["a rev rather than an id", "rev:0123456789ab"],
+  ])(
+    "refuses to delete with %s, without calling Dropbox",
+    async (_why, bad) => {
+      const { impl, calls } = fakeFetch([]);
+      const client = createDropboxClient(CREDS, { fetchImpl: impl });
+      await expect(
+        client.deleteFile(bad, "rev-1", AbortSignal.timeout(5_000)),
+      ).rejects.toThrow(DropboxRowError);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("reports an absent file as already gone", async () => {
+    const { promise } = call([
+      tokenOk(),
+      accountOk(),
+      refusal(409, "path_lookup/not_found/..."),
+    ]);
+    await expect(promise).resolves.toBe("already-gone");
+  });
+
+  /**
+   * ANCHORED ON THE PARSED TAG, never a substring of the body. Dropbox echoes
+   * the rejected path back inside its error bodies, so an unanchored
+   * `raw.includes("not_found")` would read this 429 as "already gone" and mark
+   * the row purged while the file is still in the client's account. That is
+   * failing open on the one call whose success means "stop tracking this file".
+   */
+  it("does not read a body that merely MENTIONS not_found as already gone", async () => {
+    const { promise } = call([
+      tokenOk(),
+      accountOk(),
+      {
+        status: 429,
+        body: JSON.stringify({
+          error_summary: "too_many_requests/...",
+          error: { reason: "the last lookup of path_lookup/not_found failed" },
+        }),
+      },
+    ]);
+    await expect(promise).rejects.toThrow(DropboxSyncError);
+    await expect(promise).rejects.not.toThrow(DropboxRowError);
+  });
+
+  /**
+   * CLASSIFIED BY THE SHAPE OF THE TAG, not by a list of known ones. A list
+   * goes stale silently as Dropbox adds members to the error union; the shape
+   * does not. Anything under `path_lookup/` or `path_write/` is a property of
+   * the object named, so the pass may skip that row and continue. Everything
+   * else is a property of the account, so the pass stops.
+   */
+  it.each([
+    ["path_lookup/not_folder/...", 409],
+    ["path_lookup/restricted_content/...", 409],
+    ["path_lookup/malformed_path/...", 409],
+    ["path_write/conflict/file/...", 409],
+    ["path_lookup/some_tag_dropbox_adds_later/...", 409],
+  ])("treats %s as a failure of that row alone", async (tag, status) => {
+    const { promise } = call([tokenOk(), accountOk(), refusal(status, tag)]);
+    await expect(promise).rejects.toThrow(DropboxRowError);
+  });
+
+  it.each([
+    ["too_many_requests/...", 429],
+    ["too_many_write_operations/...", 409],
+    ["internal_error/...", 500],
+    ["", 503],
+  ])("treats %s as a failure of the account", async (tag, status) => {
+    const { promise } = call([tokenOk(), accountOk(), refusal(status, tag)]);
+    const err = await promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DropboxSyncError);
+    expect(err).not.toBeInstanceOf(DropboxRowError);
   });
 });

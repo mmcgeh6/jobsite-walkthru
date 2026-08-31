@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, count, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db, walkthroughArchivesTable } from "@workspace/db";
 import type { ExpiredArchive } from "./walkthrough-purge";
 
@@ -74,20 +74,33 @@ export function expiredArchiveQuery(
  * pass will ever remove these, so they are a standing leak of the client's
  * storage and want a person, not a retry.
  *
- * `db.$count` rather than a `count(*)` inside a raw template. CLAUDE.md records
- * that drizzle renders a column reference in a raw `sql` template UNQUALIFIED
- * when it is also a selected field, which silently produced a correlated
- * subquery comparing a foreign key to its own id.
+ * AN EXPLICIT SELECT RATHER THAN `db.$count`, so it can be rendered and read by
+ * a test with no database. `$count` returns a thenable rather than a query, so
+ * the statement deciding which rows are reported as permanently unreachable
+ * would have had no CI coverage at all.
+ *
+ * `count()` from drizzle rather than a raw `count(*)` template: CLAUDE.md
+ * records that a column reference inside a raw `sql` template renders
+ * UNQUALIFIED when it is also a selected field, which silently produced a
+ * correlated subquery comparing a foreign key to its own id.
  */
-export function unfencedArchiveCountQuery(cutoff: Date, pathRoot: string | null) {
-  return db.$count(
-    walkthroughArchivesTable,
-    and(
-      lt(walkthroughArchivesTable.archivedAt, cutoff),
-      isNull(walkthroughArchivesTable.purgedAt),
-      sql`(${walkthroughArchivesTable.dropboxId} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
-    ),
-  );
+export function unfencedArchiveCountQuery(
+  cutoff: Date,
+  pathRoot: string | null,
+) {
+  return db
+    .select({ value: count() })
+    .from(walkthroughArchivesTable)
+    .where(
+      and(
+        lt(walkthroughArchivesTable.archivedAt, cutoff),
+        isNull(walkthroughArchivesTable.purgedAt),
+        // EITHER condition makes a row unreachable, so this is an OR. Anded, a
+        // row with no id under the current namespace would be counted as fine
+        // here and excluded by the select above, making it invisible both ways.
+        sql`(${walkthroughArchivesTable.dropboxId} is null or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
+      ),
+    );
 }
 
 /**
@@ -152,7 +165,8 @@ export async function countUnfencedArchives(
   cutoff: Date,
   pathRoot: string | null,
 ): Promise<number> {
-  return unfencedArchiveCountQuery(cutoff, pathRoot);
+  const rows = await unfencedArchiveCountQuery(cutoff, pathRoot);
+  return rows[0]?.value ?? 0;
 }
 
 export async function markArchivePurged(

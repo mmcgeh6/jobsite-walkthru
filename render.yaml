@@ -135,6 +135,32 @@ services:
         # The boot REFUSES to arm if this and DROPBOX_ROOT_FOLDER are the same
         # folder, or if either sits inside the other: a general contractor reads
         # the reports folder and has no business receiving raw footage.
+        #
+        # CHANGING THIS STOPS RETENTION. The purge compares each archive row's
+        # recorded path against this value and, on a mismatch, deletes nothing at
+        # all and logs an error rather than skipping rows one at a time. That is
+        # deliberate: rows skipped individually would fill the pass's window for
+        # ever. If this folder is moved, the walkthroughs filed under the old one
+        # need moving with it or removing by hand.
+        sync: false
+      - key: WALKTHROUGH_PURGE_DELETE
+        # THE SWITCH FOR REMOVING ARCHIVED WALKTHROUGHS, and unset is the shipped
+        # state. This is the only setting in the product that lets the server
+        # DELETE from the client's own Dropbox account, so merging arms nothing:
+        # disarmed, the pass logs the paths it would remove and removes none of
+        # them. Set it here, to exactly the string `true`, only after reading one
+        # of those lists against the walkthroughs that should still exist.
+        #
+        # `=false` and `=0` are both truthy strings and neither arms it.
+        sync: false
+      - key: WALKTHROUGH_RETENTION_DAYS
+        # How long an archived walkthrough is kept, in days. Optional; the
+        # default is 365, which is the period the client confirmed on 2026-07-28.
+        #
+        # An armed pass refuses anything below 30 days, because `1` typed over
+        # `365` is a valid positive integer that would empty the archive within a
+        # day. A short value still rehearses, which is how this gets exercised
+        # without waiting a year.
         sync: false
       - key: DROPBOX_SYNC_EPOCH
         # THE SWITCH. The sweeper refuses to start without this, so the service
