@@ -451,6 +451,10 @@ const DROPBOX_SYNC_PUSHABLE = {
 // wrong finding is invisible when both are 1.
 let REPORT_DETAIL = {
   id: 12,
+  // Required on Report since 0.24.0. Empty here, because the ordinary report
+  // has left nothing behind; the section that measures the populated block
+  // supplies its own and puts this back afterwards.
+  abandoned_copies: [],
   project_id: 1,
   project_name: "Perry's - Cypress Wood",
   walkthrough_date: "July 14, 2026",
@@ -2542,11 +2546,40 @@ check(
       : "(not found)",
   );
 
+  // THE INVERSE OF WHAT THIS ASSERTED BEFORE API 0.24.0, when a delivered
+  // report had the control switched off. The server accepts the move now and
+  // records the copy left behind, so an offered control is the correct state
+  // and a disabled one would be the defect.
   check(
-    "a delivered report refuses the move, and says so on screen",
-    (await openMove.isDisabled()) &&
-      (await page.getByText(/cannot be re-filed yet/i).isVisible()),
+    "a delivered report is offered the move rather than refused",
+    await openMove.isEnabled(),
   );
+
+  // THE WARNING, ON THE STEP THAT PRECEDES THE TAP. It is the informed half of
+  // an operation nothing can undo, and it is the reason the control may be
+  // offered at all. A browser is the only place to check it is actually
+  // reachable: a jsdom test can find text in a tree that is scrolled off a
+  // 390px screen or clipped by a parent.
+  await openMove.click();
+  await page.getByRole("combobox").click();
+  await page.getByRole("option").first().click();
+  await page.getByRole("button", { name: /review move/i }).click();
+  const staysWarning = page.getByText(/stays in the old jobsite's folder/i);
+  check(
+    "the confirm step says the delivered copy stays behind",
+    await staysWarning.isVisible(),
+  );
+  const warnBox = await staysWarning.boundingBox();
+  check(
+    "and that warning fits the screen rather than running off it",
+    Boolean(
+      warnBox && warnBox.x >= 0 && warnBox.x + warnBox.width <= VIEWPORT.width,
+    ),
+    warnBox
+      ? `(${warnBox.width.toFixed(0)} wide at x=${warnBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
 
   // Now the undelivered half.
   const deliveredSync = REPORT_DETAIL.dropbox_sync;
@@ -2604,9 +2637,64 @@ check(
     )),
   );
 
+  // ---- the copies left behind, which is the widest text this panel can hold.
+  //
+  // A Dropbox path is a slug with NO SPACES, so word-boundary wrapping finds
+  // nowhere to break it and the PAGE scrolls sideways instead of the path
+  // wrapping inside its own block. That is invisible to jsdom, which has no
+  // layout, and it is the exact failure `break-all` rather than `break-words`
+  // exists to prevent here. Measured against a deliberately long jobsite name,
+  // because the realistic ones are short enough to pass by accident.
+  const withoutAbandoned = REPORT_DETAIL.abandoned_copies;
+  REPORT_DETAIL = {
+    ...REPORT_DETAIL,
+    dropbox_sync: deliveredSync,
+    abandoned_copies: [
+      {
+        path: "perrys-cypress-wood-north-approach-staging-yard-1/perrys-cypress-wood-north-approach-staging-yard-report-12.pdf",
+        delivered_at: "2026-08-20T10:00:00.000Z",
+        abandoned_at: "2026-08-29T10:00:00.000Z",
+      },
+    ],
+  };
+  await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
+
+  const abandonedPath = page.getByText(/perrys-cypress-wood-north-approach/i);
+  check(
+    "a copy left in another jobsite's folder is named on the panel",
+    await abandonedPath.isVisible(),
+  );
+  const pathBox = await abandonedPath.boundingBox();
+  check(
+    "the abandoned path wraps inside its block rather than off the screen",
+    Boolean(
+      pathBox && pathBox.x >= 0 && pathBox.x + pathBox.width <= VIEWPORT.width,
+    ),
+    pathBox
+      ? `(${pathBox.width.toFixed(0)} wide at x=${pathBox.x.toFixed(0)})`
+      : "(not found)",
+  );
+  check(
+    "and the panel with it does not push the page sideways",
+    !(await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    )),
+  );
+  // The heading says what to DO, not only what happened. The only resolution is
+  // a person deleting the file in Dropbox, so a block that reported the problem
+  // without naming who can fix it would be a warning nobody can action.
+  check(
+    "the block says this app cannot remove it and a person can",
+    await page.getByText(/you can, from Dropbox/i).isVisible(),
+  );
+
   // Put the fixture back, or every section after this one measures a report
   // whose delivery state this one invented.
-  REPORT_DETAIL = { ...REPORT_DETAIL, dropbox_sync: deliveredSync };
+  REPORT_DETAIL = {
+    ...REPORT_DETAIL,
+    dropbox_sync: deliveredSync,
+    abandoned_copies: withoutAbandoned,
+  };
   await page.goto(`${base}/reports/12`, { waitUntil: "networkidle" });
 }
 
