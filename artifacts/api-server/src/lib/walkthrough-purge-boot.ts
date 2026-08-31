@@ -1,6 +1,8 @@
 import {
   PURGE_INTERVAL_MS,
+  purgeArmed,
   purgeExpiredWalkthroughs,
+  retentionDays,
   walkthroughPurger,
   type PurgeResult,
 } from "./walkthrough-purge";
@@ -57,6 +59,62 @@ export interface WalkthroughPurgeBootDeps {
   run?: (env?: NodeJS.ProcessEnv) => Promise<PurgeResult>;
   setIntervalFn?: typeof setInterval;
   log?: Pick<typeof logger, "info" | "warn" | "error">;
+  env?: NodeJS.ProcessEnv;
+  /** What the pass would find configured. Injected so the boot line is testable. */
+  readState?: () => {
+    videoFolder: string | null;
+    hasPurger: boolean;
+  };
+}
+
+/**
+ * Say, once, whether retention is running and what it will do.
+ *
+ * ADDED AFTER READING A REAL BOOT LOG. Every other subsystem announces itself
+ * there: Sentry, ffmpeg, the Dropbox delivery sweeper ("is ON", with the root
+ * folder), the archiver ("is off", with the reason), the reclaimer's disk
+ * gauge. This one printed nothing at all, so an operator could not tell whether
+ * it had started, was disarmed, or had thrown on the way up. Silence that is
+ * indistinguishable from health is the failure this repository keeps writing
+ * up, and a pass that deletes from the client's account is the worst place for
+ * it.
+ *
+ * WARN for both configured states, matching `startDropboxSync` and
+ * `startWalkthroughArchive`, so the line survives a production log level:
+ * "will anything be removed from the client's Dropbox, and from where" is what
+ * somebody reads first. INFO for the unconfigured one, which is the shipped
+ * default and means nobody has switched this on rather than anything being
+ * wrong.
+ */
+export function announceState(
+  log: Pick<typeof logger, "info" | "warn" | "error">,
+  state: { videoFolder: string | null; hasPurger: boolean },
+  env: NodeJS.ProcessEnv,
+): void {
+  if (state.videoFolder === null || !state.hasPurger) {
+    log.info(
+      {
+        reason:
+          "DROPBOX_VIDEO_FOLDER is not set, so nothing is archived to purge",
+      },
+      "walkthrough retention is off",
+    );
+    return;
+  }
+
+  const days = retentionDays(env);
+  if (!purgeArmed(env)) {
+    log.warn(
+      { videoFolder: state.videoFolder, retentionDays: days },
+      "walkthrough retention is REHEARSING: it will name walkthroughs past their retention and remove none of them. Set WALKTHROUGH_PURGE_DELETE=true to arm it",
+    );
+    return;
+  }
+
+  log.warn(
+    { videoFolder: state.videoFolder, retentionDays: days },
+    "walkthrough retention is ARMED: walkthroughs past their retention will be REMOVED from the client's Dropbox",
+  );
 }
 
 /**
@@ -98,6 +156,15 @@ export function startWalkthroughPurge(
   const run = deps.run ?? runWalkthroughPurge;
   const schedule = deps.setIntervalFn ?? setInterval;
   const log = deps.log ?? logger;
+  const env = deps.env ?? process.env;
+  const readState =
+    deps.readState ??
+    (() => ({
+      videoFolder: walkthroughArchiveDestination()?.videoFolder ?? null,
+      hasPurger: walkthroughPurger() !== null,
+    }));
+
+  announceState(log, readState(), env);
 
   let inFlight = false;
 
