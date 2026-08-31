@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  countUnfencedArchives,
   expiredArchiveQuery,
+  markArchivePurged,
   markPurgedQuery,
   unfencedArchiveCountQuery,
 } from "./walkthrough-purge-store";
@@ -162,5 +164,79 @@ describe("markPurgedQuery", () => {
   it("writes the timestamp it was given", () => {
     const { params } = sqlOf(markPurgedQuery(row, CUTOFF));
     expect(params).toContain(CUTOFF_PARAM);
+  });
+});
+
+/**
+ * The adapters that turn a statement's rows into the answer the pass acts on.
+ *
+ * THESE EXIST BECAUSE A BATTERY FOUND THEM UNCOVERED. `markArchivePurged` was
+ * reached by no test at all: replacing `stamped.length === 1` with `return true`
+ * passed all 250 tests, because the SQL either side was pinned and the wire
+ * between them was not.
+ *
+ * The trap worth naming is the test that looked like coverage. "returns the
+ * rows it changed" above asserts the statement EMITS `returning`; it cannot say
+ * whether anybody reads the result, and its docblock claims the row count is
+ * read. A docblock naming a defect is not a test for it.
+ *
+ * Both directions, every time. A one-row-only test is killed by nothing: the
+ * zero-row case is the whole point, because zero rows means a file was deleted
+ * from the client's Dropbox and no row records it.
+ */
+describe("the row-count adapters", () => {
+  describe("markArchivePurged", () => {
+    it("reports a stamped row", async () => {
+      await expect(
+        markArchivePurged(row, CUTOFF, async () => [{ id: 7 }]),
+      ).resolves.toBe(true);
+    });
+
+    // THE LOAD-BEARING ONE. False is what raises `lostMarks`, which is the last
+    // alarm before a deletion nothing records.
+    it("reports a row that was not stamped", async () => {
+      await expect(
+        markArchivePurged(row, CUTOFF, async () => []),
+      ).resolves.toBe(false);
+    });
+
+    it("passes the row and the timestamp straight through", async () => {
+      const seen: unknown[] = [];
+      await markArchivePurged(row, CUTOFF, async (r, at) => {
+        seen.push(r, at);
+        return [{ id: 7 }];
+      });
+      expect(seen).toEqual([row, CUTOFF]);
+    });
+  });
+
+  describe("countUnfencedArchives", () => {
+    it("reads the count the statement returned", async () => {
+      await expect(
+        countUnfencedArchives(CUTOFF, ROOT, async () => [{ value: 4 }]),
+      ).resolves.toBe(4);
+    });
+
+    // Zero is a real answer and must not be confused with an absent row.
+    it("reads a count of zero as zero", async () => {
+      await expect(
+        countUnfencedArchives(CUTOFF, ROOT, async () => [{ value: 0 }]),
+      ).resolves.toBe(0);
+    });
+
+    it("treats an empty result as zero rather than throwing", async () => {
+      await expect(
+        countUnfencedArchives(CUTOFF, ROOT, async () => []),
+      ).resolves.toBe(0);
+    });
+
+    it("passes the cutoff and the namespace straight through", async () => {
+      const seen: unknown[] = [];
+      await countUnfencedArchives(CUTOFF, ROOT, async (c, r) => {
+        seen.push(c, r);
+        return [{ value: 0 }];
+      });
+      expect(seen).toEqual([CUTOFF, ROOT]);
+    });
   });
 });

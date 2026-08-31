@@ -161,18 +161,46 @@ export async function selectExpiredArchives(
   });
 }
 
+/**
+ * THE QUERY IS INJECTABLE, and only these two adapters have that seam.
+ *
+ * It is here because a mutation battery found the hole it closes: replacing
+ * `stamped.length === 1` below with `return true` passed all 250 tests. The SQL
+ * either side of it is pinned, the pass's use of the boolean is pinned, and the
+ * wire between them was not, because reaching this line needs a database and CI
+ * has none.
+ *
+ * What that mutant costs in production is the last alarm before an unrecorded
+ * deletion: the pass removes a file from the client's Dropbox, the stamp matches
+ * zero rows because the row changed underneath it, and `lostMarks` stays zero,
+ * so nothing is logged. The row is re-read every tick, answers already-gone, and
+ * fails to stamp again, silently, for ever.
+ *
+ * The seam is deliberately narrow: a default parameter, used by nothing in the
+ * product, so the wiring a caller gets is the real query.
+ */
+type MarkQuery = (row: ExpiredArchive, at: Date) => Promise<{ id: number }[]>;
+type CountQuery = (
+  cutoff: Date,
+  pathRoot: string | null,
+) => Promise<{ value: number }[]>;
+
 export async function countUnfencedArchives(
   cutoff: Date,
   pathRoot: string | null,
+  run: CountQuery = unfencedArchiveCountQuery,
 ): Promise<number> {
-  const rows = await unfencedArchiveCountQuery(cutoff, pathRoot);
+  const rows = await run(cutoff, pathRoot);
   return rows[0]?.value ?? 0;
 }
 
 export async function markArchivePurged(
   row: ExpiredArchive,
   at: Date,
+  run: MarkQuery = markPurgedQuery,
 ): Promise<boolean> {
-  const stamped = await markPurgedQuery(row, at);
+  const stamped = await run(row, at);
+  // EXACTLY ONE. `id` is the primary key so two is impossible, and writing it
+  // as `>= 1` would make a statement that had lost its fence read as success.
   return stamped.length === 1;
 }

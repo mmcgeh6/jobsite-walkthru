@@ -38,19 +38,41 @@ function messages(fn: ReturnType<typeof vi.fn>): string[] {
 
 describe("startWalkthroughPurge", () => {
   /**
-   * NO PASS AT BOOT, and this is the one place it deliberately differs from
-   * `startOrphanSweep`, which runs one immediately. A deploy-heavy afternoon
-   * would otherwise run this against the client's account several times an
-   * hour, for a population that changes once a year.
+   * ONE PASS AT BOOT, matching the other sweepers. It is what makes the
+   * disarmed rehearsal reachable: nothing else in the product can trigger a
+   * pass, so without this, reading the list of what WOULD be deleted means
+   * waiting out a six hour interval.
    */
-  it("schedules a pass without running one", () => {
+  it("schedules a pass and runs one immediately", () => {
     const timer = fakeTimer();
     const run = vi.fn(async () => result());
     startWalkthroughPurge({ run, setIntervalFn: timer.setIntervalFn });
 
-    expect(run).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
     expect(timer.calls).toHaveLength(1);
     expect(timer.calls[0]!.ms).toBe(PURGE_INTERVAL_MS);
+  });
+
+  /**
+   * The timer is scheduled BEFORE the boot pass runs, so a pass that throws on
+   * its way out cannot leave the service with retention never scheduled at all.
+   * Asserted by order, because both happening is true either way round.
+   */
+  it("schedules the timer before it runs the boot pass", () => {
+    const order: string[] = [];
+    const setIntervalFn = ((fn: () => void, _ms: number) => {
+      order.push("scheduled");
+      void fn;
+      return { unref: () => {} } as unknown as NodeJS.Timeout;
+    }) as unknown as typeof setInterval;
+    startWalkthroughPurge({
+      run: async () => {
+        order.push("ran");
+        return result();
+      },
+      setIntervalFn,
+    });
+    expect(order).toEqual(["scheduled", "ran"]);
   });
 
   // So a pending tick cannot hold a shutdown open.
@@ -82,8 +104,10 @@ describe("startWalkthroughPurge", () => {
     const log = spyLog();
     startWalkthroughPurge({ run, setIntervalFn: timer.setIntervalFn, log });
 
+    // The boot pass has already taken the latch and is still held open, so the
+    // first tick below is the one that must be skipped.
+    expect(run).toHaveBeenCalledTimes(1);
     const tick = timer.calls[0]!.fn;
-    tick();
     tick();
     expect(run).toHaveBeenCalledTimes(1);
     expect(messages(log.warn).join(" ")).toContain("skipping a tick");
@@ -115,11 +139,11 @@ describe("startWalkthroughPurge", () => {
     const log = spyLog();
     startWalkthroughPurge({ run, setIntervalFn: timer.setIntervalFn, log });
 
-    const tick = timer.calls[0]!.fn;
-    tick();
+    // The boot pass is the one that rejects.
     await new Promise((resolve) => setImmediate(resolve));
 
     expect(log.error).toHaveBeenCalled();
+    const tick = timer.calls[0]!.fn;
     tick();
     expect(run).toHaveBeenCalledTimes(2);
   });

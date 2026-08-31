@@ -67,11 +67,22 @@ export interface WalkthroughPurgeBootDeps {
  * it is skipped. Retention that only runs when the database was healthy at boot
  * stops exactly when something is already wrong.
  *
- * NO PASS AT BOOT, and this is the one place it deliberately differs from
- * `startOrphanSweep`, which runs one immediately. That is right for reclaiming
- * a disk, where a restart is often the response to it being full. It is wrong
- * here: the population changes once a year, and a deploy-heavy afternoon would
- * otherwise run this against the client's account several times an hour.
+ * ONE PASS AT BOOT, the same shape as `startOrphanSweep` and `startStripSweep`.
+ *
+ * An earlier version of this deliberately did NOT, arguing that a deploy-heavy
+ * afternoon would run it against the client's account several times an hour.
+ * That argument was thin and it cost the thing this feature is safest for. An
+ * armed pass only ever removes walkthroughs already past their retention, so
+ * running at 10:00 rather than at 14:00 is the same set of files and the same
+ * outcome; the population is on the order of a hundred rows a year, so the API
+ * spend is noise either way.
+ *
+ * What it bought was six hours between a deploy and any evidence. The disarmed
+ * rehearsal is the whole safety mechanism here, and it was unreachable on
+ * demand: nothing in the product can trigger a pass, so reading the list of
+ * what WOULD be deleted meant waiting out the interval. A rehearsal an operator
+ * cannot run is not much of a rehearsal, and the card asks in as many words for
+ * this to be exercisable without waiting.
  *
  * Synchronous and cheap: it starts a timer and touches nothing, so the health
  * check never waits on it. The timer is `unref`'d so it cannot hold a shutdown
@@ -110,6 +121,9 @@ export function startWalkthroughPurge(
 
   const timer = schedule(once, PURGE_INTERVAL_MS);
   timer.unref?.();
+  // AFTER the timer is scheduled, so a pass that somehow throws synchronously
+  // cannot leave the service with no retention at all.
+  once();
 }
 
 /**
