@@ -6,6 +6,15 @@
 -- and reads nothing here, and the new image treats an empty table as "nothing
 -- abandoned", which is what an empty table means.
 --
+-- WHAT THE CHANGEOVER STILL DOES NOT COVER, said out loud rather than claimed
+-- away: while the old image is still serving, it cannot write to this table, so
+-- an orphan it creates goes unrecorded. That window introduces nothing new,
+-- which is the part worth knowing. The old image REFUSES to re-file a delivered
+-- report at all, so the case this table is named for cannot arise from it; the
+-- lease-expiry orphan it can still produce was equally unrecorded before this
+-- migration existed. The window makes the fix arrive late, not the defect
+-- arrive early.
+--
 -- Rollback: `DROP TABLE report_abandoned_deliveries;`. Safe because no other
 -- table references it and nothing outside the new image reads it. It destroys
 -- the record of which files were stranded, which is the same thing that

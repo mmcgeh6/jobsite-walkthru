@@ -47,7 +47,7 @@ const REFUSAL_COPY: Record<string, string> = {
     "This report's last delivery failed and it is waiting to try again. " +
     "Nothing changed. Re-file it once the delivery has settled.",
   delivery_in_progress:
-    "A delivery is working on this report right now. Nothing changed. Try again in a few minutes.",
+    "This report's delivery is busy or waiting to retry. Nothing changed. Try again in a few minutes.",
   moved_meanwhile:
     "Somebody else re-filed this report while you were looking at it. Refresh to see where it is now.",
 };

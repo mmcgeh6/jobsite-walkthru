@@ -713,6 +713,27 @@ async function buildReportResponse(reportId: number) {
       // that IS the current delivery, which is what stops the panel telling a
       // PM to go and delete the document the contractor is meant to have.
       //
+      // COMPARED AGAINST THE PLANNED PATH, NOT ONLY A DELIVERED ONE, and this
+      // is the one place two reviewers wanted opposite things, so the reason is
+      // written down rather than chosen.
+      //
+      // `dropbox_path` is frozen when the path is COMPUTED, before the upload,
+      // so this exclusion starts applying the moment the sweeper decides to
+      // send this report there again, not when it arrives. One reviewer called
+      // that a hole: if the upload then fails for good, a stale file sits at
+      // that path and is no longer listed.
+      //
+      // It is not a hole, because that file is not abandoned. It is the OLD
+      // CONTENT AT THE REPORT'S CURRENT DESTINATION, which is what
+      // `has_stale_copy` and the `retrying`/`failing` states already describe,
+      // and the sweeper is going to overwrite it. Listing it here would print
+      // "this app cannot remove it, you can" beside the only copy the
+      // contractor has, and a PM acting on that deletes the live document. The
+      // other reviewer called THAT critical, and between "a stale file is
+      // described by the delivery state instead of this list" and "the product
+      // tells somebody to delete the contractor's report", only one is
+      // recoverable.
+      //
       // `IS DISTINCT FROM` rather than `<>`, because the live path is null for
       // most of a report's life and `<> null` is null, which would filter out
       // every row for exactly the reports that have nothing delivered.
@@ -1191,9 +1212,24 @@ const MOVE_REFUSALS: Record<
     status: 409,
     error: "This report is already filed under that jobsite.",
   },
+  // ONE-WAY, and the copy says only what the test proves.
+  //
+  // `retry_after > now + one lease` PROVES a backoff, because `claim` can never
+  // set the column further out than one lease. The inverse proves nothing: a
+  // backoff inside its last five minutes is indistinguishable from a live
+  // lease, and the first permanent-failure backoff is exactly five minutes, so
+  // it lands in this branch rather than the proven one.
+  //
+  // So this reason means "busy or waiting", and the wording had to lose the
+  // minute it used to promise. An earlier version of this change kept "try
+  // again in a minute" here on the argument that the backoff had been split
+  // out; that argument is only half true, and half of a refusal being wrong by
+  // up to half an hour is the same lie in a smaller box.
   delivery_in_progress: {
     status: 409,
-    error: "A delivery is working on this report. Try again in a minute.",
+    error:
+      "This report's delivery is busy or waiting to retry. " +
+      "Try again in a few minutes.",
   },
   // A SECOND REASON RATHER THAN A SECOND USE OF THE ONE ABOVE, because the two
   // waits differ by up to half an hour and the sentence has to be true.
@@ -1661,6 +1697,22 @@ router.delete(
             .from(findingsTable)
             .where(eq(findingsTable.reportId, reportId));
 
+          // READ BEFORE THE CASCADE DESTROYS THEM, for exactly the reason the
+          // screenshot paths above are read here: these live ONLY in rows this
+          // transaction is about to delete, and unlike the screenshots the
+          // files they name are in the CLIENT's Dropbox, where nothing in this
+          // system can reach them.
+          //
+          // So the cascade is a decision to stop tracking files that still
+          // exist. That trade is deliberate and the schema argues it: a row
+          // pointing at a report nobody can open is worse than no row. What
+          // would not be defensible is losing the paths entirely, and the audit
+          // line below is what keeps them findable.
+          const abandonedPaths = await tx
+            .select({ dropboxPath: reportAbandonedDeliveriesTable.dropboxPath })
+            .from(reportAbandonedDeliveriesTable)
+            .where(eq(reportAbandonedDeliveriesTable.reportId, reportId));
+
           // TWO. The delete carries the revision guard in its own WHERE clause
           // rather than reading the row and comparing, the way every other
           // write in this API does it. A read-then-delete has a window.
@@ -1689,6 +1741,7 @@ router.delete(
           return {
             deleted,
             screenshotPaths: findings.map((f) => f.screenshotPath),
+            abandonedDropboxPaths: abandonedPaths.map((a) => a.dropboxPath),
           };
         })
         .catch((err: unknown) => {
@@ -1740,6 +1793,12 @@ router.delete(
           // thing left that can find the orphaned files on the volume.
           pdfPath: outcome.deleted.pdfPath,
           screenshotPaths: outcome.screenshotPaths,
+          // Files in the CLIENT's Dropbox that this report had already left
+          // behind in a previous jobsite's folder. The cascade just removed the
+          // only rows naming them, and nothing here can delete the files, so
+          // this line is what a person would go back to if they ever came to
+          // tidy that folder up.
+          abandonedDropboxPaths: outcome.abandonedDropboxPaths,
         },
         "deleted a report",
       );

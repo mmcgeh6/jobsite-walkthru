@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   db,
   reportDropboxSyncsTable,
@@ -347,6 +347,29 @@ export interface DropboxSyncStore {
     syncedRevision: number,
     syncedLayoutVersion: string | null,
     syncedProjectName: string | null,
+    /**
+     * The path these bytes were actually uploaded to, and a FENCE rather than a
+     * value to store.
+     *
+     * Without it this statement matches on `report_id` alone, which does not
+     * prove the row it finds is the row this attempt claimed. The re-filing
+     * route deletes that row, and `markReportsBehind` recreates a pristine one
+     * on the next tick, within thirty seconds. A worker whose lease expired
+     * mid-render then updates the REPLACEMENT row and reports success, so the
+     * new jobsite's row is stamped delivered while the bytes went to the old
+     * jobsite's folder.
+     *
+     * Worst where it is hardest to see: if the two jobsites share a name, which
+     * this product supports and documents, the revision, renderer and
+     * jobsite-name axes all agree afterwards, so nothing marks the report
+     * behind and the new folder may never receive it at all.
+     *
+     * A pristine row carries a null `dropbox_path` and a row re-planned for
+     * another jobsite carries a different one, so requiring the path this
+     * attempt uploaded to makes both match zero rows and fall into the
+     * abandoned-copy branch, which is the truthful outcome.
+     */
+    dropboxPath: string,
   ): Promise<boolean>;
   /**
    * Record a file left behind in a folder this report has left.
@@ -777,6 +800,7 @@ async function recordSuccess(
   syncedRevision: number,
   syncedLayoutVersion: string | null,
   syncedProjectName: string | null,
+  dropboxPath: string,
 ): Promise<boolean> {
   // THE DECLINE STAMP MOVES WITH EVERY DELIVERY, in one of two directions, and
   // the caller does not choose. Delivered bytes drawn by this build's own
@@ -838,7 +862,15 @@ async function recordSuccess(
       lastError: null,
       updatedAt: new Date(),
     })
-    .where(eq(reportDropboxSyncsTable.reportId, reportId))
+    .where(
+      and(
+        eq(reportDropboxSyncsTable.reportId, reportId),
+        // THE FENCE. See the interface docblock: `report_id` alone does not
+        // prove this is the row the attempt claimed, and the row can be
+        // deleted and recreated inside one lease.
+        eq(reportDropboxSyncsTable.dropboxPath, dropboxPath),
+      ),
+    )
     // THE ROW COUNT IS READ, and that is the whole reason this returns
     // anything. `returning` rather than `rowCount` so the answer comes from
     // rows this statement can name, the same way the move route's guarded

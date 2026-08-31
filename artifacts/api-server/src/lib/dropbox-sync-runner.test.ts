@@ -610,6 +610,11 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      // REPORT 2's path, and the fifth argument is now part of what this test
+      // proves rather than noise: it fences the update, so a runner that
+      // claimed 2 and uploaded 1's path would stamp nothing and record an
+      // orphan instead of marking the wrong report delivered.
+      "willow-bend-4/willow-bend-report-2.pdf",
     );
   });
 
@@ -758,6 +763,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
     // Success is recorded only after the bytes are gone. Reversed, a report
     // whose upload throws is written as synced, so `synced_revision <>
@@ -815,6 +821,34 @@ describe("runDropboxSyncTick", () => {
         String(msg).includes("pushed a report PDF to Dropbox"),
       ),
     ).toBe(false);
+  });
+
+  it("fences the success on the path it uploaded, not just the report id", async () => {
+    // THE STALE-WORKER RACE, and it is the reason `recordSuccess` takes a path
+    // at all. Sequence: this worker's lease expires mid-render; the re-filing
+    // route deletes the delivery row; `markReportsBehind` recreates a pristine
+    // one within thirty seconds; this worker's upload finally lands.
+    //
+    // Matching on `report_id` alone finds that replacement row and stamps it
+    // delivered, so the NEW jobsite's row claims to hold a file that went to
+    // the OLD jobsite's folder. Where the two jobsites share a name, which this
+    // product supports, the revision, renderer and name axes then all agree and
+    // nothing ever marks it behind again: the new folder never receives the
+    // report.
+    //
+    // Asserted through the ARGUMENT rather than by simulating the race, because
+    // the store is a fake here. The fence's SQL is executed against a real
+    // engine in the manual PGlite gate, section 19.
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    const call = h.store.recordSuccess.mock.calls.at(-1);
+    // The RELATIVE path, the form the column is frozen in. Passing the joined
+    // absolute path would match zero rows on every ordinary delivery, so every
+    // successful upload would be recorded as an orphan.
+    expect(call?.[4]).toBe("willow-bend-4/willow-bend-report-7.pdf");
+    expect(call?.[4]).not.toContain(ROOT);
   });
 
   it("still logs success, and records nothing abandoned, on the ordinary path", async () => {
@@ -964,6 +998,7 @@ describe("runDropboxSyncTick", () => {
       4,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
@@ -1352,6 +1387,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       "Willow Bend East",
+      "willow-bend-east-4/willow-bend-east-report-7.pdf",
     );
   });
 
@@ -1373,6 +1409,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
@@ -1420,6 +1457,7 @@ describe("runDropboxSyncTick", () => {
       3,
       null,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 

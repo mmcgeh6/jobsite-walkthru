@@ -2032,6 +2032,10 @@ async function syncOne(
       pdfRevision,
       stored?.pdfLayoutVersion ?? null,
       stored?.pdfProjectName ?? null,
+      // The RELATIVE path, which is the form the column is frozen in, and the
+      // same value recorded as abandoned below. It fences the update: see the
+      // store's docblock for the stale-worker race it closes.
+      relativePath,
     );
     // A landed write, so it clears the un-recorded-failure counter for the same
     // reason `recordFailure` does. See `noteRowAcceptedAWrite`.

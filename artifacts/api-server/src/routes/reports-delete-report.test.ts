@@ -213,6 +213,14 @@ vi.mock("@workspace/db", async () => {
     usersTable: fakeTable("users", ["id", "name"]),
     projectsTable: fakeTable("projects", ["id", "name"]),
     reportDropboxSyncsTable: fakeTable("report_dropbox_syncs", ["reportId"]),
+    // Read INSIDE the delete transaction, before the cascade removes the rows.
+    // Columns only: what the audit line does with them is asserted below, and
+    // the cascade itself is executed in the PGlite gate rather than invented
+    // here.
+    reportAbandonedDeliveriesTable: fakeTable("report_abandoned_deliveries", [
+      "reportId",
+      "dropboxPath",
+    ]),
     MAX_PERMANENT_SYNC_FAILURES: schema.MAX_PERMANENT_SYNC_FAILURES,
     SYNC_FAILURES_BEFORE_NOT_RECOVERING:
       schema.SYNC_FAILURES_BEFORE_NOT_RECOVERING,
@@ -298,6 +306,7 @@ describe("DELETE /:reportId", () => {
 
     queryResults = [
       [{ screenshotPath: shot }], // the paths, read before the delete
+      [], // the abandoned Dropbox paths, read before the cascade drops them
       [], // nothing else references the directory
     ];
     returningResults = [deletedRow(pdf)];
@@ -311,7 +320,7 @@ describe("DELETE /:reportId", () => {
   });
 
   it("guards the delete on BOTH the id and the revision, in the WHERE", async () => {
-    queryResults = [[], []];
+    queryResults = [[], [], []];
     returningResults = [deletedRow(null)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -328,7 +337,7 @@ describe("DELETE /:reportId", () => {
   });
 
   it("reads the screenshot paths before the delete, inside the transaction", async () => {
-    queryResults = [[], []];
+    queryResults = [[], [], []];
     returningResults = [deletedRow(null)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -361,7 +370,7 @@ describe("DELETE /:reportId", () => {
       atCommit = { pdf: fs.existsSync(pdf), shot: fs.existsSync(shot) };
     };
 
-    queryResults = [[{ screenshotPath: shot }]];
+    queryResults = [[{ screenshotPath: shot }], []];
     returningResults = [deletedRow(pdf)];
 
     const res = await request(app).delete("/5").send({ expected_revision: 3 });
@@ -378,7 +387,7 @@ describe("DELETE /:reportId", () => {
   });
 
   it("scopes the screenshot read to the report being deleted", async () => {
-    queryResults = [[], []];
+    queryResults = [[], [], []];
     returningResults = [deletedRow(null)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -394,7 +403,7 @@ describe("the audit trail, which is the only record the report existed", () => {
       path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
     );
 
-    queryResults = [[{ screenshotPath: shot }]];
+    queryResults = [[{ screenshotPath: shot }], []];
     returningResults = [deletedRow(pdf)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -420,7 +429,7 @@ describe("the audit trail, which is the only record the report existed", () => {
   it("names the paths it refused, so a guard firing does not read as a clean sweep", async () => {
     const outside = writeFile(path.join(tempDataDir, "not-ours.pdf"));
 
-    queryResults = [[]];
+    queryResults = [[], []];
     returningResults = [deletedRow(outside)];
 
     await request(app).delete("/5").send({ expected_revision: 3 });
@@ -443,9 +452,14 @@ describe("the audit trail, which is the only record the report existed", () => {
     const shot = writeFile(
       path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
     );
-    queryResults = [[{ screenshotPath: shot }]];
+    queryResults = [[{ screenshotPath: shot }], [], []];
     returningResults = [deletedRow(null)];
-    throwOnQuery = 1; // the first post-commit reference query
+    // INDEX 2, not 1. Index 0 is the screenshot paths and index 1 is the
+    // abandoned Dropbox paths, both read inside the transaction; the sweep's
+    // first question comes after the commit. Pointing this at 1 would make the
+    // TRANSACTION throw, so the delete would roll back and this test would be
+    // measuring a refusal rather than a committed delete with a failed sweep.
+    throwOnQuery = 2; // the first post-commit reference query
 
     const res = await request(app).delete("/5").send({ expected_revision: 3 });
 
@@ -480,7 +494,7 @@ describe("when the guarded delete matches nothing", () => {
       path.join(SCREENSHOTS_DIR, "report_uuid-5", "f1.jpg"),
     );
 
-    queryResults = [[{ screenshotPath: shot }]];
+    queryResults = [[{ screenshotPath: shot }], []];
     returningResults = [[]];
 
     await request(app).delete("/5").send({ expected_revision: 1 });
@@ -505,7 +519,7 @@ describe("when the guarded delete matches nothing", () => {
 
 describe("the client's Dropbox", () => {
   it("is never touched by a delete", async () => {
-    queryResults = [[], []];
+    queryResults = [[], [], []];
     returningResults = [deletedRow(null)];
 
     const res = await request(app).delete("/5").send({ expected_revision: 3 });
@@ -540,7 +554,7 @@ describe("artifacts that cannot be removed", () => {
     // about an irreversible action.
     const outside = writeFile(path.join(tempDataDir, "not-ours.pdf"));
 
-    queryResults = [[], []];
+    queryResults = [[], [], []];
     returningResults = [deletedRow(outside)];
 
     const res = await request(app).delete("/5").send({ expected_revision: 3 });
@@ -560,6 +574,7 @@ describe("artifacts that cannot be removed", () => {
     // else's". Only the last one answers yes.
     queryResults = [
       [{ screenshotPath: mine }], // the paths, read before the delete
+      [], // the abandoned Dropbox paths, read before the cascade drops them
       [], // no other finding points at mine.jpg
       [], // no other report has it as its pdf_path
       [{ id: 77 }], // but a surviving finding IS inside the directory

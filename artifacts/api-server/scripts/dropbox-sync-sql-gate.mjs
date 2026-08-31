@@ -4085,23 +4085,49 @@ section(
   // A mutant returning a constant true survived every unit test, because the
   // runner tests mock the store. Only a real engine can say whether the UPDATE
   // reports what it actually touched.
-  const updateSynced = async (id) =>
+  const updateSynced = async (id, path) =>
     (
       await q(
         `UPDATE report_dropbox_syncs SET synced_at = ${DB_NOW}, updated_at = ${DB_NOW}
-          WHERE report_id = $1 RETURNING report_id`,
-        [id],
+          WHERE report_id = $1 AND dropbox_path = $2 RETURNING report_id`,
+        [id, path],
       )
     ).rows.length;
+  await q(
+    `UPDATE report_dropbox_syncs SET dropbox_path = $2 WHERE report_id = $1`,
+    [reportX, PATH_A],
+  );
   check(
-    "recording a success against a live row reports one row",
-    (await updateSynced(reportX)) === 1,
+    "recording a success against a live row at that path reports one row",
+    (await updateSynced(reportX, PATH_A)) === 1,
     "reported a row count other than 1",
+  );
+  // THE FENCE. A pristine row recreated by `markReportsBehind` carries a NULL
+  // path, and a row re-planned for another jobsite carries a different one.
+  // Both must miss, or a worker whose lease expired stamps the replacement row
+  // as delivered while its bytes went to the previous jobsite's folder.
+  await q(
+    `UPDATE report_dropbox_syncs SET dropbox_path = NULL WHERE report_id = $1`,
+    [reportX],
+  );
+  check(
+    "a success fenced on its path misses a row whose path was reset to NULL",
+    (await updateSynced(reportX, PATH_A)) === 0,
+    "reported a row count other than 0",
+  );
+  await q(
+    `UPDATE report_dropbox_syncs SET dropbox_path = $2 WHERE report_id = $1`,
+    [reportX, PATH_B],
+  );
+  check(
+    "and misses a row re-planned for a different jobsite's path",
+    (await updateSynced(reportX, PATH_A)) === 0,
+    "reported a row count other than 0",
   );
   await q(`DELETE FROM report_dropbox_syncs WHERE report_id = $1`, [reportX]);
   check(
     "recording a success against a DELETED row reports zero, not an error",
-    (await updateSynced(reportX)) === 0,
+    (await updateSynced(reportX, PATH_A)) === 0,
     "reported a row count other than 0",
   );
 
