@@ -50,7 +50,7 @@ import { validateBody, readValidatedBody } from "../middlewares/validate-body";
 import { pdfDownloadFilename } from "../lib/report-filenames";
 import { parsePathId } from "../lib/route-params";
 import { MAX_PROJECT_NAME_LENGTH } from "../lib/project-name";
-import { DB_NOW_NAIVE } from "../lib/dropbox-sync-sql";
+import { DB_NOW_NAIVE } from "@workspace/db/schema";
 import {
   isAcceptableVideoUpload,
   MAX_WALKTHROUGH_BYTES,
@@ -1123,7 +1123,7 @@ router.patch(
           // a second instance with a different one) could make revision 3 carry
           // an earlier timestamp than revision 2 and read as the older
           // document.
-          updatedAt: sql`now()`,
+          updatedAt: DB_NOW_NAIVE,
           // Who changed what this report SAYS, which is a different question
           // from who filmed it. requireAuth guards this router so in production
           // this is always a real id; the fallback mirrors the generate route
@@ -2124,7 +2124,7 @@ router.post(
             .update(reportsTable)
             .set({
               revision: sql`${reportsTable.revision} + 1`,
-              updatedAt: sql`now()`,
+              updatedAt: DB_NOW_NAIVE,
               updatedBy: req.user?.id ?? null,
             })
             .where(
@@ -2266,7 +2266,7 @@ router.patch(
               // and the migration backfill both come from Postgres, and this
               // value is printed on the PDF beside the revision, so a skewed
               // API clock could make revision 3 look older than revision 2.
-              updatedAt: sql`now()`,
+              updatedAt: DB_NOW_NAIVE,
               updatedBy: req.user?.id ?? null,
             })
             .where(
@@ -2391,7 +2391,7 @@ router.delete(
             .update(reportsTable)
             .set({
               revision: sql`${reportsTable.revision} + 1`,
-              updatedAt: sql`now()`,
+              updatedAt: DB_NOW_NAIVE,
               updatedBy: req.user?.id ?? null,
             })
             .where(
@@ -3068,7 +3068,7 @@ router.post(
                     // rebuilds the PDF on the next download and NEVER
                     // re-delivers the corrected report to the client's Dropbox,
                     // which is the acceptance criterion of this card.
-                    updatedAt: sql`now()`,
+                    updatedAt: DB_NOW_NAIVE,
                     updatedBy: uid,
                   })
                   .where(
@@ -3564,7 +3564,7 @@ router.post("/:reportId/dropbox-sync", async (req: Request, res: Response) => {
           // skewed API clock, or a second instance carrying a different one,
           // puts these rows in the wrong order against columns the sweeper
           // stamps from the database.
-          updatedAt: sql`now()`,
+          updatedAt: DB_NOW_NAIVE,
         })
         .where(eq(reportDropboxSyncsTable.reportId, reportId));
 

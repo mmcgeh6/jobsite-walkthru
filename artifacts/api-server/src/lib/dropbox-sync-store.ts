@@ -15,7 +15,6 @@ import {
 } from "./dropbox-sync-row";
 import {
   DB_NOW_EPOCH_MS,
-  DB_NOW_NAIVE,
   DELIVERY_DESCRIPTION_VOUCHED,
   deliveryDescriptionVouched,
   epochMs,
@@ -31,6 +30,7 @@ import {
 // BUILD may act on and declined to draw, which are facts about this process
 // and legitimately read its constant.
 import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
+import { DB_NOW_NAIVE } from "@workspace/db/schema";
 
 /**
  * Every SQL statement the Dropbox sweeper runs, and nothing else.
@@ -95,20 +95,21 @@ import { PDF_LAYOUT_VERSION } from "./pdf-layout-version";
  * defaults to UTC, while the client is in Houston and `TZ=America/Chicago` is
  * exactly the value somebody eventually sets.
  *
- * ONE COUPLING SURVIVES, AND IT IS THE DATABASE SESSION, NOT THE PROCESS.
- * `routes/reports.ts` bumps `updated_at` with a bare `sql`now()``, and casting
- * a timestamptz into a naive `timestamp` column uses the SESSION TimeZone,
- * while `epochMs` above reads it back as UTC. The two agree only while the
- * session is UTC. Measured against the production database on 2026-08-12:
- * `current_setting('TimeZone')` is `UTC`, the server default is `UTC`, and
- * `now()::timestamp` equals `now() AT TIME ZONE 'UTC'` to the microsecond. So
- * this is correct today and it rests on a setting nothing in this repo pins.
+ * THE COUPLING TO THE DATABASE SESSION IS GONE, AND IT USED TO BE HERE.
+ * `routes/reports.ts` bumped `updated_at` with a bare `sql`now()``. Casting a
+ * timestamptz into a naive `timestamp` column uses the SESSION TimeZone, while
+ * `epochMs` above reads it back as UTC, so the two agreed only while the
+ * session was UTC, which nothing in this repository pinned. It was measured
+ * correct against production on 2026-08-12 and left alone deliberately, this
+ * being an outage fix rather than a schema-wide convention change.
  *
- * Deliberately not fixed here. Changing every writer of `updated_at`, plus the
- * column default, is a schema-wide convention change and this is a production
- * outage fix; doing both in one diff makes neither reviewable. It has its own
- * card. If you are here because reports are being delivered mid-edit, check
- * the session timezone first.
+ * That convention landed since, and it is the same one described below: the
+ * clock is written through `DB_NOW_NAIVE` everywhere, including the column
+ * DEFAULTs, which migration `0027` corrected on all thirteen naive timestamp
+ * columns. `db-time.test.ts` holds it by reading the source, in both packages
+ * and in the migrations. Nothing here depends on the session TimeZone any more,
+ * so if you are looking at reports delivered mid-edit, that is no longer the
+ * first thing to check.
  *
  * So the boundary is explicit in both directions, and every statement below
  * uses these rather than a bare `now()`:

@@ -4,7 +4,6 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { MAX_PERMANENT_SYNC_FAILURES } from "@workspace/db/schema";
 import {
   DB_NOW_EPOCH_MS,
-  DB_NOW_NAIVE,
   epochMs,
   reportIsBehind,
   describedBySameWriter,
@@ -16,6 +15,7 @@ import {
   sweeperMayServe,
   undeliverable,
 } from "./dropbox-sync-sql";
+import { DB_NOW_NAIVE } from "@workspace/db/schema";
 
 /**
  * The real dialect, not a stub, and it needs no database: `sqlToQuery` is the

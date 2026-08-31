@@ -190,6 +190,13 @@
       "when": 1788194222197,
       "tag": "0026_mushy_frog_thor",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1788214945104,
+      "tag": "0027_flowery_vulture",
+      "breakpoints": true
     }
   ]
 }

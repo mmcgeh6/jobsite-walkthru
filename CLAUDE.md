@@ -262,6 +262,25 @@ the long entries were 65% of it when the split was made.
   still extracts frames — it just skips the timestamp bounds check. A startup
   preflight logs loudly (`frame-extractor.ts`). The Render image installs both.
 
+- **Every timestamp column here is naive, and the clock is written ONE way.**
+  There is no `timestamptz` in the schema, so which zone a stored wall-clock
+  reading is in is a convention rather than a type, and the convention is UTC.
+  A bare `now()` is a `timestamptz`; assigning one to a naive column converts it
+  through the SESSION time zone, while the sweeper reads the same column back as
+  UTC, so the two agree only while the session is UTC and nothing in a database
+  makes that permanent. Write through `DB_NOW_NAIVE` from
+  `@workspace/db/schema`, in a `.set()` and in a column default alike, or pass a
+  JavaScript `Date`, which drizzle sends as `toISOString()` and is the same
+  convention from the other side. `db-time.test.ts` reads the source of both
+  packages and the migrations and fails on anything else; it also fails if a
+  column reaches for drizzle's `defaultNow()`, which emits the bare form without
+  the string ever appearing in the source. Migration `0027` corrected all
+  thirteen defaults, and the ones written before it are listed there by name.
+  What made it worth closing rather than pinning the session: `reports.updated_at`
+  is how delivery decides a project manager has stopped editing, and a
+  disagreement is silent in both directions, sending half-corrected reports to
+  the general contractor or never sending them at all.
+
 - **Schema changes go through migrations now.** Edit `lib/db/src/schema`, run
   `db generate` to produce a `.sql` file under `lib/db/drizzle/`, and `db migrate`
   to apply it. Render runs `migrate` as its preDeploy step. `db push` is for fast

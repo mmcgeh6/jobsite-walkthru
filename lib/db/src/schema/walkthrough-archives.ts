@@ -7,6 +7,7 @@ import {
   timestamp,
   index,
 } from "drizzle-orm/pg-core";
+import { DB_NOW_NAIVE } from "./sql-time";
 
 /**
  * Where a walkthrough's footage was filed in the client's Dropbox.
@@ -119,7 +120,7 @@ export const walkthroughArchivesTable = pgTable(
      */
     dropboxPathRoot: text("dropbox_path_root"),
 
-    archivedAt: timestamp("archived_at").notNull().defaultNow(),
+    archivedAt: timestamp("archived_at").notNull().default(DB_NOW_NAIVE),
 
     /**
      * When the retention purge removed the file, or found it already gone.
