@@ -9,6 +9,7 @@ import {
   reportsTable,
   reportJobsTable,
   reportDropboxSyncsTable,
+  reportAbandonedDeliveriesTable,
 } from "@workspace/db";
 
 /**
@@ -99,6 +100,10 @@ const moveReport = db
   )
   .returning({ id: reportsTable.id });
 
+const ABANDONED_PATH = "perrys-4/perrys-report-5.pdf";
+const DELIVERED_AT = new Date("2026-02-02T00:00:00Z");
+const ABANDONED_AT = new Date("2026-02-03T00:00:00Z");
+
 const moveJob = db
   .update(reportJobsTable)
   .set({ projectId: TARGET_PROJECT_ID })
@@ -109,7 +114,55 @@ const moveJob = db
     ),
   );
 
+const recordAbandoned = db
+  .insert(reportAbandonedDeliveriesTable)
+  .values({
+    reportId: REPORT_ID,
+    dropboxPath: ABANDONED_PATH,
+    deliveredAt: DELIVERED_AT,
+    abandonedAt: ABANDONED_AT,
+  })
+  .onConflictDoUpdate({
+    target: [
+      reportAbandonedDeliveriesTable.reportId,
+      reportAbandonedDeliveriesTable.dropboxPath,
+    ],
+    set: { deliveredAt: DELIVERED_AT, abandonedAt: ABANDONED_AT },
+  });
+
 describe("the re-filing statements, as SQL", () => {
+  it("records the abandoned copy against ONE report and ONE path", () => {
+    const { sql: text, params } = render(recordAbandoned);
+    // The conflict TARGET is the assertion that matters and is the one a
+    // fragment match cannot make. Losing it turns the upsert into a plain
+    // insert, so a path stranded twice raises a unique violation inside the
+    // move transaction and the whole re-filing fails with a 500, for a
+    // condition that is supposed to be ordinary.
+    expect(text).toBe(
+      'insert into "report_abandoned_deliveries" ' +
+        '("id", "report_id", "dropbox_path", "delivered_at", "abandoned_at") ' +
+        "values (default, $1, $2, $3, $4) " +
+        'on conflict ("report_id","dropbox_path") do update set ' +
+        '"delivered_at" = $5, "abandoned_at" = $6',
+    );
+    // STRINGS, not `Date`s, and that is drizzle's own mapping for a `timestamp`
+    // column rather than something this test chose. Worth pinning: the column
+    // is `timestamp` WITHOUT time zone, so Postgres takes the UTC wall clock
+    // out of that ISO string and drops the offset. Every other write in this
+    // schema binds the same way and the sweeper compares against
+    // `now() at time zone 'utc'`, so the convention is consistent; a future
+    // column declared with `{ mode: "string" }` would silently break that
+    // agreement and this assertion is what would say so.
+    expect(params).toEqual([
+      REPORT_ID,
+      ABANDONED_PATH,
+      DELIVERED_AT.toISOString(),
+      ABANDONED_AT.toISOString(),
+      DELIVERED_AT.toISOString(),
+      ABANDONED_AT.toISOString(),
+    ]);
+  });
+
   it("deletes exactly one report's delivery record, never the table", () => {
     const { sql: text, params } = render(deleteSync);
     expect(text).toBe(
@@ -200,6 +253,17 @@ describe("this file still describes the route", () => {
     ["the delivery record delete", "delete(reportDropboxSyncsTable)"],
     ["the guarded move", "eq(reportsTable.projectId, before.projectId)"],
     ["the upload row's own filter", "isNotNull(reportJobsTable.projectId)"],
+    [
+      "the abandoned-copy record",
+      "insert(reportAbandonedDeliveriesTable)",
+    ],
+    // The condition, not just the statement. Keying the insert off the frozen
+    // path instead of `synced_at` files a row for a file that was never
+    // uploaded, because the path is written when it is COMPUTED.
+    ["the delivered-only condition", "sync.syncedAt !== null && sync.dropboxPath !== null"],
+    // The discriminator that keeps the refusal copy honest. Without it a report
+    // in a thirty minute backoff is told to try again in a minute.
+    ["the backoff discriminator", "make_interval(secs => ${SYNC_LEASE_SECONDS})"],
   ])("still ships %s", (_label, fragment) => {
     expect(route).toContain(fragment);
   });

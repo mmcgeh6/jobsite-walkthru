@@ -768,6 +768,96 @@ describe("runDropboxSyncTick", () => {
     );
   });
 
+  it("records an abandoned copy when its delivery row vanished mid-upload", async () => {
+    // THE ORPHAN THIS WHOLE RECORD EXISTS FOR, and it needs no re-filing race
+    // to construct in a test: `recordSuccess` answering false IS the condition,
+    // and in production it is answered false by the re-filing route having
+    // deleted the row while this upload was still running.
+    //
+    // Reachable because the lease does not bound the work it covers. Only the
+    // upload leg carries a deadline; the render ahead of it waits on an
+    // unbounded queue, so render plus upload can exceed the five minute lease.
+    // The route then sees no live lease and `synced_at` still null (this
+    // function is its only writer and it has not run yet), so it re-files a
+    // report it believes was never delivered.
+    //
+    // The bytes are already in the OLD jobsite's folder at that point, and the
+    // next tick uploads a second copy under the new jobsite. Without this
+    // branch the first file is untracked for ever and the log line says the
+    // push succeeded.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    // The RELATIVE path, the same form `dropbox_path` is frozen in, because
+    // that is what the read compares against the live delivery path. Recording
+    // the joined absolute path would make every row look distinct from the live
+    // one and the panel would name the current file for ever.
+    expect(h.store.recordAbandonedDelivery).toHaveBeenCalledWith(
+      7,
+      "willow-bend-4/willow-bend-report-7.pdf",
+      expect.any(Date),
+    );
+    expect(
+      error.mock.calls.some(([, msg]) =>
+        String(msg).includes("a jobsite folder the report has left"),
+      ),
+    ).toBe(true);
+    // AND NOT the success line. Logging both would leave the operator reading
+    // "pushed a report PDF to Dropbox" for a delivery that landed nowhere
+    // useful, which is exactly the sentence that hid this for as long as it
+    // existed.
+    expect(
+      info.mock.calls.some(([, msg]) =>
+        String(msg).includes("pushed a report PDF to Dropbox"),
+      ),
+    ).toBe(false);
+  });
+
+  it("still logs success, and records nothing abandoned, on the ordinary path", async () => {
+    // THE POSITIVE CONTROL for the test above. Without it, a `recordSuccess`
+    // that always answered false, or an abandoned branch that ran
+    // unconditionally, would satisfy every assertion up there while breaking
+    // every delivery in the product.
+    const h = makeHarness();
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.recordAbandonedDelivery).not.toHaveBeenCalled();
+    expect(
+      info.mock.calls.some(([, msg]) =>
+        String(msg).includes("pushed a report PDF to Dropbox"),
+      ),
+    ).toBe(true);
+  });
+
+  it("reports the delivery as done even if recording the orphan throws", async () => {
+    // Bookkeeping about a delivery that HAPPENED. A throw here must not turn it
+    // into a delivery reported as failed, which would retry the upload and put
+    // a SECOND stray copy in the same folder. Same rule `unparkOthers` states
+    // for itself two lines below, and the delete route is where this repo
+    // learned it.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    h.store.recordAbandonedDelivery.mockRejectedValueOnce(
+      new Error("insert failed"),
+    );
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(
+      error.mock.calls.some(([, msg]) =>
+        String(msg).includes("could not record an abandoned Dropbox delivery"),
+      ),
+    ).toBe(true);
+  });
+
   it("creates the FOLDER, not a folder named after the file", async () => {
     // `dropboxPath.slice(0, lastIndexOf("/"))` was asserted nowhere. Passing
     // the whole path creates a folder called willow-bend-report-7.pdf, and the

@@ -171,6 +171,14 @@ vi.mock("@workspace/db", async () => {
       "findingId",
       "expiresAt",
     ]),
+    // Read by buildReportResponse inside the detail snapshot. Columns only:
+    // no test in this file asserts on abandoned copies, and the clearing rule
+    // is a SQL predicate a recording fake cannot evaluate, so it is pinned in
+    // the rendered-SQL test and the PGlite gate instead of being invented here.
+    reportAbandonedDeliveriesTable: fakeTable(
+      "report_abandoned_deliveries",
+      ["reportId", "dropboxPath", "deliveredAt", "abandonedAt"],
+    ),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
@@ -265,6 +273,11 @@ const reportRow = {
 const responseRows = () => [
   [{ report: reportRow, ownerName: "Garrett Harman", projectName: "Perry's" }],
   [], // findings
+  // The abandoned-copies read, which buildReportResponse runs inside the same
+  // snapshot. Positional, like every other row here: leaving it out does not
+  // fail loudly, it shifts every later fixture by one and the detail response
+  // starts answering with the wrong statement's rows.
+  [], // abandoned copies
 ];
 
 const setOn = (chain: string) =>
