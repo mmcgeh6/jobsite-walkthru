@@ -352,6 +352,16 @@ describe("this file still describes the route", () => {
     // the sweeper has abandoned is refused with a promise of a retry that will
     // never happen, and re-filing is the intervention that revives it.
     ["the give-up check", "sync.undeliverable"],
+    // THE EXPRESSION THAT COMPUTES IT, not only the branch that reads it. The
+    // consumer anchor above survives flipping `>=` to `<`, which inverts the
+    // rule: every healthy report would read as given-up-on and skip both
+    // waits, so a move could land while an upload is in flight. The recording
+    // fake answers whatever the fixture says for this field, so no behavioural
+    // test in the suite can see the predicate at all.
+    [
+      "the give-up predicate",
+      "coalesce(${reportDropboxSyncsTable.permanentFailures}, 0) >= ${MAX_PERMANENT_SYNC_FAILURES}",
+    ],
     // THE ABANDONED READ'S OWN SCOPING, which the rendered test above cannot
     // protect: that test renders a COPY of the builder, so mutating the route
     // leaves it green. A mutation battery proved both of these survive without

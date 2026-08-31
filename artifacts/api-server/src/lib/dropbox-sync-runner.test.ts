@@ -823,24 +823,49 @@ describe("runDropboxSyncTick", () => {
     ).toBe(false);
   });
 
-  it("does not spend the next row's attempts on the orphaned one", async () => {
-    // The un-recorded-failure counter bounds a loop where the DATABASE refuses
-    // writes. A zero-row update is not that: the statement committed, it just
-    // had no target. Holding a count against the report would spend the
-    // replacement row's three attempts before it existed.
+  it("still reports an orphaned delivery as the send it was", async () => {
+    // RETITLED, because the earlier version of this test claimed to pin the
+    // POSITION of `noteRowAcceptedAWrite` and did not. Review found it: the
+    // counter is read only by `recordFailure`, so moving the call inside the
+    // `else` produces this same result and the named mutant survived. A test
+    // whose comment names a mutant it cannot kill is worse than no test, so
+    // the position is pinned below by the only instrument that can see it, and
+    // this one now asserts what it actually proves.
     //
-    // Pinned because the call sits ABOVE the branch that reads the result, so
-    // moving it inside the else is a one-line change nothing else would catch.
+    // What it proves is worth having: an orphaned upload is a bookkeeping
+    // problem, not a failed send. Reporting it as a failure would retry the
+    // upload and put a SECOND stray copy in the same folder.
     const h = makeHarness();
     h.store.recordSuccess.mockResolvedValueOnce(false);
     vi.spyOn(logger, "error").mockImplementation(() => logger);
 
     const result = await runDropboxSyncTick(h.deps);
 
-    // The tick still reports the delivery it performed. An orphaned upload is
-    // a bookkeeping problem, not a failed send, and reporting it as a failure
-    // would retry the upload and put a SECOND stray copy in the same folder.
     expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+  });
+
+  it("clears the un-recorded-failure counter on BOTH paths, by position", async () => {
+    // A SOURCE RULE, because no behavioural test in this harness can see it.
+    // `unrecordedFailures` is read only on the failure path, so a delivery that
+    // orphaned its row and one that did not are indistinguishable through every
+    // observable this file has.
+    //
+    // The position is the claim. The counter bounds a loop where the DATABASE
+    // refuses writes; a zero-row update is not that, since the statement
+    // committed and simply had no target. Moving the call under the `else`
+    // would hold the previous life's count against a report whose replacement
+    // row has not been created yet, spending its three attempts before it
+    // exists.
+    const source = readFileSync(
+      new URL("./dropbox-sync-runner.ts", import.meta.url),
+      "utf8",
+    );
+    const clear = source.indexOf("noteRowAcceptedAWrite(reportId);");
+    const branch = source.indexOf("if (!recorded) {");
+    expect(clear, "the counter clear is gone").toBeGreaterThan(-1);
+    expect(branch, "the orphan branch is gone").toBeGreaterThan(-1);
+    // BEFORE the branch, so it runs whatever the branch decides.
+    expect(clear).toBeLessThan(branch);
   });
 
   it("fences the success on the path it uploaded, not just the report id", async () => {

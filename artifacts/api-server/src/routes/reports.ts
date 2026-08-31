@@ -1744,6 +1744,17 @@ router.delete(
           // files they name are in the CLIENT's Dropbox, where nothing in this
           // system can reach them.
           //
+          // ONE NARROW GAP, stated rather than claimed away. This read happens
+          // BEFORE the DELETE below takes the report's row lock, so a re-filing
+          // that commits in between inserts an abandoned row this read never
+          // saw, and the cascade then removes it unlogged. It needs a delete
+          // and a move of the SAME report to overlap, and it costs one path
+          // missing from a best-effort forensic line rather than any product
+          // behaviour. Closing it means taking the row lock before these reads,
+          // which reorders a sequence this route documents at length for
+          // reasons that have nothing to do with this table, so it is not this
+          // card's to reorder.
+          //
           // So the cascade is a decision to stop tracking files that still
           // exist. That trade is deliberate and the schema argues it: a row
           // pointing at a report nobody can open is worse than no row. What
