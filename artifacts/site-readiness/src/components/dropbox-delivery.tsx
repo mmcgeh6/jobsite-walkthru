@@ -807,7 +807,18 @@ export function DropboxDelivery({ report }: { report: Report }) {
                 key={copy.path}
                 className="text-muted-foreground font-normal text-xs"
               >
-                <span className="break-all">{copy.path}</span>
+                {/* `translate="no"`, the same treatment layout.tsx gives the
+                    company name, and here it is load-bearing rather than
+                    cosmetic: this is a literal path a person retypes or
+                    searches for in Dropbox, and a browser that machine
+                    translates the page would hand them one that finds
+                    nothing. `break-all` and not `break-words` because a slug
+                    path has no spaces, so word-boundary wrapping finds
+                    nowhere to break and the PAGE scrolls sideways instead.
+                    The browser gate measures that. */}
+                <span className="break-all" translate="no">
+                  {copy.path}
+                </span>
                 <span className="block">
                   Sent {format(new Date(copy.delivered_at), "PPP 'at' p")}, left
                   behind{" "}
