@@ -2027,19 +2027,85 @@ async function syncOne(
     // declined rebuild uploads the OLDER file, so stamping the running build
     // would record a rendering the general contractor was never sent, and the
     // next renderer improvement would then be suppressed as already delivered.
-    await store.recordSuccess(
+    const recorded = await store.recordSuccess(
       reportId,
       pdfRevision,
       stored?.pdfLayoutVersion ?? null,
       stored?.pdfProjectName ?? null,
+      // The RELATIVE path, which is the form the column is frozen in, and the
+      // same value recorded as abandoned below. It fences the update: see the
+      // store's docblock for the stale-worker race it closes.
+      relativePath,
     );
-    // A landed write, so it clears the un-recorded-failure counter for the same
-    // reason `recordFailure` does. See `noteRowAcceptedAWrite`.
+    // CLEARED ON BOTH PATHS, including the one where the update matched no row,
+    // and that is deliberate rather than the comment this replaces.
+    //
+    // The counter bounds a loop where the DATABASE will not accept a write. A
+    // zero-row update is not that: the statement executed and committed, it
+    // simply had no target because the row was deleted under the lease. The
+    // next tick recreates a row and the report starts a fresh life, so holding
+    // a count against it from the previous one would spend that life's three
+    // attempts before it began.
+    //
+    // The earlier wording, "a landed write", stopped being true the moment this
+    // could answer false.
     noteRowAcceptedAWrite(reportId);
-    logger.info(
-      { reportId, syncedRevision: pdfRevision, dropboxPath },
-      "pushed a report PDF to Dropbox",
-    );
+
+    if (!recorded) {
+      // THE BYTES ARE IN A FOLDER THIS REPORT HAS LEFT.
+      //
+      // The only way to get here is the sync row disappearing between `claim`
+      // and now, and TWO things delete it. The re-filing route does, when the
+      // report moves to another jobsite. So does deleting the report, through
+      // the schema's cascade, and that one is worth naming separately: the
+      // report is gone by the time this runs, so the foreign key refuses the
+      // record below and the catch around it is what keeps the path in the
+      // log. An earlier version of this comment said "exactly one thing",
+      // which made the second case read as impossible rather than as handled.
+      //
+      // `claim` fences a
+      // stale candidate against the report's CURRENT project, but that fence is
+      // taken at claim time; the work after it is not bounded by the lease,
+      // because only the upload leg carries a deadline and the render ahead of
+      // it waits on an unbounded queue. So a slow render can put this upload
+      // outside its own lease, after which the route sees no live lease, reads
+      // `synced_at IS NULL` (this function is its only writer, and it has not
+      // run yet), and re-files the report believing nothing was ever sent.
+      //
+      // `dropboxPath` here is the FROZEN destination for the OLD jobsite, so it
+      // is precisely the file nobody would otherwise know about. Recording it is
+      // the only thing that keeps it findable: the next tick recreates a
+      // pristine row and uploads to the new jobsite's folder, leaving this file
+      // with nothing pointing at it.
+      //
+      // `error`, not `warn`. A file in a client's folder that no record
+      // mentions is the failure the re-filing feature exists to prevent, and
+      // this is the one place in the system that can see it happen.
+      //
+      // Guarded the way `unparkOthers` below is, and for the identical reason
+      // its comment gives: this is bookkeeping about a delivery that HAPPENED,
+      // and a throw here must not turn it into a delivery reported as failed.
+      // That shape has burned this repo before, on the delete route.
+      try {
+        await store.recordAbandonedDelivery(reportId, relativePath, new Date());
+      } catch (err) {
+        logger.error(
+          { reportId, dropboxPath, err },
+          "could not record an abandoned Dropbox delivery; the file above is " +
+            "in a folder this report has left and nothing now points at it",
+        );
+      }
+      logger.error(
+        { reportId, syncedRevision: pdfRevision, dropboxPath },
+        "uploaded a report PDF into a jobsite folder the report has left; " +
+          "its delivery record was removed while this upload was running",
+      );
+    } else {
+      logger.info(
+        { reportId, syncedRevision: pdfRevision, dropboxPath },
+        "pushed a report PDF to Dropbox",
+      );
+    }
     // THE RECOVERY SIGNAL. This upload is the only evidence anywhere in the
     // system that Dropbox is answering, and without it every other report waits
     // out its own backoff to find out something we already know. Deliberately
@@ -2754,6 +2820,34 @@ export function isDropboxDeliveryRunning(): boolean {
  * Taken from the running poller rather than re-read from the environment,
  * because a second read is a second source that can disagree with the first.
  */
+/**
+ * The LONGEST lease any running sweeper takes, for readers that have to tell a
+ * live lease from a backoff on the one column that carries both.
+ *
+ * The re-filing route asks that question. It used to answer it with the
+ * `SYNC_LEASE_SECONDS` constant, which is right only while nothing configures
+ * a lease: raise the configured one and every live lease starts reading as a
+ * backoff, so a report mid-upload is refused with the wrong sentence and, worse,
+ * the refusal that exists to protect the upload stops firing.
+ *
+ * The LONGEST, not the shortest, and the asymmetry matters the same way
+ * `activeDropboxSyncEpoch`'s does. Over-reporting the lease classifies a
+ * borderline backoff as a live lease, which costs a PM one wrong sentence.
+ * Under-reporting it classifies a live lease as a backoff, which lets a move
+ * proceed while an upload is in flight to the destination it froze.
+ *
+ * Falls back to the constant when nothing is running, which is what a
+ * deployment with delivery switched off looks like.
+ */
+export function activeDropboxLeaseSeconds(): number {
+  let longest = SYNC_LEASE_SECONDS;
+  for (const config of activeConfigs.values()) {
+    const lease = config.leaseSeconds ?? SYNC_LEASE_SECONDS;
+    if (lease > longest) longest = lease;
+  }
+  return longest;
+}
+
 export function activeDropboxSyncEpoch(): Date | null {
   // The EARLIEST cutoff among running sweepers, which is the widest scope any
   // of them will actually sweep. With one poller, which is the supported and

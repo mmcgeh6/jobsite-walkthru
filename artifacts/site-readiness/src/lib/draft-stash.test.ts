@@ -252,6 +252,7 @@ describe("UNKNOWN_ANCHOR cannot be mistaken for a real one", () => {
     updated_at: "2026-02-01T00:00:00.000Z",
     updated_by: null,
     updated_by_name: null,
+    abandoned_copies: [],
   };
 
   it("its key is one no section can produce, even when every field is empty", () => {

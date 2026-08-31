@@ -158,6 +158,12 @@ describe("what the runner records as delivered", () => {
       "pdfRevision",
       "stored?.pdfLayoutVersion ?? null",
       "stored?.pdfProjectName ?? null",
+      // The FENCE, and it belongs in this list for the same reason the three
+      // above do: `dropboxPath` (the joined, absolute form) is in scope, type
+      // checks, and is the wrong value. The column stores the relative path, so
+      // fencing on the joined one would match zero rows on every delivery and
+      // report every successful upload as an orphan.
+      "relativePath",
     ]);
   });
 

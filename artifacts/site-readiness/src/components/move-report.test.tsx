@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Report } from "@workspace/api-client-react";
-import { MoveReportSection } from "./move-report";
+import { ReportMoveRefusedReason } from "@workspace/api-client-react";
+import { MoveReportSection, REFUSAL_COPY } from "./move-report";
 import {
   errorResponse,
   jsonResponse,
@@ -43,6 +44,7 @@ const baseReport: Report = {
   updated_at: "2026-02-01T00:00:00.000Z",
   updated_by: 3,
   updated_by_name: "Garrett Harman",
+  abandoned_copies: [],
 };
 
 const pending: Report = {
@@ -241,13 +243,53 @@ describe("moving a report to another jobsite", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("refuses outright for a report Dropbox already has, and says why", async () => {
+  it("has a sentence for EVERY refusal reason the API can send", async () => {
+    // DERIVED FROM THE GENERATED ENUM, not hand-listed, so the next reason
+    // added to the contract fails here instead of falling through to
+    // UNKNOWN_REFUSAL. That fallback says "we could not confirm whether the
+    // report moved", which is the right answer for a value nobody has heard of
+    // and the wrong one for every value this bundle was built against.
+    const known = Object.values(ReportMoveRefusedReason);
+    expect(known.length).toBeGreaterThan(3);
+    for (const reason of known) {
+      expect(
+        REFUSAL_COPY[reason],
+        `no sentence for the refusal reason "${reason}"`,
+      ).toBeTruthy();
+    }
+  });
+
+  it("offers the move for a report Dropbox already has", async () => {
+    // The inverse of what this asserted before API 0.24.0, when the control was
+    // switched off for any report carrying a `synced_at`. The server accepts it
+    // now, records the copy left behind, and the delivery panel names it.
     stubFetch(() => projectList());
     renderSignedIn(<MoveReportSection report={delivered} />);
 
-    expect(openControl()).toBeDisabled();
-    // A disabled control always says why; nothing else on this page explains it.
-    expect(screen.getByText(/cannot be re-filed yet/i)).toBeInTheDocument();
+    expect(openControl()).toBeEnabled();
+    expect(screen.queryByText(/cannot be re-filed yet/i)).toBeNull();
+  });
+
+  it("warns that the delivered copy stays, on the step before the tap", async () => {
+    // The informed half of an operation that cannot be undone, and it is on the
+    // CONFIRM step rather than the collapsed control: that is the last screen
+    // before the move runs, and the only one where the sentence can still
+    // change a mind.
+    stubFetch(() => projectList());
+    const user = userEvent.setup();
+    renderSignedIn(<MoveReportSection report={delivered} />);
+
+    await user.click(openControl());
+    await user.click(await screen.findByRole("combobox"));
+    await user.click(screen.getByRole("option", { name: /Cypress Wood/ }));
+    await user.click(screen.getByRole("button", { name: /review move/i }));
+
+    expect(
+      screen.getByText(/stays in the old jobsite's folder/i),
+    ).toBeInTheDocument();
+    // It names who CAN remove it. Saying only that this app cannot reads as a
+    // property of the world, and the people reading own that Dropbox.
+    expect(screen.getByText(/you can, from Dropbox/i)).toBeInTheDocument();
   });
 
   it("promises no delivery for a report older than the cutoff", async () => {
@@ -331,14 +373,16 @@ describe("moving a report to another jobsite", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 
-  it("refuses a report delivered and then edited, which is still `pending`", async () => {
+  it("offers the move for a report delivered and then edited, which is still `pending`", async () => {
+    // This case is why the component must not gate on the shared unsettled
+    // predicate in EITHER direction. It carries a `synced_at` and a `pending`
+    // state at once, so it used to be the case the old gate got right and a
+    // state-based gate got wrong. Now nothing gates it, and the test survives
+    // as the one that would catch a gate being reintroduced against `state`.
     stubFetch(() => projectList());
     renderSignedIn(<MoveReportSection report={deliveredThenEdited} />);
 
-    // The whole reason the gate reads `synced_at` and not `state`. Gating on
-    // state would offer this move and the server would answer 409.
-    expect(openControl()).toBeDisabled();
-    expect(screen.getByText(/cannot be re-filed yet/i)).toBeInTheDocument();
+    expect(openControl()).toBeEnabled();
   });
 
   it("promises a delivery only for a report that will actually get one", async () => {
@@ -404,10 +448,14 @@ describe("moving a report to another jobsite", () => {
   });
 
   it.each([
-    ["delivery_in_progress", /try again in a few minutes/i],
+    ["delivery_in_progress", /busy or waiting to retry/i],
+    ["delivery_backing_off", /waiting to try again/i],
     ["moved_meanwhile", /somebody else re-filed/i],
     ["same_project", /already filed under that jobsite/i],
     ["project_gone", /jobsite no longer exists/i],
+    // Dropped from the API in 0.24.0 and deliberately still mapped here,
+    // because an OLD server answers a NEW bundle during every changeover.
+    ["already_delivered", /cannot re-file it/i],
   ])("says what a %s refusal actually means", async (reason, expected) => {
     stubFetch((url) =>
       url.includes("/projects")

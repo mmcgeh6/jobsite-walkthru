@@ -174,6 +174,16 @@ vi.mock("@workspace/db", async () => {
       "findingId",
       "expiresAt",
     ]),
+    // Read by buildReportResponse inside the detail snapshot. Columns only:
+    // no test in this file asserts on abandoned copies, and the clearing rule
+    // is a SQL predicate a recording fake cannot evaluate, so it is pinned in
+    // the rendered-SQL test and the PGlite gate instead of being invented here.
+    reportAbandonedDeliveriesTable: fakeTable("report_abandoned_deliveries", [
+      "reportId",
+      "dropboxPath",
+      "deliveredAt",
+      "abandonedAt",
+    ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
       selectDistinct: (...args: unknown[]) => c.selectDistinct(...args),
@@ -258,8 +268,13 @@ const reportRow = {
  *
  * Consumption order matters and is the whole point of listing it here:
  * returning() is taken by the guarded bump and then by the insert; then() is
- * taken by the max(finding_order) read and then by buildReportResponse's two
- * reads.
+ * taken by the max(finding_order) read and then by buildReportResponse's THREE
+ * reads: the report row, the findings, and the abandoned copies.
+ *
+ * The count is written out because the queue overflows SILENTLY:
+ * `queryResults[queryIndex++] ?? []` answers `[]` past the end, so a fixture
+ * one entry short does not fail, it shifts every later read by one. It only
+ * survives here because the abandoned read is last.
  */
 const arrangeSuccess = (maxOrder = 3) => {
   returningResults = [[{ id: 5 }], [{ id: 91 }]];

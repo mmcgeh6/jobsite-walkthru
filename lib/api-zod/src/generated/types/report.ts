@@ -3,10 +3,11 @@
  * Do not edit manually.
  * Api
  * Site Readiness Report API
- * OpenAPI spec version: 0.23.0
+ * OpenAPI spec version: 0.24.0
  */
 import type { DropboxSync } from './dropboxSync';
 import type { Finding } from './finding';
+import type { ReportAbandonedCopiesItem } from './reportAbandonedCopiesItem';
 import type { ReportOverallStatus } from './reportOverallStatus';
 
 export interface Report {
@@ -49,4 +50,9 @@ export interface Report {
   updated_by_name: string | null;
   /** When the content last changed. Equal to created_at until the first edit. Distinct from created_at, which keeps meaning "when the walkthrough was processed" and must not move. */
   updated_at: string;
+  /** Files this system knowingly left in a folder this report has left, newest first. Empty for almost every report, and required so that "nothing abandoned" and "talking to a server that cannot tell you" are different answers rather than the same one.
+  ON Report RATHER THAN ON DropboxSync deliberately. DropboxSync is also the body of the push endpoint, which is built from the delivery row alone; a required field there would either force a second query into that route or answer `[]` on a path that never looked.
+  A row appears when a delivered report is re-filed, and also when a delivery finishes after its own record was removed, which is the case nothing could see before 0.24.0. A row disappears on its own when a later delivery writes that exact path again: the read compares against the live delivery path rather than deleting anything, so the list can never name the file the contractor is meant to be holding.
+  Nothing here removes the file. That is a person's job in Dropbox today, which is why the full path is given rather than the folder. */
+  abandoned_copies: ReportAbandonedCopiesItem[];
 }

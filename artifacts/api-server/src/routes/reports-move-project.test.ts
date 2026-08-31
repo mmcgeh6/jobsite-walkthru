@@ -33,6 +33,11 @@ let returningResults: unknown[][] = [];
 let returningIndex = 0;
 const builderCalls: string[] = [];
 const setValues: Array<{ chain: string; values: Record<string, unknown> }> = [];
+// Captured by VALUE, for the same reason `set` is. "An insert happened" is the
+// assertion that stays green when the row is built from the wrong columns, and
+// the abandoned-copy row exists to be READ by a person hunting a file in
+// Dropbox: a wrong path or a wrong date sends them to the wrong place.
+const insertedValues: Array<Record<string, unknown>> = [];
 
 // Lifted from reports-patch.test.ts; see the long comment there for why each
 // branch exists and which drizzle internals it depends on.
@@ -120,6 +125,12 @@ vi.mock("@workspace/db", async () => {
     "insert",
     "delete",
     "for",
+    // Added with the abandoned-copies write. `values` carries the row and
+    // `onConflictDoUpdate` the idempotency, and both are asserted below rather
+    // than merely tolerated: a fake that accepted them silently would let the
+    // insert lose its conflict target without any test noticing.
+    "values",
+    "onConflictDoUpdate",
   ];
 
   // Two chains. Sharing one object makes db and tx literally the same thing, so
@@ -160,6 +171,13 @@ vi.mock("@workspace/db", async () => {
       });
       return c;
     };
+    // `values` is the insert's equivalent of `set`, and it is recorded the same
+    // way and for the same reason.
+    c.values = (...args: unknown[]) => {
+      builderCalls.push(`${prefix}values`);
+      insertedValues.push(args[0] as Record<string, unknown>);
+      return c;
+    };
     c.returning = () => returningResults[returningIndex++] ?? [];
     c.then = (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => {
       // The seam for a driver failure. Without it nothing in this file can
@@ -182,6 +200,16 @@ vi.mock("@workspace/db", async () => {
     findingFrameCandidatesTable: fakeTable("finding_frame_candidates", [
       "findingId",
       "expiresAt",
+    ]),
+    // Read by buildReportResponse inside the detail snapshot. Columns only:
+    // no test in this file asserts on abandoned copies, and the clearing rule
+    // is a SQL predicate a recording fake cannot evaluate, so it is pinned in
+    // the rendered-SQL test and the PGlite gate instead of being invented here.
+    reportAbandonedDeliveriesTable: fakeTable("report_abandoned_deliveries", [
+      "reportId",
+      "dropboxPath",
+      "deliveredAt",
+      "abandonedAt",
     ]),
     db: {
       select: (...args: unknown[]) => c.select(...args),
@@ -273,6 +301,7 @@ beforeEach(() => {
   returningIndex = 0;
   builderCalls.length = 0;
   setValues.length = 0;
+  insertedValues.length = 0;
   logged.length = 0;
 });
 
@@ -294,6 +323,10 @@ const reportRow = {
 const responseRows = () => [
   [{ report: reportRow, ownerName: "Garrett Harman", projectName: "Perry's" }],
   [],
+  // The abandoned-copies read, which buildReportResponse runs inside the same
+  // snapshot. Positional, like every other row here: leaving it out does not
+  // fail loudly, it shifts every later fixture by one.
+  [],
 ];
 
 /**
@@ -311,14 +344,43 @@ function queueMove(
      * own clock, so the fixture supplies the answer rather than the input.
      */
     leaseHeld: boolean;
+    /**
+     * Also the database's answer, and a SEPARATE input from `leaseHeld` rather
+     * than derived from it. The route asks two questions of one column, "is
+     * anything holding this" and "is it further out than a whole lease", and a
+     * fixture that computed the second from the first could not express the
+     * case that distinguishes them: a live lease is held AND not backing off.
+     */
+    backingOff?: boolean;
+    /**
+     * Whether the sweeper has given up on this report. Also the database's
+     * answer, and independent of the two above: at the cap a row carries a
+     * live-looking `retry_after` AND a counter that excludes it for ever.
+     */
+    undeliverable?: boolean;
     dropboxPath: string | null;
   } | null,
 ) {
+  const row = sync
+    ? {
+        ...sync,
+        backingOff: sync.backingOff ?? false,
+        undeliverable: sync.undeliverable ?? false,
+      }
+    : null;
+  // An abandoned copy is recorded only when Dropbox actually HAS one, which is
+  // `synced_at` and not `dropbox_path`: the path is frozen when it is computed,
+  // so a report whose upload never landed carries a path and no file.
+  const recordsAbandoned = Boolean(row && row.syncedAt && row.dropboxPath);
+  const refused = Boolean(
+    row && !row.undeliverable && (row.backingOff || row.leaseHeld),
+  );
   queryResults = [
     [{ projectId: 4 }], // the report, locked
     [{ id: 9 }], // the destination jobsite, locked
-    sync ? [sync] : [], // the delivery record, locked
-    ...(sync ? [[]] : []), // the delete, when there was a row to delete
+    row ? [row] : [], // the delivery record, locked
+    ...(recordsAbandoned && !refused ? [[]] : []), // the abandoned-copy insert
+    ...(row && !refused ? [[]] : []), // the delete, when there was a row
     [], // the report_jobs update
     ...responseRows(),
   ];
@@ -364,7 +426,7 @@ describe("PATCH /reports/:reportId/project", () => {
       (c) =>
         c.includes("update:reports") ||
         c.includes("update:report_jobs") ||
-        c.includes("delete:report_dropbox_syncs"),
+        c.includes("tx:delete:report_dropbox_syncs"),
     );
     expect(writes.length).toBeGreaterThan(0);
     for (const w of writes) expect(w.startsWith("tx:")).toBe(true);
@@ -430,13 +492,13 @@ describe("PATCH /reports/:reportId/project", () => {
       .send({ project_id: 9, expected_project_id: 4 });
 
     expect(
-      builderCalls.some((c) => c.includes("delete:report_dropbox_syncs")),
+      builderCalls.some((c) => c.includes("tx:delete:report_dropbox_syncs")),
     ).toBe(false);
   });
 
-  it("logs the abandoned Dropbox path, which the delete just orphaned", async () => {
+  it("logs the abandoned Dropbox path when a file was really left behind", async () => {
     queueMove({
-      syncedAt: null,
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
       leaseHeld: false,
       dropboxPath: "perrys-4/perrys-report-5.pdf",
     });
@@ -453,7 +515,37 @@ describe("PATCH /reports/:reportId/project", () => {
     });
   });
 
-  it("refuses a report Dropbox already has", async () => {
+  it("logs a NULL path when the frozen destination never received a file", async () => {
+    // The inverse, and it is a correction rather than an addition. This used to
+    // log the path whenever one was frozen, on no condition at all, while the
+    // insert eight lines above it deliberately requires `synced_at`. So the
+    // one forensic record of the operation asserted exactly what the table
+    // refuses to: that a file sits at a path nothing ever uploaded to.
+    //
+    // `dropbox_path` is written when the path is COMPUTED, before the folder
+    // exists, so this state is the ordinary one for any report the sweeper has
+    // looked at and not yet delivered.
+    queueMove({
+      syncedAt: null,
+      leaseHeld: false,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    const line = logged.find((l) => "abandonedDropboxPath" in l);
+    // The KEY is still present, so the line's shape does not change with the
+    // case; only its value does.
+    expect(line).toBeDefined();
+    expect(line).toMatchObject({ abandonedDropboxPath: null });
+  });
+
+  it("moves a report Dropbox already has, and records the copy left behind", async () => {
+    // The inverse of the test this replaces. Until API 0.24.0 this answered 409
+    // `already_delivered`, because the delivery row was the only record of
+    // where the PDF went and the move deletes it. Recording the copy first is
+    // what makes the refusal unnecessary.
     queueMove({
       syncedAt: new Date("2026-02-02T00:00:00Z"),
       leaseHeld: false,
@@ -463,15 +555,114 @@ describe("PATCH /reports/:reportId/project", () => {
       .patch("/5/project")
       .send({ project_id: 9, expected_project_id: 4 });
 
-    expect(res.status).toBe(409);
-    expect(res.body.reason).toBe("already_delivered");
-    // Nothing was written. A refusal that returned instead of throwing would
-    // have committed the delete above it, because drizzle commits a transaction
-    // whose callback returns normally.
+    expect(res.status).toBe(200);
     expect(
-      builderCalls.some((c) => c.includes("delete:report_dropbox_syncs")),
+      builderCalls.some((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
+    ).toBe(true);
+    // ORDER, not merely presence. The record has to be written while the row it
+    // is copied from is still readable: reversing these two loses the path and
+    // the delivery date, and the resulting row would name neither.
+    expect(
+      builderCalls.findIndex((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
+    ).toBeLessThan(
+      builderCalls.findIndex((c) =>
+        c.includes("tx:delete:report_dropbox_syncs"),
+      ),
+    );
+    // THE VALUES, because "an insert happened" is the assertion that survives
+    // the row being built from the wrong columns. `delivered_at` is the
+    // delivery's own timestamp and not the moment of the move, or the panel
+    // says a copy went stale at a time it did not.
+    const inserted = insertedValues.at(-1);
+    expect(inserted).toMatchObject({
+      reportId: 5,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+      deliveredAt: new Date("2026-02-02T00:00:00Z"),
+    });
+    // `abandonedAt` is NOT the delivery's own timestamp. Omitting it from this
+    // assertion lets `abandonedAt: sync.syncedAt` through, and that row says a
+    // copy was abandoned at the very moment it was delivered.
+    expect(inserted?.abandonedAt).toBeInstanceOf(Date);
+    expect(inserted?.abandonedAt).not.toEqual(new Date("2026-02-02T00:00:00Z"));
+    // The UPSERT, inside the transaction. Without the conflict target a path
+    // stranded twice raises a unique violation and the whole re-filing 500s,
+    // for a condition that is supposed to be ordinary.
+    expect(builderCalls).toContain("tx:onConflictDoUpdate");
+  });
+
+  it("returns the abandoned copies on the report, newest first", async () => {
+    // A NON-EMPTY fixture, because `[]` is what every other fixture here
+    // answers AND what a broken read returns. Without one, `path:
+    // a.dropboxPath` mapping the wrong column, or the two timestamps being
+    // swapped, is invisible to every test in the repo.
+    queueMove(null);
+    queryResults = [
+      [{ projectId: 4 }],
+      [{ id: 9 }],
+      [],
+      [],
+      [{ report: reportRow, ownerName: "Garrett Harman", projectName: "P" }],
+      [],
+      [
+        {
+          dropboxPath: "newer-9/newer-report-5.pdf",
+          deliveredAt: new Date("2026-08-01T09:00:00Z"),
+          abandonedAt: new Date("2026-08-25T09:00:00Z"),
+        },
+        {
+          dropboxPath: "older-4/older-report-5.pdf",
+          deliveredAt: new Date("2026-07-01T09:00:00Z"),
+          abandonedAt: new Date("2026-08-20T09:00:00Z"),
+        },
+      ],
+    ];
+    returningResults = [[{ id: 5 }]];
+
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    // The ORDER the statement produced, preserved. A response that sorted or
+    // de-duplicated here would disagree with the ORDER BY the SQL test pins.
+    expect(res.body.abandoned_copies).toEqual([
+      {
+        path: "newer-9/newer-report-5.pdf",
+        delivered_at: "2026-08-01T09:00:00.000Z",
+        abandoned_at: "2026-08-25T09:00:00.000Z",
+      },
+      {
+        path: "older-4/older-report-5.pdf",
+        delivered_at: "2026-07-01T09:00:00.000Z",
+        abandoned_at: "2026-08-20T09:00:00.000Z",
+      },
+    ]);
+  });
+
+  it("does NOT record an abandoned copy for a path that was never delivered", async () => {
+    // `dropbox_path` is frozen when the path is COMPUTED, before the folder
+    // exists and long before anything uploads. Keying the insert off the path
+    // instead of `synced_at` would file a row for a file that does not exist
+    // and send somebody hunting for it in Dropbox.
+    queueMove({
+      syncedAt: null,
+      leaseHeld: false,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    expect(
+      builderCalls.some((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
     ).toBe(false);
-    expect(setValues).toEqual([]);
   });
 
   it("refuses while a delivery holds the report", async () => {
@@ -622,12 +813,16 @@ describe("PATCH /reports/:reportId/project", () => {
     expect(setValues).toEqual([]);
   });
 
-  it("prefers already_delivered over the lease when both are true", async () => {
-    // A delivered report being re-delivered after an edit holds a lease AND
-    // has a synced_at. Answering "try again in a minute" there would be false:
-    // it is refused until the copy in the old folder is accounted for, not
-    // until the sweeper finishes. Swapping the two branches survives every
-    // other test in this file.
+  it("prefers the lease over recording a copy when a delivered report is mid-upload", async () => {
+    // THE INVERSION, and it is the reverse of what this test asserted before
+    // 0.24.0. A delivered report being re-delivered after an edit holds a lease
+    // AND has a `synced_at`. It used to answer `already_delivered`, because the
+    // copy in the old folder was unaccounted for and a wait would have been the
+    // wrong sentence. Now the copy IS accounted for, so what is left is the
+    // upload in flight: the destination was frozen before this request arrived,
+    // and moving under it deletes the row that records where those bytes are
+    // going. Swapping the two branches back survives every other test here,
+    // which is why this one names the order rather than the outcome.
     queueMove({
       syncedAt: new Date("2026-02-02T00:00:00Z"),
       leaseHeld: true,
@@ -637,7 +832,72 @@ describe("PATCH /reports/:reportId/project", () => {
       .patch("/5/project")
       .send({ project_id: 9, expected_project_id: 4 });
 
-    expect(res.body.reason).toBe("already_delivered");
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("delivery_in_progress");
+    // Refused BEFORE anything was written, including the abandoned copy. A
+    // refusal that returned rather than threw would have committed both.
+    expect(
+      builderCalls.some((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
+    ).toBe(false);
+    expect(
+      builderCalls.some((c) => c.includes("tx:delete:report_dropbox_syncs")),
+    ).toBe(false);
+  });
+
+  it("moves a report the sweeper has GIVEN UP on, rather than naming a wait", async () => {
+    // At the permanent-failure cap the row carries a twenty five minute
+    // `retry_after` AND a counter that excludes it from every future tick. So
+    // the wait looks live and is not: nothing will pick this report up again.
+    //
+    // Refusing here would be worse than a wrong sentence. Deleting the row
+    // zeroes the give-up counter, so re-filing IS the recovery, and the refusal
+    // would be the product blocking its own way out.
+    queueMove({
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
+      leaseHeld: true,
+      backingOff: true,
+      undeliverable: true,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(200);
+    // And it still records what it stranded. A report that was delivered once
+    // and then failed repeatedly has a real file in the old folder.
+    expect(
+      builderCalls.some((c) =>
+        c.includes("tx:insert:report_abandoned_deliveries"),
+      ),
+    ).toBe(true);
+  });
+
+  it("names the BACKOFF rather than promising a minute, when the wait is not a lease", async () => {
+    // `retry_after` carries a live lease AND a failure backoff. That ambiguity
+    // was unreachable for a delivered report while `already_delivered` refused
+    // first; removing that refusal exposes it. The backoff ceiling is thirty
+    // minutes and the lease is five, so "try again in a minute" would be wrong
+    // by half an hour. Anything further out than one whole lease is provably a
+    // backoff.
+    queueMove({
+      syncedAt: new Date("2026-02-02T00:00:00Z"),
+      leaseHeld: true,
+      backingOff: true,
+      dropboxPath: "perrys-4/perrys-report-5.pdf",
+    });
+    const res = await request(app)
+      .patch("/5/project")
+      .send({ project_id: 9, expected_project_id: 4 });
+
+    expect(res.status).toBe(409);
+    expect(res.body.reason).toBe("delivery_backing_off");
+    // The copy for this reason must not mention a minute, which is the wait the
+    // OTHER refusal promises. This is the whole reason the two are separate
+    // values rather than one.
+    expect(res.body.error).not.toMatch(/minute/i);
   });
 
   it("answers 500, with no reason, when the transaction fails outright", async () => {

@@ -19,6 +19,7 @@
 
 export * from "./dropbox-active-renderer";
 export * from "./projects";
+export * from "./report-abandoned-deliveries";
 export * from "./report-dropbox-syncs";
 export * from "./report-jobs";
 export * from "./reports";

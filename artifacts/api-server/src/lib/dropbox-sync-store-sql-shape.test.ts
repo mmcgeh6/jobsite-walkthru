@@ -196,6 +196,77 @@ describe("what the store records as delivered", () => {
     expect(keys.has("deliveredAt")).toBe(false);
   });
 
+  it("derives its answer from the rows the UPDATE touched, not from a constant", () => {
+    // THE ORPHAN DETECTOR'S ONLY INPUT.
+    //
+    // `syncOne` decides that an upload landed in a folder the report has left
+    // purely from this boolean, so a `recordSuccess` that always answered true
+    // would silently switch the whole detection off. A mutation battery proved
+    // it: replacing the return with `return true` survived every behavioural
+    // test in the suite, because the runner tests mock the store and the route
+    // tests run against a recording fake that cannot count rows.
+    //
+    // A source rule rather than a behavioural one, for the reason this whole
+    // file exists: exercising it needs a real engine, the manual PGlite gate
+    // does not call `recordSuccess`, and the gate DOES execute the equivalent
+    // statement (section 19) to prove that an UPDATE against a deleted row
+    // reports zero rather than raising. This assertion is the other half: that
+    // the function still reads that count instead of asserting an answer.
+    const marker = "async function recordSuccess(";
+    const start = source.indexOf(marker);
+    expect(start, "recordSuccess is gone from the store").toBeGreaterThan(-1);
+    const end = source.indexOf("\nasync function", start + marker.length);
+    const withComments = source.slice(start, end === -1 ? undefined : end);
+    // COMMENTS STRIPPED, the way `recordSuccessSetObject` above already does
+    // it. This slice is over five thousand characters and more than fifty of
+    // its lines are comments, several of them quoting the very expressions
+    // asserted below. Without stripping, a body whose code said
+    // `return updated.length >= 0` (always true, the detector switched off)
+    // passes as long as the correct line survives anywhere in the prose.
+    const body = withComments
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+    // The stripper removed something and not everything. Without this the
+    // assertions below could be running over an empty string, where every
+    // `toContain` fails loudly, or over an unstripped one, where several pass
+    // vacuously.
+    expect(body.length).toBeLessThan(withComments.length);
+    expect(body.length).toBeGreaterThan(200);
+    // The slice stopped where it should. `end` is found by "\nasync function",
+    // so a neighbour rewritten as `const x = async (...)` would be swallowed
+    // into this body and could satisfy the assertions on its own.
+    expect(body).not.toContain("recordAbandonedDelivery");
+
+    // The statement has to ASK for rows back. Without `.returning`, drizzle's
+    // update resolves to something with no length and the comparison below is
+    // meaningless whatever it says.
+    expect(body).toContain(".returning({");
+    // And the return has to be computed from them. `toContain` on the whole
+    // expression rather than on "updated", which also appears in the
+    // declaration and would pass for a body that declared the variable and
+    // then ignored it.
+    expect(body).toContain("return updated.length > 0;");
+    // A literal return is the mutant this rule exists to refuse. Checked
+    // explicitly rather than left to the positive assertion above, because a
+    // body containing BOTH would satisfy it while the literal one ran first.
+    expect(body).not.toMatch(/return\s+(true|false)\s*;/);
+
+    // THE FENCE, which is the whole reason this function takes a path at all.
+    //
+    // Deleting the path term from the WHERE leaves the parameter declared, the
+    // call site unchanged, `tsc` clean, the runner's source-shape rule green
+    // (it reads the CALL SITE), and the PGlite gate green (it executes a
+    // hand-typed copy of the statement, not this one). Every instrument in the
+    // repo passes while the stale-worker race reopens: a worker whose lease
+    // expired stamps the REPLACEMENT row as delivered and the bytes it wrote
+    // to the previous jobsite's folder go unrecorded.
+    //
+    // This file's own docblock names that shape: a declaration is not a write.
+    expect(body).toContain(
+      "eq(reportDropboxSyncsTable.dropboxPath, dropboxPath)",
+    );
+  });
+
   it("read the real object, rather than an empty string", () => {
     // The instrument check the rest of this file already insists on. A scan
     // that walked to the wrong brace, or over a renamed function, would pass

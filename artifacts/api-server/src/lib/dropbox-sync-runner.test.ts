@@ -240,7 +240,12 @@ function makeHarness(
           },
     ),
     recordDropboxPath: track("recordDropboxPath", undefined),
-    recordSuccess: track("recordSuccess", undefined),
+    // TRUE, because true is what the real store answers when the row it meant
+    // to update is still there. A fake resolving `undefined` would make every
+    // delivery in this file take the abandoned-copy branch, which is the
+    // opposite of the ordinary path these tests describe.
+    recordSuccess: track("recordSuccess", true),
+    recordAbandonedDelivery: track("recordAbandonedDelivery", undefined),
     recordNothingToSend: track("recordNothingToSend", undefined),
     recordRendererDecline: track("recordRendererDecline", undefined),
     recordActiveRenderer: track("recordActiveRenderer", undefined),
@@ -605,6 +610,11 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      // REPORT 2's path, and the fifth argument is now part of what this test
+      // proves rather than noise: it fences the update, so a runner that
+      // claimed 2 and uploaded 1's path would stamp nothing and record an
+      // orphan instead of marking the wrong report delivered.
+      "willow-bend-4/willow-bend-report-2.pdf",
     );
   });
 
@@ -753,6 +763,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
     // Success is recorded only after the bytes are gone. Reversed, a report
     // whose upload throws is written as synced, so `synced_revision <>
@@ -761,6 +772,169 @@ describe("runDropboxSyncTick", () => {
     expect(h.order.indexOf("uploadPdf")).toBeLessThan(
       h.order.indexOf("recordSuccess"),
     );
+  });
+
+  it("records an abandoned copy when its delivery row vanished mid-upload", async () => {
+    // THE ORPHAN THIS WHOLE RECORD EXISTS FOR, and it needs no re-filing race
+    // to construct in a test: `recordSuccess` answering false IS the condition,
+    // and in production it is answered false by the re-filing route having
+    // deleted the row while this upload was still running.
+    //
+    // Reachable because the lease does not bound the work it covers. Only the
+    // upload leg carries a deadline; the render ahead of it waits on an
+    // unbounded queue, so render plus upload can exceed the five minute lease.
+    // The route then sees no live lease and `synced_at` still null (this
+    // function is its only writer and it has not run yet), so it re-files a
+    // report it believes was never delivered.
+    //
+    // The bytes are already in the OLD jobsite's folder at that point, and the
+    // next tick uploads a second copy under the new jobsite. Without this
+    // branch the first file is untracked for ever and the log line says the
+    // push succeeded.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    // The RELATIVE path, the same form `dropbox_path` is frozen in, because
+    // that is what the read compares against the live delivery path. Recording
+    // the joined absolute path would make every row look distinct from the live
+    // one and the panel would name the current file for ever.
+    expect(h.store.recordAbandonedDelivery).toHaveBeenCalledWith(
+      7,
+      "willow-bend-4/willow-bend-report-7.pdf",
+      expect.any(Date),
+    );
+    expect(
+      error.mock.calls.some(([, msg]) =>
+        String(msg).includes("a jobsite folder the report has left"),
+      ),
+    ).toBe(true);
+    // AND NOT the success line. Logging both would leave the operator reading
+    // "pushed a report PDF to Dropbox" for a delivery that landed nowhere
+    // useful, which is exactly the sentence that hid this for as long as it
+    // existed.
+    expect(
+      info.mock.calls.some(([, msg]) =>
+        String(msg).includes("pushed a report PDF to Dropbox"),
+      ),
+    ).toBe(false);
+  });
+
+  it("still reports an orphaned delivery as the send it was", async () => {
+    // RETITLED, because the earlier version of this test claimed to pin the
+    // POSITION of `noteRowAcceptedAWrite` and did not. Review found it: the
+    // counter is read only by `recordFailure`, so moving the call inside the
+    // `else` produces this same result and the named mutant survived. A test
+    // whose comment names a mutant it cannot kill is worse than no test, so
+    // the position is pinned below by the only instrument that can see it, and
+    // this one now asserts what it actually proves.
+    //
+    // What it proves is worth having: an orphaned upload is a bookkeeping
+    // problem, not a failed send. Reporting it as a failure would retry the
+    // upload and put a SECOND stray copy in the same folder.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+  });
+
+  it("clears the un-recorded-failure counter on BOTH paths, by position", async () => {
+    // A SOURCE RULE, because no behavioural test in this harness can see it.
+    // `unrecordedFailures` is read only on the failure path, so a delivery that
+    // orphaned its row and one that did not are indistinguishable through every
+    // observable this file has.
+    //
+    // The position is the claim. The counter bounds a loop where the DATABASE
+    // refuses writes; a zero-row update is not that, since the statement
+    // committed and simply had no target. Moving the call under the `else`
+    // would hold the previous life's count against a report whose replacement
+    // row has not been created yet, spending its three attempts before it
+    // exists.
+    const source = readFileSync(
+      new URL("./dropbox-sync-runner.ts", import.meta.url),
+      "utf8",
+    );
+    const clear = source.indexOf("noteRowAcceptedAWrite(reportId);");
+    const branch = source.indexOf("if (!recorded) {");
+    expect(clear, "the counter clear is gone").toBeGreaterThan(-1);
+    expect(branch, "the orphan branch is gone").toBeGreaterThan(-1);
+    // BEFORE the branch, so it runs whatever the branch decides.
+    expect(clear).toBeLessThan(branch);
+  });
+
+  it("fences the success on the path it uploaded, not just the report id", async () => {
+    // THE STALE-WORKER RACE, and it is the reason `recordSuccess` takes a path
+    // at all. Sequence: this worker's lease expires mid-render; the re-filing
+    // route deletes the delivery row; `markReportsBehind` recreates a pristine
+    // one within thirty seconds; this worker's upload finally lands.
+    //
+    // Matching on `report_id` alone finds that replacement row and stamps it
+    // delivered, so the NEW jobsite's row claims to hold a file that went to
+    // the OLD jobsite's folder. Where the two jobsites share a name, which this
+    // product supports, the revision, renderer and name axes then all agree and
+    // nothing ever marks it behind again: the new folder never receives the
+    // report.
+    //
+    // Asserted through the ARGUMENT rather than by simulating the race, because
+    // the store is a fake here. The fence's SQL is executed against a real
+    // engine in the manual PGlite gate, section 19.
+    const h = makeHarness();
+
+    await runDropboxSyncTick(h.deps);
+
+    const call = h.store.recordSuccess.mock.calls.at(-1);
+    // The RELATIVE path, the form the column is frozen in. Passing the joined
+    // absolute path would match zero rows on every ordinary delivery, so every
+    // successful upload would be recorded as an orphan.
+    expect(call?.[4]).toBe("willow-bend-4/willow-bend-report-7.pdf");
+    expect(call?.[4]).not.toContain(ROOT);
+  });
+
+  it("still logs success, and records nothing abandoned, on the ordinary path", async () => {
+    // THE POSITIVE CONTROL for the test above. Without it, a `recordSuccess`
+    // that always answered false, or an abandoned branch that ran
+    // unconditionally, would satisfy every assertion up there while breaking
+    // every delivery in the product.
+    const h = makeHarness();
+    const info = vi.spyOn(logger, "info").mockImplementation(() => logger);
+
+    await runDropboxSyncTick(h.deps);
+
+    expect(h.store.recordAbandonedDelivery).not.toHaveBeenCalled();
+    expect(
+      info.mock.calls.some(([, msg]) =>
+        String(msg).includes("pushed a report PDF to Dropbox"),
+      ),
+    ).toBe(true);
+  });
+
+  it("reports the delivery as done even if recording the orphan throws", async () => {
+    // Bookkeeping about a delivery that HAPPENED. A throw here must not turn it
+    // into a delivery reported as failed, which would retry the upload and put
+    // a SECOND stray copy in the same folder. Same rule `unparkOthers` states
+    // for itself two lines below, and the delete route is where this repo
+    // learned it.
+    const h = makeHarness();
+    h.store.recordSuccess.mockResolvedValueOnce(false);
+    h.store.recordAbandonedDelivery.mockRejectedValueOnce(
+      new Error("insert failed"),
+    );
+    const error = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+    const result = await runDropboxSyncTick(h.deps);
+
+    expect(result).toEqual({ kind: "synced", reportId: 7, syncedRevision: 3 });
+    expect(
+      error.mock.calls.some(([, msg]) =>
+        String(msg).includes("could not record an abandoned Dropbox delivery"),
+      ),
+    ).toBe(true);
   });
 
   it("creates the FOLDER, not a folder named after the file", async () => {
@@ -869,6 +1043,7 @@ describe("runDropboxSyncTick", () => {
       4,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
@@ -1257,6 +1432,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       "Willow Bend East",
+      "willow-bend-east-4/willow-bend-east-report-7.pdf",
     );
   });
 
@@ -1278,6 +1454,7 @@ describe("runDropboxSyncTick", () => {
       3,
       STORED_LAYOUT,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
@@ -1325,6 +1502,7 @@ describe("runDropboxSyncTick", () => {
       3,
       null,
       STORED_PROJECT_NAME,
+      "willow-bend-4/willow-bend-report-7.pdf",
     );
   });
 
