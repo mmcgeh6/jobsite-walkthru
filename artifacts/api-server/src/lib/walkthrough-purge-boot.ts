@@ -1,6 +1,10 @@
 import {
+  MIN_ARMED_RETENTION_DAYS,
   PURGE_INTERVAL_MS,
+  purgeArmed,
   purgeExpiredWalkthroughs,
+  readRetention,
+  retentionIsUsableArmed,
   walkthroughPurger,
   type PurgeResult,
 } from "./walkthrough-purge";
@@ -57,6 +61,106 @@ export interface WalkthroughPurgeBootDeps {
   run?: (env?: NodeJS.ProcessEnv) => Promise<PurgeResult>;
   setIntervalFn?: typeof setInterval;
   log?: Pick<typeof logger, "info" | "warn" | "error">;
+  env?: NodeJS.ProcessEnv;
+  /** What the pass would find configured. Injected so the boot line is testable. */
+  readState?: () => {
+    videoFolder: string | null;
+    hasPurger: boolean;
+  };
+}
+
+/**
+ * Say, once, whether retention is running and what it will do.
+ *
+ * ADDED AFTER READING A REAL BOOT LOG. Every other subsystem announces itself
+ * there: Sentry, ffmpeg, the Dropbox delivery sweeper ("is ON", with the root
+ * folder), the archiver ("is off", with the reason), the reclaimer's disk
+ * gauge. This one printed nothing at all, so an operator could not tell whether
+ * it had started, was disarmed, or had thrown on the way up. Silence that is
+ * indistinguishable from health is the failure this repository keeps writing
+ * up, and a pass that deletes from the client's account is the worst place for
+ * it.
+ *
+ * FOUR STATES, AND THE LINE MUST AGREE WITH WHAT THE PASS WILL ACTUALLY DO.
+ * The whole value of this line is that somebody trusts it, so a state the pass
+ * treats differently gets its own wording. `armed` alone does not mean removal:
+ * a retention below `MIN_ARMED_RETENTION_DAYS` is refused by the pass and
+ * removes nothing, and announcing "ARMED" over that is a worse lie than saying
+ * nothing, because it reads as confirmation that the switch took effect.
+ *
+ * WARN for the configured states, matching `startDropboxSync` and
+ * `startWalkthroughArchive`, so the line survives a production log level:
+ * "will anything be removed from the client's Dropbox, and from where" is what
+ * somebody reads first. INFO for the unconfigured one, which is the shipped
+ * default and means nobody has switched this on rather than anything being
+ * wrong, and ERROR for the refused one, which is somebody switching it on and
+ * getting it wrong.
+ *
+ * IT DOES NOT NAME A VARIABLE IT CANNOT SEE. An earlier version gave every off
+ * state the reason "DROPBOX_VIDEO_FOLDER is not set", which is one of four
+ * reasons `startWalkthroughArchive` can refuse: a folder naming the top level,
+ * missing credentials, and a collision with the report folder all leave the
+ * same two registrations null with the variable very much set. That boot logs
+ * the actual reason one line above this one, so this line points at it rather
+ * than guessing.
+ */
+export function announceState(
+  log: Pick<typeof logger, "info" | "warn" | "error">,
+  state: { videoFolder: string | null; hasPurger: boolean },
+  env: NodeJS.ProcessEnv,
+): void {
+  if (state.videoFolder === null) {
+    log.info(
+      {
+        reason:
+          "walkthrough archiving is off, so nothing is archived to purge; that line carries the reason",
+      },
+      "walkthrough retention is off",
+    );
+    return;
+  }
+
+  // A destination with no registered client. `startWalkthroughArchive` sets
+  // both together or neither, so reaching here is a wiring fault rather than a
+  // configuration one, and the pass would return an idle result that looks
+  // exactly like a healthy quiet one.
+  if (!state.hasPurger) {
+    log.error(
+      { videoFolder: state.videoFolder },
+      "walkthrough retention is off: a destination is configured but no Dropbox client was registered for it",
+    );
+    return;
+  }
+
+  const retention = readRetention(env);
+  // The value asked for travels with the line. Falling back silently is how
+  // `WALKTHROUGH_RETENTION_DAYS=30d` reads back as a deliberate 365.
+  const fields = {
+    videoFolder: state.videoFolder,
+    retentionDays: retention.days,
+    ...(retention.rejected === null ? {} : { rejected: retention.rejected }),
+  };
+
+  if (!purgeArmed(env)) {
+    log.warn(
+      fields,
+      "walkthrough retention is REHEARSING: it will name walkthroughs past their retention and remove none of them. Set WALKTHROUGH_PURGE_DELETE=true to arm it",
+    );
+    return;
+  }
+
+  if (!retentionIsUsableArmed(retention.days)) {
+    log.error(
+      { ...fields, floor: MIN_ARMED_RETENTION_DAYS },
+      "walkthrough retention is armed but REFUSED: WALKTHROUGH_RETENTION_DAYS is below the floor an armed pass accepts, so nothing will be removed",
+    );
+    return;
+  }
+
+  log.warn(
+    fields,
+    "walkthrough retention is ARMED: walkthroughs past their retention will be REMOVED from the client's Dropbox",
+  );
 }
 
 /**
@@ -98,6 +202,15 @@ export function startWalkthroughPurge(
   const run = deps.run ?? runWalkthroughPurge;
   const schedule = deps.setIntervalFn ?? setInterval;
   const log = deps.log ?? logger;
+  const env = deps.env ?? process.env;
+  const readState =
+    deps.readState ??
+    (() => ({
+      videoFolder: walkthroughArchiveDestination()?.videoFolder ?? null,
+      hasPurger: walkthroughPurger() !== null,
+    }));
+
+  announceState(log, readState(), env);
 
   let inFlight = false;
 
@@ -107,7 +220,9 @@ export function startWalkthroughPurge(
       return;
     }
     inFlight = true;
-    void run()
+    // THE SAME `env` THE ANNOUNCEMENT READ. Reading one and running the other
+    // is how the boot line comes to describe a pass that is not happening.
+    void run(env)
       .then((result) => reportPass(log, result))
       .catch((err: unknown) => {
         // The pass returns its outcomes and does not swallow. Anything arriving
