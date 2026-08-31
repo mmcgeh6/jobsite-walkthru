@@ -29,10 +29,11 @@ import type { ExpiredArchive } from "./walkthrough-purge";
  *   - `archived_at < cutoff`: the retention itself.
  *   - `purged_at IS NULL`: not already done.
  *   - `dropbox_id LIKE 'id:%'` and a non-empty `dropbox_rev`: the fence, BOTH
- *     halves. The revision is tested for emptiness rather than only for null,
- *     because an empty `parent_rev` is the same request as none and the client
- *     refuses it, which would put the row back at the head of this window on
- *     every tick. Rows written before these columns existed can never be addressed
+ *     halves. The revision must be alphanumeric rather than merely non-null:
+ *     `deleteFile` refuses one that is blank, because an empty `parent_rev` is
+ *     the same request as none, and admitting a row it then refuses puts that
+ *     row back at the head of this window on every tick. Alphanumeric is a
+ *     SUPERSET of that refusal, so the two cannot disagree. Rows written before these columns existed can never be addressed
  *     safely and are excluded rather than deleted by path. The SHAPE of the id
  *     is checked here rather than only in the client: the client refuses a
  *     malformed one as a failure of that row, and a row that fails after the
@@ -69,13 +70,31 @@ export function expiredArchiveQuery(
         isNull(walkthroughArchivesTable.purgedAt),
         sql`${walkthroughArchivesTable.dropboxId} like 'id:%'`,
         isNotNull(walkthroughArchivesTable.dropboxRev),
-        // NON-EMPTY, not merely non-null, and the two are not the same guard.
-        // `deleteFile` refuses an empty revision because an empty `parent_rev`
-        // is the same request as none. Selecting such a row anyway would hand
-        // it to that refusal every tick, and since a row refused AFTER the
-        // window is drawn keeps its slot in the ordering for ever, this is the
-        // precise wedge the id-shape clause was moved in here to prevent.
-        sql`btrim(${walkthroughArchivesTable.dropboxRev}) <> ''`,
+        // A SUPERSET OF WHAT `deleteFile` REFUSES, which is the property that
+        // matters rather than the exact spelling.
+        //
+        // `deleteFile` rejects a revision that is empty after `trim()`, because
+        // an empty `parent_rev` is the same request as none. If this window
+        // admitted a row that refusal then rejects, the row would return at the
+        // head of the ordering on every tick for ever: the precise wedge the
+        // id-shape clause was moved in here to prevent.
+        //
+        // Matching the two whitespace rules by hand does not work, and the
+        // attempt is what produced this comment. `btrim` strips SPACES only,
+        // while JavaScript's `trim` strips tabs, newlines and unicode spaces
+        // too, so a tab-only revision passed here and was rejected there. Any
+        // pair of hand-written rules has that shape somewhere.
+        //
+        // So this asks for the positive form instead: alphanumeric throughout,
+        // which no whitespace of any kind satisfies. A string this admits can
+        // never be whitespace-only, so `deleteFile` can never reject what this
+        // selected, whatever either rule is later edited to.
+        //
+        // It does assert a format, which the id check deliberately avoids. The
+        // difference is the failure: a revision Dropbox stops spelling this way
+        // shows up in the unreachable count, loudly, rather than being deleted
+        // wrongly or wedging the queue.
+        sql`${walkthroughArchivesTable.dropboxRev} ~ '^[[:alnum:]]+$'`,
         sql`${walkthroughArchivesTable.dropboxPathRoot} is not distinct from ${pathRoot}`,
       ),
     )
@@ -118,7 +137,7 @@ export function unfencedArchiveCountQuery(
         sql`(${walkthroughArchivesTable.dropboxId} is null
           or ${walkthroughArchivesTable.dropboxId} not like 'id:%'
           or ${walkthroughArchivesTable.dropboxRev} is null
-          or btrim(${walkthroughArchivesTable.dropboxRev}) = ''
+          or ${walkthroughArchivesTable.dropboxRev} !~ '^[[:alnum:]]+$'
           or ${walkthroughArchivesTable.dropboxPathRoot} is distinct from ${pathRoot})`,
       ),
     );

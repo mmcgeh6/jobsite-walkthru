@@ -73,10 +73,12 @@ describe("expiredArchiveQuery", () => {
     const { sql } = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500));
     expect(sql).toMatch(/"dropbox_id"\s+like\s+'id:%'/i);
     expect(sql).toMatch(/"dropbox_rev"\s+is\s+not\s+null/i);
-    // NON-EMPTY, not merely non-null. `deleteFile` refuses an empty revision,
-    // so selecting one hands it to that refusal on every tick and the row keeps
-    // its slot in this ordered window for ever.
-    expect(sql).toMatch(/btrim\((?:"[a-z_]+"\.)?"dropbox_rev"\)\s*<>\s*''/i);
+    // A SUPERSET of what `deleteFile` refuses. Matching its whitespace rule by
+    // hand does not work: `btrim` strips spaces only while JavaScript's `trim`
+    // also strips tabs, so a tab-only revision passed here and was rejected
+    // there, which wedges the ordered window. Alphanumeric cannot be
+    // whitespace-only, so the two can never disagree.
+    expect(sql).toMatch(/"dropbox_rev"\s*~\s*'\^\[\[:alnum:\]\]\+\$'/i);
   });
 
   /**
@@ -131,9 +133,9 @@ describe("unfencedArchiveCountQuery", () => {
     // row there must include it here. A row excluded by both is invisible.
     expect(sql).toMatch(/"dropbox_id"\s+not\s+like\s+'id:%'/i);
     expect(sql).toMatch(/"dropbox_rev"\s+is\s+null/i);
-    // The exact complement of the window: a row it refuses for an empty
-    // revision must be counted here, or it is invisible in both directions.
-    expect(sql).toMatch(/btrim\((?:"[a-z_]+"\.)?"dropbox_rev"\)\s*=\s*''/i);
+    // The exact complement of the window: a row it refuses for its revision
+    // must be counted here, or it is invisible in both directions.
+    expect(sql).toMatch(/"dropbox_rev"\s*!~\s*'\^\[\[:alnum:\]\]\+\$'/i);
     expect(sql).toMatch(/"dropbox_path_root"\s+is\s+distinct\s+from/i);
     expect(sql).toMatch(/"purged_at"\s+is\s+null/i);
     expect(sql).toMatch(/"archived_at"\s*<\s*\$\d/);
@@ -297,11 +299,12 @@ describe("the window and the unreachable count are complements", () => {
 
   // Every emptiness test in one is an emptiness test in the other. A `btrim`
   // on only one side is exactly how the pair came apart.
-  it("tests the revision for emptiness on both sides", () => {
+  it("tests the revision's shape on both sides, in opposite directions", () => {
     const window = sqlOf(expiredArchiveQuery(CUTOFF, ROOT, 500)).sql;
     const count = sqlOf(unfencedArchiveCountQuery(CUTOFF, ROOT)).sql;
-    expect(window.match(/btrim/gi) ?? []).toHaveLength(1);
-    expect(count.match(/btrim/gi) ?? []).toHaveLength(1);
+    expect(window).toMatch(/"dropbox_rev"\s*~\s*'/);
+    expect(window).not.toMatch(/"dropbox_rev"\s*!~/);
+    expect(count).toMatch(/"dropbox_rev"\s*!~\s*'/);
   });
 
   // And the id's shape, the other condition that lives only in SQL.

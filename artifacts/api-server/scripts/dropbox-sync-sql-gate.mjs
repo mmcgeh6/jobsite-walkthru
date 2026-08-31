@@ -354,7 +354,7 @@ const PURGE_EXPIRED = `
      and "walkthrough_archives"."purged_at" is null
      and "walkthrough_archives"."dropbox_id" like 'id:%'
      and "walkthrough_archives"."dropbox_rev" is not null
-     and btrim("walkthrough_archives"."dropbox_rev") <> ''
+     and "walkthrough_archives"."dropbox_rev" ~ '^[[:alnum:]]+$'
      and "walkthrough_archives"."dropbox_path_root" is not distinct from $2)
    order by "walkthrough_archives"."archived_at"
    limit $3`;
@@ -367,7 +367,7 @@ const PURGE_UNFENCED = `
      and ("walkthrough_archives"."dropbox_id" is null
        or "walkthrough_archives"."dropbox_id" not like 'id:%'
        or "walkthrough_archives"."dropbox_rev" is null
-       or btrim("walkthrough_archives"."dropbox_rev") = ''
+       or "walkthrough_archives"."dropbox_rev" !~ '^[[:alnum:]]+$'
        or "walkthrough_archives"."dropbox_path_root" is distinct from $2))`;
 
 const PURGE_MARK = `
@@ -847,8 +847,8 @@ section("0. the statements here still match the ones the server runs");
     ],
     ["purge: unreachable counts a row with no revision", "dropboxRev} is null"],
     [
-      "purge: unreachable counts a row whose revision is empty",
-      "btrim(${walkthroughArchivesTable.dropboxRev}) = ''",
+      "purge: unreachable counts a row whose revision is not alphanumeric",
+      "dropboxRev} !~ '^[[:alnum:]]+$'",
     ],
     [
       "purge: unreachable counts a row from another namespace",
@@ -867,8 +867,8 @@ section("0. the statements here still match the ones the server runs");
       "isNotNull(walkthroughArchivesTable.dropboxRev)",
     ],
     [
-      "purge: an EMPTY revision is refused in the window, not just a null one",
-      "btrim(${walkthroughArchivesTable.dropboxRev}) <> ''",
+      "purge: the revision's shape is refused in the window, not just a null one",
+      "dropboxRev} ~ '^[[:alnum:]]+$'",
     ],
     [
       "purge: the mark is fenced on the revision too",
@@ -4321,6 +4321,11 @@ section(
     // An EMPTY revision passes every null test on the way to the delete, and an
     // empty parent_rev is the same request as none.
     ["expired-empty-revision", "2026-01-01", "id:hhh", "", ROOT, null],
+    // A TAB, which `btrim` does not strip and JavaScript's `trim` does. This
+    // row is why the window asks for a positive shape rather than trying to
+    // reproduce the client's whitespace rule: under `btrim` it was selected
+    // here, refused there, and counted by neither.
+    ["expired-tab-revision", "2026-01-01", "id:iii", "\t", ROOT, null],
     ["expired-other-namespace", "2026-01-01", "id:ddd", "rev5", OTHER, null],
     [
       "expired-already-purged",
@@ -4369,11 +4374,11 @@ section(
   );
 
   const unfenced = await q(PURGE_UNFENCED, [CUT, ROOT]);
-  // Unfenced, malformed id, no revision, EMPTY revision, foreign namespace, and
-  // the null-namespace row (a different namespace from ROOT). Six.
+  // Unfenced, malformed id, no revision, empty revision, TAB revision, foreign
+  // namespace, and the null-namespace row (a different namespace from ROOT).
   check(
     "purge: the unreachable count is every expired row the window refuses",
-    Number(unfenced.rows[0].count) === 6,
+    Number(unfenced.rows[0].count) === 7,
     `got ${unfenced.rows[0].count}`,
   );
 
